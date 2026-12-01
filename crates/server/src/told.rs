@@ -136,7 +136,7 @@ pub async fn in_session(
     job: Job,
     words: &str,
 ) -> Result<(), String> {
-    crate::work::resident_told(state, config, agent, channel, person, words, "told", job, false).await
+    crate::work::resident_told(state, config, agent, channel, person, None, words, "told", job, false).await
 }
 
 /// A notice as kept.
@@ -155,7 +155,13 @@ pub struct Logged {
 
 /// Keeps a notice given to `agent` in `place`, for the work of `asker`, as the newest of its log (its oldest beyond
 /// `KEPT` go). Nothing fails for the caller: a notice that cannot be kept is only logged.
-pub async fn log(state: &AppState, agent: Id, asker: Id, (channel_id, thread_root): Place, kind: &str, words: &str) {
+pub async fn log(state: &AppState, agent: Id, asker: Id, place: Place, kind: &str, words: &str) {
+    log_for(state, agent, asker, None, place, kind, words).await;
+}
+
+/// `log`, for a notice following up `asker`'s request of the message `request`, if any.
+async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, place: Place, kind: &str, words: &str) {
+    let (channel_id, thread_root) = place;
     let words = if words.chars().count() > LONGEST {
         format!("{}… (cut here)", words.chars().take(LONGEST).collect::<String>())
     } else {
@@ -164,9 +170,9 @@ pub async fn log(state: &AppState, agent: Id, asker: Id, (channel_id, thread_roo
     let conn = state.db.conn().await;
     let kept = conn
         .execute(
-            "INSERT INTO agent_notices (agent_id, asker_id, channel_id, thread_root, kind, words, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (agent, asker, channel_id, thread_root, kind, words.as_str(), crate::db::now()),
+            "INSERT INTO agent_notices (agent_id, asker_id, channel_id, thread_root, kind, words, at, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (agent, asker, channel_id, thread_root, kind, words.as_str(), crate::db::now(), request),
         )
         .await;
     let pruned = match kept {
@@ -203,22 +209,23 @@ fn retrying() -> std::sync::MutexGuard<'static, std::collections::HashSet<(std::
     RETRYING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Keeps a notice for `agent` (`words`, of the kind `kind`) that no session could take in `channel` (the thread
-/// `thread_root` in it), for `asker`, because its session could not start (`problem`): so it is never lost, it is
-/// logged as undelivered (the agent's `notices` show it so), written into the workspace's error log, and given again
-/// every `RETRY_EVERY` for a day, through restarts, until a session takes it (see `retry_undelivered`).
-#[allow(clippy::too_many_arguments)]
-pub async fn keep_undelivered(
-    state: &AppState,
-    agent: &User,
-    asker: Id,
-    channel: &Channel,
-    thread_root: Option<Id>,
-    kind: &str,
-    words: &str,
-    problem: &str,
-) {
-    log(state, agent.id, asker, (channel.id, thread_root), &format!("{UNDELIVERED}{kind}"), words).await;
+/// What a notice no session could take was (see `keep_undelivered`): for whom (`asker`, and the request of theirs it
+/// follows up, if any), where in its channel, and of what kind.
+pub struct Undelivered<'a> {
+    pub asker: Id,
+    pub request: Option<Id>,
+    pub thread_root: Option<Id>,
+    pub kind: &'a str,
+}
+
+/// Keeps a notice for `agent` (`words`) that no session could take in `channel`, as `kept` says, because its session
+/// could not start (`problem`): so it is never lost, it is logged as undelivered (the agent's `notices` show it so),
+/// written into the workspace's error log, and given again every `RETRY_EVERY` for a day, through restarts, until a
+/// session takes it, still following up the request it was for (see `retry_undelivered`).
+pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel, kept: Undelivered<'_>, words: &str, problem: &str) {
+    let Undelivered { asker, request, thread_root, kind } = kept;
+    let place = (channel.id, thread_root);
+    log_for(state, agent.id, asker, request, place, &format!("{UNDELIVERED}{kind}"), words).await;
     let text = format!(
         "{} could not be told its {kind}, as no session of its could start ({problem}): Polybius tells it again every {} \
          minutes, for a day.",
@@ -265,12 +272,15 @@ pub fn retry_undelivered(state: &AppState) {
     });
 }
 
-/// The workspace's undelivered notices from the last day: each one's number, agent, asker, place, kind and words.
-async fn undelivered(state: &AppState) -> Vec<(Id, Id, Id, Place, String, String)> {
+/// An undelivered notice as kept: its number, agent, asker, the request it follows up (if any), place, kind and words.
+type Kept = (Id, Id, Id, Option<Id>, Place, String, String);
+
+/// The workspace's undelivered notices from the last day (see `Kept`).
+async fn undelivered(state: &AppState) -> Vec<Kept> {
     let conn = state.db.conn().await;
     let rows = conn
         .query(
-            "SELECT id, agent_id, asker_id, channel_id, thread_root, kind, words FROM agent_notices
+            "SELECT id, agent_id, asker_id, channel_id, thread_root, kind, words, request_id FROM agent_notices
              WHERE kind LIKE ?1 AND at >= ?2 ORDER BY id",
             (format!("{UNDELIVERED}%"), crate::db::now() - RETRY_FOR),
         )
@@ -278,10 +288,10 @@ async fn undelivered(state: &AppState) -> Vec<(Id, Id, Id, Place, String, String
     let mut found = Vec::new();
     let Ok(mut rows) = rows else { return found };
     while let Ok(Some(row)) = rows.next().await {
-        let read = || -> turso::Result<(Id, Id, Id, Place, String, String)> {
+        let read = || -> turso::Result<Kept> {
             let kind: String = row.get(5)?;
             let kind = kind.strip_prefix(UNDELIVERED).unwrap_or(&kind).to_owned();
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, (row.get(3)?, row.get(4)?), kind, row.get(6)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(7)?, (row.get(3)?, row.get(4)?), kind, row.get(6)?))
         };
         if let Ok(notice) = read() {
             found.push(notice);
@@ -293,7 +303,7 @@ async fn undelivered(state: &AppState) -> Vec<(Id, Id, Id, Place, String, String
 /// Gives each undelivered notice of the last day again, unless it is being given already.
 async fn retry_once(state: &AppState) {
     let root = state.layout.root().to_path_buf();
-    for (id, agent, asker, (channel_id, thread_root), kind, words) in undelivered(state).await {
+    for (id, agent, asker, request, (channel_id, thread_root), kind, words) in undelivered(state).await {
         if !retrying().insert((root.clone(), id)) {
             continue;
         }
@@ -306,7 +316,7 @@ async fn retry_once(state: &AppState) {
         let said =
             format!("(Your session could not start to be told this at first: Polybius tells you again now.)\n{words}");
         let kind = kind_named(&kind);
-        let given = crate::agent_tools::wake_kept(state, &agent, &asker, &channel, thread_root, said, kind, Some(id));
+        let given = crate::agent_tools::wake_kept(state, &agent, &asker, request, &channel, thread_root, said, kind, Some(id));
         if let Err(problem) = given.await {
             tracing::info!("{}'s undelivered notice {id} waits on: {problem}", agent.username);
             retried(state, id, false).await;
@@ -405,7 +415,8 @@ mod tests {
         let (bo, agent) = (&users[1], &users[3]);
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         let words = "A note from Polybius: your watch 7 fired.";
-        keep_undelivered(&state, agent, bo.id, &team, Some(1), "watch", words, "it could not start").await;
+        let kept = Undelivered { asker: bo.id, request: Some(7), thread_root: Some(1), kind: "watch" };
+        keep_undelivered(&state, agent, &team, kept, words, "it could not start").await;
         // Its notices show it, undelivered.
         let got = logged(&state, agent.id, None, None, 10).await;
         assert_eq!((got.len(), got[0].kind.as_str(), got[0].words.as_str()), (1, "undelivered watch", words));
@@ -420,7 +431,7 @@ mod tests {
         // Given again: the agent cannot work here (it is not signed in), so it waits on, given again later.
         let pending = undelivered(&state).await;
         assert_eq!(pending.len(), 1);
-        assert_eq!((pending[0].4.as_str(), pending[0].5.as_str()), ("watch", words));
+        assert_eq!((pending[0].3, pending[0].5.as_str(), pending[0].6.as_str()), (Some(7), "watch", words), "still for its request");
         retry_once(&state).await;
         assert_eq!(undelivered(&state).await.len(), 1);
         assert!(!retrying().contains(&(state.layout.root().to_path_buf(), got[0].id)));

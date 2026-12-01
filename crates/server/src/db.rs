@@ -859,6 +859,25 @@ Retired: agents no longer ask for this, so nothing was done.'
     UPDATE agent_requests SET state = 'outdated', decided_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
         WHERE kind IN ('permission', 'terminal') AND state = 'pending';
     ",
+    // The requests an agent answered, kept a day (`agent_answered`, see `pending::answered_lately`), so a call may still
+    // name one after a restart; the request each job or watch was set for (`agent_jobs.request_id`), and each notice no
+    // session could take was for (`agent_notices.request_id`), so the turn its end begins follows that request up (see
+    // `agent_tools::for_request`). None for what was set or kept before.
+    "
+    CREATE TABLE agent_answered (
+        message_id INTEGER NOT NULL,
+        agent_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL,
+        asked_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        answered_at INTEGER NOT NULL,
+        PRIMARY KEY (message_id, agent_id)
+    );
+    CREATE INDEX agent_answered_by_agent ON agent_answered(agent_id, answered_at);
+    ALTER TABLE agent_jobs ADD COLUMN request_id INTEGER;
+    ALTER TABLE agent_notices ADD COLUMN request_id INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

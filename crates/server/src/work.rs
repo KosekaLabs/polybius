@@ -59,10 +59,12 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub(crate) use session::{WAKE_UP, adopt_all, no_longer_in, reviews_kept, sweep_keepers, taken_back, waking_for, works_in};
+pub(crate) use session::{
+    OpenAsk, WAKE_UP, adopt_all, no_longer_in, open_for, reviews_kept, sweep_keepers, taken_back, waking_for, works_in,
+};
 pub use session::{resident_told, resident_work};
 #[cfg(test)]
-pub(crate) use session::tests::OpenWakeUp;
+pub(crate) use session::tests::OpenAsks;
 
 /// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
@@ -91,11 +93,19 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
     }
 }
 
-/// Sends Polybius's own word for `asker` in `channel`'s place `at` into the agent's live session, waking it if idle (see
-/// `session::message_for`), logged as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`;
-/// `note` otherwise). Answers whether it went in.
-pub async fn message_session_as(at: crate::jobs::Place, agent: Id, asker: &User, channel: &Channel, text: &str, kind: &str) -> bool {
-    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, text, kind).await
+/// Sends Polybius's own word for `asker` (following up their request of the message `request`, if any) in `channel`'s
+/// place `at` into the agent's live session, waking it if idle (see `session::message_for`), logged as `kind` (`job` or
+/// `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether it went in.
+pub async fn message_session_as(
+    at: crate::jobs::Place,
+    agent: Id,
+    asker: &User,
+    request: Option<Id>,
+    channel: &Channel,
+    text: &str,
+    kind: &str,
+) -> bool {
+    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
@@ -1722,7 +1732,8 @@ async fn set_up_with(
     };
     // Its workspace tools, each call for a request of its (see `agent_tools`), and where it answers through them.
     let folders = view.folders(&state.layout);
-    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
+    let caller =
+        crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()), request: None };
     // (With those that read the server, when an admin lets it at all, whoever started it: see `server_read`.)
     let reads_server = crate::server_read::offered(state, me).await;
     let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))
@@ -4511,6 +4522,7 @@ pub(crate) mod tests {
             agent: me,
             folders: crate::agent_tools::Folders::default(),
             place: None,
+            request: None,
         };
         let calls = crate::agent_tools::Calls::default();
         let ask = |arguments: Value| {
