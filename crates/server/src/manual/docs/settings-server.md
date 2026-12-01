@@ -74,7 +74,7 @@ The tools that come with Polybius, which the agents' containers are given (see `
 
 ## Address
 
-How people reach Polybius. **People open** its address. **Port**: a number from 1 to 65535; Tailscale serves Polybius on this port, over HTTPS, to the team's devices, or Polybius listens on this port itself. **Move**: moving it moves everyone: open links and installed apps then need the new address. On the server: `polybius port`.
+How people reach Polybius. **People open** its address. **Port**: a number from 1 to 65535; Tailscale serves Polybius on this port, over HTTPS, to the team's devices, or Polybius listens on this port itself. **Move**: moving it moves everyone: open links and installed apps then need the new address, and everyone signs in again there (the sign-in is kept per port). On the server: `polybius port`.
 
 ## Agents' server access
 
