@@ -170,8 +170,9 @@ struct Shared {
     background: bool,
     /// The messages sent in and not answered yet, oldest first.
     asks: VecDeque<Ask>,
-    /// Whose requests (and wake-ups: their heads) were open in it since all its copies held last came in (see
-    /// `brought_in`), each once, in the order they asked: those its commits may be for (see `Handle::askers`).
+    /// Whose requests (and follow-ups of their work, and wake-ups: their heads) were open in it since all its copies
+    /// held last came in (see `brought_in`), each once, in the order they asked: those its commits may be for (see
+    /// `Handle::askers`).
     asked: Vec<Id>,
     /// How many of those messages were taken into a turn: the turn's answer goes where they asked.
     taken: usize,
@@ -238,8 +239,13 @@ enum Ask {
     /// commented on, if any), and whose it is.
     Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: Id },
     /// Polybius's own note, for a place (a restart waits for the session, its limit comes, someone downloaded a file it
-    /// sent, a scheduled wake-up): what the turn that takes it says goes there.
+    /// sent): what the turn that takes it says goes there.
     Note { place: Place },
+    /// Polybius's word carrying on someone's work (`asker`'s) in a place: a job or a watch of theirs ended, a memory of
+    /// theirs is due, work of theirs cut short goes on, an update they asked for went live. A note as well, but the turn
+    /// that takes it works for them, so what it commits may be for them (see `Shared::asked`); it lends no rights (see
+    /// `agent_tools::for_request`).
+    FollowUp { place: Place, asker: Id },
     /// A scheduled wake-up, for the head who set it (`head`), in its place: a note of Polybius's as well, whose turn
     /// acts with that head's rights while it is open (see `waking_for`).
     WakeUp { place: Place, head: Id },
@@ -250,16 +256,24 @@ enum Ask {
 /// The kind of Polybius's words (as `told` keeps them) a scheduled wake-up is (see `agents::wake_up`).
 pub(crate) const WAKE_UP: &str = "wake-up";
 
-/// What Polybius's words of the kind `kind`, for `asker` in `place`, are in a session: a scheduled wake-up for the head
-/// who set it, or a note.
-fn told_ask(kind: &str, place: Place, asker: Id) -> Ask {
-    if kind == WAKE_UP { Ask::WakeUp { place, head: asker } } else { Ask::Note { place } }
+/// What Polybius's words of the kind `kind`, for `asker` in `at`'s place, are in `at`'s agent's session: a scheduled
+/// wake-up for the head who set it, or else (a job's end, a memory due, work carried on…) a follow-up of `asker`'s work,
+/// or a plain note when that work is the agent's own.
+fn told_ask(kind: &str, at: Seat, asker: Id) -> Ask {
+    let place = at.place;
+    match kind {
+        WAKE_UP => Ask::WakeUp { place, head: asker },
+        _ if asker == at.agent => Ask::Note { place },
+        _ => Ask::FollowUp { place, asker },
+    }
 }
 
 impl Ask {
     fn place(&self) -> Option<Place> {
         match self {
-            Ask::Request { place, .. } | Ask::Note { place } | Ask::WakeUp { place, .. } => Some(*place),
+            Ask::Request { place, .. } | Ask::Note { place } | Ask::FollowUp { place, .. } | Ask::WakeUp { place, .. } => {
+                Some(*place)
+            }
             Ask::LastCall => None,
         }
     }
@@ -271,10 +285,11 @@ impl Ask {
         }
     }
 
-    /// Whom what it asks is for: a request's asker, or the head who set a wake-up.
+    /// Whom what it asks is for: a request's asker, the person whose work a follow-up carries on, or the head who set a
+    /// wake-up.
     fn for_whom(&self) -> Option<Id> {
         match self {
-            Ask::Request { asker, .. } | Ask::WakeUp { head: asker, .. } => Some(*asker),
+            Ask::Request { asker, .. } | Ask::FollowUp { asker, .. } | Ask::WakeUp { head: asker, .. } => Some(*asker),
             Ask::Note { .. } | Ask::LastCall => None,
         }
     }
@@ -312,7 +327,7 @@ impl Answered {
             }
             let (place, request) = match ask {
                 Ask::Request { message, anchor, place, .. } => (place, Some((message, anchor))),
-                Ask::Note { place } | Ask::WakeUp { place, .. } => (place, None),
+                Ask::Note { place } | Ask::FollowUp { place, .. } | Ask::WakeUp { place, .. } => (place, None),
                 Ask::LastCall => {
                     answered.last_call = true;
                     continue;
@@ -1009,7 +1024,7 @@ async fn start_with(
         First::Message { message, .. } => {
             Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id }
         }
-        First::Told { kind, .. } => told_ask(kind, at.place, asker.id),
+        First::Told { kind, .. } => told_ask(kind, at, asker.id),
     }]);
     let asked = Shared::asked_in(&asks);
     let shared = Shared {
@@ -1331,7 +1346,7 @@ pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, text:
         return false;
     }
     handle.works_for(at, channel, asker, None);
-    message(at, text, kind, told_ask(kind, at.place, asker.id)).await
+    message(at, text, kind, told_ask(kind, at, asker.id)).await
 }
 
 /// Tells a place's session something of Polybius's own only into the turn
@@ -2237,8 +2252,11 @@ impl Task {
                     Ask::Request { message, anchor, place, asker } => {
                         kept::KeptAsk::Request { message: *message, anchor: anchor.clone(), place: *place, asker: *asker }
                     }
-                    // (A wake-up kept as a plain note: taken back after a restart, its turn has no head's rights.)
-                    Ask::Note { place } | Ask::WakeUp { place, .. } => kept::KeptAsk::Note { place: *place },
+                    // (A wake-up or a follow-up kept as a plain note: taken back after a restart, its turn has no
+                    // head's rights; whom it was for is kept with its people, those its commits may be for.)
+                    Ask::Note { place } | Ask::FollowUp { place, .. } | Ask::WakeUp { place, .. } => {
+                        kept::KeptAsk::Note { place: *place }
+                    }
                     Ask::LastCall => kept::KeptAsk::LastCall,
                 })
                 .collect();
@@ -2792,7 +2810,7 @@ pub(crate) mod tests {
     impl OpenWakeUp {
         pub(crate) fn new(state: &AppState, channel: &Channel, place: Place, agent: &User, head: &User) -> Self {
             let handle = handle_for(state, channel, place, agent, head, Vec::new());
-            handle.shared().asks.push_back(told_ask(WAKE_UP, place, head.id));
+            handle.shared().asks.push_back(told_ask(WAKE_UP, Seat::new(place, agent.id), head.id));
             handles().insert(agent.id, handle.clone());
             OpenWakeUp(handle)
         }
@@ -3450,6 +3468,8 @@ pub(crate) mod tests {
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let by = |name: &str| users.iter().find(|u| u.username == name).unwrap().clone();
         let (bo, cy, agent) = (by("bo"), by("cy"), by("claude"));
+        // (Its focus and requests are the agent's: no other test's meanwhile.)
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
         // Its session, begun for Bo in a thread of #team, with its tools.
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         let (at, elsewhere) = ((3, Some(1)), (3, None));
@@ -3487,6 +3507,20 @@ pub(crate) mod tests {
         assert_eq!(handle.askers(), [cy.id, 1]);
         handle.shared().taken = 2;
         let _ = handle.shared().answer();
+        handle.shared().brought_in();
+        assert!(handle.askers().is_empty());
+        // Polybius's word carrying on someone's work once its copies came in (a job of Bo's ended, say) is for them, as
+        // their request was: until its work comes in again. Carrying on the agent's own work, it is for no one.
+        let me = Seat::new(at, agent.id);
+        assert!(matches!(told_ask("job", me, agent.id), Ask::Note { .. }));
+        for kind in ["job", "watch", "told", "note"] {
+            assert!(matches!(told_ask(kind, me, bo.id), Ask::FollowUp { asker, .. } if asker == bo.id), "{kind}");
+        }
+        handle.send_asked(told_ask("job", me, bo.id), async { Ok(()) }).await.unwrap();
+        assert_eq!(handle.askers(), [bo.id]);
+        handle.shared().taken = 1;
+        let _ = handle.shared().answer();
+        assert_eq!(handle.askers(), [bo.id], "answered, it still counts until its work came in");
         handle.shared().brought_in();
         assert!(handle.askers().is_empty());
         // What it posts through its tools now is recorded as asked by Cy.
