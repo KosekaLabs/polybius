@@ -155,7 +155,7 @@ pub struct Ask {
 }
 
 /// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
-/// their times, from the recording's start), or what went wrong.
+/// their times, and the stretch heard, from the recording's start), or what went wrong.
 #[derive(Default, Serialize, Deserialize)]
 struct Answer {
     #[serde(default)]
@@ -294,39 +294,35 @@ fn release(why: &str) {
     }
 }
 
-/// Transcribes what `ask` names. If the model is not loaded now: none, unless `wait`, which waits for it (`WAIT` at
-/// most, while transcription stays on). Dropped while the worker is at it (what waits for it went away), the worker is
-/// ended at once and loaded again (see `Asking`).
-pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Option<Heard>, String> {
-    Ok(timed(state, ask, wait).await?.map(|(heard, _)| heard))
+/// When a voice message that starts waiting for the model now stops waiting for it (`WAIT` from now).
+pub fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + WAIT
+}
+
+/// Transcribes what `ask` names, waiting for the model (behind what it hears now, and for it to load if it is not
+/// loaded), while transcription stays on, until `until` at most: a deadline passed still takes the model if it is free.
+/// Dropped while the worker is at it (what waits for it went away), the worker is ended at once and loaded again (see
+/// `Asking`).
+pub async fn transcribe(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<Heard, String> {
+    Ok(timed(state, ask, until).await?.0)
 }
 
 /// The same, with how long the worker took to hear it once it was its turn: from holding the worker to its answer,
 /// never the wait before (a voice message heard first, the model loading, the busy file keeping it off).
-pub async fn timed(state: &AppState, ask: &Ask, wait: bool) -> Result<Option<(Heard, Duration)>, String> {
-    let waited = tokio::time::Instant::now();
+pub async fn timed(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<(Heard, Duration), String> {
+    const LATE: &str = "the model was not ready in time: busy, or not loaded";
     loop {
         // (Told of the next load from now on, so none is missed between the look and the wait.)
         let loaded = LOADED.notified();
         {
-            let resident = if wait {
-                RESIDENT.lock().await
-            } else {
-                match RESIDENT.try_lock() {
-                    Ok(resident) => resident,
-                    Err(_) => return Ok(None),
-                }
-            };
+            let Ok(resident) = tokio::time::timeout_at(until, RESIDENT.lock()).await else { return Err(LATE.into()) };
             #[cfg(test)]
             if !tests::serves(state) {
                 // (Another test's stand-in is loaded: to this workspace, the model is not, and a test waiting for it
                 // fails rather than hangs.)
                 drop(resident);
-                if wait {
-                    tokio::time::sleep(tests::OTHERS_WAIT).await;
-                    return Err("another test's stand-in held the worker".into());
-                }
-                return Ok(None);
+                tokio::time::sleep_until(until.min(tokio::time::Instant::now() + tests::OTHERS_WAIT)).await;
+                return Err(LATE.into());
             }
             let mut asking = Asking { resident: Some(resident), settled: false };
             if let Some(worker) = asking.worker() {
@@ -334,7 +330,7 @@ pub async fn timed(state: &AppState, ask: &Ask, wait: bool) -> Result<Option<(He
                 let answered = ask_worker(worker, ask).await;
                 asking.settled = true;
                 match answered {
-                    Ok(Ok(heard)) => return Ok(Some((heard, hearing.elapsed()))),
+                    Ok(Ok(heard)) => return Ok((heard, hearing.elapsed())),
                     // (The worker is well: the recording was not.)
                     Ok(Err(problem)) => return Err(problem),
                     Err(problem) => {
@@ -348,17 +344,15 @@ pub async fn timed(state: &AppState, ask: &Ask, wait: bool) -> Result<Option<(He
                 }
             }
         }
-        if !wait {
-            return Ok(None);
-        }
         if !super::on(state).await {
             return Err("transcription is off".into());
         }
-        if waited.elapsed() > WAIT {
-            return Err(format!("the model was not loaded after {} minutes", WAIT.as_secs() / 60));
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return Err(LATE.into());
         }
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = tokio::time::sleep_until(until.min(now + Duration::from_secs(1))) => {}
             () = loaded => {}
         }
     }
@@ -532,7 +526,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 }
 
 /// What `ask` names, its loudness levelled (`level`), transcribed by `engine` with its hints made ready (`boost`): its
-/// words' times from the recording's start.
+/// words' times, and the stretch heard, from the recording's start.
 fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
     let mut audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
     super::level::level(&mut audio);
@@ -541,6 +535,8 @@ fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
         *from += ask.from;
         *to += ask.from;
     }
+    heard.from += ask.from;
+    heard.to += ask.from;
     Ok(heard)
 }
 
@@ -661,12 +657,12 @@ pub(super) mod tests {
         let _stand_in = StandIn::run(&state, HEARD, 30, "*slow*").await;
         let first = StandIn::pid().unwrap();
         // A call cut while the worker is at it (its future dropped): the worker's process is ended at once.
-        let cut = tokio::time::timeout(Duration::from_millis(300), transcribe(&state, &ask("slow.wav"), true)).await;
+        let cut = tokio::time::timeout(Duration::from_millis(300), transcribe(&state, &ask("slow.wav"), deadline())).await;
         assert!(cut.is_err(), "cut while at work");
         assert!(StandIn::ended(first).await, "the work given up still runs");
         // The next is heard straight away, by a worker loaded again (never the answer owed to the one given up).
         let asked = tokio::time::Instant::now();
-        let heard = transcribe(&state, &ask("next.wav"), true).await.unwrap().unwrap();
+        let heard = transcribe(&state, &ask("next.wav"), deadline()).await.unwrap();
         assert_eq!(heard.text(), "Heard.");
         // (Far sooner than the 30 seconds the work given up would have taken, however loaded the machine.)
         assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
@@ -684,20 +680,20 @@ pub(super) mod tests {
         // worker (the stand-in at work says so); an agent's call waiting behind it is given up.
         let voice = tokio::spawn({
             let state = state.clone();
-            async move { transcribe(&state, &ask("slow-voice.webm"), true).await }
+            async move { transcribe(&state, &ask("slow-voice.webm"), deadline()).await }
         });
         assert!(StandIn::at_work(worker).await, "the voice message holds the worker");
         let given_up = ask("slow-file.mp3");
-        let cut = tokio::time::timeout(Duration::from_millis(200), transcribe(&state, &given_up, true)).await;
+        let cut = tokio::time::timeout(Duration::from_millis(200), transcribe(&state, &given_up, deadline())).await;
         assert!(cut.is_err(), "it waited for the worker");
         // The voice message's goes on to its end, by the same worker.
-        assert_eq!(voice.await.unwrap().unwrap().unwrap().text(), "Heard.");
+        assert_eq!(voice.await.unwrap().unwrap().text(), "Heard.");
         assert_eq!(StandIn::pid(), Some(worker));
         assert!(StandIn::running(worker));
         // Nothing of the call given up is left queued: the next is heard at once, not after the eight seconds the
         // given-up file would have taken.
         let asked = tokio::time::Instant::now();
-        assert_eq!(transcribe(&state, &ask("next.wav"), true).await.unwrap().unwrap().text(), "Heard.");
+        assert_eq!(transcribe(&state, &ask("next.wav"), deadline()).await.unwrap().text(), "Heard.");
         assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
         drop(state);
         let _ = std::fs::remove_dir_all(data);
@@ -718,5 +714,38 @@ pub(super) mod tests {
         std::fs::write(&file, "started now\n").unwrap();
         assert!(busy(&name), "no process named: there is enough");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A voice message recorded live whose rest the model never heard waited its whole time for it: transcribed whole
+    // after it, it must not wait as long again (2026-12-01).
+    #[tokio::test]
+    async fn a_voice_message_waits_for_the_model_until_its_deadline_and_no_longer() {
+        let data = std::env::temp_dir().join(format!("polybius-waits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
+        let ask = Ask::default();
+        let within = |started: tokio::time::Instant, from: u64, to: u64| {
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_millis(from) && waited < Duration::from_millis(to), "{waited:?}");
+        };
+        // The model not loaded: it waits for it until its deadline, not past it; none at all past its deadline.
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started + Duration::from_millis(1500)).await.is_err());
+        within(started, 1500, 2500);
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started).await.is_err());
+        within(started, 0, 500);
+        // The model busy with another (its lock held): the same.
+        let busy = RESIDENT.lock().await;
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started + Duration::from_millis(300)).await.is_err());
+        within(started, 300, 1300);
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started).await.is_err());
+        within(started, 0, 500);
+        drop(busy);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
