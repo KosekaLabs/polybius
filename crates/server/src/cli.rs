@@ -22,6 +22,15 @@ Commands:
   link                         Puts the command line where every PATH finds it, sudo's too: /usr/local/bin/polybius,
                                a link to the installed binary that follows its updates (as root, once:
                                `sudo ~/.polybius/bin/polybius link`).
+  tools                        Lists the tools that come with Polybius (Node, Wrangler, uv and Python, Rust and trunk,
+                               Playwright, Claude Code; ffmpeg and Tailscale from the system), with the versions
+                               installed and the one in use.
+  tools install NAME...|--all  Installs a tool's latest version (or NAME@VERSION) from its official source, checked
+                               before anything of it is used, as Polybius's own user (never root), and makes it the
+                               one in use.
+  tools update [NAME...]       Installs the latest version of each tool installed (or those named) beside the one in
+                               use, and makes it the one in use.
+  tools check                  Runs each tool in use for its version, and says which fail.
   invite                       Prints a link that makes one account (valid a week), or brings someone who has one
                                into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
@@ -213,6 +222,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         Some("restore") => restore(&layout, &words[1..]).await,
         Some("rehearse-migration") => crate::migration_rehearsal::run(layout.data(), &words[1..]).await,
         Some("link") => link(&words[1..]),
+        Some("tools") => tools(&layout, &words[1..]).await,
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
             // (Which workspace, said apart from the command's own words while they are read here, then passed on.)
@@ -1211,6 +1221,85 @@ fn link(rest: &[String]) -> Result<()> {
     linked_at(&binary, Path::new(LINKED))?;
     println!("{LINKED} runs {} now, for everyone and with sudo.", binary.display());
     Ok(())
+}
+
+/// `polybius tools …`: the tools that come with Polybius (see `tools`), on the server's disk, by its user.
+async fn tools(layout: &Layout, words: &[String]) -> Result<()> {
+    use crate::tools::{Outcome, TOOLS};
+    let sources = crate::tools::Sources::default();
+    let named = |names: &[String]| -> Result<Vec<(&'static crate::tools::Tool, Option<String>)>> {
+        names
+            .iter()
+            .map(|name| {
+                let (name, version) = match name.split_once('@') {
+                    Some((name, version)) => (name, Some(version.to_owned())),
+                    None => (name.as_str(), None),
+                };
+                let tool = crate::tools::tool(name).context(format!("Polybius has no tool named {name}."))?;
+                Ok((tool, version))
+            })
+            .collect()
+    };
+    let installable = |tool: &crate::tools::Tool| !matches!(tool.how, crate::tools::How::System(_));
+    match words.first().map(String::as_str) {
+        None | Some("list") => {
+            for tool in &TOOLS {
+                println!("{}", crate::tools::listed(layout, tool));
+            }
+            Ok(())
+        }
+        Some(verb @ ("install" | "update")) => {
+            let chosen = match &words[1..] {
+                [] if verb == "install" => bail!("Say which tools: polybius tools install NAME... (or --all)."),
+                [all] if all == "--all" => TOOLS.iter().filter(|t| installable(t)).map(|t| (t, None)).collect(),
+                [] => TOOLS
+                    .iter()
+                    .filter(|t| installable(t) && crate::tools::current(layout, t.name).is_some())
+                    .map(|t| (t, None))
+                    .collect(),
+                names => named(names)?,
+            };
+            let mut failed = 0;
+            for (tool, version) in chosen {
+                match crate::tools::install(layout, &sources, tool, version.as_deref()).await {
+                    Ok(Outcome::Installed(v)) => println!("{} {v} is installed, and in use.", tool.title),
+                    Ok(Outcome::Already(v)) => println!("{} {v} was installed already, and is in use.", tool.title),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("{e}");
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} tools could not be installed.");
+            }
+            Ok(())
+        }
+        Some("check") => {
+            let mut failed = 0;
+            for tool in &TOOLS {
+                let current = crate::tools::current(layout, tool.name);
+                let system = !installable(tool);
+                if current.is_none() && !system {
+                    continue;
+                }
+                let (version, at) = current.map_or((String::new(), None), |(v, at)| (v, Some(at)));
+                match crate::tools::smoke(tool, &version, at.as_deref()).await {
+                    Ok(said) => println!("{}: {said}", tool.title),
+                    Err(e) if system => println!("{}: not on the system ({e})", tool.title),
+                    Err(e) => {
+                        failed += 1;
+                        println!("{}: FAILED: {e}", tool.title);
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} tools failed their check.");
+            }
+            Ok(())
+        }
+        Some(other) => bail!("`polybius tools {other}` is not a command: list, install, update or check."),
+    }
 }
 
 /// Makes `at` a link to `binary` (replacing a link, never anything else), in one step.
