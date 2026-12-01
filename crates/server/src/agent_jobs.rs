@@ -88,17 +88,17 @@ impl Jail {
         })
     }
 
-    /// The jail without what it binds at `paths` or in them (as the container shows them): what a channel the agent no
-    /// longer works in showed (see `withdraw::of_channel`), so a job started from now on never has it, nor may a watch
-    /// look there.
-    pub fn without(&self, paths: &[PathBuf]) -> Jail {
+    /// The jail without what it binds from `folders` on the server, or from within them: what a channel the agent no
+    /// longer works in showed (its folder, see `withdraw::of_channel`), whatever the container names it, so a job
+    /// started from now on never has it, nor may a watch look there.
+    pub fn without(&self, folders: &[PathBuf]) -> Jail {
         const BINDS: [&str; 5] = ["--bind", "--ro-bind", "--dev-bind", "--bind-try", "--ro-bind-try"];
         let mut args = Vec::with_capacity(self.args.len());
         let mut rest = self.args.iter();
         while let Some(arg) = rest.next() {
             if BINDS.contains(&arg.as_str()) {
                 let (host, container) = (rest.next(), rest.next());
-                if container.is_some_and(|c| crate::withdraw::among(Path::new(c), paths)) {
+                if host.is_some_and(|h| crate::withdraw::among(Path::new(h), folders)) {
                     continue;
                 }
                 args.extend([Some(arg), host, container].into_iter().flatten().cloned());
@@ -106,7 +106,7 @@ impl Jail {
                 args.push(arg.clone());
             }
         }
-        let binds = self.binds.iter().filter(|(c, _)| !crate::withdraw::among(c, paths)).cloned().collect();
+        let binds = self.binds.iter().filter(|(_, host)| !crate::withdraw::among(host, folders)).cloned().collect();
         Jail { args, binds, ..self.clone() }
     }
 
@@ -201,6 +201,10 @@ struct JobSpec {
     purpose: String,
     /// Its folder and its log, as the container shows them, and the log on the server.
     folder: PathBuf,
+    /// Its folder on the server, where the container binds it (see `stop_in`). None where it binds none, or for a job
+    /// set before this was kept.
+    #[serde(default)]
+    folder_host: Option<PathBuf>,
     log: PathBuf,
     log_host: PathBuf,
     /// The folder bound the log lies in, on the server.
@@ -262,6 +266,17 @@ struct Standing {
     ends_at: i64,
     ended_at: Option<i64>,
     outcome: Option<String>,
+}
+
+impl Standing {
+    /// Whether it works in `folders` (on the server): a job's folder, or what a watch looks at. A job set before its
+    /// folder on the server was kept is told only by where it was set.
+    fn lies_in(&self, folders: &[PathBuf]) -> bool {
+        match &self.spec {
+            Spec::Job(job) => job.folder_host.as_deref().is_some_and(|host| crate::withdraw::among(host, folders)),
+            Spec::Watch(watch) => crate::withdraw::among(&watch.host, folders),
+        }
+    }
 }
 
 /// The processes the agent `agent`'s jobs going on in this server run their containers under (their keepers'): what is
@@ -503,6 +518,7 @@ pub(crate) async fn job(
             shown
         }
     };
+    let folder_host = jail.host_of(&folder).map(|(host, _)| host);
     if running_of(caller.agent.id, "job") >= JOBS_AT_MOST {
         return Err(format!("{JOBS_AT_MOST} jobs of yours run already: wait for one to end, or stop one (`jobs`)."));
     }
@@ -511,6 +527,7 @@ pub(crate) async fn job(
         command: command.to_owned(),
         purpose,
         folder,
+        folder_host,
         log: PathBuf::new(),
         log_host: PathBuf::new(),
         log_root: PathBuf::new(),
@@ -649,13 +666,14 @@ async fn finish(key: (Id, i64), ending: Ending) {
     if let Some(folder) = spec.socket.parent() {
         let _ = std::fs::remove_dir_all(folder);
     }
-    let mut text = format!(
+    let short = format!(
         "A note from Polybius: your job {} ({}) {how}, at {}, after {}.",
         standing.id,
         spec.purpose,
         crate::agent_tools::time(now, false),
         lasted(now - standing.started_at)
     );
+    let mut text = short.clone();
     if let Ending::Exit(_, said) = &ending
         && !said.trim().is_empty()
     {
@@ -669,23 +687,37 @@ async fn finish(key: (Id, i64), ending: Ending) {
     }
     let wake = stopping.is_none_or(|(_, wake)| wake);
     tracing::info!("Agent {}'s job {} {how}", standing.agent, standing.id);
-    tell(&state, &standing, text, "job", wake).await;
+    tell(&state, &standing, Told { text, short }, "job", wake).await;
 }
 
-/// Tells the agent's session where a job or watch was set (`standing`) something of it, naming the request it was set
-/// for while that request is still followed up (see `as_told`): waking it (or starting one there) if `wake` and the agent still works there (see `work::works_in`), the turn
-/// it begins following that request up; kept to be given again if whether it works there cannot be told; else into its
-/// turn under way or with its next input, which never wakes it.
-async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
-    let Some((agent, asker, request, text)) = as_told(state, standing, text).await else { return };
+/// What a job's or a watch's end says (`text`), and what of it is said when it was set in a channel the agent no longer
+/// works in (`short`: only that it ended, nothing of what it did or saw there, see `tell`).
+struct Told {
+    text: String,
+    short: String,
+}
+
+/// Tells the agent's session where a job or watch was set (`standing`) of its end (`told`), naming the request it was
+/// set for while that request is still followed up (see `as_told`): waking it (or starting one there) if `wake` and the
+/// agent still works there (see `work::works_in`), the turn it begins following that request up; kept to be given again
+/// if whether it works there cannot be told; else into its turn under way or with its next input, which never wakes it.
+/// Set in a channel the agent no longer works in (taken out of it, or the channel archived or gone), only its short
+/// words are told, as the agent's own notice (see `left_behind`).
+async fn tell(state: &AppState, standing: &Standing, told: Told, kind: &'static str, wake: bool) {
+    let Told { text, short } = told;
+    let Some(agent) = crate::auth::user_by_id(&state.db, standing.agent).await.ok().flatten() else { return };
+    if crate::work::membership(state, agent.id, standing.place.0).await == crate::work::Membership::Out {
+        return left_behind(state, standing, &agent, &short).await;
+    }
+    let (asker, request, text) = as_told(state, &agent, standing, text).await;
     let standing = &Standing { asker: asker.id, request, ..standing.clone() };
     // (Whether the agent still works there is read once, as it is woken: kept to be given again when that cannot be
     // told, it is not given some other way meanwhile, or it would hear it twice.)
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
     if wake && let Some(channel) = channel {
         let (thread, request) = (standing.place.1, standing.request);
-        let told = crate::agent_tools::wake_for(state, &agent, &asker, request, &channel, thread, text.clone(), kind);
-        match told.await {
+        let woken = crate::agent_tools::wake_for(state, &agent, &asker, request, &channel, thread, text.clone(), kind);
+        match woken.await {
             Ok(_) => return,
             Err(not) if not.kept => {
                 tracing::info!("{} is told its {kind} later: {not}", agent.username);
@@ -693,21 +725,39 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
             }
             Err(not) => tracing::info!("{} could not be woken for its {kind}: {not}", agent.username),
         }
+        // (Taken out of it meanwhile: as above.)
+        if crate::work::membership(state, agent.id, standing.place.0).await == crate::work::Membership::Out {
+            return left_behind(state, standing, &agent, &short).await;
+        }
     }
     crate::work::note_for(state, standing.place, agent.id, asker.id, &text).await;
 }
 
-/// How a job's or a watch's end (`standing`'s, saying `text`) is told: the agent, for whom (the asker, or the agent
-/// itself), following up which request, and in which words (see `told::told_for`: a follow-up lasts as long as the
-/// request it was set for, and its asker). None when the agent is gone.
-async fn as_told(state: &AppState, standing: &Standing, text: String) -> Option<(User, User, Option<Id>, String)> {
-    let agent = crate::auth::user_by_id(&state.db, standing.agent).await.ok().flatten()?;
-    let (asker, request, why) = crate::told::told_for(state, &agent, standing.asker, standing.request).await;
+/// Tells the agent of its job's or watch's end (`standing`'s, in its `short` words) set in a channel it no longer works
+/// in: as its own notice, following no one's request up, saying nothing of what it did or saw there (its log, its
+/// output, what changed there are the channel's, no longer in its reach), into its turn under way or with its next input.
+async fn left_behind(state: &AppState, standing: &Standing, agent: &User, short: &str) {
+    let named = match crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten() {
+        Some(channel) => crate::agent_tools::named_place(&channel),
+        None => "a channel that is gone".to_owned(),
+    };
+    let (who, id) = (&agent.username, standing.id);
+    tracing::info!("{who} is told of its job or watch {id} set in {named}, which it no longer works in");
+    let text =
+        format!("{short} It was set in {named}, which you no longer work in: nothing of what it did or saw there is told.");
+    crate::work::note_for(state, standing.place, agent.id, agent.id, &text).await;
+}
+
+/// How a job's or a watch's end (`standing`'s, saying `text`) is told to the agent `agent`: for whom (the asker, or the
+/// agent itself), following up which request, and in which words (see `told::told_for`: a follow-up lasts as long as
+/// the request it was set for, and its asker's place in the channel).
+async fn as_told(state: &AppState, agent: &User, standing: &Standing, text: String) -> (User, Option<Id>, String) {
+    let (asker, request, why) = crate::told::told_for(state, agent, standing.asker, standing.request, standing.place.0).await;
     let text = match why {
         Some(why) => format!("{text}\n{why}"),
         None => text,
     };
-    Some((agent, asker, request, text))
+    (asker, request, text)
 }
 
 /// `watch`: waits for a path the container shows to appear, change, disappear or contain a text (see the module's
@@ -843,7 +893,8 @@ async fn look_at_watches() {
             if let Some(note) = &spec.note {
                 text.push_str(&format!(" Your note: {note}"));
             }
-            tell(&state, &standing, text, "watch", true).await;
+            let short = format!("A note from Polybius: your watch {} on {} ended.", standing.id, spec.path.display());
+            tell(&state, &standing, Told { text, short }, "watch", true).await;
         } else if now >= ends_at {
             let Some(Live { state, standing, .. }) = live().remove(&key) else { continue };
             end_row(&state, standing.id, "ended at its time, unfired").await;
@@ -855,7 +906,8 @@ async fn look_at_watches() {
                 lasted(now - standing.started_at)
             );
             // (What it waited for never came: worth a turn, so nothing waits on it unseen.)
-            tell(&state, &standing, text, "watch", true).await;
+            let short = format!("A note from Polybius: your watch {} on {} ended.", standing.id, spec.path.display());
+            tell(&state, &standing, Told { text, short }, "watch", true).await;
         } else if let Some(live) = live().get_mut(&key) {
             live.seen = Some(stamp_now);
         }
@@ -1053,11 +1105,13 @@ pub fn stop_all(agent: Id, who: &str) -> usize {
     stop_where(agent, |_| true, &format!("{who} stopped all your work"))
 }
 
-/// Stops `agent`'s jobs set in the channel `channel` (`named` as the agent is told it), and ends its watches set there,
-/// as `who` took it out of the channel: their ends are told to it quietly (never waking it there, see `tell`). Answers
-/// how many there were.
-pub fn stop_in(agent: Id, channel: Id, named: &str, who: &str) -> usize {
-    stop_where(agent, |standing| standing.place.0 == channel, &format!("{who} took you out of {named}"))
+/// Stops `agent`'s jobs set in the channel `channel`, or working in its `folders` (on the server, see
+/// `withdraw::of_channel`) wherever they were set, and ends its watches set there or looking there, saying `why` (the
+/// agent taken out of it, or the channel archived or deleted): what they hold open there would keep it in reach once
+/// the container no longer shows it (see `withdraw`). Their ends are told to it quietly, never waking it (see `tell`).
+/// Answers how many there were.
+pub fn stop_in(agent: Id, channel: Id, folders: &[PathBuf], why: &str) -> usize {
+    stop_where(agent, |standing| standing.place.0 == channel || standing.lies_in(folders), why)
 }
 
 /// Stops `agent`'s jobs, and ends its watches, that `which` picks, saying `why`. Answers how many there were.
@@ -1137,7 +1191,8 @@ mod tests {
             .execute_batch(
                 "INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('kit', 'Kit', 'agent', 1, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);",
+                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0);",
             )
             .await
             .unwrap();
@@ -1165,37 +1220,51 @@ mod tests {
             ended_at: None,
             outcome: None,
         };
-        let told = async |request| as_told(&state, &standing(request), "It ended.".into()).await.unwrap();
+        let told = async |request| as_told(&state, &kit, &standing(request), "It ended.".into()).await;
 
         // Set for no request: told for its asker, as it was.
-        let (_, asker, request, text) = told(None).await;
+        let (asker, request, text) = told(None).await;
         assert_eq!((asker.id, request, text.as_str()), (ada.id, None, "It ended."));
         // Set for a request still open: it follows it up, for its asker.
         crate::pending::accept(&state.db, 41, place, ada.id, kit.id).await;
-        let (agent, asker, request, text) = told(Some(41)).await;
-        assert_eq!((agent.id, asker.id, request), (kit.id, ada.id, Some(41)));
+        let (asker, request, text) = told(Some(41)).await;
+        assert_eq!((asker.id, request), (ada.id, Some(41)));
         assert!(text.contains("names it with `for` (41)"), "{text}");
         // Answered within the day: still.
         crate::pending::answered(&state.db, kit.id, &[41]).await;
         assert!(crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (_, asker, request, _) = told(Some(41)).await;
+        let (asker, request, _) = told(Some(41)).await;
         assert_eq!((asker.id, request), (ada.id, Some(41)));
         // Answered more than a day ago: a plain notice, the agent's own (`told_ask` makes it a note), its request named
         // only as what it was set for.
         crate::pending::backdate(&state.db, kit.id, 41, 25 * 3_600_000).await;
         assert!(!crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (agent, asker, request, text) = told(Some(41)).await;
-        assert_eq!((agent.id, asker.id, request), (kit.id, kit.id, None));
+        let (asker, request, text) = told(Some(41)).await;
+        assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer open nor answered in the last day"), "{text}");
         assert!(!text.contains("names it with `for`"), "{text}");
         // A request never kept (forgotten with its channel): the same.
         assert!(!crate::pending::followed_up(&state.db, kit.id, 99).await);
-        assert_eq!(told(Some(99)).await.2, None);
+        assert_eq!(told(Some(99)).await.1, None);
         // Its asker gone: the agent's own too.
         let gone = Standing { asker: 99, ..standing(None) };
-        let (agent, asker, request, text) = as_told(&state, &gone, "It ended.".into()).await.unwrap();
-        assert_eq!((agent.id, asker.id, request), (kit.id, kit.id, None));
+        let (asker, request, text) = as_told(&state, &kit, &gone, "It ended.".into()).await;
+        assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer in the workspace"), "{text}");
+        // Its asker taken out of the channel it was set in: the agent's own.
+        let out = "DELETE FROM members WHERE channel_id = 1 AND user_id = ?1";
+        state.db.conn().await.execute(out, [ada.id]).await.unwrap();
+        let (asker, request, text) = told(None).await;
+        assert_eq!((asker.id, request), (kit.id, None));
+        assert!(text.contains("no longer in #general"), "{text}");
+        // The agent taken out of it: only its short words, as its own notice, nothing of what it did or saw there.
+        state.db.conn().await.execute(out, [kit.id]).await.unwrap();
+        let ended = Told { text: "It ended. Its log ends with: what the channel holds".into(), short: "It ended.".into() };
+        tell(&state, &standing(Some(41)), ended, "watch", true).await;
+        let notice = crate::told::logged(&state, kit.id, None, None, 1).await.pop().unwrap();
+        assert_eq!((notice.asker, notice.place, notice.kind.as_str()), (kit.id, place, "told"));
+        assert!(notice.words.starts_with("It ended. It was set in #general, which you no longer work in"), "{}", notice.words);
+        assert!(!notice.words.contains("what the channel holds"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1237,6 +1306,7 @@ mod tests {
     #[test]
     fn a_jail_without_a_channel_binds_none_of_it() {
         let mut jail = jail(Path::new("/srv"));
+        jail.binds[0].1 = PathBuf::from("/srv/garden/data");
         let words = |w: &[&str]| w.iter().map(|a| (*a).to_owned()).collect::<Vec<String>>();
         jail.args = words(&[
             "-n",
@@ -1245,19 +1315,19 @@ mod tests {
             "--tmpfs",
             "/workspace",
             "--bind",
-            "/srv/copies/garden",
+            "/srv/garden/copies/ada@garden-1",
             "/workspace/garden",
             "--bind",
-            "/srv/cache",
+            "/srv/garden/copies/ada@cache",
             "/workspace/garden/target",
             "--ro-bind",
-            "/srv/garden.git",
+            "/srv/garden/repository.git",
             "/workspace/garden.git",
             "--bind",
-            "/srv/data",
+            "/srv/garden/data",
             "/workspace/garden.data",
             "--bind",
-            "/srv/copies/gardening",
+            "/srv/gardening/copies/ada@gardening-1",
             "/workspace/gardening",
             "--remount-ro",
             "/workspace",
@@ -1266,7 +1336,8 @@ mod tests {
             "/home/ada",
             "/bin/sh",
         ]);
-        let without = jail.without(&crate::withdraw::of_channel("garden"));
+        // (Told by its folder on the server, whatever the container names it: renamed since, it goes all the same.)
+        let without = jail.without(&[PathBuf::from("/srv/garden")]);
         assert_eq!(
             without.args,
             words(&[
@@ -1276,7 +1347,7 @@ mod tests {
                 "--tmpfs",
                 "/workspace",
                 "--bind",
-                "/srv/copies/gardening",
+                "/srv/gardening/copies/ada@gardening-1",
                 "/workspace/gardening",
                 "--remount-ro",
                 "/workspace",
@@ -1411,6 +1482,21 @@ mod tests {
         assert_eq!(ended(long).await["state"], "was stopped: you stopped it");
         assert!(!runs_from(here.agent.id, (1, None)), "no job runs from here any more");
         assert!(!state.layout.job_sockets().join(format!("job-{}-{long}", users[3].id)).exists());
+        // Taken out of a channel: a job working in its folder stops, wherever it was set; one elsewhere goes on.
+        let channel = root.join("channel");
+        std::fs::create_dir_all(&channel).unwrap();
+        let inside = run(&calls, "job", json!({ "command": "sleep 600", "for": "in it", "folder": channel })).await;
+        let inside = inside.unwrap()["job"].as_i64().unwrap();
+        let elsewhere = json!({ "command": "sleep 600", "for": "elsewhere", "folder": root.join("home") });
+        let outside = run(&calls, "job", elsewhere).await;
+        let outside = outside.unwrap()["job"].as_i64().unwrap();
+        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), "Ada took you out of #garden"), 1);
+        assert_eq!(ended(inside).await["state"], "was stopped: Ada took you out of #garden");
+        let listed = run(&calls, "jobs", json!({})).await.unwrap();
+        let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
+        assert_eq!(other["state"], "running", "the other goes on");
+        run(&calls, "jobs", json!({ "stop": outside })).await.unwrap();
+        ended(outside).await;
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -1447,6 +1533,25 @@ mod tests {
         run("watches", json!({ "stop": id })).await.unwrap();
         assert!(run("watches", json!({ "stop": id })).await.is_err());
         assert_eq!(run("watches", json!({})).await.unwrap()["watches"][0]["state"], "stopped by you");
+        // Taken out of a channel: a watch looking in its folder ends, wherever it was set; one elsewhere goes on.
+        let channel = root.join("channel");
+        std::fs::create_dir_all(&channel).unwrap();
+        let inside = run("watch", json!({ "path": channel.join("out.json") })).await.unwrap()["watch"].as_i64().unwrap();
+        let outside = run("watch", json!({ "path": root.join("kept.json") })).await.unwrap()["watch"].as_i64().unwrap();
+        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), "Ada took you out of #garden"), 1);
+        let state_of = async |id: i64| {
+            for _ in 0..100 {
+                let listed = run("watches", json!({})).await.unwrap();
+                let watch = listed["watches"].as_array().unwrap().iter().find(|w| w["watch"] == id).cloned().unwrap();
+                if watch["state"] != "waiting" || id == outside {
+                    return watch["state"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("watch {id} did not end");
+        };
+        assert_eq!(state_of(inside).await, "ended: Ada took you out of #garden");
+        assert_eq!(state_of(outside).await, "waiting");
         let _ = std::fs::remove_dir_all(&data);
     }
 
