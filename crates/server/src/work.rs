@@ -568,6 +568,34 @@ pub(crate) fn browser(chrome: &FsPath, profile: &FsPath) -> Result<tokio::proces
     Ok(command)
 }
 
+/// A tool's version tried in a container as the agents' containers run it (see `tools::refresh`): the system read
+/// only, no network, the tools in `shown` bound where containers show them, and its program run for its version (`at`:
+/// its folder where the container shows it).
+pub(crate) fn tool_check(
+    shown: &[crate::tools::Given],
+    tool: &crate::tools::Tool,
+    version: &str,
+    at: &FsPath,
+) -> Result<tokio::process::Command, String> {
+    let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
+    let (program, asked, env) = crate::tools::check_program(tool, version, Some(at))?;
+    let mut command = jail(&bwrap, false);
+    for given in shown {
+        for (host, inside) in &given.binds {
+            command.arg("--ro-bind").arg(host.as_os_str()).arg(inside.as_os_str());
+        }
+    }
+    let path: Vec<PathBuf> =
+        shown.iter().flat_map(|given| given.path.iter().cloned()).chain(["/usr/bin", "/bin"].map(PathBuf::from)).collect();
+    command.args(["--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8"]);
+    command.arg("--setenv").arg("PATH").arg(std::env::join_paths(path).unwrap_or_default());
+    for (key, value) in shown.iter().flat_map(|given| given.env.iter()).chain(env.iter()) {
+        command.arg("--setenv").arg(key).arg(value);
+    }
+    command.arg(program.as_os_str()).args(asked);
+    Ok(command)
+}
+
 /// The whole app tried in a real browser before an update installs it (`test`, the build's
 /// `crates/web/tests/e2e/app.test.mjs`): Node (`node`, its folder), the agents' headless browser (`chrome`), the new
 /// server (`binary`) and web client (`site`), all read only, contained with a private `/tmp` for their data and what a
