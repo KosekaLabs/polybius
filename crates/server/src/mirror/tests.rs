@@ -662,8 +662,8 @@ async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes(
     aim(&state, ada, &public).await;
     let admin = standing(&state, ada).await;
     let rewrite = vec![
-        AddressRewrite { from: format!("*@{host}"), to: GITHUB.into() },
-        AddressRewrite { from: "ada@*".into(), to: "github:ada".into() },
+        AddressRewrite { from: format!("*@{host}"), to: GITHUB.into(), party: None },
+        AddressRewrite { from: "ada@*".into(), to: "github:ada".into(), party: None },
     ];
     let form =
         EditMirror { on: Some(true), words: Some(vec!["garden".into()]), rewrites: Some(rewrite), ..EditMirror::default() };

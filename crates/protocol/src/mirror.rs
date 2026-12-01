@@ -41,8 +41,8 @@ pub const EXEMPT_FILE: &str = ".mirror-exempt";
 pub const GITHUB: &str = "github";
 
 /// An address rewrite's target meaning the address GitHub gives the person named after it (`github:ada`, by their
-/// username), else the fallback address with their username: for addresses Polybius does not know as theirs (one
-/// they used before, say).
+/// username: the one who had it when the rule was kept, through their renames, see `AddressRewrite::party`), else the
+/// fallback address with their username: for addresses Polybius does not know as theirs (one they used before, say).
 pub const GITHUB_OF: &str = "github:";
 
 /// The address an internal one becomes when its person has no GitHub account linked (or is no one known), unless a head
@@ -58,6 +58,11 @@ pub const DEFAULT_FALLBACK: &str = "{user}@users.noreply.invalid";
 pub struct AddressRewrite {
     pub from: String,
     pub to: String,
+    /// The party a `github:username` names, by their id: the one who had that username when the rule was kept. It
+    /// names them through their renames (shown by their username now), never whoever takes the one they gave up. None
+    /// for any other target, and for a username no one had then (it names whoever held it as each commit was made).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub party: Option<Id>,
 }
 
 /// A text replaced in what is published: wherever `from` is in a file's text or a commit's message, it becomes `to`.
