@@ -18,17 +18,34 @@ pub(crate) async fn wake(
     said: String,
     kind: &'static str,
 ) -> Result<&'static str, String> {
-    wake_kept(state, agent, asker, channel, thread, said, kind, None).await
+    wake_kept(state, agent, asker, None, channel, thread, said, kind, None).await
 }
 
-/// `wake`, for a notice no session could take at first (`kept`: its number, see `told::keep_undelivered`), or for a
-/// new one (none). A session that cannot start for a new one keeps it undelivered, given again later; for one given
+/// `wake`, following up `asker`'s request of the message `request` (a job or a watch set for it ended): the turn it
+/// begins acts for that request in what follows it up (see `agent_tools::for_request`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wake_for(
+    state: &AppState,
+    agent: &User,
+    asker: &User,
+    request: Option<Id>,
+    channel: &polybius_protocol::Channel,
+    thread: Option<Id>,
+    said: String,
+    kind: &'static str,
+) -> Result<&'static str, String> {
+    wake_kept(state, agent, asker, request, channel, thread, said, kind, None).await
+}
+
+/// `wake_for`, for a notice no session could take at first (`kept`: its number, see `told::keep_undelivered`), or for
+/// a new one (none). A session that cannot start for a new one keeps it undelivered, given again later; for one given
 /// again, how it went is said back (`told::retried`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wake_kept(
     state: &AppState,
     agent: &User,
     asker: &User,
+    request: Option<Id>,
     channel: &polybius_protocol::Channel,
     thread: Option<Id>,
     said: String,
@@ -36,16 +53,32 @@ pub(crate) async fn wake_kept(
     kept: Option<Id>,
 ) -> Result<&'static str, String> {
     let place = (channel.id, thread);
-    // (Never in a channel the agent no longer works in, taken out of it or archived: what was kept for it there is
-    // dropped, never given again.)
-    if let Err(problem) = super::working_in(state, agent.id, channel.id).await {
-        tracing::info!("{} is not told {kind} in channel {}: it no longer works there", agent.username, channel.id);
-        if let Some(id) = kept {
-            crate::told::retried(state, id, true).await;
+    match crate::work::membership(state, agent.id, channel.id).await {
+        crate::work::Membership::Member => {}
+        // (Never in a channel the agent no longer works in, taken out of it or archived: what was kept for it there is
+        // dropped, never given again.)
+        crate::work::Membership::Out => {
+            tracing::info!("{} is not told {kind} in channel {}: it no longer works there", agent.username, channel.id);
+            if let Some(id) = kept {
+                crate::told::retried(state, id, true).await;
+            }
+            return Err(crate::work::no_longer_in(channel));
         }
-        return Err(problem);
+        // (Nor while whether it works there cannot be told: kept, and given again.)
+        crate::work::Membership::Unknown => {
+            let problem = crate::work::not_known_in(channel.id);
+            tracing::info!("{} is not told {kind} in channel {} for now: {problem}", agent.username, channel.id);
+            match kept {
+                Some(id) => crate::told::retried(state, id, false).await,
+                None => {
+                    let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
+                    crate::told::keep_undelivered(state, agent, channel, kept, &said, &problem).await;
+                }
+            }
+            return Err(problem);
+        }
     }
-    if crate::work::message_session_as(place, agent.id, asker, channel, &said, kind).await {
+    if crate::work::message_session_as(place, agent.id, asker, request, channel, &said, kind).await {
         tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
         if let Some(id) = kept {
             crate::told::retried(state, id, true).await;
@@ -61,7 +94,7 @@ pub(crate) async fn wake_kept(
     tokio::spawn(async move {
         // (The agent's one session: what it starts lives past its turn.)
         let job = crate::jobs::Job::begin(&own, &channel, place, agent.id, asker.id);
-        let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, &said, kind, job, false);
+        let run = crate::work::resident_told(&own, &config, &agent, &channel, &asker, request, &said, kind, job, false);
         match (run.await, kept) {
             (Ok(()), Some(id)) => crate::told::retried(&own, id, true).await,
             (Ok(()), None) => {}
@@ -69,17 +102,20 @@ pub(crate) async fn wake_kept(
                 tracing::info!("{} could not be told {what} again: {problem}", agent.username);
                 crate::told::retried(&own, id, false).await;
             }
+            // (In a channel it no longer works in, taken out of it meanwhile: dropped.)
+            (Err(problem), None)
+                if crate::work::membership(&own, agent.id, channel.id).await == crate::work::Membership::Out =>
+            {
+                tracing::info!("{} was not told {what}: {problem}", agent.username);
+            }
             // (Stopped by someone: not to be given again.)
             (Err(problem), None) if problem.ends_with("stopped it") => {
                 tracing::info!("{} was not told {what}: {problem}", agent.username);
                 crate::work::note_for(&own, place, agent.id, asker.id, &said).await;
             }
-            // (Kept to be given again, but in a channel it no longer works in: taken out of it meanwhile.)
-            (Err(problem), None) if !crate::work::works_in(&own, agent.id, channel.id).await => {
-                tracing::info!("{} was not told {what}: {problem}", agent.username);
-            }
             (Err(problem), None) => {
-                crate::told::keep_undelivered(&own, &agent, asker.id, &channel, thread, kind, &said, &problem).await;
+                let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
+                crate::told::keep_undelivered(&own, &agent, &channel, kept, &said, &problem).await;
             }
         }
     });

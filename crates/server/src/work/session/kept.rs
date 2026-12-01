@@ -20,8 +20,25 @@ use crate::{db::Db, jobs::Place};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) enum KeptAsk {
     Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: Id },
-    Note { place: Place },
+    /// Polybius's own word: a scheduled wake-up for the head who set it (`head`), a follow-up of someone's work
+    /// (`follows`), or a plain note (neither). Fields with defaults, left out when empty, so a record reads both ways: a
+    /// version that knows them not reads a plain note, as it wrote one, and one written by it reads as a plain note here.
+    Note {
+        place: Place,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows: Option<KeptFollowUp>,
+    },
     LastCall,
+}
+
+/// Whose work a note kept follows up (see `KeptAsk::Note`): their request of the message `request`, when known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::work) struct KeptFollowUp {
+    pub asker: Id,
+    #[serde(default)]
+    pub request: Option<Id>,
 }
 
 /// One of its copies (see `super::super::Copy`).
@@ -233,7 +250,7 @@ pub(in crate::work) mod tests {
             home: (7, None),
             asks: vec![
                 KeptAsk::Request { message: 12, anchor: None, place: (5, Some(6)), asker: now },
-                KeptAsk::Note { place: (7, None) },
+                KeptAsk::Note { place: (7, None), head: None, follows: None },
             ],
             taken: 1,
             task_pending: 1,
@@ -266,6 +283,32 @@ pub(in crate::work) mod tests {
             under_way_in: vec![(5, Some(6))],
             subagents: Value::Array(Vec::new()),
         }
+    }
+
+    /// A wake-up and a follow-up are kept as notes with what they were for: read back as they were, and read as plain
+    /// notes by a version that knows nothing of it (as a plain note is written as it always was).
+    #[test]
+    fn a_wake_up_and_a_follow_up_are_kept_with_whom_they_are_for_and_read_both_ways() {
+        let asks = vec![
+            KeptAsk::Note { place: (7, None), head: None, follows: None },
+            KeptAsk::Note { place: (7, None), head: Some(1), follows: None },
+            KeptAsk::Note { place: (5, Some(6)), head: None, follows: Some(KeptFollowUp { asker: 2, request: Some(12) }) },
+        ];
+        let written = serde_json::to_value(&asks).unwrap();
+        assert_eq!(written[0], serde_json::json!({ "Note": { "place": [7, null] } }), "a plain note as before");
+        assert_eq!(serde_json::from_value::<Vec<KeptAsk>>(written.clone()).unwrap(), asks);
+        // As a version before them reads them: plain notes, in their places.
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum Before {
+            Note { place: Place },
+        }
+        let before: Vec<Before> = serde_json::from_value(written).unwrap();
+        assert_eq!(before, [Before::Note { place: (7, None) }, Before::Note { place: (7, None) }, Before::Note { place: (5, Some(6)) }]);
+        // A plain note written before them reads as one; a follow-up with no request, with none.
+        let old: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, null] } })).unwrap();
+        assert_eq!(old, KeptAsk::Note { place: (7, None), head: None, follows: None });
+        let unknown: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, 8], "follows": { "asker": 2 } } })).unwrap();
+        assert_eq!(unknown, KeptAsk::Note { place: (7, Some(8)), head: None, follows: Some(KeptFollowUp { asker: 2, request: None }) });
     }
 
     #[tokio::test]

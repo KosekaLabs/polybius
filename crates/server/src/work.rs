@@ -59,10 +59,13 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub(crate) use session::{WAKE_UP, adopt_all, no_longer_in, reviews_kept, sweep_keepers, taken_back, waking_for, works_in};
+pub(crate) use session::{
+    Membership, OpenAsk, Queued, WAKE_UP, adopt_all, membership, no_longer_in, not_known_in, open_for, reviews_kept, sweep_keepers,
+    taken_back, waking_for, works_in,
+};
 pub use session::{resident_told, resident_work};
 #[cfg(test)]
-pub(crate) use session::tests::OpenWakeUp;
+pub(crate) use session::tests::OpenAsks;
 
 /// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
@@ -91,11 +94,19 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
     }
 }
 
-/// Sends Polybius's own word for `asker` in `channel`'s place `at` into the agent's live session, waking it if idle (see
-/// `session::message_for`), logged as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`;
-/// `note` otherwise). Answers whether it went in.
-pub async fn message_session_as(at: crate::jobs::Place, agent: Id, asker: &User, channel: &Channel, text: &str, kind: &str) -> bool {
-    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, text, kind).await
+/// Sends Polybius's own word for `asker` (following up their request of the message `request`, if any) in `channel`'s
+/// place `at` into the agent's live session, waking it if idle (see `session::message_for`), logged as `kind` (`job` or
+/// `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether it went in.
+pub async fn message_session_as(
+    at: crate::jobs::Place,
+    agent: Id,
+    asker: &User,
+    request: Option<Id>,
+    channel: &Channel,
+    text: &str,
+    kind: &str,
+) -> bool {
+    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
@@ -1671,23 +1682,30 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
     }
 }
 
-/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`, as `leave_channel` does
-/// for a channel archived: what was asked of it there and not answered yet is forgotten, its pieces of work under way
-/// there are stopped (its other requests going on), and its session lets go of its copy of the channel, what it holds
+/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`: what was asked of it there
+/// and not answered yet is forgotten, its pieces of work under way there end quietly, nothing said in the channel (its
+/// session, its other requests and its background work going on, see `Task::leave`), and its session lets go of its
+/// copy of the channel, what it holds
 /// there coming in first, onto a branch of its own (it is no longer a member: nothing of it lands on the main branch
 /// any more, see `REMOVED`). Its own jobs and watches set there end too (see `agent_jobs::stop_in`). Then its container is
 /// made anew once it is idle (see `membership_changed`). Waits until its work there has ended, `within` at most. Its
 /// tools refuse the channel from the moment its membership's row is gone. Added back before this runs, it changes
 /// nothing; added back while its session lets go, its copy stays (see `Task::let_go`).
 pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
-    if session::works_in(state, agent, channel_id).await {
+    // (Its membership's row was just removed: unless it is known to be back, its work there stops. Its session keeps its
+    // copy until it can tell, see `Task::let_go`.)
+    if session::membership(state, agent, channel_id).await == session::Membership::Member {
         tracing::info!("Agent {agent} works in channel {channel_id} again: nothing of its work there stops");
         membership_changed(state, agent).await;
         return;
     }
     crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
     crate::jobs::stop_agent_in(agent, channel_id, who);
-    crate::agent_jobs::stop_in(agent, channel_id, who);
+    let named = match crate::chat::channel_by_id(&state.db, channel_id).await {
+        Ok(Some(channel)) => crate::agent_tools::named_place(&channel),
+        _ => format!("channel {channel_id}"),
+    };
+    crate::agent_jobs::stop_in(agent, channel_id, &named, who);
     let ended = async {
         session::let_go_of(agent, channel_id).await;
         while crate::jobs::agent_under_way_in(agent, channel_id) {
@@ -1840,7 +1858,8 @@ async fn set_up_with(
     };
     // Its workspace tools, each call for a request of its (see `agent_tools`), and where it answers through them.
     let folders = view.folders(&state.layout);
-    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
+    let caller =
+        crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()), request: None };
     // (With those that read the server, when an admin lets it at all, whoever started it: see `server_read`.)
     let reads_server = crate::server_read::offered(state, me).await;
     let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))
@@ -2711,7 +2730,7 @@ pub(crate) mod tests {
     }
 
     /// A workspace to land the agent's work in: its admin (1, Ada), a member (2, Bo) and the agent (3, Claude).
-    async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
+    pub(super) async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
         let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -2731,7 +2750,7 @@ pub(crate) mod tests {
     }
 
     /// A channel (with its admin in it) whose repository holds `files` on dev, a working tree of it, and the commit.
-    async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
+    pub(super) async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
         let id = {
             let conn = state.db.conn().await;
             conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
@@ -4920,6 +4939,7 @@ pub(crate) mod tests {
             agent: me,
             folders: crate::agent_tools::Folders::default(),
             place: None,
+            request: None,
         };
         let calls = crate::agent_tools::Calls::default();
         let ask = |arguments: Value| {
@@ -5227,11 +5247,13 @@ pub(crate) mod tests {
     async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
         let (busy, other): (Id, Id) = (9101, 9104);
+        // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
+        let _bare = (Queued::bare(busy), Queued::bare(other));
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(busy, crate::jobs::Context::new((9101, None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
-        resident::send(busy, "go on in the background").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), busy, "go on in the background").await.unwrap();
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let waiting = {
             let told = told.clone();
@@ -5247,7 +5269,7 @@ pub(crate) mod tests {
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
         resident::spawn_with(other, crate::jobs::Context::new((9104, None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
-        resident::send(other, "hello").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
                 assert_eq!(text, "Done.");
@@ -5293,6 +5315,8 @@ pub(crate) mod tests {
         let _one = one_restart_at_a_time().await;
         // One session holds a background task until its next message; the other never reads what it is sent.
         let (held, deaf): (Id, Id) = (9102, 9103);
+        // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
+        let _bare = (Queued::bare(held), Queued::bare(deaf));
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
@@ -5301,8 +5325,8 @@ pub(crate) mod tests {
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
         resident::spawn_with(deaf, crate::jobs::Context::new((9103, None), 7, None), never_reads, sender, QUICK).unwrap();
-        resident::send(held, "hold it").await.unwrap();
-        resident::send(deaf, "hello").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), held, "hold it").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), deaf, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut held_events).await {
                 assert_eq!(text, "Started it.");

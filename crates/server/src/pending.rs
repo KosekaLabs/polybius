@@ -56,34 +56,43 @@ pub async fn accept(db: &Db, message: Id, place: Place, asker: Id, agent: Id) {
     }
 }
 
-/// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped).
+/// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped). Each is kept a day more as
+/// answered, with its place and asker, through restarts (see `answered_lately`).
 pub async fn answered(db: &Db, agent: Id, messages: &[Id]) {
-    // (Kept a day in memory, with their places and askers: see `answered_lately`.)
     let now = crate::db::now();
-    let kept: Vec<Pending> = of_agent(db, agent).await.into_iter().filter(|p| messages.contains(&p.message)).collect();
-    {
-        let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lately = all.entry(agent).or_default();
-        lately.retain(|(p, at)| now - *at < ANSWERED_FOR && !messages.contains(&p.message));
-        lately.extend(kept.into_iter().map(|p| (p, now)));
-    }
     let conn = db.conn().await;
     for message in messages {
+        let kept = conn
+            .execute(
+                "INSERT OR REPLACE INTO agent_answered (message_id, agent_id, channel_id, thread_root, asked_by, created_at,
+                 answered_at)
+                 SELECT message_id, agent_id, channel_id, thread_root, asked_by, created_at, ?3 FROM agent_pending
+                 WHERE message_id = ?1 AND agent_id = ?2",
+                (*message, agent, now),
+            )
+            .await;
+        if let Err(e) = kept {
+            tracing::error!("Could not keep the request of message {message} to the agent as answered: {e}");
+        }
         let forgotten =
             conn.execute("DELETE FROM agent_pending WHERE message_id = ?1 AND agent_id = ?2", (*message, agent)).await;
         if let Err(e) = forgotten {
             tracing::error!("Could not forget the request of message {message} to the agent: {e}");
         }
     }
+    if let Err(e) = conn.execute("DELETE FROM agent_answered WHERE answered_at < ?1", [now - ANSWERED_FOR]).await {
+        tracing::warn!("Could not forget the requests answered more than a day ago: {e}");
+    }
 }
 
 /// Forgets every request kept in a channel's places: the channel is archived or deleted, so none runs again there, and
 /// none answered there lately may be named by a call any more (see `answered_lately`).
 pub async fn forget_channel(db: &Db, channel_id: Id) {
-    forget_answered(|p| p.place.0 == channel_id);
     let conn = db.conn().await;
-    if let Err(e) = conn.execute("DELETE FROM agent_pending WHERE channel_id = ?1", [channel_id]).await {
-        tracing::error!("Could not forget the requests to the agent in channel {channel_id}: {e}");
+    for table in ["agent_pending", "agent_answered"] {
+        if let Err(e) = conn.execute(&format!("DELETE FROM {table} WHERE channel_id = ?1"), [channel_id]).await {
+            tracing::error!("Could not forget the requests to the agent in channel {channel_id}: {e}");
+        }
     }
 }
 
@@ -91,20 +100,12 @@ pub async fn forget_channel(db: &Db, channel_id: Id) {
 /// answered lately (no call of its may name one any more, see `answered_lately`); what was asked of the others there
 /// stays.
 pub async fn forget_channel_of(db: &Db, agent: Id, channel_id: Id) {
-    forget_answered(|p| p.agent == agent && p.place.0 == channel_id);
     let conn = db.conn().await;
-    let forgotten =
-        conn.execute("DELETE FROM agent_pending WHERE channel_id = ?1 AND agent_id = ?2", (channel_id, agent)).await;
-    if let Err(e) = forgotten {
-        tracing::error!("Could not forget the requests to agent {agent} in channel {channel_id}: {e}");
-    }
-}
-
-/// Forgets the requests answered lately (see `answered_lately`) that `which` picks.
-fn forget_answered(which: impl Fn(&Pending) -> bool) {
-    let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for lately in all.values_mut() {
-        lately.retain(|(p, _)| !which(p));
+    for table in ["agent_pending", "agent_answered"] {
+        let sql = format!("DELETE FROM {table} WHERE channel_id = ?1 AND agent_id = ?2");
+        if let Err(e) = conn.execute(&sql, (channel_id, agent)).await {
+            tracing::error!("Could not forget the requests to agent {agent} in channel {channel_id}: {e}");
+        }
     }
 }
 
@@ -134,33 +135,57 @@ pub async fn of_agent(db: &Db, agent: Id) -> Vec<Pending> {
     read_rows(rows).await
 }
 
-/// The requests the agent `agent` was asked and answered in the last day (none forgotten by a restart: kept in memory
-/// since the server started), each with its place and asker, and when it was answered: a call may still be `for` one
-/// (see `agent_tools::serve`).
-pub fn answered_lately(agent: Id) -> Vec<(Pending, i64)> {
-    let since = crate::db::now() - ANSWERED_FOR;
-    let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let kept = all.entry(agent).or_default();
-    kept.retain(|(_, at)| *at >= since);
-    kept.clone()
+/// The requests the agent `agent` was asked and answered in the last day (kept in the database, so a restart forgets
+/// none), each with its place and asker, and when it was answered: a call may still be `for` one (see
+/// `agent_tools::for_request`).
+pub async fn answered_lately(db: &Db, agent: Id) -> Vec<(Pending, i64)> {
+    let conn = db.conn().await;
+    let rows = conn
+        .query(
+            "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id, answered_at FROM agent_answered
+             WHERE agent_id = ?1 AND answered_at >= ?2 ORDER BY answered_at, message_id",
+            (agent, crate::db::now() - ANSWERED_FOR),
+        )
+        .await;
+    let mut found = Vec::new();
+    let Ok(mut rows) = rows.inspect_err(|e| tracing::error!("Could not read the requests the agent answered: {e}")) else {
+        return found;
+    };
+    while let Ok(Some(row)) = rows.next().await {
+        let read = || -> Result<(Pending, i64), turso::Error> {
+            let thread: Id = row.get(2)?;
+            let pending = Pending {
+                message: row.get(0)?,
+                place: (row.get(1)?, (thread != 0).then_some(thread)),
+                asker: row.get(3)?,
+                agent: row.get(5)?,
+                at: row.get(4)?,
+            };
+            Ok((pending, row.get(6)?))
+        };
+        match read() {
+            Ok(answered) => found.push(answered),
+            Err(e) => tracing::error!("A request the agent answered could not be read: {e}"),
+        }
+    }
+    found
 }
 
 /// Makes the agent `agent`'s request of message `message`, answered, as if answered `by` milliseconds earlier (a test's
 /// request answered hours ago).
 #[cfg(test)]
-pub fn backdate(agent: Id, message: Id, by: i64) {
-    let mut all = ANSWERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (_, at) in all.entry(agent).or_default().iter_mut().filter(|(p, _)| p.message == message) {
-        *at -= by;
-    }
+pub async fn backdate(db: &Db, agent: Id, message: Id, by: i64) {
+    let conn = db.conn().await;
+    conn.execute(
+        "UPDATE agent_answered SET answered_at = answered_at - ?3 WHERE message_id = ?1 AND agent_id = ?2",
+        (message, agent, by),
+    )
+    .await
+    .unwrap();
 }
 
 /// How long an answered request may still be named by a call (`for`): a day.
 const ANSWERED_FOR: i64 = 24 * 3_600_000;
-
-/// The requests answered lately, by agent, each with when (see `answered_lately`).
-type Answered = std::collections::HashMap<Id, Vec<(Pending, i64)>>;
-static ANSWERED: std::sync::LazyLock<std::sync::Mutex<Answered>> = std::sync::LazyLock::new(Default::default);
 
 /// The requests in `rows` (as `all` and `of_agent` select them).
 async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {

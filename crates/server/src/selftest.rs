@@ -294,7 +294,7 @@ impl Test {
         let asked = Instant::now();
         events.until("the ping to keep it warm", |h| *h == Happening::Warm).await?;
         check(asked.elapsed() >= Duration::from_millis(250), || "it was pinged before its time".into())?;
-        resident::warm(seat.agent, "A note from Polybius: this only keeps your context warm.")
+        resident::warm(stand_in(seat)?, seat.agent, "A note from Polybius: this only keeps your context warm.")
             .await
             .map_err(|e| format!("the ping was refused ({e})"))?;
         events.until("the ping's turn", |h| *h == Happening::Turn).await?;
@@ -385,7 +385,17 @@ fn asked(seat: Seat) -> Context {
 }
 
 async fn send(seat: Seat, text: &str) -> Result<(), String> {
-    resident::send(seat.agent, text).await.map_err(|e| format!("\"{text}\" could not be sent ({e})"))
+    resident::send(stand_in(seat)?, seat.agent, text).await.map_err(|e| format!("\"{text}\" could not be sent ({e})"))
+}
+
+/// Leave to write into a step's stand-in session, which no session's task follows (see `work::session::Queued`).
+fn stand_in(seat: Seat) -> Result<crate::work::Queued, String> {
+    crate::work::Queued::stand_in(seat.agent).ok_or_else(|| format!("agent {} is not one of the self-test's", seat.agent))
+}
+
+/// Whether `agent` is one of the self-test's stand-ins (see `PLACES`).
+pub(crate) fn stands_in(agent: Id) -> bool {
+    PLACES.contains(&agent)
 }
 
 #[cfg(test)]
