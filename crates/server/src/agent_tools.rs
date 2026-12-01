@@ -655,10 +655,31 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         }
     };
     let answer = if GIVEN_UP_WITH_THEIR_CALL.contains(&tool.as_str()) {
-        // (The caller writes nothing more: its connection's end is the call given up, and the work is dropped.)
+        // (The caller writes nothing more: its going away is the call given up, and the work is dropped. The end of
+        // what it writes alone is not: a caller may shut its writing and still wait for the answer. It is gone when
+        // the connection hangs up altogether (the socket says so as it closes), or fails.)
         let given_up = async {
             let mut byte = [0; 1];
-            while reader.read(&mut byte).await.is_ok_and(|n| n > 0) {}
+            loop {
+                match reader.read(&mut byte).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+            // (Its readiness tells the hanging up only as an edge, among others already seen: the socket is asked
+            // plainly instead, a few times a second, whether the caller hung up (or the connection failed).)
+            let socket = std::os::fd::AsRawFd::as_raw_fd(writer.as_ref());
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let mut asked = libc::pollfd { fd: socket, events: 0, revents: 0 };
+                // SAFETY: `poll` reads and writes only `asked`, one `pollfd` that outlives the call, and waits not
+                // at all (a timeout of 0); `socket` stays open as long as `writer`, borrowed by this future.
+                let polled = unsafe { libc::poll(&raw mut asked, 1, 0) };
+                if polled < 0 || asked.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return;
+                }
+            }
         };
         tokio::select! {
             answer = work => answer,
@@ -2312,9 +2333,8 @@ fn workspace_listing() -> Value {
                 sender corrects theirs). Or any audio or video file (MP3, M4A, \
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
                 shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). \
-                Hearing takes the processor half a minute to a minute per minute of sound (the busier the server, the \
-                longer), so a call answers within three minutes with what was heard by then (about two minutes of sound \
-                when the model hears at real time, four and a half at twice that): a longer file \
+                A call answers within three minutes with what was heard by then (how much sound that is depends on \
+                the server: its processor, and how busy it is): a longer file \
                 (or a long stretch, an hour at most) takes several calls, its answer's `next` saying so and where to go \
                 on from (`from` \"12:34.56\", no word lost or repeated); `from` and `to` choose any stretch. Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \

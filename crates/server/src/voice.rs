@@ -305,11 +305,11 @@ mod tests {
         let _stand_in = crate::transcribe::StandIn::run(&state, heard, 30, "*slow*").await;
         let worker = crate::transcribe::StandIn::pid().unwrap();
         // An agent's call to the model, given up while the model is at it: its work stops.
-        let path = std::path::Path::new("/nowhere/slow.mp3");
-        let cut = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            crate::transcribe::transcript_of_part(&state, path, 0.0, Some(60.0)),
-        )
+        let file = std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap());
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let held = crate::transcribe::hold(&state, crate::transcribe::deadline()).await?;
+            crate::transcribe::heard_of_part(held, &file, "slow.mp3", 0.0, Some(60.0), &[]).await
+        })
         .await;
         assert!(cut.is_err());
         assert!(crate::transcribe::StandIn::ended(worker).await);
