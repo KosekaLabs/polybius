@@ -1,8 +1,9 @@
 //! The agent at work in the workspace. It lives in the workspace: asked in a channel or in a direct conversation, the
 //! agent (Claude Code on the server) starts there, with the whole picture: the workspace's own instructions
-//! (`AGENTS.md` at its root, read before anything else), every channel's repository with its history (read only), and
-//! its own copy of every channel's repository (`copies/<agent>` in the channel's folder, on the main branch), where it
-//! reads and changes files, runs commands, builds and tests. What it commits then comes into the channels'
+//! (`AGENTS.md` at its root, read before anything else), and for each channel it is a member of the channel's
+//! repository with its history (read only) and its own copy of it (`copies/<agent>@<place>` in the channel's folder,
+//! named after the place its session's process began in, on the main branch), where it reads and changes files, runs
+//! commands, builds and tests. What it commits then comes into the channels'
 //! repositories (onto their main branch, merged if that moved meanwhile, else onto a branch of their own), told in each
 //! channel like any push, and its answer is posted where it was asked. Only commits for someone who asked for the work
 //! and may change the channel, authored by them or by the agent, come in so; any other waits on a branch of its own
@@ -1236,9 +1237,9 @@ pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 
 /// The container's command: the agent's harness inside bubblewrap (what `harness` adds: its program, its folder and its
 /// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
-/// (see `view`): the copies of channels the asker may not change read only, its place's own inbox and sessions, a
-/// resident session's own copies. With its workspace tools, it reaches the
-/// workspace's people; `gpu` gives it the graphics cards (see `agent_access::gpu_args`), when the admin lets it.
+/// (see `view`): its own copy of each channel it is a member of, with the channel's repository and data folder, and
+/// the agent's one inbox and session. With its workspace tools, it reaches the workspace's people; `gpu` gives it the
+/// graphics cards (see `agent_access::gpu_args`), when the admin lets it.
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1645,11 +1646,10 @@ async fn set_up_with(
     // opens them again there (see `keeper`).
     let thread_root = job.place().1;
     let sockets = state.layout.session_sockets(job.seat().agent);
-    // What its container shows (see `view`): its copies; the server folders the admin lets it reach (see
-    // `agent_access`), Polybius's own backups (its database and keys) hidden even inside them; the archived channels
-    // the admin lets it read for this request, their repositories alone (never a copy); each channel's data folder,
-    // written to for those who may change it, read only for its other people (see `channel_data`); and this place's
-    // own sessions, no other place's (a conversation never reads another's).
+    // What its container shows (see `view`): its copies of the channels it is a member of; the server folders the
+    // admin lets it reach (see `agent_access`), Polybius's own backups (its database and keys) hidden even inside them;
+    // the archived channels the admins let it read, their repositories alone (never a copy); the data folder of each
+    // channel it is a member of (see `channel_data`); and the agent's one session.
     let channels = crate::chat::all_channels(&state.db).await.unwrap_or_default();
     let folders = crate::agent_access::folders(state, me.id).await;
     let mounts = crate::agent_access::mounts(&state.layout, &me.username, &channels, &folders);
