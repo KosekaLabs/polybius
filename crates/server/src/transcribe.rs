@@ -10,7 +10,10 @@
 //!   their senders can write one.
 //! - **A recording** is decoded (WebM or Ogg with Opus: a computer's or an Android phone's; MP4 with AAC: an iPhone's;
 //!   WAV), made mono at 16 kHz, its loudness levelled (`level`), cut where the model hears no speech into pieces of
-//!   25 seconds at most, and each piece transcribed.
+//!   25 seconds at most, and each piece transcribed, word by word with their times.
+//! - **Timed blocks** (`blocks`): a transcript is written as its speech and its pauses with their times, a line each,
+//!   for voice messages, files and the agents' `transcribe` alike; a recording heard as one block, with no pause, is
+//!   written as its text alone.
 //! - **Agents' files:** an agent transcribes any audio or video file it is given or keeps (`agent_tools::voice`), a part
 //!   of a few minutes at a time (`transcript_of_part`: only that part decoded into memory), and Polybius keeps nothing
 //!   of it.
@@ -24,11 +27,14 @@ use std::{
 use axum::{Json, extract::State};
 use polybius_protocol::{Standing, Transcription, access::Act};
 
+mod blocks;
 mod kernel;
 mod level;
 pub mod live;
 mod redux;
 mod worker;
+pub use blocks::{clock, plain};
+pub use redux::{Said as Heard, Word};
 pub use worker::worker;
 
 use crate::{
@@ -177,17 +183,28 @@ fn download_soon(models: PathBuf) {
     });
 }
 
-/// The transcript of the recording at `path`, by the model (waiting for it, if it is loading or the busy file keeps it
-/// off). Empty when it hears no speech.
-pub async fn transcript(state: &AppState, path: &Path) -> Result<String, String> {
+/// What the recording at `path` says, by the model (waiting for it, if it is loading or the busy file keeps it off):
+/// no word when it hears no speech.
+pub async fn transcript(state: &AppState, path: &Path) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into())).map(|h| h.text)
+    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
 }
 
-/// A recording's transcript.
-#[derive(Debug)]
-pub struct Heard {
-    pub text: String,
+/// What a recording says, as a voice message keeps it: its blocks of speech and pauses with their times, a line each,
+/// or its text alone when it is one block (see `blocks`).
+pub fn written(heard: &Heard) -> String {
+    blocks::written(&blocks::blocks(&heard.words), 0.0)
+}
+
+/// Words heard, as blocks with their times, a line each, even one alone (an agent's `transcribe` of a file).
+pub fn lines(words: &[Word]) -> String {
+    blocks::lines(&blocks::blocks(words), 0.0)
+}
+
+/// Where to cut what was heard of a part of a file ending at `until` seconds, so the next part starts at a whole
+/// sentence (see `blocks::cut`): how many words to keep, and where the next part starts.
+pub fn cut_at_sentence(words: &[Word], until: f64) -> (usize, f64) {
+    blocks::cut(words, until, 60.0)
 }
 
 /// The transcript of the part of the recording (or video) at `path` from `from` seconds to `to` (its end if none), by
@@ -658,7 +675,12 @@ mod tests {
         let engine = Engine::load(&dir).unwrap();
         let mut audio = decode(&dir.join("sample.wav"), 0.0, None).unwrap();
         level::level(&mut audio);
-        let text = engine.transcribe(&audio).unwrap();
+        let heard = engine.transcribe(&audio).unwrap();
+        let text = heard.text();
+        // Each word in its place: in order, within the recording, none longer than a few seconds.
+        let length = audio.len() as f64 / 16_000.0;
+        assert!(heard.words.windows(2).all(|w| w[0].from <= w[1].from), "{:?}", heard.words);
+        assert!(heard.words.iter().all(|w| w.from >= 0.0 && w.to <= length + 0.2 && w.to - w.from < 5.0), "{:?}", heard.words);
         let expected = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
         // (Word for word; models differ in their commas.)
         let words = |text: &str| -> Vec<String> {
