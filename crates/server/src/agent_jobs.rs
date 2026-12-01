@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::{Id, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -645,20 +645,12 @@ async fn finish(key: (Id, i64), ending: Ending) {
 }
 
 /// Tells the agent's session where a job or watch was set (`standing`) something of it, naming the request it was set
-/// for: waking it (or starting one there) if `wake` and the agent still works there (see `work::works_in`), the turn
+/// for while that request is still followed up (see `as_told`): waking it (or starting one there) if `wake` and the agent still works there (see `work::works_in`), the turn
 /// it begins following that request up; kept to be given again if whether it works there cannot be told; else into its
 /// turn under way or with its next input, which never wakes it.
 async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'static str, wake: bool) {
-    let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
-    let (Some(agent), Some(asker)) = (user(standing.agent).await, user(standing.asker).await) else { return };
-    let text = match standing.request {
-        Some(request) => format!(
-            "{text}\nIt was set for @{}'s request of message {request}: what follows it up (`log`, `task`, `remember`, \
-             `forget`, `job`, `watch`) names it with `for` ({request}).",
-            asker.username
-        ),
-        None => text,
-    };
+    let Some((agent, asker, request, text)) = as_told(state, standing, text).await else { return };
+    let standing = &Standing { asker: asker.id, request, ..standing.clone() };
     // (Whether the agent still works there is read once, as it is woken: kept to be given again when that cannot be
     // told, it is not given some other way meanwhile, or it would hear it twice.)
     let channel = crate::chat::channel_by_id(&state.db, standing.place.0).await.ok().flatten();
@@ -675,6 +667,31 @@ async fn tell(state: &AppState, standing: &Standing, text: String, kind: &'stati
         }
     }
     crate::work::note_for(state, standing.place, agent.id, asker.id, &text).await;
+}
+
+/// How a job's or a watch's end (`standing`'s, saying `text`) is told: the agent, for whom (the asker, or the agent itself),
+/// following up which request, and in which words. A follow-up lasts as long as the request it was set for: while it is
+/// open or was answered in the last day (see `pending::followed_up`), the end follows it up, for its asker; past that,
+/// it is a plain notice, the agent's own, which follows no one's request up (a job set again on each follow-up would
+/// otherwise keep its asker's name going for ever). None when the agent or the asker is gone.
+async fn as_told(state: &AppState, standing: &Standing, text: String) -> Option<(User, User, Option<Id>, String)> {
+    let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.ok().flatten();
+    let (agent, asker) = (user(standing.agent).await?, user(standing.asker).await?);
+    let Some(request) = standing.request else { return Some((agent, asker, None, text)) };
+    if crate::pending::followed_up(&state.db, agent.id, request).await {
+        let text = format!(
+            "{text}\nIt was set for @{}'s request of message {request}: what follows it up (`log`, `task`, `remember`, \
+             `forget`, `job`, `watch`) names it with `for` ({request}).",
+            asker.username
+        );
+        return Some((agent, asker, Some(request), text));
+    }
+    let text = format!(
+        "{text}\nIt was set for @{}'s request of message {request}, which is no longer open nor answered in the last day: \
+         its end follows no one's request up, and what you do of it is on your own account.",
+        asker.username
+    );
+    Some((agent.clone(), agent, None, text))
 }
 
 /// `watch`: waits for a path the container shows to appear, change, disappear or contain a text (see the module's
@@ -1090,6 +1107,77 @@ pub fn start(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_jobs_end_follows_its_request_up_only_while_that_request_is_followed_up() {
+        let data = std::env::temp_dir().join(format!("polybius-jobs-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                 VALUES ('ada', 'Ada', 'head', 0, 0), ('kit', 'Kit', 'agent', 1, 0);
+                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);",
+            )
+            .await
+            .unwrap();
+        let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
+        let (ada, kit) = (user(1).await, user(2).await);
+        assert_eq!((ada.username.as_str(), kit.username.as_str()), ("ada", "kit"));
+        let place = (1, Some(40));
+        let standing = |request| Standing {
+            id: 1,
+            agent: kit.id,
+            place,
+            asker: ada.id,
+            request,
+            spec: Spec::Watch(WatchSpec {
+                path: PathBuf::from("/x/out.json"),
+                host: PathBuf::from("/srv/out.json"),
+                root: PathBuf::from("/srv"),
+                until: Until::Appears,
+                text: None,
+                note: None,
+                baseline: None,
+            }),
+            started_at: 0,
+            ends_at: 0,
+            ended_at: None,
+            outcome: None,
+        };
+        let told = async |request| as_told(&state, &standing(request), "It ended.".into()).await.unwrap();
+
+        // Set for no request: told for its asker, as it was.
+        let (_, asker, request, text) = told(None).await;
+        assert_eq!((asker.id, request, text.as_str()), (ada.id, None, "It ended."));
+        // Set for a request still open: it follows it up, for its asker.
+        crate::pending::accept(&state.db, 41, place, ada.id, kit.id).await;
+        let (agent, asker, request, text) = told(Some(41)).await;
+        assert_eq!((agent.id, asker.id, request), (kit.id, ada.id, Some(41)));
+        assert!(text.contains("names it with `for` (41)"), "{text}");
+        // Answered within the day: still.
+        crate::pending::answered(&state.db, kit.id, &[41]).await;
+        assert!(crate::pending::followed_up(&state.db, kit.id, 41).await);
+        let (_, asker, request, _) = told(Some(41)).await;
+        assert_eq!((asker.id, request), (ada.id, Some(41)));
+        // Answered more than a day ago: a plain notice, the agent's own (`told_ask` makes it a note), its request named
+        // only as what it was set for.
+        crate::pending::backdate(&state.db, kit.id, 41, 25 * 3_600_000).await;
+        assert!(!crate::pending::followed_up(&state.db, kit.id, 41).await);
+        let (agent, asker, request, text) = told(Some(41)).await;
+        assert_eq!((agent.id, asker.id, request), (kit.id, kit.id, None));
+        assert!(text.contains("no longer open nor answered in the last day"), "{text}");
+        assert!(!text.contains("names it with `for`"), "{text}");
+        // A request never kept (forgotten with its channel): the same.
+        assert!(!crate::pending::followed_up(&state.db, kit.id, 99).await);
+        assert_eq!(told(Some(99)).await.2, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn a_job_that_builds_shows_building() {
