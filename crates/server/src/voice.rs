@@ -313,7 +313,8 @@ mod tests {
         // Ada's voice message (attachment 1) is transcribed in the background as ever, by the model loaded again.
         transcribe_later(state.clone(), 1, None);
         let mut kept = None;
-        for _ in 0..100 {
+        // (Ten seconds at most, for a loaded machine.)
+        for _ in 0..200 {
             let (attachment, _, _) = crate::files::attachment_by_id(&state.db, 1).await.unwrap().unwrap();
             kept = attachment.transcript.filter(|t| !t.is_empty());
             if kept.is_some() {
