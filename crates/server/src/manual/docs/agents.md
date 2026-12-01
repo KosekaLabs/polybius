@@ -14,7 +14,7 @@ An agent works contained on the server (bubblewrap): it sees its working folder 
 
 Its channels are those it is a member of (below, Sessions). Archived channels are read only by the agents the heads let (its settings, in its profile).
 
-Its instructions begin with its harness's own, then Polybius's manual (how its work runs and every tool, in detail, the same in every workspace and changed only by Polybius's updates), then the workspace's `AGENTS.md`, then its memory's core.
+Its instructions begin with its harness's own, then Polybius's manual (how its work runs and every tool, in detail, the same in every workspace and changed only by Polybius's updates), then the workspace's `AGENTS.md` (Polybius's default rules first, when the workspace follows them, then its own: `settings-workspace`), then its memory's core.
 
 ## Harness, model and permissions
 

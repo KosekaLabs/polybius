@@ -1125,13 +1125,20 @@ pub struct EditSpace {
 }
 
 /// The workspace's instructions for agents (`AGENTS.md`), as its heads edit them in its settings (`GET` and `PUT
-/// /api/space/instructions`): the text (empty: no file), and, when saved, the text the editing began from (`base`), so
-/// a change made meanwhile (an agent's proposal approved) is merged with it rather than lost.
+/// /api/space/instructions`): the workspace's own part (`content`; empty: none, or no file), and, when saved, the own
+/// part the editing began from (`base`), so a change made meanwhile (an agent's proposal approved) is merged with it
+/// rather than lost. The file may follow Polybius's default rules (`follows_default`): they come first in it, kept
+/// current by Polybius's updates, then the own part. Read, `default` is the default's text as this version ships it
+/// (shown, never changed); saved, `follows_default` chooses whether the file follows it (none: as it does now).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instructions {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows_default: Option<bool>,
 }
 
 /// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for

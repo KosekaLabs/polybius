@@ -761,7 +761,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
     let (outcome, applied) = if allow {
         let layout = state.layout.clone();
         let written =
-            tokio::task::spawn_blocking(move || crate::instructions::apply(&layout, base.as_deref(), &content, now())).await;
+            tokio::task::spawn_blocking(move || crate::instructions::apply(&layout, base.as_deref(), &content, None, now())).await;
         match written {
             Ok(Ok(applied)) => ("allowed", Some(applied)),
             Ok(Err(Unwritten::Changed)) => ("outdated", None),

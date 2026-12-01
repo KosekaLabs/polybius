@@ -1,19 +1,105 @@
-//! Rules of behaviour for agents are each workspace's own, in its `AGENTS.md` (the workspace's instructions, which its
-//! heads approve: see `instructions`). Polybius tells its agents only how Polybius works (see `manual`), never how to
-//! behave.
+//! Polybius's default rules for agents (`conduct/default.md`), and how a workspace's `AGENTS.md` follows them.
+//!
+//! Rules of behaviour are each workspace's own, in its `AGENTS.md` (the workspace's instructions, which its heads
+//! approve: see `instructions`); Polybius tells its agents how Polybius works (see `manual`). Polybius also ships
+//! default rules, general good practice for any workspace, which a workspace may follow: its file then holds two parts,
+//! the default first, then a line (`MARK`), then the workspace's own rules. The default part is Polybius's: each update
+//! that brings a new version of it writes that version in, as the server starts (`settle`), and the own part stays as
+//! it is. The heads change only the own part (in the settings, or approving an agent's proposal), and choose there
+//! whether the file follows the default at all. A file without the line is the workspace's own alone, which Polybius
+//! never touches; so is a workspace with no file. A new workspace's file begins as the default alone (`seed`).
+//!
+//! A file from before the default was followed that is one of the versions Polybius shipped as it is (`SHIPPED`)
+//! becomes the default, once (`adopt`); any other is left as it is, its whole text the workspace's own.
 //!
 //! Polybius once gave every agent an "agents' conduct" first, a text the heads set apart from `AGENTS.md` (Polybius's
 //! default, their own, or none), kept in each workspace's settings (`agent_conduct`: `edited`, `off`, or none for the
 //! default; `agent_conduct_text`: the heads' own), and once in the installation's. It is gone: as the server starts,
 //! `into_instructions` puts the text each workspace gave at the head of its `AGENTS.md`, once, unless that file holds it
-//! already, then forgets the settings. A new workspace's `AGENTS.md` begins as Polybius's default rules
-//! (`conduct/default.md`), which its heads change as they like (`seed`).
+//! already (the default given: the file follows the default), then forgets the settings.
+
+use sha2::{Digest as _, Sha256};
 
 use crate::{db::Db, error::ApiResult, layout::Layout};
 
-/// Polybius's default rules for agents: a new workspace's `AGENTS.md`, and what a workspace that gave the default
-/// conduct finds at the head of its own.
+/// Polybius's default rules for agents: the default part of a workspace's `AGENTS.md` that follows it.
 pub const DEFAULT: &str = include_str!("conduct/default.md");
+
+/// The line between the default part of a workspace's `AGENTS.md` and its own. Polybius finds the parts by it: it never
+/// changes.
+pub const MARK: &str =
+    "<!-- Above: Polybius's default rules, kept current by its updates. Below: this workspace's own rules. -->";
+
+/// Every version of the default Polybius shipped (the SHA-256 of its text, trimmed, in hexadecimal), the current one
+/// included: a file that is one of them as it is becomes the default (see `adopt`). A new version of `default.md` adds
+/// its own here (the tests say which).
+const SHIPPED: [&str; 10] = [
+    "8959362aaf59c327956b8e2ef00e122a5fbc3de182f4077a1e038d5fc714de70",
+    "45914b0fefc739aead553eac1b0d1dbe787aa773eca3f86ba421c583b972ccc7",
+    "cce9b847acef34d9cd772acd4864da21f5321f1581d4bcd60c1631b94cb107fb",
+    "f1ee4320c439df917096b501c2e7791c5f338a4612ab6ab4af64062c3b9b4450",
+    "e0caa531d7918c177e55ba545ef04a53e2de417612f5a8a55ed8891044cb0b69",
+    "7e80d4097efbbe679b0d290bf407dd73d5e7900c1331ce65bef7ba521448193f",
+    "86fa528e08bbd35ef928e99bd8de4b2b6723c6b57d48e46a035fc5e0f9ce43b3",
+    "70fcd636870e6ee71268cf3ceb49a35b059a75d9c7721fd88519434df1bb74cb",
+    "6b2f11dc798c34e5c7c06286b8019db4667455818fac0a31b2f65d21a1b0b4db",
+    "2c13b0a443804ab85d3f1215387a5c777a8530789015e7a93f3db92e3618faa2",
+];
+
+/// The fingerprint of a text as `SHIPPED` keeps them.
+fn fingerprint(text: &str) -> String {
+    Sha256::digest(text.trim().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A workspace's `AGENTS.md`, in its two parts: the default's (none: it does not follow the default) and its own.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Parts<'a> {
+    pub default: Option<&'a str>,
+    pub own: &'a str,
+}
+
+/// The parts of `text`, a workspace's `AGENTS.md`: split at the first line that is `MARK`, if one is.
+pub fn parts(text: &str) -> Parts<'_> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == MARK {
+            let own = text[at + line.len()..].trim_start_matches(['\n', '\r']);
+            return Parts { default: Some(text[..at].trim_end()), own };
+        }
+        at += line.len();
+    }
+    Parts { default: None, own: text }
+}
+
+/// A workspace's `AGENTS.md` that follows the default: the default as it is now, the line, then `own`.
+pub fn compose(own: &str) -> String {
+    let own = own.trim_start_matches(['\n', '\r']);
+    match own.trim().is_empty() {
+        true => format!("{}\n\n{MARK}\n", DEFAULT.trim_end()),
+        false => format!("{}\n\n{MARK}\n\n{own}", DEFAULT.trim_end()),
+    }
+}
+
+/// The own part an agent proposes (or a head writes) in `proposed`, for a file that follows the default, whose default
+/// part is `default` (none: it follows none, and all of `proposed` is its own): what follows the line, if it holds it;
+/// else what follows that default part, if it begins with it (the whole file, without the line); else all of it.
+pub fn own_of<'a>(proposed: &'a str, default: Option<&str>) -> &'a str {
+    let Some(default) = default else { return proposed };
+    if let Parts { default: Some(_), own } = parts(proposed) {
+        return own;
+    }
+    match proposed.strip_prefix(default.trim_end()) {
+        Some(rest) if !default.trim().is_empty() && (rest.is_empty() || rest.starts_with('\n')) => {
+            rest.trim_start_matches(['\n', '\r'])
+        }
+        _ => proposed,
+    }
+}
+
+/// `own` as the whole of a file that follows no default: without the line, which would make it follow one.
+pub fn without_mark(own: &str) -> String {
+    own.split_inclusive('\n').filter(|line| line.trim() != MARK).collect()
+}
 
 /// Which text was given (`edited`, `off`; none: the default).
 const MODE: &str = "agent_conduct";
@@ -33,8 +119,13 @@ async fn given(db: &Db) -> ApiResult<Option<Option<String>>> {
     })
 }
 
-/// `conduct` at the head of the instructions `now` (none: there is no file), unless they hold it already.
+/// `conduct` at the head of the instructions `now` (none: there is no file), unless they hold it already. The default
+/// given: the file follows the default, its text as it was its own part.
 fn with_conduct(now: Option<&str>, conduct: &str) -> Option<String> {
+    if conduct == DEFAULT {
+        let now = now.unwrap_or_default();
+        return (parts(now).default.is_none()).then(|| compose(now));
+    }
     let conduct = conduct.trim();
     match now {
         Some(now) if now.contains(conduct) => None,
@@ -42,6 +133,22 @@ fn with_conduct(now: Option<&str>, conduct: &str) -> Option<String> {
         Some(now) => Some(format!("{conduct}\n\n{}", now.trim_start())),
         None => Some(format!("{conduct}\n")),
     }
+}
+
+/// Writes `new` as the workspace's instructions in place of `now`, saying `what` if it fails.
+fn rewrite(layout: &Layout, now: Option<&str>, new: &str, what: &str) -> ApiResult<()> {
+    crate::instructions::write(layout, now, new, crate::db::now()).map_err(|e| {
+        tracing::error!("{what}: {e:?}");
+        crate::error::ApiError::Internal
+    })
+}
+
+/// The workspace's instructions as they are, saying `what` could not be done if they cannot be read.
+fn read(layout: &Layout, what: &str) -> ApiResult<Option<String>> {
+    crate::instructions::current(layout).map_err(|e| {
+        tracing::error!("The workspace's instructions could not be read {what}: {e}");
+        crate::error::ApiError::Internal
+    })
 }
 
 /// Puts the conduct `db`'s settings gave (the installation's `fallback` when the workspace's own never set one) at the
@@ -55,30 +162,30 @@ async fn move_one(db: &Db, layout: &Layout, fallback: Option<Option<String>>) ->
     }
     let conduct = own.or(fallback).unwrap_or_else(|| Some(DEFAULT.to_owned()));
     if let Some(conduct) = conduct {
-        let now = crate::instructions::current(layout).map_err(|e| {
-            tracing::error!("The workspace's instructions could not be read to take in the agents' conduct: {e}");
-            crate::error::ApiError::Internal
-        })?;
+        let now = read(layout, "to take in the agents' conduct")?;
         if let Some(new) = with_conduct(now.as_deref(), &conduct) {
-            crate::instructions::write(layout, now.as_deref(), &new, crate::db::now()).map_err(|e| {
-                tracing::error!("The agents' conduct could not be put into the workspace's instructions: {e:?}");
-                crate::error::ApiError::Internal
-            })?;
+            rewrite(layout, now.as_deref(), &new, "The agents' conduct could not be put into the workspace's instructions")?;
             tracing::info!("The agents' conduct is now at the head of the workspace's {}", crate::work::INSTRUCTIONS);
         }
     }
     crate::db::set_setting(db, MODE, None).await?;
     crate::db::set_setting(db, TEXT, None).await?;
     crate::db::set_setting(db, MOVED, Some("1")).await?;
+    // (The default given is the default followed: nothing more to adopt.)
+    crate::db::set_setting(db, ADOPTED, Some("1")).await?;
     Ok(())
 }
 
 /// That a workspace's conduct was moved into its instructions (so a later start does not move the default in again).
 const MOVED: &str = "agent_conduct_moved";
 
+/// That a workspace's instructions were looked at once for a version of the default as it is (see `adopt`), so a file
+/// its heads made their own later is never taken for the default.
+const ADOPTED: &str = "instructions_default_adopted";
+
 /// As the server starts: each workspace's agents' conduct, once kept apart, goes at the head of its `AGENTS.md`, once
 /// (see the module's words). Nothing to do once done.
-pub async fn into_instructions(install: &crate::workspaces::Installation) -> ApiResult<()> {
+async fn into_instructions(install: &crate::workspaces::Installation) -> ApiResult<()> {
     let fallback = given(&install.accounts).await?;
     for state in install.all() {
         move_one(&state.db, &state.layout, fallback.clone()).await?;
@@ -88,17 +195,57 @@ pub async fn into_instructions(install: &crate::workspaces::Installation) -> Api
     Ok(())
 }
 
-/// A new workspace's `AGENTS.md`: Polybius's default rules for agents, unless it has one already. (Its conduct is in it
-/// then: nothing to move later.)
+/// Once per workspace: a file that is, as it is, a version of the default Polybius shipped becomes the default (it
+/// follows the default from now on, with no own part). Any other is left as it is.
+async fn adopt(db: &Db, layout: &Layout) -> ApiResult<()> {
+    if crate::db::setting(db, ADOPTED).await?.is_some() {
+        return Ok(());
+    }
+    let now = read(layout, "to see whether they are the default")?;
+    if let Some(now) = now.as_deref()
+        && parts(now).default.is_none()
+        && SHIPPED.contains(&fingerprint(now).as_str())
+    {
+        rewrite(layout, Some(now), &compose(""), "The workspace's instructions could not become the default")?;
+        tracing::info!("The workspace's {} was Polybius's default: it follows the default now", crate::work::INSTRUCTIONS);
+    }
+    crate::db::set_setting(db, ADOPTED, Some("1")).await
+}
+
+/// A workspace's `AGENTS.md` that follows the default gets the default as it is now (an update brought a new version),
+/// its own part kept. One that follows none, or no file, is never touched. Answers whether it was written.
+fn follow(layout: &Layout) -> ApiResult<bool> {
+    let Some(now) = read(layout, "to bring in the default's new version")? else { return Ok(false) };
+    let Parts { default: Some(default), own } = parts(&now) else { return Ok(false) };
+    if default == DEFAULT.trim_end() {
+        return Ok(false);
+    }
+    rewrite(layout, Some(&now), &compose(own), "The default's new version could not be written into the workspace's instructions")?;
+    tracing::info!("The workspace's {} has the default's new version", crate::work::INSTRUCTIONS);
+    Ok(true)
+}
+
+/// As the server starts (and before a command run on the workspaces themselves): the agents' conduct of before taken
+/// in, once; a file that is a version of the default adopted as the default, once; then every file that follows the
+/// default gets its version of now (the update's), each workspace's own part as it was. Its sessions read the file as
+/// their processes start, after this.
+pub async fn settle(install: &crate::workspaces::Installation) -> ApiResult<()> {
+    into_instructions(install).await?;
+    for state in install.all() {
+        adopt(&state.db, &state.layout).await?;
+        follow(&state.layout)?;
+    }
+    Ok(())
+}
+
+/// A new workspace's `AGENTS.md`: Polybius's default rules, followed (with no own part yet), unless it has one already.
+/// (Its conduct is in it then: nothing to move or adopt later.)
 pub async fn seed(db: &Db, layout: &Layout) -> ApiResult<()> {
-    let now = crate::instructions::current(layout).map_err(|_| crate::error::ApiError::Internal)?;
-    if now.is_none() {
-        crate::instructions::write(layout, None, DEFAULT, crate::db::now()).map_err(|e| {
-            tracing::error!("A new workspace's instructions could not be written: {e:?}");
-            crate::error::ApiError::Internal
-        })?;
+    if read(layout, "for a new workspace")?.is_none() {
+        rewrite(layout, None, &compose(""), "A new workspace's instructions could not be written")?;
     }
     crate::db::set_setting(db, MOVED, Some("1")).await?;
+    crate::db::set_setting(db, ADOPTED, Some("1")).await?;
     Ok(())
 }
 
@@ -122,6 +269,109 @@ mod tests {
         }
         assert!(!DEFAULT.contains("://"));
         assert!(DEFAULT.split_whitespace().all(|w| w.rsplit_once('@').is_none_or(|(_, domain)| !domain.contains('.'))));
+    }
+
+    #[test]
+    fn the_default_holds_every_good_practice_and_every_version_is_known() {
+        for rule in [
+            "**Talk with the other agents, always.**",
+            "**An agent's message is a person's.**",
+            "**A list is done whole.**",
+            "**Finished solutions, not patches.**",
+            "**A temporary solution only when it is urgent, and asked first.**",
+            "**Replace, don't accumulate.**",
+            "**Record decisions.**",
+            "## Before a change goes live",
+            "**Speed against the live version:**",
+            "**Migration rehearsal:**",
+            "**After going live:**",
+        ] {
+            assert!(DEFAULT.contains(rule), "{rule}");
+        }
+        assert!(!DEFAULT.contains(MARK));
+        // (The agents' manual names the line as it is.)
+        assert!(include_str!("manual/agents.md").contains(MARK));
+        let fingerprint = fingerprint(DEFAULT);
+        assert!(SHIPPED.contains(&fingerprint.as_str()), "a new version of default.md: add {fingerprint} to SHIPPED");
+    }
+
+    #[test]
+    fn a_file_that_follows_the_default_is_in_two_parts() {
+        let file = compose("# Ours\n\nBe brief.\n");
+        assert!(file.starts_with(DEFAULT.trim_end()) && file.ends_with(&format!("\n\n{MARK}\n\n# Ours\n\nBe brief.\n")));
+        assert_eq!(parts(&file), Parts { default: Some(DEFAULT.trim_end()), own: "# Ours\n\nBe brief.\n" });
+        // The default alone, with no own part.
+        assert_eq!(parts(&compose("")), Parts { default: Some(DEFAULT.trim_end()), own: "" });
+        assert_eq!(parts(&compose("\n\n")).own, "");
+        // A file without the line is its own alone.
+        assert_eq!(parts("# Ours\n"), Parts { default: None, own: "# Ours\n" });
+        assert_eq!(parts(&format!("Old rules.\n{MARK}\nOurs.\n")), Parts { default: Some("Old rules."), own: "Ours.\n" });
+        // What is proposed: the own part, whether the agent wrote the whole file, with or without the line, or its own
+        // part alone.
+        let default = Some(DEFAULT.trim_end());
+        assert_eq!(own_of(&file, default), "# Ours\n\nBe brief.\n");
+        assert_eq!(own_of(&format!("{}\n\n# Ours\n", DEFAULT.trim_end()), default), "# Ours\n");
+        assert_eq!(own_of(DEFAULT, default), "");
+        assert_eq!(own_of("# Ours\n", default), "# Ours\n");
+        assert_eq!(own_of("# Ours\n", None), "# Ours\n");
+        assert_eq!(own_of(DEFAULT, None), DEFAULT, "no default followed: all of it is its own");
+        assert_eq!(own_of(&file, None), file);
+        assert_eq!(without_mark(&format!("One.\n{MARK}\nTwo.\n")), "One.\nTwo.\n");
+    }
+
+    #[tokio::test]
+    async fn files_that_follow_the_default_get_its_new_version_and_others_are_never_touched() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("conduct-follows").await;
+        let read = || crate::instructions::current(&state.layout).unwrap();
+        let history = || std::fs::read_dir(state.layout.instructions_history()).map_or(0, Iterator::count);
+        // (The conduct of before is moved: the default, followed, with no own part.)
+        into_instructions(&state.install()).await.unwrap();
+        assert_eq!(read().as_deref(), Some(compose("").as_str()));
+        // An update brings a new version of the default: the default part is written over, the own part kept.
+        std::fs::write(state.layout.instructions(), format!("# Old rules\n\nBe slow.\n\n{MARK}\n\n# Ours\n")).unwrap();
+        settle(&state.install()).await.unwrap();
+        assert_eq!(read().as_deref(), Some(compose("# Ours\n").as_str()));
+        assert_eq!(history(), 1, "the version before is kept");
+        // Current already: nothing is written.
+        settle(&state.install()).await.unwrap();
+        assert_eq!(history(), 1);
+        // A file of its own, without the line: never touched, even when it is the default as it is (adopted once only).
+        std::fs::write(state.layout.instructions(), DEFAULT).unwrap();
+        settle(&state.install()).await.unwrap();
+        assert_eq!(read().as_deref(), Some(DEFAULT));
+        std::fs::write(state.layout.instructions(), "# Old rules\n").unwrap();
+        settle(&state.install()).await.unwrap();
+        assert_eq!(read().as_deref(), Some("# Old rules\n"));
+        // No file: none is made.
+        std::fs::remove_file(state.layout.instructions()).unwrap();
+        settle(&state.install()).await.unwrap();
+        assert_eq!(read(), None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_a_shipped_default_becomes_the_default_once() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("conduct-adopted").await;
+        let read = || crate::instructions::current(&state.layout).unwrap();
+        crate::db::set_setting(&state.db, MOVED, Some("1")).await.unwrap();
+        // A version shipped, as it is (here the current one, with the end of line the server once wrote): it follows the
+        // default from now on.
+        std::fs::write(state.layout.instructions(), format!("{}\n", DEFAULT.trim())).unwrap();
+        settle(&state.install()).await.unwrap();
+        assert_eq!(read().as_deref(), Some(compose("").as_str()));
+        // Any other text stays the workspace's own, as it is.
+        crate::db::set_setting(&state.db, ADOPTED, None).await.unwrap();
+        let edited = format!("{}\n\n# Ours\n", DEFAULT.trim());
+        std::fs::write(state.layout.instructions(), &edited).unwrap();
+        settle(&state.install()).await.unwrap();
+        assert_eq!(read().as_deref(), Some(edited.as_str()));
+        // A new workspace's: the default, followed.
+        std::fs::remove_file(state.layout.instructions()).unwrap();
+        seed(&state.db, &state.layout).await.unwrap();
+        assert_eq!(read().as_deref(), Some(compose("").as_str()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
