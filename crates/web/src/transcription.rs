@@ -72,6 +72,10 @@ fn known_hint_problem(problem: &str) -> Option<&'static str> {
     })
 }
 
+/// The fields of the card, as `came` numbers them: the corrections, the hints.
+const CORRECTIONS: usize = 0;
+const HINTS: usize = 1;
+
 /// Whether the line may change by itself soon, and is read again.
 fn under_way(t: &Transcription) -> bool {
     matches!(t.stands, Standing::Downloading { .. } | Standing::Loading | Standing::Failed { .. } | Standing::Busy)
@@ -88,23 +92,16 @@ pub fn transcription_card(store: Store) -> View {
     let saved_hints = create_signal(String::new());
     let problem = create_signal(None::<&'static str>);
     let saving = create_signal(false);
-    // (What the server keeps comes into each field, unless something not saved yet is being written there.)
-    let came = move |got: &Transcription| {
-        for (field, kept, text) in
-            [(corrections, saved, corrections_text(&got.corrections)), (hints, saved_hints, hints_text(&got.hints))]
-        {
-            if field.get_clone_untracked() == kept.get_clone_untracked() {
+    // (What the server keeps comes into each field, unless something not saved yet is being written there; and into
+    // the field just saved (`CORRECTIONS` or `HINTS`), whatever it holds.)
+    let fields = move |got: &Transcription| {
+        [(corrections, saved, corrections_text(&got.corrections)), (hints, saved_hints, hints_text(&got.hints))]
+    };
+    let came = move |got: &Transcription, just_saved: Option<usize>| {
+        for (index, (field, kept, text)) in fields(got).into_iter().enumerate() {
+            if just_saved == Some(index) || field.get_clone_untracked() == kept.get_clone_untracked() {
                 field.set(text.clone());
             }
-            kept.set(text);
-        }
-    };
-    // (What the server kept, once saved, into both fields.)
-    let took = move |got: &Transcription| {
-        for (field, kept, text) in
-            [(corrections, saved, corrections_text(&got.corrections)), (hints, saved_hints, hints_text(&got.hints))]
-        {
-            field.set(text.clone());
             kept.set(text);
         }
     };
@@ -115,7 +112,7 @@ pub fn transcription_card(store: Store) -> View {
                 match api::get::<Transcription>("/api/transcription").await {
                     Ok(got) if info.is_alive() => {
                         let again = under_way(&got);
-                        came(&got);
+                        came(&got, None);
                         info.set(Some(got));
                         if !again {
                             return;
@@ -176,26 +173,36 @@ pub fn transcription_card(store: Store) -> View {
             };
         saving.set(true);
         spawn_local(async move {
-            let mut done = None;
+            // (The hints first: once kept, they are shown as kept, whatever then becomes of the corrections.)
+            let mut failed = None;
             if let Some(list) = new_hints {
-                done = Some(api::put::<Transcription>("/api/transcription/hints", &list).await);
+                match api::put::<Transcription>("/api/transcription/hints", &list).await {
+                    Ok(got) if info.is_alive() => {
+                        came(&got, Some(HINTS));
+                        info.set(Some(got));
+                    }
+                    Ok(_) => return,
+                    Err(e) => failed = Some(e),
+                }
             }
             if let Some(list) = new_corrections
-                && !matches!(done, Some(Err(_)))
+                && failed.is_none()
             {
-                done = Some(api::put::<Transcription>("/api/transcription/corrections", &list).await);
+                match api::put::<Transcription>("/api/transcription/corrections", &list).await {
+                    Ok(got) if info.is_alive() => {
+                        came(&got, Some(CORRECTIONS));
+                        info.set(Some(got));
+                    }
+                    Ok(_) => return,
+                    Err(e) => failed = Some(e),
+                }
             }
             if !info.is_alive() {
                 return;
             }
             saving.set(false);
-            match done {
-                Some(Ok(got)) => {
-                    took(&got);
-                    info.set(Some(got));
-                }
-                Some(Err(e)) => store.fail(e),
-                None => {}
+            if let Some(e) = failed {
+                store.fail(e);
             }
         });
     };
@@ -288,7 +295,7 @@ mod tests {
             let problem = parse_hints(text).unwrap_err();
             assert_eq!(known_hint_problem(problem), Some(problem), "{problem:?}");
         }
-        assert_eq!(parse_hints("\n Polybius \n\n100 000\n").unwrap(), ["Polybius", "100 000"]);
+        assert_eq!(parse_hints("\n Polybius \n\n100 000\nL’homme\n").unwrap(), ["Polybius", "100 000", "L'homme"]);
     }
 
     #[test]

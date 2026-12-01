@@ -9,7 +9,8 @@
 //!   (each ending at a whole sentence), so that voice messages are heard between two. Polybius keeps nothing of it:
 //!   the text is the agent's, to write wherever its work needs it.
 //!
-//! Both come as timed blocks (`transcribe::blocks`): speech and pauses with their times, a line each.
+//! Both come as timed blocks (`transcribe::blocks`): speech and pauses with their times, a line each, the quiet at
+//! the start and end of what was heard included.
 
 use std::path::{Path, PathBuf};
 
@@ -103,7 +104,7 @@ async fn voices(
     let mut heard = Vec::new();
     for voice in voices {
         let path = crate::files::file_path(&state.layout.files(), voice.id);
-        let again = crate::transcribe::transcript(state, &path).await?;
+        let again = crate::transcribe::transcript(state, &path, crate::transcribe::deadline()).await?;
         heard.push(json!({
             "name": voice.name,
             "length": length(voice.duration_ms.map(|ms| ms as f64 / 1000.0)),
@@ -152,19 +153,19 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
         return Err(format!("It lasts {}: `from` is past its end.", length(Some(total))));
     }
     let end = to.unwrap_or(total).min(total).min(from + AT_ONCE);
-    let mut words = Vec::new();
-    let mut speech = 0.0;
+    // (The whole stretch asked for, its quiet at either end shown as pauses.)
+    let mut heard = crate::transcribe::Heard { from, to: end, ..crate::transcribe::Heard::default() };
     let mut at = from;
     while at < end {
         let until = (at + PART).min(end);
-        let mut heard = crate::transcribe::transcript_of_part(state, path, at, Some(until)).await?;
+        let mut part = crate::transcribe::transcript_of_part(state, path, at, Some(until)).await?;
         // (A part before the last ends after its last whole sentence: what follows is heard again with the next.)
         let (kept, next) =
-            if until < end { crate::transcribe::cut_at_sentence(&heard.words, until) } else { (heard.words.len(), until) };
+            if until < end { crate::transcribe::cut_at_sentence(&part.words, until) } else { (part.words.len(), until) };
         // (The speech of the stretch kept: as much of the part's as it is of the part.)
-        speech += heard.speech * ((next - at) / (until - at)).clamp(0.0, 1.0);
-        heard.words.truncate(kept);
-        words.append(&mut heard.words);
+        heard.speech += part.speech * ((next - at) / (until - at)).clamp(0.0, 1.0);
+        part.words.truncate(kept);
+        heard.words.append(&mut part.words);
         at = if next > at { next } else { until };
     }
     let mut answer = json!({
@@ -172,11 +173,12 @@ async fn heard_in(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> 
         "length": length(Some(total)),
         "from": length(Some(from)),
         "to": length(Some(end)),
-        "transcript": crate::transcribe::lines(&words),
+        "transcript": crate::transcribe::lines(&heard),
         "note": "Polybius keeps none of this: write it wherever the work needs it. Each line is a block, its times \
-            first: what was said, or `…` for a pause (no one spoke for two seconds or more).",
+            first: what was said, or `…` for a pause (no one spoke for two seconds or more, the stretch's start and \
+            end included).",
     });
-    if let Some(warning) = crate::transcribe::too_short(&crate::transcribe::Heard { words, speech }) {
+    if let Some(warning) = crate::transcribe::too_short(&heard) {
         answer["warning"] = json!(warning);
     }
     if end < to.unwrap_or(total).min(total) {

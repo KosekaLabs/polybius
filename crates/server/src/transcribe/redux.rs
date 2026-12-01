@@ -19,7 +19,7 @@ const D_MODEL: usize = 1024;
 const HEADS: usize = 8;
 const LAYERS: usize = 24;
 use super::{
-    boost::{Boost, Boosting},
+    boost::{Boost, Boosting, Mark, Took},
     kernel::GROUP,
 };
 /// The longest piece heard at once, in seconds.
@@ -59,6 +59,20 @@ pub struct Redux {
 
 fn err(e: impl std::fmt::Display) -> candle_core::Error {
     candle_core::Error::Msg(e.to_string())
+}
+
+/// The tokens' pieces, by id, from the model's `tokenizer.json` (and one more, empty, for the blank after them; an id
+/// with no piece is empty too).
+pub fn vocabulary(tokenizer: &serde_json::Value) -> Result<Vec<String>> {
+    let vocab = tokenizer["model"]["vocab"].as_object().ok_or_else(|| err("no vocabulary"))?;
+    let mut vocabulary = vec![String::new(); vocab.len() + 1];
+    for (piece, id) in vocab {
+        let id = id.as_u64().unwrap_or(0) as usize;
+        if id < vocabulary.len() {
+            vocabulary[id] = piece.clone();
+        }
+    }
+    Ok(vocabulary)
 }
 
 impl Redux {
@@ -101,14 +115,7 @@ impl Redux {
             let t = tensors.load(&name, &device)?.to_dtype(DType::F32)?;
             dense.insert(name, t);
         }
-        let vocab = tokenizer["model"]["vocab"].as_object().ok_or_else(|| err("no vocabulary"))?;
-        let mut vocabulary = vec![String::new(); vocab.len() + 1];
-        for (piece, id) in vocab {
-            let id = id.as_u64().unwrap_or(0) as usize;
-            if id < vocabulary.len() {
-                vocabulary[id] = piece.clone();
-            }
-        }
+        let vocabulary = vocabulary(&tokenizer)?;
         let blank = config["blank_token_id"].as_u64().unwrap_or(8192) as usize;
         let durations =
             config["durations"].as_array().map(|d| d.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
@@ -358,17 +365,17 @@ impl Redux {
     /// heard whole, a long one piece by piece (`pieces`); and how much of it the voice detector holds for speech.
     /// Nothing for one too short to hear.
     pub fn transcribe(&self, audio: &[f32], boost: &Boost) -> Result<Said> {
-        if audio.len() < RATE / 4 {
-            return Ok(Said::default());
-        }
         #[allow(clippy::cast_precision_loss)]
         let seconds = audio.len() as f64 / RATE as f64;
+        if audio.len() < RATE / 4 {
+            return Ok(Said { to: seconds, ..Said::default() });
+        }
         if seconds <= PIECE {
             return self.heard(audio, 0.0, boost);
         }
         let sub = self.subsampling(&self.features(audio)?)?;
         let speech = self.speech(&sub)?;
-        let mut said = Said { words: Vec::new(), speech: spoken(&speech) };
+        let mut said = Said { words: Vec::new(), speech: spoken(&speech), from: 0.0, to: seconds };
         for (from, to) in pieces(&speech, seconds) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let at = |s: f64| ((s * RATE as f64) as usize).min(audio.len());
@@ -379,12 +386,15 @@ impl Redux {
 
     /// What a piece says, heard whole, its words' times from `offset` seconds.
     fn heard(&self, audio: &[f32], offset: f64, boost: &Boost) -> Result<Said> {
+        #[allow(clippy::cast_precision_loss)]
+        let (from, to) = (offset, offset + audio.len() as f64 / RATE as f64);
         if audio.len() < RATE / 4 {
-            return Ok(Said::default());
+            return Ok(Said { from, to, ..Said::default() });
         }
         let features = self.features(audio)?;
         let (encoded, sub) = self.encode(&features, &mut |_, _| {})?;
-        Ok(Said { words: self.words(&self.decode(&encoded, boost)?, offset), speech: spoken(&self.speech(&sub)?) })
+        let words = self.words(&self.decode(&encoded, boost)?, offset);
+        Ok(Said { words, speech: spoken(&self.speech(&sub)?), from, to })
     }
 
     /// A speech probability per 80 ms frame, from the subsampling's output.
@@ -408,11 +418,17 @@ pub struct Word {
     pub text: String,
 }
 
-/// What a recording says: its words, and how many seconds of it the voice detector holds for speech.
+/// What a recording says: its words, how many seconds of it the voice detector holds for speech, and the stretch heard.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Said {
     pub words: Vec<Word>,
     pub speech: f64,
+    /// Where the stretch heard starts and ends, in seconds, as its words' times count them (a whole recording: from 0
+    /// to its length), silence included: the timed blocks show the quiet at either end (see `blocks`).
+    #[serde(default)]
+    pub from: f64,
+    #[serde(default)]
+    pub to: f64,
 }
 
 impl Said {
@@ -489,9 +505,17 @@ pub(super) fn argmax(v: &[f32]) -> usize {
 /// The joint as the decoder sees it: the logits of a frame, the tokens' then the durations', as the prediction net
 /// stands; and the prediction net stepped by each token taken.
 trait Heads {
+    /// What the prediction net holds, to go back to.
+    type Saved;
     fn logits(&mut self, frame: usize) -> &[f32];
     fn took(&mut self, token: usize);
+    fn save(&self) -> Self::Saved;
+    fn restore(&mut self, saved: Self::Saved);
 }
+
+/// How many times a decoding goes back on a token taken for a hint, at most: trials that open within trials could
+/// otherwise multiply the work. Past them, it takes the model's own best at each step.
+const BACKS: usize = 64;
 
 /// The TDT decoding's rule: the blank, the durations the joint chooses among, and how many tokens a frame may hold.
 struct Rule<'a> {
@@ -502,29 +526,95 @@ struct Rule<'a> {
 
 /// Greedy TDT decoding over `frames` frames: at each step, the likeliest token (the hints weighed in, `boosting`) and
 /// the likeliest duration; a token stays on its frame unless its duration moves on, the blank moves on a frame at
-/// least, and `max_symbols` tokens on one frame move on too. The tokens, each with its frame and its duration.
-fn greedy(frames: usize, rule: &Rule, boosting: &mut Boosting, heads: &mut impl Heads) -> Vec<(usize, usize, usize)> {
+/// least, and `max_symbols` tokens on one frame move on too. A token taken for a hint (not the model's own best) is on
+/// trial until the word of the hint it began is whole, or, one that only ended a hint's word where the model would
+/// have gone on within it, until the next token: if the model writes something else first (or goes on with its word),
+/// or the decoding ends mid-word, the decoding goes back to it and takes the next best, passing it over. A token taken
+/// for a hint as the one that ends the word of another on trial is on trial in its turn, the other's trial kept
+/// beneath it: going back to it may break the other's still. One that waits on the next token stays on its frame,
+/// whatever its duration, so that the rest of the model's word, if it goes on with it, is heard there and breaks it
+/// rather than being passed over. Past `BACKS` goings back, the decoding takes the model's own best, hints aside. The
+/// tokens, each with its frame and its duration.
+fn greedy<H: Heads>(frames: usize, rule: &Rule, boosting: &mut Boosting, heads: &mut H) -> Vec<(usize, usize, usize)> {
+    /// Where the decoding stood as it took a token for a hint, to go back to: the token, and the hinted tokens passed
+    /// over at that step before it.
+    struct Trial<S> {
+        t: usize,
+        on_frame: usize,
+        tokens: usize,
+        boosting: Mark,
+        heads: S,
+        token: usize,
+        passed: Vec<usize>,
+    }
     let vocab = rule.blank + 1;
     let (mut t, mut on_frame, mut tokens) = (0, 0, Vec::new());
-    while t < frames {
-        let logits = heads.logits(t);
-        let k = boosting.choose(&logits[..vocab]);
-        let mut d = rule.durations[argmax(&logits[vocab..])];
-        if k == rule.blank {
-            d = d.max(1);
+    // The trials under way, the latest last, and the hinted tokens passed over at this step.
+    let (mut trials, mut passed): (Vec<Trial<H::Saved>>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut backs = 0;
+    loop {
+        let (broken, opened) = if t < frames {
+            let logits = heads.logits(t);
+            let (k, over) =
+                if backs < BACKS { boosting.choose(&logits[..vocab], &passed) } else { (argmax(&logits[..vocab]), None) };
+            let mut d = rule.durations[argmax(&logits[vocab..])];
+            let mark = boosting.mark();
+            let took = if k == rule.blank {
+                d = d.max(1);
+                Took::Stands
+            } else {
+                boosting.took(k, over)
+            };
+            let opened = (took == Took::Trial).then(|| Trial {
+                t,
+                on_frame,
+                tokens: tokens.len(),
+                boosting: mark,
+                heads: heads.save(),
+                token: k,
+                passed: Vec::new(),
+            });
+            if opened.is_some() && boosting.ending() {
+                d = 0;
+            }
+            if k != rule.blank && took != Took::Broken {
+                tokens.push((k, t, d.max(1)));
+                heads.took(k);
+                on_frame += 1;
+            }
+            if d > 0 {
+                on_frame = 0;
+            } else if on_frame >= rule.max_symbols {
+                d = 1;
+                on_frame = 0;
+            }
+            t += d;
+            (took == Took::Broken, opened)
+        } else if boosting.whole_at_end() || trials.is_empty() {
+            break;
         } else {
-            tokens.push((k, t, d.max(1)));
-            boosting.took(k);
-            heads.took(k);
-            on_frame += 1;
+            (true, None)
+        };
+        if broken {
+            // (Only a token on trial is ever broken: there is one to go back to.)
+            if let Some(back) = trials.pop() {
+                backs += 1;
+                (t, on_frame) = (back.t, back.on_frame);
+                tokens.truncate(back.tokens);
+                boosting.back(back.boosting);
+                heads.restore(back.heads);
+                passed = back.passed;
+                passed.push(back.token);
+            }
+        } else if let Some(mut trial) = opened {
+            trial.passed = std::mem::take(&mut passed);
+            trials.push(trial);
+        } else {
+            passed.clear();
+            if !boosting.trying() {
+                trials.clear();
+            }
         }
-        if d > 0 {
-            on_frame = 0;
-        } else if on_frame >= rule.max_symbols {
-            d = 1;
-            on_frame = 0;
-        }
-        t += d;
     }
     tokens
 }
@@ -543,6 +633,8 @@ struct Joint {
 }
 
 impl Heads for Joint {
+    type Saved = (Vec<Vec<f32>>, Vec<f32>);
+
     fn logits(&mut self, frame: usize) -> &[f32] {
         let width = self.hidden.len();
         for (h, (e, p)) in self.hidden.iter_mut().zip(self.projected[frame * width..(frame + 1) * width].iter().zip(&self.g)) {
@@ -554,6 +646,14 @@ impl Heads for Joint {
 
     fn took(&mut self, token: usize) {
         self.g = self.predictor.step(token, &mut self.state);
+    }
+
+    fn save(&self) -> Self::Saved {
+        (self.state.clone(), self.g.clone())
+    }
+
+    fn restore(&mut self, (state, g): Self::Saved) {
+        (self.state, self.g) = (state, g);
     }
 }
 
@@ -723,6 +823,8 @@ mod tests {
     }
 
     impl Heads for Scripted {
+        type Saved = ();
+
         fn logits(&mut self, frame: usize) -> &[f32] {
             let (best, second, margin) = self.frames[frame];
             self.logits = vec![-10.0; self.vocab + 2];
@@ -733,6 +835,10 @@ mod tests {
         }
 
         fn took(&mut self, _: usize) {}
+
+        fn save(&self) {}
+
+        fn restore(&mut self, (): ()) {}
     }
 
     #[test]
@@ -758,9 +864,241 @@ mod tests {
         };
         // No hints, or none that matches: the likeliest token at each frame.
         assert_eq!(decode(&[], 0.5), "▁100▁ans000");
-        assert_eq!(decode(&["et cetera", "Ada"], 0.5), "▁100▁ans000");
-        // The hint tips the close call, across the pause; not one the model is sure of.
+        assert_eq!(decode(&["et", "10 et"], 0.5), "▁100▁ans000");
+        // The hint tips the close call, across the pause, by two letters (the most a token counts: the one `▁` adds and
+        // one of the three before it); not one the model is surer of.
         assert_eq!(decode(&["100 000"], 0.5), "▁100▁000");
+        assert_eq!(decode(&["100 000"], 1.5), "▁100▁000");
+        assert_eq!(decode(&["100 000"], 2.5), "▁100▁ans000");
         assert_eq!(decode(&["100 000"], 8.0), "▁100▁ans000");
+    }
+
+    #[test]
+    fn a_token_taken_for_a_hint_is_gone_back_on_unless_its_word_is_written_whole() {
+        let vocabulary: Vec<String> =
+            ["<unk>", "▁par", "▁pas", "ak", "eet", "▁x", ""].iter().map(|p| (*p).to_owned()).collect();
+        let (blank, rule) = (6, Rule { blank: 6, durations: &[0, 1], max_symbols: 10 });
+        let id = |piece: &str| vocabulary.iter().position(|p| p == piece).unwrap();
+        let boost = Boost::new(&["Parakeet".to_owned()], &vocabulary, 1.0);
+        // `▁pas` heard only just better than `▁par`, which the hint begins, then what comes after.
+        let decode = |after: &[&str]| -> String {
+            let mut frames = vec![(id("▁pas"), id("▁par"), 0.5)];
+            frames.extend(after.iter().map(|p| (id(p), 0, 5.0)));
+            let mut heads = Scripted { frames, vocab: blank + 1, logits: Vec::new() };
+            let tokens = greedy(heads.frames.len(), &rule, &mut Boosting::new(&boost, blank), &mut heads);
+            assert!(tokens.iter().enumerate().all(|(i, (_, frame, d))| *d == 1 && *frame == i));
+            tokens.iter().map(|(k, _, _)| vocabulary[*k].as_str()).collect()
+        };
+        // The hint's word written whole: it stands. Another word after `▁par`, or the end mid-word: the model's own.
+        assert_eq!(decode(&["ak", "eet"]), "▁parakeet");
+        assert_eq!(decode(&["ak", "eet", "▁x"]), "▁parakeet▁x");
+        assert_eq!(decode(&["▁x"]), "▁pas▁x");
+        assert_eq!(decode(&["ak", "▁x"]), "▁pasak▁x");
+        assert_eq!(decode(&["ak"]), "▁pasak");
+    }
+
+    /// A joint that hears at each frame some tokens with their logits (the first likeliest, any other far below), and
+    /// a duration likeliest there (the frame's last number: 0 stays on it, the blank moving on): after the frame's
+    /// likeliest token, or after `then`, the blank is likeliest; after another (one taken for a hint), `then` is, what
+    /// the model writes next there. What it holds is the tokens taken, each with its frame: going back must forget
+    /// those taken since.
+    struct Heard {
+        frames: Vec<Kept>,
+        vocab: usize,
+        asked: usize,
+        taken: Vec<(usize, usize)>,
+        logits: Vec<f32>,
+    }
+
+    impl Heads for Heard {
+        type Saved = Vec<(usize, usize)>;
+
+        fn logits(&mut self, frame: usize) -> &[f32] {
+            let (said, then, lasts) = &self.frames[frame];
+            self.asked = frame;
+            self.logits = vec![-10.0; self.vocab + 3];
+            self.logits[self.vocab + lasts] = 0.0;
+            match self.taken.iter().rev().find(|(f, _)| *f == frame).map(|(_, k)| *k) {
+                None => said.iter().for_each(|&(k, l)| self.logits[k] = l),
+                Some(k) if k == said[0].0 || k == *then => self.logits[self.vocab - 1] = 0.0,
+                Some(_) => self.logits[*then] = 0.0,
+            }
+            &self.logits
+        }
+
+        fn took(&mut self, token: usize) {
+            self.taken.push((self.asked, token));
+        }
+
+        fn save(&self) -> Self::Saved {
+            self.taken.clone()
+        }
+
+        fn restore(&mut self, taken: Self::Saved) {
+            self.taken = taken;
+        }
+    }
+
+    const HEARD: [&str; 12] = ["<unk>", "▁sam", "edi", "e", "▁", "5", "0", ".", "▁x", "ns", "▁ans", ""];
+
+    /// A frame for `Heard`: its tokens heard, with their logits, what follows one taken for a hint, and the duration
+    /// likeliest there (in frames: 0, 1 or 2).
+    type Frame<'a> = (&'a [(&'a str, f32)], &'a str, usize);
+    /// The same, as `Heard` keeps it: the tokens' ids.
+    type Kept = (Vec<(usize, f32)>, usize, usize);
+
+    /// What `greedy` writes of `frames` with `hints`, each word of the model a token (`HEARD`: the blank, `""`, last).
+    fn heard(hints: &[&str], frames: &[Frame]) -> String {
+        let vocabulary: Vec<String> = HEARD.iter().map(|p| (*p).to_owned()).collect();
+        let id = |piece: &str| HEARD.iter().position(|p| *p == piece).unwrap();
+        let blank = HEARD.len() - 1;
+        let rule = Rule { blank, durations: &[0, 1, 2], max_symbols: 4 };
+        let boost = Boost::new(&hints.iter().map(|h| (*h).to_owned()).collect::<Vec<_>>(), &vocabulary, super::super::boost::BONUS);
+        let frames =
+            frames.iter().map(|(said, then, lasts)| (said.iter().map(|(p, l)| (id(p), *l)).collect(), id(then), *lasts)).collect();
+        let mut heads = Heard { frames, vocab: blank + 1, asked: 0, taken: Vec::new(), logits: Vec::new() };
+        let tokens = greedy(heads.frames.len(), &rule, &mut Boosting::new(&boost, blank), &mut heads);
+        for (_, frame, _) in &tokens {
+            assert!(tokens.iter().filter(|(_, f, _)| f == frame).count() <= rule.max_symbols, "{tokens:?}");
+        }
+        tokens.iter().map(|(k, _, _)| HEARD[*k]).collect()
+    }
+
+    #[test]
+    fn a_hint_never_cuts_a_word_the_model_was_writing() {
+        // `samedi`, `▁sam` then `edi`, with `▁` (the end of `Sam`) only just less likely than `edi`: taken for the
+        // hint, then gone back on as the model writes `e`, the rest of its word.
+        let samedi: [Frame; 3] =
+            [(&[("▁sam", 0.0)], "▁sam", 0), (&[("edi", 0.0), ("▁", -0.5)], "e", 0), (&[("▁x", 0.0)], "▁x", 0)];
+        assert_eq!(heard(&[], &samedi), "▁samedi▁x");
+        assert_eq!(heard(&["Sam"], &samedi), "▁samedi▁x");
+        // `500`, `▁50` then `0`: the hint `50` raises `▁` after it, gone back on the same way.
+        let five_hundred: [Frame; 5] = [
+            (&[("▁", 0.0)], "▁", 0),
+            (&[("5", 0.0)], "5", 0),
+            (&[("0", 0.0)], "0", 0),
+            (&[("0", 0.0), ("▁", -0.5)], "0", 0),
+            (&[("▁x", 0.0)], "▁x", 0),
+        ];
+        assert_eq!(heard(&[], &five_hundred), "▁500▁x");
+        assert_eq!(heard(&["50"], &five_hundred), "▁500▁x");
+        // `Sam` said, the model hearing `e` after it only just better than a stop: the stop, then another word, stands.
+        let sam: [Frame; 2] = [(&[("▁sam", 0.0)], "▁sam", 0), (&[("e", 0.0), (".", -0.5)], "▁x", 0)];
+        assert_eq!(heard(&[], &sam), "▁same");
+        assert_eq!(heard(&["Sam"], &sam), "▁sam.▁x");
+    }
+
+    #[test]
+    fn a_hint_never_cuts_a_word_the_model_hears_over_frames() {
+        // The same, the rest of the model's word (`edi`, `0`) lasting a frame or two: the token taken for the hint stays
+        // on its frame, to hear the model go on with its word there, rather than move on past the rest of it.
+        let (sam, x, quiet): (Frame, Frame, Frame) =
+            ((&[("▁sam", 0.0)], "▁sam", 0), (&[("▁x", 0.0)], "▁x", 0), (&[("", 0.0)], "", 0));
+        let (space, five, zero): (Frame, Frame, Frame) =
+            ((&[("▁", 0.0)], "▁", 0), (&[("5", 0.0)], "5", 0), (&[("0", 0.0)], "0", 0));
+        for lasts in 1..=2 {
+            let edi: Frame = (&[("edi", 0.0), ("▁", -0.5)], "e", lasts);
+            let samedi = [vec![sam, edi], vec![quiet; lasts - 1], vec![x]].concat();
+            assert_eq!(heard(&[], &samedi), "▁samedi▁x");
+            assert_eq!(heard(&["Sam"], &samedi), "▁samedi▁x", "lasting {lasts}");
+            let last: Frame = (&[("0", 0.0), ("▁", -0.5)], "0", lasts);
+            let five_hundred = [vec![space, five, zero, last], vec![quiet; lasts - 1], vec![x]].concat();
+            assert_eq!(heard(&[], &five_hundred), "▁500▁x");
+            assert_eq!(heard(&["50"], &five_hundred), "▁500▁x", "lasting {lasts}");
+        }
+    }
+
+    #[test]
+    fn past_its_goings_back_a_decoding_takes_the_models_own() {
+        let (sam, edi, stop): (Frame, Frame, Frame) = (
+            (&[("▁sam", 0.0)], "▁sam", 0),
+            (&[("edi", 0.0), ("▁", -0.5)], "e", 0),
+            (&[("e", 0.0), (".", -0.5)], "▁x", 0),
+        );
+        // Each `samedi` costs a going back (`▁` taken for `Sam`, then gone back on). `Sam.` after them stands while the
+        // decoding has goings back left; once it has none, the model's own `same` is written.
+        let decode = |samedis: usize| heard(&["Sam"], &[vec![[sam, edi]; samedis].concat(), vec![sam, stop]].concat());
+        assert_eq!(decode(BACKS - 1), format!("{}▁sam.▁x", "▁samedi".repeat(BACKS - 1)));
+        assert_eq!(decode(BACKS), format!("{}▁same", "▁samedi".repeat(BACKS)));
+    }
+
+    #[test]
+    fn two_hinted_tokens_gone_back_on_in_turn_at_one_step_leave_the_models_own() {
+        // After `▁sam`, both `▁` and `.` end the hint, raised over `edi`: each taken, then gone back on in turn as the
+        // model goes on with its word. (Going back must forget what the joint took since: `e`, written after either,
+        // is what it would write again otherwise.)
+        let frames: [Frame; 3] =
+            [(&[("▁sam", 0.0)], "▁sam", 0), (&[("edi", 0.0), ("▁", -0.5), (".", -1.0)], "e", 0), (&[("▁x", 0.0)], "▁x", 0)];
+        assert_eq!(heard(&["Sam"], &frames), "▁samedi▁x");
+    }
+
+    #[test]
+    fn a_hinted_token_taken_as_another_on_trial_ends_its_word_is_on_trial_in_its_turn() {
+        // `▁sam` taken over `▁ans`, on trial; `▁` then ends its word, taken for the hint over `edi`, on trial in its
+        // turn. The model going on with `e`, the decoding goes back to `▁`; the model's `edi` then breaks `▁sam`'s
+        // word, and the decoding goes back to it in turn: the model's own all along.
+        let mut frames: [Frame; 3] = [
+            (&[("▁ans", 0.0), ("▁sam", -0.5)], "▁sam", 0),
+            (&[("edi", 0.0), ("▁", -0.5)], "e", 0),
+            (&[("▁x", 0.0)], "▁x", 0),
+        ];
+        assert_eq!(heard(&[], &frames), "▁ansedi▁x");
+        assert_eq!(heard(&["Sam"], &frames), "▁ansedi▁x");
+        // Another word after `▁` instead: both stand.
+        frames[1].1 = "ns";
+        assert_eq!(heard(&["Sam"], &frames), "▁sam▁ns▁x");
+    }
+
+    /// A joint and prediction net of `width` and `vocab` tokens (the blank last), with weights made up but fixed, the
+    /// prediction net stepped by the blank as the decoding starts.
+    fn small_joint(frames: usize, width: usize, vocab: usize) -> Joint {
+        let mut seed = 7_u32;
+        let mut numbers = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    f32::from(u16::try_from(seed >> 16).unwrap_or(0)) / 32_768.0 - 1.0
+                })
+                .collect()
+        };
+        let mut dense = |rows: usize, cols: usize| Dense { weight: numbers(rows * cols), bias: numbers(rows), rows, cols };
+        let head = dense(vocab + 2, width);
+        let predictor = Predictor {
+            embedding: Vec::new(),
+            width,
+            ih: [dense(4 * width, width), dense(4 * width, width)],
+            hh: [dense(4 * width, width), dense(4 * width, width)],
+            out: dense(width, width),
+        };
+        let mut joint = Joint {
+            projected: numbers(frames * width),
+            logits: vec![0.0; head.rows],
+            head,
+            predictor: Predictor { embedding: numbers(vocab * width), ..predictor },
+            state: vec![vec![0.0; width]; 4],
+            g: Vec::new(),
+            hidden: vec![0.0; width],
+        };
+        joint.g = joint.predictor.step(vocab - 1, &mut joint.state);
+        joint
+    }
+
+    #[test]
+    fn the_joint_goes_back_to_what_it_held() {
+        let mut joint = small_joint(2, 8, 5);
+        joint.took(1);
+        let saved = joint.save();
+        let then = joint.logits(1).to_vec();
+        joint.took(2);
+        joint.took(0);
+        assert_ne!(joint.logits(1), then.as_slice());
+        joint.restore(saved);
+        assert_eq!(joint.logits(1), then.as_slice());
+        // And it goes on from there as if nothing had been taken since.
+        joint.took(3);
+        let mut fresh = small_joint(2, 8, 5);
+        fresh.took(1);
+        fresh.took(3);
+        assert_eq!(joint.logits(0), fresh.logits(0));
     }
 }
