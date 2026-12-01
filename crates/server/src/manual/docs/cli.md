@@ -143,6 +143,10 @@ Sets how many backups are kept; older ones go.
 
 Puts a backup back in place of the workspace, by its name (as `polybius backups` lists it) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost. A backup of the records alone (an update's where backups go nowhere, or what a rollback set aside) puts back only those: the repositories, the data folders, the agents' homes, the keys and the environment file stay as they are.
 
+### `polybius recover [--as-is]`
+
+Finishes or undoes a rollback stopped in the middle (one Polybius stopped during, see `updates`, Rolling back), as the server's start would: finished if the program running the command is the version the rollback brings back, undone if it is the one it began from. The server must be stopped. Any other build (a copy of the program, a local build) does nothing and says to start the server, whose own start does the same with the version in place. When nothing can end it (the data stands as no rollback leaves it), `--as-is` keeps the data as it stands: the rollback's journal and its copies of the backup are removed, and what it set aside stays whole in its folder (`.rolled-back-<moment>/` in the data folder), as does the backup it set aside. Look at the data before starting the server.
+
 ### `polybius archive`
 
 Says where the archive is: the folder that files and folders taken out of the channels' repositories are kept in (by an agent's `archive` tool).
