@@ -3607,6 +3607,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_holds_its_handle_though_another_workspace_s_agent_holds_it_too() {
+        let (state, data) = landing_workspace("shared-handle").await;
+        let (channel, repo, tree, base) = channel_with(&state, "shared", &[("a.rs", "fn a() {}\n")]).await;
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        // The agent (3) made @claude in this workspace; another workspace's first agent (made under the same handle,
+        // as each workspace's is) a minute ago.
+        let made = crate::db::now() - 60_000;
+        let (here, other) = (state.workspace.id, state.workspace.id + 1);
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO handle_history (user_id, handle, since, until, from_creation, workspace_id) VALUES
+                    (3, 'claude', 0, NULL, 1, ?1), (99, 'claude', ?2, NULL, 1, ?3)",
+                (here, made, other),
+            )
+            .await
+            .unwrap();
+        crate::signing::write_allowed_signers(&state).await;
+        // Its work, dated now, is its own: landed, and signed under its handle.
+        let tip = agent_commits(&tree, &repo, &agent_as(&state, None).await, &base, &[(&[("b.md", "b\n")], "docs: b")]);
+        let place = (channel.id, None);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Claude|claude@{host}|Claude|claude@{host}|G"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn a_commit_dated_later_than_now_is_held() {
         let (state, data) = landing_workspace("ahead").await;
         let (channel, repo, tree, base) = channel_with(&state, "ahead", &[("a.rs", "fn a() {}\n")]).await;
