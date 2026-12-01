@@ -1250,6 +1250,13 @@ async fn missing_libraries(layout: &Layout, at: &Path) -> Result<Vec<String>, St
     Ok(missing)
 }
 
+/// The system's packages the Playwright in use needs that the system lacks (what `sudo polybius install --tools`
+/// installs).
+pub async fn libraries_missing(layout: &Layout) -> Result<Vec<String>, String> {
+    let Some((_, at)) = current(layout, "playwright") else { return Ok(Vec::new()) };
+    missing_libraries(layout, &at).await
+}
+
 /// The packages in what `install-deps --dry-run` prints (its `apt-get install` line).
 fn needed_packages(said: &str) -> Vec<String> {
     let Some(line) = said.lines().find(|l| l.contains("apt-get install")) else { return Vec::new() };

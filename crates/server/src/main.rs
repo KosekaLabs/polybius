@@ -48,6 +48,7 @@ mod folders;
 mod gateway;
 mod harness;
 mod inbox;
+mod install;
 mod instructions;
 #[cfg(test)]
 mod internal_words;
