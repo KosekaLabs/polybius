@@ -428,11 +428,12 @@ fn ssh_with(layout: &Layout, channel: Id, host: &str, key: &FsPath, host_keys: &
 /// each party is (their username, GitHub's address for them if they linked their account), and the key of each party
 /// who signs, if Polybius keeps one.
 async fn people(state: &AppState) -> (Owners, HashMap<Id, PathBuf>) {
-    let authors = crate::contributions::Authors::load(state).await;
+    let (users, mut authors) = crate::contributions::Authors::read(state).await;
     let mut parties = HashMap::new();
     let mut signers = HashMap::new();
-    for user in crate::auth::all_users(&state.db).await.unwrap_or_default() {
+    for user in users {
         let choices = crate::signing::choices(state, &user).await;
+        authors.chose(&user, &choices);
         let github = match (&user.github_login, user.github_id) {
             (Some(login), Some(id)) => Some(format!("{id}+{login}@users.noreply.github.com")),
             _ => None,

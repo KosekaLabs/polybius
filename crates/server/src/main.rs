@@ -656,6 +656,8 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     if failed > 0 {
         tracing::warn!("The model providers of {failed} workspaces could not all be settled (the next start tries again)");
     }
+    // (Which handle each party held when: what this version did not write itself, before anything changes a handle.)
+    handle_history::settle(&install).await;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;

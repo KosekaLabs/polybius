@@ -10,7 +10,7 @@
 //!
 //! A handle given up is free for anyone at once, so an address at the server's host (`handle@host`) and a handle in an
 //! `Asked-by` line name whoever held that handle when the commit was made (see `handle_history`): its author's time
-//! for its author, its committer's time for its committer and for its lines. The others (GitHub's, those chosen) name
+//! for its author and for its lines (written with it), its committer's time for its committer. The others (GitHub's, those chosen) name
 //! their party whenever.
 
 use std::{
@@ -105,7 +105,7 @@ impl Whom {
         if self.agent {
             return self.authors.party(&commit.committer, commit.committed) == me;
         }
-        commit.asked_by.iter().any(|name| self.names.contains(name) || self.authors.holder(name, commit.committed) == me)
+        commit.asked_by.iter().any(|name| self.names.contains(name) || self.authors.holder(name, commit.time) == me)
     }
 }
 
@@ -155,22 +155,36 @@ impl Authors {
     /// The workspace's parties, as they are now and as they were (the handles they held), each person known by the
     /// address they chose for their commits too (see `signing`).
     pub async fn load(state: &AppState) -> Self {
+        let (users, mut authors) = Self::read(state).await;
+        for user in &users {
+            authors.chose(user, &crate::signing::choices(state, user).await);
+        }
+        authors
+    }
+
+    /// The workspace's parties as they are now, and what tells them apart, as they are now and as they were (the
+    /// handles they held), before the addresses they chose are known (see `chose`).
+    pub async fn read(state: &AppState) -> (Vec<User>, Self) {
         let users = match crate::auth::all_users(&state.db).await {
             Ok(users) => users,
             Err(e) => {
                 tracing::warn!("Could not read the parties, to tell who wrote the commits: {e}");
-                return Self::default();
+                return (Vec::new(), Self::default());
             }
         };
         let history = crate::handle_history::all(&state.accounts).await.unwrap_or_else(|e| {
             tracing::warn!("Could not read who held which handle, to tell who wrote the commits: {e}");
             Vec::new()
         });
-        let mut authors = Self::of(&users, &history, &state.public_origin);
-        for user in users.iter().filter(|u| !u.is_agent) {
-            authors.add(&crate::signing::choices(state, user).await.identity.address, user.id);
+        let authors = Self::of(&users, &history, &state.public_origin);
+        (users, authors)
+    }
+
+    /// Knows `user` by the address their commits carry, as `choices` says (a person's, which they may choose).
+    pub fn chose(&mut self, user: &User, choices: &crate::signing::Choices) {
+        if !user.is_agent {
+            self.add(&choices.identity.address, user.id);
         }
-        authors
     }
 
     /// The party whose address `address` was at `at`.
@@ -361,6 +375,7 @@ mod tests {
             handle: handle.into(),
             since,
             until,
+            at_creation: since == 0,
         };
         // The agent Aria (1) was @aria until 1000 s, then @ari; a new agent (2) is @aria from 2000 s. Bo (3) was @bo
         // until 1000 s, then @bob; Cy (4) is @bo from 1500 s.
@@ -402,8 +417,10 @@ mod tests {
         assert!(whom(&aria).counts(&new) && !whom(&aria).counts(&old));
         assert!(whom(&bob).counts(&old) && !whom(&bob).counts(&new));
         assert!(whom(&cy).counts(&new) && !whom(&cy).counts(&old));
-        // And who asked, by the handle held when it was committed.
-        let asked_then = commit_at(500_000, "x@elsewhere.example", "aria@host.example", &["bo"]);
+        // And who asked, by the handle held when it was written (its author's time: committed again later, it says
+        // the same).
+        let asked_then =
+            Commit { committed: 1_600_000, ..commit_at(500_000, "x@elsewhere.example", "aria@host.example", &["bo"]) };
         let asked_now = commit_at(1_600_000, "x@elsewhere.example", "aria@host.example", &["@bo"]);
         assert!(whom(&bob).counts(&asked_then) && !whom(&cy).counts(&asked_then));
         assert!(whom(&cy).counts(&asked_now) && !whom(&bob).counts(&asked_now));
