@@ -434,6 +434,9 @@ fn at_host<'a>(address: &'a str, host: &str) -> Option<&'a str> {
     address.rsplit_once('@').filter(|(_, at)| at.eq_ignore_ascii_case(host)).map(|(handle, _)| handle)
 }
 
+/// Why an address at the server's host is refused on someone's commits: it is another's handle's.
+const OWN_HANDLE: &str = polybius_protocol::words::phrase("An address at this server on your commits is your own handle's.");
+
 /// Keeps a person's choices, each only if given (an empty name or address: back to the suggested one). An address at
 /// the server's host is only ever their own handle's (another's names someone else).
 async fn keep(state: &AppState, me: &User, form: &EditCommits) -> ApiResult<()> {
@@ -444,7 +447,7 @@ async fn keep(state: &AppState, me: &User, form: &EditCommits) -> ApiResult<()> 
     if let Some(handle) = email.as_deref().and_then(|email| at_host(email, host))
         && !handle.eq_ignore_ascii_case(&me.username)
     {
-        return Err(bad(polybius_protocol::words::phrase("An address at this server on your commits is your own handle's.")));
+        return Err(bad(OWN_HANDLE));
     }
     let db = &state.accounts;
     if let Some(name) = &name {
@@ -509,8 +512,9 @@ pub async fn rotate(State(state): State<AppState>, CurrentUser(me): CurrentUser)
     .await
 }
 
-/// Keeps what a new account chose at its sign-up (`form`) about its commits, and makes its key if it signs. What
-/// cannot be kept is said in the log, not refused: the account is made already, and the settings can change it.
+/// Keeps what a new account chose at its sign-up (`form`, checked first by `check_sign_up`) about its commits, and
+/// makes its key if it signs. What still cannot be kept (the database failing) is said in the log, not refused: the
+/// account is made already, and the settings can change it.
 pub async fn signed_up(state: &AppState, user: &User, form: &SignUp) {
     let choices = EditCommits {
         name: Some(form.commit_name.clone()),
@@ -529,9 +533,11 @@ pub async fn signed_up(state: &AppState, user: &User, form: &SignUp) {
     }
 }
 
-/// Checks a sign-up's choices about commits before the account is made, so a missing or bad name or address is
-/// refused first: every account says the name and the address its commits carry (the address need not receive mail).
-pub fn check_sign_up(form: &SignUp) -> ApiResult<()> {
+/// Checks a sign-up's choices about commits before the account is made (as `username`, on a server people open at
+/// `public_origin`), so a missing or bad name or address is refused first, as is what `keep` would not keep: every
+/// account says the name and the address its commits carry (the address need not receive mail), and an address at the
+/// server's host is only ever their own handle's.
+pub fn check_sign_up(form: &SignUp, username: &str, public_origin: &str) -> ApiResult<()> {
     let bad = |problem: &'static str| ApiError::BadRequest(problem.into());
     if form.commit_name.trim().is_empty() {
         return Err(bad(polybius_protocol::words::phrase("Give the name your commits will carry.")));
@@ -540,7 +546,12 @@ pub fn check_sign_up(form: &SignUp) -> ApiResult<()> {
         return Err(bad(polybius_protocol::words::phrase("Give the address your commits will carry (it need not receive mail).")));
     }
     polybius_protocol::clean_commit_name(&form.commit_name).map_err(bad)?;
-    polybius_protocol::clean_commit_email(&form.commit_email).map_err(bad)?;
+    let email = polybius_protocol::clean_commit_email(&form.commit_email).map_err(bad)?;
+    if let Some(handle) = at_host(&email, crate::repos::host_of(public_origin))
+        && !handle.eq_ignore_ascii_case(username)
+    {
+        return Err(bad(OWN_HANDLE));
+    }
     Ok(())
 }
 

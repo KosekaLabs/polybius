@@ -230,7 +230,7 @@ pub async fn sign_up(
         // (The invite's workspace answers from here on.)
         let state =
             state.install().by_id(workspace).ok_or_else(|| ApiError::NotFound("This workspace does not exist.".into()))?;
-        crate::signing::check_sign_up(&form)?;
+        crate::signing::check_sign_up(&form, &username, &state.public_origin)?;
         let language =
             polybius_protocol::clean_language(&form.language).map_err(|problem| ApiError::BadRequest(problem.into()))?;
         let display_name = match form.display_name.trim() {
