@@ -244,6 +244,28 @@ impl Calls {
         *held(&self.jail) = jail.map(Arc::new);
     }
 
+    /// What runs its jobs from now on, without what it binds from `folders` (see `agent_jobs::Jail::without`): changed
+    /// in one step, so a narrowing from elsewhere meanwhile is never undone. Answers what it was and what it is now.
+    pub fn narrow_jail(
+        &self,
+        folders: &[std::path::PathBuf],
+    ) -> Option<(Arc<crate::agent_jobs::Jail>, Arc<crate::agent_jobs::Jail>)> {
+        let mut jail = held(&self.jail);
+        let was = jail.clone()?;
+        let narrower = Arc::new(was.without(folders));
+        *jail = Some(narrower.clone());
+        Some((was, narrower))
+    }
+
+    /// What runs its jobs from now on, `was` again, if it is still `narrowed` (what `narrow_jail` took it to from
+    /// `was`): never undoing a change made to it since, a narrowing from elsewhere among them.
+    pub fn restore_jail(&self, (was, narrowed): (Arc<crate::agent_jobs::Jail>, Arc<crate::agent_jobs::Jail>)) {
+        let mut now = held(&self.jail);
+        if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &narrowed)) {
+            *now = Some(was);
+        }
+    }
+
     /// Whether it is an import of the agent's old memory file.
     fn importing(&self) -> bool {
         self.importing.load(std::sync::atomic::Ordering::SeqCst)
@@ -356,6 +378,11 @@ impl Tools {
     /// Whom its calls are for, to change it (see `Following`).
     pub fn following(&self) -> Following {
         self.asker.clone()
+    }
+
+    /// What its calls share (what runs its jobs among it), to read from outside its piece of work.
+    pub fn calls(&self) -> Arc<Calls> {
+        self.calls.clone()
     }
 
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
@@ -901,7 +928,7 @@ async fn parties(state: &AppState) -> Result<Value, String> {
 async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let channels = known_channels(state).await?;
-    let archived = crate::archive::readable_archived(state, caller.agent.id).await;
+    let archived = crate::archive::readable_archived(state, caller.agent.id).await.map_err(failed)?;
     let mut listed: Vec<Value> = channels
         .iter()
         .map(|c| {
@@ -1425,7 +1452,7 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
             let Some(name) = from.trim().strip_prefix('#').or_else(|| from.trim().strip_prefix('\u{FF03}')) else {
                 return Err(problem);
             };
-            let archived = crate::archive::readable_archived(state, agent.id).await;
+            let archived = crate::archive::readable_archived(state, agent.id).await.map_err(failed)?;
             return match find_channel(archived, name.trim()) {
                 Ok(channel) => {
                     let said = format!("#{} (archived)", channel.name);

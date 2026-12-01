@@ -87,18 +87,22 @@ pub(crate) async fn wake_kept(
             }
             return Err(NotGiven::dropped(crate::work::no_longer_in(channel)));
         }
-        // (Nor while whether it works there cannot be told: kept, and given again.)
+        // (Nor while whether it works there cannot be told: kept, and given again; said not kept when it could not be,
+        // so the caller gives it some other way.)
         crate::work::Membership::Unknown => {
             let problem = crate::work::not_known_in(channel.id);
             tracing::info!("{} is not told {kind} in channel {} for now: {problem}", agent.username, channel.id);
-            match kept {
-                Some(id) => crate::told::retried(state, id, false).await,
+            let kept = match kept {
+                Some(id) => {
+                    crate::told::retried(state, id, false).await;
+                    true
+                }
                 None => {
                     let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
-                    crate::told::keep_undelivered(state, agent, channel, kept, &said, &problem).await;
+                    crate::told::keep_undelivered(state, agent, channel, kept, &said, &problem).await
                 }
-            }
-            return Err(NotGiven { problem, kept: true });
+            };
+            return Err(NotGiven { problem, kept });
         }
     }
     if crate::work::message_session_as(place, agent.id, asker, request, channel, &said, kind).await {
@@ -136,9 +140,12 @@ pub(crate) async fn wake_kept(
                 tracing::info!("{} was not told {what}: {problem}", agent.username);
                 crate::work::note_for(&own, place, agent.id, asker.id, &said).await;
             }
+            // (Kept, to be given again; or, when it cannot be kept, into its next input.)
             (Err(problem), None) => {
                 let kept = crate::told::Undelivered { asker: asker.id, request, thread_root: thread, kind };
-                crate::told::keep_undelivered(&own, &agent, &channel, kept, &said, &problem).await;
+                if !crate::told::keep_undelivered(&own, &agent, &channel, kept, &said, &problem).await {
+                    crate::work::note_for(&own, place, agent.id, asker.id, &said).await;
+                }
             }
         }
     });

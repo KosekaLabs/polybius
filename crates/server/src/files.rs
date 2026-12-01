@@ -484,6 +484,24 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
     Ok(())
 }
 
+/// Takes the attachments of the channel `channel_id`'s messages off, on `conn`, which the caller holds (in its
+/// transaction, deleting the channel): their rows and what is kept of them. Answers their ids: their files are deleted
+/// once the change is in (`remove_stored`), and stay if it is rolled back.
+pub(crate) async fn take_off_channel(conn: &turso::Connection, channel_id: Id) -> turso::Result<Vec<Id>> {
+    let of_channel = "SELECT id FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?1)";
+    let mut ids = Vec::new();
+    let mut rows = conn.query(of_channel, [channel_id]).await?;
+    while let Some(row) = rows.next().await? {
+        ids.push(row.get::<Id>(0)?);
+    }
+    drop(rows);
+    for table in KEPT_OF_ATTACHMENTS {
+        conn.execute(&format!("DELETE FROM {table} WHERE attachment_id IN ({of_channel})"), [channel_id]).await?;
+    }
+    conn.execute(&format!("DELETE FROM attachments WHERE id IN ({of_channel})"), [channel_id]).await?;
+    Ok(ids)
+}
+
 /// What is kept of each attachment beside it (where people stopped in a voice message, who fetched a file): it goes
 /// with the attachment.
 const KEPT_OF_ATTACHMENTS: [&str; 2] = ["voice_positions", "file_fetches"];
