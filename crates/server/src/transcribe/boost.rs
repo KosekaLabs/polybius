@@ -21,6 +21,11 @@
 //! - **What each token does** from where the matching stands (the node, and how many of the letters that led there
 //!   were spelled since a hint was last complete) is worked out once for each place reached, over the whole
 //!   vocabulary, as a short list of the tokens that do something; any other token starts over, and brings nothing.
+//! - **A token taken for a hint stands only once its word is whole**: one taken for a hint (the model's own best
+//!   was another) is on trial until the word of the hint it began ends (the next letter starts a word or is neither
+//!   letter nor digit, or the decoding ends). If the model writes something else first, the decoder goes back to it
+//!   and takes the next best (`redux::greedy`): a hint never leaves the start of its word (`▁par` of `Parakeet`) where
+//!   something else was said (`pas`).
 //! - **Whether to write at all is the model's**: when the blank (nothing more at this frame) is its likeliest, it is
 //!   taken, as without hints; the hints only choose which token is written, so they never drop a word the model
 //!   writes.
@@ -67,6 +72,8 @@ pub struct Boost {
     depth: Vec<u16>,
     /// Whether a hint ends at the node (itself, or one of its ends).
     ends: Vec<bool>,
+    /// Whether a word of a hint ends at the node: a hint does, or one goes on there with its next word.
+    whole: Vec<bool>,
     /// Whether each letter ends the word before it: the mark that starts a word, or any character neither letter nor
     /// digit.
     boundary: Vec<bool>,
@@ -168,6 +175,10 @@ impl Boost {
                 }
             }
         }
+        let word = letters.get(&WORD).map(|w| usize::from(*w));
+        let whole = (0..depth.len())
+            .map(|node| ends[node] || (node != 0 && word.is_some_and(|w| Self::child(&next, &depth, width, node, w))))
+            .collect();
         let letter = |c: char| letters.get(&c).copied().map_or(if ends_word(c) { ending } else { in_word }, usize::from);
         let pieces = vocabulary
             .iter()
@@ -176,7 +187,14 @@ impl Boost {
                 spelled.into_iter().map(|l| u16::try_from(l).unwrap_or(u16::MAX)).collect()
             })
             .collect();
-        Self { next, width, depth, ends, boundary, pieces, bonus, held: HELD }
+        Self { next, width, depth, ends, whole, boundary, pieces, bonus, held: HELD }
+    }
+
+    /// Whether the table's next node from `node` by `letter` is its child in the trie (the match goes on, one letter
+    /// longer), not where a failure goes: a failure always ends on a shorter match, so a lighter node.
+    fn child(next: &[u32], depth: &[u16], width: usize, node: usize, letter: usize) -> bool {
+        let child = next[node * width + letter] as usize;
+        child != 0 && depth[child] == depth[node] + u16::from(node != 0)
     }
 
     /// Whether there are no hints.
@@ -212,6 +230,24 @@ impl Boost {
         (at, own_kept + own, before_kept + before)
     }
 
+    /// What `token`, from `at`, does to the word of a hint that a token taken for the hint began (`opening`: it is
+    /// that token): ends the word (the next letter after it ends a word), goes on with it, or breaks it (a letter the
+    /// hint does not go on with; the token that began it may have begun it anywhere in its piece).
+    fn carry(&self, at: State, token: usize, opening: bool) -> Carry {
+        let mut node = at.node as usize;
+        for (i, &letter) in self.pieces.get(token).map_or(&[][..], Vec::as_slice).iter().enumerate() {
+            let letter = usize::from(letter);
+            if self.whole[node] && self.boundary[letter] && (i > 0 || !opening) {
+                return Carry::Whole;
+            }
+            if !opening && !Self::child(&self.next, &self.depth, self.width, node, letter) {
+                return Carry::Broken;
+            }
+            node = self.next[node * self.width + letter] as usize;
+        }
+        Carry::Going
+    }
+
     /// What each token does from `at`: the tokens that do something other than start over and bring nothing, each
     /// with what it adds to its score (the letters it adds, and up to `held` of those before it that it keeps) and
     /// where the matching stands after it. (Neither the blank nor a token that spells nothing, which leave the matching
@@ -228,46 +264,97 @@ impl Boost {
     }
 }
 
-/// The hints at work in one decoding: where the matching stands, and what each place reached does, worked out once.
+/// What a token does to the word of a hint that a token taken for the hint began (`Boost::carry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Carry {
+    Whole,
+    Going,
+    Broken,
+}
+
+/// The hints at work in one decoding: where the matching stands, whether a token taken for a hint is on trial (the
+/// word of the hint it began not yet whole), and what each place reached does, worked out once.
 pub struct Boosting<'a> {
     boost: &'a Boost,
     blank: usize,
     at: State,
+    trying: bool,
     known: HashMap<State, Vec<(usize, f32, State)>>,
+}
+
+/// Where the hints stood, for the decoder to go back to (`Boosting::mark`).
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    at: State,
+    trying: bool,
 }
 
 impl<'a> Boosting<'a> {
     pub fn new(boost: &'a Boost, blank: usize) -> Self {
-        Self { boost, blank, at: State::default(), known: HashMap::new() }
+        Self { boost, blank, at: State::default(), trying: false, known: HashMap::new() }
     }
 
-    /// The token the decoder takes, given the joint's token logits (the blank's among them): the blank if it is the
-    /// likeliest, else the best of the others, each raised by the letters it adds to a hint.
-    pub fn choose(&mut self, logits: &[f32]) -> usize {
+    /// The token the decoder takes, given the joint's token logits (the blank's among them), leaving out the hinted
+    /// tokens `passed` (taken for a hint at this step before, and gone back on): the blank if it is the likeliest, else
+    /// the best of the others, each raised by the letters it adds to a hint. And whether it was taken for a hint (the
+    /// model's own best is another).
+    pub fn choose(&mut self, logits: &[f32], passed: &[usize]) -> (usize, bool) {
         let best = super::redux::argmax(logits);
         if self.boost.is_empty() || best == self.blank {
-            return best;
+            return (best, false);
         }
         let (boost, blank, at) = (self.boost, self.blank, self.at);
         let listed = self.known.entry(at).or_insert_with(|| boost.from(at, blank));
         let mut chosen = (best, logits[best]);
         for &(token, score, _) in listed.iter() {
             let raised = logits.get(token).map_or(f32::NEG_INFINITY, |l| l + score);
-            if raised > chosen.1 {
+            if raised > chosen.1 && !passed.contains(&token) {
                 chosen = (token, raised);
             }
         }
-        chosen.0
+        (chosen.0, chosen.0 != best)
     }
 
-    /// The decoder took `token` (the blank, or a token that spells nothing, leaves a match as it stands).
-    pub fn took(&mut self, token: usize) {
+    /// The decoder took `token` (`hinted`: for a hint; the blank, or a token that spells nothing, leaves a match as it
+    /// stands). False if it breaks the word of a hint that a token on trial began: the decoder goes back to that token.
+    pub fn took(&mut self, token: usize, hinted: bool) -> bool {
         if self.boost.is_empty() || token == self.blank || self.boost.pieces.get(token).is_none_or(Vec::is_empty) {
-            return;
+            return true;
         }
         let (boost, blank, at) = (self.boost, self.blank, self.at);
         let listed = self.known.entry(at).or_insert_with(|| boost.from(at, blank));
         self.at = listed.iter().find(|(t, _, _)| *t == token).map_or(State::default(), |(_, _, after)| *after);
+        match (self.trying, hinted) {
+            (true, _) => match boost.carry(at, token, false) {
+                Carry::Broken => return false,
+                Carry::Whole => self.trying = false,
+                Carry::Going => {}
+            },
+            // (A token taken only for the hint it completes, which spells nothing after it on a hint, stands at once.)
+            (false, true) => self.trying = self.at.owed > 0 && boost.carry(at, token, true) != Carry::Whole,
+            (false, false) => {}
+        }
+        true
+    }
+
+    /// Whether a token taken for a hint is on trial: the word of the hint it began not yet whole.
+    pub fn trying(&self) -> bool {
+        self.trying
+    }
+
+    /// Whether the decoding, ended here, leaves the word of a hint on trial whole (the end ends a word).
+    pub fn whole_at_end(&self) -> bool {
+        !self.trying || self.boost.whole[self.at.node as usize]
+    }
+
+    /// Where the hints stand, to go back to.
+    pub fn mark(&self) -> Mark {
+        Mark { at: self.at, trying: self.trying }
+    }
+
+    /// Back to where the hints stood at `mark`.
+    pub fn back(&mut self, mark: Mark) {
+        (self.at, self.trying) = (mark.at, mark.trying);
     }
 }
 
@@ -398,33 +485,33 @@ mod tests {
         let none = Boost::default();
         let mut plain = Boosting::new(&none, BLANK);
         for (best, second) in [("▁ans", "▁"), ("bus", "bius"), ("▁et", ".")] {
-            assert_eq!(plain.choose(&logits(id(best), id(second), 0.3)), id(best));
-            plain.took(id(best));
+            assert_eq!(plain.choose(&logits(id(best), id(second), 0.3), &[]).0, id(best));
+            plain.took(id(best), false);
         }
         // A lone `▁`, which could start the hint, is not favoured over another word.
         let boost = hints(&["100 000"]);
         let mut boosted = Boosting::new(&boost, BLANK);
-        assert_eq!(boosted.choose(&logits(id("▁et"), id("▁"), 0.3)), id("▁et"));
+        assert_eq!(boosted.choose(&logits(id("▁et"), id("▁"), 0.3), &[]).0, id("▁et"));
         // With the hint, after `▁100`: `▁` (on to `000`) wins over `▁ans` it was a little below (by the letter it adds,
         // and two of the three before it), but not over a token likelier still.
         for piece in ["▁", "1", "0", "0"] {
-            boosted.took(id(piece));
+            boosted.took(id(piece), false);
         }
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 0.5)), id("▁"));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 2.5)), id("▁"));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 3.5)), id("▁ans"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 0.5), &[]).0, id("▁"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 2.5), &[]).0, id("▁"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 3.5), &[]).0, id("▁ans"));
         // Whether to write is the model's: its likeliest blank is taken even where `▁` would go on with the hint (a pause
         // in the middle of it, which leaves the match as it stands), and a token it would rather write than nothing is
         // never held back for the hint.
-        assert_eq!(boosted.choose(&logits(BLANK, id("▁"), 0.5)), BLANK);
-        assert_eq!(boosted.choose(&logits(id("▁ans"), BLANK, 0.5)), id("▁ans"));
+        assert_eq!(boosted.choose(&logits(BLANK, id("▁"), 0.5), &[]).0, BLANK);
+        assert_eq!(boosted.choose(&logits(id("▁ans"), BLANK, 0.5), &[]).0, id("▁ans"));
         // A token that spells nothing leaves the match as it stands, and is never favoured.
         assert!(boost.from(boosted.at, BLANK).iter().all(|(token, _, _)| *token != id("")));
-        boosted.took(id(""));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 0.5)), id("▁"));
+        boosted.took(id(""), false);
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 0.5), &[]).0, id("▁"));
         // Once the match is broken, it starts over: no token is favoured any more.
-        boosted.took(id("▁ans"));
-        assert_eq!(boosted.choose(&logits(id("▁et"), id("."), 0.3)), id("▁et"));
+        boosted.took(id("▁ans"), false);
+        assert_eq!(boosted.choose(&logits(id("▁et"), id("."), 0.3), &[]).0, id("▁et"));
     }
 
     #[test]
@@ -432,21 +519,57 @@ mod tests {
         let boost = Boost::new(&["Grace Hopper Labs Polybius".to_owned()], &vocabulary(), BONUS);
         let mut boosted = Boosting::new(&boost, BLANK);
         for piece in ["▁grace", "▁hopper", "▁labs"] {
-            boosted.took(id(piece));
+            boosted.took(id(piece), false);
         }
         // `▁is`, 10 above `▁p` (or `▁poly`, which would go on with the hint further), is what was said: what goes on
         // with the hint counts the letters it adds, and only two of the 17 before.
-        assert_eq!(boosted.choose(&logits(id("▁is"), id("▁p"), 10.0)), id("▁is"));
-        assert_eq!(boosted.choose(&logits(id("▁is"), id("▁poly"), 10.0)), id("▁is"));
+        assert_eq!(boosted.choose(&logits(id("▁is"), id("▁p"), 10.0), &[]).0, id("▁is"));
+        assert_eq!(boosted.choose(&logits(id("▁is"), id("▁poly"), 10.0), &[]).0, id("▁is"));
         // A close call still goes the hint's way.
-        assert_eq!(boosted.choose(&logits(id("▁is"), id("▁p"), 1.0)), id("▁p"));
+        assert_eq!(boosted.choose(&logits(id("▁is"), id("▁p"), 1.0), &[]).0, id("▁p"));
     }
 
     #[test]
     fn a_hint_raises_neither_a_longer_word_nor_its_token() {
         let boost = Boost::new(&["Sam".to_owned()], &vocabulary(), BONUS);
         let mut boosted = Boosting::new(&boost, BLANK);
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁same"), 0.5)), id("▁ans"));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁Sam"), 0.5)), id("▁Sam"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁same"), 0.5), &[]).0, id("▁ans"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁Sam"), 0.5), &[]).0, id("▁Sam"));
+    }
+
+    #[test]
+    fn a_token_taken_for_a_hint_stands_only_once_the_word_it_began_is_whole() {
+        let boost = Boost::new(&["Sam".to_owned(), "Polybius".to_owned(), "entre 50".to_owned()], &vocabulary(), BONUS);
+        let mut boosted = Boosting::new(&boost, BLANK);
+        let start = boosted.mark();
+        // Taken for the hint, `▁Sam` is on trial: a letter that goes on within the word breaks it (the decoder goes
+        // back), the start of another word makes it whole; so does the end of the decoding.
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁Sam"), 0.5), &[]), (id("▁Sam"), true));
+        assert!(boosted.took(id("▁Sam"), true) && boosted.trying() && boosted.whole_at_end());
+        assert!(!boosted.took(id("e"), false));
+        boosted.back(start);
+        assert!(boosted.took(id("▁Sam"), true) && boosted.took(id("▁ans"), false) && !boosted.trying());
+        // Gone back on, it is passed over at that step: the model's own best is taken.
+        boosted.back(start);
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁Sam"), 0.5), &[id("▁Sam")]), (id("▁ans"), false));
+        // A word cut into tokens is whole only at its end, whatever comes after.
+        assert!(boosted.took(id("▁poly"), true) && boosted.trying() && !boosted.whole_at_end());
+        assert!(!boosted.took(id("bus"), false));
+        boosted.back(start);
+        assert!(boosted.took(id("▁poly"), true) && boosted.took(id("bius"), false) && boosted.trying());
+        assert!(boosted.took(id("."), false) && !boosted.trying());
+        // In a phrase, each word: `▁entre` stands once it ends, whatever comes after it.
+        boosted.back(start);
+        assert!(boosted.took(id("▁entre"), true) && boosted.trying());
+        assert!(boosted.took(id("▁"), false) && !boosted.trying());
+        // Taken only for completing a hint the model wrote itself (`▁` rather than `e` after `▁Sam`), a token stands
+        // at once.
+        boosted.back(start);
+        assert!(boosted.took(id("▁Sam"), false));
+        assert_eq!(boosted.choose(&logits(id("e"), id("▁"), 0.5), &[]), (id("▁"), true));
+        assert!(boosted.took(id("▁"), true) && !boosted.trying());
+        // A token the model chose itself is never on trial.
+        boosted.back(start);
+        assert!(boosted.took(id("▁poly"), false) && !boosted.trying() && boosted.took(id("bus"), false));
     }
 }
