@@ -176,8 +176,30 @@ struct Answer {
     ready: bool,
     #[serde(default)]
     heard: Heard,
+    /// How long decoding the recording took, in seconds (all before the part too, when it was decoded from its start).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    decoding: f64,
+    /// Whether the part, far into the recording, was decoded from its start: the recording could not be sought in
+    /// (see `super::decode_opened`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fell_back: bool,
     #[serde(default)]
     problem: Option<String>,
+}
+
+fn is_zero(seconds: &f64) -> bool {
+    *seconds == 0.0
+}
+
+/// What the worker heard of a part (see `Held::ask`), and how: how long it took from asking to its answer (never the
+/// wait for it before), how much of that was decoding the recording, and whether the part was reached by decoding all
+/// before it (the recording could not be sought in).
+#[derive(Debug, Default)]
+pub struct Part {
+    pub heard: Heard,
+    pub took: Duration,
+    pub decoding: Duration,
+    pub fell_back: bool,
 }
 
 /// Starts looking after the worker: the model is loaded, and stays so while it may.
@@ -320,7 +342,7 @@ pub fn deadline() -> tokio::time::Instant {
 pub async fn transcribe(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<Heard, String> {
     loop {
         if let Ok(heard) = hold(state, until, false).await?.ask(ask).await {
-            return heard.map(|(heard, _)| heard);
+            return heard.map(|part| part.heard);
         }
     }
 }
@@ -374,7 +396,7 @@ impl Held {
     /// never the wait for it before: a voice message heard first, the model loading), or the problem it had with the
     /// recording; or, as the outer error, what went wrong with the worker itself (it is ended, and loaded again).
     /// Dropped while the worker is at it, the worker is ended at once (see `Asking`).
-    pub async fn ask(mut self, ask: &Ask) -> Result<Result<(Heard, Duration), String>, String> {
+    pub async fn ask(mut self, ask: &Ask) -> Result<Result<Part, String>, String> {
         self.0.settled = false;
         let Some(worker) = self.0.worker() else {
             self.0.settled = true;
@@ -384,7 +406,7 @@ impl Held {
         let answered = ask_worker(worker, ask).await;
         self.0.settled = true;
         match answered {
-            Ok(Ok(heard)) => Ok(Ok((heard, hearing.elapsed()))),
+            Ok(Ok(part)) => Ok(Ok(Part { took: hearing.elapsed(), ..part })),
             // (The worker is well: the recording was not.)
             Ok(Err(problem)) => Ok(Err(problem)),
             Err(problem) => {
@@ -451,6 +473,8 @@ async fn spawn(dir: &Path) -> Result<Resident, String> {
     // (The socket the recordings are handed over by: its end the worker's, as its descriptor `WORKER_FILES` across its
     // start; ours never waits, so a worker that stopped reading it never holds the server up.)
     let (files, theirs) = socket_pair().map_err(|e| e.to_string())?;
+    // (Never one of the worker's input and outputs, which are put in place before it is moved to `WORKER_FILES`.)
+    let theirs = past_stdio(theirs).map_err(|e| e.to_string())?;
     // SAFETY: a plain `fcntl` on a descriptor this process owns (`files`), which takes no pointer.
     if unsafe { libc::fcntl(files.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
         return Err(std::io::Error::last_os_error().to_string());
@@ -527,7 +551,7 @@ fn worker_command(dir: &Path) -> Result<tokio::process::Command, String> {
 
 /// Asks the worker, and reads its answer: the transcript, or the problem it had with the recording; or what went wrong
 /// with the worker itself (it stopped, or did not answer).
-async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Heard, String>, String> {
+async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Part, String>, String> {
     use tokio::io::AsyncWriteExt;
     // (The recording first, numbered, then the line that says it was sent, with its number.)
     let passed = match &ask.file {
@@ -550,7 +574,12 @@ async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Heard, St
     let answer: Answer = serde_json::from_str(&answer).map_err(|e| format!("its answer: {e}"))?;
     Ok(match answer.problem {
         Some(problem) => Err(problem),
-        None => Ok(answer.heard),
+        None => Ok(Part {
+            heard: answer.heard,
+            took: Duration::ZERO,
+            decoding: Duration::try_from_secs_f64(answer.decoding).unwrap_or_default(),
+            fell_back: answer.fell_back,
+        }),
     })
 }
 
@@ -607,7 +636,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
             };
             heard(&engine, &ask, file.as_ref(), &hints.1)
         }) {
-                Ok(heard) => Answer { heard, ..Answer::default() },
+                Ok((heard, decoding, fell_back)) => Answer { heard, decoding, fell_back, ..Answer::default() },
                 Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
             };
         say(&answer);
@@ -615,13 +644,16 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with its hints made ready (`boost`): its
-/// words' times, and the stretch heard, from the recording's start.
-fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost) -> Result<Heard, String> {
-    let mut audio = match file {
+/// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
+/// its hints made ready (`boost`): its words' times, and the stretch heard, from the recording's start; with how long
+/// decoding it took, in seconds, and whether it was decoded from its start to reach the part (see `Answer`).
+fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost) -> Result<(Heard, f64, bool), String> {
+    let decoding = std::time::Instant::now();
+    let (mut audio, fell_back) = match file {
         Some(file) => super::decode_file(file, ask.from, ask.to)?,
         None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
     };
+    let decoding = decoding.elapsed().as_secs_f64();
     super::level::level(&mut audio);
     let mut heard = engine.transcribe(&audio, boost).map_err(|e| e.to_string())?;
     for Word { from, to, .. } in &mut heard.words {
@@ -630,7 +662,7 @@ fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost
     }
     heard.from += ask.from;
     heard.to += ask.from;
-    Ok(heard)
+    Ok((heard, decoding, fell_back))
 }
 
 /// The environment variable naming the worker's end of the socket recordings are handed over by (see `pass`).
@@ -638,6 +670,24 @@ const FILES: &str = "POLYBIUS_WORKER_FILES";
 
 /// Where the worker's end of that socket is, in the worker: the first descriptor past its input and outputs.
 const WORKER_FILES: std::os::fd::RawFd = 3;
+
+/// `fd` itself, or, when it is one of the standard input and outputs' numbers (0 to 2, one of them closed in this
+/// process), a copy of it past them (closed across a program's start, as `fd` was), `fd` closed.
+fn past_stdio(fd: std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    if fd.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(fd);
+    }
+    // SAFETY: a plain `fcntl` on a descriptor this process owns, which takes no pointer; the copy it answers is owned
+    // once.
+    unsafe {
+        let copy = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, WORKER_FILES);
+        if copy == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(std::os::fd::OwnedFd::from_raw_fd(copy))
+    }
+}
 
 /// Two connected sockets to hand recordings over by (see `pass`): each handed over as a record of its own
 /// (`SOCK_SEQPACKET`), its number and its file together; both closed across a program's start.
@@ -658,28 +708,37 @@ pub(crate) fn socket_pair() -> std::io::Result<(std::os::fd::OwnedFd, std::os::f
 /// reads without opening anything (see `receive`).
 pub(crate) fn pass(socket: &std::os::fd::OwnedFd, file: &std::fs::File, number: u64) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
+    pass_all(socket, &[file.as_raw_fd()], number)
+}
+
+/// The same, of the descriptors `fds` together (two at most): one, but in a test.
+fn pass_all(socket: &std::os::fd::OwnedFd, fds: &[std::os::fd::RawFd], number: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    assert!(!fds.is_empty() && fds.len() <= 2);
     let mut bytes = number.to_le_bytes();
     let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
-    // (Aligned as a control message's header is: room for one descriptor's.)
+    // (Aligned as a control message's header is: room for two descriptors'.)
     let mut control = [0_u64; 4];
     #[allow(clippy::cast_possible_truncation)]
-    let one = size_of::<libc::c_int>() as u32;
+    let size = size_of_val(fds) as u32;
     loop {
         // SAFETY: `msghdr` is plain data, all zeroes a valid empty one; its pointers are set to `iov` and `control`,
-        // which outlive the call, and its control message is written within `control` (`CMSG_SPACE` of one descriptor
-        // is no more than its 32 bytes), where `CMSG_FIRSTHDR` places it.
+        // which outlive the call, and its control message is written within `control` (`CMSG_SPACE` of two
+        // descriptors is no more than its 32 bytes), where `CMSG_FIRSTHDR` places it.
         let sent = unsafe {
             let mut message: libc::msghdr = std::mem::zeroed();
             message.msg_iov = &raw mut iov;
             message.msg_iovlen = 1;
             message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = libc::CMSG_SPACE(one) as _;
+            message.msg_controllen = libc::CMSG_SPACE(size) as _;
             debug_assert!(message.msg_controllen <= size_of_val(&control));
             let header = libc::CMSG_FIRSTHDR(&raw const message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(one) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>(), file.as_raw_fd());
+            (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+            for (i, fd) in fds.iter().enumerate() {
+                std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>().add(i), *fd);
+            }
             libc::sendmsg(socket.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
         };
         if sent >= 0 {
@@ -716,17 +775,29 @@ pub(crate) fn receive(socket: &std::os::fd::OwnedFd) -> std::io::Result<(std::fs
                 }
                 return Err(error);
             }
-            let header = libc::CMSG_FIRSTHDR(&raw const message);
-            let file = (!header.is_null()
-                && (*header).cmsg_level == libc::SOL_SOCKET
-                && (*header).cmsg_type == libc::SCM_RIGHTS)
-                .then(|| std::fs::File::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>())));
-            return match file {
+            // (Every descriptor that came is owned, so that any but the one expected is closed.)
+            let (mut fds, mut one) = (Vec::new(), true);
+            let mut header = libc::CMSG_FIRSTHDR(&raw const message);
+            while !header.is_null() {
+                if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                    let length = (*header).cmsg_len as usize;
+                    let count = length.saturating_sub(libc::CMSG_LEN(0) as usize) / size_of::<libc::c_int>();
+                    for i in 0..count {
+                        let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>().add(i));
+                        fds.push(std::os::fd::OwnedFd::from_raw_fd(fd));
+                    }
+                    one &= length == libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
+                }
+                header = libc::CMSG_NXTHDR(&raw const message, header);
+            }
+            return match fds.pop() {
                 _ if received == 0 => Err(std::io::Error::other("the server is gone")),
-                Some(file) if usize::try_from(received) == Ok(bytes.len())
+                Some(fd) if one
+                    && fds.is_empty()
+                    && usize::try_from(received) == Ok(bytes.len())
                     && message.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) == 0 =>
                 {
-                    Ok((file, u64::from_le_bytes(bytes)))
+                    Ok((std::fs::File::from(fd), u64::from_le_bytes(bytes)))
                 }
                 _ => Err(std::io::Error::other("no file came")),
             };
@@ -765,6 +836,7 @@ pub(super) mod tests {
     pub(super) const OTHERS_WAIT: Duration = Duration::from_secs(60);
     #[test]
     fn a_recording_handed_over_is_the_one_its_line_names() {
+        use std::os::fd::AsRawFd;
         let dir = std::env::temp_dir().join(format!("polybius-handed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |name: &str| {
@@ -784,6 +856,16 @@ pub(super) mod tests {
         // One numbered past the line's is never taken for its recording.
         pass(&ours, &file("fourth"), 4).unwrap();
         assert!(received(&theirs, 3).unwrap_err().contains("not the one asked for"));
+        // Two files at once are not a recording: both let go of, and the next one read.
+        let (fifth, sixth) = (file("fifth"), file("sixth"));
+        pass_all(&ours, &[fifth.as_raw_fd(), sixth.as_raw_fd()], 5).unwrap();
+        assert!(receive(&theirs).unwrap_err().to_string().contains("no file came"));
+        pass(&ours, &file("seventh"), 7).unwrap();
+        assert_eq!(read(received(&theirs, 7).unwrap()), "seventh");
+        // A socket's end at one of the standard numbers is moved past them; one past them is kept as it is.
+        let (_, end) = socket_pair().unwrap();
+        let number = end.as_raw_fd();
+        assert_eq!(past_stdio(end).unwrap().as_raw_fd(), number);
         // The server gone, it says so rather than wait.
         drop(ours);
         assert!(received(&theirs, 5).unwrap_err().contains("did not come"));
