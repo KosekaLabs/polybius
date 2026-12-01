@@ -242,6 +242,7 @@ async fn advance(state: AppState, slot: String) {
                 entry.done = cut;
                 entry.heard.words.extend(heard.words);
                 entry.heard.speech += heard.speech;
+                entry.heard.to = cut;
             }
             Ok(None) => return,
             Err(problem) => {
@@ -336,13 +337,15 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
 }
 
 /// What a voice message recorded live says: the parts heard while it was recorded (`parts`, their words' times from
-/// its start), then what was heard in the rest after them. A rest with no speech in it (a silence at the end: none
-/// heard) leaves the parts as they are; only a rest that failed fails it all (and the voice message is transcribed
-/// whole). The admins' `corrections` are applied to the whole once joined, never part by part: one may span two.
+/// its start), then what was heard in the rest after them, the stretch heard running on to the rest's end. A rest with
+/// no speech in it (a silence at the end: none heard) adds no word to the parts, only its quiet; only a rest that
+/// failed fails it all (and the voice message is transcribed whole). The admins' `corrections` are applied to the
+/// whole once joined, never part by part: one may span two.
 fn joined(mut parts: Heard, rest: Result<Option<Heard>, String>, corrections: &[Correction]) -> Result<Heard, String> {
     if let Some(rest) = rest? {
         parts.words.extend(rest.words);
         parts.speech += rest.speech;
+        parts.to = parts.to.max(rest.to);
     }
     super::corrections::apply(corrections, &mut parts.words);
     Ok(parts)
@@ -391,6 +394,8 @@ mod tests {
         let said = |words: &[(f64, &str)]| Heard {
             words: words.iter().map(|(at, text)| crate::transcribe::Word { from: *at, to: at + 0.5, text: (*text).into() }).collect(),
             speech: words.len() as f64 * 0.5,
+            from: words.first().map_or(0.0, |w| w.0),
+            to: words.last().map_or(0.0, |w| w.0 + 0.5),
         };
         let parts = || said(&[(0.0, "First"), (0.5, "part."), (9.0, "Second"), (9.5, "part.")]);
         let text = |heard: Result<Heard, String>| heard.unwrap().text();
@@ -399,6 +404,10 @@ mod tests {
         let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")]))), &[]).unwrap();
         assert_eq!(all.text(), "First part. Second part. The end.");
         assert_eq!((all.words[4].from, all.speech), (12.0, 3.0));
+        // The stretch heard runs on to the rest's end, a silent rest's included: its quiet shows as a pause.
+        assert_eq!((all.from, all.to), (0.0, 13.0));
+        let quiet = joined(parts(), Ok(Some(Heard { from: 10.0, to: 25.0, ..Heard::default() })), &[]).unwrap();
+        assert!(crate::transcribe::written(&quiet).ends_with("[0:10–0:25] …"), "{}", crate::transcribe::written(&quiet));
         assert_eq!(text(joined(Heard::default(), Ok(Some(said(&[(0.0, "All.")]))), &[])), "All.");
         assert!(joined(parts(), Err("the model failed".into()), &[]).is_err());
         // The corrections apply to the whole once joined: one whose words span the last part and the rest is matched.
