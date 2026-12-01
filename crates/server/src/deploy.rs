@@ -1118,14 +1118,29 @@ fn swap_in(new: &Path, current: &Path) -> std::io::Result<()> {
 /// would: see `rollback::Identity`), else, on a disk that links no file twice, a copy with its time, made beside it
 /// first (`old.part`), written to the disk, then renamed to `old`: so `old` is never a copy cut short by a stop, nor
 /// one without its time (which would pass for a version before: see `not_beside_itself`). A stop while it is made leaves
-/// `old.part`, which the next start removes.
+/// `old.part`, which the next start removes. Never over something already at `old` (every caller makes room for it
+/// first): that may be the only copy of a program, and nothing is done.
 fn keep_beside(current: &Path, old: &Path) -> std::io::Result<()> {
+    let taken = || {
+        std::fs::symlink_metadata(old).is_ok().then(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} is there already: {} is not kept there", old.display(), current.display()),
+            )
+        })
+    };
+    if let Some(taken) = taken() {
+        return Err(taken);
+    }
     if linked(current, old).is_ok() {
         return Ok(());
     }
     let part = beside(old, ".part");
     remove(&part)?;
-    let copied = copied_with_time(current, &part).and_then(|()| renamed(&part, old));
+    let copied = copied_with_time(current, &part).and_then(|()| match taken() {
+        Some(taken) => Err(taken),
+        None => renamed(&part, old),
+    });
     if copied.is_err() {
         let _ = remove(&part);
     }
@@ -1224,9 +1239,10 @@ fn exchange_paths(current: &Path, old: &Path) -> std::io::Result<()> {
 /// `keep_beside`), then `old` renamed over `current`, then `current.swap` renamed to `old`, each step written to the
 /// disk. A stop in between leaves `current.swap`, which the next start puts right (see `not_beside_itself`). If a step
 /// fails, what was done is undone the same way, and both are as they were (unless an undo fails too, which the error
-/// says; or the step was made though it said it failed, the program that was in place then left at `current.swap` for
-/// the next start to put beside). What another exchange left at `current.swap` goes first if it is either program; else
-/// nothing is done.
+/// says; or the second step was made though it said it failed, the program that was in place then left at
+/// `current.swap` for the next start to put beside). A last step said to have failed but made all the same is the
+/// exchange done. What another exchange left at `current.swap` goes first if it is either program; else nothing is
+/// done.
 fn exchange_files(current: &Path, old: &Path) -> std::io::Result<()> {
     let swap = beside(current, ".swap");
     if std::fs::symlink_metadata(&swap).is_ok() {
@@ -1254,6 +1270,13 @@ fn exchange_files(current: &Path, old: &Path) -> std::io::Result<()> {
     }
     sync_folder(current);
     if let Err(e) = renamed(&swap, old) {
+        // (Said to have failed, but made all the same, on a disk over the network say: the exchange is done, and an
+        // undo would find `old` taken.)
+        if std::fs::symlink_metadata(&swap).is_err() && std::fs::symlink_metadata(old).is_ok() {
+            sync_folder(current);
+            tracing::warn!("{} said it could not go to {} ({e}), but it went: the exchange is done", swap.display(), old.display());
+            return Ok(());
+        }
         // (`current` holds what was `old`, `swap` what was `current`: the one kept at `old` too, the other put back.)
         let undone = keep_beside(current, old).and_then(|()| renamed(&swap, current));
         sync_folder(current);
@@ -2369,9 +2392,10 @@ fn beside_web(web: &Path) -> Vec<PathBuf> {
 /// (the very file, or a copy of it with its time: see `keep_beside`): an update's swap stopped after it kept the program
 /// in place beside it, before it put the new one in its place (see `swap_in`). It is no version before, and goes: a
 /// rollback to it would put the update's backup back under the same version. So do copies a stop cut short, of it
-/// (`.old.part`) or of the program in place kept aside by an exchange (`.swap.part`: see `exchange_files`). Then what an exchange of programs left at `.swap` (see `exchange_files`): the program in place
-/// itself (it stopped before the one beside came in place) goes; else the one that was in place, which goes beside it
-/// as `.old` if none is there (it stopped before it went there).
+/// (`.old.part`) or of the program in place kept aside by an exchange (`.swap.part`: see `exchange_files`). Then what
+/// an exchange of programs left at `.swap` (see `exchange_files`): the program in place itself (it stopped before the
+/// one beside came in place) goes; else the one that was in place, which goes beside it as `.old` if none is there (it
+/// stopped before it went there).
 fn not_beside_itself(layout: &Layout, exe: &Path) {
     let log = layout.update_log();
     let old = beside(exe, ".old");
@@ -3887,6 +3911,21 @@ pub(crate) mod tests {
         assert_eq!(all(), (was.clone(), None, new.clone()));
         not_beside_itself(&layout, &current);
         assert_eq!(all(), (was.clone(), new.clone(), None));
+        // The last, the one that was in place going beside, the same: the exchange is done, and nothing is undone (an
+        // undo would find the one beside taken, and put the other over it).
+        crate::rollback::tests::made_but_fails(&old);
+        exchange_files(&current, &old).unwrap();
+        assert_eq!(all(), (new.clone(), was.clone(), None));
+        not_beside_itself(&layout, &current);
+        assert_eq!(all(), (new.clone(), was.clone(), None));
+        // A program is never kept over what is there already: neither linked there, nor copied (a disk that links no
+        // file twice).
+        assert!(keep_beside(&current, &old).is_err());
+        crate::rollback::tests::fail(&root, "", Some("polybius.old"));
+        assert!(keep_beside(&current, &old).is_err());
+        crate::rollback::tests::fail(&root, "", None);
+        assert_eq!(all(), (new.clone(), was.clone(), None));
+        assert!(!beside(&old, ".part").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
