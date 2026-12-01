@@ -274,19 +274,17 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     DROP INDEX providers_by_agent;
     CREATE UNIQUE INDEX providers_one_per_agent ON providers(workspace_id, agent_id) WHERE agent_id IS NOT NULL;
     ",
-    // 11: a handle given up is free for anyone at once (see `mentions`): nothing reads the handles renamed a while ago
-    // (migration 7) any more. Their table stays, rows and all, for the version before brought back onto this data: an
+    // 11: a handle given up is free for anyone at once (see `mentions`): the handles renamed a while ago (migration 7)
+    // hold nothing for their party any more (only when each was given up is read, by `handle_history::settle`). Their
+    // table stays, rows and all, for the version before brought back onto this data: an
     // update run by the deploy code of before records no backup, so its rollback puts the program back alone, on the
     // data as it is, and an older version opens newer data without a word (`Db::open` runs what it lacks and refuses
     // nothing; only an update's rehearsal refuses data newer than its version), then reads this table. A later
     // migration drops it, once every rollback restores the update's backup.
     "",
     // 12: which party held which handle, from when until when (see `handle_history`): a handle given up is free for
-    // anyone at once, and what was made under it stays its holder's then. Seeded from what is known: the handles given
-    // up that the version before still kept (migration 7: given up 30 days before their `until`, never after now, held
-    // since the rename before, else since the account was made); each handle held now, since the last of those
-    // renames, else since the account was made; and a removed agent's handle until its removal, which only its
-    // workspace knows (so until the next to hold it took it, else now), then `<handle>~<id>`.
+    // anyone at once, and what was made under it stays its holder's then. Its rows of what came before are brought in
+    // at every start (`handle_history::settle`), as is whatever a version before did on this data.
     "
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
@@ -296,34 +294,6 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
-    INSERT INTO handle_history (user_id, handle, since, until)
-        SELECT r.user_id, lower(r.handle),
-            COALESCE((SELECT MAX(p.until) FROM retired_handles p WHERE p.user_id = r.user_id AND p.until < r.until)
-                - 2592000000, u.created_at),
-            MIN(r.until - 2592000000, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
-        FROM retired_handles r JOIN users u ON u.id = r.user_id
-        WHERE lower(r.handle) <> lower(u.username);
-    UPDATE handle_history SET since = until WHERE since > until;
-    INSERT INTO handle_history (user_id, handle, since)
-        SELECT u.id, lower(u.username),
-            COALESCE((SELECT MAX(h.until) FROM handle_history h WHERE h.user_id = u.id), u.created_at)
-        FROM users u WHERE instr(u.username, '~') = 0;
-    CREATE TABLE removed_seed (user_id INTEGER NOT NULL, handle TEXT NOT NULL, since INTEGER NOT NULL, until INTEGER);
-    INSERT INTO removed_seed (user_id, handle, since)
-        SELECT u.id, lower(substr(u.username, 1, instr(u.username, '~') - 1)),
-            COALESCE((SELECT MAX(h.until) FROM handle_history h WHERE h.user_id = u.id), u.created_at)
-        FROM users u WHERE instr(u.username, '~') > 0;
-    UPDATE removed_seed SET until = MIN(
-        COALESCE((SELECT MIN(h.since) FROM handle_history h
-                  WHERE h.handle = removed_seed.handle AND h.since > removed_seed.since),
-                 CAST(strftime('%s', 'now') AS INTEGER) * 1000),
-        COALESCE((SELECT MIN(o.since) FROM removed_seed o
-                  WHERE o.handle = removed_seed.handle AND o.since > removed_seed.since),
-                 CAST(strftime('%s', 'now') AS INTEGER) * 1000));
-    INSERT INTO handle_history (user_id, handle, since, until) SELECT user_id, handle, since, until FROM removed_seed;
-    INSERT INTO handle_history (user_id, handle, since)
-        SELECT s.user_id, lower(u.username), s.until FROM removed_seed s JOIN users u ON u.id = s.user_id;
-    DROP TABLE removed_seed;
     ",
 ];
 
@@ -691,36 +661,49 @@ pub struct Change<'a> {
     pub github: Option<Option<(&'a str, i64)>>,
 }
 
-/// Changes a party's account (see `Change`). The workspaces' copies are written by the caller (`Installation::mirror`).
+/// Changes a party's account (see `Change`), all of it or nothing. The workspaces' copies are written by the caller
+/// (`Installation::mirror`).
 pub async fn change(accounts: &Db, user: Id, change: Change<'_>) -> ApiResult<()> {
     let conn = accounts.conn().await;
-    if let Some(username) = change.username {
-        let mut rows = conn.query("SELECT username FROM users WHERE id = ?1", [user]).await?;
-        let old: Option<String> = rows.next().await?.map(|r| r.get(0)).transpose()?;
-        drop(rows);
-        conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", (username, user)).await?;
-        if let Some(old) = old {
-            crate::handle_history::changed(&conn, user, &old, username, now()).await?;
+    conn.execute("BEGIN", ()).await?;
+    let changed = async {
+        if let Some(username) = change.username {
+            let mut rows = conn.query("SELECT username FROM users WHERE id = ?1", [user]).await?;
+            let old: Option<String> = rows.next().await?.map(|r| r.get(0)).transpose()?;
+            drop(rows);
+            conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", (username, user)).await?;
+            if let Some(old) = old {
+                crate::handle_history::changed(&conn, user, &old, username, now()).await?;
+            }
         }
-    }
-    if let Some(name) = change.display_name {
-        conn.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (name, user)).await?;
-    }
-    if let Some(bio) = change.bio {
-        conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio, user)).await?;
-    }
-    if let Some(avatar) = change.avatar {
-        conn.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (avatar, user)).await?;
-    }
-    match change.github {
-        Some(Some((login, id))) => {
-            conn.execute("UPDATE users SET github_login = ?1, github_id = ?2 WHERE id = ?3", (login, id, user)).await?;
+        if let Some(name) = change.display_name {
+            conn.execute("UPDATE users SET display_name = ?1 WHERE id = ?2", (name, user)).await?;
         }
-        Some(None) => {
-            conn.execute("UPDATE users SET github_login = NULL, github_id = NULL WHERE id = ?1", [user]).await?;
+        if let Some(bio) = change.bio {
+            conn.execute("UPDATE users SET bio = ?1 WHERE id = ?2", (bio, user)).await?;
         }
-        None => {}
+        if let Some(avatar) = change.avatar {
+            conn.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (avatar, user)).await?;
+        }
+        match change.github {
+            Some(Some((login, id))) => {
+                conn.execute("UPDATE users SET github_login = ?1, github_id = ?2 WHERE id = ?3", (login, id, user)).await?;
+            }
+            Some(None) => {
+                conn.execute("UPDATE users SET github_login = NULL, github_id = NULL WHERE id = ?1", [user]).await?;
+            }
+            None => {}
+        }
+        Ok::<_, turso::Error>(())
     }
+    .await;
+    match changed {
+        Ok(()) => conn.execute("COMMIT", ()).await?,
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(e.into());
+        }
+    };
     Ok(())
 }
 
@@ -810,19 +793,33 @@ pub async fn agents_of(accounts: &Db, workspace: Id) -> ApiResult<Vec<Id>> {
 pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_name: &str) -> ApiResult<Id> {
     let created = now();
     let conn = accounts.conn().await;
-    conn.execute(
-        "INSERT INTO users (username, display_name, is_agent, workspace_id, created_at) VALUES (?1, ?2, 1, ?3, ?4)",
-        (username, display_name, workspace, created),
-    )
-    .await?;
-    let id = conn.last_insert_rowid();
-    crate::handle_history::taken(&conn, id, username, created).await?;
-    conn.execute(
-        "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, 'agent', ?3)",
-        (workspace, id, created),
-    )
-    .await?;
-    Ok(id)
+    conn.execute("BEGIN", ()).await?;
+    let made = async {
+        conn.execute(
+            "INSERT INTO users (username, display_name, is_agent, workspace_id, created_at) VALUES (?1, ?2, 1, ?3, ?4)",
+            (username, display_name, workspace, created),
+        )
+        .await?;
+        let id = conn.last_insert_rowid();
+        crate::handle_history::taken(&conn, id, username, created).await?;
+        conn.execute(
+            "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, 'agent', ?3)",
+            (workspace, id, created),
+        )
+        .await?;
+        Ok::<_, turso::Error>(id)
+    }
+    .await;
+    match made {
+        Ok(id) => {
+            conn.execute("COMMIT", ()).await?;
+            Ok(id)
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e.into())
+        }
+    }
 }
 
 /// Takes the agent `agent` out of `workspace` for good (a head removed it): it is no longer a party there, its handle is
@@ -836,12 +833,24 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
     drop(rows);
     let kept = if handle.contains('~') { handle.clone() } else { format!("{handle}~{agent}") };
     let at = now();
-    conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
-    conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
-    crate::handle_history::changed(&conn, agent, &handle, &kept, at).await?;
-    // (The handles the version before still kept as its own are free too, as that version freed them: see
-    // `handle_history`.)
-    conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
+    conn.execute("BEGIN", ()).await?;
+    let taken_out = async {
+        conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
+        conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
+        crate::handle_history::changed(&conn, agent, &handle, &kept, at).await?;
+        // (The handles the version before still kept as its own are free too, as that version freed them: see
+        // `handle_history`.)
+        conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
+        Ok::<_, turso::Error>(())
+    }
+    .await;
+    match taken_out {
+        Ok(()) => conn.execute("COMMIT", ()).await?,
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(e.into());
+        }
+    };
     drop(conn);
     db.conn()
         .await
@@ -1108,13 +1117,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_handles_held_before_are_seeded_once_migrated() {
+    async fn the_handles_held_before_and_through_a_rollback_are_brought_in_at_start() {
         let folder = std::env::temp_dir().join(format!("polybius-handle-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join(FILE).to_string_lossy().into_owned();
         // Before migration 12: Ada; Bo, once @b, then @bo (each kept a while: 30 days past each rename), now @bob; the
-        // agent Aria removed, its handle since taken by another agent; the agent Eve removed, its handle no one's since.
+        // agent Aria removed at 6500, its handle since taken by another agent made at 7000; the agent Eve removed, when
+        // no workspace served says; the agent Cy, made at 500 as @y and renamed @x at 6000 with nothing recorded, once
+        // the agent Di, made at 100 as @x, was removed at 5000.
         let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 12).await.unwrap();
         let month = 30 * 24 * 60 * 60 * 1000_i64;
         older
@@ -1123,7 +1134,8 @@ mod tests {
             .execute_batch(&format!(
                 "INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
                     (1, 'ada', 'Ada', 0, NULL, 1000), (2, 'bob', 'Bo', 0, NULL, 2000), (3, 'aria~3', 'Aria', 1, NULL, 1500),
-                    (4, 'aria', 'Aria', 1, 1, 7000), (5, 'eve~5', 'Eve', 1, NULL, 1600);
+                    (4, 'aria', 'Aria', 1, 1, 7000), (5, 'eve~5', 'Eve', 1, NULL, 1600), (6, 'x', 'Cy', 1, 1, 500),
+                    (7, 'x~7', 'Di', 1, NULL, 100);
                  INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
                     ('b', 2, NULL, {}), ('bo', 2, NULL, {});",
                 3000 + month,
@@ -1132,36 +1144,86 @@ mod tests {
             .await
             .unwrap();
         drop(older);
-        let before = crate::db::now();
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
-        let mut held: Vec<(Id, String, i64, Option<i64>)> = crate::handle_history::all(&accounts)
+        let held = async || {
+            let mut held: Vec<(Id, String, i64, Option<i64>, bool)> = crate::handle_history::all(&accounts)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.user, h.handle, h.since, h.until, h.at_creation))
+                .collect();
+            held.sort_by_key(|a| (a.0, a.2));
+            held
+        };
+        let rows = |rows: &[(Id, &str, i64, Option<i64>, bool)]| -> Vec<(Id, String, i64, Option<i64>, bool)> {
+            rows.iter()
+                .map(|(user, handle, since, until, first)| (*user, (*handle).to_owned(), *since, *until, *first))
+                .collect()
+        };
+        let mut removed = std::collections::HashMap::from([(3, 6500), (7, 5000)]);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 10_000).await.unwrap(), 7);
+        let expected = [
+            (1, "ada", 1000, None, true),
+            (2, "b", 2000, Some(3000), true),
+            (2, "bo", 3000, Some(5000), false),
+            (2, "bob", 5000, None, false),
+            (3, "aria", 1500, Some(6500), true),
+            (3, "aria~3", 6500, None, false),
+            (4, "aria", 7000, None, true),
+            // (Until now, as no removal is known: a guess.)
+            (5, "eve", 1600, Some(10_000), true),
+            (5, "eve~5", 10_000, None, false),
+            // (Di's removal is known, Cy's rename is not: Cy took @x once Di gave it up, as far as anyone knows.)
+            (6, "x", 5000, None, false),
+            (7, "x", 100, Some(5000), true),
+            (7, "x~7", 5000, None, false),
+        ];
+        assert_eq!(held().await, rows(&expected));
+        // Again, nothing changes.
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 11_000).await.unwrap(), 0);
+        assert_eq!(held().await, rows(&expected));
+        // A rollback, and the version before at work on this data, writing no row: Ada renamed @adele at 12000 (by a
+        // version that still records renames), Bo renamed @bobby (by one that does not), the agent Aria (4) removed at
+        // 13000, and a person made @aria at 14000.
+        accounts
+            .conn()
             .await
-            .unwrap()
-            .into_iter()
-            .map(|h| (h.user, h.handle, h.since, h.until))
-            .collect();
-        held.sort_by_key(|a| (a.0, a.2));
-        // Eve held @eve until the migration (no one took it since), then @eve~5.
-        let eve_until = held.iter().find(|h| h.1 == "eve").and_then(|h| h.3).unwrap();
-        // (Kept to the second, as SQL tells the time.)
-        assert!(eve_until >= before / 1000 * 1000 && eve_until <= crate::db::now(), "{eve_until}");
-        let expected: Vec<(Id, String, i64, Option<i64>)> = [
-            (1, "ada", 1000, None),
-            (2, "b", 2000, Some(3000)),
-            (2, "bo", 3000, Some(5000)),
-            (2, "bob", 5000, None),
-            (3, "aria", 1500, Some(7000)),
-            (3, "aria~3", 7000, None),
-            (4, "aria", 7000, None),
-            (5, "eve", 1600, Some(eve_until)),
-            (5, "eve~5", eve_until, None),
-        ]
-        .into_iter()
-        .map(|(user, handle, since, until)| (user, handle.to_owned(), since, until))
-        .collect();
-        assert_eq!(held, expected);
+            .execute_batch(&format!(
+                "UPDATE users SET username = 'adele' WHERE id = 1;
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('ada', 1, NULL, {});
+                 UPDATE users SET username = 'bobby' WHERE id = 2;
+                 UPDATE users SET username = 'aria~4', workspace_id = NULL WHERE id = 4;
+                 INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
+                    (8, 'aria', 'Aria', 0, NULL, 14000);",
+                12_000 + month
+            ))
+            .await
+            .unwrap();
+        removed.insert(4, 13_000);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 20_000).await.unwrap(), 4);
+        let expected = [
+            (1, "ada", 1000, Some(12_000), true),
+            (1, "adele", 12_000, None, false),
+            (2, "b", 2000, Some(3000), true),
+            (2, "bo", 3000, Some(5000), false),
+            // (Renamed with nothing recorded: held until now, as far as anyone knows.)
+            (2, "bob", 5000, Some(20_000), false),
+            (2, "bobby", 20_000, None, false),
+            (3, "aria", 1500, Some(6500), true),
+            (3, "aria~3", 6500, None, false),
+            (4, "aria", 7000, Some(13_000), true),
+            (4, "aria~4", 13_000, None, false),
+            (5, "eve", 1600, Some(10_000), true),
+            (5, "eve~5", 10_000, None, false),
+            (6, "x", 5000, None, false),
+            (7, "x", 100, Some(5000), true),
+            (7, "x~7", 5000, None, false),
+            (8, "aria", 14_000, None, true),
+        ];
+        assert_eq!(held().await, rows(&expected));
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 21_000).await.unwrap(), 0);
         // From then on, every change is kept as it is made.
-        let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 8000).await.unwrap();
+        let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 30_000).await.unwrap();
         change(&accounts, cy, Change { username: Some("cyd"), ..Default::default() }).await.unwrap();
         let cy_held: Vec<(String, bool)> = crate::handle_history::all(&accounts)
             .await
