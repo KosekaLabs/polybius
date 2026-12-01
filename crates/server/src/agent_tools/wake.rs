@@ -36,6 +36,15 @@ pub(crate) async fn wake_kept(
     kept: Option<Id>,
 ) -> Result<&'static str, String> {
     let place = (channel.id, thread);
+    // (Never in a channel the agent no longer works in, taken out of it or archived: what was kept for it there is
+    // dropped, never given again.)
+    if let Err(problem) = super::working_in(state, agent.id, channel.id).await {
+        tracing::info!("{} is not told {kind} in channel {}: it no longer works there", agent.username, channel.id);
+        if let Some(id) = kept {
+            crate::told::retried(state, id, true).await;
+        }
+        return Err(problem);
+    }
     if crate::work::message_session_as(place, agent.id, asker, channel, &said, kind).await {
         tracing::info!("{}'s session in channel {} was told {kind}", agent.username, channel.id);
         if let Some(id) = kept {
@@ -64,6 +73,10 @@ pub(crate) async fn wake_kept(
             (Err(problem), None) if problem.ends_with("stopped it") => {
                 tracing::info!("{} was not told {what}: {problem}", agent.username);
                 crate::work::note_for(&own, place, agent.id, asker.id, &said).await;
+            }
+            // (Kept to be given again, but in a channel it no longer works in: taken out of it meanwhile.)
+            (Err(problem), None) if !crate::work::works_in(&own, agent.id, channel.id).await => {
+                tracing::info!("{} was not told {what}: {problem}", agent.username);
             }
             (Err(problem), None) => {
                 crate::told::keep_undelivered(&own, &agent, asker.id, &channel, thread, kind, &said, &problem).await;
