@@ -367,6 +367,32 @@ pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
+/// Writes to the disk everything written on the file system that holds `path` (a file or a folder): every file and
+/// folder made or changed there lasts through a power cut once it is. Answers why not (where the system tells: a write
+/// to the disk that failed since). (One a test can make fail, as a rename into `path`: see `tests::fail`.)
+pub(crate) fn sync_fs(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::fails(path) {
+        return Err(std::io::Error::other("a failure made for a test"));
+    }
+    let opened = std::fs::File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open through the call.
+        if unsafe { libc::syncfs(opened.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(opened);
+        // SAFETY: no argument; it writes every file system to the disk.
+        unsafe { libc::sync() };
+    }
+    Ok(())
+}
+
 /// Renames `from` to `to`, making the folders it goes into.
 fn rename_into(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
