@@ -528,6 +528,12 @@ pub fn renew_when_idle(agent: Id) -> bool {
     true
 }
 
+/// Whether the agent's session closes once idle to be made anew (see `renew_when_idle`): a test's.
+#[cfg(test)]
+pub fn renewing(agent: Id) -> bool {
+    find(agent).is_some_and(|session| session.renewing.load(Ordering::SeqCst))
+}
+
 /// Lets the agent's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
 /// with `Happening::Closed { why: Some(Why::Released) }`. Waits until it has let it go. Answers whether one was kept
 /// there.
@@ -760,7 +766,7 @@ pub fn spawn_with(
     limits: Limits,
 ) -> std::io::Result<()> {
     use crate::harness::Harness;
-    let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
+    let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol();
     spawn(agent, focus, command, protocol, events, limits)
 }
 
@@ -1297,7 +1303,7 @@ pub(crate) mod tests {
     fn user_line(text: &str) -> String {
         use crate::harness::Harness;
         let code = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude"));
-        String::from_utf8(code.protocol(true).input(text)).unwrap().trim_end_matches('\n').to_owned()
+        String::from_utf8(code.protocol().input(text)).unwrap().trim_end_matches('\n').to_owned()
     }
 
     /// Tests whose sessions are of an agent every test workspace has (its id the same in each) take turns with it: an
@@ -1731,7 +1737,7 @@ pub(crate) mod tests {
         let child = command.spawn().unwrap();
         let keeper = tokio::spawn(crate::keeper::serve(listener, child));
         use crate::harness::Harness;
-        let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
+        let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol();
         attach(place, asked(place, 7), protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_live(place));
         send(place, "hello").await.unwrap();
@@ -1764,7 +1770,7 @@ pub(crate) mod tests {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let keeper = tokio::spawn(crate::keeper::serve(listener, command.spawn().unwrap()));
         use crate::harness::Harness;
-        let protocol = || crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol(true);
+        let protocol = || crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol();
         attach(place, asked(place, 7), protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_kept(place));
         // It starts a task in the background, answers, and is let go while the task runs.

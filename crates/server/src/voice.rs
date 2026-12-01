@@ -57,7 +57,8 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
         let transcript = if let Some(live) = kept_live(id, heard_live) {
             crate::transcribe::written(heard.insert(live))
         } else if crate::transcribe::by_command() {
-            by_command(id, &path).await
+            // (The admins' corrections, on what the command printed too.)
+            crate::transcribe::corrected_text(&state, &by_command(id, &path).await).await
         } else if crate::transcribe::on(&state).await {
             match crate::transcribe::transcript(&state, &path).await {
                 Ok(whole) => crate::transcribe::written(heard.insert(whole)),

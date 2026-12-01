@@ -62,8 +62,7 @@ pub(crate) mod view;
 pub(crate) use session::{adopt_all, reviews_kept, sweep_keepers, taken_back};
 pub use session::{resident_told, resident_work};
 
-/// The admin changed how long `agent`'s sessions may run: its sessions running have the new limit at once (a piece of
-/// work run once keeps the limit it started with).
+/// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
     session::limit_changed(agent, limit);
 }
@@ -1239,7 +1238,8 @@ pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 /// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
 /// (see `view`): its own copy of each channel it is a member of, with the channel's repository and data folder, and
 /// the agent's one inbox and session. With its workspace tools, it reaches the workspace's people; `gpu` gives it the
-/// graphics cards (see `agent_access::gpu_args`), when the admin lets it.
+/// graphics cards (see `agent_access::gpu_args`), when the admin lets it. `session`: it runs the agent's session (named
+/// to it, under this program's supervisor), not its jobs (see `job_jail`).
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1249,7 +1249,7 @@ fn contained(
     gpu: &[std::ffi::OsString],
     agent_tools: Option<&crate::agent_tools::Tools>,
     place: crate::jobs::Place,
-    resident: bool,
+    session: bool,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("nice");
     command.arg("-n").arg("10").arg(bwrap);
@@ -1334,7 +1334,7 @@ fn contained(
     set("POLYBIUS_TOOLS", view::TOOLS.as_ref());
     set("POLYBIUS_BUILD_LOCK", view::BUILD_LOCK.as_ref());
     set("POLYBIUS_WORK", view::WORKSPACE.as_ref());
-    if resident {
+    if session {
         set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
     }
     // This program, read only, for the MCP server the container runs it as (the workspace tools), and its socket.
@@ -1342,8 +1342,8 @@ fn contained(
         command.arg("--ro-bind").arg(agent_tools.program().as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
         agent_tools.bind(&mut command);
     }
-    // A resident session's harness runs under this program's supervisor (see `drain`).
-    if resident && agent_tools.is_some() {
+    // The session's harness runs under this program's supervisor (see `drain`).
+    if session && agent_tools.is_some() {
         command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
     command.arg(harness.program.as_os_str()).args(&harness.args);
@@ -1532,9 +1532,10 @@ pub async fn membership_changed(state: &AppState, user: Id) {
 /// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what was asked there
 /// and not answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on),
 /// and each agent's session lets go of its copy of the channel (what it holds there coming in first, while the
-/// repository stays: archived), wherever its process began; then every agent that was in it (`members`) has its
-/// channels changed (see `membership_changed`). Waits until the work there has ended, `within` at most.
-pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
+/// repository stays: archived), wherever its process began. Waits until the work there has ended, `within` at most.
+/// The agents' channels are changed by the caller (see `membership_changed`), once the channel's rows say it is
+/// archived or gone: a container made anew earlier would still show it, and nothing would make it anew again.
+pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who: &str, within: Duration) {
     crate::pending::forget_channel(&state.db, channel_id).await;
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
@@ -1545,9 +1546,6 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], del
     };
     if tokio::time::timeout(within, ended).await.is_err() {
         tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
-    }
-    for member in members {
-        membership_changed(state, *member).await;
     }
 }
 
@@ -1567,54 +1565,20 @@ pub async fn end_agent_work(agent: Id, who: &str, within: Duration) {
     }
 }
 
-/// Removes the agent's copies of a deleted channel, wherever they are: the shared one and those set aside beside it,
-/// each resident session's own clone and its build cache, and the inboxes and Claude Code sessions of the channel's
-/// places (they hold its messages and files). Nothing is followed through a link the agent left there.
+/// Removes the agents' copies of a deleted channel, all in the channel's folder (`copies/`): each agent's shared one
+/// and those set aside beside it, each session's own clone and its build cache. Nothing is followed through a link an
+/// agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    // (Every agent's: each has its own sessions and inboxes; the copies are found from any.)
-    let mut layouts = vec![state.layout.clone()];
-    for agent in crate::agents::all(state).await {
-        let layout = crate::agents::state_for(state, agent.id).await.layout;
-        if !layouts.contains(&layout) {
-            layouts.push(layout);
-        }
-    }
-    let channel = channel.clone();
-    let id = channel.id;
-    let removed = tokio::task::spawn_blocking(move || {
-        for layout in &layouts {
-            forget_copies_in(layout, &channel);
-        }
+    let (copies, id) = (state.layout.channel_copies(channel), channel.id);
+    let removed = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&copies) {
+        // (A link is removed, never followed; a folder is emptied without following the links in it.)
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&copies),
+        Ok(_) => std::fs::remove_file(&copies),
+        Err(_) => Ok(()),
     })
     .await;
-    if removed.is_err() {
-        tracing::error!("The agent's copies of channel {id} could not all be removed");
-    }
-}
-
-/// `forget_copies`, in the workspace laid out as `layout` says.
-fn forget_copies_in(layout: &Layout, channel: &Channel) {
-    let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
-        std::fs::read_dir(folder)
-            .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
-            .unwrap_or_default()
-    };
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let of_place = |file: &str| file.strip_prefix(&format!("{}-", channel.id)).is_some_and(digits);
-    let mut doomed = vec![layout.channel_copies(channel)];
-    for root in [layout.sessions(), layout.session_inboxes()] {
-        doomed.extend(entries(&root).into_iter().filter(|(file, _)| of_place(file)).map(|(_, path)| path));
-    }
-    for path in doomed {
-        // (A link is removed, never followed; a folder is emptied without following the links in it.)
-        let removed = match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
-            Ok(_) => std::fs::remove_file(&path),
-            Err(_) => continue,
-        };
-        if let Err(e) = removed {
-            tracing::warn!("Could not remove {} of a deleted channel: {e}", path.display());
-        }
+    if !matches!(removed, Ok(Ok(()))) {
+        tracing::error!("The agents' copies of channel {id} could not all be removed");
     }
 }
 
@@ -1856,7 +1820,6 @@ pub(crate) fn longest_launch(folder: &FsPath, program: &FsPath) -> Result<(), St
         folder: &sessions,
         session: "self-test",
         resuming: false,
-        resident: true,
         system: &system,
         model: Some("a-model"),
         effort: Some("high"),
@@ -2436,10 +2399,10 @@ pub(crate) mod tests {
         gpu: &[std::ffi::OsString],
         agent_tools: Option<&crate::agent_tools::Tools>,
         place: crate::jobs::Place,
-        resident: bool,
+        session: bool,
     ) -> tokio::process::Command {
         let launch = crate::harness::claude_code::ClaudeCode::at(claude).container(view, agent_tools.is_some());
-        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, place, resident)
+        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, place, session)
     }
 
     /// Runs one of the build slot's programs as a container would (with `path` as its PATH, `{tools}` and `{real}` in
@@ -4209,7 +4172,7 @@ pub(crate) mod tests {
         }
         let set: Vec<&String> = got.windows(3).filter(|w| w[0] == "--setenv").map(|w| &w[2]).collect();
         assert!(!set.iter().any(|value| value.contains("/srv/workspace")), "{set:?}");
-        assert!(!got.iter().any(|a| a == "POLYBIUS_SESSION"), "not a resident session");
+        assert!(!got.iter().any(|a| a == "POLYBIUS_SESSION"), "not the agent's session: its jobs'");
         // No graphics card unless the admin lets the agent use them; given, their devices go over its own /dev, and
         // nothing else of it changes.
         assert!(!got.iter().any(|a| a == "--dev-bind" || a.starts_with("/sys")), "{got:?}");
@@ -4240,7 +4203,7 @@ pub(crate) mod tests {
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
         assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
         assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), "/workspace/8.data"]), "{with:?}");
-        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", "1-0"]), "a resident session's name");
+        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", "1-0"]), "the session's name");
     }
 
     #[test]
@@ -4250,28 +4213,30 @@ pub(crate) mod tests {
         let layout = &Layout::within(&root);
         let plain = plain_view(layout, &[], &[]);
         let code = crate::harness::claude_code::ClaudeCode::at(FsPath::new("/opt/claude/versions/1/claude"));
-        let folder = layout.session((1, None));
-        let spec = |resident: bool, resuming: bool| SessionSpec {
+        let folder = layout.agent_session();
+        let spec = |resuming: bool, compact_at: Option<u64>| SessionSpec {
             view: &plain,
             folder: &folder,
             session: "s-1",
             resuming,
-            resident,
             system: "Told.",
             model: Some("claude-opus-5-5"),
             effort: None,
             tools: None,
-            compact_at: resident.then_some(250_000),
+            compact_at,
         };
-        // Run once: its prompt on its input; a new session takes the id Polybius chose.
-        let once = code.launch(&spec(false, false)).unwrap();
-        assert_eq!(once.program, FsPath::new("/opt/claude/versions/1/claude"));
-        assert_eq!(once.binds, [PathBuf::from("/opt/claude/versions/1")]);
+        // Its messages as JSON lines, each echoed as it takes it; a new session takes the id Polybius chose.
+        let new = code.launch(&spec(false, None)).unwrap();
+        assert_eq!(new.program, FsPath::new("/opt/claude/versions/1/claude"));
+        assert_eq!(new.binds, [PathBuf::from("/opt/claude/versions/1")]);
         let expected = [
             "-p",
+            "--input-format",
+            "stream-json",
             "--output-format",
             "stream-json",
             "--verbose",
+            "--replay-user-messages",
             "--session-id",
             "s-1",
             "--permission-mode",
@@ -4284,41 +4249,29 @@ pub(crate) mod tests {
             "--model",
             "claude-opus-5-5",
         ];
-        assert_eq!(once.args, expected);
-        // Resident: its messages as JSON lines, each echoed as it takes it; a session that goes on is resumed.
-        let resident = code.launch(&spec(true, true)).unwrap();
-        assert_eq!(
-            resident.args[..8],
-            [
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--replay-user-messages",
-                "--resume"
-            ]
-        );
+        assert_eq!(new.args, expected);
+        // A session that goes on is resumed.
+        let resumed = code.launch(&spec(true, Some(250_000))).unwrap();
+        assert_eq!(resumed.args[7..9], ["--resume", "s-1"]);
         // Its folder in the agent's home and no updates; nothing waits on a person here. It compacts by itself, at the
         // head's mark when Polybius gives one.
         let env = |launch: &crate::harness::Launch| -> Vec<(&str, String)> {
             launch.env.iter().map(|(k, v)| (*k, v.to_string_lossy().into_owned())).collect()
         };
         assert_eq!(
-            env(&once),
+            env(&new),
             [("CLAUDE_CONFIG_DIR", "/home/claude/.claude".to_owned()), ("DISABLE_AUTOUPDATER", "1".to_owned())]
         );
-        assert_eq!(env(&resident).last(), Some(&("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "250000".to_owned())));
+        assert_eq!(env(&resumed).last(), Some(&("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "250000".to_owned())));
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =
-            super::contained(FsPath::new("/usr/bin/bwrap"), &once, &plain, &identity, &[], None, (1, None), false);
+            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, (1, None), false);
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/opt/claude/versions/1", "/opt/claude/versions/1"]));
-        // What it is told, in a file of the place's folder (never on its command line), shown read only.
+        // What it is told, in a file of the session's folder (never on its command line), shown read only.
         let told = folder.join(crate::harness::claude_code::SYSTEM_FILE);
         assert_eq!(std::fs::read_to_string(&told).unwrap(), "Told.");
         let told = told.display().to_string();

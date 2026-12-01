@@ -845,6 +845,19 @@ Expired: nobody answered in time.'
         updated_at INTEGER NOT NULL
     );
     ",
+    // No permission modes any more: the cards of what agents no longer ask for (a command under a permission mode, a
+    // read of a terminal) still waiting are retired, each saying so: nobody can decide them any more. (The settings of
+    // the modes and of asker-scoped reading, `agent_approvals`, `agent_reads_own_channels` and `permissions` in
+    // `agent_harness_<id>`, are read by no code now but stay this round: the live version's rollback puts the old
+    // program back on this data, without a backup, and it reads them. A later migration deletes them.)
+    "
+    UPDATE messages SET body = body || '
+
+Retired: agents no longer ask for this, so nothing was done.'
+        WHERE id IN (SELECT message_id FROM agent_requests WHERE kind IN ('permission', 'terminal') AND state = 'pending');
+    UPDATE agent_requests SET state = 'outdated', decided_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+        WHERE kind IN ('permission', 'terminal') AND state = 'pending';
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

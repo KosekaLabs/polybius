@@ -138,7 +138,13 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
     // branch of the channel's repository as any stopped work does. Nothing is posted there any more: no one is in it.
     crate::pending::forget_channel(&state.db, id).await;
     let (state, who, members) = (state.clone(), me.display_name.clone(), channel.members.clone());
-    tokio::spawn(async move { crate::work::leave_channel(&state, id, &members, false, &who, WORK_ENDS_WITHIN).await });
+    tokio::spawn(async move {
+        crate::work::leave_channel(&state, id, false, &who, WORK_ENDS_WITHIN).await;
+        // (Its rows say it is archived already: a container made anew from now on shows it no more.)
+        for member in members {
+            crate::work::membership_changed(&state, member).await;
+        }
+    });
     tracing::info!("{} archived the channel {id}", me.username);
     Ok(channel)
 }
@@ -201,9 +207,8 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 /// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
 pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     heads_only(me, Act::DeleteChannel)?;
-    let members = channel_of(&state.db, id).await?.members;
     // Nothing the agent does there lands in what goes.
-    crate::work::leave_channel(state, id, &members, true, &me.display_name, WORK_ENDS_WITHIN).await;
+    crate::work::leave_channel(state, id, true, &me.display_name, WORK_ENDS_WITHIN).await;
     let channel = {
         let _gate = state.writes.lock().await;
         // (Read again: deleted meanwhile, it is gone already.)
@@ -275,6 +280,16 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     crate::order::take_out(&state.db, id).await;
     crate::work::forget_copies(state, &channel).await;
     crate::channel_data::forget(&state.layout, &channel).await;
+    // The agents that had it change their channels only now, its rows gone, so no container made anew shows it: those
+    // in it, and with an archived one (whose members were let go of), every agent, as one may have been let read it.
+    let agents: Vec<Id> = if channel.archived_at.is_some() {
+        crate::agents::all(state).await.into_iter().map(|a| a.id).collect()
+    } else {
+        channel.members.clone()
+    };
+    for agent in agents {
+        crate::work::membership_changed(state, agent).await;
+    }
     tell_gone(state, &channel, me.id).await;
     tracing::info!("{} deleted the channel {id} ({})", me.username, channel.name);
     Ok(channel)
@@ -652,7 +667,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // The agents' copies of it, and the agent's inbox and sessions there, beside those of the other channel.
+        // The agents' copies of it, beside those of the other channel.
         let root = state.layout.root().to_owned();
         let copy = |inside: &str| root.join(inside);
         let (design, general) = (crate::layout::channel_folder(id), crate::layout::channel_folder(kept.id));
@@ -662,16 +677,12 @@ mod tests {
             format!("channels/{design}/copies/claude@9-0"),
             format!("channels/{design}/copies/claude@cache"),
             format!("channels/{design}/copies/aria"),
-            format!("agents/claude/inbox/{id}-0"),
-            format!("agents/claude/sessions/{id}-{id}"),
         ];
         let stays = [
             format!("channels/{general}/copies/claude"),
             format!("channels/{general}/copies/claude@kept-12"),
             format!("channels/{general}/copies/claude@9-0"),
             format!("channels/{general}/copies/claude@cache"),
-            format!("agents/claude/inbox/{}-0", kept.id),
-            format!("agents/claude/sessions/{}-{id}", kept.id),
         ];
         for folder in gone.iter().chain(&stays) {
             std::fs::create_dir_all(copy(folder)).unwrap();

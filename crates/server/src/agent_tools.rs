@@ -21,14 +21,15 @@
 //! who asked it (the head who turned them on, for a scheduled wake-up).
 //!
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if it is in it (its
-//!   access to a channel is its own membership) and the asker too. At most 10 messages a minute in a piece of work
-//!   (posted or sent), none empty, each recorded with who asked.
-//! - Each call of its one session is for a request (`for_request`): the one it names (`for`), else the one open, else
-//!   the one it works on now; a call that acts for someone is refused while several people's requests are open and it
-//!   names none.
-//! - The agent reads only where it is a party (its own direct conversations, the channels it is in), and only what the
-//!   asker can see too (a member, the other party of that direct conversation, or a head): what it reads goes back
-//!   to them. The same holds for the drafts it sees.
+//!   access to a channel is its own membership), whoever asks; in someone's name, only where they may write
+//!   themselves. At most 10 messages a minute (posted or sent), none empty, each recorded with who asked.
+//! - Each call of its one session is for a request (`for_request`): the one it names (`for`: open, or answered in the
+//!   last day, but open for what acts on the server or outside the workspace with the asker's rights), else the one
+//!   open, else the one it works on now; a call that acts for someone is refused while several people's requests are
+//!   open and it names none.
+//! - The agent reads only where it is a party (its own direct conversations, the channels it is in, and the archived
+//!   channels the heads let it read), with its own rights, whoever asks: what it may pass on to the person asking is
+//!   its to check (`may`).
 //! - It attaches only files in its own folders (its copies, its inbox, its home), never through a link.
 //! - It updates Polybius only if an admin let it, and only for someone who may update too (an admin, or a party an
 //!   admin let), so no one gets through it an update they could not start themselves, and not while its own background
@@ -453,8 +454,7 @@ pub fn server_with(reads_server: bool, offered: Offered) -> (&'static str, Value
 /// The most of what the relay tells a session of a command that ended, in characters.
 const MAX_TOLD: usize = 8_000;
 
-/// What tells the tools' MCP server to list the tools that read the server. (Flags it does not know, those a session
-/// started before agents worked unrestricted gave it for a permission mode, are left aside.)
+/// What tells the tools' MCP server to list the tools that read the server. (Flags it does not know are left aside.)
 const SERVER_FLAG: &str = "--server";
 /// What tells it to list the memory tools too, or alone.
 const MEMORY_FLAG: &str = "--memory";
@@ -628,19 +628,27 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
     let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
 }
 
-/// The tools that act with someone's rights or change what lasts: with several people's requests open and none named
-/// (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too); and named,
-/// the request must still be open, never one answered already.
-const FOR_SOMEONE: [&str; 13] = [
-    "update", "terminal", "server_list", "server_read", "server_run", "log", "archive", "release", "remember", "task", "job",
-    "watch", "location",
-];
+/// The tools that act on the server, or outside the workspace, with the asker's rights: named (`for`), their request
+/// must still be open (the work under way), never one answered already, even a minute ago.
+const WITH_ASKERS_RIGHTS: [&str; 7] = ["update", "terminal", "server_list", "server_read", "server_run", "archive", "release"];
 
-/// The request a call of the agent's session is for, as its caller (whose rights, in which place): the one its `for`
-/// names (a request of the agent's open, or answered in the last day: then never to write in someone's name, nor for a
-/// tool that acts with the asker's rights, `FOR_SOMEONE`); without
-/// it, the one request open if there is only one; otherwise what the session works on now (its focus, as `Following`
-/// has it), but for a tool that acts for someone (`FOR_SOMEONE`), refused while several people's requests are open.
+/// The tools that keep something for someone or in their name (the channel's log, the memory, a task, a job or a
+/// watch, their whereabouts): named (`for`), their request may be one answered in the last day too, for what follows
+/// an answer (closing its task, writing the log).
+const FOLLOWING_UP: [&str; 6] = ["log", "remember", "task", "job", "watch", "location"];
+
+/// Whether `tool` acts for someone (`WITH_ASKERS_RIGHTS` or `FOLLOWING_UP`): with several people's requests open and
+/// none named (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
+fn for_someone(tool: &str) -> bool {
+    WITH_ASKERS_RIGHTS.contains(&tool) || FOLLOWING_UP.contains(&tool)
+}
+
+/// The request a call of the agent's session is for, as its caller (whose rights, in which place):
+/// - the one its `for` names: a request of the agent's open, or answered in the last day, but then never to write in
+///   someone's name, nor for a tool that acts with the asker's rights (`WITH_ASKERS_RIGHTS`);
+/// - without it, the one request open if there is only one;
+/// - otherwise what the session works on now (its focus, as `Following` has it), but a call that acts for someone
+///   (`for_someone`, or a post in someone's name) is refused while several people's requests are open.
 async fn for_request(
     state: &AppState,
     caller: &Caller,
@@ -672,7 +680,7 @@ async fn for_request(
                 }
                 // (What acts with the asker's rights does so only while their work is under way: never on the
                 // strength of a request answered hours ago.)
-                if FOR_SOMEONE.contains(&tool) {
+                if WITH_ASKERS_RIGHTS.contains(&tool) {
                     return Err(format!(
                         "Your request of message {id} is answered: `{tool}` acts with its asker's rights, so only for a \
                          request still open (the work under way, not yet answered)."
@@ -686,7 +694,7 @@ async fn for_request(
             let mut whose: Vec<(Place, Id)> = open.iter().map(|p| (p.place, p.asker)).collect();
             whose.sort_unstable();
             whose.dedup();
-            if whose.len() > 1 && (FOR_SOMEONE.contains(&tool) || in_name) {
+            if whose.len() > 1 && (for_someone(tool) || in_name) {
                 let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
                 let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
                 let listed: Vec<String> =
@@ -714,7 +722,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         return Err("An import has only the memory tools.".into());
     }
     match tool {
-        "parties" => parties(state, caller).await,
+        "parties" => parties(state).await,
         "channels" => channels(state, caller).await,
         "read" => read(state, caller, arguments).await,
         "search" => search(state, caller, arguments).await,
@@ -781,16 +789,16 @@ fn has_repository(state: &AppState, channel: &Channel) -> bool {
 
 /// The channels the agent knows of: every one. (The agent is autonomous: it knows the workspace as it is, and checks
 /// what the person asking it something may see before it tells them, see `may`.)
-async fn known_channels(state: &AppState, _caller: &Caller) -> Result<Vec<Channel>, String> {
+async fn known_channels(state: &AppState) -> Result<Vec<Channel>, String> {
     crate::chat::all_channels(&state.db).await.map_err(failed)
 }
 
 /// Every party, with the channels each is in, and whether the agent may
 /// change each one's repository when they ask (Polybius's own rule: they are in it, or they are a head, whose requests
 /// reach every channel).
-async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
+async fn parties(state: &AppState) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let channels = known_channels(state, caller).await?;
+    let channels = known_channels(state).await?;
     // (When each person joined the workspace and who invited them: what the notice of their joining says, see `joined`.)
     let joined = crate::joined::all_joined(state).await.map_err(failed)?;
     let listed: Vec<Value> = users
@@ -824,7 +832,7 @@ async fn parties(state: &AppState, caller: &Caller) -> Result<Value, String> {
 /// Every channel, with its members, and the archived ones the admin lets the agent read.
 async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let channels = known_channels(state, caller).await?;
+    let channels = known_channels(state).await?;
     let archived = crate::archive::readable_archived(state, caller.agent.id).await;
     let mut listed: Vec<Value> = channels
         .iter()
@@ -1738,7 +1746,8 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 /// What a workspace tool's `for` is.
 const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
     place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
-    that acts for someone needs it, and names only a request still open, never one answered.";
+    that acts for someone needs it. It names a request still open, or one answered in the last day (to follow it up), \
+    but update, terminal, the server tools, archive, release and a message in someone's name need one still open.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
@@ -2478,7 +2487,7 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
 ///   (in its turn under way, or in a turn of its own, as Claude Code's own background commands are told), even if the
 ///   agent calls nothing more; and the list of those running goes to the server as it changes (`{"gate":"background"}`),
 ///   so the session counts as at work in the background, and a retirement waits for them. Only when the
-///   server cannot tell the session (a piece of work run once) is the end told with the next call's answer.
+///   server cannot be told (it is restarting, say) is the end told with the next call's answer.
 struct OwnTools {
     runtime: tokio::runtime::Runtime,
     tools: tokio::sync::Mutex<crate::harness::native::tools::Tools>,
@@ -2496,7 +2505,8 @@ impl OwnTools {
             .enable_all()
             .build()
             .unwrap_or_else(|e| panic!("the relay's runtime could not be made: {e}"));
-        let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "work".to_owned());
+        // (Its session's name, which its container is given; a test's relay, run outside any, has none.)
+        let session = std::env::var("POLYBIUS_SESSION").unwrap_or_else(|_| "session".to_owned());
         let workspace = Workspace { socket: socket.into(), flags: flags.to_vec() };
         let told = Arc::new(Mutex::new(Vec::new()));
         let tools = runtime.block_on(async {
@@ -2659,34 +2669,52 @@ pub(crate) mod tests {
             let (state, working, calls) = (&state, working.clone(), &calls);
             async move { for_request(state, &working, calls, tool, &arguments).await }
         };
-        // No request open: as it is.
-        assert_eq!(call("task", json!({})).await.unwrap().asker.id, users[2].id);
+        // No request open: what its session works on now (Cy's, in #team), for every tool.
+        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "post"]) {
+            let got = call(tool, json!({})).await.unwrap();
+            assert_eq!((got.asker.id, got.place), (users[2].id, Some((3, None))), "{tool}");
+        }
         // One open: that one's person and place.
         crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
         let got = call("post", json!({})).await.unwrap();
         assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))));
-        // Two people's open: what acts for someone needs `for`; anything else goes on with its focus.
+        // Two people's open: what acts for someone needs `for`, whichever group it is in; anything else goes on with
+        // its focus.
         crate::pending::accept(&state.db, 102, (3, None), bo.id, agent.id).await;
-        assert!(call("task", json!({})).await.err().unwrap_or_default().contains("say which one this call is for"));
+        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP) {
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("say which one this call is for"), "{tool}");
+        }
         assert!(call("post", json!({ "in_their_name": true })).await.is_err());
         assert_eq!(call("read", json!({})).await.unwrap().asker.id, users[2].id);
         let got = call("task", json!({ "for": 102 })).await.unwrap();
         assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
         // A message that is no request of its: refused.
         assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
-        // Answered, a request may still be named, but never to write in someone's name, nor for what acts with its
-        // asker's rights.
+        // Answered, a request may still be named, for what follows an answer (its task closed, the log written), but
+        // never to write in someone's name, nor for what acts with its asker's rights.
         crate::pending::answered(&state.db, agent.id, &[101]).await;
         assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
         assert!(call("post", json!({ "for": 101, "in_their_name": true })).await.err().unwrap_or_default().contains("is answered"));
-        for tool in FOR_SOMEONE {
-            assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("is answered"), "{tool}");
+        for tool in WITH_ASKERS_RIGHTS {
+            assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("acts with its asker's rights"), "{tool}");
         }
-        // Nor hours after: Ada's request answered three hours ago lends her rights to nothing.
+        for tool in FOLLOWING_UP {
+            let got = call(tool, json!({ "for": 101 })).await.unwrap();
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))), "{tool}");
+        }
+        // Hours after, still within the day: the same.
         crate::pending::backdate(agent.id, 101, 3 * 3_600_000);
         assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
-        for tool in ["server_run", "server_read", "server_list", "terminal", "update", "archive", "release"] {
+        for tool in WITH_ASKERS_RIGHTS {
             assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("acts with its asker's rights"), "{tool}");
+        }
+        for tool in FOLLOWING_UP {
+            assert_eq!(call(tool, json!({ "for": 101 })).await.unwrap().asker.id, ada.id, "{tool}");
+        }
+        // Past the day, it is no request of the agent's any more, for any tool.
+        crate::pending::backdate(agent.id, 101, 22 * 3_600_000);
+        for tool in ["read", "log", "task", "server_read"] {
+            assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("no request of yours"), "{tool}");
         }
         // While open, the same tools go for it.
         assert_eq!(call("server_read", json!({ "for": 102 })).await.unwrap().asker.id, bo.id);
@@ -2752,15 +2780,8 @@ pub(crate) mod tests {
         assert_eq!(ran["isError"], false, "{ran}");
         assert!(!gone.exists());
         assert_eq!(own.news(), None);
-        // Flags a session started before agents worked unrestricted gave it for a permission mode change nothing.
-        let old = OwnTools::new(&socket, &["--mode=plan".to_owned(), "--asks".to_owned()]);
-        std::fs::remove_file(&file).unwrap();
-        assert_eq!(old.call("file_write", &write)["isError"], false);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
         // Listed with the workspace's, first.
-        let listed = listing_for(&["--mode=plan".to_owned()]);
-        assert_eq!(listed["tools"][0]["name"], "file_read");
-        assert_eq!(listed, listing_for(&[]));
+        assert_eq!(listing_for(&[])["tools"][0]["name"], "file_read");
         let _ = std::fs::remove_dir_all(&folder);
     }
 

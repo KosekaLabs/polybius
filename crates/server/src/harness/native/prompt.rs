@@ -2,7 +2,7 @@
 //! gets whatever its harness, assembled in the same order as Claude Code reads them. First the harness's own words (in
 //! place of Claude Code's own system prompt: how it works and with which tools), then what Polybius tells every agent
 //! (`work::system_prompt`: Polybius's manual, the workspace and this piece of work, written by the server into the
-//! place's folder), then, as Claude Code reads its memory file and the project's instructions, the agent's memory
+//! session's folder), then, as Claude Code reads its memory file and the project's instructions, the agent's memory
 //! (`~/.claude/CLAUDE.md`: Polybius's memory core, or the agent's own file) and the workspace's `AGENTS.md`, each read
 //! as the session starts.
 

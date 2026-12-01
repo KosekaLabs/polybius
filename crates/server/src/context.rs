@@ -311,7 +311,7 @@ pub fn reported(agent: Id, window: u64) {
 
 /// The agent `agent`'s harness compacted its session's context (`trigger`: `auto` by itself, `manual` as asked), which
 /// held about `before_tokens` tokens, while it worked for `place` (if known): counted, kept in that place's log and the
-/// server's, and measured anew from its next request. Both harnesses' compactions, resident or run once, come here.
+/// server's, and measured anew from its next request. Both harnesses' compactions come here.
 pub async fn compacted(state: &AppState, agent: Id, place: Option<Place>, trigger: &str, before_tokens: u64) {
     {
         let mut all = sessions();
