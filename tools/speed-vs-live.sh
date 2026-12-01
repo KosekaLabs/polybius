@@ -64,6 +64,11 @@ measure() { # measure SERVER WEB
 	local out
 	out=$(POLYBIUS_E2E_ONLY='^(the first account|a channel is made|the app stays quick)' POLYBIUS_SERVER="$1" POLYBIUS_WEB="$2" \
 		node "$REPO/crates/web/tests/e2e/app.test.mjs" 2>&1)
+	# (A run that measured nothing says why, in this step's log, rather than only "none".)
+	if ! grep -qE 'speed: typing=' <<<"$out"; then
+		echo "no measure from $1: its run ended so:" >&2
+		grep -vE '^\s*$' <<<"$out" | tail -n 15 | sed 's/^/    /' >&2
+	fi
 	# (The best of its attempts: a slow moment of a busy machine is measured again, as the step itself does.)
 	echo "$out" | grep -oE 'speed: typing=[0-9]+ caret=[0-9]+ scroll=[0-9]+( erasing=[0-9]+)?' | tr -c '0-9\n' ' ' |
 		awk '{ if (NF < 4) $4 = 99999; for (i = 1; i <= 4; i++) if (NR == 1 || $i < m[i]) m[i] = $i }
