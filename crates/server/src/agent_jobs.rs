@@ -1643,15 +1643,15 @@ mod tests {
         // Taken out of a channel: a job working in its folder stops, wherever it was set; one elsewhere goes on.
         let channel = root.join("channel");
         std::fs::create_dir_all(&channel).unwrap();
-        let inside = run(&calls, "job", json!({ "command": "sleep 600", "for": "in it", "folder": channel })).await;
+        let inside = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "in it", "folder": channel })).await;
         let inside = inside.unwrap()["job"].as_i64().unwrap();
-        let elsewhere = json!({ "command": "sleep 600", "for": "elsewhere", "folder": root.join("home") });
+        let elsewhere = json!({ "command": "sleep 600", "purpose": "elsewhere", "folder": root.join("home") });
         let outside = run(&calls, "job", elsewhere).await;
         let outside = outside.unwrap()["job"].as_i64().unwrap();
         assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
         assert_eq!(ended(inside).await["state"], "was stopped: Ada took you out of #garden");
         // One set before its folder on the server was kept: worked out through its session's jail.
-        let before = run(&calls, "job", json!({ "command": "sleep 600", "for": "from before", "folder": channel })).await;
+        let before = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "from before", "folder": channel })).await;
         let before = before.unwrap()["job"].as_i64().unwrap();
         if let Some(Live { standing: Standing { spec: Spec::Job(job), .. }, .. }) = live().get_mut(&(here.agent.id, before)) {
             job.folder_host = None;
@@ -1709,18 +1709,18 @@ mod tests {
         calls.narrow_jail(std::slice::from_ref(&channel));
         assert_eq!(taken_since(&read, &calls, &channels), std::slice::from_ref(&channel));
         assert!(taken_since(&read, &calls, &[data.join("channels")]).is_empty(), "only what lies in a channel's folder");
-        let caught = run(&calls, "job", json!({ "command": "sleep 600", "for": "as it is taken", "folder": channel })).await;
+        let caught = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "as it is taken", "folder": channel })).await;
         let caught = caught.unwrap()["job"].as_i64().unwrap();
         let refused = settle_job(here.agent.id, caught, std::slice::from_ref(&channel)).await.unwrap_err();
         assert!(refused.contains("taken from your container as it began"), "{refused}");
         assert!(ended(caught).await["state"].as_str().unwrap().contains("taken from your container as it began"));
-        let spared = json!({ "command": "sleep 600", "for": "beside it", "folder": root.join("home") });
+        let spared = json!({ "command": "sleep 600", "purpose": "beside it", "folder": root.join("home") });
         let spared = run(&calls, "job", spared).await.unwrap()["job"].as_i64().unwrap();
         assert_eq!(settle_job(here.agent.id, spared, std::slice::from_ref(&channel)).await, Ok(()));
         run(&calls, "jobs", json!({ "stop": spared })).await.unwrap();
         ended(spared).await;
         // One whose container what was taken cannot be taken from (its keeper not held): stopped, never left with it.
-        let unheld = json!({ "command": "sleep 600", "for": "unheld", "folder": root.join("home") });
+        let unheld = json!({ "command": "sleep 600", "purpose": "unheld", "folder": root.join("home") });
         let unheld = run(&calls, "job", unheld).await.unwrap()["job"].as_i64().unwrap();
         if let Some(job) = live().get_mut(&(here.agent.id, unheld)) {
             job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
@@ -1730,9 +1730,9 @@ mod tests {
         assert!(ended(unheld).await["state"].as_str().unwrap().contains("could not be taken from the job's"));
         // Taken from all its jobs' containers at once (a session taken back after a restart): one whose keeper is not
         // held is stopped, the others go on.
-        let held = json!({ "command": "sleep 600", "for": "held", "folder": root.join("home") });
+        let held = json!({ "command": "sleep 600", "purpose": "held", "folder": root.join("home") });
         let held = run(&calls, "job", held).await.unwrap()["job"].as_i64().unwrap();
-        let lost = json!({ "command": "sleep 600", "for": "lost", "folder": root.join("home") });
+        let lost = json!({ "command": "sleep 600", "purpose": "lost", "folder": root.join("home") });
         let lost = run(&calls, "job", lost).await.unwrap()["job"].as_i64().unwrap();
         if let Some(job) = live().get_mut(&(here.agent.id, lost)) {
             job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
@@ -1744,7 +1744,7 @@ mod tests {
         ended(held).await;
         // As the server starts: what is taken from the jobs waits until every job open then is taken back, and reaches
         // one taken back meanwhile (here, one whose keeper is not held, stopped).
-        let late = json!({ "command": "sleep 600", "for": "taken back late", "folder": root.join("home") });
+        let late = json!({ "command": "sleep 600", "purpose": "taken back late", "folder": root.join("home") });
         let late = run(&calls, "job", late).await.unwrap()["job"].as_i64().unwrap();
         let away = live().remove(&(here.agent.id, late)).unwrap();
         let taking = TakingBack::begin();

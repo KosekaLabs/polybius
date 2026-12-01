@@ -843,9 +843,15 @@ pub fn hints_text(hints: &[String]) -> String {
     hints.join("\n")
 }
 
-/// The hints written one a line (empty lines left out, spaces trimmed), checked (`check_hints`).
+/// A hint as it is kept: its words one space apart, and the apostrophes that look alike (’ ‘ ʼ) as the plain one, the
+/// model's. (The server also composes its accents, Unicode's NFC, as the model's pieces are.)
+pub fn clean_hint(hint: &str) -> String {
+    hint.split_whitespace().collect::<Vec<_>>().join(" ").replace(['\u{2019}', '\u{2018}', '\u{2bc}'], "'")
+}
+
+/// The hints written one a line (empty lines left out, each `clean_hint`), checked (`check_hints`).
 pub fn parse_hints(text: &str) -> Result<Vec<String>, &'static str> {
-    let hints: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    let hints: Vec<String> = text.lines().map(clean_hint).filter(|l| !l.is_empty()).collect();
     check_hints(&hints)?;
     Ok(hints)
 }
@@ -864,7 +870,7 @@ pub fn check_hints(hints: &[String]) -> Result<(), &'static str> {
         if hint.chars().count() > MAX_HINT {
             return Err("Each hint is 100 characters at most.");
         }
-        if !seen.insert(hint.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()) {
+        if !seen.insert(clean_hint(hint).to_lowercase()) {
             return Err("Each hint is given once.");
         }
     }
