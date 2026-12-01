@@ -1014,10 +1014,11 @@ pub fn stop_all(agent: Id, who: &str) -> usize {
     stop_where(agent, |_| true, &format!("{who} stopped all your work"))
 }
 
-/// Stops `agent`'s jobs set in the channel `channel_id`, and ends its watches set there, as `who` took it out of the
-/// channel: their ends are told to it quietly (never waking it there, see `tell`). Answers how many there were.
-pub fn stop_in(agent: Id, channel_id: Id, who: &str) -> usize {
-    stop_where(agent, |standing| standing.place.0 == channel_id, &format!("{who} took you out of its channel"))
+/// Stops `agent`'s jobs set in the channel `channel` (`named` as the agent is told it), and ends its watches set there,
+/// as `who` took it out of the channel: their ends are told to it quietly (never waking it there, see `tell`). Answers
+/// how many there were.
+pub fn stop_in(agent: Id, channel: Id, named: &str, who: &str) -> usize {
+    stop_where(agent, |standing| standing.place.0 == channel, &format!("{who} took you out of {named}"))
 }
 
 /// Stops `agent`'s jobs, and ends its watches, that `which` picks, saying `why`. Answers how many there were.

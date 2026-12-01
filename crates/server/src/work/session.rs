@@ -629,8 +629,11 @@ async fn send_in(
     again: bool,
 ) -> Result<Option<Done>, String> {
     let asker = crate::agents::asker_of(state, message).await?;
-    let stopped =
-        |who: String| Ok(Some(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new())));
+    // (Taken out of the channel meanwhile, nothing is said there: its session drops it, see `Task::leave`.)
+    let stopped = |who: String| match job.left() {
+        true => Ok(None),
+        false => Ok(Some(Done::ended(crate::ended::stopped_before_it_began(&who, &me.display_name), Vec::new()))),
+    };
     loop {
         if super::paused() {
             job.waiting();
@@ -2037,7 +2040,10 @@ impl Task {
                     let (new, channel) = *new;
                     let place = new.place();
                     self.channels.insert(channel.id, channel);
-                    if !jobs.contains_key(&place) && !self.handle.shared().idle() {
+                    if new.left() {
+                        jobs.entry(place).or_insert(new);
+                        self.leave(place.0, &mut jobs).await;
+                    } else if !jobs.contains_key(&place) && !self.handle.shared().idle() {
                         jobs.insert(place, new);
                     } else if !jobs.contains_key(&place) {
                         self.thinking_in(place, false);
@@ -2064,9 +2070,12 @@ impl Task {
                 }
                 Wake::Stopped(place, who) => {
                     let last = jobs.get(&place).map(Job::last_step).unwrap_or_default();
-                    // Its work elsewhere goes on: only what was asked there is dropped, and the session told so.
+                    // Taken out of the channel: only what belongs there ends, quietly, never the session.
+                    // Else its work elsewhere goes on: only what was asked there is dropped, and the session told so.
                     // With nothing open elsewhere, the session itself stops (its conversation is kept).
-                    if self.open_elsewhere(place) {
+                    if jobs.get(&place).is_some_and(Job::left) {
+                        self.leave(place.0, &mut jobs).await;
+                    } else if self.open_elsewhere(place) {
                         jobs.remove(&place);
                         self.stop_in(place, &who, &last).await;
                     } else {
@@ -2286,6 +2295,42 @@ impl Task {
         );
         tracing::info!("{who} stopped {}'s work in channel {}: its other requests go on", self.me.username, place.0);
         if !slip(Seat::new(place, self.me.id), &note).await {
+            keep_waiting(self.at, vec![note]);
+        }
+    }
+
+    /// The agent was taken out of the channel `channel_id` (see `work::agent_left_channel`, which forgot what it was asked
+    /// there): what it was given there is dropped (never answered there), its pieces of work there end quietly, and the
+    /// session is told once, into its turn, to leave that work and carry on with the rest. Nothing is posted there, and
+    /// the session goes on: its work elsewhere, its background tasks included, is never cut for it.
+    async fn leave(&mut self, channel_id: Id, jobs: &mut HashMap<Place, Job>) {
+        let mut places: Vec<Place> = jobs.keys().copied().filter(|place| place.0 == channel_id).collect();
+        let new = {
+            let mut shared = self.handle.shared();
+            places.extend(shared.asks.iter().filter_map(Ask::place).filter(|place| place.0 == channel_id));
+            places.sort_unstable();
+            places.dedup();
+            let new = places.iter().any(|place| !shared.dropped.contains(place));
+            shared.dropped.extend(places.iter().copied());
+            new
+        };
+        for place in &places {
+            jobs.remove(place);
+            self.thinking_in(*place, false);
+        }
+        if !new {
+            return;
+        }
+        let there = match self.channel_of((channel_id, None)).await {
+            Some(channel) => crate::agent_tools::named_place(&channel),
+            None => format!("channel {channel_id}"),
+        };
+        let note = format!(
+            "You were taken out of {there}: what you were asked there is dropped, and nothing of yours is posted there \
+             any more. Drop that work, and carry on with the rest (your work elsewhere goes on)."
+        );
+        tracing::info!("{} was taken out of channel {channel_id}: its work there is dropped, the rest goes on", self.me.username);
+        if !slip(Seat::new((channel_id, None), self.me.id), &note).await {
             keep_waiting(self.at, vec![note]);
         }
     }
@@ -3427,6 +3472,118 @@ pub(crate) mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(folder("taken-out-work"));
+    }
+
+    #[tokio::test]
+    async fn taken_out_of_a_channel_its_work_there_ends_quietly_and_the_rest_goes_on() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-taken-out-quietly").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let channel = |id: Id| {
+            let state = &state;
+            async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
+        };
+        let (general, team) = (channel(1).await, channel(3).await);
+        let (home, there) = ((general.id, None), (team.id, None));
+        let mut task = task_for(&state, agent, ada, &general, Seat::new(home, agent.id), true);
+        take_waiting(task.at);
+        // At work on Ada's requests in #general and in #team, a piece of work in each.
+        {
+            let mut shared = task.handle.shared();
+            shared.asks.push_back(Ask::Request { message: 61, anchor: None, place: home, asker: ada.id });
+            shared.asks.push_back(Ask::Request { message: 62, anchor: None, place: there, asker: ada.id });
+        }
+        let mut jobs = HashMap::from([
+            (home, crate::jobs::Job::begin(&state, &general, home, agent.id, ada.id)),
+            (there, crate::jobs::Job::begin(&state, &team, there, agent.id, ada.id)),
+        ]);
+        let said_in = |channel: Id| {
+            let state = &state;
+            async move {
+                let conn = state.db.conn().await;
+                let mut rows = conn.query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [channel]).await.unwrap();
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+            }
+        };
+        let before = (said_in(general.id).await, said_in(team.id).await);
+        // Ada takes it out of #team: its piece of work there is stopped as one that left, the other not.
+        crate::jobs::stop_agent_in(agent.id, team.id, "Ada");
+        assert!(jobs[&there].left() && !jobs[&home].left());
+        assert_eq!(jobs[&there].stopped().await, "Ada");
+        // Its session drops what it was given there, its piece of work there ends, and nothing is said anywhere; it is
+        // told once, to leave that work and carry on (no session running: kept for its next input).
+        task.leave(team.id, &mut jobs).await;
+        assert!(!jobs.contains_key(&there) && jobs.contains_key(&home), "its work elsewhere goes on");
+        let dropped = task.handle.shared().dropped.clone();
+        assert!(dropped.contains(&there) && !dropped.contains(&home));
+        assert_eq!((said_in(general.id).await, said_in(team.id).await), before, "nothing said, there or anywhere");
+        let told = take_waiting(task.at);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("You were taken out of #team:") && told[0].contains("carry on with the rest"), "{}", told[0]);
+        assert!(task.open_elsewhere(there), "its request elsewhere stays open");
+        // Followed again (its piece of work's end noted after), nothing new: not told twice.
+        task.leave(team.id, &mut jobs).await;
+        assert!(take_waiting(task.at).is_empty());
+        drop(jobs);
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The agent's real work in a channel it is taken out of, held in its session's own copy: as its session lets go of
+    /// the copy, its commit comes in onto a branch of its own, never onto the main branch.
+    #[tokio::test]
+    async fn taken_out_its_commit_comes_in_onto_a_branch_of_its_own_as_its_session_lets_go() {
+        use super::super::tests::{channel_with, landing_workspace};
+        let (state, data) = landing_workspace("session-taken-out-lands").await;
+        super::super::ready_folders(&state.layout).unwrap();
+        let (channel, repo, _, base) = channel_with(&state, "taken-out-lands", &[("a.rs", "fn a() {}\n")]).await;
+        let (ada, claude) = (
+            crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap(),
+        );
+        let _turn = crate::resident::tests::agent_turn(claude.id).await;
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (channel.id, claude.id))
+            .await
+            .unwrap();
+        drop(conn);
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let place = (channel.id, None);
+        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
+        let copy = match super::super::prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            Ok(copy) => copy.unwrap(),
+            Err(problem) => {
+                assert!(problem.contains("namespace"), "{problem}");
+                eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+                return;
+            }
+        };
+        let git = async |args: &[&str]| super::super::copy_git(&state, &copy.path, None, args, &[]).await;
+        std::fs::write(copy.path.join("b.rs"), "fn b() {}\n").unwrap();
+        git(&["add", "b.rs"]).await.unwrap();
+        git(&["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", "feat: b"]).await.unwrap();
+        let tip = git(&["rev-parse", "HEAD"]).await.unwrap();
+        let mut task = task_for(&state, &claude, &ada, &channel, Seat::new(place, claude.id), true);
+        task.copies = vec![copy];
+        // Ada takes it out of the channel: its session lets go of its copy, what it held coming in.
+        let conn = state.db.conn().await;
+        conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (channel.id, claude.id)).await.unwrap();
+        drop(conn);
+        task.let_go(channel.id, true).await;
+        assert!(task.copies.is_empty(), "the copy is no longer its");
+        let refs = state.git.refs(&repo).await.unwrap();
+        assert_eq!(refs.get("refs/heads/dev").map(|(_, c)| c.as_str()), Some(base.as_str()), "never onto the main branch");
+        let mut on_its_own = Vec::new();
+        for (name, (_, commit)) in refs.iter().filter(|(r, _)| r.starts_with("refs/heads/") && r.as_str() != "refs/heads/dev") {
+            if state.git.contains(&repo, tip.trim(), commit).await == Some(true) {
+                on_its_own.push(name.clone());
+            }
+        }
+        assert!(!on_its_own.is_empty(), "its commit is on a branch of its own: {refs:?}");
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
