@@ -55,7 +55,7 @@ Says where the workspace's data and the program are kept: the workspace's folder
 
 ### `polybius port [N]`
 
-Shows the address people open and its port; with `N` (1 to 65535), moves Polybius to port `N`. When Tailscale serves Polybius over HTTPS to the team's devices, it serves it on that port; otherwise Polybius listens on it itself. Moving it moves everyone: open links and installed apps then need the new address. The Address card of the server's settings does the same.
+Shows the address people open and its port; with `N` (1 to 65535), moves Polybius to port `N`. When Tailscale serves Polybius over HTTPS to the team's devices, it serves it on that port; otherwise Polybius listens on it itself. Moving it moves everyone: open links and installed apps then need the new address, and everyone signs in again there (the sign-in is kept per port, so a test server beside the live one on the same host keeps its own). The Address card of the server's settings does the same.
 
 ### `polybius self-test`
 
