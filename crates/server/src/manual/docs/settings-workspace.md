@@ -1,6 +1,6 @@
 # Workspace settings
 
-The workspace's own settings, for its heads: its name, icon and default branch, inviting people, how its channels' code is published, its people and agents (each one's own settings are in its profile), and its archived channels. They open from the gear at the end of the workspace's pill, at the top of the sidebar, which only those who may change one of them (the heads) see. A channel's own settings are in that channel (see `repositories` and `conversations`); one's own are personal (`settings-personal`); the server's are in the Server view (`settings-server`).
+The workspace's own settings, for its heads: its name, icon and default branch, inviting people, how its channels' code is published, its instructions for agents (`AGENTS.md`), its people and agents (each one's own settings are in its profile), and its archived channels. They open from the gear at the end of the workspace's pill, at the top of the sidebar, which only those who may change one of them (the heads) see. A channel's own settings are in that channel (see `repositories` and `conversations`); one's own are personal (`settings-personal`); the server's are in the Server view (`settings-server`).
 
 ## Where they are
 
@@ -22,6 +22,15 @@ Where the channels' code is published: a public repository on a git host, withou
 - **Base**: where the workspace's repositories are on its git host, up to a repository's name (`git@example.com:acme/`). Every channel is then published under it: the base, the repository's name set in the channel's settings (its own name offered), then `.git`.
 - **Workspace key**: one key for an account on the git host that may write to the workspace's repositories (Make the workspace's key, Copy, Make a new key: the account then needs the new key, and the old one stops working). Without it, each channel under the base is pushed with its own deploy key.
 - **Host key**: for a host other than GitHub, its line of `known_hosts`. The channels published under the base trust it.
+
+## AGENTS.md
+
+The instructions every agent of the workspace follows, before each channel's own (its repository's `AGENTS.md`). Only the heads see and change them; an agent proposes a change on a card, for a head to approve (`approvals`).
+
+- **Begin with Polybius's default rules**: general good practice for agents (how they talk with people and with each other, how work is done and goes live, care), which ship with Polybius. On, the file holds them first, kept current by Polybius's updates (each update that brings a new version writes it in), then the workspace's own rules; the default's text shows above the field, read only, and the field holds only the workspace's own. Turned off, the default's text goes into the field, to keep as the workspace's own or change, and updates no longer touch the file. A new workspace begins with it on and no rules of its own.
+- The field, with **Undo** and **Save**: the workspace's own rules, in Markdown. Saved, every agent's session under way is told to read the file again; a change made meanwhile (a proposal approved) is merged in, or the save is refused if the two touch the same lines.
+
+A workspace whose file is its own alone (it was made before the default was followed, or the switch is off) keeps it as it is: Polybius never changes it. A channel's `AGENTS.md` has no default part: it is the channel's own alone.
 
 ## Parties
 
