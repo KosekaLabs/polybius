@@ -766,10 +766,11 @@ mod tests {
         // No hints, or none that matches: the likeliest token at each frame.
         assert_eq!(decode(&[], 0.5), "▁100▁ans000");
         assert_eq!(decode(&["et", "10 et"], 0.5), "▁100▁ans000");
-        // The hint tips the close call, across the pause, by what `▁` adds to it alone (one letter: the three before
-        // weigh nothing in the choice); not one the model is surer of.
+        // The hint tips the close call, across the pause, by the letter `▁` adds to it and two of the three before it;
+        // not one the model is surer of.
         assert_eq!(decode(&["100 000"], 0.5), "▁100▁000");
-        assert_eq!(decode(&["100 000"], 1.5), "▁100▁ans000");
+        assert_eq!(decode(&["100 000"], 2.5), "▁100▁000");
+        assert_eq!(decode(&["100 000"], 3.5), "▁100▁ans000");
         assert_eq!(decode(&["100 000"], 8.0), "▁100▁ans000");
     }
 }
