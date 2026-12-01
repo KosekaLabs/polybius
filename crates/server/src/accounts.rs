@@ -286,9 +286,10 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // anyone at once, and what was made under it stays its holder's then. Its rows of what came before are brought in
     // at every start (`handle_history::settle`), as is whatever a version before did on this data: `guessed`, a row
     // whose end no record told (a later known time replaces it), `from_creation`, the handle the account was made
-    // with, written as it was (what was made under it before is theirs too), and `workspace_id`, the workspace of the
+    // with, written as it was (what was made under it before is theirs too), `workspace_id`, the workspace of the
     // agent who held it (none: a person's): an agent's handle is its workspace's alone, so agents of two workspaces
-    // may hold one at once.
+    // may hold one at once, and `seen`, the last start that saw a row held still (they held it at least until then,
+    // should a version before change it with nothing recorded).
     "
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
@@ -297,7 +298,8 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         until INTEGER,
         guessed INTEGER NOT NULL DEFAULT 0,
         from_creation INTEGER NOT NULL DEFAULT 0,
-        workspace_id INTEGER
+        workspace_id INTEGER,
+        seen INTEGER
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
