@@ -5,6 +5,7 @@ bin
 build
 dist
 dist-js
+dist-release
 dist-ssr
 lib
 lib-types
