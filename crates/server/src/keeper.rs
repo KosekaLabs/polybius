@@ -437,8 +437,8 @@ pub struct Link {
 #[derive(Clone)]
 pub struct Input {
     writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
-    /// The keeper's process, as its socket says.
-    pid: Option<u32>,
+    /// The keeper's process, as its socket says, held from then on (see `peer`).
+    process: Option<crate::processes::Held>,
 }
 
 impl Input {
@@ -449,7 +449,12 @@ impl Input {
 
     /// The keeper's process (none if its socket did not say).
     pub fn pid(&self) -> Option<u32> {
-        self.pid
+        self.process.as_ref().map(crate::processes::Held::pid)
+    }
+
+    /// The keeper's process, held by a pidfd (none if its socket did not say): what its containers run under.
+    pub fn process(&self) -> Option<crate::processes::Held> {
+        self.process.clone()
     }
 
     /// Writes `bytes` to the session's input.
@@ -473,12 +478,37 @@ impl Input {
     }
 }
 
+/// The process at the other end of `stream`, held by a pidfd: the one the kernel gives of the process that connected
+/// (`SO_PEERPIDFD`), or, from a kernel that has none, one opened on the number it says (`SO_PEERCRED`), then taken
+/// only while the socket is still open at its end (the keeper's socket is its own: once it ends, nothing is there).
+fn peer(stream: &UnixStream) -> Option<crate::processes::Held> {
+    /// `SO_PEERPIDFD`, as the kernel's generic socket options number it (Linux 6.5 on).
+    const SO_PEERPIDFD: libc::c_int = 77;
+    let pid = stream.peer_cred().ok()?.pid().and_then(|pid| u32::try_from(pid).ok())?;
+    let socket = std::os::fd::AsRawFd::as_raw_fd(stream);
+    let mut fd: libc::c_int = -1;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).ok()?;
+    // SAFETY: `getsockopt` writes at most `len` bytes into `fd`, which is that long; the socket is open.
+    let got = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, SO_PEERPIDFD, (&raw mut fd).cast(), &raw mut len) };
+    if got == 0 && fd >= 0 {
+        // SAFETY: the kernel just gave this file descriptor, ours alone.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        return Some(crate::processes::Held::of(pid, fd));
+    }
+    let held = crate::processes::Held::open(pid)?;
+    let mut probe = [0u8; 1];
+    // (Still open at its end: a peek that would block. Closed, it reads nothing: the number may be another's now.)
+    // SAFETY: `recv` reads at most one byte into `probe`, without waiting and without taking it from the socket.
+    let open = unsafe { libc::recv(socket, probe.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    (held.alive() && open != 0).then_some(held)
+}
+
 impl Link {
     /// Connects to the keeper listening on `socket`: answers the link once it said hello, with the version of its
     /// protocol it speaks (the caller takes only `VERSION`).
     pub async fn connect(socket: &Path) -> std::io::Result<(Link, u64)> {
         let stream = UnixStream::connect(socket).await?;
-        let pid = stream.peer_cred().ok().and_then(|cred| cred.pid()).and_then(|pid| u32::try_from(pid).ok());
+        let process = peer(&stream);
         let (reader, writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
         let hello = tokio::time::timeout(READY_WITHIN, lines.next_line())
@@ -487,7 +517,7 @@ impl Link {
             .ok_or_else(|| std::io::Error::other("the keeper closed at once"))?;
         let hello: Value = serde_json::from_str(&hello).map_err(std::io::Error::other)?;
         let version = hello["hello"]["version"].as_u64().ok_or_else(|| std::io::Error::other("the keeper said no hello"))?;
-        let input = Input { writer: Arc::new(tokio::sync::Mutex::new(writer)), pid };
+        let input = Input { writer: Arc::new(tokio::sync::Mutex::new(writer)), process };
         Ok((Link { lines, input }, version))
     }
 

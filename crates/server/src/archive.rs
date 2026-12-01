@@ -213,7 +213,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     // as it was archived.)
     let members = crate::chat::channel_by_id(&state.db, id).await.ok().flatten().map(|c| c.members).unwrap_or_default();
     crate::work::leave_channel(state, id, &members, true, &me.display_name, WORK_ENDS_WITHIN).await;
-    let channel = {
+    let deleted: ApiResult<Channel> = async {
         let _gate = state.writes.lock().await;
         // (Read again: deleted meanwhile, it is gone already.)
         let channel = channel_of(&state.db, id).await?;
@@ -279,7 +279,20 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             tracing::error!("The repository of the deleted channel {id} could not be removed: {e}");
         }
         let _ = tokio::fs::remove_file(crate::chat::picture_path(state, id)).await;
-        channel
+        Ok(channel)
+    }
+    .await;
+    let channel = match deleted {
+        Ok(channel) => channel,
+        Err(e) => {
+            // (Still there: what its agents' containers showed of it was taken away, and their copies let go of. Their
+            // containers are made anew showing it again once they are idle.)
+            tracing::error!("The channel {id} could not be deleted, so its agents have it again: {e}");
+            for member in &members {
+                crate::work::membership_changed(state, *member).await;
+            }
+            return Err(e);
+        }
     };
     crate::order::take_out(&state.db, id).await;
     crate::work::forget_copies(state, &channel).await;
