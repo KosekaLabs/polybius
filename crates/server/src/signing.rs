@@ -757,6 +757,13 @@ pub(crate) mod tests {
             crate::accounts::change(&state.accounts, user.id, change).await.unwrap();
             crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user.id)).await.unwrap();
         }
+        // Bo took @ada an hour after Ada gave it up, not at once: no one held it in between.
+        for change in [
+            "UPDATE handle_history SET until = until + ?2 WHERE user_id = ?1 AND handle = 'bo'",
+            "UPDATE handle_history SET since = since + ?2 WHERE user_id = ?1 AND handle = 'ada'",
+        ] {
+            state.accounts.conn().await.execute(change, (bo.id, 3_600_000_i64)).await.unwrap();
+        }
         write_allowed_signers(&state).await;
         let bo_s = commit(bo.id, "ada", now + 86_400, "Bo's, as @ada");
         let ada_s = commit(ada.id, "ade", now + 86_400, "Ada's, as @ade");
@@ -772,8 +779,19 @@ pub(crate) mod tests {
         // What Ada still made as @ada once Bo took it is hers, not his: it verifies under her handle then.
         let taken = history.iter().find(|h| h.user == bo.id && h.handle == "ada").map(|h| h.since).unwrap();
         let once_taken = commit(ada.id, "ada", taken.div_euclid(1000) + 1, "Ada's, as @ada once Bo took it");
-        let checks =
-            [(&before, "ada"), (&bo_s, "ada"), (&ada_s, "ade"), (&at_last, "ada"), (&after, "ade"), (&once_taken, "ade")];
+        // Before he did, both of her lines are valid for her key (@ada until he took it, @ade from her rename): the
+        // newest, listed first, names her signer.
+        assert!(taken - given_up >= 3_600_000);
+        let in_between = commit(ada.id, "ada", given_up.div_euclid(1000) + 1800, "Ada's, as @ada before anyone took it");
+        let checks = [
+            (&before, "ada"),
+            (&bo_s, "ada"),
+            (&ada_s, "ade"),
+            (&at_last, "ada"),
+            (&after, "ade"),
+            (&in_between, "ade"),
+            (&once_taken, "ade"),
+        ];
         for (id, handle) in checks {
             let out = git(&work, &["-c", &signers, "log", "-1", "--format=%G? %GS", id]);
             let shown = String::from_utf8_lossy(&out.stdout);
