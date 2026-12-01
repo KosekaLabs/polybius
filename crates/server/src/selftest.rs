@@ -376,7 +376,7 @@ type StepFn<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), 
 
 /// Claude Code's protocol, which the stand-in speaks.
 fn protocol() -> Box<dyn crate::harness::Protocol> {
-    crate::harness::claude_code::ClaudeCode::at(Path::new("claude")).protocol(true)
+    crate::harness::claude_code::ClaudeCode::at(Path::new("claude")).protocol()
 }
 
 /// What a step's session works on: a request of `ASKER`'s in its place.

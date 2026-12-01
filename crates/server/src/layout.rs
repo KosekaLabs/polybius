@@ -6,7 +6,7 @@
 //! The program is in its own folder, `~/.polybius/` (`bin/`, `web/`, `env`, `keys/`, `logs/`, `build/`, `run/`,
 //! `terminals/`: see `program`), and the data in another, `~/polybius/`, each workspace in `workspaces/<workspace>/`
 //! there: its `workspace.db`, `AGENTS.md`, `instructions-history/`, `files/`, `avatars/`, each agent's folder in
-//! `agents/<agent>/` (`home/`, `sessions/`, `inbox/`, `outgoing/`, `claude-settings.json`) and each channel's in
+//! `agents/<agent>/` (`home/`, `session/`, `inbox/session/`, `outgoing/`, `claude-settings.json`) and each channel's in
 //! `channels/<folder>/` (`repository.git`, `data/`, `copies/<agent>`, its resident sessions' own
 //! `copies/<agent>@<channel>-<thread>`, their build cache `copies/<agent>@cache`). The data folder's `layout.json` says
 //! which workspace and which program's folder are its own (see `Recorded`).
@@ -491,7 +491,7 @@ impl Layout {
         self.root.join("agents")
     }
 
-    /// The agent's folder: its home, its places' sessions and inboxes, where its bundles go (each shown where its view
+    /// The agent's folder: its home, its session's folders and inbox, where its bundles go (each shown where its view
     /// says, see `work::view`).
     pub fn agent(&self) -> PathBuf {
         self.agents().join(self.agent_name())
@@ -532,16 +532,9 @@ impl Layout {
     }
 
     /// The agent's folders made real before it works (see `work::ready_folders`): its home, its proposals, its own
-    /// files, where its bundles go, its places' sessions and inboxes.
+    /// files, where its bundles go, its session's inbox.
     pub fn agent_folders(&self) -> Vec<PathBuf> {
-        vec![
-            self.agent_home(),
-            self.proposals(),
-            self.agent_tmp(),
-            self.agent().join("outgoing"),
-            self.sessions(),
-            self.session_inboxes(),
-        ]
+        vec![self.agent_home(), self.proposals(), self.agent_tmp(), self.agent().join("outgoing"), self.agent_inbox()]
     }
 
     // The agent's copies of the channels' repositories.
@@ -651,29 +644,15 @@ impl Layout {
         folders
     }
 
-    /// The places' own Claude Code sessions, outside the agent's home.
-    pub fn sessions(&self) -> PathBuf {
-        self.agent().join("sessions")
-    }
-
-    /// A place's own Claude Code sessions (for a piece of work run once there).
-    pub fn session(&self, place: Place) -> PathBuf {
-        self.sessions().join(place_name(place))
-    }
-
     /// The agent's one session's own Claude Code folders (its conversation, among them), whichever place it is asked in.
     pub fn agent_session(&self) -> PathBuf {
         self.agent().join("session")
     }
 
-    /// The places' own inboxes, outside the agent's home.
-    pub fn session_inboxes(&self) -> PathBuf {
-        self.agent().join("inbox")
-    }
-
-    /// The agent's inbox, given read only to its session: the files of what it reads, whichever place they are in.
+    /// The agent's inbox, outside its home, given read only to its session: the files of what it reads, whichever
+    /// place they are in.
     pub fn agent_inbox(&self) -> PathBuf {
-        self.session_inboxes().join("session")
+        self.agent().join("inbox").join("session")
     }
 
     /// The server's settings for Claude Code, outside the agent's reach (read only in its containers).
@@ -882,9 +861,6 @@ pub(crate) mod tests {
             (layout.copy_aside(&design, Some((4, None)), 19), w(&c(7, "/copies/claude@4-0-kept-19"))),
             (layout.cache_of(&design), w(&c(7, "/copies/claude@cache"))),
             (layout.channel_copies(&design), w(&c(7, "/copies"))),
-            (layout.sessions(), w("agents/claude/sessions")),
-            (layout.session((1, None)), w("agents/claude/sessions/1-0")),
-            (layout.session_inboxes(), w("agents/claude/inbox")),
             (layout.claude_settings(), w("agents/claude/claude-settings.json")),
             (layout.build_slot(), h("build-slot")),
             (layout.build_lock(), h("run/build.lock")),
@@ -910,8 +886,7 @@ pub(crate) mod tests {
                 w("agents/claude/home/proposals"),
                 w("agents/claude/home/tmp"),
                 w("agents/claude/outgoing"),
-                w("agents/claude/sessions"),
-                w("agents/claude/inbox")
+                w("agents/claude/inbox/session")
             ]
         );
         assert_eq!(
@@ -959,8 +934,7 @@ pub(crate) mod tests {
             (aria.copy_of(&design, Some((4, Some(9)))), w(&c(7, "/copies/aria@4-9"))),
             (aria.copy_aside(&design, None, 19), w(&c(7, "/copies/aria@kept-19"))),
             (aria.cache_of(&design), w(&c(7, "/copies/aria@cache"))),
-            (aria.sessions(), w("agents/aria/sessions")),
-            (aria.session((1, None)), w("agents/aria/sessions/1-0")),
+            (aria.agent_session(), w("agents/aria/session")),
             (aria.agent_inbox(), w("agents/aria/inbox/session")),
             (aria.claude_settings(), w("agents/aria/claude-settings.json")),
             // (What is the workspace's is the same for every agent: the build slot is shared.)
@@ -981,8 +955,7 @@ pub(crate) mod tests {
                 w("agents/aria/home/proposals"),
                 w("agents/aria/home/tmp"),
                 w("agents/aria/outgoing"),
-                w("agents/aria/sessions"),
-                w("agents/aria/inbox")
+                w("agents/aria/inbox/session")
             ]
         );
         assert_eq!(aria.chore_folders(&w(&c(7, "/copies/aria"))), vec![w("agents/aria"), w(&c(7, "/copies"))]);

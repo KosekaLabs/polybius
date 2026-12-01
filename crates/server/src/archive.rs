@@ -667,7 +667,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // The agents' copies of it, and the agent's inbox and sessions there, beside those of the other channel.
+        // The agents' copies of it, beside those of the other channel.
         let root = state.layout.root().to_owned();
         let copy = |inside: &str| root.join(inside);
         let (design, general) = (crate::layout::channel_folder(id), crate::layout::channel_folder(kept.id));
@@ -677,16 +677,12 @@ mod tests {
             format!("channels/{design}/copies/claude@9-0"),
             format!("channels/{design}/copies/claude@cache"),
             format!("channels/{design}/copies/aria"),
-            format!("agents/claude/inbox/{id}-0"),
-            format!("agents/claude/sessions/{id}-{id}"),
         ];
         let stays = [
             format!("channels/{general}/copies/claude"),
             format!("channels/{general}/copies/claude@kept-12"),
             format!("channels/{general}/copies/claude@9-0"),
             format!("channels/{general}/copies/claude@cache"),
-            format!("agents/claude/inbox/{}-0", kept.id),
-            format!("agents/claude/sessions/{}-{id}", kept.id),
         ];
         for folder in gone.iter().chain(&stays) {
             std::fs::create_dir_all(copy(folder)).unwrap();

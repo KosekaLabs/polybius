@@ -3,8 +3,8 @@
 //! the agent's container as `polybius agent run CONFIG` (`run`), which speaks Claude Code's stream-json, so Polybius
 //! reads it with Claude Code's own protocol (`claude_code::stream`), and everything above the harness works the same.
 //!
-//! - **Launched** (`Native::launch`) with what the place's folder on the server holds for it (`<place>/polybius`,
-//!   outside the agent's): its configuration (`config.json`, read only at `CONFIG_SHOWN`), what Polybius tells the
+//! - **Launched** (`Native::launch`) with what the session's folder on the server holds for it (`session/polybius`,
+//!   outside the agent's home): its configuration (`config.json`, read only at `CONFIG_SHOWN`), what Polybius tells the
 //!   agent (Claude Code's same file, `claude_code::SYSTEM_FILE`, read only at its place), and its conversations
 //!   (`conversations/`, written at `CONVERSATIONS_SHOWN`), so a resumed session goes on from its own, compacted as it
 //!   grows near its model's window (`compact`), so it never has to be started anew for want of room. Claude Code's
@@ -51,7 +51,7 @@ pub const CONFIG_SHOWN: &str = "/run/polybius/agent.json";
 pub const CONVERSATIONS_SHOWN: &str = "/run/polybius/conversations";
 pub const MEMORY_SHOWN: &str = "/run/polybius/memory.md";
 
-/// The folder of the place's own folder that holds what the harness keeps there.
+/// The folder of the session's own folder that holds what the harness keeps there.
 pub const FOLDER: &str = "polybius";
 
 /// A session's configuration, as the harness reads it in its container (every path the container's).
@@ -60,8 +60,6 @@ pub struct Config {
     /// The session's id, and whether it goes on.
     pub session: String,
     pub resuming: bool,
-    /// Whether it is kept between messages, or runs once.
-    pub resident: bool,
     /// The folder of its conversations; what Polybius tells the agent; its memory; the workspace's instructions; its
     /// home.
     pub conversations: PathBuf,
@@ -119,7 +117,6 @@ impl Harness for Native {
         let config = Config {
             session: spec.session.to_owned(),
             resuming: spec.resuming,
-            resident: spec.resident,
             conversations: CONVERSATIONS_SHOWN.into(),
             system: super::claude_code::SYSTEM_SHOWN.into(),
             memory: memory.as_ref().map(|_| MEMORY_SHOWN.into()),
@@ -154,8 +151,8 @@ impl Harness for Native {
         })
     }
 
-    fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
-        super::claude_code::stream(resident)
+    fn protocol(&self) -> Box<dyn Protocol> {
+        super::claude_code::stream()
     }
 }
 
