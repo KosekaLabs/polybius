@@ -81,6 +81,9 @@ Commands:
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first. A backup of the records alone (an update's
                                where backups go nowhere, or what a rollback set aside) puts back only those.
+  recover [--as-is]            Finishes or undoes a rollback stopped in the middle, as the server's start would (the
+                               server stopped); --as-is leaves one no start can end as it stands, its journal
+                               removed and what it set aside kept whole.
   transcription                Says whether voice messages are transcribed (Parakeet Redux, on the processor), where
                                that stands, and the busy file.
   transcription on|off         Turns transcription on (the model downloaded if need be, and loaded) or off (it is let
@@ -262,12 +265,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             crate::serve(layout, inert).await
         }
         Some("restore") => restore(&layout, &words[1..]).await,
+        Some("recover") => recover(&layout, &words[1..]),
         Some("rehearse-migration") => {
             // (A copy of data a rollback left half put back says nothing of the data: the next start makes it whole.)
             if crate::rollback::journaled(layout.data()) {
                 bail!(
-                    "A rollback stopped in the middle in {}: the next start finishes or undoes it. Rehearse the migration \
-                     once it has.",
+                    "A rollback stopped in the middle is in {}: the next start finishes or undoes it (or `polybius \
+                     recover`, the server stopped). Rehearse the migration once it has.",
                     layout.data().display()
                 );
             }
@@ -436,10 +440,10 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
     }
     let _lock = crate::lock_workspace(layout)?;
     // (As the server does as it starts: a rollback stopped in the middle is finished or undone first, or nothing opens.)
-    match crate::deploy::recover_data(layout) {
+    match crate::deploy::recover_data(layout, crate::rollback::By::Command) {
         Ok(Some(said)) => eprintln!("{said}"),
         Ok(None) => {}
-        Err(problem) => bail!("{problem}"),
+        Err(problem) => bail!("{problem} {WAY_OUT}"),
     }
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
@@ -1432,6 +1436,41 @@ fn linked_at(binary: &Path, at: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What to do when a rollback stopped in the middle cannot be finished nor undone by a command (see `recover`).
+const WAY_OUT: &str = "To end it: start the server, which finishes or undoes it as the version in place needs; or, if \
+                       it cannot, put back by hand what its journal says, or keep the data as it stands with `polybius \
+                       recover --as-is`.";
+
+/// Finishes or undoes a rollback stopped in the middle (`polybius recover`), as the server's start would, the server
+/// stopped; or, `--as-is`, leaves it as it stands (see `rollback::keep_as_is`).
+fn recover(layout: &Layout, words: &[String]) -> Result<()> {
+    let as_is = match words {
+        [] => false,
+        [flag] if flag == "--as-is" => true,
+        _ => bail!("`polybius recover`, or `polybius recover --as-is`."),
+    };
+    if !crate::rollback::journaled(layout.data()) {
+        println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
+        return Ok(());
+    }
+    let Ok(_lock) = crate::lock_workspace(layout) else {
+        bail!("Stop the server first (`systemctl --user stop polybius`, say): its start finishes or undoes it too.")
+    };
+    if as_is {
+        match crate::deploy::keep_as_is(layout) {
+            Ok(said) => println!("{said}"),
+            Err(problem) => bail!("{problem}"),
+        }
+        return Ok(());
+    }
+    match crate::deploy::recover_data(layout, crate::rollback::By::Command) {
+        Ok(Some(said)) => println!("{said}"),
+        Ok(None) => {}
+        Err(problem) => bail!("{problem} {WAY_OUT}"),
+    }
+    Ok(())
+}
+
 /// Puts a backup back (`polybius restore NAME|PATH`): by its name in the backups' folder, or its path. The server must
 /// be stopped: the workspace's lock says so.
 async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
@@ -1443,11 +1482,12 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
         bail!("Stop the server first (`sudo systemctl stop polybius`, say), then restore.")
     };
     // (A rollback stopped in the middle is finished or undone first, as the next start would: else that start would
-    // take what is restored for what the rollback put in place.)
-    match crate::deploy::recover_data(layout) {
+    // take what is restored for what the rollback put in place. The backup it set aside stays: it may be the one
+    // restored.)
+    match crate::deploy::recover_data(layout, crate::rollback::By::Restore) {
         Ok(Some(said)) => println!("{said}"),
         Ok(None) => {}
-        Err(problem) => bail!("{problem} Nothing was restored."),
+        Err(problem) => bail!("{problem} Nothing was restored. {WAY_OUT}"),
     }
     let backup = if given.contains('/') {
         PathBuf::from(given)
@@ -1673,5 +1713,46 @@ mod tests {
         assert!(run(&["workspace", "head", "bo", "--workspace", "ops-team"]).await.unwrap().contains("joined the workspace"));
         let ops = two.install.by_slug("ops-team").unwrap();
         assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
+    }
+
+    #[tokio::test]
+    async fn a_command_never_opens_data_a_rollback_left_half_put_back_and_says_the_way_out() {
+        let folder = std::env::temp_dir().join(format!("polybius-cli-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let layout = Layout::within(&folder);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        std::fs::write(layout.database(), "").unwrap();
+        // A rollback stopped in the middle, begun from another program than this one, bringing back yet another.
+        let identity = |ino: u64| format!(r#"{{"ino": {ino}, "len": 1, "modified": 1, "modified_ns": 0}}"#);
+        let journal = format!(
+            r#"{{"staging": ".rolling-back-1", "aside": ".rolled-back-1", "steps": [], "made": [], "before": {}, "after": {}, "set_aside": null, "made_since": []}}"#,
+            identity(1),
+            identity(2)
+        );
+        std::fs::write(folder.join(".rollback-journal.json"), journal).unwrap();
+        let words = |said: &[&str]| said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // A command on the workspace, a restore, a rehearsal: each refuses, saying how to end it; nothing is opened.
+        let refused = run_directly(&layout, &words(&["channels"]), false).await.err().unwrap().to_string();
+        assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
+        let refused = restore(&layout, &words(&["/nowhere/backup"])).await.err().unwrap().to_string();
+        assert!(refused.contains("Nothing was restored.") && refused.ends_with(WAY_OUT), "{refused}");
+        let data = folder.to_string_lossy();
+        let refused = super::run(words(&["--data", &data, "rehearse-migration"])).await.err().unwrap().to_string();
+        assert!(refused.contains("A rollback stopped in the middle") && refused.contains("polybius recover"), "{refused}");
+        assert_eq!(std::fs::read(layout.database()).unwrap(), b"");
+        // `polybius recover` acts only as one of the two programs, as the others do.
+        assert!(recover(&layout, &words(&["--now"])).is_err());
+        let refused = recover(&layout, &[]).err().unwrap().to_string();
+        assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
+        // With `--as-is`, the data is kept as it stands, the server stopped only.
+        let lock = crate::lock_workspace(&layout).unwrap();
+        assert!(recover(&layout, &words(&["--as-is"])).err().unwrap().to_string().starts_with("Stop the server first"));
+        assert!(crate::rollback::journaled(&folder));
+        drop(lock);
+        recover(&layout, &words(&["--as-is"])).unwrap();
+        assert!(!crate::rollback::journaled(&folder));
+        // Nothing left to do: said, and done.
+        recover(&layout, &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
