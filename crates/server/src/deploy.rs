@@ -177,6 +177,12 @@ struct Record {
     /// What an update set aside (see `Staged::set_aside`), removed once the version it installs serves (see `started`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     set_aside: Vec<PathBuf>,
+    /// The moment of the places where an update's swap holds the program and the web client before aside (see
+    /// `Staged::held`), while they go with the versions the record names: the update's own, until the version it
+    /// installs serves, and its undo's, which puts back the ones they go with (see `Installed::with_held`). A start
+    /// puts back beside the ones in place only what this names (see `held_back`, `web_held_back`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<u128>,
 }
 
 /// What a restart is for.
@@ -737,6 +743,7 @@ async fn run(
         placed: None,
         was: None,
         set_aside: staged.set_aside(),
+        held: Some(moment_of(&staged.held[0])),
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agents are done.");
     step(commit, words("Restarting"), started_at);
@@ -765,7 +772,8 @@ async fn run(
             },
         );
         Ok(move || {
-            with_record(layout, &Record { last: read_record(layout).last, ..before }, &beside(&done.exe, ".old"), || done.undo())
+            let back = done.with_held(Record { last: read_record(layout).last, ..before });
+            with_record(layout, &back, &beside(&done.exe, ".old"), || done.undo())
                 .map_err(|e| format!("{} could not be put back ({e})", done.exe.display()))?;
             written_to_disk(layout, Some(&done.exe))
         })
@@ -1427,6 +1435,9 @@ fn record_follows(layout: &Layout, exe: &Path) -> Option<crate::rollback::Identi
     let in_place = crate::rollback::Identity::of(exe);
     let record = read_record(layout);
     let Some(placed) = record.placed else { return in_place };
+    // (What a swap that stopped before anything went in place held goes with the versions of the record it replaced,
+    // which comes back with its moment: see `Record::held`.)
+    let held = record.held;
     let follows = match record.was {
         Some(was) if in_place != Some(placed) => {
             note(
@@ -1434,7 +1445,7 @@ fn record_follows(layout: &Layout, exe: &Path) -> Option<crate::rollback::Identi
                 "Polybius stopped after the update's record for a program it put in place reached the disk, before that \
                  program did: the record goes back as it was, the program in place's.",
             );
-            *was
+            Record { held: was.held.or(held), ..*was }
         }
         _ => Record { placed: None, was: None, ..record },
     };
@@ -1632,6 +1643,12 @@ impl Installed {
         put_back_held(&self.web, &self.held[1]);
         freshen(&self.web);
         Ok(())
+    }
+
+    /// The record `back` an undo writes (see `undo`), naming where the ones before were held (see `Record::held`): the
+    /// undo puts them back beside the ones that ran, with which they go, and a start puts back what it left held.
+    fn with_held(&self, back: Record) -> Record {
+        Record { held: Some(moment_of(&self.held[0])), ..back }
     }
 }
 
@@ -2324,6 +2341,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
             placed: None,
             was: None,
             set_aside: Vec::new(),
+            held: None,
         };
         // The version before and its web client go back in place together, at the restart (the web client only if one
         // is kept: a version installed by hand may have none); what was put back goes back, should anything fail, and
@@ -2423,48 +2441,79 @@ fn recover_data_at(layout: &Layout, exe: Option<&Path>, by: crate::rollback::By)
 
 /// The program before, held aside by an update's swap that stopped before the program in place went beside it, or by
 /// one whose undo stopped before it put it back (see `hold_aside`), goes back beside it (`.old`) when none is there:
-/// the last one held.
+/// the one held where the record names (see `Record::held`). One another update held (one that failed at start, say,
+/// which goes with a version the record no longer names) stays where it is, and that is said.
 fn held_back(layout: &Layout, exe: &Path) {
     let old = beside(exe, ".old");
     if std::fs::symlink_metadata(&old).is_ok() {
         return;
     }
-    let Some(last) = held(exe).into_iter().find(|place| place.is_file()) else { return };
-    match renamed(&last, &old) {
+    let moment = read_record(layout).held;
+    let holds: Vec<PathBuf> = held(exe).into_iter().filter(|place| place.is_file()).collect();
+    let Some(hold) = holds.iter().find(|place| Some(moment_of(place)) == moment) else {
+        if !holds.is_empty() {
+            note(
+                &layout.update_log(),
+                &format!(
+                    "No program is beside the one in place, and the one an earlier update held aside ({}) goes with a \
+                     version the update's record does not name: it stays where it is.",
+                    holds[0].display()
+                ),
+            );
+        }
+        return;
+    };
+    match renamed(hold, &old) {
         Ok(()) => {
             sync_folder(exe);
             note(&layout.update_log(), "Polybius stopped as an update held the program before aside: it goes back beside the one in place.");
         }
-        Err(e) => tracing::error!("{} (the program before, held aside) could not be put back beside the one in place: {e}", last.display()),
+        Err(e) => tracing::error!("{} (the program before, held aside) could not be put back beside the one in place: {e}", hold.display()),
     }
 }
 
 /// The web client before, held aside by an update's swap that stopped before the one in place went beside it, or by
 /// one whose undo stopped before it put it back (see `hold_aside`), goes back beside the one in place (`.old`) once the
-/// start put that one right (see `web_follows`), when none is there: the last one held, unless its stamp says it goes
-/// with another program than the one before (`previous`, if known), or with the one in place (`commit`).
+/// start put that one right (see `web_follows`): the one held with the program before, where the record names (see
+/// `Record::held`), unless its stamp says it goes with another program than the one before (`previous`, if
+/// known), or with the one in place (`commit`). It goes there when none is there, and also when the one there is
+/// stamped so (an undo that stopped as it exchanged the web clients, say, left there the one of the version that did
+/// not serve), which is set aside first (see `displaced`).
 fn web_held_back(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
     let web = web(layout);
     let old = beside(&web, ".old");
-    if !web.is_dir() || std::fs::symlink_metadata(&old).is_ok() {
+    if !web.is_dir() {
         return;
     }
-    let Some(last) = held(&web).into_iter().find(|place| place.is_dir()) else { return };
     let previous = previous.filter(|previous| Some(*previous) != commit);
-    if let Some(stamp) = stamped(&last)
-        && (Some(stamp.as_str()) == commit || previous.is_some_and(|previous| previous != stamp))
-    {
+    let not_before = |place: &Path| {
+        stamped(place).is_some_and(|stamp| Some(stamp.as_str()) == commit || previous.is_some_and(|previous| previous != stamp))
+    };
+    let there = std::fs::symlink_metadata(&old).is_ok();
+    if there && !not_before(&old) {
         return;
     }
-    match renamed(&last, &old) {
+    let moment = read_record(layout).held;
+    let ours = |place: &PathBuf| place.is_dir() && Some(moment_of(place)) == moment && !not_before(place);
+    let Some(hold) = held(&web).into_iter().find(ours) else { return };
+    let aside = displaced_place(&web);
+    let back = if there { renamed(&old, &aside).inspect(|()| sync_folder(&web)) } else { Ok(()) };
+    match back.and_then(|()| renamed(&hold, &old)) {
         Ok(()) => {
             sync_folder(&web);
-            note(
-                &layout.update_log(),
-                "Polybius stopped as an update held the web client before aside: it goes back beside the one in place.",
-            );
+            let said = if there {
+                format!(
+                    "Polybius stopped as an update held the web client before aside: it goes back beside the one in \
+                     place, and the one there, which goes with another version, is set aside at {}.",
+                    aside.display()
+                )
+            } else {
+                "Polybius stopped as an update held the web client before aside: it goes back beside the one in place."
+                    .to_owned()
+            };
+            note(&layout.update_log(), &said);
         }
-        Err(e) => tracing::error!("{} (the web client before, held aside) could not be put back: {e}", last.display()),
+        Err(e) => tracing::error!("{} (the web client before, held aside) could not be put back: {e}", hold.display()),
     }
 }
 
@@ -2505,8 +2554,10 @@ fn recovered(record: &Record, restart: &Restart) -> Record {
         last: record.last.clone(),
         placed: None,
         was: None,
-        // (What the update set aside stays, as after any update that did not go through: see `displaced`.)
+        // (What the update set aside stays, as after any update that did not go through: see `displaced`; and what it
+        // held, which no start puts back beside a version it does not go with: see `Record::held`.)
         set_aside: Vec::new(),
+        held: None,
     }
 }
 
@@ -3157,6 +3208,7 @@ pub fn started(state: &AppState) {
         return;
     };
     let set_aside = std::mem::take(&mut record.set_aside);
+    record.held = None;
     if let Err(e) = write_record(&state.layout, &record) {
         tracing::warn!("Could not note that the restart is done: {e}");
     }
@@ -3863,6 +3915,7 @@ pub(crate) mod tests {
             placed: None,
             was: None,
             set_aside: Vec::new(),
+            held: None,
         };
         write_record(&layout, &record).unwrap();
         (root, layout, exe)
@@ -4781,7 +4834,10 @@ pub(crate) mod tests {
         let before = crate::rollback::Identity::of(&exe);
         let staging = staged();
         let coming = crate::rollback::Identity::of(&exe_new);
+        let moment = moment_of(&staging.held[0]);
         let done = staging.swap_in().unwrap();
+        // (Its undo's record names where the ones before were held, which it puts back beside the ones that ran.)
+        assert_eq!(done.with_held(Record::default()).held, Some(moment));
         assert_eq!((reads(&exe), reads(&exe_old)), (Some("new binary".into()), Some("old binary".into())));
         assert_eq!((crate::rollback::Identity::of(&exe), crate::rollback::Identity::of(&exe_old)), (coming, before));
         assert_eq!((served_in(&site), served_in(&site_old)), (two.to_owned(), one.to_owned()));
@@ -4960,7 +5016,8 @@ pub(crate) mod tests {
         not_beside_itself(&layout, &exe);
         assert!(!part.exists() && reads(&exe_old).as_deref() == Some("old binary"));
         // A stop after an update's swap held the program before aside, before the program in place went beside it (or
-        // once it was there, the very program in place, which goes): the start puts the one before back beside it.
+        // once it was there, the very program in place, which goes): the start puts the one before back beside it, if
+        // the record names where it was held. One another update held (one that failed at start, say) stays where it is.
         for kept in [false, true] {
             let [held, _] = hold_place(&exe, &site);
             hold_aside(&exe, &held).unwrap();
@@ -4969,9 +5026,15 @@ pub(crate) mod tests {
                 std::fs::hard_link(&exe, &exe_old).unwrap();
             }
             not_beside_itself(&layout, &exe);
+            let moment = moment_of(&held);
+            write_record(&layout, &Record { held: Some(moment + 1), ..Record::default() }).unwrap();
+            held_back(&layout, &exe);
+            assert!(held.exists() && !exe_old.exists(), "held by another update");
+            write_record(&layout, &Record { held: Some(moment), ..Record::default() }).unwrap();
             held_back(&layout, &exe);
             assert!(!held.exists() && reads(&exe_old).as_deref() == Some("old binary"));
         }
+        write_record(&layout, &Record::default()).unwrap();
 
         // A stop after the program's swap, before the web client's: the start puts the one that comes with the
         // program in place, the one before beside it.
@@ -5006,6 +5069,7 @@ pub(crate) mod tests {
         hold_aside(&exe, &held_exe).unwrap();
         hold_aside(&site, &held_web).unwrap();
         assert!(!exe_old.exists() && !site_old.exists());
+        write_record(&layout, &Record { held: Some(moment_of(&held_exe)), ..Record::default() }).unwrap();
         assert_eq!(recover_with(&layout, Some(&exe), Some(two), || std::io::Error::other("no restart in a test")), Ok(()));
         assert!(exe_old.exists() && page(&site_old).as_deref() == Some("before"));
         assert!(held(&exe).is_empty() && held(&site).is_empty());
@@ -5015,6 +5079,7 @@ pub(crate) mod tests {
             let [_, held_web] = hold_place(&exe, &site);
             hold_aside(&site, &held_web).unwrap();
             stamp(&held_web, stamped_for);
+            write_record(&layout, &Record { held: Some(moment_of(&held_web)), ..Record::default() }).unwrap();
             web_held_back(&layout, Some(two), previous);
             assert_eq!((site_old.exists(), held_web.exists()), (back, !back), "stamped {stamped_for}, before {previous:?}");
             remove(&site_old).unwrap();
@@ -5028,6 +5093,7 @@ pub(crate) mod tests {
         let staging = staged();
         hold_aside(&exe, &staging.held[0]).unwrap();
         hold_aside(&site, &staging.held[1]).unwrap();
+        write_record(&layout, &Record { held: Some(moment_of(&staging.held[0])), ..Record::default() }).unwrap();
         swap_in(&exe_new, &exe).unwrap();
         held_back(&layout, &exe);
         web_follows(&layout, Some(two), None);
@@ -5036,6 +5102,60 @@ pub(crate) mod tests {
         assert_eq!(page(&staging.held[1]).as_deref(), Some("before"));
         let_go(&staging.set_aside());
         assert!(held(&exe).is_empty() && held(&site).is_empty());
+
+        // An undo that stopped as it exchanged the web clients, or whose exchange failed, the program before back beside
+        // the one in place (its record written by the undo, naming where the update held them): the web client
+        // of the version that did not serve is beside the one in place, or in place, the one before still held. The
+        // start puts the one that goes with the program in place, sets the other aside, the one before known, and puts
+        // back beside it the one held with the program before; never one another update held, even held later.
+        for exchanged in [true, false] {
+            let (current, beside_it) = if exchanged { (two, three) } else { (three, two) };
+            remove(&site).unwrap();
+            stamp(&site, current);
+            remove(&site_old).unwrap();
+            stamp(&site_old, beside_it);
+            let [_, held_web] = hold_place(&exe, &site);
+            marked(&held_web, "before");
+            let other = beside(&site, &format!(".held-{}", moment_of(&held_web) + 1));
+            marked(&other, "another's");
+            let update = Record { previous: Some(two.to_owned()), held: Some(moment_of(&held_web)), ..Record::default() };
+            let undo = Record {
+                previous: Some(one.to_owned()),
+                placed: crate::rollback::Identity::of(&exe),
+                held: update.held,
+                was: Some(Box::new(update)),
+                ..Record::default()
+            };
+            write_record(&layout, &undo).unwrap();
+            assert_eq!(recover_with(&layout, Some(&exe), Some(two), || std::io::Error::other("no restart in a test")), Ok(()));
+            assert_eq!((served_in(&site), page(&site_old)), (two.to_owned(), Some("before".into())), "exchanged: {exchanged}");
+            let aside = displaced(&site);
+            assert_eq!((aside.len(), served_in(&aside[0])), (1, three.to_owned()));
+            assert!(!held_web.exists() && page(&other).as_deref() == Some("another's"));
+            for place in aside.iter().chain([&other, &site_old]) {
+                remove(place).unwrap();
+            }
+        }
+        // (The record a start keeps names where the ones before were held only when they go with its versions: what an
+        // update that stopped before anything went in place held, the record it replaced coming back; never what one
+        // whose version did not start held, once the start put the version before back, with what it did not.)
+        let named = |held: Option<u128>, placed, was: Option<u128>| Record {
+            previous: Some(one.to_owned()),
+            held,
+            placed,
+            was: Some(Box::new(Record { previous: Some(two.to_owned()), held: was, ..Record::default() })),
+            ..Record::default()
+        };
+        for (record, kept) in [
+            (named(Some(5), crate::rollback::Identity::of(&exe_old), None), (Some(5), two)),
+            (named(None, crate::rollback::Identity::of(&exe), Some(5)), (None, one)),
+        ] {
+            write_record(&layout, &record).unwrap();
+            record_follows(&layout, &exe);
+            let record = read_record(&layout);
+            assert_eq!((record.held, record.previous.as_deref(), record.was.is_none()), (kept.0, Some(kept.1), true));
+        }
+        write_record(&layout, &Record::default()).unwrap();
 
         // What goes is renamed first: a removal cut short by a stop leaves it under a name no start takes for a web
         // client, even with none in place, and the next start finishes it; one left there keeps no other from going.
