@@ -2304,7 +2304,7 @@ impl Task {
                     // Taken out of the channel: only what belongs there ends, quietly, never the session.
                     // Else its work elsewhere goes on: only what was asked there is dropped, and the session told so.
                     // With nothing open elsewhere, the session itself stops (its conversation is kept).
-                    if jobs.get(&place).is_some_and(Job::left) {
+                    if jobs.get(&place).is_some_and(Job::left) || self.handle.has_left(place.0) {
                         self.leave(place.0, &mut jobs).await;
                     } else if self.open_elsewhere(place) {
                         jobs.remove(&place);
@@ -2325,7 +2325,11 @@ impl Task {
                     shared.taken = (shared.taken + 1).min(shared.asks.len());
                 }
                 // (A subagent's steps come while its task runs, after the turn that started it.)
-                Wake::Happened(Some(Happening::Step(step))) => self.busy(&mut jobs).step(&step),
+                Wake::Happened(Some(Happening::Step(step))) => {
+                    if let Some(job) = self.busy(&mut jobs) {
+                        job.step(&step);
+                    }
+                }
                 Wake::Happened(Some(Happening::Background { running })) => {
                     // (A task left running keeps the session at work: it holds its slot.)
                     self.handle.shared().background = running;
@@ -2460,16 +2464,20 @@ impl Task {
 
     /// The job that shows the session at work in the place of the request it works on now, begun if none does there (a
     /// turn it began by itself), with a slot held if one is free: a turn never runs without one, so the session waits
-    /// for one in its loop otherwise.
-    fn busy<'a>(&mut self, jobs: &'a mut HashMap<Place, Job>) -> &'a Job {
+    /// for one in its loop otherwise. None where nothing of it shows: a place whose work someone stopped, or a channel
+    /// the agent was taken out of (see `Shared::out`).
+    fn busy<'a>(&mut self, jobs: &'a mut HashMap<Place, Job>) -> Option<&'a Job> {
+        let (place, channel) = self.handle.focus();
         let waiting = {
             let mut shared = self.handle.shared();
             if shared.slot.is_none() {
                 shared.slot = super::try_slot();
             }
+            if shared.out(&place) {
+                return None;
+            }
             shared.slot.is_none()
         };
-        let (place, channel) = self.handle.focus();
         self.channels.insert(channel.id, channel.clone());
         let asker = self.asker_in(place);
         let job = jobs.entry(place).or_insert_with(|| {
@@ -2479,7 +2487,7 @@ impl Task {
         if waiting {
             job.waiting();
         }
-        job
+        Some(job)
     }
 
     /// Whose request in `place` it works on: the first one open there, else whoever it works for now.
@@ -2551,6 +2559,7 @@ impl Task {
             jobs.remove(place);
             self.thinking_in(*place, false);
         }
+        self.refocus(channel_id).await;
         if !new {
             return;
         }
@@ -2567,6 +2576,36 @@ impl Task {
         if !slip(self.at, &note).await {
             keep_waiting(self.at, vec![note]);
         }
+    }
+
+    /// Moves what it works on now out of the channel `channel_id` it was taken out of (see `leave`): to the first request
+    /// or follow-up still open elsewhere, else to the place its process began in; that one out too, it stays, but nothing
+    /// of it shows or is said there (see `busy`, `answered`). Its tools follow.
+    async fn refocus(&mut self, channel_id: Id) {
+        if self.handle.focus().0.0 != channel_id {
+            return;
+        }
+        let (next, home_out) = {
+            let shared = self.handle.shared();
+            let next = shared.asks.iter().find_map(|ask| match ask {
+                Ask::Request { message, place, asker, .. } if !shared.out(place) => Some((*place, Some(*asker), Some(*message))),
+                Ask::FollowUp { place, asker, .. } if !shared.out(place) => Some((*place, Some(*asker), None)),
+                _ => None,
+            });
+            (next, shared.out(&self.at.place))
+        };
+        let (place, asker, request) = match next {
+            Some(next) => next,
+            None if !home_out => (self.at.place, None, None),
+            None => return,
+        };
+        let Some(channel) = self.channel_of(place).await else { return };
+        let asker = match asker {
+            Some(id) => crate::auth::user_by_id(&self.state.db, id).await.ok().flatten(),
+            None => None,
+        };
+        let asker = asker.unwrap_or_else(|| self.handle.asker());
+        self.handle.works_for(Seat::new(place, self.me.id), &channel, &asker, request);
     }
 
     /// Lets go of its copy of the channel `channel_id`, no longer the agent's (archived or deleted, or the agent taken
@@ -3922,6 +3961,68 @@ pub(crate) mod tests {
         assert_eq!((said_in(general.id).await, said_in(team.id).await), before, "nothing said, there or anywhere");
         handles().remove(&agent.id);
         drop(jobs);
+        drop(task);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Taken out of the channel it works in now, its session works elsewhere from then on (where a request is open, else
+    /// where its process began), and nothing brings back a piece of work of its there: no job, no one shown at work.
+    #[tokio::test]
+    async fn taken_out_of_the_channel_it_works_in_no_work_of_its_comes_back_there() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-taken-out-focus").await;
+        let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let channel = |id: Id| {
+            let state = &state;
+            async move { crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap() }
+        };
+        let (general, team) = (channel(1).await, channel(3).await);
+        let (home, top, thread) = ((general.id, None), (team.id, None), (team.id, Some(7)));
+        let conn = state.db.conn().await;
+        conn.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (team.id, agent.id)).await.unwrap();
+        drop(conn);
+        // At work in a thread of #team for Ada, with Bo's request open in #general: it works on Bo's next.
+        let mut task = task_for(&state, agent, ada, &general, Seat::new(home, agent.id), true);
+        take_waiting(task.at);
+        task.handle.works_for(Seat::new(thread, agent.id), &team, ada, Some(81));
+        {
+            let mut shared = task.handle.shared();
+            shared.asks.push_back(Ask::Request { message: 81, anchor: None, place: thread, asker: ada.id });
+            shared.asks.push_back(Ask::Request { message: 82, anchor: None, place: home, asker: bo.id });
+        }
+        let mut jobs = HashMap::new();
+        assert!(task.busy(&mut jobs).is_some() && jobs.contains_key(&thread));
+        task.leave(team.id, &mut jobs).await;
+        let (focus, _) = task.handle.focus();
+        assert_eq!((focus, task.handle.asker().id), (home, bo.id));
+        // Its next step shows it at work there, never in #team.
+        assert!(task.busy(&mut jobs).is_some());
+        assert!(jobs.contains_key(&home) && !jobs.keys().any(|place| place.0 == team.id), "{:?}", jobs.keys());
+        assert!(!crate::jobs::agent_under_way_in(agent.id, team.id));
+        drop(jobs);
+        // Nothing open elsewhere: where its process began.
+        let mut task = task_for(&state, agent, ada, &general, Seat::new(home, agent.id), true);
+        take_waiting(task.at);
+        task.handle.works_for(Seat::new(thread, agent.id), &team, ada, Some(81));
+        task.handle.shared().asks.push_back(Ask::Request { message: 81, anchor: None, place: thread, asker: ada.id });
+        let mut jobs = HashMap::new();
+        task.leave(team.id, &mut jobs).await;
+        assert_eq!(task.handle.focus().0, home);
+        // And were it set in #team again all the same, no piece of work begins there.
+        task.handle.works_for(Seat::new(top, agent.id), &team, ada, None);
+        assert!(task.busy(&mut jobs).is_none() && jobs.is_empty());
+        assert!(!crate::jobs::agent_under_way_in(agent.id, team.id));
+        // Its process began in #team: it stays, but nothing of it shows there.
+        let mut task = task_for(&state, agent, ada, &team, Seat::new(top, agent.id), true);
+        take_waiting(task.at);
+        task.handle.shared().asks.push_back(Ask::Request { message: 83, anchor: None, place: top, asker: ada.id });
+        let mut jobs = HashMap::new();
+        task.leave(team.id, &mut jobs).await;
+        take_waiting(task.at);
+        assert_eq!(task.handle.focus().0, top);
+        assert!(task.busy(&mut jobs).is_none() && jobs.is_empty());
+        assert!(!crate::jobs::agent_under_way_in(agent.id, team.id));
         drop(task);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
