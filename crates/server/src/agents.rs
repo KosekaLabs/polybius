@@ -1367,10 +1367,7 @@ pub(crate) async fn wake_thread(state: &AppState, agent: &User, head: &User, min
     let said = |e: ApiError| e.to_string();
     let (channel, _) = crate::chat::direct_between(state, agent.id, head.id).await.map_err(said)?;
     let key = crate::wakeups::place_key(agent.id);
-    let kept = crate::db::setting(&state.db, &key).await.map_err(said)?.and_then(|place| {
-        let (channel_id, root) = place.split_once(' ')?;
-        Some((channel_id.parse::<Id>().ok()?, root.parse::<Id>().ok()?))
-    });
+    let kept = crate::wakeups::thread_kept(state, agent.id).await.map_err(said)?;
     if let Some((channel_id, id)) = kept
         && channel_id == channel.id
         && crate::chat::message_by_id(&state.db, id).await.map_err(said)?.is_some()
