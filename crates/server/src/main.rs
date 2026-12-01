@@ -100,6 +100,7 @@ mod static_files;
 mod subagents;
 mod terminal;
 mod told;
+mod tools;
 mod transcribe;
 mod under_way;
 mod updates;
