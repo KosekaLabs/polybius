@@ -365,17 +365,17 @@ impl Redux {
     /// heard whole, a long one piece by piece (`pieces`); and how much of it the voice detector holds for speech.
     /// Nothing for one too short to hear.
     pub fn transcribe(&self, audio: &[f32], boost: &Boost) -> Result<Said> {
-        if audio.len() < RATE / 4 {
-            return Ok(Said::default());
-        }
         #[allow(clippy::cast_precision_loss)]
         let seconds = audio.len() as f64 / RATE as f64;
+        if audio.len() < RATE / 4 {
+            return Ok(Said { to: seconds, ..Said::default() });
+        }
         if seconds <= PIECE {
             return self.heard(audio, 0.0, boost);
         }
         let sub = self.subsampling(&self.features(audio)?)?;
         let speech = self.speech(&sub)?;
-        let mut said = Said { words: Vec::new(), speech: spoken(&speech) };
+        let mut said = Said { words: Vec::new(), speech: spoken(&speech), from: 0.0, to: seconds };
         for (from, to) in pieces(&speech, seconds) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let at = |s: f64| ((s * RATE as f64) as usize).min(audio.len());
@@ -386,12 +386,15 @@ impl Redux {
 
     /// What a piece says, heard whole, its words' times from `offset` seconds.
     fn heard(&self, audio: &[f32], offset: f64, boost: &Boost) -> Result<Said> {
+        #[allow(clippy::cast_precision_loss)]
+        let (from, to) = (offset, offset + audio.len() as f64 / RATE as f64);
         if audio.len() < RATE / 4 {
-            return Ok(Said::default());
+            return Ok(Said { from, to, ..Said::default() });
         }
         let features = self.features(audio)?;
         let (encoded, sub) = self.encode(&features, &mut |_, _| {})?;
-        Ok(Said { words: self.words(&self.decode(&encoded, boost)?, offset), speech: spoken(&self.speech(&sub)?) })
+        let words = self.words(&self.decode(&encoded, boost)?, offset);
+        Ok(Said { words, speech: spoken(&self.speech(&sub)?), from, to })
     }
 
     /// A speech probability per 80 ms frame, from the subsampling's output.
@@ -415,11 +418,17 @@ pub struct Word {
     pub text: String,
 }
 
-/// What a recording says: its words, and how many seconds of it the voice detector holds for speech.
+/// What a recording says: its words, how many seconds of it the voice detector holds for speech, and the stretch heard.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Said {
     pub words: Vec<Word>,
     pub speech: f64,
+    /// Where the stretch heard starts and ends, in seconds, as its words' times count them (a whole recording: from 0
+    /// to its length), silence included: the timed blocks show the quiet at either end (see `blocks`).
+    #[serde(default)]
+    pub from: f64,
+    #[serde(default)]
+    pub to: f64,
 }
 
 impl Said {

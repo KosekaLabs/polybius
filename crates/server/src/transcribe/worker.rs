@@ -146,7 +146,7 @@ pub struct Ask {
 }
 
 /// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
-/// their times, from the recording's start), or what went wrong.
+/// their times, and the stretch heard, from the recording's start), or what went wrong.
 #[derive(Default, Serialize, Deserialize)]
 struct Answer {
     #[serde(default)]
@@ -427,7 +427,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 }
 
 /// What `ask` names, its loudness levelled (`level`), transcribed by `engine` with its hints made ready (`boost`): its
-/// words' times from the recording's start.
+/// words' times, and the stretch heard, from the recording's start.
 fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
     let mut audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
     super::level::level(&mut audio);
@@ -436,6 +436,8 @@ fn heard(engine: &Engine, ask: &Ask, boost: &Boost) -> Result<Heard, String> {
         *from += ask.from;
         *to += ask.from;
     }
+    heard.from += ask.from;
+    heard.to += ask.from;
     Ok(heard)
 }
 
