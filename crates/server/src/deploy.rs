@@ -1096,15 +1096,39 @@ fn swap_in(new: &Path, current: &Path) -> std::io::Result<()> {
 }
 
 /// Keeps the program `current` at `old` too: the very file, a second link to it (it keeps its identity, as a rename
-/// would: see `rollback::Identity`), else, on a disk that links no file twice, a copy with its time, written to the disk.
+/// would: see `rollback::Identity`), else, on a disk that links no file twice, a copy with its time, made beside it
+/// first (`old.part`), written to the disk, then renamed to `old`: so `old` is never a copy cut short by a stop, nor
+/// one without its time (which would pass for a version before: see `not_beside_itself`). A stop while it is made leaves
+/// `old.part`, which the next start removes.
 fn keep_beside(current: &Path, old: &Path) -> std::io::Result<()> {
-    if std::fs::hard_link(current, old).is_ok() {
+    if linked(current, old).is_ok() {
         return Ok(());
     }
-    std::fs::copy(current, old)?;
-    let copy = std::fs::File::options().write(true).open(old)?;
-    copy.set_modified(std::fs::metadata(current)?.modified()?)?;
+    let part = beside(old, ".part");
+    remove(&part)?;
+    let copied = copied_with_time(current, &part).and_then(|()| renamed(&part, old));
+    if copied.is_err() {
+        let _ = remove(&part);
+    }
+    copied
+}
+
+/// Copies the file `from` to `to`, with its time, written to the disk.
+fn copied_with_time(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    // (Opened to read: a file its owner may not write still takes the time it is given.)
+    let copy = std::fs::File::open(to)?;
+    copy.set_modified(std::fs::metadata(from)?.modified()?)?;
     copy.sync_all()
+}
+
+/// A second link to a file (one a test can make fail: see `rollback::tests::fail`).
+fn linked(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::rollback::tests::fails(to) {
+        return Err(std::io::Error::other("a failure made for a test"));
+    }
+    std::fs::hard_link(from, to)
 }
 
 /// Writes the folder `path` is in to the disk (what a rename did there lasts through a stop once it is); a failure is
@@ -1307,7 +1331,8 @@ fn freshen(dir: &Path) {
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => freshen(&path),
             Ok(kind) if kind.is_file() => {
-                if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                // (Opened to read: a file its owner may not write still takes the time it is given.)
+                if let Ok(file) = std::fs::File::open(&path) {
                     let _ = file.set_modified(now);
                 }
             }
@@ -2020,9 +2045,19 @@ fn web_follows(layout: &Layout, commit: Option<&str>, previous: Option<&str>) {
 /// A program beside the one in place (`.old`) that is the very program in place (the very file, or a copy of it with its
 /// time: see `keep_beside`): an update's swap stopped after it kept the program in place beside it, before
 /// it put the new one in its place (see `swap_in`). It is no version before, and goes: a rollback to it would put the
-/// update's backup back under the same version.
+/// update's backup back under the same version. So does a copy of it that a stop cut short (`.old.part`).
 fn not_beside_itself(layout: &Layout, exe: &Path) {
     let old = beside(exe, ".old");
+    let part = beside(&old, ".part");
+    if std::fs::symlink_metadata(&part).is_ok() {
+        match remove(&part) {
+            Ok(()) => note(
+                &layout.update_log(),
+                "Polybius stopped as an update copied the program in place beside it: the copy, cut short, goes.",
+            ),
+            Err(e) => tracing::error!("{} (a copy cut short) could not be removed: {e}", part.display()),
+        }
+    }
     let (Ok(a), Ok(b)) = (std::fs::symlink_metadata(exe), std::fs::symlink_metadata(&old)) else { return };
     let alike = a.is_file() && b.is_file() && a.len() == b.len() && a.modified().ok() == b.modified().ok();
     let same = crate::rollback::Identity::of(exe) == crate::rollback::Identity::of(&old)
@@ -3499,6 +3534,31 @@ pub(crate) mod tests {
         std::fs::write(&exe_old, "an older binary").unwrap();
         not_beside_itself(&layout, &exe);
         assert_eq!(reads(&exe_old).as_deref(), Some("an older binary"));
+
+        // On a disk that links no file twice, the program in place is copied beside it with its time (its owner may not
+        // write it), by way of a copy beside that one, renamed once it is whole; a copy that cannot be finished never
+        // becomes the one before, and one a stop cut short goes at the next start.
+        use std::os::unix::fs::PermissionsExt;
+        let folder = exe.parent().unwrap().to_owned();
+        let part = beside(&exe_old, ".part");
+        std::fs::remove_file(&exe_old).unwrap();
+        let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&exe).unwrap().set_modified(then).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::write(&exe_new, "new binary").unwrap();
+        crate::rollback::tests::fail_once(&folder, "polybius.old");
+        crate::rollback::tests::fail_once(&folder, "polybius.old");
+        assert!(swap_in(&exe_new, &exe).is_err());
+        assert_eq!((reads(&exe), exe_old.exists(), part.exists()), (Some("old binary".into()), false, false));
+        crate::rollback::tests::fail_once(&folder, "polybius.old");
+        swap_in(&exe_new, &exe).unwrap();
+        assert_eq!((reads(&exe), reads(&exe_old)), (Some("new binary".into()), Some("old binary".into())));
+        assert_eq!(std::fs::metadata(&exe_old).unwrap().modified().unwrap(), then);
+        assert_ne!(crate::rollback::Identity::of(&exe), crate::rollback::Identity::of(&exe_old));
+        assert!(!part.exists());
+        std::fs::write(&part, "old bin").unwrap();
+        not_beside_itself(&layout, &exe);
+        assert!(!part.exists() && reads(&exe_old).as_deref() == Some("old binary"));
 
         // A stop after the program's swap, before the web client's: the start puts the one that comes with the
         // program in place, the one before beside it.
