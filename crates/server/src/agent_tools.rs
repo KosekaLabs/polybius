@@ -358,6 +358,11 @@ impl Tools {
         self.asker.clone()
     }
 
+    /// What its calls share (what runs its jobs among it), to read from outside its piece of work.
+    pub fn calls(&self) -> Arc<Calls> {
+        self.calls.clone()
+    }
+
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
     pub fn remembering(mut self, on: bool) -> Self {
         self.offered = if on { Offered::WithMemory } else { Offered::Workspace };

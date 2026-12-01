@@ -15,6 +15,13 @@
 //!
 //! Both are kept in the workspace's database (`agent_jobs`, migration 42), so the server back from a restart takes them
 //! again: a job's keeper says how it ended if it did meanwhile.
+//!
+//! When the agent no longer works in a channel (taken out of it, or the channel archived or deleted), its jobs and
+//! watches set there end, and so do those working in the channel's folders wherever they were set (see `stop_in`): a
+//! job by the folder it was started in, a watch by the path it looks at. A known limit: a job started in another folder
+//! whose command goes into the channel's (`cd` into it) is not told by its folder; what its container shows of the
+//! channel is taken away all the same (see `withdraw`), and only what it already holds open there stays in its reach
+//! until it ends.
 
 use std::{
     collections::HashMap,
@@ -270,10 +277,14 @@ struct Standing {
 
 impl Standing {
     /// Whether it works in `folders` (on the server): a job's folder, or what a watch looks at. A job set before its
-    /// folder on the server was kept is told only by where it was set.
-    fn lies_in(&self, folders: &[PathBuf]) -> bool {
+    /// folder on the server was kept has it worked out through `jail` (its session's, as its container shows its
+    /// folders), and with none is told only by where it was set.
+    fn lies_in(&self, folders: &[PathBuf], jail: Option<&Jail>) -> bool {
         match &self.spec {
-            Spec::Job(job) => job.folder_host.as_deref().is_some_and(|host| crate::withdraw::among(host, folders)),
+            Spec::Job(job) => {
+                let host = job.folder_host.clone().or_else(|| Some(jail?.host_of(&job.folder)?.0));
+                host.is_some_and(|host| crate::withdraw::among(&host, folders))
+            }
             Spec::Watch(watch) => crate::withdraw::among(&watch.host, folders),
         }
     }
@@ -281,8 +292,8 @@ impl Standing {
 
 /// The processes the agent `agent`'s jobs going on in this server run their containers under (their keepers'): what is
 /// bound into them may be taken away at once (see `withdraw`).
-pub fn containers_of(agent: Id) -> Vec<u32> {
-    live().iter().filter(|((of, _), _)| *of == agent).filter_map(|(_, job)| job.input.as_ref()?.pid()).collect()
+pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
+    live().iter().filter(|((of, _), _)| *of == agent).filter_map(|(_, job)| job.input.as_ref()?.process()).collect()
 }
 
 /// A job or a watch going on in this server, by its agent and its id.
@@ -1108,10 +1119,11 @@ pub fn stop_all(agent: Id, who: &str) -> usize {
 /// Stops `agent`'s jobs set in the channel `channel`, or working in its `folders` (on the server, see
 /// `withdraw::of_channel`) wherever they were set, and ends its watches set there or looking there, saying `why` (the
 /// agent taken out of it, or the channel archived or deleted): what they hold open there would keep it in reach once
-/// the container no longer shows it (see `withdraw`). Their ends are told to it quietly, never waking it (see `tell`).
-/// Answers how many there were.
-pub fn stop_in(agent: Id, channel: Id, folders: &[PathBuf], why: &str) -> usize {
-    stop_where(agent, |standing| standing.place.0 == channel || standing.lies_in(folders), why)
+/// the container no longer shows it (see `withdraw`). A job set before its folder on the server was kept has it worked
+/// out through `jail`, its session's as it was before the channel was taken from it (see `Standing::lies_in`). Their
+/// ends are told to it quietly, never waking it (see `tell`). Answers how many there were.
+pub fn stop_in(agent: Id, channel: Id, folders: &[PathBuf], jail: Option<&Jail>, why: &str) -> usize {
+    stop_where(agent, |standing| standing.place.0 == channel || standing.lies_in(folders, jail), why)
 }
 
 /// Stops `agent`'s jobs, and ends its watches, that `which` picks, saying `why`. Answers how many there were.
@@ -1490,8 +1502,18 @@ mod tests {
         let elsewhere = json!({ "command": "sleep 600", "for": "elsewhere", "folder": root.join("home") });
         let outside = run(&calls, "job", elsewhere).await;
         let outside = outside.unwrap()["job"].as_i64().unwrap();
-        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), "Ada took you out of #garden"), 1);
+        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
         assert_eq!(ended(inside).await["state"], "was stopped: Ada took you out of #garden");
+        // One set before its folder on the server was kept: worked out through its session's jail.
+        let before = run(&calls, "job", json!({ "command": "sleep 600", "for": "from before", "folder": channel })).await;
+        let before = before.unwrap()["job"].as_i64().unwrap();
+        if let Some(Live { standing: Standing { spec: Spec::Job(job), .. }, .. }) = live().get_mut(&(here.agent.id, before)) {
+            job.folder_host = None;
+        }
+        let (folders, why) = (std::slice::from_ref(&channel), "Ada took you out of #garden");
+        assert_eq!(stop_in(here.agent.id, 99, folders, None, why), 0, "no jail: told only by where it was set");
+        assert_eq!(stop_in(here.agent.id, 99, folders, Some(&bare(&root)), why), 1);
+        assert_eq!(ended(before).await["state"], "was stopped: Ada took you out of #garden");
         let listed = run(&calls, "jobs", json!({})).await.unwrap();
         let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
         assert_eq!(other["state"], "running", "the other goes on");
@@ -1538,7 +1560,7 @@ mod tests {
         std::fs::create_dir_all(&channel).unwrap();
         let inside = run("watch", json!({ "path": channel.join("out.json") })).await.unwrap()["watch"].as_i64().unwrap();
         let outside = run("watch", json!({ "path": root.join("kept.json") })).await.unwrap()["watch"].as_i64().unwrap();
-        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), "Ada took you out of #garden"), 1);
+        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
         let state_of = async |id: i64| {
             for _ in 0..100 {
                 let listed = run("watches", json!({})).await.unwrap();
