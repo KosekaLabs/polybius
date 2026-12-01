@@ -204,7 +204,7 @@ impl Notice<'_> {
             format!("Read {them} with your `read` tool: {{\"from\": {from}{thread}, \"new\": true}}.")
         };
         let hint = if self.hint {
-            " Your session there is new: if you need what came before, read it too (`new` false, and `before` to page back)."
+            " Your session is new: if you need what came before here, read it too (`new` false, and `before` to page back)."
         } else {
             ""
         };
@@ -282,7 +282,7 @@ mod tests {
             several,
             "Bo mentioned you in a thread of #design (3 new messages and 1 message you had read, edited since, from \
              Cy, Bo and Ada, the last at 18:00 UTC). Read them with your `read` tool: {\"from\": \"#design\", \
-             \"thread\": 123, \"new\": true}. Your session there is new: if you need what came before, read it too \
+             \"thread\": 123, \"new\": true}. Your session is new: if you need what came before here, read it too \
              (`new` false, and `before` to page back)."
         );
         // The device the last was sent from, when known.
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(texts, ["Third.", "On it."]);
         let told = notice(&state, agent, &direct, place, ada, &third, false).await.unwrap();
         assert!(told.contains("(1 new message, the last at ") && told.contains("Read it with"), "{told}");
-        assert!(told.contains("Your session there is new"), "{told}");
+        assert!(told.contains("Your session is new: if you need what came before here"), "{told}");
         // An edit of what it read is new again, until it reads it again.
         crate::reads::mark(&state, agent.id, &direct, None, got.newest.unwrap()).await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;

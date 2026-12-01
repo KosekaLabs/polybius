@@ -1678,7 +1678,7 @@ async fn set_up_with(
         masks: &masks,
         sessions: &sessions,
     });
-    // Its memory, when it is Polybius's: the core for this place and whom it works for, read only where Claude Code
+    // Its memory, when it is Polybius's: the core for its session, whoever asks, read only where Claude Code
     // reads its memory, its own files set aside shown empty (see `memory::session`).
     let memory = crate::memory::session::for_agent(state, me).await;
     let view = match &memory {
@@ -1722,7 +1722,7 @@ async fn set_up_with(
             Some(if tools.is_some() {
                 told
             } else {
-                format!("Your memory is kept by Polybius: its core for this session is {}, read only.", core.display())
+                format!("Your memory is kept by Polybius: its core for your session is {}, read only.", core.display())
             })
         }
         // (Its own file, and how large it is.)
@@ -4422,7 +4422,7 @@ pub(crate) mod tests {
             Some(crate::memory::tools::told(&core)),
         );
         assert!(remembering.contains("Your memory is kept by Polybius"), "{remembering}");
-        assert!(remembering.contains(&format!("Its core for this session is {core}")), "{remembering}");
+        assert!(remembering.contains(&format!("Its core for your session is {core}")), "{remembering}");
         assert!(!remembering.contains("add to it, briefly"), "{remembering}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

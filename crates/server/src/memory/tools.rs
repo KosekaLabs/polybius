@@ -27,9 +27,10 @@ const MAX_SUMMARY: usize = 200;
 /// its container).
 pub fn told(core: &str) -> String {
     format!(
-        "Your memory is kept by Polybius, the same in every conversation and shared out by audience. Its core for this \
-         session is {core} (read at each start; read only): what is pinned, what you know of the person you work for, \
-         what is due and the latest of what happened here. Keep it as you go with your workspace tools: `remember` a \
+        "Your memory is kept by Polybius, the same in every conversation and shared out by audience. Its core for your \
+         session is {core} (read at each start; read only), the same whoever asks: what is pinned for the workspace, \
+         what is due and your own notes; `memory_core` gives the core for the request you act for, with what belongs to \
+         its place and its person. Keep it as you go with your workspace tools: `remember` a \
          fact (what is true now, under a key such as `release.day`: the same key written again replaces it), an episode \
          (what happened: who, when, where) or a skill (how something is done here, under a short slug); `recall` \
          before you answer from memory, and to find what the core leaves out; `forget` what is wrong or out of date. \

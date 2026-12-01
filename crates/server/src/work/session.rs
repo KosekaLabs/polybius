@@ -1406,8 +1406,8 @@ async fn remove_own_copies(state: &AppState, place: Place) {
 
 /// What the agent's one session is told, with its next input, of the places' own sessions the version before kept
 /// through the update (see `finish_legacy`).
-const LEGACY_NOTE: &str = "Polybius now gives you one session for every place you are asked in. Your sessions from \
-    before, one in each place, were ended at the update: what they committed came in, what they left uncommitted is on \
+const LEGACY_NOTE: &str = "Polybius now gives you a single session, whichever place you are asked in. Your sessions \
+    from before, one in each place, were ended at the update: what they committed came in, what they left uncommitted is on \
     branches of their own (`unmerged`), and the requests they had not answered come to this session again.";
 
 /// A place's own session that a keeper held through the update for the version before (an agent has one session now):

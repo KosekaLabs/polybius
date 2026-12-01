@@ -184,14 +184,24 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
         "Your own notes".to_owned(),
         "Lately here".to_owned(),
     ];
-    let header = format!(
-        "# Your memory\n\nPolybius keeps your memory. This is its core for {place}, working for {asker}, as it was when \
-         this session began: what is pinned, what you know of {asker}, what is due and the latest of what happened \
-         here. It is read only: `recall` looks up the rest, `remember` keeps what you learn (a fact or a skill written \
-         again under its key replaces the one before), `forget` drops what is wrong, and `memory_core` shows this core \
-         as it is now.",
-        asker = asker.display_name
-    );
+    // (The core the agent's one session begins with is its own, the same whoever asks and wherever: no place, and the
+    // agent itself as whom it is for. `memory_core` gives the core for a request, with its place and its person.)
+    let header = if given.place.is_none() && asker.is_agent {
+        "# Your memory\n\nPolybius keeps your memory. This is its core for your one session, the same whoever asks and \
+         wherever, as it was when this session began: what is pinned for the workspace, what is due and your own notes. \
+         It is read only: `recall` looks up the rest, `remember` keeps what you learn (a fact or a skill written again \
+         under its key replaces the one before), `forget` drops what is wrong, and `memory_core` shows the core for the \
+         request you act for (with what belongs to its place and its person) as it is now."
+            .to_owned()
+    } else {
+        format!(
+            "# Your memory\n\nPolybius keeps your memory. This is its core for {place}, working for {asker}, as it is \
+             now: what is pinned, what you know of {asker}, what is due and the latest of what happened here. It is read \
+             only: `recall` looks up the rest, `remember` keeps what you learn (a fact or a skill written again under its \
+             key replaces the one before), `forget` drops what is wrong, and `memory_core` shows this core as it is now.",
+            asker = asker.display_name
+        )
+    };
     let hidden_line = (hidden > 0).then(|| {
         let facts = if hidden == 1 { "private memory" } else { "private memories" };
         format!("({hidden} {facts} of {}'s left out: only they see them.)", asker.display_name)
@@ -344,6 +354,30 @@ mod tests {
         assert!(text.find("Episode 12.") < text.find("Episode 16."));
         assert!(text.contains("`recall` finds 1 fact, 2 episodes and 1 skill more here."), "{text}");
         assert_eq!(core.hidden, 0);
+    }
+
+    #[test]
+    fn the_core_a_session_begins_with_is_the_agents_own_whoever_asks() {
+        let (_, bo_viewer, _) = viewers();
+        let agent = User { is_agent: true, ..person(4, "Claude") };
+        let users = [person(1, "Ada"), person(2, "Bo"), agent.clone()];
+        let memories = [
+            Memory { pinned: true, ..memory(1, MemoryKind::Fact, Audience::Workspace, None, "We release on Fridays.") },
+            Memory { pinned: true, ..memory(8, MemoryKind::Fact, Audience::Agent, None, "Build with nice -n 19.") },
+        ];
+        let core = render(&Given {
+            asker: &agent,
+            viewer: &bo_viewer,
+            place: None,
+            memories: &memories,
+            users: &users,
+            now: 1_000,
+            private_shown: false,
+        });
+        let text = &core.text;
+        assert!(text.contains("This is its core for your one session, the same whoever asks and wherever"), "{text}");
+        assert!(!text.contains("working for Claude") && !text.contains("work on your own"), "{text}");
+        assert!(text.contains("[1] k1: We release on Fridays.") && text.contains("## Your own notes\n- [8]"), "{text}");
     }
 
     #[test]

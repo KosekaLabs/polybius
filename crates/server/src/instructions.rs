@@ -311,14 +311,14 @@ fn sync(folder: &Path) -> std::io::Result<()> {
     std::fs::File::open(folder).and_then(|f| f.sync_all())
 }
 
-/// What each of the agent's sessions under way is told once the workspace's instructions changed, approved by
-/// `approver`: to read the file again, which its container shows changed already; or, when there was no file before
-/// (`new`), that it applies from its next session, the first whose container shows it.
+/// What the agent's session is told once the workspace's instructions changed, approved by `approver`: to read the
+/// file again, which its container shows changed already; or, when there was no file before (`new`), that it applies
+/// once its session's process starts again, the first whose container shows it.
 pub fn changed(approver: &str, new: bool) -> String {
     let shown = Path::new(crate::work::view::WORKSPACE).join(INSTRUCTIONS);
     if new {
         format!(
-            "The workspace has an {INSTRUCTIONS} now (approved by {approver}): it applies from your next session, at {}.",
+            "The workspace has an {INSTRUCTIONS} now (approved by {approver}): it applies once your session's process starts again, at {}.",
             shown.display()
         )
     } else {
@@ -706,8 +706,8 @@ mod tests {
         );
         assert_eq!(
             changed("Ada", true),
-            "The workspace has an AGENTS.md now (approved by Ada): it applies from your next session, at \
-             /workspace/AGENTS.md."
+            "The workspace has an AGENTS.md now (approved by Ada): it applies once your session's process starts \
+             again, at /workspace/AGENTS.md."
         );
     }
 }
