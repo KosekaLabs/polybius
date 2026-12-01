@@ -1,10 +1,14 @@
 # Transcription
 
-How voice messages get their transcripts on the server itself: the model, turning it on and off, the busy file, correcting a transcript, and agents transcribing audio and video files.
+How voice messages get their transcripts on the server itself: the model, turning it on and off, the busy file, hints of words to expect, correcting a transcript, and agents transcribing audio and video files.
 
 ## On the server only
 
 Voice messages are transcribed on the server itself, so no recording leaves it: Parakeet Redux (Parakeet TDT 0.6B v3 with ternary weights, open weights under CC BY 4.0), run by Polybius's own code on the server's processor, two of its cores at the lowest priority; no graphics card is needed. It hears some twenty-five European languages (English, French, German, Spanish, Dutch, Italian, Portuguese, Polish and others), and finds the one spoken by itself. An admin turns it on or off in the server's settings (Transcription card) or with `polybius transcription on|off`: on, the model's files (about 180 MB) are downloaded if need be and the model is loaded in a process of its own, which keeps it; off, that process ends. `polybius transcription` says where it stands. A command of the server's may transcribe instead, when its configuration names one (`POLYBIUS_TRANSCRIBE`).
+
+## Hints
+
+An admin keeps hints in the server's settings (Transcription card): one a line, a word or phrase to expect that the model would otherwise hear as something else: a name, a product, jargon, a number as it should be written (`100 000`). The model takes no prompt, so they act as it decodes: whenever it weighs a word that spells on a hint, whatever its case, that word is made likelier, and what a hint begun was given is taken back if it goes another way. A hint tips only a close call, where the model hears it nearly as well as what it would have written; what it hears clearly as something else stays as it is. They apply to every transcript the model makes (voice messages, files, agents' transcriptions), not to what a server command prints. 200 at most, of 100 characters each; a few dozen leave transcription as fast.
 
 ## Corrections
 
