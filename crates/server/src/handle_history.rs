@@ -83,7 +83,7 @@ pub async fn taken(
         (user, handle.as_str(), at, workspace),
     )
     .await?;
-    free_for_the_version_before(conn, &[&handle]).await
+    Ok(())
 }
 
 /// `user` gives up `old` for `new` at `at` (renamed, or removed: before their account loses its workspace). A party
@@ -113,32 +113,8 @@ pub async fn changed(conn: &turso::Connection, user: Id, old: &str, new: &str, a
         (user, new.as_str(), at),
     )
     .await?;
-    free_for_the_version_before(conn, &[&old, &new]).await
-}
-
-/// Keeps the handles renamed before (`retired_handles`, see accounts migration 7) true to what this version does, for
-/// the version before brought back by a rollback with no backup to restore, which reads them as still their party's: a
-/// handle given up or taken is no one's hold any more. Only the records a start has read go, whatever it made of them
-/// (see `brought_in`): one no start could read yet (`settle` failed, and says so, or its time is still to come) stays,
-/// for a later start to read.
-async fn free_for_the_version_before(conn: &turso::Connection, handles: &[&str]) -> turso::Result<()> {
-    for handle in handles {
-        conn.execute(&format!("DELETE FROM retired_handles WHERE lower(handle) = ?1 AND {BROUGHT_IN}"), [*handle]).await?;
-    }
     Ok(())
 }
-
-/// Frees the handles the version before still kept for `user` (see `free_for_the_version_before`), as that version
-/// did once an agent was removed: those a start has read.
-pub async fn free_all_for_the_version_before(conn: &turso::Connection, user: Id) -> turso::Result<()> {
-    conn.execute(&format!("DELETE FROM retired_handles WHERE user_id = ?1 AND {BROUGHT_IN}"), [user]).await?;
-    Ok(())
-}
-
-/// Whether a record of `retired_handles` was read by the last start (`retired_handles_read`, see `reconcile`), whatever
-/// it made of it (a rename brought into the rows, or one that told nothing: before the account was made, say).
-const BROUGHT_IN: &str = "EXISTS (SELECT 1 FROM retired_handles_read r WHERE r.user_id = retired_handles.user_id
-    AND r.handle = lower(retired_handles.handle) AND r.until = retired_handles.until)";
 
 /// Who held a handle, in the rows `reconcile` brings in where nothing tells whose it was (see `between`): no account
 /// has this id, so it names no one, and what was made under the handle then is no one's.
@@ -349,15 +325,9 @@ pub async fn reconcile(
     }
     drop(rows);
     let mut renames = Vec::new();
-    // (The records read, as kept: those whose time has come.)
-    let mut read: Vec<(Id, String, Timestamp)> = Vec::new();
     let mut rows = conn.query("SELECT user_id, lower(handle), until FROM retired_handles", ()).await?;
     while let Some(row) = rows.next().await? {
-        let (user, handle, until) = (row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?);
-        if until.saturating_sub(KEPT_BEFORE) <= now {
-            read.push((user, handle.clone(), until));
-        }
-        renames.push((user, handle, until.saturating_sub(KEPT_BEFORE)));
+        renames.push((row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?.saturating_sub(KEPT_BEFORE)));
     }
     drop(rows);
     let rebuilt = rebuilt(&users, &stored, &renames, removed, signs, now);
@@ -395,14 +365,6 @@ pub async fn reconcile(
             conn.execute(
                 "UPDATE handle_history SET seen = ?3 WHERE user_id = ?1 AND since = ?2 AND until IS NULL",
                 (*user, *since, now),
-            )
-            .await?;
-        }
-        conn.execute("DELETE FROM retired_handles_read", ()).await?;
-        for (user, handle, until) in &read {
-            conn.execute(
-                "INSERT INTO retired_handles_read (user_id, handle, until) VALUES (?1, ?2, ?3)",
-                (*user, handle.as_str(), *until),
             )
             .await?;
         }
