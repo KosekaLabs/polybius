@@ -425,7 +425,8 @@ mod tests {
     }
 
     /// A view in the workspace kept in `/srv/space`: the copies of #engine (written to) and #design (read only), the
-    /// archived #old's repository, #engine's data folder, a server folder of the admin's with the backups hidden in it.
+    /// archived #old's repository, #engine's data folder (written to) and #design's (read only), a server folder of the
+    /// admin's with the backups hidden in it.
     fn sample() -> (Layout, View) {
         let layout = Layout::within("/srv/space");
         let place = (4, Some(9));
@@ -436,8 +437,11 @@ mod tests {
             copy_of(design.clone(), layout.copy_of(&design, None), layout.repository(8), false),
         ];
         let archived = [(channel(9, "old"), layout.repository(9))];
-        let data = layout.channel_data(&engine).unwrap();
-        let data_folders = [(engine, Mount { path: data, writable: true, only_for: None })];
+        let (data, design_data) = (layout.channel_data(&engine).unwrap(), layout.channel_data(&design).unwrap());
+        let data_folders = [
+            (engine, Mount { path: data, writable: true, only_for: None }),
+            (design, Mount { path: design_data, writable: false, only_for: None }),
+        ];
         let mounts = [Mount { path: "/srv/runs".into(), writable: true, only_for: None }];
         let masks = [PathBuf::from("/srv/runs/backups")];
         let sessions = layout.agent_session();
@@ -466,13 +470,15 @@ mod tests {
 
     #[test]
     fn a_data_folder_is_read_from_but_never_attached_from() {
-        // (Every data folder shown is read from, read only or not: here #engine's.)
-        let (layout, view) = sample(false);
+        // (Every data folder shown is read from, read only or not: #engine's is written to, #design's read only.)
+        let (layout, view) = sample();
         let folders = view.folders(&layout);
-        let talk = "/workspace/engine.data/interviews/talk.mp3";
-        assert!(folders.attachable(talk).is_err());
-        let data = format!("channels/{}/data/interviews/talk.mp3", crate::layout::channel_folder(7));
-        assert_eq!(folders.readable(talk).unwrap(), at(&data));
+        for (id, talk) in [(7, "/workspace/engine.data/interviews/talk.mp3"), (8, "/workspace/design.data/talk.mp3")] {
+            assert!(folders.attachable(talk).is_err(), "{talk}");
+            let rest = talk.split_once(".data/").unwrap().1;
+            let data = format!("channels/{}/data/{rest}", crate::layout::channel_folder(id));
+            assert_eq!(folders.readable(talk).unwrap(), at(&data), "{talk}");
+        }
         // Its own folders are read from too, and nothing else.
         assert_eq!(folders.readable("/home/claude/tmp/a.mp3").unwrap(), at("agents/claude/home/tmp/a.mp3"));
         assert!(folders.readable("/workspace/engine.git/HEAD").is_err());
@@ -492,6 +498,7 @@ mod tests {
             (at(&format!("channels/{}/repository.git", crate::layout::channel_folder(8))), "/workspace/design.git", false),
             (at(&format!("channels/{}/repository.git", crate::layout::channel_folder(9))), "/workspace/old.git", false),
             (at(&format!("channels/{}/data", crate::layout::channel_folder(7))), "/workspace/engine.data", true),
+            (at(&format!("channels/{}/data", crate::layout::channel_folder(8))), "/workspace/design.data", false),
             (at("agents/claude/home"), "/home/claude", true),
             (at("agents/claude/claude-settings.json"), "/home/claude/.claude/settings.json", false),
         ]
