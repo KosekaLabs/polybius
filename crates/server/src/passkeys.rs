@@ -536,7 +536,7 @@ pub async fn sign_up_start(
             polybius_protocol::words::words("The username {username} is taken.").with("username", &username),
         ));
     }
-    crate::signing::check_sign_up(&form)?;
+    crate::signing::check_sign_up(&form, &username, &state.public_origin)?;
     let display_name = match form.display_name.trim() {
         "" => username.clone(),
         name => name.to_owned(),
@@ -921,6 +921,35 @@ mod tests {
         let credential = device.sign(&started.options, &state.public_origin, Device::present());
         let answer = PasskeyAnswer { ceremony: started.ceremony, credential, name: String::new() };
         Ok(sign_in_finish(State(state.clone()), CookieJar::new(), Json(answer)).await?.1.0)
+    }
+
+    #[tokio::test]
+    async fn a_sign_up_naming_another_handle_s_address_here_is_refused_before_anything_is_made() {
+        let (state, data) = workspace("sign-up-address").await;
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        let invite = crate::auth::create_invite(&state, None).await.unwrap();
+        let mut form: SignUp = serde_json::from_value(json!({
+            "invite": invite.token, "username": "ada", "display_name": "Ada",
+            "commit_name": "Ada", "commit_email": format!("bo@{host}"), "sign_commits": true, "agents_commit": false,
+        }))
+        .unwrap();
+        // Refused as the ceremony starts.
+        let started = sign_up_start(State(state.clone()), HeaderMap::new(), Json(form.clone())).await;
+        assert!(matches!(started, Err(ApiError::BadRequest(_))), "{:?}", started.err().map(|e| e.to_string()));
+        // And as the account would be made (the form changed since): no account, nothing of it kept.
+        form.commit_email = format!("ada@{host}");
+        device::passkey_for(&state, &mut form, &Device::new(4)).await;
+        let changed = SignUp { commit_email: format!("Bo@{host}"), ..form.clone() };
+        let made = crate::auth::sign_up(State(state.clone()), CookieJar::new(), Json(changed)).await;
+        assert!(matches!(made, Err(ApiError::BadRequest(_))), "{:?}", made.err().map(|e| e.to_string()));
+        assert!(!crate::accounts::username_taken(&state.accounts, "ada", None).await.unwrap());
+        // Their own handle's: the account made, with every choice kept.
+        let ada = crate::auth::sign_up(State(state.clone()), CookieJar::new(), Json(form)).await.unwrap().1.0;
+        let choices = crate::signing::choices(&state, &ada).await;
+        assert_eq!(choices.identity, crate::repos::Identity { name: "Ada".into(), address: format!("ada@{host}") });
+        assert!(choices.sign && !choices.agents_commit);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
