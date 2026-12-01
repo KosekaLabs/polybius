@@ -104,7 +104,7 @@ async fn voices(
     let mut heard = Vec::new();
     for voice in voices {
         let path = crate::files::file_path(&state.layout.files(), voice.id);
-        let again = crate::transcribe::transcript(state, &path).await?;
+        let again = crate::transcribe::transcript(state, &path, crate::transcribe::deadline()).await?;
         heard.push(json!({
             "name": voice.name,
             "length": length(voice.duration_ms.map(|ms| ms as f64 / 1000.0)),

@@ -271,23 +271,21 @@ fn release(why: &str) {
     }
 }
 
-/// Transcribes what `ask` names. If the model is not loaded now: none, unless `wait`, which waits for it (`WAIT` at
-/// most, while transcription stays on).
-pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Option<Heard>, String> {
-    let waited = tokio::time::Instant::now();
+/// When a voice message that starts waiting for the model now stops waiting for it (`WAIT` from now).
+pub fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + WAIT
+}
+
+/// Transcribes what `ask` names, waiting for the model (behind what it hears now, and for it to load if it is not
+/// loaded), while transcription stays on, until `until` at most: a deadline passed still takes the model if it is free.
+pub async fn transcribe(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<Heard, String> {
+    const LATE: &str = "the model was not ready in time: busy, or not loaded";
     loop {
         {
-            let mut resident = if wait {
-                RESIDENT.lock().await
-            } else {
-                match RESIDENT.try_lock() {
-                    Ok(resident) => resident,
-                    Err(_) => return Ok(None),
-                }
-            };
+            let Ok(mut resident) = tokio::time::timeout_at(until, RESIDENT.lock()).await else { return Err(LATE.into()) };
             if let Some(worker) = resident.as_mut() {
                 match ask_worker(worker, ask).await {
-                    Ok(Ok(heard)) => return Ok(Some(heard)),
+                    Ok(Ok(heard)) => return Ok(heard),
                     // (The worker is well: the recording was not.)
                     Ok(Err(problem)) => return Err(problem),
                     Err(problem) => {
@@ -301,16 +299,14 @@ pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Optio
                 }
             }
         }
-        if !wait {
-            return Ok(None);
-        }
         if !super::on(state).await {
             return Err("transcription is off".into());
         }
-        if waited.elapsed() > WAIT {
-            return Err(format!("the model was not loaded after {} minutes", WAIT.as_secs() / 60));
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return Err(LATE.into());
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep_until(until.min(now + Duration::from_secs(1))).await;
     }
 }
 
@@ -462,4 +458,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // A voice message recorded live whose rest the model never heard waited its whole time for it: transcribed whole
+    // after it, it must not wait as long again (2026-12-01).
+    #[tokio::test]
+    async fn a_voice_message_waits_for_the_model_until_its_deadline_and_no_longer() {
+        let data = std::env::temp_dir().join(format!("polybius-waits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&data)).await.unwrap();
+        let ask = Ask::default();
+        let within = |started: tokio::time::Instant, from: u64, to: u64| {
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_millis(from) && waited < Duration::from_millis(to), "{waited:?}");
+        };
+        // The model not loaded: it waits for it until its deadline, not past it; none at all past its deadline.
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started + Duration::from_millis(1500)).await.is_err());
+        within(started, 1500, 2500);
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started).await.is_err());
+        within(started, 0, 500);
+        // The model busy with another (its lock held): the same.
+        let busy = RESIDENT.lock().await;
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started + Duration::from_millis(300)).await.is_err());
+        within(started, 300, 1300);
+        let started = tokio::time::Instant::now();
+        assert!(transcribe(&state, &ask, started).await.is_err());
+        within(started, 0, 500);
+        drop(busy);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }

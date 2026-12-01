@@ -46,9 +46,11 @@ fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard>
 pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
+        // (One wait for the model in all: what is left of it after the live recording's rest, for the whole.)
+        let until = crate::transcribe::deadline();
         let heard_live = match &live {
             Some((owner, key)) if !crate::transcribe::by_command() => {
-                crate::transcribe::live::finish(&state, *owner, key, &path).await
+                crate::transcribe::live::finish(&state, *owner, key, &path, until).await
             }
             _ => None,
         };
@@ -60,7 +62,7 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             // (The admins' corrections, on what the command printed too.)
             crate::transcribe::corrected_text(&state, &by_command(id, &path).await).await
         } else if crate::transcribe::on(&state).await {
-            match crate::transcribe::transcript(&state, &path).await {
+            match crate::transcribe::transcript(&state, &path, until).await {
                 Ok(whole) => crate::transcribe::written(heard.insert(whole)),
                 Err(problem) => {
                     tracing::warn!("The transcription of {id} failed: {problem}");
