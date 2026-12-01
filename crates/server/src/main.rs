@@ -599,13 +599,31 @@ pub async fn open_in(
     Ok(state)
 }
 
+/// Whether the server runs inert (`polybius serve --inert`, see `serve`): it touches nothing beyond answering.
+static INERT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the server runs inert: no notification leaves it, no channel's code is published.
+pub fn inert() -> bool {
+    INERT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Runs the server on the workspace laid out as `layout` says: the API, the web client, the agents, the day's backups,
 /// and the command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the
 /// old one stops taking connections (those open finish).
-pub async fn serve(layout: Layout) -> Result<()> {
+///
+/// Inert (`inert`: the port on the loopback it serves on), for a rehearsal on a copy of the data: it opens the
+/// workspaces and answers on the loopback alone, and does nothing else that touches the world or the live
+/// installation: no agent, no session or job taken back, no request run again, no backup, build clean, terminal,
+/// update, tools' update, call relay, command socket, Tailscale serve, transcription, notification or publication,
+/// and no rollback of a version that failed to start.
+pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
+    if let Some(port) = inert {
+        INERT.store(true, std::sync::atomic::Ordering::Relaxed);
+        return serve_inert(layout, port).await;
+    }
     // (No container the server starts sees its own folders, should one lie in a tree of the system they show.)
     work::hide_from_containers(&layout);
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
@@ -752,6 +770,25 @@ pub async fn serve(layout: Layout) -> Result<()> {
     }
     terminal::save();
     cli::forget_socket(&state);
+    Ok(())
+}
+
+/// The server inert (see `serve`): the workspaces opened, the API and the web client on the loopback's `port`, nothing
+/// else, until it is stopped.
+async fn serve_inert(layout: Layout, port: u16) -> Result<()> {
+    let state = open_workspace(layout).await?;
+    let install = state.install();
+    workspaces::open_others(&install, &state.layout).await;
+    let web = state.layout.web();
+    let app = workspaces::app(install.clone())
+        .fallback_service(static_files::site(web.clone()))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), same_origin))
+        .layer(axum::middleware::from_fn(page_policy))
+        .layer(TraceLayer::new_for_http());
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await.context(format!("Could not listen on {addr}."))?;
+    tracing::info!("Polybius inert on {addr}: data in {}, nothing run but the answers", state.layout.data().display());
+    axum::serve(listener, app).with_graceful_shutdown(stop_signal()).await.context("The server stopped.")?;
     Ok(())
 }
 
