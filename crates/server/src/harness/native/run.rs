@@ -3,9 +3,8 @@
 //! does with a session (resident sessions and their turns, Stop, safe points, the context and its compaction, the usage,
 //! the steps people see) works the same:
 //!
-//! - **Its input:** a resident session's messages, one JSON line each (`{"type":"user","message":{…}}`), taken as they
-//!   come (into the turn under way, at its next step, or into a turn of their own); a piece of work run once is given
-//!   what it is asked whole, and its input closes.
+//! - **Its input:** its session's messages, one JSON line each (`{"type":"user","message":{…}}`), taken as they come
+//!   (into the turn under way, at its next step, or into a turn of their own), until its input closes.
 //! - **Its output:** `system`/`init` as each turn begins; each message taken echoed (`isReplay`); each answer of the
 //!   model as an `assistant` message (its text, its tool uses, its usage); each tool's result as a `user` message; the
 //!   commands left running in the background as `background_tasks_changed`; and a `result` as each turn ends (its last
@@ -27,7 +26,7 @@
 //!   fails at the mark ends nothing (the request goes as it is, the next step tries again); only one that fails when
 //!   the provider says the conversation does not fit ends the turn (with Claude Code's words for a conversation too
 //!   long, `model::OVERFLOW`).
-//! - **Its conversation** is kept in the place's folder as it goes (`conversation`), and a resumed session loads it
+//! - **Its conversation** is kept in the session's folder as it goes (`conversation`), and a resumed session loads it
 //!   (compacted, as its last compaction left it).
 //! - **Its model** is reached through Polybius's gateway: before each request, the server says where and with which
 //!   token over the workspace tools' socket (`harness::native::gate`), so the session survives a restart of the server,
@@ -43,7 +42,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     sync::mpsc,
 };
 
@@ -108,8 +107,7 @@ pub fn main(config: Option<&String>) -> mabe::Result<()> {
     Ok(())
 }
 
-/// The harness for `config`, its input `input` and its output `out`, until its input ends (a resident session) or its
-/// one turn does.
+/// The harness for `config`, its input `input` and its output `out`, until its input ends.
 pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static, out: Out) {
     let path = Conversation::file(&config.conversations, &config.session);
     let conversation = if config.resuming {
@@ -158,7 +156,7 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
             }
         });
     }
-    tokio::spawn(read_input(input, config.resident, send));
+    tokio::spawn(read_input(input, send));
     let mut agent = Agent {
         config,
         conversation,
@@ -180,15 +178,8 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     agent.serve().await;
 }
 
-/// Reads the input: a resident session's messages line by line, or a piece of work's whole.
-async fn read_input(input: impl AsyncRead + Unpin, resident: bool, send: mpsc::UnboundedSender<Incoming>) {
-    if !resident {
-        let mut text = String::new();
-        let _ = BufReader::new(input).read_to_string(&mut text).await;
-        let _ = send.send(Incoming::Message(text));
-        let _ = send.send(Incoming::Closed);
-        return;
-    }
+/// Reads the input: its session's messages, line by line.
+async fn read_input(input: impl AsyncRead + Unpin, send: mpsc::UnboundedSender<Incoming>) {
     let mut lines = BufReader::new(input).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
@@ -252,12 +243,7 @@ impl Agent {
             match incoming {
                 Incoming::Closed => break,
                 Incoming::Shell(ShellNews::Changed) => self.tasks(),
-                first => {
-                    self.turn(first).await;
-                    if !self.config.resident {
-                        break;
-                    }
-                }
+                first => self.turn(first).await,
             }
         }
     }

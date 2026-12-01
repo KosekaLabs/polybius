@@ -924,7 +924,6 @@ async fn start_with(
         folder: &folder,
         session: &id,
         resuming,
-        resident: true,
         system: &system,
         model,
         effort,
@@ -978,7 +977,7 @@ async fn start_with(
     let kept = if crate::keeper::enabled() {
         let socket = sockets.join(crate::keeper::SOCKET);
         let sender = events.clone();
-        let kept = resident::spawn_kept(at.agent, focus, &command, harness.protocol(true), sender, limits, &socket).await;
+        let kept = resident::spawn_kept(at.agent, focus, &command, harness.protocol(), sender, limits, &socket).await;
         crate::keeper::note(kept.as_ref().err().map(ToString::to_string).as_deref());
         kept.inspect_err(|problem| tracing::warn!("The agent's session in channel {} has no keeper: {problem}", at.place.0))
             .ok()
@@ -987,7 +986,7 @@ async fn start_with(
     };
     let spawned = match kept {
         Some(()) => Ok(()),
-        None => resident::spawn(at.agent, focus, command, harness.protocol(true), events, limits),
+        None => resident::spawn(at.agent, focus, command, harness.protocol(), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     handle.shared().slot = slot.take();
@@ -1635,7 +1634,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     kept_state.finishing = record.finishing;
     let age = Duration::from_millis(record.age_ms);
     let context = crate::jobs::Context::new(focus, now.id, None);
-    resident::adopt(at.agent, context, harness.protocol(true), events, limits, &record.socket, kept_state, age)
+    resident::adopt(at.agent, context, harness.protocol(), events, limits, &record.socket, kept_state, age)
         .await
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     crate::subagents::restore(at.agent, &record.subagents);

@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn on_polybiuss_memory_the_core_is_read_where_claude_code_reads_its_memory() {
         let (_, view) = sample();
-        let core = at("agents/claude/sessions/4-9/memory-core.md");
+        let core = at("agents/claude/session/memory-core.md");
         let view = view.with_memory(&core, &["CLAUDE.md.before-memory".to_owned(), "../escape".to_owned()]);
         let bound: Vec<(PathBuf, PathBuf, bool)> =
             view.binds().iter().map(|b| (b.host.clone(), b.container.clone(), b.rw)).collect();

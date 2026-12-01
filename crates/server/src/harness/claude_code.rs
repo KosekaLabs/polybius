@@ -1,10 +1,9 @@
 //! Claude Code's driver: how Polybius runs it, and what it says as it works.
 //!
 //! - **Launched** in the agent's container (see `work::contained`) as `claude -p`, its output as JSON lines
-//!   (`--output-format stream-json --verbose`). A resident session takes its messages as JSON lines too
-//!   (`--input-format stream-json`), and echoes each one as it takes it (`--replay-user-messages`); a piece of work run
-//!   once is given what it is asked on its input. It carries a place's session on (`--resume`), or starts it with the id
-//!   Polybius chose (`--session-id`). It works unrestricted in its container (`bypassPermissions`, with no prompt
+//!   (`--output-format stream-json --verbose`). Its session takes its messages as JSON lines too
+//!   (`--input-format stream-json`), and echoes each one as it takes it (`--replay-user-messages`). It carries the
+//!   agent's session on (`--resume`), or starts it with the id Polybius chose (`--session-id`). It works unrestricted in its container (`bypassPermissions`, with no prompt
 //!   relayed: its container is the limit, and nothing is asked as it works). Its MCP server is the workspace tools,
 //!   nothing else (`--strict-mcp-config`); what Polybius tells the agent comes after Claude Code's own system prompt.
 //! - **It compacts its own context** (see `context`): by itself as it fills, at the head's mark for the agent at the
@@ -124,18 +123,18 @@ impl Harness for ClaudeCode {
         Ok(launch)
     }
 
-    fn protocol(&self, resident: bool) -> Box<dyn Protocol> {
-        stream(resident)
+    fn protocol(&self) -> Box<dyn Protocol> {
+        stream()
     }
 }
 
-/// Claude Code's stream-json, as Polybius speaks it with one of its processes (`resident`: a session kept between
-/// messages): Polybius's own harness speaks it too (see `native`).
-pub fn stream(resident: bool) -> Box<dyn Protocol> {
-    Box::new(Stream { resident })
+/// Claude Code's stream-json, as Polybius speaks it with one of its sessions' processes: Polybius's own harness speaks
+/// it too (see `native`).
+pub fn stream() -> Box<dyn Protocol> {
+    Box::new(Stream)
 }
 
-/// The file in the place's folder that holds what the agent is told (its system prompt, after Claude Code's own), and
+/// The file in the session's folder that holds what the agent is told (its system prompt, after Claude Code's own), and
 /// where its container shows it, read only.
 pub const SYSTEM_FILE: &str = "system-prompt.md";
 pub const SYSTEM_SHOWN: &str = "/run/polybius/system-prompt.md";
@@ -150,13 +149,9 @@ pub fn program(bin: &str) -> Result<PathBuf, String> {
 fn arguments(spec: &SessionSpec<'_>) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let mut add = |more: &[&str]| args.extend(more.iter().map(|a| (*a).to_owned()));
-    if spec.resident {
-        add(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-        // (It echoes each message as it takes it: the session waits for none once all are echoed.)
-        add(&["--replay-user-messages"]);
-    } else {
-        add(&["-p", "--output-format", "stream-json", "--verbose"]);
-    }
+    add(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+    // (It echoes each message as it takes it: the session waits for none once all are echoed.)
+    add(&["--replay-user-messages"]);
     add(&[if spec.resuming { "--resume" } else { "--session-id" }, spec.session]);
     // Unrestricted in its container, nothing asked as it works.
     args.extend(permission_arguments());
@@ -227,15 +222,10 @@ pub fn settings() -> String {
 }
 
 /// Claude Code's stream, for one of its processes.
-struct Stream {
-    resident: bool,
-}
+struct Stream;
 
 impl Protocol for Stream {
     fn input(&mut self, text: &str) -> Vec<u8> {
-        if !self.resident {
-            return text.as_bytes().to_vec();
-        }
         let mut line = user_line(text);
         line.push('\n');
         line.into_bytes()
@@ -461,7 +451,7 @@ pub(crate) mod tests {
 
     /// What a line of Claude Code's means, as a resident session reads it.
     pub(crate) fn read(line: &str) -> Vec<HarnessEvent> {
-        ClaudeCode::at(Path::new("/opt/claude/claude")).protocol(true).read(line)
+        ClaudeCode::at(Path::new("/opt/claude/claude")).protocol().read(line)
     }
 
     /// How many of its own tool uses a list of events begins and ends.
@@ -746,12 +736,11 @@ pub(crate) mod tests {
     #[test]
     fn messages_go_in_as_it_reads_them() {
         let code = ClaudeCode::at(Path::new("/opt/claude/claude"));
-        // A resident session reads one JSON line per message; a piece of work run once, what it is asked as it is.
-        let line = String::from_utf8(code.protocol(true).input("say \"hi\"\nthen go")).unwrap();
+        // Its session reads one JSON line per message.
+        let line = String::from_utf8(code.protocol().input("say \"hi\"\nthen go")).unwrap();
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         let back: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(back["message"]["content"], "say \"hi\"\nthen go");
-        assert_eq!(code.protocol(false).input("Do it.\n"), b"Do it.\n");
     }
 
     #[test]

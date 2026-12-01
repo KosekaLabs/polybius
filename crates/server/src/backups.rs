@@ -1329,8 +1329,8 @@ mod tests {
         std::fs::write(home.join(".cache/big"), b"cache").unwrap();
         std::fs::write(home.join("tmp/wt/target/build"), b"build").unwrap();
         std::fs::write(home.join("tmp/notes.md"), b"notes").unwrap();
-        std::fs::create_dir_all(layout.session((1, None))).unwrap();
-        std::fs::write(layout.session((1, None)).join("transcript"), b"chat").unwrap();
+        std::fs::create_dir_all(layout.agent_session()).unwrap();
+        std::fs::write(layout.agent_session().join("transcript"), b"chat").unwrap();
         // An earlier backup, beside: what did not change is linked to it.
         let chosen = root.join("backups/polybius");
         let place = chosen.clone();
@@ -1366,7 +1366,7 @@ mod tests {
             ws.join("agents/claude/home/.cache"),
             ws.join("agents/claude/home/tmp/wt/target"),
             ws.join(format!("channels/{}/data/builds/dev/target", crate::layout::channel_folder(1))),
-            ws.join("agents/claude/sessions"),
+            ws.join("agents/claude/session"),
         ] {
             assert!(std::fs::symlink_metadata(&absent).is_err(), "{} is not in the backup", absent.display());
         }

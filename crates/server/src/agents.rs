@@ -2001,7 +2001,7 @@ mod tests {
         assert_eq!(mine, state.layout);
         assert_eq!(hers.agent_home(), state.layout.root().join("agents/aria/home"));
         assert_ne!(mine.claude_config(), hers.claude_config());
-        assert_ne!(mine.session((1, None)), hers.session((1, None)));
+        assert_ne!(mine.agent_session(), hers.agent_session());
         let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
         assert_ne!(mine.copy_of(&general, None), hers.copy_of(&general, None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");

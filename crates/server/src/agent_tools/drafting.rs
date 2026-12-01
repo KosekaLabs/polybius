@@ -496,7 +496,7 @@ mod tests {
     fn folders(data: &Path) -> Folders {
         let (agent, site) = (data.join("agents/claude"), data.join("channels/site/copies/claude"));
         let (own, target) = (data.join("channels/notes/copies/claude@3-1"), data.join("channels/notes/copies/claude@cache"));
-        let inbox = agent.join("inbox/3-1");
+        let inbox = agent.join("inbox/session");
         for made in [agent.join("home/.claude"), site.clone(), inbox.join("5"), own.clone(), target.clone()] {
             std::fs::create_dir_all(made).unwrap();
         }
@@ -539,7 +539,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let folders = folders(&data);
         let home = data.join("agents/claude/home");
-        let inbox = data.join("agents/claude/inbox/3-1");
+        let inbox = data.join("agents/claude/inbox/session");
         std::fs::write(home.join("plot.png"), PNG).unwrap();
         std::fs::write(data.join("channels/site/copies/claude/README.md"), "# Site\n").unwrap();
         std::fs::write(data.join("channels/notes/copies/claude@3-1/a.md"), "Own copy\n").unwrap();
