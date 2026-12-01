@@ -285,8 +285,10 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // 12: which party held which handle, from when until when (see `handle_history`): a handle given up is free for
     // anyone at once, and what was made under it stays its holder's then. Its rows of what came before are brought in
     // at every start (`handle_history::settle`), as is whatever a version before did on this data: `guessed`, a row
-    // whose end no record told (a later known time replaces it), and `from_creation`, the handle the account was made
-    // with, written as it was (what was made under it before is theirs too).
+    // whose end no record told (a later known time replaces it), `from_creation`, the handle the account was made
+    // with, written as it was (what was made under it before is theirs too), and `workspace_id`, the workspace of the
+    // agent who held it (none: a person's): an agent's handle is its workspace's alone, so agents of two workspaces
+    // may hold one at once.
     "
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
@@ -294,7 +296,8 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         since INTEGER NOT NULL,
         until INTEGER,
         guessed INTEGER NOT NULL DEFAULT 0,
-        from_creation INTEGER NOT NULL DEFAULT 0
+        from_creation INTEGER NOT NULL DEFAULT 0,
+        workspace_id INTEGER
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
@@ -734,7 +737,7 @@ pub async fn add_person(
     )
     .await?;
     let id = conn.last_insert_rowid();
-    crate::handle_history::taken(conn, id, username, created).await?;
+    crate::handle_history::taken(conn, id, username, created, None).await?;
     conn.execute(
         "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
         (workspace, id, role.id(), created),
@@ -805,7 +808,7 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
         )
         .await?;
         let id = conn.last_insert_rowid();
-        crate::handle_history::taken(&conn, id, username, created).await?;
+        crate::handle_history::taken(&conn, id, username, created, Some(workspace)).await?;
         conn.execute(
             "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, 'agent', ?3)",
             (workspace, id, created),
@@ -840,8 +843,9 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
     conn.execute("BEGIN", ()).await?;
     let taken_out = async {
         conn.execute("DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2", (workspace, agent)).await?;
-        conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
+        // (Its rows told first, while its account still says its workspace.)
         crate::handle_history::changed(&conn, agent, &handle, &kept, at).await?;
+        conn.execute("UPDATE users SET username = ?2, workspace_id = NULL WHERE id = ?1", (agent, kept.as_str())).await?;
         // (The handles the version before still kept as its own are free too, as that version freed them: see
         // `handle_history`.)
         conn.execute("DELETE FROM retired_handles WHERE user_id = ?1", [agent]).await?;
@@ -1149,43 +1153,64 @@ mod tests {
             .unwrap();
         drop(older);
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        // Each row: whose, the handle, since, until, whether from the account's making, whether its end was guessed, and
+        // the agent's workspace.
+        type Row = (Id, String, i64, Option<i64>, bool, bool, Option<Id>);
+        type Given<'a> = (Id, &'a str, i64, Option<i64>, bool, bool, Option<Id>);
         let held = async || {
-            let mut held: Vec<(Id, String, i64, Option<i64>, bool)> = crate::handle_history::all(&accounts)
+            let mut rows = accounts
+                .conn()
                 .await
-                .unwrap()
-                .into_iter()
-                .map(|h| (h.user, h.handle, h.since, h.until, h.at_creation))
-                .collect();
+                .query("SELECT user_id, handle, since, until, from_creation, guessed, workspace_id FROM handle_history", ())
+                .await
+                .unwrap();
+            let mut held: Vec<Row> = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                held.push((
+                    row.get(0).unwrap(),
+                    row.get(1).unwrap(),
+                    row.get(2).unwrap(),
+                    row.get(3).unwrap(),
+                    row.get::<i64>(4).unwrap() == 1,
+                    row.get::<i64>(5).unwrap() == 1,
+                    row.get(6).unwrap(),
+                ));
+            }
             held.sort_by_key(|a| (a.0, a.2));
             held
         };
-        let rows = |rows: &[(Id, &str, i64, Option<i64>, bool)]| -> Vec<(Id, String, i64, Option<i64>, bool)> {
+        let rows = |rows: &[Given]| -> Vec<Row> {
             rows.iter()
-                .map(|(user, handle, since, until, first)| (*user, (*handle).to_owned(), *since, *until, *first))
+                .map(|(user, handle, since, until, first, guessed, workspace)| {
+                    (*user, (*handle).to_owned(), *since, *until, *first, *guessed, *workspace)
+                })
                 .collect()
         };
+        // The removed agents, and their workspaces, as the workspaces' own data tell them.
         let mut removed = std::collections::HashMap::from([(3, 6500), (7, 5000)]);
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 10_000).await.unwrap(), 7);
-        // (None the handle an account was made with, as written then: who held each before is not known.)
+        let homes = std::collections::HashMap::from([(3, 1), (5, 1), (7, 1)]);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 10_000).await.unwrap(), 7);
+        // (None the handle an account was made with, as written then: who held each before is not known. Each agent's
+        // rows in its workspace, the agent Aria (4) from what its rows said once its account no longer says it.)
         let expected = [
-            (1, "ada", 1000, None, false),
-            (2, "b", 2000, Some(3000), false),
-            (2, "bo", 3000, Some(5000), false),
-            (2, "bob", 5000, None, false),
-            (3, "aria", 1500, Some(6500), false),
-            (3, "aria~3", 6500, None, false),
-            (4, "aria", 7000, None, false),
+            (1, "ada", 1000, None, false, false, None),
+            (2, "b", 2000, Some(3000), false, false, None),
+            (2, "bo", 3000, Some(5000), false, false, None),
+            (2, "bob", 5000, None, false, false, None),
+            (3, "aria", 1500, Some(6500), false, false, Some(1)),
+            (3, "aria~3", 6500, None, false, false, Some(1)),
+            (4, "aria", 7000, None, false, false, Some(1)),
             // (Until now, as no removal is known: a guess.)
-            (5, "eve", 1600, Some(10_000), false),
-            (5, "eve~5", 10_000, None, false),
+            (5, "eve", 1600, Some(10_000), false, true, Some(1)),
+            (5, "eve~5", 10_000, None, false, false, Some(1)),
             // (Di's removal is known, Cy's rename is not: Cy took @x once Di gave it up, as far as anyone knows.)
-            (6, "x", 5000, None, false),
-            (7, "x", 100, Some(5000), false),
-            (7, "x~7", 5000, None, false),
+            (6, "x", 5000, None, false, false, Some(1)),
+            (7, "x", 100, Some(5000), false, false, Some(1)),
+            (7, "x~7", 5000, None, false, false, Some(1)),
         ];
         assert_eq!(held().await, rows(&expected));
         // Again, nothing changes.
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 11_000).await.unwrap(), 0);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 11_000).await.unwrap(), 0);
         assert_eq!(held().await, rows(&expected));
         // A rollback, and the version before at work on this data, writing no row: Ada renamed @adele at 12000 (by a
         // version that still records renames), Bo renamed @bobby (by one that does not), the agent Aria (4) removed at
@@ -1205,28 +1230,28 @@ mod tests {
             .await
             .unwrap();
         removed.insert(4, 13_000);
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 20_000).await.unwrap(), 4);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 20_000).await.unwrap(), 4);
         let expected = [
-            (1, "ada", 1000, Some(12_000), false),
-            (1, "adele", 12_000, None, false),
-            (2, "b", 2000, Some(3000), false),
-            (2, "bo", 3000, Some(5000), false),
+            (1, "ada", 1000, Some(12_000), false, false, None),
+            (1, "adele", 12_000, None, false, false, None),
+            (2, "b", 2000, Some(3000), false, false, None),
+            (2, "bo", 3000, Some(5000), false, false, None),
             // (Renamed with nothing recorded: held until now, as far as anyone knows.)
-            (2, "bob", 5000, Some(20_000), false),
-            (2, "bobby", 20_000, None, false),
-            (3, "aria", 1500, Some(6500), false),
-            (3, "aria~3", 6500, None, false),
-            (4, "aria", 7000, Some(13_000), false),
-            (4, "aria~4", 13_000, None, false),
-            (5, "eve", 1600, Some(10_000), false),
-            (5, "eve~5", 10_000, None, false),
-            (6, "x", 5000, None, false),
-            (7, "x", 100, Some(5000), false),
-            (7, "x~7", 5000, None, false),
-            (8, "aria", 14_000, None, false),
+            (2, "bob", 5000, Some(20_000), false, true, None),
+            (2, "bobby", 20_000, None, false, false, None),
+            (3, "aria", 1500, Some(6500), false, false, Some(1)),
+            (3, "aria~3", 6500, None, false, false, Some(1)),
+            (4, "aria", 7000, Some(13_000), false, false, Some(1)),
+            (4, "aria~4", 13_000, None, false, false, Some(1)),
+            (5, "eve", 1600, Some(10_000), false, true, Some(1)),
+            (5, "eve~5", 10_000, None, false, false, Some(1)),
+            (6, "x", 5000, None, false, false, Some(1)),
+            (7, "x", 100, Some(5000), false, false, Some(1)),
+            (7, "x~7", 5000, None, false, false, Some(1)),
+            (8, "aria", 14_000, None, false, false, None),
         ];
         assert_eq!(held().await, rows(&expected));
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 21_000).await.unwrap(), 0);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 21_000).await.unwrap(), 0);
         // What a later start knows puts right what was guessed: Eve's removal at 8000, read once its workspace can be;
         // and the rename Gil made at 4000, from @g, recorded by the version before, though a row was written for him
         // before a start brought it in (his rename at 21500, by this version, his account then held to have been @gil
@@ -1245,17 +1270,17 @@ mod tests {
             .await
             .unwrap();
         removed.insert(5, 8000);
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 22_000).await.unwrap(), 2);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 22_000).await.unwrap(), 2);
         let put_right: Vec<_> = held().await.into_iter().filter(|h| h.0 == 5 || h.0 == 9).collect();
         let expected = [
-            (5, "eve", 1600, Some(8000), false),
-            (5, "eve~5", 8000, None, false),
-            (9, "g", 1000, Some(4000), false),
-            (9, "gil", 4000, Some(21_500), false),
-            (9, "gill", 21_500, None, false),
+            (5, "eve", 1600, Some(8000), false, false, Some(1)),
+            (5, "eve~5", 8000, None, false, false, Some(1)),
+            (9, "g", 1000, Some(4000), false, false, None),
+            (9, "gil", 4000, Some(21_500), false, false, None),
+            (9, "gill", 21_500, None, false, false, None),
         ];
         assert_eq!(put_right, rows(&expected));
-        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, 23_000).await.unwrap(), 0);
+        assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, 23_000).await.unwrap(), 0);
         // From then on, every change is kept as it is made.
         let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 30_000).await.unwrap();
         change(&accounts, cy, Change { username: Some("cyd"), ..Default::default() }).await.unwrap();
