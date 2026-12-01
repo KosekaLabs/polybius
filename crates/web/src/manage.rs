@@ -495,7 +495,7 @@ fn new_agent(store: Store) -> View {
                             input(class="field", maxlength="32", autocomplete="off", autocapitalize="none", bind:value=handle, on:input=move |_| typed.set(true))
                         }
                     }
-                    p(class="hint") { (tr("How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, sessions and rights.")) }
+                    p(class="hint") { (tr("How people mention it, as @handle: lowercase letters, digits, dots, hyphens and underscores. It gets its own folders, memory, session and rights.")) }
                     div {
                         span(class="label") { (tr("Harness")) }
                         div(class="flex flex-wrap gap-1/2") { (harnesses()) }
@@ -712,21 +712,21 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let session = right(
         tr("Session limit"),
         tr(
-            "How long each of its sessions may run. Near it, a session at work is told to round things up; at it, to finish, and it is closed 10 minutes later.",
+            "How long its session may run at a stretch. Near it, its session at work is told to round things up; at it, to finish, and it is closed 10 minutes later (its next request resumes it).",
         ),
         crate::session_limit::limit_menu(store, id),
     );
     let context = right(
         tr("Context window"),
         tr(
-            "The context its model works in. Its harness compacts each session before it is full: the older part of the conversation is replaced with a summary that keeps the requests still open, and the session goes on.",
+            "The context its model works in. Its harness compacts its session before it is full: the older part of the conversation is replaced with a summary that keeps the requests still open, and the session goes on.",
         ),
         crate::context_window::window_menu(store, id),
     );
     let idle = right(
         tr("Compaction"),
         tr(
-            "Past this context, its sessions are compacted: its harness compacts as it reaches it, and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
+            "Past this context, its session is compacted: its harness compacts as it reaches it, and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
         ),
         crate::context_window::idle_stepper(store, id),
     );

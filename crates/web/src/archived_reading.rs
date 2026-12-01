@@ -115,7 +115,7 @@ pub fn section(store: Store, agent: Id) -> View {
                 span {
                     span(class="block") { (tr("Archived channels it reads")) }
                     span(class="block text-xs text-faint") {
-                        (tr("Their repositories, read only, and their messages: never a copy, never a change. When it reads only the channels of the person asking, only your requests get them."))
+                        (tr("Their repositories, read only, and their messages: never a copy, never a change."))
                     }
                 }
                 (choice)
