@@ -1,7 +1,9 @@
 //! The admins' corrections (Settings → Transcription): a word or words the model writes wrongly, and what they should
-//! be (a name it does not know, say: "Polybus" for "Polybius"), applied to every transcript as it is heard, before it is
-//! written: voice messages, files and the agents' `transcribe` alike. A correction matches whole words, whatever their
-//! case and the punctuation around them (kept), and its words may run over several of the model's.
+//! be (a name it does not know, say: "Polybus" for "Polybius"), applied to every transcript before it is written:
+//! voice messages, files and the agents' `transcribe` alike, what the server's command prints (`POLYBIUS_TRANSCRIBE`)
+//! too. A voice message recorded live gets them once its parts are joined, so a correction may span two parts. A
+//! correction matches whole words, whatever their case and the punctuation around them (kept), and its words may run
+//! over several of the model's.
 
 use polybius_protocol::Correction;
 
@@ -69,6 +71,42 @@ pub fn apply(corrections: &[Correction], words: &mut Vec<Word>) {
     *words = out;
 }
 
+/// `text` (a transcript as plain text: what the server's command prints), each correction applied as `apply` does,
+/// the spaces and line breaks between the words kept (those after a correction's last word follow it).
+pub fn apply_to_text(corrections: &[Correction], text: &str) -> String {
+    // Each word with the spaces before it, and where it is among them (its `from` and `to`), to find them again.
+    let mut spaces = Vec::new();
+    let mut words = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let word_at = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
+        let (space, after) = rest.split_at(word_at);
+        if after.is_empty() {
+            spaces.push(space);
+            break;
+        }
+        let word_len = after.find(char::is_whitespace).unwrap_or(after.len());
+        #[allow(clippy::cast_precision_loss)]
+        let at = words.len() as f64;
+        spaces.push(space);
+        words.push(Word { from: at, to: at, text: after[..word_len].to_owned() });
+        rest = &after[word_len..];
+    }
+    let count = words.len();
+    apply(corrections, &mut words);
+    let mut out = String::with_capacity(text.len());
+    for word in &words {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        out.push_str(spaces[word.from as usize]);
+        out.push_str(&word.text);
+    }
+    // (What follows the last word: the text's end.)
+    if spaces.len() > count {
+        out.push_str(spaces[count]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +148,15 @@ mod tests {
         apply(&[], &mut same);
         apply(&[correction("  ", "x"), correction("Bo", " ")], &mut same);
         assert_eq!(text(&same), "Bo Cy");
+    }
+
+    #[test]
+    fn a_plain_text_is_corrected_its_spaces_and_lines_kept() {
+        let corrections = [correction("polybus", "Polybius"), correction("Bo Cy", "Bocy")];
+        let printed = "  Polybus is here.\n\nAsk bo\ncy, and polybus!  \n";
+        assert_eq!(apply_to_text(&corrections, printed), "  Polybius is here.\n\nAsk Bocy, and Polybius!  \n");
+        assert_eq!(apply_to_text(&corrections, ""), "");
+        assert_eq!(apply_to_text(&corrections, " \n "), " \n ");
+        assert_eq!(apply_to_text(&[], "Polybus  stays"), "Polybus  stays");
     }
 }

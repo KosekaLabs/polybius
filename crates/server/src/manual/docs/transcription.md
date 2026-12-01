@@ -8,7 +8,7 @@ Voice messages are transcribed on the server itself, so no recording leaves it: 
 
 ## Corrections
 
-An admin keeps corrections in the server's settings (Transcription card): one a line, what the model writes wrongly, then `=>` and what it should be, a name it does not know say. They are applied to every transcript the model makes, as it is made (voice messages, files, agents' transcriptions; not to a server command's): whole words in a row, whatever their case, the punctuation around them kept.
+An admin keeps corrections in the server's settings (Transcription card): one a line, what the model writes wrongly, then `=>` and what it should be, a name it does not know say. They are applied to every transcript before it is kept (voice messages, files, agents' transcriptions, and what a server command prints); a voice message transcribed while it was recorded gets them once its parts are joined, so a correction may span two parts: whole words in a row, whatever their case, the punctuation around them kept.
 
 ## The busy file
 
