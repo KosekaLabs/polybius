@@ -61,6 +61,20 @@ fn err(e: impl std::fmt::Display) -> candle_core::Error {
     candle_core::Error::Msg(e.to_string())
 }
 
+/// The tokens' pieces, by id, from the model's `tokenizer.json` (and one more, empty, for the blank after them; an id
+/// with no piece is empty too).
+pub fn vocabulary(tokenizer: &serde_json::Value) -> Result<Vec<String>> {
+    let vocab = tokenizer["model"]["vocab"].as_object().ok_or_else(|| err("no vocabulary"))?;
+    let mut vocabulary = vec![String::new(); vocab.len() + 1];
+    for (piece, id) in vocab {
+        let id = id.as_u64().unwrap_or(0) as usize;
+        if id < vocabulary.len() {
+            vocabulary[id] = piece.clone();
+        }
+    }
+    Ok(vocabulary)
+}
+
 impl Redux {
     /// Loads `model.safetensors`, `ternary.json`, `config.json` and `tokenizer.json` from `folder`.
     pub fn load(folder: &Path) -> Result<Self> {
@@ -101,14 +115,7 @@ impl Redux {
             let t = tensors.load(&name, &device)?.to_dtype(DType::F32)?;
             dense.insert(name, t);
         }
-        let vocab = tokenizer["model"]["vocab"].as_object().ok_or_else(|| err("no vocabulary"))?;
-        let mut vocabulary = vec![String::new(); vocab.len() + 1];
-        for (piece, id) in vocab {
-            let id = id.as_u64().unwrap_or(0) as usize;
-            if id < vocabulary.len() {
-                vocabulary[id] = piece.clone();
-            }
-        }
+        let vocabulary = vocabulary(&tokenizer)?;
         let blank = config["blank_token_id"].as_u64().unwrap_or(8192) as usize;
         let durations =
             config["durations"].as_array().map(|d| d.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
@@ -758,9 +765,11 @@ mod tests {
         };
         // No hints, or none that matches: the likeliest token at each frame.
         assert_eq!(decode(&[], 0.5), "▁100▁ans000");
-        assert_eq!(decode(&["et cetera", "Ada"], 0.5), "▁100▁ans000");
-        // The hint tips the close call, across the pause; not one the model is sure of.
+        assert_eq!(decode(&["et", "10 et"], 0.5), "▁100▁ans000");
+        // The hint tips the close call, across the pause, by what `▁` adds to it alone (one letter: the three before
+        // weigh nothing in the choice); not one the model is surer of.
         assert_eq!(decode(&["100 000"], 0.5), "▁100▁000");
+        assert_eq!(decode(&["100 000"], 1.5), "▁100▁ans000");
         assert_eq!(decode(&["100 000"], 8.0), "▁100▁ans000");
     }
 }
