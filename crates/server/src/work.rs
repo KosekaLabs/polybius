@@ -3793,9 +3793,11 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("shared-handle").await;
         let (channel, repo, tree, base) = channel_with(&state, "shared", &[("a.rs", "fn a() {}\n")]).await;
         let host = crate::repos::host_of(&state.public_origin).to_owned();
-        // The agent (3) made @claude in this workspace; another workspace's first agent (made under the same handle,
-        // as each workspace's is) a minute ago.
-        let made = crate::db::now() - 60_000;
+        // The agent (3) was made @claude in this workspace two hours ago; another workspace's first agent (99), under
+        // the same handle (as each workspace's is), three hours ago, and holds it still. The agent became @claudia an
+        // hour ago.
+        let now = crate::db::now();
+        let (made, renamed) = (now - 2 * 3_600_000, now - 3_600_000);
         let (here, other) = (state.workspace.id, state.workspace.id + 1);
         state
             .accounts
@@ -3803,18 +3805,37 @@ pub(crate) mod tests {
             .await
             .execute(
                 "INSERT INTO handle_history (user_id, handle, since, until, from_creation, workspace_id) VALUES
-                    (3, 'claude', 0, NULL, 1, ?1), (99, 'claude', ?2, NULL, 1, ?3)",
-                (here, made, other),
+                    (3, 'claude', ?1, ?2, 1, ?3), (3, 'claudia', ?2, NULL, 0, ?3), (99, 'claude', ?4, NULL, 1, ?5)",
+                (made, renamed, here, now - 3 * 3_600_000, other),
             )
             .await
             .unwrap();
+        state.db.conn().await.execute("UPDATE users SET username = 'claudia' WHERE id = 3", ()).await.unwrap();
         crate::signing::write_allowed_signers(&state).await;
-        // Its work, dated now, is its own: landed, and signed under its handle.
-        let tip = agent_commits(&tree, &repo, &agent_as(&state, None).await, &base, &[(&[("b.md", "b\n")], "docs: b")]);
         let place = (channel.id, None);
+        // Its work as @claude, dated `at` (seconds), from a session begun before its rename.
+        let as_claude = Identity { name: "Claude".into(), address: format!("claude@{host}") };
+        let dated = |at: i64| {
+            let mut by = as_claude.making(&as_claude);
+            by.extend(["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|key| (key.to_owned(), format!("@{at} +0000"))));
+            by
+        };
+        // Dated before it was made, when only the other workspace's agent held @claude: its own, as the handle its
+        // account was made with (the other's row could be held at once), signed under that handle. Dated now, as the
+        // handle it gave up, which the other workspace's agent holding it takes nothing from: its own, in its address
+        // as in an `Author:` line, made again under the handle it holds now.
+        git_in(&tree, &["checkout", "--quiet", "-B", "agent", &base]);
+        commit_as(&tree, &[("b.md", "b\n")], "docs: b", &dated((made - 1_800_000) / 1000));
+        commit_as(&tree, &[("c.md", "c\n")], "docs: c", &dated(now / 1000));
+        let tip = commit_as(&tree, &[("d.md", "d\n")], "docs: d\n\nAuthor: @claude", &dated(now / 1000));
+        git_in(&tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "agent:refs/polybius/agent-incoming"]);
+        git_in(&tree, &["checkout", "--quiet", "dev"]);
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && !done.held, "{}", done.said.english());
-        assert_eq!(made_by(&state, &repo, "dev"), format!("Claude|claude@{host}|Claude|claude@{host}|G"));
+        assert_eq!(made_by(&state, &repo, "dev~2"), format!("Claude|claude@{host}|Claude|claude@{host}|G"));
+        for at in ["dev^", "dev"] {
+            assert_eq!(made_by(&state, &repo, at), format!("Claude|claudia@{host}|Claude|claudia@{host}|G"), "{at}");
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3839,9 +3860,14 @@ pub(crate) mod tests {
             assert!(done.held && !done.onto_main, "{key}: {}", done.said.english());
             assert!(done.said.english().contains("dated later than now"), "{}", done.said.english());
         }
-        // A clock a minute ahead is not.
-        let by = dated(60, "GIT_COMMITTER_DATE");
+        // So is one a few seconds ahead: the copies read the server's own clock, so no drift is allowed for.
+        let by = dated(5, "GIT_COMMITTER_DATE");
         let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 2 }\n")], "fix: a")]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        // One dated now lands.
+        let by = dated(0, "GIT_COMMITTER_DATE");
+        let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 3 }\n")], "fix: a")]);
         let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
         assert!(done.onto_main && !done.held, "{}", done.said.english());
         drop(state);

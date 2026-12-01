@@ -95,10 +95,6 @@ const RELEASED: &str = "approved";
 const FORMAT: &str = "--format=%H%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%s%x00%B%x1e";
 /// The most git may say of the new commits, in bytes (more and the work does not come in).
 const MAX_LOG: usize = 16 << 20;
-/// How far ahead of the server's clock a commit may be dated, in milliseconds (a clock's drift): one dated later is
-/// held, as an address at the server's host names whoever holds its handle at a commit's date, and no one knows who
-/// that will be.
-const DRIFT: Timestamp = 5 * 60 * 1000;
 /// How many held commits a card's text names (the others are counted).
 const SHOWN: usize = 20;
 /// The longest subject kept, in characters.
@@ -155,7 +151,7 @@ impl Person {
         let at_host = self.hosted.as_ref().and_then(|hosted| {
             let (handle, host) = address.rsplit_once('@')?;
             let holders = &hosted.holders;
-            let theirs = || holders.holder(handle, at).or_else(|| holders.gave_up(handle, at)) == Some(hosted.user);
+            let theirs = || holders.named(handle, at) == Some(hosted.user);
             host.eq_ignore_ascii_case(&hosted.host).then(theirs)
         });
         self.names.iter().any(|n| n == bare(name))
@@ -223,7 +219,8 @@ pub(crate) fn asked_by(message: &str) -> Vec<String> {
 }
 
 /// The party `Asked-by:` lines name (`written`, as `asked_by` reads them), in a commit written at `at`: each by the
-/// handle they held then (with or without its `@`, see `Named::holder`) or their name, in any case. An error, as
+/// handle they held then, or gave up last if no one took it since (with or without its `@`, see `Named::holder`), or
+/// their name, in any case. An error, as
 /// written, when they name no party, or several.
 pub(crate) fn party_asking<'a>(written: &[String], named: &'a Named, at: Timestamp) -> Result<&'a User, String> {
     let mut found: Vec<&User> = Vec::new();
@@ -278,9 +275,11 @@ impl Named {
         Self { holders, origin: public_origin.to_owned(), host, parties }
     }
 
-    /// The party who held `handle` (in any case) at `at`, unless they were removed since.
+    /// The party `handle` (in any case) names in what was written at `at`, unless they were removed since: who held
+    /// it then, or who gave it up last if no one took it since (a session begun before they were renamed still writes
+    /// it), as `Holders::named` tells it.
     pub(crate) fn holder(&self, handle: &str, at: Timestamp) -> Option<&User> {
-        let id = self.holders.holder(handle, at)?;
+        let id = self.holders.named(handle, at)?;
         self.parties.iter().find(|p| p.id == id && !p.removed)
     }
 
@@ -525,7 +524,7 @@ pub(super) struct Hold {
     not_allowed: Vec<String>,
     /// The instructions (`is_instructions`) the held commits change (in order, each once).
     instructions: Vec<String>,
-    /// The held commits dated later than they came (see `DRIFT`), by their short ids.
+    /// The held commits dated later than they came, by their short ids.
     ahead: Vec<String>,
 }
 
@@ -579,7 +578,12 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     // commits for them (they sign, and let the agents commit in their name).
     let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
-    let latest = crate::db::now().saturating_add(DRIFT);
+    // No commit is dated later than now: an address at the server's host names whoever holds its handle at a commit's
+    // date, and no one knows who that will be. No drift is allowed for: the copies are on the server's own machine
+    // and read its one clock, and git dates in whole seconds, rounded down, so a commit made before it came is never
+    // dated after; one that is was dated by hand, and is held for a head, who knows who it is for. Any allowance
+    // would let a commit dated just before a rename be read as the new holder's.
+    let latest = crate::db::now();
     for commit in commits {
         // For whom it is.
         let asked: Result<User, String> = match commit.asked_by.as_slice() {
@@ -1463,7 +1467,10 @@ mod tests {
         assert_eq!(asking("@bo", 1500), Err("@bo".to_owned()));
         assert_eq!(asking("bo", 1500), Err("bo".to_owned()));
         assert_eq!(named.holder("cy", 1000).map(|u| u.id), Some(3));
-        assert!(named.holder("cy", 1600).is_none());
+        // (Given up, and no one took it since: still Cy's, in an `Author:` or `Asked-by:` line as in an address, as a
+        // session begun before its rename writes it.)
+        assert_eq!(named.holder("cy", 1600).map(|u| u.id), Some(3));
+        assert_eq!(asking("@cy", 1600), Ok(3));
         // The agent's commits by the handles it held too (a session begun before its rename commits as it was then),
         // and an address at the host as it was when a commit was written.
         let agent = named.person(&cy);
