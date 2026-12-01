@@ -1566,20 +1566,58 @@ pub async fn end_agent_work(agent: Id, who: &str, within: Duration) {
 }
 
 /// Removes the agents' copies of a deleted channel, all in the channel's folder (`copies/`): each agent's shared one
-/// and those set aside beside it, each session's own clone and its build cache. Nothing is followed through a link an
-/// agent left there.
+/// and those set aside beside it, each session's own clone and its build cache; and, in every agent's folder, what the
+/// sessions of an earlier version kept per place of that channel (`sessions/<channel>-<thread>`, Claude Code's
+/// transcripts, and `inbox/<channel>-<thread>`, its messages' files), which hold its messages too. Nothing is followed
+/// through a link an agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (copies, id) = (state.layout.channel_copies(channel), channel.id);
-    let removed = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&copies) {
-        // (A link is removed, never followed; a folder is emptied without following the links in it.)
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&copies),
-        Ok(_) => std::fs::remove_file(&copies),
-        Err(_) => Ok(()),
+    let (copies, agents, id) = (state.layout.channel_copies(channel), state.layout.agents(), channel.id);
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut doomed = vec![copies];
+        doomed.extend(places_of_before(&agents, id));
+        let mut whole = true;
+        for path in doomed {
+            // (A link is removed, never followed; a folder is emptied without following the links in it.)
+            let removed = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+                Ok(_) => std::fs::remove_file(&path),
+                Err(_) => continue,
+            };
+            if let Err(e) = removed {
+                tracing::warn!("Could not remove {} of a deleted channel: {e}", path.display());
+                whole = false;
+            }
+        }
+        whole
     })
     .await;
-    if !matches!(removed, Ok(Ok(()))) {
+    if !matches!(removed, Ok(true)) {
         tracing::error!("The agents' copies of channel {id} could not all be removed");
     }
+}
+
+/// The folders an earlier version's per-place sessions kept for the places of channel `id`, in each agent's folder
+/// under `agents`: `sessions/<id>-<thread>` and `inbox/<id>-<thread>` (never `inbox/session`, the one session's own).
+fn places_of_before(agents: &FsPath, id: Id) -> Vec<PathBuf> {
+    let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
+        std::fs::read_dir(folder)
+            .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
+            .unwrap_or_default()
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let prefix = format!("{id}-");
+    let mut found = Vec::new();
+    for (_, agent) in entries(agents) {
+        if !std::fs::symlink_metadata(&agent).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        for root in [agent.join("sessions"), agent.join("inbox")] {
+            found.extend(
+                entries(&root).into_iter().filter(|(file, _)| file.strip_prefix(&prefix).is_some_and(digits)).map(|(_, p)| p),
+            );
+        }
+    }
+    found
 }
 
 /// What the agent's session needs before its harness starts, with its copies made ready already.
@@ -2387,6 +2425,31 @@ fn merged_in_words(subjects: &[String], agent: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_deleted_channels_places_of_before_are_found_in_every_agents_folder() {
+        let root = std::env::temp_dir().join(format!("polybius-places-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for path in [
+            "ada/sessions/7-0",
+            "ada/sessions/7-42",
+            "ada/sessions/70-1",
+            "ada/inbox/7-3",
+            "ada/inbox/session",
+            "bo/sessions/7-9",
+            "bo/inbox/8-1",
+            "bo/home/7-1",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        let mut found: Vec<String> = super::places_of_before(&root, 7)
+            .into_iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["ada/inbox/7-3", "ada/sessions/7-0", "ada/sessions/7-42", "bo/sessions/7-9"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     /// The container's command for Claude Code at `claude` (what its driver adds, without its command line).
