@@ -770,10 +770,11 @@ mod tests {
         let (ada, claude) = (&users[0], &users[3]);
         let set = |on: bool, minutes: i64| {
             let form = AgentWakeUps { on, minutes, ..AgentWakeUps::default() };
-            edit(State(state.clone()), CurrentUser(ada.clone()), Path(claude.id), Json(form))
+            let state = state.clone();
+            async move { edit(State(state), CurrentUser(ada.clone()), Path(claude.id), Json(form)).await.unwrap().0 }
         };
         // Before the thread is made, a change is said nowhere.
-        set(true, 30).await.unwrap();
+        set(true, 30).await;
         let (channel, root) = crate::agents::wake_thread(&state, claude, ada, 30).await.unwrap();
         let said = || async {
             let messages = crate::chat::messages_in(&state.db, channel.id, Some(root), None).await.unwrap();
@@ -781,10 +782,10 @@ mod tests {
         };
         assert!(said().await.is_empty());
         // A new interval, then the same again (nothing new), then off, then on again: each change once, by Polybius.
-        set(true, 60).await.unwrap();
-        set(true, 60).await.unwrap();
-        set(false, 60).await.unwrap();
-        set(true, 90).await.unwrap();
+        set(true, 60).await;
+        set(true, 60).await;
+        set(false, 60).await;
+        set(true, 90).await;
         let notices = said().await;
         assert!(notices.iter().all(|(by_polybius, _)| *by_polybius), "{notices:?}");
         let bodies: Vec<&str> = notices.iter().map(|(_, body)| body.as_str()).collect();

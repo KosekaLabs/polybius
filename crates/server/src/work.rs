@@ -2061,7 +2061,7 @@ async fn bring_in_as(
         // Work on a branch of its own is said in the channel too, for everyone there to see that it is not merged (by
         // Polybius, as a notice of its own).
         if let Some(notice) = &landed.notice {
-            crate::ended::notice(state, &channel, me, None, &notice.clone().into()).await;
+            crate::ended::notice(state, channel, me, None, &notice.clone().into()).await;
         }
         // What reached the main branch may hold the agent's branches merged earlier.
         if landed.onto_main {
