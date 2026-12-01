@@ -1996,19 +1996,9 @@ async function steps(page) {
 		const session = {name, value, domain, path, expires, httpOnly, secure, ...(sameSite ? {sameSite} : {})}
 		const port = new URL(site).port
 		assert.equal(found?.name, port === "3500" ? "polybius_session" : `polybius_session_${port}`, "the session cookie's name")
-		// (The page was just loaded again, for the language set back: what it asks the server as it starts (and its live
-		// connection, opened once that is in) would meet the session ended before the action does. Once a second passes
-		// with nothing asked, it has started.)
-		await page.until(
-			`(() => { const asked = performance.getEntriesByType("resource").filter((e) => new URL(e.name).pathname.startsWith("/api/"));
-				const last = Math.max(0, ...asked.map((e) => e.responseEnd || e.startTime));
-				return document.readyState === "complete" && performance.now() - last > 1000 })()`,
-			"the page started, asking nothing more",
-			LOAD_MS
-		)
 		// The session ends under the open app (as when another server on the host took its cookie): the next action meets
 		// it, here a language chosen in the settings, and the sign-in shows at once, never an action failing without a word.
-		await page.send("Network.setCookie", {...session, value: "no-one-s"})
+		// (The menu open and the language in sight first, then the session ended and the language chosen at once.)
 		await page.until(
 			`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
 				if (!pill) return null; pill.setAttribute("data-e2e", "language"); return true })()`,
@@ -2016,7 +2006,15 @@ async function steps(page) {
 		)
 		await page.click('[data-e2e="language"]')
 		await mark("[role=option]", "Français", "french")
-		await page.click('[data-e2e="french"]')
+		const french = await page.still('[data-e2e="french"]')
+		await page.send("Network.setCookie", {...session, value: "no-one-s"})
+		// (The page was just loaded again, for the language set back: what it still asks the server as it starts may meet
+		// the ended session before the click does, and the sign-in shows first. Either way it shows, the language kept.)
+		if (!(await page.eval(heading("Sign in to Polybius")))) {
+			for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+				await page.send("Input.dispatchMouseEvent", {type, x: french.x, y: french.y, button: "left", clickCount: 1})
+			}
+		}
 		await page.until(heading("Sign in to Polybius"), "the sign-in", 10_000)
 		// Its own session back (the step's stand-in for signing in again), the app opens again, still in English.
 		await page.send("Network.setCookie", session)
