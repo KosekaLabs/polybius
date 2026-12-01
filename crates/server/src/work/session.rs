@@ -202,14 +202,26 @@ enum Ask {
     /// Polybius's own note, for a place (a restart waits for the session, its limit comes, someone downloaded a file it
     /// sent, a scheduled wake-up): what the turn that takes it says goes there.
     Note { place: Place },
+    /// A scheduled wake-up, for the head who set it (`head`), in its place: a note of Polybius's as well, whose turn
+    /// acts with that head's rights while it is open (see `waking_for`).
+    WakeUp { place: Place, head: Id },
     /// Polybius's last call before a restart.
     LastCall,
+}
+
+/// The kind of Polybius's words (as `told` keeps them) a scheduled wake-up is (see `agents::wake_up`).
+pub(crate) const WAKE_UP: &str = "wake-up";
+
+/// What Polybius's words of the kind `kind`, for `asker` in `place`, are in a session: a scheduled wake-up for the head
+/// who set it, or a note.
+fn told_ask(kind: &str, place: Place, asker: Id) -> Ask {
+    if kind == WAKE_UP { Ask::WakeUp { place, head: asker } } else { Ask::Note { place } }
 }
 
 impl Ask {
     fn place(&self) -> Option<Place> {
         match self {
-            Ask::Request { place, .. } | Ask::Note { place } => Some(*place),
+            Ask::Request { place, .. } | Ask::Note { place } | Ask::WakeUp { place, .. } => Some(*place),
             Ask::LastCall => None,
         }
     }
@@ -254,7 +266,7 @@ impl Answered {
             }
             let (place, request) = match ask {
                 Ask::Request { message, anchor, place, .. } => (place, Some((message, anchor))),
-                Ask::Note { place } => (place, None),
+                Ask::Note { place } | Ask::WakeUp { place, .. } => (place, None),
                 Ask::LastCall => {
                     answered.last_call = true;
                     continue;
@@ -374,6 +386,18 @@ async fn tell_among(among: impl Fn(Id) -> bool, text: &str) -> usize {
         reached += 1;
     }
     reached
+}
+
+/// The head whose scheduled wake-up the agent's session has open (sent in, its turn not ended yet), and where it was
+/// set: that turn acts with their rights (see `agent_tools::for_request`). None when no wake-up is open: a turn begun
+/// for a job's end, say, or after the wake-up's turn ended, has no one's rights but those of a request still open.
+pub(crate) fn waking_for(agent: Id) -> Option<(Id, Place)> {
+    let handle = handles().get(&agent).cloned()?;
+    let shared = handle.shared();
+    shared.asks.iter().find_map(|ask| match ask {
+        Ask::WakeUp { place, head } => Some((*head, *place)),
+        _ => None,
+    })
 }
 
 /// The agent's session's handle (`at`'s agent's: its one session, whichever place `at` is).
@@ -944,7 +968,7 @@ async fn start_with(
         First::Message { message, .. } => {
             Ask::Request { message: message.id, anchor: message.anchor.clone(), place: at.place, asker: asker.id }
         }
-        First::Told { .. } => Ask::Note { place: at.place },
+        First::Told { kind, .. } => told_ask(kind, at.place, asker.id),
     }]);
     let shared =
         Shared { slot: None, pending: 1, running: false, background: false, asks, taken: 0, dropped: Default::default() };
@@ -1222,8 +1246,8 @@ pub(super) async fn note_for(at: Seat, text: &str) -> bool {
 
 /// Sends Polybius's words (`text`, of the kind `kind` as `told` keeps them: a scheduled wake-up, a job's end) into the
 /// agent's live session in `at`: into its turn under way, or beginning one
-/// if it is idle. Kept for its `notices` tool. Answers whether it went in.
-pub(super) async fn message(at: Seat, text: &str, kind: &str) -> bool {
+/// if it is idle, as `ask` (a note, or a scheduled wake-up). Kept for its `notices` tool. Answers whether it went in.
+async fn message(at: Seat, text: &str, kind: &str, ask: Ask) -> bool {
     let Some(handle) = handle(at) else { return false };
     // (A session rolling over or retiring takes no more work, Polybius's words included: they wait for it to close, and
     // go to a fresh one, see `resident_told`. Otherwise a wake-up every half hour kept a full session going for ever.)
@@ -1233,7 +1257,7 @@ pub(super) async fn message(at: Seat, text: &str, kind: &str) -> bool {
     if let Some(asker) = resident::focus(at.agent).map(|f| f.asker) {
         crate::told::log(&handle.state, at.agent, asker, at.place, kind, text).await;
     }
-    say(at, text, Ask::Note { place: at.place }, false).await
+    say(at, text, ask, false).await
 }
 
 /// `message`, for `asker` in `at`'s place (in `channel`): the agent's session works on it for them, there, from now on
@@ -1244,7 +1268,7 @@ pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, text:
         return false;
     }
     handle.works_for(at, channel, asker, None);
-    message(at, text, kind).await
+    message(at, text, kind, told_ask(kind, at.place, asker.id)).await
 }
 
 /// Tells a place's session something of Polybius's own only into the turn
@@ -2099,7 +2123,8 @@ impl Task {
                     Ask::Request { message, anchor, place, asker } => {
                         kept::KeptAsk::Request { message: *message, anchor: anchor.clone(), place: *place, asker: *asker }
                     }
-                    Ask::Note { place } => kept::KeptAsk::Note { place: *place },
+                    // (A wake-up kept as a plain note: taken back after a restart, its turn has no head's rights.)
+                    Ask::Note { place } | Ask::WakeUp { place, .. } => kept::KeptAsk::Note { place: *place },
                     Ask::LastCall => kept::KeptAsk::LastCall,
                 })
                 .collect();
@@ -2577,7 +2602,7 @@ impl Task {
         tokio::spawn(async move {
             // (Once this turn's end has settled.)
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if !message(at, crate::speaking::DRAFT_LEFT, "note").await {
+            if !message(at, crate::speaking::DRAFT_LEFT, "note", Ask::Note { place: at.place }).await {
                 crate::speaking::draft_left(at.agent);
             }
         });
@@ -2647,8 +2672,37 @@ impl Task {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A session of `agent`'s in `channel`'s place `place`, its scheduled wake-up for `head` open (sent in, its turn not
+    /// ended), until dropped.
+    pub(crate) struct OpenWakeUp(Arc<Handle>);
+
+    impl OpenWakeUp {
+        pub(crate) fn new(state: &AppState, channel: &Channel, place: Place, agent: &User, head: &User) -> Self {
+            let handle = handle_for(state, channel, place, agent, head, Vec::new());
+            handle.shared().asks.push_back(told_ask(WAKE_UP, place, head.id));
+            handles().insert(agent.id, handle.clone());
+            OpenWakeUp(handle)
+        }
+
+        /// Its turn ends: the wake-up is answered.
+        pub(crate) fn answered(&self) {
+            let mut shared = self.0.shared();
+            shared.taken = shared.asks.len();
+            shared.answer();
+        }
+    }
+
+    impl Drop for OpenWakeUp {
+        fn drop(&mut self) {
+            let mut handles = handles();
+            if handles.get(&self.0.agent).is_some_and(|h| Arc::ptr_eq(h, &self.0)) {
+                handles.remove(&self.0.agent);
+            }
+        }
+    }
 
     /// A request of Ada's (1) in #4, or of Bo's (2) in #5's thread 6.
     fn request(message: Id, anchor: Option<LineAnchor>, bo: bool) -> Ask {
