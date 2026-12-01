@@ -845,6 +845,22 @@ Expired: nobody answered in time.'
         updated_at INTEGER NOT NULL
     );
     ",
+    // No permission modes and no reading only the asker's channels any more: who approved what an agent asked as it
+    // worked (`agent_approvals`), the choice that kept an agent to the channels of the person asking
+    // (`agent_reads_own_channels`) and each agent's permission mode (`permissions` in `agent_harness_<id>`) go. The
+    // cards of what agents no longer ask for (a command under a permission mode, a read of a terminal) still waiting
+    // are retired, each saying so: nobody can decide them any more.
+    "
+    DELETE FROM settings WHERE key IN ('agent_approvals', 'agent_reads_own_channels');
+    UPDATE settings SET value = json_remove(value, '$.permissions')
+        WHERE key LIKE 'agent_harness_%' AND json_valid(value) AND json_extract(value, '$.permissions') IS NOT NULL;
+    UPDATE messages SET body = body || '
+
+Retired: agents no longer ask for this, so nothing was done.'
+        WHERE id IN (SELECT message_id FROM agent_requests WHERE kind IN ('permission', 'terminal') AND state = 'pending');
+    UPDATE agent_requests SET state = 'outdated', decided_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+        WHERE kind IN ('permission', 'terminal') AND state = 'pending';
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

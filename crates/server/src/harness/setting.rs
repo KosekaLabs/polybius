@@ -1,8 +1,8 @@
 //! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through (Claude Code, with a
 //! subscription, signed in with its own Claude account; or Polybius's own, with a model of an API through the agent's
 //! own provider, see `native` and `providers::own`), the model and what is known of it, and the effort (no permission
-//! mode: every agent works unrestricted in its container; one kept from before is left aside). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as JSON);
-//! until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
+//! mode: every agent works unrestricted in its container). Kept for each agent in the workspace's settings
+//! (`agent_harness_<id>`, as JSON); until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
 //! reads as the default.
 
 use polybius_protocol::Id;
@@ -204,10 +204,6 @@ mod tests {
         assert_eq!(own, Choice { model: Some("claude-opus-5-5".into()), ..kept.clone() });
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
         assert_eq!(kept, r#"{"model":"claude-opus-5-5","effort":"high"}"#);
-        // A permission mode kept from before agents worked unrestricted is left aside, and dropped at the next change.
-        let before = r#"{"model":"claude-opus-5-5","effort":"high","permissions":"plan"}"#;
-        crate::db::set_setting(db, &key(claude.id), Some(before)).await.unwrap();
-        assert_eq!(of(db, Some(claude.id)).await, own);
         // Back to a default: empty.
         change(db, "claude", |choice| choice.effort = Some(" ".into())).await.unwrap();
         assert_eq!(of(db, Some(claude.id)).await.effort, None);
@@ -216,7 +212,7 @@ mod tests {
         let odd = Choice { harness: Some("codex".into()), ..Choice::default() };
         assert_eq!(odd.kind(), Kind::ClaudeCode);
         // One kept for OpenCode is the default as it is read, and kept so as the server starts.
-        let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b","permissions":"plan"}"#;
+        let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b"}"#;
         crate::db::set_setting(db, &key(claude.id), Some(opencode)).await.unwrap();
         let read = of(db, Some(claude.id)).await;
         assert_eq!(read, Choice { provider_before: Some("4".into()), ..Choice::default() });
