@@ -314,12 +314,15 @@ pub async fn transcribe(state: &AppState, ask: &Ask, wait: bool) -> Result<Optio
     }
 }
 
+/// The subcommand a worker runs as (`polybius redux-worker <folder>`).
+pub const WORKER: &str = "redux-worker";
+
 /// Starts a worker, and waits for the model to be loaded.
 async fn spawn(dir: &Path) -> Result<Resident, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = tokio::process::Command::new(exe);
     command
-        .arg("redux-worker")
+        .arg(WORKER)
         .arg(dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
