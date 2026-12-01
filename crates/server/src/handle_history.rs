@@ -334,7 +334,7 @@ pub async fn reconcile(
     let mut stored = Vec::new();
     let mut rows = conn
         .query(
-            "SELECT user_id, handle, since, until, guessed, from_creation, workspace_id FROM handle_history
+            "SELECT user_id, handle, since, until, guessed, from_creation, workspace_id, seen FROM handle_history
              ORDER BY since, rowid",
             (),
         )
@@ -349,6 +349,7 @@ pub async fn reconcile(
             start_guessed: false,
             from_creation: row.get::<i64>(5)? != 0,
             workspace: row.get(6)?,
+            seen: row.get(7)?,
         });
     }
     drop(rows);
@@ -361,17 +362,20 @@ pub async fn reconcile(
     let rebuilt = rebuilt(&users, &stored, &renames, removed, signs, now);
     let changed: Vec<Id> =
         users.iter().map(|u| u.id).chain([UNKNOWN]).filter(|id| spans_of(&stored, *id) != spans_of(&rebuilt, *id)).collect();
-    if changed.is_empty() {
-        return Ok(0);
-    }
+    // The rows of the handles held now, seen held still (see `Span::seen`).
+    let held_now: Vec<(Id, Timestamp)> = rebuilt
+        .iter()
+        .filter(|s| s.until.is_none() && users.iter().any(|u| u.id == s.user && u.handle == s.handle))
+        .map(|s| (s.user, s.since))
+        .collect();
     conn.execute("BEGIN", ()).await?;
     let written = async {
         for user in &changed {
             conn.execute("DELETE FROM handle_history WHERE user_id = ?1", [*user]).await?;
             for span in rebuilt.iter().filter(|s| s.user == *user) {
                 conn.execute(
-                    "INSERT INTO handle_history (user_id, handle, since, until, guessed, from_creation, workspace_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO handle_history (user_id, handle, since, until, guessed, from_creation, workspace_id, seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     (
                         span.user,
                         span.handle.as_str(),
@@ -380,10 +384,18 @@ pub async fn reconcile(
                         i64::from(span.guessed),
                         i64::from(span.from_creation),
                         span.workspace,
+                        span.seen,
                     ),
                 )
                 .await?;
             }
+        }
+        for (user, since) in &held_now {
+            conn.execute(
+                "UPDATE handle_history SET seen = ?3 WHERE user_id = ?1 AND since = ?2 AND until IS NULL",
+                (*user, *since, now),
+            )
+            .await?;
         }
         Ok::<_, turso::Error>(())
     }
@@ -423,6 +435,10 @@ struct Span {
     from_creation: bool,
     /// The workspace of the agent who held it (see `Held::workspace`).
     workspace: Option<Id>,
+    /// When a start last saw it held still, as kept (`seen`): an open row of the handle its party has then. They held
+    /// it at least until then, should a version before (brought back by a rollback) have changed it since with nothing
+    /// recorded (see `told`).
+    seen: Option<Timestamp>,
 }
 
 impl Span {
@@ -437,6 +453,7 @@ impl Span {
             start_guessed: false,
             from_creation: false,
             workspace: None,
+            seen: None,
         }
     }
 
@@ -745,7 +762,8 @@ fn between(spans: &mut Vec<Span>, signs: &[Sign], created: &HashMap<Id, Timestam
 }
 
 /// The times something tells `span`'s party held its handle, within it: its start and end, where they are not guessed
-/// (its last moment, for an end), now for a row held now, and what their signing keys tell.
+/// (its last moment, for an end), now for a row held now, the last start that saw it held still, and what their
+/// signing keys tell.
 fn told<'a>(span: &'a Span, signs: &'a [Sign], now: Timestamp) -> impl Iterator<Item = Timestamp> + 'a {
     let start = (!span.start_guessed).then_some(span.since);
     let end = match span.until {
@@ -753,8 +771,9 @@ fn told<'a>(span: &'a Span, signs: &'a [Sign], now: Timestamp) -> impl Iterator<
         Some(_) => None,
         None => Some(now.max(span.since)),
     };
+    let seen = span.seen.filter(|at| span.covers(*at));
     let keys = signs.iter().filter(|s| s.user == span.user && s.handle == span.handle && span.covers(s.at)).map(|s| s.at);
-    start.into_iter().chain(end).chain(keys)
+    start.into_iter().chain(end).chain(seen).chain(keys)
 }
 
 /// Where a party's own rows leave a time between them (`between` ended one, or began the next, where nothing told), the
@@ -1292,6 +1311,38 @@ mod tests {
         assert!(!first.made_with(1_000_000 - MADE_WITH - 1) && !first.made_with(1_000_001));
         assert!(!signs_in(&folder)[1].made_with(2_000_000));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_handle_held_before_a_rollback_stays_its_holder_s_as_long_as_a_start_saw_it_held() {
+        // This version wrote Ada (1) @x since 1000 and Bo (2) @z since 2000, and its last start, at 50000, saw both held
+        // still. Then a version before, brought back, renamed Ada @y and Bo @x, with nothing recorded.
+        const NOW: Timestamp = 100_000;
+        let users = [
+            Account { id: 1, handle: "y".into(), created: 1000, home: None },
+            Account { id: 2, handle: "x".into(), created: 2000, home: None },
+        ];
+        let written =
+            |seen| [Span { seen, ..span(1, "x", 1000, None, false) }, Span { seen, ..span(2, "z", 2000, None, false) }];
+        let rows = |spans: Vec<Span>| {
+            let mut rows: Vec<_> = spans.into_iter().map(|s| (s.user, s.handle, s.since, s.until)).collect();
+            rows.sort();
+            rows
+        };
+        // What that start saw tells Ada held @x until then at least: whose it was after is not known.
+        assert_eq!(
+            rows(rebuilt(&users, &written(Some(50_000)), &[], &HashMap::new(), &[], NOW)),
+            [
+                (UNKNOWN, "x".into(), 50_001, Some(NOW)),
+                (1, "x".into(), 1000, Some(50_001)),
+                (1, "y".into(), 50_001, None),
+                (2, "x".into(), NOW, None),
+                (2, "z".into(), 2000, Some(NOW)),
+            ]
+        );
+        // Without it, only her row's start would tell: she held it until Bo's account was made, as no one could have
+        // taken it before.
+        assert_eq!(rows(rebuilt(&users, &written(None), &[], &HashMap::new(), &[], NOW))[1], (1, "x".into(), 1000, Some(2000)));
     }
 
     fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
