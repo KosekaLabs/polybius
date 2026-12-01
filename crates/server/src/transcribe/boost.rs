@@ -1,10 +1,11 @@
 //! Word boosting: the admins' hints (Settings → Transcription), words and phrases to expect (names, product names,
 //! jargon, numbers spoken a certain way), weighed while the decoder chooses each token, since the model takes no
-//! prompt. A token is raised by `BONUS` for each letter it spells on a hint in progress (Aho-Corasick shallow fusion),
-//! and by that alone: what a match was given before it weighs nothing in the choice, so a long hint well under way
-//! never outweighs what the model clearly hears, and a token that breaks a match is not held back for it. The mark
-//! that starts a hint's first word weighs nothing: every word starts with it, and a lone one (a token of its own)
-//! would otherwise be raised wherever a hint could start.
+//! prompt (Aho-Corasick shallow fusion). A token is raised by `BONUS` for each letter it adds to a hint in progress,
+//! and for at most `HELD` of the letters before it that it keeps in the match: enough for a short hint's close call
+//! to go its way, too few for a long hint well under way to outweigh what the model clearly hears. A token that
+//! breaks a match counts nothing, and loses nothing either. The mark that starts a hint's first word weighs nothing:
+//! every word starts with it, and a lone one (a token of its own) would otherwise be raised wherever a hint could
+//! start.
 //!
 //! - **Spelled as the model writes**, not tokenised: each hint is matched letter by letter, whatever its case, on the
 //!   pieces of the tokens chosen (`▁` before each word, as the vocabulary marks a word's start), both composed alike
@@ -13,12 +14,12 @@
 //!   piece has is left out: the model could never write it (`unspellable`, which the settings refuse it by).
 //! - **Whole words**: a hint is complete only where its last word ends (the next letter starts a word, or is neither
 //!   letter nor digit). A token that goes on within the word breaks the match, and brings nothing of the letters it
-//!   spelled on it: `Sam` raises neither `same` nor its token, `50` nothing of `500`.
+//!   spelled on it: `Sam` raises neither `same` nor its token, and `50` no third digit after it.
 //! - **An automaton** of the hints' letters (only those the vocabulary has, beside one letter for any other character
 //!   of a word and one for any other that ends one): a trie with its failure links worked out into a full table, so
 //!   a match that fails goes on as the longest of its ends that starts a hint (`▁100▁100▁000` still finds `▁100▁000`).
 //! - **What each token does** from where the matching stands (the node, and how many of the letters that led there
-//!   are its own since a hint was last complete) is worked out once for each place reached, over the whole
+//!   were spelled since a hint was last complete) is worked out once for each place reached, over the whole
 //!   vocabulary, as a short list of the tokens that do something; any other token starts over, and brings nothing.
 //! - **Whether to write at all is the model's**: when the blank (nothing more at this frame) is its likeliest, it is
 //!   taken, as without hints; the hints only choose which token is written, so they never drop a word the model
@@ -30,13 +31,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::UnicodeNormalization;
 
 /// What a letter of a hint, spelled on, raises a token's score by (in the joint's logits, which differ from the
-/// log-probabilities the model weighs its tokens by only by the same amount for every token). Measured (2026-12-01):
-/// on a French interview where the model misheard spoken numbers, hints of them changed nothing at 1, and brought
-/// some back from 1.25 (`entre 50 000` for `entre 50%`); with a dozen hints unrelated to what was said, FLEURS (20
-/// clips in French and in English) lost nothing at 1.25 (6.7 % WER in French against 6.9 % with none, 6.4 % in
-/// English, as with none), and got worse at 1.5 (7.1 and 6.6 %: a word that begins like a hint written for the one
-/// said, `poissons` for `boissons`).
+/// log-probabilities the model weighs its tokens by only by the same amount for every token). Measured (2026-12-01,
+/// `HELD` at 2): on a French interview where the model misheard spoken numbers, hints of them brought some back at
+/// 1.25 and 1.5 (`entre 50 000` for `entre 50%`), and a phrase of them at 2 was also written where it was not said
+/// (counting only the letters a token adds, none held, it took 2.5 to bring any back, and a phrase's first word was
+/// then written all over); with a dozen hints unrelated to what was said, FLEURS (20 clips in French and in English)
+/// lost nothing at 1.25 (6.7 % WER in French against 6.9 % with none, 6.4 % in English, as with none), and got worse
+/// at 1.5 (7.1 and 6.6 %: a word that begins like a hint written for the one said, `poissons` for `boissons`).
 pub const BONUS: f32 = 1.25;
+
+/// How many letters of a match under way a token that goes on with it counts beside those it adds itself (a token
+/// that breaks the match counts none): enough for a short hint's close call to go its way, too few for a long hint
+/// well under way to outweigh what the model clearly hears.
+const HELD: u16 = 2;
 
 /// The mark the vocabulary starts a word with.
 const WORD: char = '\u{2581}';
@@ -66,6 +73,8 @@ pub struct Boost {
     /// Each token's piece, as letters of the table (empty for none).
     pieces: Vec<Vec<u16>>,
     bonus: f32,
+    /// How many letters of a match under way a token that goes on with it may count beside its own (`HELD`).
+    held: u16,
 }
 
 /// Text as hints and pieces are compared: lower case, composed (NFC), its apostrophes the plain one.
@@ -167,7 +176,7 @@ impl Boost {
                 spelled.into_iter().map(|l| u16::try_from(l).unwrap_or(u16::MAX)).collect()
             })
             .collect();
-        Self { next, width, depth, ends, boundary, pieces, bonus }
+        Self { next, width, depth, ends, boundary, pieces, bonus, held: HELD }
     }
 
     /// Whether there are no hints.
@@ -175,37 +184,45 @@ impl Boost {
         self.next.is_empty()
     }
 
-    /// Where the matching stands after the token `token` from `at`, and the letters it adds itself: those it spells on
-    /// a hint that are still part of a match after it (or of a hint it completed).
-    fn walk(&self, mut at: State, token: usize) -> (State, u16) {
-        let (mut kept, mut own) = (0_u16, 0_u16);
+    /// Where the matching stands after the token `token` from `at`, the letters it adds itself (those it spells on a
+    /// hint that are still part of a match after it, or of a hint it completed), and how many of those spelled before
+    /// it it keeps (still owed after it, or kept for good by a hint it completed).
+    fn walk(&self, mut at: State, token: usize) -> (State, u16, u16) {
+        let (mut own, mut before) = (0_u16, at.owed);
+        let (mut own_kept, mut before_kept) = (0_u16, 0_u16);
         for &letter in self.pieces.get(token).map_or(&[][..], Vec::as_slice) {
             let letter = usize::from(letter);
             // A hint complete, its last word ended: what was spelled of it is its for good.
             if self.ends[at.node as usize] && self.boundary[letter] {
-                kept += own;
-                own = 0;
-                at.owed = 0;
+                (own_kept, before_kept) = (own_kept + own, before_kept + before);
+                (own, before, at.owed) = (0, 0, 0);
             }
             let node = self.next[at.node as usize * self.width + letter];
             // (On a child, one letter more; on a failure, only those of the end it goes on with, which drops the
-            // earliest: the token's own, the latest, stay as far as they can.)
+            // earliest: those before the token first.)
             let owed = (at.owed + 1).min(self.depth[node as usize]);
-            own = if owed > at.owed { own + 1 } else { own.min(owed) };
+            if owed > at.owed {
+                own += 1;
+            } else {
+                own = own.min(owed);
+                before = owed - own;
+            }
             at = State { node, owed };
         }
-        (at, kept + own)
+        (at, own_kept + own, before_kept + before)
     }
 
     /// What each token does from `at`: the tokens that do something other than start over and bring nothing, each
-    /// with what it adds to its score and where the matching stands after it. (Neither the blank nor a token that
-    /// spells nothing, which leave the matching as it stands.)
+    /// with what it adds to its score (the letters it adds, and up to `held` of those before it that it keeps) and
+    /// where the matching stands after it. (Neither the blank nor a token that spells nothing, which leave the matching
+    /// as it stands.)
     fn from(&self, at: State, blank: usize) -> Vec<(usize, f32, State)> {
         (0..self.pieces.len())
             .filter(|token| *token != blank && !self.pieces[*token].is_empty())
             .filter_map(|token| {
-                let (after, added) = self.walk(at, token);
-                (added > 0 || after != State::default()).then(|| (token, self.bonus * f32::from(added), after))
+                let (after, added, kept) = self.walk(at, token);
+                let letters = added + kept.min(self.held);
+                (letters > 0 || after != State::default()).then(|| (token, self.bonus * f32::from(letters), after))
             })
             .collect()
     }
@@ -278,7 +295,7 @@ mod tests {
     /// Where `pieces`, spelled one after another from the start, leave the matching, and the letters each adds.
     fn spell(boost: &Boost, pieces: &[&str]) -> (State, Vec<u16>) {
         pieces.iter().fold((State::default(), Vec::new()), |(at, mut added), piece| {
-            let (after, adds) = boost.walk(at, id(piece));
+            let (after, adds, _) = boost.walk(at, id(piece));
             added.push(adds);
             (after, added)
         })
@@ -353,6 +370,12 @@ mod tests {
         let (at, added) = spell(&boost, &["▁", "5", "0", "▁"]);
         assert_eq!((at.owed, added), (1, vec![0, 1, 1, 1]));
         assert_eq!(spell(&boost, &["▁", "5", "0", "."]), (State::default(), vec![0, 1, 1, 0]));
+        // What a token keeps of the letters before it: all of a match it goes on with, or completes by ending its word
+        // (whatever it goes on to), and none of one it breaks.
+        let at = spell(&boost, &["▁", "5"]).0;
+        assert_eq!([id("0"), id("6"), id("▁ans")].map(|token| boost.walk(at, token).2), [1, 0, 0]);
+        let at = spell(&boost, &["▁", "5", "0"]).0;
+        assert_eq!([id("▁"), id("."), id("▁ans"), id("0")].map(|token| boost.walk(at, token).2), [2, 2, 2, 0]);
     }
 
     #[test]
@@ -382,13 +405,14 @@ mod tests {
         let boost = hints(&["100 000"]);
         let mut boosted = Boosting::new(&boost, BLANK);
         assert_eq!(boosted.choose(&logits(id("▁et"), id("▁"), 0.3)), id("▁et"));
-        // With the hint, after `▁100`: `▁` (on to `000`) wins over `▁ans` it was a little below, but not over a token
-        // far likelier.
+        // With the hint, after `▁100`: `▁` (on to `000`) wins over `▁ans` it was a little below (by the letter it adds,
+        // and two of the three before it), but not over a token likelier still.
         for piece in ["▁", "1", "0", "0"] {
             boosted.took(id(piece));
         }
         assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 0.5)), id("▁"));
-        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 1.5)), id("▁ans"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 2.5)), id("▁"));
+        assert_eq!(boosted.choose(&logits(id("▁ans"), id("▁"), 3.5)), id("▁ans"));
         // Whether to write is the model's: its likeliest blank is taken even where `▁` would go on with the hint (a pause
         // in the middle of it, which leaves the match as it stands), and a token it would rather write than nothing is
         // never held back for the hint.
@@ -410,7 +434,8 @@ mod tests {
         for piece in ["▁grace", "▁hopper", "▁labs"] {
             boosted.took(id(piece));
         }
-        // `▁is`, 10 above `▁p` (or `▁poly`, which would go on with the hint further), is what was said.
+        // `▁is`, 10 above `▁p` (or `▁poly`, which would go on with the hint further), is what was said: what goes on
+        // with the hint counts the letters it adds, and only two of the 17 before.
         assert_eq!(boosted.choose(&logits(id("▁is"), id("▁p"), 10.0)), id("▁is"));
         assert_eq!(boosted.choose(&logits(id("▁is"), id("▁poly"), 10.0)), id("▁is"));
         // A close call still goes the hint's way.
