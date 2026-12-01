@@ -9,9 +9,9 @@
 //! is sent (`?live=` with its upload), only what is left after the last cut is transcribed, and the parts are joined;
 //! the admins' corrections are applied then, to the whole (so one may span two parts), not to the parts as they come.
 //!
-//! Only while the model is loaded (`worker`): the rest, once sent, is not kept waiting for it, while the whole voice
-//! message, transcribed whole, is. A part that fails, a piece missing, or anything else amiss: the voice message is
-//! transcribed whole.
+//! The rest, once sent, waits for the model as a voice message does (`worker`); a part that fails, a piece missing, a
+//! rest not heard, or anything else amiss: the voice message is transcribed whole, in what is left of that same wait
+//! (never a second wait as long, once the first ran out).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -270,10 +270,7 @@ async fn next_part(state: &AppState, file: &std::path::Path, done: f64) -> Resul
     let Ok(Some(cut)) = cut else { return Ok(None) };
     let ask = Ask { audio: file.to_string_lossy().into_owned(), from: done, to: Some(cut), ..Ask::default() };
     // (As heard: the corrections are applied to the whole once it is joined, so one may span two parts.)
-    match super::heard_part(state, ask, true).await? {
-        Some(heard) => Ok(Some((cut, heard))),
-        None => Ok(None),
-    }
+    Ok(Some((cut, super::heard_part(state, ask, super::deadline()).await?)))
 }
 
 /// Where the next part ends, if there is enough after `done` seconds of `samples` (mono, `rate` Hz): the start of the
@@ -305,9 +302,15 @@ fn cut_after(samples: &[f32], rate: u32, done: f64) -> Option<f64> {
 }
 
 /// The transcript of voice message `path`, sent from the live recording `key` of `owner`: the parts heard while it
-/// was recorded, and what is left after them. None if there is no such recording, or it went amiss (it is transcribed
-/// whole then).
-pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Path) -> Option<Result<Heard, String>> {
+/// was recorded, and what is left after them, the model waited for until `until`. None if there is no such recording,
+/// or it went amiss (it is transcribed whole then).
+pub async fn finish(
+    state: &AppState,
+    owner: Id,
+    key: &str,
+    path: &std::path::Path,
+    until: tokio::time::Instant,
+) -> Option<Result<Heard, String>> {
     if !valid(key) {
         return None;
     }
@@ -334,18 +337,17 @@ pub async fn finish(state: &AppState, owner: Id, key: &str, path: &std::path::Pa
     // (Waiting for the model as the whole message's transcription would: behind what it is hearing now, a part of
     // another recording or of a file, and for it to load if it is not loaded.)
     let ask = Ask { audio: path.to_string_lossy().into_owned(), from: entry.done, ..Ask::default() };
-    let rest = super::heard_part(state, ask, true).await;
+    let rest = super::heard_part(state, ask, until).await;
     Some(joined(entry.heard, rest, &super::corrections::kept(state).await))
 }
 
 /// What a voice message recorded live says: the parts heard while it was recorded (`parts`, their words' times from
 /// its start), then what was heard in the rest after them (`rest`), the stretch heard running on to the rest's end. A
-/// rest with no speech in it (a silence at the end, heard as no word) adds only its quiet; a rest not heard at all
-/// (the model not loaded, which waiting for it never gives) or that failed fails it all, and the voice message is
-/// transcribed whole. The admins' `corrections` are applied to the whole once joined, never part by part: one may span
-/// two.
-fn joined(mut parts: Heard, rest: Result<Option<Heard>, String>, corrections: &[Correction]) -> Result<Heard, String> {
-    let rest = rest?.ok_or("the model did not hear the rest")?;
+/// rest with no speech in it (a silence at the end, heard as no word) adds only its quiet; a rest not heard (the model
+/// not ready in time) or that failed fails it all, and the voice message is transcribed whole. The admins'
+/// `corrections` are applied to the whole once joined, never part by part: one may span two.
+fn joined(mut parts: Heard, rest: Result<Heard, String>, corrections: &[Correction]) -> Result<Heard, String> {
+    let rest = rest?;
     parts.words.extend(rest.words);
     parts.speech += rest.speech;
     parts.to = parts.to.max(rest.to);
@@ -401,22 +403,21 @@ mod tests {
         };
         let parts = || said(&[(0.0, "First"), (0.5, "part."), (9.0, "Second"), (9.5, "part.")]);
         let text = |heard: Result<Heard, String>| heard.unwrap().text();
-        assert_eq!(text(joined(parts(), Ok(Some(Heard::default())), &[])), "First part. Second part.");
-        let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")]))), &[]).unwrap();
+        assert_eq!(text(joined(parts(), Ok(Heard::default()), &[])), "First part. Second part.");
+        let all = joined(parts(), Ok(said(&[(12.0, "The"), (12.5, "end.")])), &[]).unwrap();
         assert_eq!(all.text(), "First part. Second part. The end.");
         assert_eq!((all.words[4].from, all.speech), (12.0, 3.0));
         // The stretch heard runs on to the rest's end, a silent rest's included: its quiet shows as a pause.
         assert_eq!((all.from, all.to), (0.0, 13.0));
-        let quiet = joined(parts(), Ok(Some(Heard { from: 10.0, to: 25.0, ..Heard::default() })), &[]).unwrap();
+        let quiet = joined(parts(), Ok(Heard { from: 10.0, to: 25.0, ..Heard::default() }), &[]).unwrap();
         assert!(crate::transcribe::written(&quiet).ends_with("[0:10–0:25] …"), "{}", crate::transcribe::written(&quiet));
-        assert_eq!(text(joined(Heard::default(), Ok(Some(said(&[(0.0, "All.")]))), &[])), "All.");
-        assert!(joined(parts(), Err("the model failed".into()), &[]).is_err());
-        // A rest the model did not hear (not loaded, or busy where it was not waited for) is no silence: it fails it
-        // all, and the voice message is transcribed whole rather than lose its end.
-        assert!(joined(parts(), Ok(None), &[]).is_err());
+        assert_eq!(text(joined(Heard::default(), Ok(said(&[(0.0, "All.")])), &[])), "All.");
+        // A rest that failed, or that the model was not ready for in time, is no silence: it fails it all, and the
+        // voice message is transcribed whole rather than lose its end.
+        assert!(joined(parts(), Err("the model was not ready in time".into()), &[]).is_err());
         // The corrections apply to the whole once joined: one whose words span the last part and the rest is matched.
         let fix = [Correction { wrong: "part the".into(), right: "parthe".into() }, Correction { wrong: "first".into(), right: "1st".into() }];
-        let all = joined(parts(), Ok(Some(said(&[(12.0, "The"), (12.5, "end.")]))), &fix).unwrap();
+        let all = joined(parts(), Ok(said(&[(12.0, "The"), (12.5, "end.")])), &fix).unwrap();
         assert_eq!(all.text(), "1st part. Second parthe end.");
         assert_eq!((all.words[3].from, all.words[3].to), (9.5, 12.5));
     }
