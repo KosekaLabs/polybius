@@ -568,9 +568,9 @@ pub async fn start(
     crate::updates::tell_under_way(state).await;
     tell_agents(&format!(
         "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
-         then Polybius restarts, once the work under way ends. Once it is back, it carries on the work the restart cut \
-         short, and wakes every other agent once in its wake-ups' thread (keep your memory current before you \
-         end).",
+         then Polybius restarts, once the work under way ends. Once it is back, your session goes on where it was (it \
+         lives on through the restart, or resumes its conversation), and the work the restart cut short is carried \
+         on.",
         by,
         time_now()
     ))
@@ -1477,7 +1477,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
     crate::updates::tell_under_way(state).await;
     tell_agents(&format!(
         "{} started a rollback of Polybius at {}: {}. {put_back} Once it is back, the conversations are as they were \
-         then: what you wrote or were asked since is in that backup only. Keep your handoff current before you end.",
+         then: what you wrote or were asked since is in that backup only, your memory's changes since included.",
         who.display_name,
         time_now(),
         lowered(&doing.english())
@@ -1680,7 +1680,7 @@ fn lowered(text: &str) -> String {
 pub fn started(state: &AppState) {
     let mut record = read_record(&state.layout);
     let Some(restart) = record.restart.take() else {
-        // (Restarted on the server, not by an update: the agents are woken all the same.)
+        // (Restarted on the server, not by an update: the agents carry on what the restart cut short all the same.)
         crate::wakeups::serving("restarted on the server".to_owned());
         return;
     };

@@ -571,12 +571,6 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
         return;
     }
-    // (And the relay of a session started before agents worked unrestricted, for the permission mode to run
-    // Polybius's own tools in: none any more, everything goes, as a session started since runs them.)
-    if request.as_ref().is_some_and(|r| r["gate"] == "mode") {
-        let _ = writer.write_all(format!("{}\n", json!({ "ok": true, "mode": "bypass" })).as_bytes()).await;
-        return;
-    }
     // (And the relay, for a command of Polybius's own tools that ended in the background, told to the session at once,
     // and for those still running, which keep the session at work: see `OwnTools`.)
     if let Some(request) = request.as_ref().filter(|r| r["gate"] == "ended" || r["gate"] == "background") {
