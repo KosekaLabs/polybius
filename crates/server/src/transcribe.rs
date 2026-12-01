@@ -270,11 +270,17 @@ fn download_soon(models: PathBuf) {
     });
 }
 
-/// What the recording at `path` says, by the model (waiting for it, if it is loading or the busy file keeps it off):
-/// no word when it hears no speech.
-pub async fn transcript(state: &AppState, path: &Path) -> Result<Heard, String> {
+/// What the recording at `path` says, by the model (waiting for it, if it is busy, loading or kept off by the busy
+/// file, until `until`: see `deadline`): no word when it hears no speech.
+pub async fn transcript(state: &AppState, path: &Path, until: tokio::time::Instant) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
+    part(state, ask, until).await
+}
+
+/// When a recording that starts waiting for the model now stops waiting for it: a voice message's whole time, its
+/// transcription live and whole together.
+pub fn deadline() -> tokio::time::Instant {
+    worker::deadline()
 }
 
 /// What a recording says, as a voice message keeps it: its blocks of speech and pauses with their times, a line each,
@@ -324,27 +330,25 @@ pub fn cut_at_sentence(words: &[Word], until: f64) -> (usize, f64) {
 /// between two.
 pub async fn transcript_of_part(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), from, to, ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
+    part(state, ask, deadline()).await
 }
 
-/// The transcript of what `ask` names (a part of a recording), by the model, with the admins' corrections: if it is
-/// not loaded now, none, unless `wait`, which waits for it (`worker::WAIT` at most).
-async fn part(state: &AppState, ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
-    let mut heard = heard_part(state, ask, wait).await?;
-    if let Some(heard) = heard.as_mut() {
-        corrections::apply(&corrections::kept(state).await, &mut heard.words);
-    }
+/// The transcript of what `ask` names (a part of a recording), by the model, waiting for it until `until`, with the
+/// admins' corrections.
+async fn part(state: &AppState, ask: worker::Ask, until: tokio::time::Instant) -> Result<Heard, String> {
+    let mut heard = heard_part(state, ask, until).await?;
+    corrections::apply(&corrections::kept(state).await, &mut heard.words);
     Ok(heard)
 }
 
 /// The same, as the model heard it (the admins' hints weighed in), without the corrections (a live recording's part:
 /// see `live::finish`).
-async fn heard_part(state: &AppState, mut ask: worker::Ask, wait: bool) -> Result<Option<Heard>, String> {
+async fn heard_part(state: &AppState, mut ask: worker::Ask, until: tokio::time::Instant) -> Result<Heard, String> {
     if !on(state).await {
         return Err("transcription is off".into());
     }
     ask.hints = hints::kept(state).await;
-    worker::transcribe(state, &ask, wait).await
+    worker::transcribe(state, &ask, until).await
 }
 
 /// A transcript in plain text (what the server's command printed), with the admins' corrections (see `corrections`).
