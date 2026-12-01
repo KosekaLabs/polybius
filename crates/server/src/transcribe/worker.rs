@@ -20,7 +20,7 @@ use std::{
 use polybius_protocol::Standing;
 use serde::{Deserialize, Serialize};
 
-use super::{Engine, Heard};
+use super::{Engine, Heard, Word};
 use crate::{
     AppState,
     db::{set_setting, setting},
@@ -142,13 +142,14 @@ pub struct Ask {
     pub to: Option<f64>,
 }
 
-/// What the worker answers: first that the model is loaded (`ready`), then each transcript, or what went wrong.
+/// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
+/// their times, from the recording's start), or what went wrong.
 #[derive(Default, Serialize, Deserialize)]
 struct Answer {
     #[serde(default)]
     ready: bool,
     #[serde(default)]
-    text: String,
+    heard: Heard,
     #[serde(default)]
     problem: Option<String>,
 }
@@ -362,7 +363,7 @@ async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Heard, St
     let answer: Answer = serde_json::from_str(&answer).map_err(|e| format!("its answer: {e}"))?;
     Ok(match answer.problem {
         Some(problem) => Err(problem),
-        None => Ok(Heard { text: answer.text }),
+        None => Ok(answer.heard),
     })
 }
 
@@ -401,7 +402,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         let Ok(line) = line else { break };
         let answer =
             match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| heard(&engine, &ask)) {
-                Ok(heard) => Answer { text: heard.text, ..Answer::default() },
+                Ok(heard) => Answer { heard, ..Answer::default() },
                 Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
             };
         say(&answer);
@@ -409,11 +410,17 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// What `ask` names, its loudness levelled (`level`), transcribed by `engine`.
+/// What `ask` names, its loudness levelled (`level`), transcribed by `engine`: its words' times from the recording's
+/// start.
 fn heard(engine: &Engine, ask: &Ask) -> Result<Heard, String> {
     let mut audio = super::decode(Path::new(&ask.audio), ask.from, ask.to)?;
     super::level::level(&mut audio);
-    engine.transcribe(&audio).map(|text| Heard { text }).map_err(|e| e.to_string())
+    let mut heard = engine.transcribe(&audio).map_err(|e| e.to_string())?;
+    for Word { from, to, .. } in &mut heard.words {
+        *from += ask.from;
+        *to += ask.from;
+    }
+    Ok(heard)
 }
 
 #[cfg(test)]

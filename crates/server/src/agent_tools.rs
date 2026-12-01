@@ -2216,8 +2216,9 @@ fn workspace_listing() -> Value {
                 sender corrects theirs). Or any audio or video file (MP3, M4A, \
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
                 shows it), or one in your own folders (`path`, as your container shows it). A file is heard an hour at \
-                most at a time, in parts each with where it starts (`from` and `to` for another stretch; the answer says \
-                where to go on from). Polybius keeps nothing of it: write the text wherever the work needs it, when the \
+                most at a time (`from` and `to` for another stretch; the answer says where to go on from). Both come \
+                as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
+                pause. Polybius keeps nothing of it: write the text wherever the work needs it, when the \
                 person you work for wants it kept. Only a message the person you work for can see too.",
             "inputSchema": {
                 "type": "object",

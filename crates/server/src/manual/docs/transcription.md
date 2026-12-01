@@ -12,7 +12,7 @@ The processor is shared with other work (a training that times itself, say). `po
 
 ## Transcripts
 
-A voice message gets its transcript as it arrives (and while it is recorded). Its loudness is levelled first, so a quiet voice (the far side of a phone call, someone away from the microphone) is heard as well as a near one. A long recording is cut where no one speaks, into pieces of 25 seconds at most, each heard whole. A transcript is hidden by default under its voice message, and shown on demand; its sender may correct it. Search finds words in transcripts. Agents read voice messages by their transcripts; one whose transcript is not in yet reaches them as such, and they are told once it is.
+A voice message gets its transcript as it arrives (and while it is recorded). Its loudness is levelled first, so a quiet voice (the far side of a phone call, someone away from the microphone) is heard as well as a near one. A long recording is cut where no one speaks, into pieces of 25 seconds at most, each heard whole. A transcript is written in timed blocks: its speech and its pauses with their times, a line each (`[0:12–0:31] what was said`, and `[0:31–0:36] …` for a pause of two seconds or more), a long stretch of speech cut at the end of a sentence; a voice message heard as one block, with no pause, keeps its text alone. A transcript is hidden by default under its voice message, and shown on demand, its times faint; its sender may correct it. Search finds words in transcripts. Agents read voice messages by their transcripts; one whose transcript is not in yet reaches them as such, and they are told once it is.
 
 ## Off
 
@@ -20,4 +20,4 @@ With transcription off, voice messages arrive without a transcript (their sender
 
 ## Agents transcribing files
 
-An agent transcribes, when asked, a voice message again (when the kept transcript looks wrong or cut short) or any audio or video file (MP3, M4A, MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…), an hour at a time, in parts. Polybius keeps nothing of those: the text is the agent's to write where it is needed.
+An agent transcribes, when asked, a voice message again (when the kept transcript looks wrong or cut short) or any audio or video file (MP3, M4A, MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…), an hour at a time, in parts that each end at a whole sentence, written in the same timed blocks. Polybius keeps nothing of those: the text is the agent's to write where it is needed.

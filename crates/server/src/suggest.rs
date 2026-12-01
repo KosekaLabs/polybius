@@ -216,7 +216,8 @@ fn said<'a>(body: &str, transcripts: impl IntoIterator<Item = &'a str>) -> Strin
     let mut out = body.to_owned();
     for transcript in transcripts {
         out.push('\n');
-        out.push_str(transcript);
+        // (Its words alone, without the times of its blocks.)
+        out.push_str(&crate::transcribe::plain(transcript));
     }
     out
 }
