@@ -33,7 +33,7 @@ use tokio::{
 use super::rules::{Patterns, Replacer, Rewriter};
 use crate::{
     repos::Git,
-    work::signed::{Raw, person_in, with_signature},
+    work::signed::{Raw, person_in, when, with_signature},
 };
 
 /// git's empty tree, in a repository of SHA-1 ids and in one of SHA-256 ids.
@@ -404,10 +404,12 @@ impl<'a> Exporter<'a> {
         let author = raw.field("author").unwrap_or_default();
         let committer = raw.field("committer").unwrap_or_default();
         let (new_author, new_committer) = (self.rewriter.person(&author), self.rewriter.person(&committer));
-        // (Its message's addresses, and whose key signs it, as they were when it was committed.)
-        let committed = super::rules::when(&committer).unwrap_or_else(crate::db::now);
+        // (Its message's addresses as they were when it was written, whose key signs it as when it was committed; a
+        // line with no time, which git never writes, as at the epoch, so each export of it is the same.)
+        let written = when(&author).unwrap_or_default();
+        let committed = when(&committer).unwrap_or_default();
         let message = match std::str::from_utf8(&raw.message) {
-            Ok(text) => self.rewriter.text(text, committed).into_bytes(),
+            Ok(text) => self.rewriter.text(text, written).into_bytes(),
             Err(_) => raw.message.clone(),
         };
         let message = self.replacer.apply(&message).unwrap_or(message);

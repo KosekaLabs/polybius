@@ -1611,19 +1611,21 @@ pub async fn commit(
     let (files, truncated) = state.git.changes(&repo, parents.first().map(String::as_str), &commit).await?;
     // Who wrote and committed it, told as for a list of commits.
     let another = committer != author || !committer_address.eq_ignore_ascii_case(author_address);
+    // (A time git did not give, which it always does: as at the epoch for the author, the author's for the committer.)
+    let time = time.trim().parse::<i64>().unwrap_or(0) * 1000;
     let listed = Listed {
         commit: CommitSummary {
             id: commit.clone(),
             summary: String::new(),
             author: author.to_owned(),
-            time: time.trim().parse::<i64>().unwrap_or(0) * 1000,
+            time,
             committer: (!committer.is_empty() && another).then(|| committer.to_owned()),
             author_id: None,
             committer_id: None,
         },
         author_address: author_address.to_owned(),
         committer_address: committer_address.to_owned(),
-        committed: committed.trim().parse::<i64>().unwrap_or(0) * 1000,
+        committed: committed.trim().parse::<i64>().map_or(time, |at| at * 1000),
     };
     let named = crate::contributions::Authors::load(&state).await.name_one(listed);
     Ok(Json(CommitDetail {
