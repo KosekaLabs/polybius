@@ -21,6 +21,22 @@ Runs the server: what `polybius` alone does. It serves the web app and its API o
 
 Puts the command line where every `PATH` finds it, `sudo`'s too: `/usr/local/bin/polybius`, a link to the installed binary that follows its updates. Run as root, once: `sudo ~/.polybius/bin/polybius link`.
 
+### `polybius tools`
+
+Lists the tools that come with Polybius, which the agents' containers are given: Node and npm, Wrangler, uv and Python, Rust and trunk, Playwright and its browsers, Claude Code; ffmpeg and the Tailscale command line come from the system's packages. Each with the version in use and the others kept.
+
+### `polybius tools install NAME...|--all`
+
+Installs each tool named (its latest version, or `NAME@VERSION`), or every one with `--all`, as Polybius's own user, never as root: from its official source, checked before anything of it is used (Node's checksums signed by one of its releasers, the others' published checksums; npm, rustup and uv check what they install), into the program's `tools/<tool>/<version>/`, tried, then made the one in use. A failure leaves the version in use as it was. A tool installed with another needs it first (Wrangler and Playwright need Node, Python needs uv, trunk needs Rust).
+
+### `polybius tools update [NAME...]`
+
+Installs the latest version of each tool installed (or of those named) beside the one in use, and makes it the one in use.
+
+### `polybius tools check`
+
+Runs each tool in use for its version, and says which fail (exiting with a non-zero code if one does).
+
 ### `polybius layout`
 
 Says where the workspace's data and the program are kept: the workspace's folder, the database, the files, the repositories, the data folders, the logs, the program and its versions.
