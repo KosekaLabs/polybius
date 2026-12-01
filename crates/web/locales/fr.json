@@ -1,9 +1,9 @@
 {
-	"Parakeet Redux, on the server's processor: no recording leaves the server.": "Parakeet Redux, sur le processeur du serveur : aucun enregistrement ne quitte le serveur.",
+	"Parakeet Redux, on the server's processor: no recording leaves the server.": "Parakeet Redux, sur le processeur du serveur : aucun enregistrement ne quitte le serveur.",
 	"Loading the model…": "Chargement du modèle…",
 	"Ready, holding {held} MiB of memory.": "Prêt, avec {held} Mio de mémoire.",
-	"Waiting: while {path} is there, the model is not loaded, and voice messages wait for it.": "En attente : tant que {path} est là, le modèle n’est pas chargé, et les messages vocaux l’attendent.",
-	"The model failed ({problem}): tried again in a minute.": "Le modèle a échoué ({problem}) : nouvel essai dans une minute.",
+	"Waiting: while {path} is there, the model is not loaded, and voice messages wait for it.": "En attente : tant que {path} est là, le modèle n’est pas chargé, et les messages vocaux l’attendent.",
+	"The model failed ({problem}): tried again in a minute.": "Le modèle a échoué ({problem}) : nouvel essai dans une minute.",
 	" ({files})": " ({files})",
 	"#{number} already proposes {source} for {target}.": "#{number} propose déjà {source} pour {target}.",
 	"#{number} proposes {source} for {target} already.": "#{number} propose déjà {source} pour {target}.",
