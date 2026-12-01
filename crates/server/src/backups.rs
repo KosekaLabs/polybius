@@ -617,8 +617,22 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
     let about = About { made_at, version: env!("CARGO_PKG_VERSION").to_owned(), size: copied.size, scope: made.scope };
     let written = serde_json::to_vec_pretty(&about).map_err(|_| ApiError::Internal)?;
     tokio::fs::write(target.join("backup.json"), written).await.map_err(|e| failed(words("finish"), e))?;
+    // Everything it copied is written to the disk before it is named a backup, and its name after: a power cut never
+    // leaves a backup whose copies are empty, nor one that comes back half made (which the next backup removes), as the
+    // version an update installs migrates the data at once.
+    let synced = target.clone();
+    tokio::task::spawn_blocking(move || crate::rollback::sync_fs(&synced))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|e| failed(words("finish"), e))?;
     let finished = folder.join(&name);
     tokio::fs::rename(&target, &finished).await.map_err(|e| failed(words("finish"), e))?;
+    *started = Some(finished.clone());
+    let named = folder.to_owned();
+    tokio::task::spawn_blocking(move || crate::rollback::sync_dir(&named))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|e| failed(words("finish"), e))?;
     tracing::info!(
         "Backed up the workspace in {} ({} MB, {} MB of it new).",
         finished.display(),
@@ -1563,6 +1577,23 @@ mod tests {
         rotate(&place, 0);
         assert_eq!(left(), ["2026-11-01-000000", "2026-11-02-000000", "2026-11-03-000000", "2026-11-05-000000", "2026-11-08-000000"]);
         let _ = std::fs::remove_dir_all(&place);
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_named_only_once_all_it_holds_is_on_the_disk() {
+        let (state, root) = new_workspace("synced").await;
+        let place = root.join("copies");
+        std::fs::create_dir_all(&place).unwrap();
+        let made = Made { scope: Scope::Records, kept: Some(Kept::Update), held: None, keep: 0 };
+        // What it copied cannot be written to the disk: it is no backup, and nothing of it is left.
+        crate::rollback::tests::fail(&place, "20", Some(""));
+        assert!(make_as(&state, &place, &made).await.is_err());
+        crate::rollback::tests::fail(&place, "", None);
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+        let backup = make_as(&state, &place, &made).await.unwrap();
+        assert!(place.join(&backup.name).join("backup.json").is_file());
+        assert!(crate::rollback::sync_fs(&root.join("nowhere")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
