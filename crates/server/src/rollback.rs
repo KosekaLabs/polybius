@@ -3,7 +3,8 @@
 //! calls and the agents are done and nothing is written (see `deploy::restart_with`), and `update.json` names that
 //! backup; a rollback puts back from it the records: the installation's
 //! accounts and every workspace's database (the agents' memory is in it), the attachments, the pictures, the
-//! workspaces' instructions and their history, and the layout's record. What people and agents make stays as it is:
+//! workspaces' instructions and their history (the layout's record stays the running installation's, which names its
+//! roots as they are now). What people and agents make stays as it is:
 //! the channels' repositories, their data folders and the agents' homes, which no migration touches and which
 //! programs outliving the restart write in (the agents' sessions, a channel's jobs); and so do Polybius's keys and its
 //! environment file. The folders of the workspaces, channels and agents made since the update (the backup lists those
@@ -163,7 +164,7 @@ fn acts(backup: &Path, data: &Path, folders: &Folders) -> std::io::Result<Vec<Ac
         file(backup, data, rel, acts);
     };
     database(PathBuf::from(crate::accounts::FILE), &mut acts);
-    file(backup, data, PathBuf::from(crate::layout::RECORD), &mut acts);
+    // (The layout's record stays the running installation's: the backup's may name roots that are no longer there.)
     folder(backup, data, Path::new("avatars"), &mut acts)?;
     let workspaces = Path::new("workspaces");
     for (workspace, made) in &folders.of {
