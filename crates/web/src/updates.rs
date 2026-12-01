@@ -425,14 +425,17 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // How often it checks, and whether it installs by itself (set from a terminal on the server).
+    // How often it checks (as often as the source calls for), and that it installs what it follows by itself: the
+    // nature of each mode, nothing to turn on (2026-12-01). Where a package manager updates it, `actions` says so.
     let auto_said = move || {
         let Some(u) = info.get_clone() else { return view! {} };
+        if u.managed.is_some() {
+            return view! {};
+        }
         let every = trf("Checks every {minutes} min.", &[("minutes", &u.every_minutes)]);
-        let auto = if u.automatic {
-            tr("Installs updates by itself, restarting once no call is under way.")
-        } else {
-            tr("Installs an update only when someone asks, from the server.")
+        let auto = match u.mode {
+            UpdateMode::Developer => tr("Installs each new commit by itself, never an older one, restarting once no call is under way."),
+            UpdateMode::Releases => tr("Installs each new release of what it follows by itself, restarting once no call is under way."),
         };
         let said = format!("{every} {auto}");
         view! { p(class="hint mt-0") { (said) } }
@@ -501,8 +504,8 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // How to update: from a terminal on the server only, never a button (2026-11-22); or how to get an update
-    // where Polybius cannot install it itself.
+    // How to update now or go back: from a terminal on the server only, never a button (2026-11-22); or how to get
+    // an update where Polybius cannot install it itself.
     let actions = move || {
         let Some(u) = info.get_clone() else { return view! {} };
         if let Some(managed) = u.managed {
@@ -519,8 +522,8 @@ pub fn updates_card(store: Store) -> View {
         view! {
             (problem)
             div(class="hint space-y-1/3") {
-                p { (tr("Polybius is updated only from a terminal on the server, in the Server view:")) }
-                p { code(class="font-mono") { "polybius update apply" } " · " (tr("updates it")) }
+                p { (tr("To update now or go back, from a terminal on the server, in the Server view:")) }
+                p { code(class="font-mono") { "polybius update apply" } " · " (tr("updates it now")) }
                 p { code(class="font-mono") { "polybius rollback" } " · " (tr("puts the version before back")) }
                 p { (how) }
             }
@@ -633,7 +636,7 @@ pub fn updates_card(store: Store) -> View {
         let hint = if releases {
             tr("A version brings its newest release: fixes and features, never a breaking change. A tag stays on one release.")
         } else {
-            tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is an update. A tag stays on one version.")
+            tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is installed. A tag stays on one version.")
         };
         view! {
             div {

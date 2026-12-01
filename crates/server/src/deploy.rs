@@ -170,6 +170,11 @@ struct Record {
     /// The last thing said about an update or a rollback, for the Updates section.
     #[serde(default)]
     last: Option<UpdateNotice>,
+    /// The commit Polybius never installs by itself (see `updates::install_by_itself`), until what it follows has
+    /// another: the last one an update went to, so one whose update failed, or that did not start, is not tried again;
+    /// and the one a rollback left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<String>,
 }
 
 /// What a restart is for.
@@ -235,6 +240,20 @@ fn write_record(layout: &Layout, record: &Record) -> std::io::Result<()> {
 /// The last thing said about an update or a rollback, if anything was.
 pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
     read_record(layout).last
+}
+
+/// The commit Polybius never installs by itself, if one is held (see `Record::held`).
+pub(crate) fn held(layout: &Layout) -> Option<String> {
+    read_record(layout).held
+}
+
+/// Holds `commit` (see `Record::held`).
+pub(crate) fn keep_held(layout: &Layout, commit: &str) {
+    let mut record = read_record(layout);
+    record.held = Some(commit.to_owned());
+    if let Err(e) = write_record(layout, &record) {
+        tracing::warn!("Could not keep which commit is not installed by itself again: {e}");
+    }
 }
 
 /// Keeps what was last said about an update or a rollback, for the Updates section.
@@ -619,6 +638,15 @@ pub async fn start(
         Origin::Release(_) => words("Downloading the release"),
     };
     step(&commit, first, started_at);
+    // (Whatever comes of it, Polybius never starts an update to this commit by itself again: to this release, when it
+    // names no commit.)
+    let held = match &ready.target.origin {
+        Origin::Release(release) if commit.is_empty() => &release.tag,
+        _ => &commit,
+    };
+    if !held.is_empty() {
+        keep_held(&state.layout, held);
+    }
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.whence());
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     remember(&state.layout, &words("{doing}…").with("doing", doing.clone()));
@@ -853,6 +881,7 @@ async fn install(
             program: None,
         }),
         last: read_record(&state.layout).last,
+        held: before.held.clone(),
     };
     note(&log, "Ready to install: it goes in place at the restart, once the agents are done.");
     step(commit, words("Restarting"), started_at);
@@ -1889,6 +1918,8 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
                 program: None,
             }),
             last: read_record(&state.layout).last,
+            // (The version it leaves is never installed again by itself, until what is followed has another commit.)
+            held: COMMIT.map(str::to_owned).or_else(|| read_record(&state.layout).held),
         };
         // The version before and its web client go back in place together, at the restart (the web client only if one
         // is kept: a version installed by hand may have none); what was put back goes back, should anything fail, and
@@ -2005,6 +2036,7 @@ fn recovered(record: &Record, restart: &Restart) -> Record {
             program: None,
         }),
         last: record.last.clone(),
+        held: restart.commit.clone().or_else(|| record.held.clone()),
     }
 }
 
@@ -2730,7 +2762,7 @@ pub(crate) mod tests {
             by_itself: false,
             program: None,
         };
-        write_record(&state.layout, &Record { previous: Some(gone.to_owned()), backup: None, restart: Some(restart), last: None })
+        write_record(&state.layout, &Record { previous: Some(gone.to_owned()), backup: None, restart: Some(restart), last: None, held: None })
             .unwrap();
         // (No version is kept beside a test's binary: nothing to roll back to, said without a look at any history.)
         assert_eq!(previous(&state.layout), None);
@@ -2821,7 +2853,7 @@ pub(crate) mod tests {
         // (As the update's restart makes it, the databases then held.)
         let backup = back_up_for_rollback(&state, &BackupPlace { folder: place.clone(), keep: 14 }, None).await.unwrap();
         assert!(backup.starts_with(&place));
-        write_record(&state.layout, &Record { previous: None, backup: Some(backup.clone()), restart: None, last: None }).unwrap();
+        write_record(&state.layout, &Record { previous: None, backup: Some(backup.clone()), restart: None, last: None, held: None }).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let versions = crate::db::MIGRATIONS.len();
         state
@@ -3015,6 +3047,7 @@ pub(crate) mod tests {
                 program: crate::rollback::Identity::of(&exe),
             }),
             last: None,
+            held: None,
         };
         write_record(&layout, &record).unwrap();
         (root, layout, exe)
@@ -3243,7 +3276,7 @@ pub(crate) mod tests {
         crate::backups::set(&state, Some(&place.to_string_lossy()), None).await.unwrap();
         std::fs::create_dir_all(state.layout.files()).unwrap();
         let backup = back_up_for_rollback(&state, &BackupPlace { folder: place.clone(), keep: 14 }, None).await.unwrap();
-        write_record(&state.layout, &Record { previous: None, backup: Some(backup), restart: None, last: None }).unwrap();
+        write_record(&state.layout, &Record { previous: None, backup: Some(backup), restart: None, last: None, held: None }).unwrap();
         let added = state.layout.files().join("2");
         std::fs::write(&added, "after").unwrap();
         let plan = rollback_plan(&state, &read_record(&state.layout)).await.unwrap().unwrap();
@@ -3369,7 +3402,7 @@ pub(crate) mod tests {
         crate::backups::set(&state, Some(&place.to_string_lossy()), None).await.unwrap();
         std::fs::create_dir_all(state.layout.files()).unwrap();
         let backup = back_up_for_rollback(&state, &BackupPlace { folder: place.clone(), keep: 14 }, None).await.unwrap();
-        write_record(&state.layout, &Record { previous: None, backup: Some(backup), restart: None, last: None }).unwrap();
+        write_record(&state.layout, &Record { previous: None, backup: Some(backup), restart: None, last: None, held: None }).unwrap();
         std::fs::write(state.layout.files().join("2"), "after").unwrap();
         let plan = rollback_plan(&state, &read_record(&state.layout)).await.unwrap().unwrap();
         let plan = between_programs(plan, &data.with_extension("program-before"), None);

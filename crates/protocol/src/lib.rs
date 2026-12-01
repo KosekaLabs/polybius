@@ -3071,11 +3071,10 @@ pub struct Updates {
     pub previous: Option<String>,
     pub can_roll_back: bool,
     pub problem: Option<String>,
-    /// Whether Polybius installs an update by itself once a check finds it (restarting once no call is under way), and
-    /// how often it checks, in minutes: both set from a terminal on the server (`polybius update auto`, `polybius
-    /// update every`).
-    #[serde(default)]
-    pub automatic: bool,
+    /// How often Polybius checks what it follows, in minutes, as where it comes from calls for: a folder on the server
+    /// every minute, a remote source every 2, the releases every 60. Unless updates are managed outside Polybius here
+    /// (`managed`), it installs what it finds by itself (restarting once no call is under way): in developer mode each
+    /// new commit, from releases each new release of the version followed; never going back to an older version.
     #[serde(default)]
     pub every_minutes: u32,
 }
