@@ -1315,6 +1315,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_the_signing_keys_tell_is_brought_in_once() {
+        use crate::handle_history::{Sign, UNKNOWN};
+        let folder = std::env::temp_dir().join(format!("polybius-handle-signs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(FILE).to_string_lossy().into_owned();
+        // Before migration 12: Cy, made at 1000 as @zed (her first key says so), is @cyd; Bo, made at 5000 as @bo (his
+        // first key says so), is @zed; Ada, made at 500, was renamed @ann at 4000, as recorded.
+        let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 12).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
+                    (1, 'cyd', 'Cy', 0, NULL, 1000), (2, 'zed', 'Bo', 0, NULL, 5000), (3, 'ann', 'Ada', 0, NULL, 500);
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('ada', 3, NULL, {});",
+                4000 + 30 * 24 * 60 * 60 * 1000_i64
+            ))
+            .await
+            .unwrap();
+        drop(older);
+        let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
+        let signs = [
+            Sign { user: 1, handle: "zed".into(), at: 1010, first: true },
+            Sign { user: 2, handle: "bo".into(), at: 5020, first: true },
+        ];
+        // Each row: whose, the handle, since, until, whether its end was guessed, whether from the account's making, and
+        // when a start last saw it held.
+        type Row = (Id, String, i64, Option<i64>, bool, bool, Option<i64>);
+        let held = async || {
+            let conn = accounts.conn().await;
+            let mut rows = conn
+                .query("SELECT user_id, handle, since, until, guessed, from_creation, seen FROM handle_history", ())
+                .await
+                .unwrap();
+            let mut held: Vec<Row> = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                held.push((
+                    row.get(0).unwrap(),
+                    row.get(1).unwrap(),
+                    row.get(2).unwrap(),
+                    row.get(3).unwrap(),
+                    row.get::<i64>(4).unwrap() == 1,
+                    row.get::<i64>(5).unwrap() == 1,
+                    row.get(6).unwrap(),
+                ));
+            }
+            held.sort();
+            held
+        };
+        let expected = |seen: i64| -> Vec<Row> {
+            [
+                (UNKNOWN, "zed", 5000, Some(NOW), false, false, None),
+                (1, "cyd", 1011, None, false, false, Some(seen)),
+                (1, "zed", 1000, Some(1011), true, true, None),
+                (2, "bo", 5000, Some(NOW), true, true, None),
+                (2, "zed", NOW, None, false, false, Some(seen)),
+                (3, "ada", 500, Some(4000), false, false, None),
+                (3, "ann", 4000, None, false, false, Some(seen)),
+            ]
+            .into_iter()
+            .map(|(user, handle, since, until, guessed, first, seen)| (user, handle.to_owned(), since, until, guessed, first, seen))
+            .collect()
+        };
+        const NOW: i64 = 100_000_000;
+        let (none, homes) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        let reconcile = |at| crate::handle_history::reconcile(&accounts, &none, &homes, &signs, at);
+        assert_eq!(reconcile(NOW).await.unwrap(), 4);
+        assert_eq!(held().await, expected(NOW));
+        // Each later start changes nothing but when it saw the handles held now.
+        for later in [NOW, NOW + 1000, NOW + 86_400_000] {
+            assert_eq!(reconcile(later).await.unwrap(), 0, "at {later}");
+            assert_eq!(held().await, expected(later), "at {later}");
+        }
+        drop(accounts);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
     async fn the_handles_renamed_before_are_freed_for_the_version_before_as_this_one_frees_them() {
         let (state, data, users) = crate::deploy::tests::people("handles-kept-before").await;
         let (ada, bo) = (&users[0], &users[1]);
