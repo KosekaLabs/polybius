@@ -2056,7 +2056,7 @@ fn recover_with(
     let Some(exe) = exe else { return data.map(drop) };
     // (Data that cannot be made whole never keeps a version just installed from its rollback by itself.)
     if let Err(problem) = data {
-        return refused(layout, exe, in_place, problem, exec);
+        return refused(layout, exe, in_place, commit, problem, exec);
     }
     let mut record = read_record(layout);
     let Some(counted) = record.restart.as_mut() else { return Ok(()) };
@@ -2202,23 +2202,29 @@ fn recover_with(
 }
 
 /// A start whose data could not be made whole (`problem`, a rollback's journal standing in the way: see
-/// `rollback::recover`), the program in place being `exe` (`in_place`). When that program is a version an update just
-/// installed, and the journal is older than that update (it names neither this program nor any written since it was
-/// put in place), the version before served on the data as it is, which this version never opened: that version comes
-/// back, with its web client, on the data as it is, and the server restarts into it (with `exec`), as a version just
-/// installed that does not start is rolled back by itself. Otherwise, or if it cannot come back, the start is refused.
+/// `rollback::recover`), the program in place being `exe` (`in_place`), built from `commit`. When that program is a
+/// version an update just installed (the program its record names; or, a record written by a version that named none,
+/// the commit it names, this program's), and the journal is older than that update (it names neither this program nor
+/// any written since it was put in place), the version before served on the data as it is, which this version never
+/// opened: that version comes back, with its web client, on the data as it is, and the server restarts into it (with
+/// `exec`), as a version just installed that does not start is rolled back by itself. Otherwise, or if it cannot come
+/// back, the start is refused.
 fn refused(
     layout: &Layout,
     exe: &Path,
     in_place: Option<crate::rollback::Identity>,
+    commit: Option<&str>,
     problem: String,
     exec: impl FnOnce() -> std::io::Error,
 ) -> Result<(), String> {
     let record = read_record(layout);
     let old = beside(exe, ".old");
     let Some(restart) = record.restart.clone() else { return Err(problem) };
-    let just_installed =
-        restart.why == Why::Update && in_place.is_some() && restart.program == in_place && old.is_file();
+    let installed = match restart.program {
+        Some(program) => in_place == Some(program),
+        None => commit.is_some() && restart.commit.as_deref() == commit,
+    };
+    let just_installed = restart.why == Why::Update && in_place.is_some() && installed && old.is_file();
     if !just_installed || crate::rollback::journal_names(layout.data(), in_place) != Some(false) {
         return Err(problem);
     }
@@ -3222,6 +3228,35 @@ pub(crate) mod tests {
         assert_eq!(reads(&exe).as_deref(), Some("new binary"));
         assert!(read_record(&layout).restart.is_some_and(|r| r.why == Why::Update));
         assert!(std::fs::read_to_string(layout.update_log()).unwrap().contains("cannot open the data"));
+
+        // Likewise, the update made by a version that named no program in its record: the version just installed is
+        // known by the commit it names, this program's; a program built from another commit is not it.
+        let installed = "89abcdef0123456789abcdef0123456789abcdef";
+        let unnamed = |layout: &crate::layout::Layout, copies: &Path| {
+            std::fs::rename(layout.data().join(crate::accounts::FILE), copies.join(crate::accounts::FILE)).unwrap();
+            let mut record = read_record(layout);
+            record.restart.as_mut().unwrap().program = None;
+            write_record(layout, &record).unwrap();
+        };
+        let (_, layout, exe, copies) = under_a_stale_journal("stale-journal");
+        unnamed(&layout, &copies);
+        let mut at_exec = None;
+        let problem = recover_with(&layout, Some(&exe), Some(installed), || {
+            let why = read_record(&layout).restart.map(|r| r.why);
+            at_exec = Some((reads(&exe), why == Some(Why::Recovery)));
+            std::io::Error::other("no restart in a test")
+        })
+        .unwrap_err();
+        assert_eq!(at_exec, Some((Some("old binary".into()), true)));
+        assert!(problem.contains("could not restart"), "{problem}");
+        let (_, layout, exe, copies) = under_a_stale_journal("stale-journal");
+        unnamed(&layout, &copies);
+        let never = || -> std::io::Error { panic!("another commit's program is not the one installed: no restart") };
+        let problem = recover_with(&layout, Some(&exe), Some("fedcba9876543210fedcba9876543210fedcba98"), never).unwrap_err();
+        assert!(!problem.contains("could not restart"), "{problem}");
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"));
+        let problem = recover_with(&layout, Some(&exe), None, never).unwrap_err();
+        assert_eq!(reads(&exe).as_deref(), Some("new binary"), "{problem}");
 
         // A journal written since this version was in place (one of its own rollbacks) that cannot be ended: nothing
         // comes back, the start refused.
