@@ -32,7 +32,7 @@
 use std::{
     path::{Path as FsPath, PathBuf},
     process::Stdio,
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -429,6 +429,51 @@ fn resolver() -> Vec<std::ffi::OsString> {
     resolver_args(FsPath::new(RESOLVED).is_dir(), target)
 }
 
+/// The system's trees every container shows read only: `/usr`, `/etc`, and the top folders beside them (`TOPS`), bound
+/// where they are real folders.
+const SYSTEM_TREES: [&str; 8] = ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"];
+
+/// Polybius's own folders on this machine (its data, its program, its settings, its caches, its logs and sockets),
+/// as `hide_from_containers` was given them at the start, each as given and with its links resolved.
+static OWN_FOLDERS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Tells every container the server starts from now on which folders are Polybius's own, so that those lying in a tree
+/// of the system a container shows (`/etc/polybius`, with the server's settings and secrets, in `/etc`) show empty
+/// there (see `hidden_args`). Called once, at the start; later calls change nothing.
+pub fn hide_from_containers(layout: &Layout) {
+    let mut own = Vec::new();
+    for folder in layout.private_folders() {
+        if let Ok(real) = std::fs::canonicalize(&folder)
+            && real != folder
+        {
+            own.push(real);
+        }
+        own.push(folder);
+    }
+    let _ = OWN_FOLDERS.set(own);
+}
+
+/// How a container hides Polybius's own folders (`own`) that lie in a tree of the system it shows read only (see
+/// `trees`, the system's: `SYSTEM_TREES`; `/etc/polybius` in `/etc`, say): an empty folder of its own over each that is there (`exists`).
+/// Those elsewhere are never shown in the first place.
+fn hidden_args(own: &[PathBuf], trees: &[&str], exists: impl Fn(&FsPath) -> bool) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut seen: Vec<&PathBuf> = Vec::new();
+    for folder in own {
+        let shown = trees.iter().any(|tree| folder.starts_with(tree) && folder.as_path() != FsPath::new(tree));
+        if shown && exists(folder) && !seen.contains(&folder) {
+            seen.push(folder);
+            args.extend(["--tmpfs".into(), folder.clone().into_os_string()]);
+        }
+    }
+    args
+}
+
+/// Polybius's own folders hidden in a container (see `hidden_args`), as the server was told of them.
+fn hidden() -> Vec<std::ffi::OsString> {
+    hidden_args(OWN_FOLDERS.get().map_or(&[], Vec::as_slice), &SYSTEM_TREES, |folder| folder.is_dir())
+}
+
 /// A system program for the containers, where this system has it: in `/usr/bin` or `/bin` (`/bin` first for the
 /// shell), else in `/usr/local/bin`, else its bare name, which the container's `PATH` finds.
 fn system_program(name: &str) -> String {
@@ -496,6 +541,8 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
         command.args(resolver());
     }
     command.args(tops_args(top));
+    // (Polybius's own settings, should they lie in /etc, are never seen.)
+    command.args(hidden());
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     command.args(["--unshare-all", "--die-with-parent", "--new-session"]);
     if network {
@@ -1283,6 +1330,8 @@ fn contained(
         command.args(bind.args());
     }
     command.args(tops_args(top));
+    // Polybius's own folders lying in the system's trees (its settings in /etc, say) show empty, over everything else.
+    command.args(hidden());
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     // The graphics cards, when the admin lets the agent use them (over its own /dev, see `agent_access`).
     command.args(gpu);
@@ -4178,6 +4227,55 @@ pub(crate) mod tests {
         assert_eq!(system_program_in("find", |path| path.starts_with("/bin")), "/bin/find");
         assert_eq!(system_program_in("git", |path| path.starts_with("/usr/local")), "/usr/local/bin/git");
         assert_eq!(system_program_in("git", |_| false), "git");
+    }
+
+    #[test]
+    fn polybius_own_folders_in_the_systems_trees_show_empty() {
+        let os = |args: &[&str]| args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let own: Vec<PathBuf> = ["/etc/polybius", "/opt/polybius", "/usr/lib/polybius", "/etc", "/var/lib/polybius", "/etc/polybius"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        // What is in a tree a container shows is hidden, once, where it is there; the trees themselves never are, and
+        // what lies elsewhere is not shown anyway.
+        let there = |_: &FsPath| true;
+        assert_eq!(
+            hidden_args(&own, &SYSTEM_TREES, there),
+            os(&["--tmpfs", "/etc/polybius", "--tmpfs", "/usr/lib/polybius"])
+        );
+        assert!(hidden_args(&own, &SYSTEM_TREES, |_| false).is_empty(), "nothing there, nothing to hide");
+        assert!(hidden_args(&[PathBuf::from("/etcetera/polybius")], &SYSTEM_TREES, there).is_empty());
+    }
+
+    /// Bubblewrap, where it may make a container here (it may not inside another one, nor where the system forbids
+    /// unprivileged namespaces).
+    fn working_bubblewrap() -> Option<PathBuf> {
+        let bwrap = bubblewrap()?;
+        let tried = std::process::Command::new(&bwrap)
+            .args(["--ro-bind", "/", "/", "--unshare-all", "true"])
+            .stderr(Stdio::null())
+            .status();
+        tried.is_ok_and(|status| status.success()).then_some(bwrap)
+    }
+
+    #[test]
+    fn a_hidden_folder_is_empty_in_a_container() {
+        let Some(bwrap) = working_bubblewrap() else { return };
+        let root = std::env::temp_dir().join(format!("polybius-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (tree, settings) = (root.join("etc"), root.join("etc/polybius"));
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(settings.join("env"), b"POLYBIUS_SECRET=1\n").unwrap();
+        std::fs::write(tree.join("hosts"), b"").unwrap();
+        let tree_name = tree.to_string_lossy().into_owned();
+        let mut command = std::process::Command::new(&bwrap);
+        command.args(["--ro-bind", "/usr", "/usr"]).args(tops_args(top));
+        command.arg("--ro-bind").arg(&tree).arg(&tree);
+        command.args(hidden_args(std::slice::from_ref(&settings), &[tree_name.as_str()], |f| f.is_dir()));
+        command.args(["--unshare-all", "--die-with-parent", "/bin/sh", "-c"]);
+        command.arg(format!("test -e '{0}/hosts' && test -d '{0}/polybius' && ! test -e '{0}/polybius/env'", tree.display()));
+        assert!(command.status().unwrap().success(), "the settings were seen, or the rest of the tree was not");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

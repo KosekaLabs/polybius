@@ -600,6 +600,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
+    // (No container the server starts sees its own folders, should one lie in a tree of the system they show.)
+    work::hide_from_containers(&layout);
     // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
     deploy::recover(&layout);
     // The installation's first workspace (the one its accounts adopted), then every other it has.
