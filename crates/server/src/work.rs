@@ -3061,7 +3061,7 @@ pub(crate) mod tests {
         assert_eq!(file_at(&repo, "dev:AGENTS.md"), "# Rules\n\nTest first.");
         assert!(unmerged::held(&state, channel.id).await.is_empty());
         let told = told_of(id).await.unwrap().words;
-        assert!(told.contains("for the AGENTS.md files they change were decided") && told.contains("Approved by Bo"), "{told}");
+        assert!(told.contains("for the instructions they change were decided") && told.contains("Approved by Bo"), "{told}");
         let now = tip;
 
         // One that changes an AGENTS.md in a folder is held too; denied (by a head), it stays out, and the agent is told.
@@ -3089,6 +3089,17 @@ pub(crate) mod tests {
         let request = card_of(id).await.permission.unwrap();
         assert_eq!(request.deciders, "heads");
         assert!(matches!(decide_as(&bo, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+
+        // A CLAUDE.md in a folder, or anything in a `.claude` folder, is held the same way, with the same card.
+        let changes = [(".claude/commands/ship.md", "Ship it.\n"), ("web/CLAUDE.md", "# Web\n")];
+        let tip = agent_commits(&tree, &repo, &own, &now, &[(&changes, "docs: claude's own")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        assert!(done.said.english().contains(".claude/commands/ship.md and web/CLAUDE.md"), "{}", done.said.english());
+        let request = card_of(newest_held_card(&state).await.unwrap()).await.permission.unwrap();
+        assert_eq!(request.deciders, "leads");
+        assert_eq!(request.authorship.unwrap().instructions, [".claude/commands/ship.md", "web/CLAUDE.md"]);
         assert_eq!(dev().await, became(&state, &channel, &now).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
