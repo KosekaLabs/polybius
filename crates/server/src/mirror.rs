@@ -62,13 +62,12 @@ use polybius_protocol::{
     words::{Words, words},
 };
 
-use self::rules::{Exempt, Owner, Patterns, Replacer, Rewriter};
+use self::rules::{Exempt, Owner, Owners, Patterns, Replacer, Rewriter};
 use crate::{
     AppState,
     access::Access,
     error::{ApiError, ApiResult, to_completion},
     layout::Layout,
-    repos::Identity,
     work::signed::person_in,
 };
 
@@ -109,8 +108,7 @@ const BASE_HOST_KEY: &str = "mirror_base_host_key";
 
 /// The server's host, from the address people open (`host.example`).
 fn host_of(origin: &str) -> String {
-    let host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
-    host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius").to_lowercase()
+    crate::repos::host_of(origin).to_lowercase()
 }
 
 /// The settings a channel's publication has until a head changes them: nowhere yet, off, `dev` and the version
@@ -426,12 +424,12 @@ fn ssh_with(layout: &Layout, channel: Id, host: &str, key: &FsPath, host_keys: &
 // ---------------------------------------------------------------------------------------------------------------------
 // Who is who.
 
-/// Whom each known address belongs to, and whose keys sign: every party's addresses (their username at the server's
-/// host, the address Polybius gives them, the one they chose for their commits), each with them; and those addresses
-/// of the parties who sign, each with their key, if Polybius keeps one.
-async fn people(state: &AppState) -> (HashMap<String, Owner>, HashMap<String, PathBuf>) {
-    let host = host_of(&state.public_origin);
-    let mut owners = HashMap::new();
+/// Whom the addresses belong to, and whose keys sign: whose each address was when (see `contributions::Authors`), who
+/// each party is (their username, GitHub's address for them if they linked their account), and the key of each party
+/// who signs, if Polybius keeps one.
+async fn people(state: &AppState) -> (Owners, HashMap<Id, PathBuf>) {
+    let authors = crate::contributions::Authors::load(state).await;
+    let mut parties = HashMap::new();
     let mut signers = HashMap::new();
     for user in crate::auth::all_users(&state.db).await.unwrap_or_default() {
         let choices = crate::signing::choices(state, &user).await;
@@ -439,19 +437,12 @@ async fn people(state: &AppState) -> (HashMap<String, Owner>, HashMap<String, Pa
             (Some(login), Some(id)) => Some(format!("{id}+{login}@users.noreply.github.com")),
             _ => None,
         };
-        let owner = Owner { username: user.username.clone(), github };
-        let key = (choices.sign && crate::signing::public_key(&state.layout, user.id).is_some())
-            .then(|| crate::signing::private_key(&state.layout, user.id));
-        let derived = Identity::of(&user, &state.public_origin).address;
-        for address in [format!("{}@{host}", user.username), derived, choices.identity.address] {
-            let address = address.to_lowercase();
-            owners.entry(address.clone()).or_insert_with(|| owner.clone());
-            if let Some(key) = &key {
-                signers.entry(address).or_insert_with(|| key.clone());
-            }
+        parties.insert(user.id, Owner { username: user.username.clone(), github });
+        if choices.sign && crate::signing::public_key(&state.layout, user.id).is_some() {
+            signers.insert(user.id, crate::signing::private_key(&state.layout, user.id));
         }
     }
-    (owners, signers)
+    (Owners::new(authors, parties), signers)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -494,10 +485,9 @@ fn short_print(text: &str) -> String {
 
 /// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
 /// each address is and which key signs for it.
-fn fingerprint(settings: &MirrorSettings, owners: &HashMap<String, Owner>, signers: &HashMap<String, PathBuf>) -> String {
+fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<Id, PathBuf>) -> String {
     use sha2::{Digest, Sha256};
-    let mut owned: Vec<String> = owners.iter().map(|(a, o)| format!("{a} {} {:?}", o.username, o.github)).collect();
-    owned.sort();
+    let owned = owners.print();
     let mut keys: Vec<String> = signers
         .iter()
         .map(|(a, key)| format!("{a} {}", std::fs::read_to_string(key.with_extension("pub")).unwrap_or_default().trim()))
