@@ -2816,6 +2816,45 @@ pub struct EditBackups {
     pub keep: Option<i64>,
 }
 
+/// A tool that comes with Polybius, as the settings show it (Server → Settings → Tools): its name and title, whether it
+/// is always on (Polybius needs it), from the system's packages, on (given to the agents' containers), there (installed,
+/// or on the system), the version in use and those installed, whether it takes a key, and that key's hint (never the
+/// key: it is used only outside the containers).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolState {
+    pub name: String,
+    pub title: String,
+    pub always: bool,
+    pub system: bool,
+    pub on: bool,
+    pub installed: bool,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub versions: Vec<String>,
+    pub takes_key: bool,
+    pub key_hint: Option<String>,
+}
+
+/// What `GET /api/tools` answers (admins only): every tool, when their versions were last checked, whether they are
+/// being updated, and what failed the last time, if anything did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tools {
+    pub tools: Vec<ToolState>,
+    pub checked_at: Option<Timestamp>,
+    pub updating: bool,
+    pub problem: Option<String>,
+}
+
+/// What `PUT /api/tools` takes, for the tool `name`: turned on or off, its key given (empty: removed), each if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditTool {
+    pub name: String,
+    #[serde(default)]
+    pub on: Option<bool>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
 /// Where the archive is (`GET` and `PUT /api/archive-folder`, admins only): the folder of Polybius's own that files and
 /// folders taken out of a channel's repository are kept in (none: no archive, and nothing can be archived).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
