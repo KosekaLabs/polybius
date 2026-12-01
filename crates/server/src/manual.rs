@@ -71,6 +71,7 @@ const TOOL_NOTES: &[(&str, &str)] = tool_notes![
     "tasks",
     "time",
     "location",
+    "local_prompt",
     "job",
     "jobs",
     "watch",

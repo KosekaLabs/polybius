@@ -18,19 +18,21 @@ const FILE: &str = "AGENTS.md";
 /// What else an editor saves beside its text (the workspace's: whether it follows the default): whether it changed,
 /// and how Undo puts it back.
 #[derive(Clone, Copy)]
-struct Also<C: Fn() -> bool + Copy + 'static, U: Fn() + Copy + 'static> {
+pub(crate) struct Also<C: Fn() -> bool + Copy + 'static, U: Fn() + Copy + 'static> {
     changed: C,
     undo: U,
 }
 
 /// Nothing else.
-fn nothing_else() -> Also<impl Fn() -> bool + Copy + 'static, impl Fn() + Copy + 'static> {
+pub(crate) fn nothing_else() -> Also<impl Fn() -> bool + Copy + 'static, impl Fn() + Copy + 'static> {
     Also { changed: || false, undo: || {} }
 }
 
-/// The editor: `text` as it is typed, `saved` as it was read or last saved (none until read), `also` what else is saved
-/// with it, `save` keeps them.
-fn editor(
+/// The editor (an `AGENTS.md`'s, and an agent's local system prompt's): `label` names its field, `text` as it is typed,
+/// `saved` as it was read or last saved (none until read), `also` what else is saved with it, `save` keeps them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editor(
+    label: &'static str,
     text: Signal<String>,
     saved: Signal<Option<String>>,
     locked: bool,
@@ -58,7 +60,7 @@ fn editor(
             textarea(
                 class="field instructions-field",
                 rows="14",
-                aria-label=FILE,
+                aria-label=label,
                 "spellcheck"="false",
                 readonly=locked,
                 disabled=move || saved.with(Option::is_none),
@@ -160,7 +162,7 @@ pub fn workspace_card(store: Store) -> View {
                 }
             }
             (shown)
-            (editor(text, saved, false, busy, also, placeholder, save))
+            (editor(FILE, text, saved, false, busy, also, placeholder, save))
         }
     };
     crate::settings::card(
@@ -218,7 +220,7 @@ pub fn channel_section(store: Store, id: Id, locked: bool) -> View {
         div {
             span(class="label") { "AGENTS.md" }
             p(class="hint mt-0 mb-1/2") { (tr("The instructions agents follow for work in this channel, after the workspace's. Kept at its repository's root.")) }
-            (editor(text, saved, locked, busy, nothing_else(), || tr("Instructions for the agents, in Markdown…"), save))
+            (editor(FILE, text, saved, locked, busy, nothing_else(), || tr("Instructions for the agents, in Markdown…"), save))
         }
     }
 }

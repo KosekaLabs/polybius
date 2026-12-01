@@ -1141,6 +1141,17 @@ pub struct Instructions {
     pub follows_default: Option<bool>,
 }
 
+/// An agent's local system prompt (`GET` and `PUT /api/agents/{id}/local-prompt`, the heads): its own ways, tied to
+/// no channel (empty: none), and, read, who changed it last (a head, or the agent itself) and when.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<i64>,
+}
+
 /// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for
 /// the browser (`navigator.credentials.create` or `.get`), as WebAuthn's JSON (byte strings in base64url), as text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
