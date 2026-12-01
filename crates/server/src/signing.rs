@@ -298,36 +298,55 @@ pub async fn sign(key: &Path, payload: &[u8]) -> Result<String, String> {
     Ok(signature)
 }
 
-/// Who signs with which key, as `ssh-keygen` reads it (`allowed_signers`): each person's and agent's address on their
-/// commits, with their key and the keys they retired (what those signed still verifies); and before it, with the same
-/// keys, each handle they held at the server's host (`handle@host`) for the time they held it (`valid-after`, but for
-/// its first holder, and `valid-before`, as `handle_history` says). Git verifies a commit at its committer's time and
-/// names as its signer the first line with its key valid then: so what a party signed under a handle names that
-/// handle, theirs then, and what the next holder signs under it names it only from when they took it.
+/// Who signs with which key, as `ssh-keygen` reads it (`allowed_signers`, one for the installation): each party of
+/// every workspace served, by their address on their commits, with their key and the keys they retired (what those
+/// signed still verifies); and before it, with the same keys, each handle they held at the server's host
+/// (`handle@host`) for the time they held it (`valid-after`, but when it was theirs from the start, and `valid-before`,
+/// as `handle_history` says). Git verifies a commit at its committer's time and names as its signer the first line with
+/// its key valid then: so what a party signed under a handle names that handle, theirs then, and what the next holder
+/// signs under it names it only from when they took it.
 pub async fn allowed_signers(state: &AppState) -> String {
-    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    let mut served = state.install().all();
+    if !served.iter().any(|s| s.workspace.id == state.workspace.id) {
+        served.insert(0, state.clone());
+    }
+    // (Each party once, as the first workspace they are a party of tells them.)
+    let mut users: Vec<(&AppState, User)> = Vec::new();
+    for here in &served {
+        for user in crate::auth::all_users(&here.db).await.unwrap_or_default() {
+            if !users.iter().any(|(_, known)| known.id == user.id) {
+                users.push((here, user));
+            }
+        }
+    }
     let history = crate::handle_history::all(&state.accounts).await.unwrap_or_default();
-    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let parties: Vec<(Id, &str)> = users.iter().map(|(_, u)| (u.id, u.username.as_str())).collect();
     let holders = crate::handle_history::Holders::of(&history, &parties);
-    let host = crate::repos::host_of(&state.public_origin);
-    // (A time as `ssh-keygen` reads one, in UTC, to the second: `valid-before` rounded up, so a commit made in the
-    // second the handle was given up still verifies.)
-    let stamp =
-        |ms: i64| jiff::Timestamp::from_second(ms.div_euclid(1000)).map(|t| t.strftime("%Y%m%d%H%M%SZ").to_string()).ok();
+    // (A time as `ssh-keygen` reads one, in UTC, to the second, as git gives a commit's: both bounds are kept to, so a
+    // handle is valid from the first second it was held at its start, and until the last second it was held at its
+    // end, as `Holders::holder` tells it.)
+    let stamp = |second: i64| jiff::Timestamp::from_second(second).map(|t| t.strftime("%Y%m%d%H%M%SZ").to_string()).ok();
     let mut lines = String::new();
-    for user in &users {
-        let address = choices(state, user).await.identity.address;
+    for (here, user) in &users {
+        let host = crate::repos::host_of(&here.public_origin);
+        let address = choices(here, user).await.identity.address;
         let mut principals = Vec::new();
         for (held, first) in holders.of_user(user.id) {
             let at = format!("{}@{host}", held.handle);
             if held.until.is_none() && at.eq_ignore_ascii_case(&address) {
                 continue;
             }
+            let after = (held.since + 999).div_euclid(1000);
+            let before = held.until.map(|until| (until - 1).div_euclid(1000));
+            if before.is_some_and(|before| before < after) {
+                // (Held within one second, after a commit's of that second could tell: never theirs.)
+                continue;
+            }
             let mut options = String::new();
-            if let Some(after) = (!first).then(|| stamp(held.since)).flatten() {
+            if let Some(after) = (!first).then(|| stamp(after)).flatten() {
                 options.push_str(&format!(",valid-after=\"{after}\""));
             }
-            if let Some(before) = held.until.and_then(|until| stamp(until + 999)) {
+            if let Some(before) = before.and_then(stamp) {
                 options.push_str(&format!(",valid-before=\"{before}\""));
             }
             principals.push((at, options));
@@ -695,13 +714,50 @@ pub(crate) mod tests {
         let ada_s = commit(ada.id, "ade", now + 86_400, "Ada's, as @ade");
         let signers = format!("gpg.ssh.allowedSignersFile={}", allowed_signers_file(&state.layout).display());
         // Each verifies, its signer named by the handle it was made under, its signer's then.
-        for (id, handle) in [(&before, "ada"), (&bo_s, "ada"), (&ada_s, "ade")] {
+        // At the second of the rename, as `Holders::holder` tells it (a commit's time is to the second): the last second
+        // Ada held @ada names it, the next her new handle, whatever the millisecond she was renamed at.
+        let history = crate::handle_history::all(&state.accounts).await.unwrap();
+        let given_up = history.iter().find(|h| h.user == ada.id && h.handle == "ada").and_then(|h| h.until).unwrap();
+        let last = (given_up - 1).div_euclid(1000);
+        let at_last = commit(ada.id, "ada", last, "Ada's, in her last second as @ada");
+        let after = commit(ada.id, "ada", last + 1, "Ada's, a second later");
+        for (id, handle) in [(&before, "ada"), (&bo_s, "ada"), (&ada_s, "ade"), (&at_last, "ada"), (&after, "ade")] {
             let out = git(&work, &["-c", &signers, "log", "-1", "--format=%G? %GS", id]);
             let shown = String::from_utf8_lossy(&out.stdout);
             assert_eq!(shown.trim(), format!("G {handle}@{host}"), "{}", String::from_utf8_lossy(&out.stderr));
         }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_signers_list_holds_every_workspace_s_parties() {
+        let two = crate::workspaces::tests::two("signers").await;
+        for (state, user) in [(&two.first, &two.bo), (&two.second, &two.cy), (&two.first, &two.ada)] {
+            ensure_key(state, user).await.unwrap();
+        }
+        // Written for either workspace, it is the one list of the installation, the same: Bo (only in the first) and
+        // Cy (only in the second) are both in it, and Ada (in both) once, each by their address on their commits.
+        let mut written = Vec::new();
+        for state in [&two.first, &two.second] {
+            write_allowed_signers(state).await;
+            written.push(std::fs::read_to_string(allowed_signers_file(&state.layout)).unwrap());
+        }
+        assert_eq!(written[0], written[1]);
+        let text = &written[0];
+        for (state, user) in [(&two.first, &two.bo), (&two.second, &two.cy), (&two.first, &two.ada)] {
+            let key = public_key(&state.layout, user.id).unwrap();
+            let bare: Vec<&str> = key.split_whitespace().take(2).collect();
+            let address = choices(state, user).await.identity.address;
+            let theirs: Vec<&str> = text.lines().filter(|line| line.ends_with(&bare.join(" "))).collect();
+            let by_address = theirs.iter().filter(|line| line.starts_with(&format!("{address} "))).count();
+            assert_eq!(by_address, 1, "{}: {text}", user.username);
+        }
+        let mut lines: Vec<&str> = text.lines().collect();
+        let all = lines.len();
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(lines.len(), all, "{text}");
     }
 
     #[tokio::test]
