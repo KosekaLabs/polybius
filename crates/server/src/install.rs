@@ -125,6 +125,9 @@ pub enum Step {
     File { path: PathBuf, mode: u32, owner: Owner, text: String, keep: bool, check: Option<Vec<String>> },
     /// A file copied (the program) with its mode, the service's user's.
     Copy { from: PathBuf, to: PathBuf, mode: u32 },
+    /// A file copied as root's (the launcher), never the service's user's to change; it takes the place of a link
+    /// made before (`polybius link`).
+    RootCopy { from: PathBuf, to: PathBuf },
     /// The installed program run as the service's user (its privileges dropped), with these words.
     AsUser { why: String, args: Vec<String> },
     /// The system's packages Playwright's browsers need, read from it as the service's user, installed by root.
@@ -150,6 +153,7 @@ impl Step {
                 format!("file {} ({}, {}{kept})", path.display(), mode(m), owner(o))
             }
             Step::Copy { from, to, .. } => format!("copy {} to {}", from.display(), to.display()),
+            Step::RootCopy { from, to } => format!("copy {} to {} (root's)", from.display(), to.display()),
             Step::AsUser { why, args } => format!("{why}, as the service's user: polybius {}", args.join(" ")),
             Step::BrowserLibraries => "the system's packages Playwright's browsers need".into(),
             Step::Unit { path } => format!("the service's unit {}", path.display()),
@@ -299,6 +303,34 @@ pub fn plan(options: &Options, install: &Install) -> Vec<Step> {
         });
         steps.push(Step::Unit { path: options.prefix.join("etc/systemd/system/polybius.service") });
         steps.push(system("lingering, for the agents' keepers", &["loginctl", "enable-linger", user], None));
+        // The command line for everyone: root's copy of the program (this binary, or the one given) as the launcher, the file that says what it
+        // launches, and the proof only root can open (see `launcher`).
+        let launcher = options.binary.clone().or_else(|| std::env::current_exe().ok());
+        if let Some(from) = launcher {
+            steps.push(Step::RootCopy { from, to: options.prefix.join("usr/local/bin/polybius") });
+        }
+        let target = crate::launcher::Target {
+            program: install.program.clone(),
+            config: install.config.clone(),
+            run: install.run.clone(),
+            user: user.to_owned(),
+        };
+        steps.push(Step::File {
+            path: options.prefix.join("usr/local/lib/polybius/launcher.json"),
+            mode: 0o644,
+            owner: Owner::Root,
+            text: serde_json::to_string_pretty(&target).unwrap_or_default() + "\n",
+            keep: false,
+            check: None,
+        });
+        steps.push(Step::File {
+            path: install.config.join(crate::launcher::PROOF),
+            mode: 0o400,
+            owner: Owner::Root,
+            text: "This file proves root asked: only root may open it (see `polybius install`).\n".into(),
+            keep: false,
+            check: None,
+        });
         // The program: this binary (and its web client), unless one is given or built.
         let bin = install.program.join("bin/polybius");
         match (&options.source, &options.binary) {
@@ -405,6 +437,17 @@ impl Runner<'_> {
                 }
                 copy_into(from, to, *mode)?;
                 self.own_tree(to)
+            }
+            Step::RootCopy { from, to } => {
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                // (A link there, made by `polybius link`, is replaced, never followed.)
+                if std::fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink()) {
+                    std::fs::remove_file(to).map_err(|e| format!("{}: {e}", to.display()))?;
+                }
+                copy_into(from, to, 0o755)?;
+                self.own(to, Owner::Root)
             }
             Step::AsUser { args, .. } => {
                 let mut command = self.as_user(args);
@@ -744,6 +787,15 @@ mod tests {
         assert_eq!(mode(&install.data), 0o700);
         assert_eq!(mode(&prefix.join("etc/sudoers.d/polybius")), 0o440);
         assert!(install.program.join("bin/polybius").is_file());
+        assert!(prefix.join("usr/local/bin/polybius").is_file(), "the launcher");
+        let target: crate::launcher::Target =
+            serde_json::from_slice(&std::fs::read(prefix.join("usr/local/lib/polybius/launcher.json")).unwrap()).unwrap();
+        assert_eq!((target.program, target.user.as_str()), (install.program.clone(), "polybius"));
+        assert_eq!(mode(&install.config.join("root-proof")), 0o400);
+        assert_eq!(
+            crate::launcher::target_file(&prefix.join("usr/local/bin/polybius")),
+            Some(prefix.join("usr/local/lib/polybius/launcher.json"))
+        );
         // Its settings, once there, are never written over.
         std::fs::write(install.config.join("env"), b"POLYBIUS_URL=https://polybius.example.com\n").unwrap();
         for step in plan(&options, &install) {
