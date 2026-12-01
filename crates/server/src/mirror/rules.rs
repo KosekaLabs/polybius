@@ -828,8 +828,8 @@ mod tests {
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.person("Ada <bo@host.example> 500 +0000"), "Ada <7+ada@users.noreply.github.com> 500 +0000");
         assert_eq!(rewriter.person("Bo <bo@host.example> 2500 +0000"), "Bo <8+bo@users.noreply.github.com> 2500 +0000");
-        // While it was no one's: the fallback, with what the address says.
-        assert_eq!(rewriter.person("X <bo@host.example> 1500 +0000"), "X <bo@users.noreply.invalid> 1500 +0000");
+        // After Ada gave it up and before Bo took it: still hers (a session begun before her rename), for good.
+        assert_eq!(rewriter.person("X <bo@host.example> 1500 +0000"), "X <7+ada@users.noreply.github.com> 1500 +0000");
         assert_eq!(
             rewriter.text("Co-Authored-By: Ada <bo@host.example>", 500_000),
             "Co-Authored-By: Ada <7+ada@users.noreply.github.com>"
