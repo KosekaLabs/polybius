@@ -41,7 +41,7 @@ mod redux;
 mod worker;
 pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
-pub use worker::worker;
+pub use worker::{WORKER, worker};
 
 use crate::{
     AppState,
