@@ -130,7 +130,9 @@ struct Resident {
     input: tokio::process::ChildStdin,
     output: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     /// The socket the recordings the server opened are handed over by (`pass`), its other end the worker's.
-    files: std::os::unix::net::UnixStream,
+    files: std::os::fd::OwnedFd,
+    /// The number of the last recording handed over (see `Ask::passed`).
+    passed: u64,
 }
 
 /// Ends a worker let go of, if any, and reaps its process (a `Child` merely dropped is killed but may stay a zombie of
@@ -160,9 +162,10 @@ pub struct Ask {
     /// whatever is at its path by then, with no need to reach this process's files.
     #[serde(skip)]
     pub file: Option<std::sync::Arc<std::fs::File>>,
-    /// The worker receives the recording over its socket, sent before this line (`file`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub passed: bool,
+    /// The worker receives the recording over its socket, sent before this line (`file`) with this number, which it
+    /// checks: the file it reads is the one this line asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<u64>,
 }
 
 /// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
@@ -445,21 +448,31 @@ pub const WORKER: &str = "redux-worker";
 async fn spawn(dir: &Path) -> Result<Resident, String> {
     use std::os::fd::AsRawFd;
     let mut command = worker_command(dir)?;
-    // (The socket the recordings are handed over by: its end the worker's, kept open across its start, and named to it.)
-    let (files, theirs) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
-    files.set_nonblocking(true).map_err(|e| e.to_string())?;
+    // (The socket the recordings are handed over by: its end the worker's, as its descriptor `WORKER_FILES` across its
+    // start; ours never waits, so a worker that stopped reading it never holds the server up.)
+    let (files, theirs) = socket_pair().map_err(|e| e.to_string())?;
+    // SAFETY: a plain `fcntl` on a descriptor this process owns (`files`), which takes no pointer.
+    if unsafe { libc::fcntl(files.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
     let fd = theirs.as_raw_fd();
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env(FILES, fd.to_string())
+        .env(FILES, WORKER_FILES.to_string())
         .kill_on_drop(true);
-    // SAFETY: run in the child between its fork and its start, it only makes one of its own descriptors (the socket's
-    // end, as numbered in the server) stay open across the start, by `fcntl`, which is safe to call there.
+    // SAFETY: run in the child between its fork and its start (its input and outputs already in place), it only puts
+    // the socket's end at `WORKER_FILES`, open across the start, by `dup2` (or `fcntl`, when it is there already: `dup2`
+    // onto itself would leave it to close), both safe to call there.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+            let kept = if fd == WORKER_FILES {
+                libc::fcntl(fd, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, WORKER_FILES)
+            };
+            if kept == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -495,7 +508,7 @@ async fn spawn(dir: &Path) -> Result<Resident, String> {
             tracing::warn!("redux-worker: {line}");
         }
     });
-    Ok(Resident { child, input, output, files })
+    Ok(Resident { child, input, output, files, passed: 0 })
 }
 
 /// The command a worker runs: this very program, as `redux-worker`, on the model's folder (in a test, its stand-in,
@@ -516,12 +529,17 @@ fn worker_command(dir: &Path) -> Result<tokio::process::Command, String> {
 /// with the worker itself (it stopped, or did not answer).
 async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Heard, String>, String> {
     use tokio::io::AsyncWriteExt;
-    let mut line = serde_json::to_string(&Ask { passed: ask.file.is_some(), ..ask.clone() }).map_err(|e| e.to_string())?;
+    // (The recording first, numbered, then the line that says it was sent, with its number.)
+    let passed = match &ask.file {
+        Some(file) => {
+            worker.passed += 1;
+            pass(&worker.files, file, worker.passed).map_err(|e| format!("it stopped ({e})"))?;
+            Some(worker.passed)
+        }
+        None => None,
+    };
+    let mut line = serde_json::to_string(&Ask { passed, ..ask.clone() }).map_err(|e| e.to_string())?;
     line.push('\n');
-    // (The recording first, then the line that says it was sent.)
-    if let Some(file) = &ask.file {
-        pass(&worker.files, file).map_err(|e| format!("it stopped ({e})"))?;
-    }
     worker.input.write_all(line.as_bytes()).await.map_err(|e| format!("it stopped ({e})"))?;
     worker.input.flush().await.map_err(|e| format!("it stopped ({e})"))?;
     let answer = tokio::time::timeout(LONGEST, worker.output.next_line())
@@ -572,9 +590,9 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     // (The socket the server hands recordings over by, named by the server as it started this process.)
     let files = std::env::var(FILES).ok().and_then(|fd| fd.parse::<std::os::fd::RawFd>().ok()).map(|fd| {
         use std::os::fd::FromRawFd;
-        // SAFETY: the descriptor the server kept open for this process alone, as it started it; nothing else here
+        // SAFETY: the descriptor the server put there for this process alone, as it started it; nothing else here
         // owns it.
-        unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) }
+        unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
     });
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -583,9 +601,9 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
                 hints = (ask.hints.clone(), engine.boost(&ask.hints));
             }
             let file = match (ask.passed, &files) {
-                (false, _) => None,
-                (true, Some(files)) => Some(receive(files).map_err(|e| format!("The recording did not come ({e})."))?),
-                (true, None) => return Err("The recording did not come (no socket).".into()),
+                (None, _) => None,
+                (Some(number), Some(files)) => Some(received(files, number)?),
+                (Some(_), None) => return Err("The recording did not come (no socket).".into()),
             };
             heard(&engine, &ask, file.as_ref(), &hints.1)
         }) {
@@ -618,65 +636,114 @@ fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost
 /// The environment variable naming the worker's end of the socket recordings are handed over by (see `pass`).
 const FILES: &str = "POLYBIUS_WORKER_FILES";
 
-/// Hands `file` over `socket` to the process at its other end (as `SCM_RIGHTS`, with a byte): the very file opened
-/// here, which that process reads without opening anything (see `receive`).
-pub(crate) fn pass(socket: &std::os::unix::net::UnixStream, file: &std::fs::File) -> std::io::Result<()> {
+/// Where the worker's end of that socket is, in the worker: the first descriptor past its input and outputs.
+const WORKER_FILES: std::os::fd::RawFd = 3;
+
+/// Two connected sockets to hand recordings over by (see `pass`): each handed over as a record of its own
+/// (`SOCK_SEQPACKET`), its number and its file together; both closed across a program's start.
+pub(crate) fn socket_pair() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: `socketpair` writes two descriptors into `fds`, which outlives the call; each is then owned once.
+    unsafe {
+        if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])))
+    }
+}
+
+/// Hands `file` over `socket` to the process at its other end (as `SCM_RIGHTS`), numbered `number` (the record's
+/// eight bytes, which the line asking for it names: see `Ask::passed`): the very file opened here, which that process
+/// reads without opening anything (see `receive`).
+pub(crate) fn pass(socket: &std::os::fd::OwnedFd, file: &std::fs::File, number: u64) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let mut byte = [0_u8; 1];
-    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let mut bytes = number.to_le_bytes();
+    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
     // (Aligned as a control message's header is: room for one descriptor's.)
     let mut control = [0_u64; 4];
     #[allow(clippy::cast_possible_truncation)]
     let one = size_of::<libc::c_int>() as u32;
-    // SAFETY: `msghdr` is plain data, all zeroes a valid empty one; its pointers are set to `iov` and `control`, which
-    // outlive the call, and its control message is written within `control` (`CMSG_SPACE` of one descriptor is no
-    // more than its 32 bytes), where `CMSG_FIRSTHDR` places it.
-    let sent = unsafe {
-        let mut message: libc::msghdr = std::mem::zeroed();
-        message.msg_iov = &raw mut iov;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = libc::CMSG_SPACE(one) as _;
-        debug_assert!(message.msg_controllen <= size_of_val(&control));
-        let header = libc::CMSG_FIRSTHDR(&raw const message);
-        (*header).cmsg_level = libc::SOL_SOCKET;
-        (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(one) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>(), file.as_raw_fd());
-        libc::sendmsg(socket.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
-    };
-    if sent < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    loop {
+        // SAFETY: `msghdr` is plain data, all zeroes a valid empty one; its pointers are set to `iov` and `control`,
+        // which outlive the call, and its control message is written within `control` (`CMSG_SPACE` of one descriptor
+        // is no more than its 32 bytes), where `CMSG_FIRSTHDR` places it.
+        let sent = unsafe {
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &raw mut iov;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = libc::CMSG_SPACE(one) as _;
+            debug_assert!(message.msg_controllen <= size_of_val(&control));
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(one) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>(), file.as_raw_fd());
+            libc::sendmsg(socket.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
+        };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
-/// Receives a file handed over `socket` (see `pass`), waiting for it.
-pub(crate) fn receive(socket: &std::os::unix::net::UnixStream) -> std::io::Result<std::fs::File> {
+/// Receives the next file handed over `socket` (see `pass`), waiting for it, with its number.
+pub(crate) fn receive(socket: &std::os::fd::OwnedFd) -> std::io::Result<(std::fs::File, u64)> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    let mut byte = [0_u8; 1];
-    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let mut bytes = [0_u8; 8];
+    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
     let mut control = [0_u64; 4];
-    // SAFETY: as in `pass`: the message's pointers are to `iov` and `control`, which outlive the call; the control
-    // message read is the kernel's, checked to be one descriptor's before its data is read, unaligned.
-    unsafe {
-        let mut message: libc::msghdr = std::mem::zeroed();
-        message.msg_iov = &raw mut iov;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = size_of_val(&control) as _;
-        let received = libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC);
-        if received < 0 {
-            return Err(std::io::Error::last_os_error());
+    loop {
+        // SAFETY: as in `pass`: the message's pointers are to `iov` and `control`, which outlive the call; the control
+        // message read is the kernel's, checked to be one descriptor's before its data is read, unaligned, and owned
+        // once.
+        unsafe {
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &raw mut iov;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = size_of_val(&control) as _;
+            let received = libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC);
+            if received < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            let file = (!header.is_null()
+                && (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_RIGHTS)
+                .then(|| std::fs::File::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>())));
+            return match file {
+                _ if received == 0 => Err(std::io::Error::other("the server is gone")),
+                Some(file) if usize::try_from(received) == Ok(bytes.len())
+                    && message.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) == 0 =>
+                {
+                    Ok((file, u64::from_le_bytes(bytes)))
+                }
+                _ => Err(std::io::Error::other("no file came")),
+            };
         }
-        let header = libc::CMSG_FIRSTHDR(&raw const message);
-        if received == 0
-            || header.is_null()
-            || message.msg_flags & libc::MSG_CTRUNC != 0
-            || (*header).cmsg_level != libc::SOL_SOCKET
-            || (*header).cmsg_type != libc::SCM_RIGHTS
-        {
-            return Err(std::io::Error::other("no file came"));
+    }
+}
+
+/// The file handed over `socket` numbered `number` (see `pass`): any handed over before it, for a line never read,
+/// let go of; one numbered past it is not the one asked for.
+fn received(socket: &std::os::fd::OwnedFd, number: u64) -> Result<std::fs::File, String> {
+    loop {
+        match receive(socket) {
+            Ok((file, came)) if came == number => return Ok(file),
+            Ok((_, came)) if came < number => {}
+            Ok(_) => return Err("The recording that came is not the one asked for.".into()),
+            Err(e) => return Err(format!("The recording did not come ({e}).")),
         }
-        let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::c_int>());
-        Ok(std::fs::File::from_raw_fd(fd))
     }
 }
 
@@ -696,6 +763,33 @@ pub(super) mod tests {
     }
     /// How long a test waits for the model while another test's stand-in holds it, before it fails.
     pub(super) const OTHERS_WAIT: Duration = Duration::from_secs(60);
+    #[test]
+    fn a_recording_handed_over_is_the_one_its_line_names() {
+        let dir = std::env::temp_dir().join(format!("polybius-handed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            std::fs::write(dir.join(name), name).unwrap();
+            std::fs::File::open(dir.join(name)).unwrap()
+        };
+        let read = |mut file: std::fs::File| {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+            text
+        };
+        let (ours, theirs) = socket_pair().unwrap();
+        // One handed over for a line the worker never read (it could not be): let go of, and the next one read.
+        pass(&ours, &file("first"), 1).unwrap();
+        pass(&ours, &file("second"), 2).unwrap();
+        assert_eq!(read(received(&theirs, 2).unwrap()), "second");
+        // One numbered past the line's is never taken for its recording.
+        pass(&ours, &file("fourth"), 4).unwrap();
+        assert!(received(&theirs, 3).unwrap_err().contains("not the one asked for"));
+        // The server gone, it says so rather than wait.
+        drop(ours);
+        assert!(received(&theirs, 5).unwrap_err().contains("did not come"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One test at a time runs a stand-in: the worker is the server's one.
     static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

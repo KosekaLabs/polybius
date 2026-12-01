@@ -46,7 +46,7 @@ pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
 pub use worker::{WORKER, worker};
 #[cfg(test)]
-pub(crate) use worker::{pass, receive};
+pub(crate) use worker::{pass, receive, socket_pair};
 #[cfg(test)]
 pub(crate) use worker::tests::StandIn;
 
@@ -369,7 +369,7 @@ pub async fn heard_of_part(
         to,
         hints: hints.to_vec(),
         file: Some(file.clone()),
-        passed: false,
+        passed: None,
     };
     held.ask(&ask).await.and_then(|heard| heard)
 }
@@ -583,8 +583,9 @@ fn decode_opened(
     let start = (from - margin).max(0.0);
     let end = to.map(|to| to + margin);
     let decoded = match decode_part(Box::new(open()?), start, end, true) {
-        // (One that cannot be sought in, or not to before the part: decoded from its start, as any short one is.)
-        Err(Walked::Unseekable) => decode_part(Box::new(open()?), start, end, false),
+        // (One that cannot be sought in, or not to before the part, or that fails once sought in: decoded from its
+        // start, as any short one is.)
+        Err(_) if start > SEEK_PAST => decode_part(Box::new(open()?), start, end, false),
         decoded => decoded,
     };
     let (wider, rate) = decoded.map_err(|e| format!("Could not decode the recording: {e}"))?;
@@ -625,7 +626,7 @@ fn decode_part(
 ) -> Result<(Vec<f32>, u32), Walked> {
     let mut mono = Vec::new();
     let sought = (seek && from > SEEK_PAST).then_some(Seek { to: from - SETTLE, by: from });
-    let rate = walk(source, sought, |frames: &[f32], channels, rate, mut at| {
+    let rate = walk(source, sought, &AtomicBool::new(false), |frames: &[f32], channels, rate, mut at| {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let index = |seconds: f64| (seconds.max(0.0) * f64::from(rate)) as u64;
         let (first, last) = (index(from), to.map(index));
@@ -652,19 +653,20 @@ pub fn measure_file(file: std::fs::File, stop: &AtomicBool) -> Result<i64, Strin
     measure_from(Box::new(file), stop).map_err(|e| format!("Could not decode the recording: {e}"))
 }
 
-/// Whether an open recording of `seconds` can be sought in (to its middle), so that a part far into it is reached
-/// without decoding all that comes before it (see `decode`): one that cannot is decoded from its start for each part.
-pub fn seekable(file: std::fs::File, seconds: f64) -> bool {
+/// Whether an open recording of `seconds` can be sought in (to its middle) and decoded there, so that a part far into
+/// it is reached without decoding all that comes before it (see `decode`): one that cannot is decoded from its start
+/// for each part. Not, if `stop` is set meanwhile.
+pub fn seekable(file: std::fs::File, seconds: f64, stop: &AtomicBool) -> bool {
     if seconds <= 2.0 * SEEK_PAST {
         return true;
     }
     let middle = Seek { to: seconds / 2.0, by: seconds / 2.0 + SETTLE };
-    !matches!(walk(Box::new(file), Some(middle), |_: &[f32], _, _, _| false), Err(Walked::Unseekable))
+    walk(Box::new(file), Some(middle), stop, |_: &[f32], _, _, _| false).is_ok()
 }
 
 fn measure_from(source: Box<dyn symphonia::core::io::MediaSource>, stop: &AtomicBool) -> Result<i64, Walked> {
     let mut count: u64 = 0;
-    let rate = walk(source, None, |frames: &[f32], channels, _, _| {
+    let rate = walk(source, None, stop, |frames: &[f32], channels, _, _| {
         count += (frames.len() / channels) as u64;
         !stop.load(Ordering::Relaxed)
     })?;
@@ -709,10 +711,11 @@ struct Seek {
 /// Decodes a recording (the sound of a video too), from its start, or sought (see `Seek`), handing each decoded stretch
 /// to `each` (its samples interleaved, its channels' count, its rate, and its first frame's place in the recording,
 /// counted at that rate from its first packet, as a walk from the start counts them and its length is measured), until
-/// it answers false. Answers the sample rate.
+/// it answers false, or `stop` is set (an error, then). Answers the sample rate.
 fn walk(
     source: Box<dyn symphonia::core::io::MediaSource>,
     seek: Option<Seek>,
+    stop: &AtomicBool,
     mut each: impl FnMut(&[f32], usize, u32, u64) -> bool,
 ) -> Result<u32, Walked> {
     use symphonia::core::{
@@ -741,6 +744,9 @@ fn walk(
     let mut origin = None;
     if let Some(seek) = seek {
         while origin.is_none() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(Walked::Failed("given up".into()));
+            }
             match format.next_packet() {
                 Ok(Some(packet)) if packet.track_id == id => origin = Some(packet.pts),
                 Ok(Some(_)) => {}
@@ -757,6 +763,9 @@ fn walk(
     let mut at: u64 = 0;
     let mut placed = seek.is_none();
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Walked::Failed("given up".into()));
+        }
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             // (A recording cut short ends where it is cut.)
@@ -1119,7 +1128,7 @@ mod tests {
         assert_eq!(sought, whole);
         // (It was sought: decoding began a moment before the part, not at the start.)
         let mut began = None;
-        walk(recording(), Some(Seek { to: 19.0, by: 20.0 }), |_, _, _, at| {
+        walk(recording(), Some(Seek { to: 19.0, by: 20.0 }), &AtomicBool::new(false), |_, _, _, at| {
             began.get_or_insert(at);
             false
         })
@@ -1147,7 +1156,7 @@ mod tests {
         assert!(energy(&sought[1152..], &whole[..whole.len() - 1152]) > sound * 0.1);
         // It was sought: decoding began a moment before the part, not at the start.
         let mut began = None;
-        walk(recording(), Some(Seek { to: 19.0, by: 20.0 }), |_, _, _, at| {
+        walk(recording(), Some(Seek { to: 19.0, by: 20.0 }), &AtomicBool::new(false), |_, _, _, at| {
             began.get_or_insert(at);
             false
         })
@@ -1157,14 +1166,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("polybius-seekable-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("talk.mp3"), &bytes).unwrap();
-        assert!(seekable(std::fs::File::open(dir.join("talk.mp3")).unwrap(), 30.0));
+        assert!(seekable(std::fs::File::open(dir.join("talk.mp3")).unwrap(), 30.0, &AtomicBool::new(false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An MP3 (MPEG-1 Layer III, 48 kHz, mono, 32 kbit/s, 96 bytes a frame) of `frames` frames of 1152 samples, made
-    /// here: each granule holds a single spectral line at 1 (Huffman's count1 table B), its place and its loudness
-    /// changing from frame to frame, so that each moment is its own.
+    /// An MP3 (MPEG-1 Layer III, 48 kHz, mono, 32 kbit/s, 96 bytes a frame) of `frames` frames (see `mp3_by`).
     fn mp3(frames: usize) -> Vec<u8> {
+        mp3_by(frames, |_| 1, false)
+    }
+
+    /// An MP3 (MPEG-1 Layer III, 48 kHz, mono) of `frames` frames of 1152 samples, made here, each frame `k` at the bit
+    /// rate `rate(k)` says (its index: 1, 32 kbit/s, to 14, 320 kbit/s), as an encoder's variable bit rate makes them;
+    /// and, if `reservoir`, each frame's main data after the first begun in the frame before it (its bit reservoir: a
+    /// frame landed on by a seek cannot be decoded alone). Each granule holds a single spectral line at 1 (Huffman's
+    /// count1 table B), its place and its loudness changing from frame to frame, so that each moment is its own.
+    fn mp3_by(frames: usize, rate: impl Fn(usize) -> u32, reservoir: bool) -> Vec<u8> {
         #[derive(Default)]
         struct Bits(Vec<u8>, usize);
         impl Bits {
@@ -1180,36 +1196,152 @@ mod tests {
                 }
             }
         }
-        let mut out = Vec::new();
-        for k in 0..frames {
-            let mut bits = Bits::default();
-            bits.put(0xFFFB_14C0, 32);
-            // (The side information: the main data from here, no private bits, no scale factors shared.)
-            bits.put(0, 9 + 5 + 4);
+        const KBITS: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        // (Each frame's main data room, after its header and side information (21 bytes), and where it starts in all
+        // of them laid end to end, where a frame's main data may begin before its own.)
+        let rooms: Vec<usize> = (0..frames).map(|k| 3 * KBITS[rate(k) as usize] - 21).collect();
+        let starts: Vec<usize> = rooms.iter().scan(0, |at, room| Some(std::mem::replace(at, *at + room))).collect();
+        let mut main = vec![0_u8; rooms.iter().sum()];
+        let mut sides = Vec::new();
+        for (k, start) in starts.iter().enumerate() {
+            let back = if reservoir && k > 0 { 8 } else { 0 };
+            let mut side = Bits::default();
+            side.put(0xFFFB_04C0 | (rate(k) << 12), 32);
+            // (The side information: where the main data begins, no private bits, no scale factors shared.)
+            side.put(u32::try_from(back).unwrap(), 9);
+            side.put(0, 5 + 4);
             let quad = u32::try_from(k % 8).unwrap();
             let gain = 150 + u32::try_from(k / 21).unwrap();
             let length = 4 * (quad + 1) + 1;
+            let mut data = Bits::default();
             for _ in 0..2 {
                 // (Its main data's length, no big values, the gain, no scale factors, a long block, count1 table B.)
-                bits.put(length, 12);
-                bits.put(0, 9);
-                bits.put(gain, 8);
-                bits.put(0, 4 + 1 + 15 + 4 + 3 + 1 + 1);
-                bits.put(1, 1);
-            }
-            for _ in 0..2 {
+                side.put(length, 12);
+                side.put(0, 9);
+                side.put(gain, 8);
+                side.put(0, 4 + 1 + 15 + 4 + 3 + 1 + 1);
+                side.put(1, 1);
                 // (Quads of nothing, then one whose first line is 1, positive.)
                 for _ in 0..quad {
-                    bits.put(15, 4);
+                    data.put(15, 4);
                 }
-                bits.put(15 - 8, 4);
-                bits.put(0, 1);
+                data.put(15 - 8, 4);
+                data.put(0, 1);
             }
-            let mut frame = bits.0;
-            frame.resize(96, 0);
-            out.extend(frame);
+            let at = start - back;
+            main[at..at + data.0.len()].copy_from_slice(&data.0);
+            sides.push(side.0);
+        }
+        let mut out = Vec::new();
+        for (k, side) in sides.into_iter().enumerate() {
+            out.extend(side);
+            out.extend(&main[starts[k]..starts[k] + rooms[k]]);
         }
         out
+    }
+
+    /// An Ogg Opus recording (mono, with the usual 312 samples of pre-skip) of `packets` packets of 20 ms, made here:
+    /// each a CELT frame of bytes drawn at random (any bytes are a frame its decoder reads), so that each moment is its
+    /// own; half a second a page.
+    fn ogg_opus(packets: usize) -> Vec<u8> {
+        let mut head = b"OpusHead".to_vec();
+        head.extend([1, 1]);
+        head.extend(312_u16.to_le_bytes());
+        head.extend(48_000_u32.to_le_bytes());
+        head.extend([0, 0, 0]);
+        let mut tags = b"OpusTags".to_vec();
+        tags.extend(4_u32.to_le_bytes());
+        tags.extend(b"test");
+        tags.extend(0_u32.to_le_bytes());
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut byte = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[3]
+        };
+        // (Configuration 31, CELT alone at 48 kHz, 20 ms; mono; one frame.)
+        let audio: Vec<Vec<u8>> = (0..packets).map(|_| std::iter::once(0xF8).chain((0..80).map(|_| byte())).collect()).collect();
+        let mut pages = vec![(vec![head], 0), (vec![tags], 0)];
+        for (i, page) in audio.chunks(25).enumerate() {
+            pages.push((page.to_vec(), u64::try_from((i * 25 + page.len()) * 960).unwrap()));
+        }
+        ogg(&pages)
+    }
+
+    /// An Ogg stream of `pages`, each its packets and its granule position.
+    fn ogg(pages: &[(Vec<Vec<u8>>, u64)]) -> Vec<u8> {
+        let crc = |data: &[u8]| {
+            let mut crc = 0_u32;
+            for byte in data {
+                crc ^= u32::from(*byte) << 24;
+                for _ in 0..8 {
+                    crc = if crc & 0x8000_0000 == 0 { crc << 1 } else { crc << 1 ^ 0x04C1_1DB7 };
+                }
+            }
+            crc
+        };
+        let mut out = Vec::new();
+        for (i, (packets, granule)) in pages.iter().enumerate() {
+            let mut lacing = Vec::new();
+            for packet in packets {
+                lacing.extend(std::iter::repeat_n(255_u8, packet.len() / 255));
+                lacing.push(u8::try_from(packet.len() % 255).unwrap());
+            }
+            let kind = match i {
+                0 => 2,
+                _ if i + 1 == pages.len() => 4,
+                _ => 0,
+            };
+            let mut page = b"OggS".to_vec();
+            page.extend([0, kind]);
+            page.extend(granule.to_le_bytes());
+            page.extend(1_u32.to_le_bytes());
+            page.extend(u32::try_from(i).unwrap().to_le_bytes());
+            page.extend([0; 4]);
+            page.push(u8::try_from(lacing.len()).unwrap());
+            page.extend(lacing);
+            page.extend(packets.concat());
+            let sum = crc(&page);
+            page[22..26].copy_from_slice(&sum.to_le_bytes());
+            out.extend(page);
+        }
+        out
+    }
+
+    /// Whether the part of `bytes` (a recording at `rate` Hz, of frames of `frame` samples) from 20 to 22 seconds was
+    /// sought in (else it cannot be, and is decoded from its start): sought, it is the same as decoded from its start,
+    /// within what the decoder started again a moment before may change, and far from it a frame off.
+    fn sought_as_decoded(bytes: &[u8], rate: u32, frame: usize) -> bool {
+        let recording = || Box::new(std::io::Cursor::new(bytes.to_vec()));
+        let (whole, _) = decode_part(recording(), 20.0, Some(22.0), false).unwrap();
+        assert_eq!(whole.len(), 2 * rate as usize);
+        let sought = match decode_part(recording(), 20.0, Some(22.0), true) {
+            Ok((sought, _)) => sought,
+            Err(Walked::Unseekable) => return false,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(sought.len(), whole.len());
+        let energy = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+        let sound = energy(&whole, &vec![0.0; whole.len()]);
+        assert!(sound > 0.0);
+        assert!(energy(&sought, &whole) < sound * 1e-4, "{} against {sound}", energy(&sought, &whole));
+        let off = energy(&sought[frame..], &whole[..whole.len() - frame]);
+        assert!(off > sound * 0.1, "{off} against {sound}");
+        true
+    }
+
+    #[test]
+    fn a_part_far_into_an_mp3_of_variable_bit_rate_with_a_bit_reservoir_is_sought_or_decoded_as_from_its_start() {
+        // Thirty seconds of MP3, its frames of five bit rates in turn, each frame's main data begun in the one before.
+        let bytes = mp3_by(30 * 48_000 / 1152 + 1, |k| 1 + u32::try_from(k * 7 % 5).unwrap(), true);
+        assert!(sought_as_decoded(&bytes, 48_000, 1152));
+    }
+
+    #[test]
+    fn a_part_far_into_an_ogg_opus_recording_is_sought_or_decoded_as_from_its_start() {
+        // Thirty seconds of Opus in Ogg.
+        assert!(sought_as_decoded(&ogg_opus(1500), 48_000, 960));
     }
 
     #[test]
