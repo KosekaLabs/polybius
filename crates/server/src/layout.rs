@@ -3,9 +3,12 @@
 //! its web client). Nothing else in the server joins a name onto a folder of its own to find one of these: it asks the
 //! layout, so a change of layout changes them all in one place.
 //!
-//! The program is in its own folder, `~/.polybius/` (`bin/`, `web/`, `env`, `keys/`, `logs/`, `build/`, `run/`,
-//! `terminals/`: see `program`), and the data in another, `~/polybius/`, each workspace in `workspaces/<workspace>/`
-//! there: its `workspace.db`, `AGENTS.md`, `instructions-history/`, `files/`, `avatars/`, each agent's folder in
+//! The program and the installation's own things are in the roots its mark gives (see `program`): installed, the program
+//! in `/opt/polybius` (`bin/`, `web/`, `build-slot/`, `tools/`), its settings in `/etc/polybius` (`env`), its caches in
+//! `/var/cache/polybius` (`build/`, `models/`, `browser/`), its logs in `/var/log/polybius`, its sockets in
+//! `/run/polybius`, and its keys, terminals and update record in the data folder; a program folder whose mark says
+//! nothing more (`~/.polybius`) keeps all of those in itself. The data is in the data folder (`/var/lib/polybius`, or
+//! `~/polybius`), each workspace in `workspaces/<workspace>/` there: its `workspace.db`, `AGENTS.md`, `instructions-history/`, `files/`, `avatars/`, each agent's folder in
 //! `agents/<agent>/` (`home/`, `session/`, `inbox/session/`, `outgoing/`, `claude-settings.json`) and each channel's in
 //! `channels/<folder>/` (`repository.git`, `data/`, `copies/<agent>`, its resident sessions' own
 //! `copies/<agent>@<channel>-<thread>`, their build cache `copies/<agent>@cache`). The data folder's `layout.json` says
@@ -29,14 +32,19 @@ use sha2::{Digest, Sha256};
 
 use crate::jobs::Place;
 
+pub use program::Roots;
+
 /// The data folder, unless `POLYBIUS_DATA` says otherwise (and Polybius is not installed: see `program::default_data`).
 pub const DEFAULT_DATA: &str = "data";
 /// The web client's build (`trunk build` in `crates/web`), unless `POLYBIUS_WEB` says otherwise.
 const DEFAULT_WEB: &str = "crates/web/dist";
 /// The file in a data folder that says what it holds (see `Recorded`).
 pub const RECORD: &str = "layout.json";
-/// The version `RECORD` gives the layout.
-const VERSION: u32 = 2;
+/// The version `RECORD` gives the layout of a program folder that keeps everything in itself (read by every version).
+const VERSION_SINGLE: u32 = 2;
+/// The version `RECORD` gives the layout of an installation with six roots (which a version before them never reads as
+/// its own: it would look for the keys in the program's folder).
+const VERSION_INSTALLED: u32 = 3;
 /// The workspace's folder name in a test's layout and the self-test's (`Layout::within`).
 const TEST_WORKSPACE: &str = "main";
 /// The characters a folder's identifier is made of.
@@ -49,12 +57,12 @@ const DEFAULT_AGENT: &str = "claude";
 /// The server's binary, as it was started.
 static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Where a workspace and the program that serves it are on disk: the program in `home`, the data in `data`, the
-/// workspace in `root`.
+/// Where a workspace and the program that serves it are on disk: the program and the installation's own things in
+/// `roots`, the data in `data`, the workspace in `root`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// The program's folder (`~/.polybius`).
-    home: PathBuf,
+    /// The installation's roots (`/opt/polybius` and the others, or all in `~/.polybius`).
+    roots: Roots,
     /// The data folder (`~/polybius`).
     data: PathBuf,
     /// The workspace's folder, `workspaces/<workspace>` in the data folder.
@@ -69,17 +77,56 @@ pub struct Layout {
 }
 
 /// What a data folder says of itself (`layout.json` in it), written once its workspace's database is there (so a data
-/// folder that says so and has no database is never given an empty one: see `guard`).
+/// folder that says so and has no database is never given an empty one: see `guard`). It names the program's folder
+/// only: the mark there says where the installation's other roots are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "OnDisk", into = "OnDisk")]
 pub struct Recorded {
-    /// The layout's version (2).
+    /// The layout's version: 2 for a program folder that keeps everything, 3 for an installation's six roots.
     pub version: u32,
     /// The program's folder.
-    pub home: PathBuf,
+    pub program: PathBuf,
     /// The workspace's folder name.
     pub workspace: String,
     /// The first agent's folder name.
     pub agent: String,
+}
+
+/// `Recorded` as the file has it: version 2 names the program's folder `home` (as every version before reads it),
+/// version 3 `program`.
+#[derive(Serialize, Deserialize)]
+struct OnDisk {
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<PathBuf>,
+    workspace: String,
+    agent: String,
+}
+
+impl From<OnDisk> for Recorded {
+    fn from(disk: OnDisk) -> Self {
+        Recorded {
+            version: disk.version,
+            program: disk.program.or(disk.home).unwrap_or_default(),
+            workspace: disk.workspace,
+            agent: disk.agent,
+        }
+    }
+}
+
+impl From<Recorded> for OnDisk {
+    fn from(recorded: Recorded) -> Self {
+        let installed = recorded.version >= VERSION_INSTALLED;
+        OnDisk {
+            version: recorded.version,
+            home: (!installed).then(|| recorded.program.clone()),
+            program: installed.then_some(recorded.program),
+            workspace: recorded.workspace,
+            agent: recorded.agent,
+        }
+    }
 }
 
 /// A new workspace's folder name: twelve lowercase letters and digits drawn at random, kept in the accounts (its row's
@@ -147,12 +194,23 @@ fn absolute(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl Layout {
-    /// The layout with the program in `home`, the data in `data`, the workspace in its folder `workspace` there, and
-    /// the first agent's folder named `agent`.
+    /// The layout with the program and everything of the installation's own in the one folder `home`, the data in
+    /// `data`, the workspace in its folder `workspace` there, and the first agent's folder named `agent`.
     pub fn new(home: impl Into<PathBuf>, data: impl Into<PathBuf>, workspace: &str, agent: &str) -> Self {
+        Self::with_roots(Roots::single(home), data, workspace, agent)
+    }
+
+    /// The layout with the installation's things in `roots`, the data in `data`, the workspace in its folder
+    /// `workspace` there, and the first agent's folder named `agent`.
+    pub fn with_roots(roots: Roots, data: impl Into<PathBuf>, workspace: &str, agent: &str) -> Self {
         let data = data.into();
         let root = data.join("workspaces").join(workspace);
-        Self { home: home.into(), data, root, workspace: workspace.to_owned(), agent: agent.to_owned(), other: None }
+        Self { roots, data, root, workspace: workspace.to_owned(), agent: agent.to_owned(), other: None }
+    }
+
+    /// The same installation, for another workspace (its folder `workspace`, its first agent `agent`).
+    pub fn sibling(&self, workspace: &str, agent: &str) -> Self {
+        Self::with_roots(self.roots.clone(), &self.data, workspace, agent)
     }
 
     /// The layout of a workspace kept whole in the one folder `data`, as a development checkout's is (and a test's):
@@ -163,9 +221,10 @@ impl Layout {
         Self::new(data.join(program::FOLDER), data, TEST_WORKSPACE, DEFAULT_AGENT)
     }
 
-    /// The layout as a data folder's `layout.json` records it.
+    /// The layout as a data folder's `layout.json` records it: the installation's roots as the mark in the program's
+    /// folder it names says.
     pub fn from_record(data: impl Into<PathBuf>, recorded: &Recorded) -> Self {
-        Self::new(&recorded.home, data, &recorded.workspace, &recorded.agent)
+        Self::with_roots(Roots::at(&recorded.program), data, &recorded.workspace, &recorded.agent)
     }
 
     /// The layout of the workspace in the folder given, else in `POLYBIUS_DATA`, else in the default data folder
@@ -182,18 +241,18 @@ impl Layout {
     /// - anything else (a new workspace): a new folder for the workspace (`random_folder`), and the agent named as a new
     ///   one is (`POLYBIUS_AGENT_USERNAME`).
     ///
-    /// In the last two, the program's folder is the one given (`program::home_given`), else `.polybius` in the data
-    /// folder (a development checkout).
+    /// In the last two, the installation's roots are those given (`program::roots_given`), else all in `.polybius` in
+    /// the data folder (a development checkout).
     pub fn found_in(data: impl Into<PathBuf>) -> Self {
-        Self::found_with(data.into(), program::home_given())
+        Self::found_with(data.into(), program::roots_given())
     }
 
-    /// `found_in`, with the program's folder given (if any).
-    pub fn found_with(data: PathBuf, home: Option<PathBuf>) -> Self {
+    /// `found_in`, with the installation's roots given (if any).
+    pub fn found_with(data: PathBuf, roots: Option<Roots>) -> Self {
         if let Some(recorded) = read_record(&data) {
             return Self::from_record(data, &recorded);
         }
-        let home = home.unwrap_or_else(|| data.join(program::FOLDER));
+        let roots = roots.unwrap_or_else(|| Roots::single(data.join(program::FOLDER)));
         let only = |folder: PathBuf| -> Option<String> {
             let mut names = std::fs::read_dir(folder)
                 .ok()?
@@ -206,16 +265,24 @@ impl Layout {
         };
         if let Some(workspace) = only(data.join("workspaces")) {
             let agent = only(data.join("workspaces").join(&workspace).join("agents")).unwrap_or_else(default_agent);
-            return Self::new(home, data, &workspace, &agent);
+            return Self::with_roots(roots, data, &workspace, &agent);
         }
-        Self::new(home, data, &random_folder(), &default_agent())
+        Self::with_roots(roots, data, &random_folder(), &default_agent())
     }
 
     /// The same layout with its folders made absolute and their links resolved where they are there, so the paths
     /// handed to other programs (the transcription command, the agent's container) work wherever they run.
     pub fn resolved(&self) -> std::io::Result<Self> {
-        Ok(Self::new(absolute(&self.home)?, absolute(&self.data)?, &self.workspace, &self.agent)
-            .for_agent(self.other.as_deref()))
+        let r = &self.roots;
+        let roots = Roots {
+            program: absolute(&r.program)?,
+            config: absolute(&r.config)?,
+            installed: r.installed,
+            cache: absolute(&r.cache)?,
+            logs: absolute(&r.logs)?,
+            run: absolute(&r.run)?,
+        };
+        Ok(Self::with_roots(roots, absolute(&self.data)?, &self.workspace, &self.agent).for_agent(self.other.as_deref()))
     }
 
     /// The data folder, which `--data` names (`~/polybius`).
@@ -223,9 +290,41 @@ impl Layout {
         &self.data
     }
 
-    /// The program's folder (`~/.polybius`).
+    /// The program's folder (`/opt/polybius`, or `~/.polybius`).
     pub fn home(&self) -> &Path {
-        &self.home
+        &self.roots.program
+    }
+
+    /// The installation's roots.
+    pub fn roots(&self) -> &Roots {
+        &self.roots
+    }
+
+    /// The settings' folder (`/etc/polybius`, or the program's folder).
+    pub fn config(&self) -> &Path {
+        &self.roots.config
+    }
+
+    /// Where the installation keeps its own state (its keys, terminals and update record): the data folder, installed
+    /// with six roots; the program's folder otherwise.
+    fn state(&self) -> &Path {
+        if self.roots.installed { &self.data } else { &self.roots.program }
+    }
+
+    /// The caches' folder (`/var/cache/polybius`, or the program's folder).
+    pub fn cache(&self) -> &Path {
+        &self.roots.cache
+    }
+
+    /// The sockets' folder (`/run/polybius`, or the program's `run/`).
+    pub fn run(&self) -> &Path {
+        &self.roots.run
+    }
+
+    /// The installation's roots besides the data folder, the program's first: each a folder of Polybius's own.
+    fn own_roots(&self) -> [&Path; 5] {
+        let r = &self.roots;
+        [&r.program, &r.config, &r.cache, &r.logs, &r.run]
     }
 
     /// The workspace's folder name, in the data folder's `workspaces/`.
@@ -240,7 +339,12 @@ impl Layout {
 
     /// What the data folder's `layout.json` says of the layout.
     pub fn record(&self) -> Recorded {
-        Recorded { version: VERSION, home: self.home.clone(), workspace: self.workspace.clone(), agent: self.agent.clone() }
+        Recorded {
+            version: if self.roots.installed { VERSION_INSTALLED } else { VERSION_SINGLE },
+            program: self.roots.program.clone(),
+            workspace: self.workspace.clone(),
+            agent: self.agent.clone(),
+        }
     }
 
     /// The workspace's root: the folder that holds it all (`workspaces/<workspace>` in the data folder). Every folder
@@ -251,25 +355,30 @@ impl Layout {
     }
 
     /// The folder of Polybius's own that holds `path`, to make its folders real from (see `work::real_folders`): the
-    /// workspace's root, else the program's folder, else the data folder.
+    /// workspace's root, else the outermost of the installation's roots that holds it (the program's, the settings',
+    /// the caches', the logs', the sockets'), else the data folder.
     pub fn base_of(&self, path: &Path) -> &Path {
         if path.starts_with(&self.root) {
-            &self.root
-        } else if path.starts_with(&self.home) {
-            &self.home
-        } else {
-            &self.data
+            return &self.root;
         }
+        let holding = self.own_roots().into_iter().filter(|own| path.starts_with(own));
+        holding.min_by_key(|own| own.components().count()).unwrap_or(&self.data)
     }
 
-    /// The folders that must be there before the workspace opens: the data folder, the workspace's and the program's,
-    /// with the program's `run`, `logs` and `keys` (the program's folder and the keys' only its user may open).
+    /// The folders that must be there before the workspace opens: the data folder, the workspace's, the program's (only
+    /// its user may open it when it keeps everything), the sockets' (its user's alone), the logs' and the keys' (its
+    /// user's alone). The settings' folder is never made: installed, it is root's.
     pub fn establish(&self) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let (home, data, root) = (&self.home, &self.data, &self.root);
-        for (folder, private) in
-            [(data, false), (root, false), (home, true), (&home.join("run"), true), (&home.join("logs"), false)]
-        {
+        let (data, root) = (&self.data, &self.root);
+        let single = !self.roots.installed;
+        for (folder, private) in [
+            (data, false),
+            (root, false),
+            (&self.roots.program, single),
+            (&self.roots.run, true),
+            (&self.roots.logs, false),
+        ] {
             let made = !folder.exists();
             std::fs::create_dir_all(folder)?;
             if made && private {
@@ -285,16 +394,34 @@ impl Layout {
     }
 
     /// Whether the folder `path` is one of Polybius's own, lies in one, or holds one: no import, backup, build or
-    /// folder given to an agent may be there. The data folder and the program's folder (but where it builds its
-    /// updates).
+    /// folder given to an agent may be there. The data folder and each of the installation's roots (but where it builds
+    /// its updates, in the caches).
     pub fn overlaps(&self, path: &Path) -> bool {
-        overlap(path, &self.data) || (overlap(path, &self.home) && !path.starts_with(self.home.join("build")))
+        let build = self.roots.cache.join("build");
+        overlap(path, &self.data) || (self.own_roots().iter().any(|own| overlap(path, own)) && !path.starts_with(build))
     }
 
-    /// The folders no tool of the agent's that reads the server may read (see `server_read`): the data folder and the
-    /// program's folder.
+    /// The folders no tool of the agent's that reads the server may read (see `server_read`): the data folder and each
+    /// of the installation's roots (each once: one inside another is in it).
     pub fn private_folders(&self) -> Vec<PathBuf> {
-        vec![self.data.clone(), self.home.clone()]
+        let mut folders = vec![self.data.clone()];
+        for own in self.own_roots() {
+            if !folders.iter().any(|folder| own.starts_with(folder)) {
+                folders.push(own.to_path_buf());
+            }
+        }
+        folders
+    }
+
+    /// The folders of Polybius's own no container may see, should one lie in a tree of the system it shows (see
+    /// `work::hide_from_containers`): every private one (`private_folders`), but an installation's program folder,
+    /// which holds only its programs and the tools containers are given.
+    pub fn hidden_folders(&self) -> Vec<PathBuf> {
+        let mut folders = self.private_folders();
+        if self.roots.installed {
+            folders.retain(|folder| *folder != self.roots.program);
+        }
+        folders
     }
 
     // The workspace.
@@ -329,15 +456,15 @@ impl Layout {
     }
 
     /// Where the installation keeps the models it runs itself (the speech-to-text model's files, `parakeet-redux/`): in
-    /// the program's folder.
+    /// its caches.
     pub fn models(&self) -> PathBuf {
-        self.home.join("models")
+        self.roots.cache.join("models")
     }
 
     /// Where the installation keeps the headless browser its agents browse with (`engine/`, downloaded on first use)
     /// and its profile while it runs (`profile/`, emptied at each start): beside the models, for all its workspaces.
     pub fn browser(&self) -> PathBuf {
-        self.home.join("browser")
+        self.roots.cache.join("browser")
     }
 
     /// Where the workspace keeps its agents' browser tabs.
@@ -402,9 +529,10 @@ impl Layout {
         self.keys().join("push.key")
     }
 
-    /// The folder of Polybius's own keys (kept in the backups, never shown to an agent): the program's `keys/`.
+    /// The folder of Polybius's own keys (kept in the backups, never shown to an agent): `keys/` in the installation's
+    /// state (the data folder, or the program's folder).
     pub fn keys(&self) -> PathBuf {
-        self.home.join("keys")
+        self.state().join("keys")
     }
 
     /// The keys that sign the commits Polybius brings in, one per person and per agent (see `signing`).
@@ -430,19 +558,19 @@ impl Layout {
         self.channel(channel).map(|own| own.join("mirror.git"))
     }
 
-    /// The server's environment file, which its service reads (kept in the backups).
+    /// The server's environment file, which its service reads (kept in the backups): in the settings' folder.
     pub fn environment(&self) -> PathBuf {
-        self.home.join(program::ENV)
+        self.roots.config.join(program::ENV)
     }
 
     /// The command line's socket, while the server runs.
     pub fn command_socket(&self) -> PathBuf {
-        self.home.join("run").join("polybius.sock")
+        self.roots.run.join("polybius.sock")
     }
 
     /// What an update leaves for the server that comes after it.
     pub fn update_record(&self) -> PathBuf {
-        self.home.join("update.json")
+        self.state().join("update.json")
     }
 
     /// The workspace's log, one Markdown file a day (`2026-11-22.md`, see `logbook`).
@@ -452,7 +580,7 @@ impl Layout {
 
     /// The last update's log.
     pub fn update_log(&self) -> PathBuf {
-        self.home.join("logs").join("update.log")
+        self.roots.logs.join("update.log")
     }
 
     /// Where an update copies the database before it installs, when backups go nowhere.
@@ -462,10 +590,10 @@ impl Layout {
 
     /// Where the admins' terminals are kept while the server is stopped, and those that ended until an admin deletes
     /// them: each its scrollback and what is known of it (they may show secrets, so the folder is the server user's
-    /// alone, and never in a backup). The admins' terminals are the server's, not a workspace's: in the program's
-    /// folder.
+    /// alone, and never in a backup). The admins' terminals are the server's, not a workspace's: in the installation's
+    /// state (the data folder, or the program's folder).
     pub fn terminals(&self) -> PathBuf {
-        self.home.join("terminals")
+        self.state().join("terminals")
     }
 
     // The agent.
@@ -662,12 +790,12 @@ impl Layout {
 
     /// The build slot's programs, outside the agent's folder (read only in the containers).
     pub fn build_slot(&self) -> PathBuf {
-        self.home.join("build-slot")
+        self.roots.program.join("build-slot")
     }
 
     /// The build slot's lock, outside the agent's folder (read only in the containers: a lock needs no more).
     pub fn build_lock(&self) -> PathBuf {
-        self.home.join("run").join("build.lock")
+        self.roots.run.join("build.lock")
     }
 
     /// The agent's session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace
@@ -680,13 +808,13 @@ impl Layout {
 
     /// The server's private folder of the sockets each piece of work asks it through (approvals, workspace tools).
     pub fn request_sockets(&self) -> PathBuf {
-        self.home.join("run").join("agent")
+        self.roots.run.join("agent")
     }
 
     /// The server's private folder of the sockets of the keepers that hold the agents' jobs (see `agent_jobs`): apart
     /// from the sessions' (`request_sockets`), whose keepers a start sweeps.
     pub fn job_sockets(&self) -> PathBuf {
-        self.home.join("run").join("jobs")
+        self.roots.run.join("jobs")
     }
 
     // The program.
@@ -712,17 +840,17 @@ impl Layout {
         {
             return PathBuf::from(given);
         }
-        let web = self.home.join("web");
+        let web = self.roots.program.join("web");
         if web.is_dir() { web } else { PathBuf::from(DEFAULT_WEB) }
     }
 
-    /// Where Polybius builds its updates: `POLYBIUS_BUILD`, else `build/` in the program's folder; when the program's
-    /// folder is in the data folder (a development checkout), `POLYBIUS_BUILD`, else `polybius-build` in the home
-    /// folder (for the tests, a folder of their own, which never touches the server's). None if there is no home folder.
+    /// Where Polybius builds its updates: `POLYBIUS_BUILD`, else `build/` in the caches; when the program's folder is
+    /// in the data folder (a development checkout), `POLYBIUS_BUILD`, else `polybius-build` in the home folder (for the
+    /// tests, a folder of their own, which never touches the server's). None if there is no home folder.
     pub fn build(&self) -> Option<PathBuf> {
-        if !cfg!(test) && !self.home.starts_with(&self.data) {
+        if !cfg!(test) && !self.roots.program.starts_with(&self.data) {
             let given = std::env::var_os("POLYBIUS_BUILD").filter(|b| !b.is_empty()).map(PathBuf::from);
-            std::path::absolute(given.unwrap_or_else(|| self.home.join("build"))).ok()
+            std::path::absolute(given.unwrap_or_else(|| self.roots.cache.join("build"))).ok()
         } else {
             build_folder()
         }
@@ -738,7 +866,8 @@ pub fn place_name(place: Place) -> String {
 pub fn read_record(data: &Path) -> Option<Recorded> {
     let bytes = std::fs::read(data.join(RECORD)).ok()?;
     let recorded: Recorded = serde_json::from_slice(&bytes).ok()?;
-    (recorded.version == VERSION).then_some(recorded)
+    let known = [VERSION_SINGLE, VERSION_INSTALLED].contains(&recorded.version) && !recorded.program.as_os_str().is_empty();
+    known.then_some(recorded)
 }
 
 /// Writes a data folder's `layout.json` (a temporary file beside it first, then renamed over it).
@@ -750,11 +879,19 @@ pub fn write_record(data: &Path, recorded: &Recorded) -> std::io::Result<()> {
 
 /// The layout in words, for `polybius layout`: where the workspace's data and the program are.
 pub fn described(layout: &Layout) -> String {
+    let data = format!("The workspace's data is in {} (the workspace in {}).", layout.data().display(), layout.root().display());
+    let r = layout.roots();
+    if !r.installed {
+        return format!("{data}\nIts program, keys, settings and logs are in {}.", layout.home().display());
+    }
     format!(
-        "The workspace's data is in {} (the workspace in {}).\nIts program, keys, settings and logs are in {}.",
-        layout.data().display(),
-        layout.root().display(),
-        layout.home().display()
+        "{data}\nIts keys and terminals are in the data folder too.\nIts program is in {}, its settings in {}, its caches \
+         in {}, its logs in {}, its sockets in {}.",
+        r.program.display(),
+        r.config.display(),
+        r.cache.display(),
+        r.logs.display(),
+        r.run.display()
     )
 }
 
@@ -905,6 +1042,8 @@ pub(crate) mod tests {
         assert!(layout.overlaps(&h("build-2")));
         assert!(!layout.overlaps(Path::new("/home/ada/polybius-2")) && !layout.overlaps(Path::new("/home/ada/other")));
         assert_eq!(layout.private_folders(), vec![data.clone(), home.clone()]);
+        assert_eq!(layout.hidden_folders(), vec![data.clone(), home.clone()]);
+        assert_eq!(layout.base_of(&h("logs/update.log")), home.as_path());
         assert_eq!(layout.home(), home.as_path());
         assert_eq!(layout.data(), data.as_path());
         assert_eq!((layout.workspace(), layout.first_agent()), ("atlas", "claude"));
@@ -1002,7 +1141,7 @@ pub(crate) mod tests {
     fn a_data_folder_says_what_it_holds() {
         let root = std::env::temp_dir().join(format!("polybius-layout-found-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let home = Some(root.join("home"));
+        let home = Some(Roots::single(root.join("home")));
         // A new data folder: its program in the folder given, its workspace and agent named as new ones are.
         let new = root.join("new");
         let found = Layout::found_with(new.clone(), home.clone());
@@ -1025,6 +1164,116 @@ pub(crate) mod tests {
         assert_eq!(Layout::found_with(restored.clone(), home), Layout::new(root.join("home"), &restored, "atlas", "ada"));
         // No program's folder given: `.polybius` in the data folder.
         assert_eq!(Layout::found_with(new.clone(), None).home(), new.join(".polybius").as_path());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An installation's six roots under a prefix (`/tmp/pfx/opt/polybius` and the others), as its mark gives them.
+    fn installed(prefix: &Path) -> program::Install {
+        program::Install {
+            program: prefix.join("opt/polybius"),
+            config: prefix.join("etc/polybius"),
+            data: prefix.join("var/lib/polybius"),
+            cache: prefix.join("var/cache/polybius"),
+            logs: prefix.join("var/log/polybius"),
+            run: prefix.join("run/polybius"),
+            user: Some("polybius".into()),
+        }
+    }
+
+    #[test]
+    fn an_installation_keeps_each_thing_in_its_root() {
+        let prefix = PathBuf::from("/tmp/pfx");
+        let install = installed(&prefix);
+        let layout = Layout::with_roots(Roots::of(&install), &install.data, "atlas", "claude");
+        let (p, data) = (|n: &str| install.program.join(n), install.data.clone());
+        for (path, expected) in [
+            (layout.environment(), install.config.join("env")),
+            (layout.keys(), data.join("keys")),
+            (layout.push_key(), data.join("keys/push.key")),
+            (layout.secrets_key(), data.join("keys/secrets.key")),
+            (layout.terminals(), data.join("terminals")),
+            (layout.update_record(), data.join("update.json")),
+            (layout.models(), install.cache.join("models")),
+            (layout.browser(), install.cache.join("browser")),
+            (layout.update_log(), install.logs.join("update.log")),
+            (layout.command_socket(), install.run.join("polybius.sock")),
+            (layout.request_sockets(), install.run.join("agent")),
+            (layout.job_sockets(), install.run.join("jobs")),
+            (layout.build_lock(), install.run.join("build.lock")),
+            (layout.build_slot(), p("build-slot")),
+            (layout.database(), data.join("workspaces/atlas/workspace.db")),
+        ] {
+            assert_eq!(path, expected);
+        }
+        assert_eq!(layout.home(), install.program.as_path());
+        // Every root is Polybius's own (but where it builds its updates), and private; containers never see one but the
+        // program's, which holds only programs.
+        for own in [&install.config, &install.cache, &install.logs, &install.run, &install.program, &data] {
+            assert!(layout.overlaps(own) && layout.overlaps(&own.join("x")), "{}", own.display());
+        }
+        assert!(layout.overlaps(&prefix.join("etc")), "holds the settings");
+        assert!(!layout.overlaps(&install.cache.join("build")) && !layout.overlaps(&prefix.join("etc/other")));
+        let private = vec![data.clone(), install.program.clone(), install.config.clone(), install.cache.clone()];
+        let private = [private, vec![install.logs.clone(), install.run.clone()]].concat();
+        assert_eq!(layout.private_folders(), private);
+        assert!(!layout.hidden_folders().contains(&install.program) && layout.hidden_folders().contains(&install.config));
+        assert_eq!(layout.base_of(&install.config.join("env")), install.config.as_path());
+        assert_eq!(layout.base_of(&data.join("keys/push.key")), data.as_path());
+        // Its record says version 3, naming the program's folder only; version 2's names it `home`, as before.
+        let record = layout.record();
+        assert_eq!((record.version, record.program.as_path()), (3, install.program.as_path()));
+        let written = serde_json::to_value(&record).unwrap();
+        assert_eq!(written["program"], serde_json::json!(install.program));
+        assert!(written.get("home").is_none());
+        let single = Layout::new("/home/ada/.polybius", "/home/ada/polybius", "atlas", "claude").record();
+        let written = serde_json::to_value(&single).unwrap();
+        assert_eq!((written["version"].as_u64(), written["home"].as_str()), (Some(2), Some("/home/ada/.polybius")));
+        assert!(written.get("program").is_none());
+    }
+
+    #[test]
+    fn each_kind_of_installation_is_found_from_its_record() {
+        let root = std::env::temp_dir().join(format!("polybius-layout-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Development: no mark, no record: everything in the data folder's `.polybius`.
+        let dev = root.join("data");
+        let found = Layout::found_with(dev.clone(), None);
+        assert_eq!(found.roots(), &Roots::single(dev.join(".polybius")));
+        assert_eq!(found.command_socket(), dev.join(".polybius/run/polybius.sock"));
+        // Today's program folder, its mark empty, its record version 2: as it always was.
+        let (home, data) = (root.join("user/.polybius"), root.join("user/polybius"));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(home.join(program::MARK), b"").unwrap();
+        std::fs::write(
+            data.join(RECORD),
+            serde_json::to_vec(&serde_json::json!({"version": 2, "home": home, "workspace": "atlas", "agent": "claude"}))
+                .unwrap(),
+        )
+        .unwrap();
+        let today = Layout::found_with(data.clone(), None);
+        assert_eq!(today, Layout::new(&home, &data, "atlas", "claude"));
+        assert_eq!((today.environment(), today.keys()), (home.join("env"), home.join("keys")));
+        assert_eq!((today.update_log(), today.models()), (home.join("logs/update.log"), home.join("models")));
+        assert_eq!(read_record(&data).unwrap().version, 2);
+        // An installation under a prefix: the JSON mark gives its roots, its record (version 3) its program's folder.
+        let install = installed(&root.join("pfx"));
+        std::fs::create_dir_all(&install.program).unwrap();
+        std::fs::create_dir_all(&install.data).unwrap();
+        program::write_mark(&install).unwrap();
+        let layout = Layout::with_roots(Roots::of(&install), &install.data, "atlas", "claude");
+        write_record(&install.data, &layout.record()).unwrap();
+        let found = Layout::found_with(install.data.clone(), None);
+        assert_eq!(found, layout);
+        assert_eq!(found.environment(), install.config.join("env"));
+        // Not recorded yet: the roots given.
+        let fresh = root.join("fresh");
+        assert_eq!(Layout::found_with(fresh, Some(Roots::of(&install))).roots(), &Roots::of(&install));
+        // A record of an unknown version, or naming no program, is not read.
+        std::fs::write(data.join(RECORD), br#"{"version": 4, "program": "/x", "workspace": "a", "agent": "b"}"#).unwrap();
+        assert!(read_record(&data).is_none());
+        std::fs::write(data.join(RECORD), br#"{"version": 2, "workspace": "a", "agent": "b"}"#).unwrap();
+        assert!(read_record(&data).is_none());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
