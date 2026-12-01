@@ -904,6 +904,15 @@ impl Db {
         Ok(db)
     }
 
+    /// Opens the database file at `path` as it is, its migrations left alone: to read what a workspace not served (an
+    /// archived one, one that failed to open) keeps, never to write.
+    pub async fn open_as_is(path: &str) -> Result<Self> {
+        let db = turso::Builder::new_local(path).build().await.context(format!("Could not open the database {path}."))?;
+        let conn = db.connect().context("Could not connect to the database.")?;
+        conn.busy_timeout(Duration::from_secs(5)).context("Could not set the database's busy timeout.")?;
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), migrations: &[] })
+    }
+
     /// A workspace's database as it was before migration `version` (a test's older workspace).
     #[cfg(test)]
     pub async fn open_before(path: &str, version: usize) -> Result<Self> {
