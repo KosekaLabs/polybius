@@ -1043,15 +1043,17 @@ pub fn left_aside(data: &Path) -> bool {
 }
 
 /// A rollback stopped in the middle in the data folder `data`, left as it stands by a person's decision (`polybius
-/// recover --as-is`). Taken to its end and written in since (a version from before journals, brought back, served on
-/// it), its journal goes as every start that knows journals would let it go, the data as it is and its folder noted for
-/// `tidy` (see `Journal::stale`). Else only when neither program it names can end it (something stands where no
-/// rollback leaves it, see `Journal::stands`, or a step's copy is gone and something was written in since; else the
-/// answer says so, and nothing changes): what it set aside goes back where nothing stands now (a database moved aside
-/// is never made anew empty), but for the folders made since, which stay aside whole (the databases in place may give
-/// their ids out again); then its journal and the copies beside the data go (the update's backup holds them). What it
-/// set aside stays in its folder (never tidied: it no longer says what it holds), as does the backup it set aside.
-/// Answers what was done, with what is missing or aside path by path, or why nothing was.
+/// recover --as-is`). Taken to its end, and written in since or its parts no longer where it left them (a version from
+/// before journals, brought back, served on it, made a database's log anew and tidied the rollback's folder), its
+/// journal goes as the start of a version it does not name lets it go, the data as it is (nothing it set aside comes
+/// back) and its folder noted for `tidy` (see `Journal::stale`); judged first, whatever its steps' places say. Else only
+/// when neither program it names can end it (something stands where no rollback leaves it, see `Journal::stands`, or a
+/// step's copy is gone and something was written in since; else the answer says so, and nothing changes): what it set
+/// aside goes back where nothing stands now (a database moved aside is never made anew empty), but for the folders made
+/// since, which stay aside whole (the databases in place may give their ids out again); then its journal and the copies
+/// beside the data go (the update's backup holds them). What it set aside stays in its folder (never tidied: it no
+/// longer says what it holds), as does the backup it set aside. Answers what was done, with what is missing or aside
+/// path by path, or why nothing was.
 pub fn keep_as_is(data: &Path) -> Result<String, String> {
     let journal = match Journal::read(data) {
         Ok(Some(journal)) => Some(journal),
@@ -1061,14 +1063,24 @@ pub fn keep_as_is(data: &Path) -> Result<String, String> {
     };
     let mut back = Vec::new();
     if let Some(journal) = &journal {
-        if let Ok(standing) = journal.standing(data) {
+        let written = journal.written_since(data);
+        let standing = journal.standing(data);
+        // (Taken to its end, and written in since or its parts no longer as it left them (a version from before
+        // journals, brought back, ran on it: its `tidy` prunes the rollback's folder, a database's log is made anew where
+        // one was set aside): the start of a version it does not name lets it go, the data as it is, and nothing set
+        // aside comes back, as it was meant to stay aside. Judged before and apart from where the steps stand, which
+        // such a version leaves as no rollback does.)
+        if journal.fully_forward(data) && (!written.is_empty() || standing.is_err()) {
+            let why = if written.is_empty() {
+                "the rollback put everything in place, and its folder changed since: a version ran on it"
+            } else {
+                "the rollback put everything in place, and a version ran on it since"
+            };
+            return journal.stale(data, why);
+        }
+        if let Ok(standing) = standing {
             let finishes = !standing.contains(&Stands::Lost);
-            let undoes = journal.written_since(data).is_empty();
-            // (Taken to its end and written in since: every start that knows journals lets it go, the data as it is; a
-            // version from before journals, in place, ran on it and never will.)
-            if !undoes && journal.fully_forward(data) {
-                return journal.stale(data, "the rollback put everything in place, and a version ran on it since");
-            }
+            let undoes = written.is_empty();
             if finishes || undoes {
                 let by = match (finishes, undoes) {
                     (true, true) => "the version it brings back finishes it, and the one it began from undoes it",
@@ -2130,6 +2142,47 @@ pub(crate) mod tests {
         assert!(said.contains("Put back from what it set aside, nothing standing in its place: accounts.db"), "{said}");
         assert!(said.contains("In place, what was there before aside: workspaces/atlas/workspace.db"), "{said}");
         assert_eq!(std::fs::read_to_string(data.join("accounts.db")).unwrap(), "accounts now");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rollback_taken_to_its_end_that_a_version_from_before_journals_served_on_is_let_go_as_it_stands() {
+        let root = std::env::temp_dir().join(format!("polybius-rollback-pre-journal-{}", std::process::id()));
+        // Taken to its end; then the version it brought back, which knows no journal, served: it tidied the rollback's
+        // folder and made the accounts' log anew where the rollback had set one aside. Its steps no longer stand as a
+        // rollback leaves them, and nothing else was written: `--as-is` lets the journal go, the data as it is, and
+        // puts nothing back (the attachment set aside stays gone, its id free to be handed out again).
+        let (data, _, _, plan, set_aside) = fresh(&root);
+        write(&data.join("accounts.db-wal"), "a log of then");
+        let done = put_back(&data, &plan, "pruned", Some(&set_aside)).unwrap();
+        assert_eq!(tidy(&data).len(), 1);
+        assert!(!done.aside.join("accounts.db-wal").exists() && !done.aside.join("workspaces/atlas/files").exists());
+        write(&data.join("accounts.db-wal"), "a log made again");
+        assert!(done.journal.standing(&data).is_err());
+        assert!(done.journal.written_since(&data).is_empty());
+        let said = keep_as_is(&data).unwrap();
+        assert!(said.contains("was out of date") && said.contains("the data stays as it is"), "{said}");
+        assert!(!data.join(JOURNAL).exists() && !data.join(&done.journal.staging).exists());
+        assert_eq!(reads(&data), as_read(THEN));
+        assert_eq!(std::fs::read_to_string(data.join("accounts.db-wal")).unwrap(), "a log made again");
+        // (Its folder noted again for `tidy`: the workspace made since stays in it.)
+        assert!(done.aside.join(ASIDE).is_file() && done.aside.join("workspaces/later/workspace.db").is_file());
+        // Likewise with the folder not tidied, the accounts written in since too: what was set aside stays aside,
+        // never put back where nothing stands now.
+        let (data, _, _, plan, set_aside) = fresh(&root);
+        write(&data.join("accounts.db-wal"), "a log of then");
+        let done = put_back(&data, &plan, "unpruned", Some(&set_aside)).unwrap();
+        write(&data.join("accounts.db-wal"), "a log made again");
+        write(&data.join("accounts.db"), "accounts written since");
+        assert!(done.journal.standing(&data).is_err());
+        let said = keep_as_is(&data).unwrap();
+        assert!(said.contains("was out of date") && said.contains("the data stays as it is"), "{said}");
+        assert!(!data.join(JOURNAL).exists());
+        assert_eq!(reads(&data), as_read([Some("accounts written since"), Some("db then"), None, None]));
+        assert_eq!(std::fs::read_to_string(done.aside.join("workspaces/atlas/files/3")).unwrap(), "three");
+        assert_eq!(std::fs::read_to_string(done.aside.join("accounts.db-wal")).unwrap(), "a log of then");
+        assert_eq!(tidy(&data).len(), 1);
+        assert!(!done.aside.join("workspaces/atlas/files").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
