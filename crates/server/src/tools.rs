@@ -15,7 +15,9 @@
 //! - Wrangler and Playwright: npm, from its registry, checks each package against its published integrity.
 //!
 //! `polybius tools list|install|update|check` (see `cli`) runs this on the server; the settings (Server → Settings →
-//! Tools) and the daily update use the same.
+//! Tools, the admins') show each tool, turn one off (no container started from then on is given it; one from the
+//! system's packages is hidden there), keep a tool's key (sealed, see `secrets`; only its hint is ever shown again, and
+//! only the key broker uses it, outside the containers), and update them now.
 
 use std::{
     path::{Path, PathBuf},
@@ -734,6 +736,9 @@ pub const OFF: &str = "tools_off";
 pub struct Given {
     pub tool: &'static str,
     pub binds: Vec<(PathBuf, PathBuf)>,
+    /// Programs of the system's a container is not shown (a tool from the system's packages turned off): each
+    /// covered by an empty file.
+    pub masks: Vec<PathBuf>,
     pub path: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
 }
@@ -757,7 +762,7 @@ pub fn given(tool: &Tool, version: &str, at: &Path) -> Given {
         ),
         _ => return Given { tool: tool.name, ..Given::default() },
     };
-    Given { tool: tool.name, binds: vec![(at.to_owned(), inside)], path, env }
+    Given { tool: tool.name, binds: vec![(at.to_owned(), inside)], path, env, masks: Vec::new() }
 }
 
 /// The tools an admin turned off (the setting `OFF`; never one that is always on).
@@ -771,12 +776,26 @@ pub async fn turned_off(accounts: &crate::db::Db) -> Vec<String> {
 /// that version's folder as it is now (an update later never changes what a running container sees).
 pub async fn for_containers(layout: &Layout, accounts: &crate::db::Db) -> Vec<Given> {
     let off = turned_off(accounts).await;
-    TOOLS
-        .iter()
-        .filter(|tool| !off.iter().any(|name| name == tool.name))
-        .filter_map(|tool| current(layout, tool.name).map(|(version, at)| given(tool, &version, &at)))
-        .filter(|given| !given.binds.is_empty())
-        .collect()
+    let mut shown = Vec::new();
+    for tool in &TOOLS {
+        let is_off = off.iter().any(|name| name == tool.name);
+        match tool.how {
+            // (One from the system's packages is in `/usr`, which every container has: turned off, it is hidden.)
+            How::System(programs) if is_off => shown.push(Given {
+                tool: tool.name,
+                masks: programs.iter().map(PathBuf::from).filter(|p| p.exists()).collect(),
+                ..Given::default()
+            }),
+            How::System(_) => {}
+            _ if is_off => {}
+            _ => {
+                if let Some((version, at)) = current(layout, tool.name) {
+                    shown.push(given(tool, &version, &at));
+                }
+            }
+        }
+    }
+    shown
 }
 
 /// What a tool's version in `at` adds to a program run on the server itself (an update's build): the folders on its
@@ -884,6 +903,178 @@ pub fn listed(layout: &Layout, tool: &Tool) -> String {
     let always = if tool.always { ", always on" } else { "" };
     let more = if others.is_empty() { String::new() } else { format!(" (also {})", others.join(", ")) };
     format!("{:<11} {}: {state}{more}{always}", tool.name, tool.title)
+}
+
+// The settings (Server → Settings → Tools, admins only).
+
+/// The tools that take a key, with what it is for: used only by the key broker, outside the containers, never shown
+/// again once given (only its hint).
+pub const KEYED: [(&str, &str); 4] = [
+    ("node", "a private npm registry's token"),
+    ("wrangler", "a Cloudflare API token"),
+    ("python", "a private Python package index's token"),
+    ("tailscale", "a Tailscale OAuth client's secret"),
+];
+
+/// The setting that keeps a tool's key, sealed (see `secrets`).
+fn key_setting(tool: &str) -> String {
+    format!("tools_key_{tool}")
+}
+
+/// What a tool's key is sealed for (its associated data).
+fn key_purpose(tool: &str) -> String {
+    format!("tool:{tool}")
+}
+
+/// A tool's key, opened, if an admin gave one (for the key broker alone).
+pub async fn key(state: &crate::AppState, tool: &str) -> Option<String> {
+    let sealed = crate::db::setting(&state.accounts, &key_setting(tool)).await.ok().flatten().filter(|s| !s.is_empty())?;
+    crate::secrets::open(&state.layout, &key_purpose(tool), &sealed).ok()
+}
+
+/// What the last check of the tools' versions found, and whether an update of them is under way.
+static UPDATES: std::sync::Mutex<Checked> = std::sync::Mutex::new(Checked { at: None, problem: None });
+static UPDATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone, Debug)]
+struct Checked {
+    at: Option<i64>,
+    problem: Option<String>,
+}
+
+fn checked() -> std::sync::MutexGuard<'static, Checked> {
+    UPDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The tools as the settings show them.
+pub async fn overview(state: &crate::AppState) -> polybius_protocol::Tools {
+    let off = turned_off(&state.accounts).await;
+    let mut shown = Vec::new();
+    for tool in &TOOLS {
+        let system = matches!(tool.how, How::System(_));
+        let version = current(&state.layout, tool.name).map(|(v, _)| v);
+        let versions = versions(&state.layout, tool.name).into_iter().map(|i| i.version).collect();
+        let on_system = match tool.how {
+            How::System(programs) => programs.iter().all(|p| Path::new(p).is_file()),
+            _ => version.is_some(),
+        };
+        let takes_key = KEYED.iter().any(|(name, _)| *name == tool.name);
+        let key_hint = if takes_key { key(state, tool.name).await.map(|k| crate::secrets::hint(&k)) } else { None };
+        shown.push(polybius_protocol::ToolState {
+            name: tool.name.into(),
+            title: tool.title.into(),
+            always: tool.always,
+            system,
+            on: tool.always || !off.iter().any(|name| name == tool.name),
+            installed: on_system,
+            version,
+            versions,
+            takes_key,
+            key_hint,
+        });
+    }
+    let checked = checked().clone();
+    polybius_protocol::Tools {
+        tools: shown,
+        checked_at: checked.at,
+        updating: UPDATING.try_lock().is_err(),
+        problem: checked.problem,
+    }
+}
+
+async fn admin_only(state: &crate::AppState, me: &polybius_protocol::User) -> crate::error::ApiResult<()> {
+    crate::access::require_of(&state.db, me, polybius_protocol::access::Act::SetTools).await
+}
+
+/// `GET /api/tools`: the tools, their versions, which are on, and their keys' hints (admins only).
+pub async fn view(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+) -> crate::error::ApiResult<axum::Json<polybius_protocol::Tools>> {
+    admin_only(&state, &me).await?;
+    Ok(axum::Json(overview(&state).await))
+}
+
+/// `PUT /api/tools`: turns a tool on or off (never one always on), or gives or removes its key (admins only). A tool
+/// turned off is no longer given to the containers started from then on.
+pub async fn edit(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+    axum::Json(form): axum::Json<polybius_protocol::EditTool>,
+) -> crate::error::ApiResult<axum::Json<polybius_protocol::Tools>> {
+    use crate::error::ApiError;
+    admin_only(&state, &me).await?;
+    let Some(tool) = tool(&form.name) else { return Err(ApiError::BadRequest("Polybius has no such tool.".into())) };
+    if let Some(on) = form.on {
+        if tool.always && !on {
+            return Err(ApiError::BadRequest("This tool is always on: Polybius itself needs it.".into()));
+        }
+        let mut off = turned_off(&state.accounts).await;
+        off.retain(|name| name != tool.name);
+        if !on {
+            off.push(tool.name.to_owned());
+        }
+        let kept = serde_json::to_string(&off).map_err(|_| ApiError::Internal)?;
+        crate::db::set_setting(&state.accounts, OFF, Some(&kept)).await?;
+    }
+    if let Some(given) = form.key {
+        if !KEYED.iter().any(|(name, _)| *name == tool.name) {
+            return Err(ApiError::BadRequest("This tool takes no key.".into()));
+        }
+        let given = given.trim();
+        let sealed = if given.is_empty() {
+            String::new()
+        } else {
+            crate::secrets::seal(&state.layout, &key_purpose(tool.name), given).map_err(|e| {
+                tracing::error!("A tool's key could not be sealed: {e}");
+                ApiError::Internal
+            })?
+        };
+        crate::db::set_setting(&state.accounts, &key_setting(tool.name), Some(&sealed)).await?;
+    }
+    Ok(axum::Json(overview(&state).await))
+}
+
+/// `POST /api/tools/update`: brings every tool installed (and on) to its latest version now, in the background
+/// (admins only). Answers at once, the tools as they are; the card follows the update.
+pub async fn update_now(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    crate::auth::CurrentUser(me): crate::auth::CurrentUser,
+) -> crate::error::ApiResult<axum::Json<polybius_protocol::Tools>> {
+    admin_only(&state, &me).await?;
+    if UPDATING.try_lock().is_err() {
+        return Err(crate::error::ApiError::Conflict("The tools are being updated already.".into()));
+    }
+    let running = state.clone();
+    tokio::spawn(async move { update_all(&running).await });
+    // (The update takes its lock at once: the card shows it under way.)
+    tokio::task::yield_now().await;
+    Ok(axum::Json(overview(&state).await))
+}
+
+/// Brings every tool installed and on to its latest version (see `install`), one after the other, what failed said
+/// in the last check's problem.
+pub async fn update_all(state: &crate::AppState) {
+    let Ok(_one) = UPDATING.try_lock() else { return };
+    let off = turned_off(&state.accounts).await;
+    let sources = Sources::default();
+    let mut failed = Vec::new();
+    for tool in TOOLS.iter().filter(|t| !matches!(t.how, How::System(_))) {
+        if current(&state.layout, tool.name).is_none() || off.iter().any(|name| name == tool.name) {
+            continue;
+        }
+        match install(&state.layout, &sources, tool, None).await {
+            Ok(Outcome::Installed(version)) => tracing::info!("{} {version} is installed, and in use", tool.title),
+            Ok(Outcome::Already(_)) => {}
+            Err(e) => {
+                tracing::warn!("{e}");
+                failed.push(e);
+            }
+        }
+    }
+    let mut checked = checked();
+    checked.at = Some(crate::db::now());
+    checked.problem = (!failed.is_empty()).then(|| failed.join("\n"));
 }
 
 /// Reads all of a small file (for the tests' fixture).

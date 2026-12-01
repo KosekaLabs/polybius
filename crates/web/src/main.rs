@@ -71,6 +71,7 @@ mod subagents;
 mod suggestions;
 mod terminal;
 mod time;
+mod tools;
 mod transition;
 mod ui;
 mod updates;
