@@ -813,8 +813,8 @@ fn clean_name(raw: &str) -> ApiResult<String> {
 }
 
 /// An agent's handle, as given: 2 to 32 lowercase letters, digits, dots, hyphens and underscores, not starting with a
-/// dot, and free: no one on the server, and no agent of any workspace, has it or had it a while ago (see
-/// `mentions::RETIRED_FOR`), nor is it the configured agent's (but to the first agent, `except`).
+/// dot, and free: no one on the server, and no agent of any workspace, has it (one given up is free at once), nor is it
+/// the configured agent's (but to the first agent, `except`).
 async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResult<String> {
     let handle = raw.trim().trim_start_matches('@').to_lowercase();
     let valid = handle.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
@@ -929,7 +929,7 @@ pub(crate) async fn another(state: &AppState, head: &User, handle: &str) -> User
 
 /// Changes an agent's handle (a head), the first agent's too (`POLYBIUS_AGENT_USERNAME` only gave it its first). Its
 /// folders, its memory, its sessions and its rights stay, all kept by its id; every message mentioning it reads with
-/// its new handle, and the old one stays its own a while (see `mentions::RETIRED_FOR`).
+/// its new handle, and the old one is free for anyone at once (see `mentions`).
 pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_protocol::RenameAgent) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     // (The first agent's id is kept before its handle changes, so that it is still found by it.)
@@ -941,7 +941,6 @@ pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_p
             let change = crate::accounts::Change { username: Some(&handle), ..Default::default() };
             crate::accounts::change(&state.accounts, agent.id, change).await?;
             crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(agent.id)).await?;
-            crate::mentions::retire(&state.accounts, agent.id, Some(state.workspace.id), &agent.username, &handle).await?;
         }
         crate::auth::user_by_id(&state.db, agent.id).await?.ok_or(ApiError::Internal)?
     };
@@ -2163,13 +2162,15 @@ mod tests {
         crate::memory::insert(&state.db, &memory).await.unwrap();
         assert!(crate::memory::of_agent(&state.db, claude.id).await.unwrap().is_empty());
         assert_eq!(crate::memory::of_agent(&state.db, aria.id).await.unwrap().len(), 1);
-        // Its handle changes (its things stay, by its id), the first agent's too; the old handle stays its own a while,
-        // and it may take it back.
+        // Its handle changes (its things stay, by its id), the first agent's too; the old handle is free at once, for
+        // another agent as for itself.
         let to = |handle: &str| polybius_protocol::RenameAgent { username: handle.into() };
         let renamed = rename(&state, ada, &aria, &to("ari")).await.unwrap();
         assert_eq!(renamed.username, "ari");
         assert_eq!(state_for(&state, aria.id).await.layout.agent_home(), state.layout.root().join("agents/aria/home"));
-        assert!(matches!(make(&state, ada, &form("X", "aria"), backend()).await, Err(ApiError::Conflict(_))));
+        let other = make(&state, ada, &form("X", "aria"), backend()).await.unwrap();
+        assert_eq!(other.username, "aria");
+        remove(&state, ada, &other, true).await.unwrap();
         let first = rename(&state, ada, claude, &to("cl")).await.unwrap();
         assert_eq!((first.id, first.username.as_str()), (claude.id, "cl"));
         assert!(matches!(rename(&state, ada, &renamed, &to("claude")).await, Err(ApiError::Conflict(_))));

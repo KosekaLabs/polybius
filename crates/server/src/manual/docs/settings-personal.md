@@ -12,7 +12,7 @@ Some settings are kept for the person, on the server, and follow them everywhere
 
 - **Picture**: Add a picture, Change the picture, Remove. Shown beside one's messages and on one's profile.
 - **Name**: shown beside one's messages.
-- **Username**: how people mention one (`@username`), and how one signs in. Lowercase letters, digits, dots, hyphens and underscores. Changing it renames one in every message that mentions one; the old one stays one's own for 30 days (no one else takes it, and a mention with it still reaches one). A head may change it too, in one's settings.
+- **Username**: how people mention one (`@username`), and how one signs in. Lowercase letters, digits, dots, hyphens and underscores. Changing it renames one in every message that mentions one; the old one is free for anyone at once (a mention typed with it afterwards names whoever has it then). A head may change it too, in one's settings.
 - **Bio**: a few words, shown on one's profile to everyone in the workspace; 300 characters and 5 lines at most, no control characters.
 - Save the profile: saves the name, username and bio together ("Your profile is saved.").
 - **GitHub**: Link GitHub, with one's GitHub username, so that one's commits, and those made at one's request, show as one's own on GitHub; Unlink takes it back. The profile then shows the GitHub account.

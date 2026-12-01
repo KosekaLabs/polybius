@@ -1105,7 +1105,7 @@ fn person_handle(store: Store, id: Id) -> View {
     };
     view! {
         form(class="flex items-end gap-1", on:submit=save) {
-            label(class="block min-w-0 flex-1", title=tr("How people mention them, as @handle. Their old handle stays theirs for 30 days.").to_string()) {
+            label(class="block min-w-0 flex-1", title=tr("How people mention them, as @handle. Their old handle is free for anyone at once.").to_string()) {
                 span(class="label") { (tr("Handle")) }
                 div(class="field handle-field") {
                     span(aria-hidden="true") { "@" }

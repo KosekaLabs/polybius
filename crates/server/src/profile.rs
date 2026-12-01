@@ -79,9 +79,9 @@ pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
 }
 
 /// Gives the person `person` the username `username` (as `clean_username` gives it), under the writes' gate: it is
-/// the server's, so no one else, and no workspace's agent, has it or had it a while ago. Their old one stays theirs a
-/// while (see `mentions::RETIRED_FOR`), and every message mentioning them reads with the new one. The workspaces' copies
-/// are written by the caller (`updated`).
+/// the server's, so no one else, and no workspace's agent, has it. Their old one is free for anyone at once, and every
+/// message mentioning them reads with the new one (see `mentions`). The workspaces' copies are written by the caller
+/// (`updated`).
 pub async fn rename(state: &AppState, person: &User, username: &str) -> ApiResult<()> {
     if username == person.username {
         return Ok(());
@@ -91,7 +91,6 @@ pub async fn rename(state: &AppState, person: &User, username: &str) -> ApiResul
     }
     let change = crate::accounts::Change { username: Some(username), ..Default::default() };
     crate::accounts::change(&state.accounts, person.id, change).await?;
-    crate::mentions::retire(&state.accounts, person.id, None, &person.username, username).await?;
     tracing::info!("@{} is now @{username}", person.username);
     Ok(())
 }
