@@ -22,8 +22,8 @@
 //! where backups go nowhere, and what a rollback sets aside. Each backup says which it is (`backup.json`), and lists
 //! the folders of the workspaces, channels and agents there were as it was made (`rollback.json`). A backup an update
 //! made for its rollback is kept out of the rotation (`kept.json` in it says why) until a later update has made its
-//! own; one a rollback set aside is in the rotation, except the newest of them, kept always (as the newest of the
-//! others is).
+//! own; one a rollback set aside holds what the rollback discarded, so it is never rotated: it stays until an admin
+//! removes it, and never counts among those kept.
 
 use polybius_protocol::words::words;
 use std::{
@@ -87,8 +87,8 @@ pub enum Scope {
 pub enum Kept {
     /// An update made it, for its rollback: let go into the rotation once a later update has made its own.
     Update,
-    /// A rollback set aside in it what was written since the update it undid: in the rotation as any other, except the
-    /// newest backup a rollback set aside, kept always, as the newest of the others is.
+    /// A rollback set aside in it what was written since the update it undid, which Polybius holds nowhere else: never
+    /// rotated (only an admin removes it), and never counted among those kept, so it pushes no other backup out.
     SetAside,
 }
 
@@ -123,32 +123,17 @@ pub(crate) fn let_go_of_updates(folder: &FsPath, but: &FsPath) {
     }
 }
 
-/// Lets the oldest backups in `folder` go, beyond the newest `keep` (an update's kept for its rollback aside, and the
-/// newest a rollback set aside; what an interrupted one left aside, a folder named as a backup but holding none, of an
-/// earlier way of keeping them, counts).
+/// Lets the oldest backups in `folder` go, beyond the newest `keep`: only those in the rotation (an update's kept for
+/// its rollback and every one a rollback set aside are out of it, and not counted; what an interrupted one left aside,
+/// a folder named as a backup but holding none, of an earlier way of keeping them, counts).
 fn rotate(folder: &FsPath, keep: usize) {
-    let found: Vec<(String, Option<Kept>)> = std::fs::read_dir(folder)
+    let mut names: Vec<String> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| is_backup_name(name))
-        .map(|name| {
-            let kept = kept_for(&folder.join(&name));
-            (name, kept)
-        })
-        .collect();
-    let newest_set_aside =
-        found.iter().filter(|(_, kept)| *kept == Some(Kept::SetAside)).map(|(name, _)| name.clone()).max();
-    let mut names: Vec<String> = found
-        .into_iter()
-        .filter(|(name, kept)| match kept {
-            None => true,
-            Some(Kept::SetAside) => newest_set_aside.as_ref() != Some(name),
-            Some(Kept::Update) => false,
-        })
-        .map(|(name, _)| name)
+        .filter(|name| is_backup_name(name) && kept_for(&folder.join(name)).is_none())
         .collect();
     names.sort_by(|a, b| b.cmp(a));
     for old in names.into_iter().skip(keep) {
@@ -631,7 +616,7 @@ async fn copy_workspace(state: &AppState, folder: &FsPath, started: &mut Option<
         copied.size / 1_000_000,
         copied.new / 1_000_000
     );
-    // The oldest go, beyond what is kept (an update's kept for its rollback, and the newest a rollback set aside, aside).
+    // The oldest go, beyond what is kept (an update's kept for its rollback, and every one a rollback set aside, aside).
     let (rotated, keep) = (folder.to_owned(), made.keep);
     let _ = tokio::task::spawn_blocking(move || rotate(&rotated, keep)).await;
     Ok(Backup { name, made_at, size: copied.size })
@@ -1440,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn the_backups_a_rollback_set_aside_are_rotated_but_the_newest() {
+    fn the_backups_a_rollback_set_aside_are_never_rotated_nor_counted() {
         let place = std::env::temp_dir().join(format!("polybius-rotate-set-aside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&place);
         let backup = |name: &str, kept: Option<&str>| {
@@ -1448,6 +1433,12 @@ mod tests {
             if let Some(why) = kept {
                 std::fs::write(place.join(name).join(KEPT), format!(r#"{{"why":"{why}"}}"#)).unwrap();
             }
+        };
+        let left = || {
+            let mut left: Vec<String> =
+                std::fs::read_dir(&place).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            left.sort();
+            left
         };
         backup("2026-11-01-000000", Some("set_aside"));
         backup("2026-11-02-000000", Some("update"));
@@ -1457,16 +1448,23 @@ mod tests {
         backup("2026-11-06-000000", None);
         backup("2026-11-07-000000", None);
         rotate(&place, 2);
-        let mut left: Vec<String> =
-            std::fs::read_dir(&place).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        // The newest two in the rotation (the older set aside ones counted in it), the update's, and the newest set
-        // aside, kept always.
-        assert_eq!(left, ["2026-11-02-000000", "2026-11-05-000000", "2026-11-06-000000", "2026-11-07-000000"]);
-        // Once a newer one is set aside, the one before is in the rotation as any other.
+        // The newest two in the rotation (the set aside ones not counted in it, so they push none out), the update's,
+        // and every one set aside, however old.
+        assert_eq!(
+            left(),
+            ["2026-11-01-000000", "2026-11-02-000000", "2026-11-03-000000", "2026-11-05-000000", "2026-11-06-000000", "2026-11-07-000000"]
+        );
+        // More set aside, and more of the others: the set aside all stay, the others rotate as before.
         backup("2026-11-08-000000", Some("set_aside"));
+        backup("2026-11-09-000000", None);
         rotate(&place, 2);
-        assert!(!place.join("2026-11-05-000000").exists() && place.join("2026-11-08-000000").exists());
+        assert_eq!(
+            left(),
+            ["2026-11-01-000000", "2026-11-02-000000", "2026-11-03-000000", "2026-11-05-000000", "2026-11-07-000000", "2026-11-08-000000", "2026-11-09-000000"]
+        );
+        // Even keeping none, nothing set aside goes.
+        rotate(&place, 0);
+        assert_eq!(left(), ["2026-11-01-000000", "2026-11-02-000000", "2026-11-03-000000", "2026-11-05-000000", "2026-11-08-000000"]);
         let _ = std::fs::remove_dir_all(&place);
     }
 
@@ -1501,7 +1499,7 @@ mod tests {
         assert_eq!(folders.workspaces, ["atlas"]);
         let channels = &folders.of["atlas"].channels;
         assert!(channels.contains(&crate::layout::channel_folder(1)), "{channels:?}");
-        // Kept, the newest a rollback set aside, as the update's is: only the other one went.
+        // Kept, what a rollback set aside, as the update's is: only the other one went.
         assert!(place.join("2026-11-01-000000").is_dir());
         assert!(!place.join("2026-11-02-000000").exists());
         // Once a later update has made its own, the update's goes into the rotation.
