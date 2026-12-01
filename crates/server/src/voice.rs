@@ -52,13 +52,15 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             }
             _ => None,
         };
-        let transcript = if let Some(heard) = kept_live(id, heard_live) {
-            crate::transcribe::written(&heard)
+        // (What the model heard, if it did: for the warning of a text far too short.)
+        let mut heard = None;
+        let transcript = if let Some(live) = kept_live(id, heard_live) {
+            crate::transcribe::written(heard.insert(live))
         } else if crate::transcribe::by_command() {
             by_command(id, &path).await
         } else if crate::transcribe::on(&state).await {
             match crate::transcribe::transcript(&state, &path).await {
-                Ok(heard) => crate::transcribe::written(&heard),
+                Ok(whole) => crate::transcribe::written(heard.insert(whole)),
                 Err(problem) => {
                     tracing::warn!("The transcription of {id} failed: {problem}");
                     String::new()
@@ -72,7 +74,11 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
         let text = if transcript.trim().is_empty() {
             format!("File {id}: no transcript (the transcription failed, or heard nothing).")
         } else {
-            format!("File {id} transcribed ({} characters).", transcript.chars().count())
+            let said = format!("File {id} transcribed ({} characters).", transcript.chars().count());
+            match heard.as_ref().and_then(crate::transcribe::too_short) {
+                Some(warning) => format!("{said} {warning}"),
+                None => said,
+            }
         };
         crate::logbook::write_workspace(&state, crate::logbook::Entry::new(crate::logbook::kind::VOICE, "Polybius", text)).await;
         if let Err(e) = crate::files::set_transcript(&state, id, &transcript).await {
