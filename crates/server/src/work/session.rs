@@ -1414,8 +1414,8 @@ pub(super) async fn let_go_of(agent: Id, channel_id: Id) {
     let_go_in(session, channel_id, true).await;
 }
 
-/// How long a session's task is given to take a channel away from its containers before the caller takes it from its
-/// jobs' at once (see `withdraw_of`): its task is busy meanwhile (bringing in a copy, say).
+/// How long a session's task is given to take a channel away from its containers before the caller takes it away
+/// itself (see `withdraw_of`): its task is busy meanwhile (bringing in a copy, say), for minutes at times.
 const WITHDRAW_WITHIN: Duration = Duration::from_secs(2);
 
 /// What became of what the agent's containers show of a channel, asked of its session's task (see `withdraw_of`).
@@ -1423,8 +1423,9 @@ const WITHDRAW_WITHIN: Duration = Duration::from_secs(2);
 pub(super) enum Withdrawn {
     /// Its task took it away.
     Done,
-    /// Its task was busy for `WITHDRAW_WITHIN`: it takes it away once free, in order with what brings it back; the
-    /// caller takes it from its jobs' containers meanwhile.
+    /// Its task was busy for `WITHDRAW_WITHIN`: the caller takes it away from them all, and narrows what runs its jobs
+    /// (see `narrow_jail_of`); the task, once free, leaves it to the caller (no one waits for it any more). Added back
+    /// meanwhile, its container is made anew showing it (see `work::membership_changed`).
     Busy,
     /// No session of its, or one that finished first: the caller takes it away from them all.
     Nobody,
@@ -1453,6 +1454,17 @@ pub(super) async fn withdraw_of(agent: Id, channel: &Channel) -> Withdrawn {
 /// or none whose container is made.
 pub(super) fn jail_of(agent: Id) -> Option<std::sync::Arc<crate::agent_jobs::Jail>> {
     handles().get(&agent)?.calls.iter().find_map(|calls| calls.jail())
+}
+
+/// Has what runs the agent `agent`'s jobs from its live session bind nothing of `folders` from now on (a channel it no
+/// longer works in, see `withdraw::of_channel`), from outside its task: so a job or a watch it sets from now on never
+/// has them, and one being set meanwhile is taken from them (see `agent_jobs::taken_since`). Done before its
+/// containers are looked at (see `work::withdraw_channel`).
+pub(super) fn narrow_jail_of(agent: Id, folders: &[PathBuf]) {
+    let Some(handle) = handles().get(&agent).cloned() else { return };
+    for calls in &handle.calls {
+        calls.narrow_jail(folders);
+    }
 }
 
 /// `let_go`, for the sessions `sessions`.
@@ -2371,7 +2383,10 @@ impl Task {
                     let _ = done.send(());
                 }
                 Wake::Noted(Note::Withdraw { channel, done }) => {
-                    self.withdraw(&channel).await;
+                    // (No one waits for it any more: its caller took it away itself, see `Withdrawn::Busy`.)
+                    if !done.is_closed() {
+                        self.withdraw(&channel).await;
+                    }
                     let _ = done.send(());
                 }
                 Wake::Noted(Note::Restart) => {
@@ -2763,19 +2778,17 @@ impl Task {
             return;
         }
         let folders = crate::withdraw::of_channel(&self.state.layout, channel);
-        let jail = self.tools.as_ref().and_then(|tools| tools.jail());
-        if let (Some(tools), Some(jail)) = (&self.tools, &jail) {
-            tools.set_jail(Some(jail.without(&folders)));
-        }
-        super::withdraw_channel(&self.state, self.me.id, channel, &folders, super::Containers::All).await;
+        let narrowed = self.tools.as_ref().and_then(|tools| tools.calls().narrow_jail(&folders));
+        super::withdraw_channel(&self.state, self.me.id, channel, &folders).await;
         if membership(&self.state, self.me.id, channel.id).await == Membership::Member {
             tracing::info!(
                 "{} works in channel {} again, added back while it was taken away: its container is made anew once idle",
                 self.me.username,
                 channel.id
             );
-            if let (Some(tools), Some(jail)) = (&self.tools, jail) {
-                tools.set_jail(Some(jail));
+            // (Unless what runs its jobs changed since, another channel taken from it meanwhile: then as it is.)
+            if let (Some(tools), Some(narrowed)) = (&self.tools, narrowed) {
+                tools.calls().restore_jail(narrowed);
             }
             resident::renew_when_idle(self.at.agent);
         }
@@ -3692,6 +3705,22 @@ pub(crate) mod tests {
         notes: mpsc::UnboundedSender<Note>,
         done: watch::Receiver<bool>,
     ) -> Arc<Handle> {
+        handle_with_calls(state, channel, place, agent, asker, following, Vec::new(), notes, done)
+    }
+
+    /// `handle_with`, its tools' calls sharing `calls` (what runs its jobs among it).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_with_calls(
+        state: &AppState,
+        channel: &Channel,
+        place: Place,
+        agent: &User,
+        asker: &User,
+        following: Vec<crate::agent_tools::Following>,
+        calls: Vec<Arc<crate::agent_tools::Calls>>,
+        notes: mpsc::UnboundedSender<Note>,
+        done: watch::Receiver<bool>,
+    ) -> Arc<Handle> {
         let shared = Shared {
             slot: None,
             pending: 0,
@@ -3715,7 +3744,7 @@ pub(crate) mod tests {
             done,
             people,
             following,
-            calls: Vec::new(),
+            calls,
         })
     }
 
@@ -3783,6 +3812,30 @@ pub(crate) mod tests {
         assert_eq!(jail_now(&task), Some(jail.without(&folders)));
         assert_ne!(jail.without(&folders), jail, "the channel's binds are gone from it");
         assert!(!resident::renewing(agent.id), "made anew by its caller only (see `membership_changed`)");
+        // Whether it is still in it unknown (its channel could not be looked up): taken all the same, never kept on a
+        // doubt.
+        task.tools.as_ref().unwrap().set_jail(Some(jail.clone()));
+        let rename = async |from: &str, to: &str| {
+            state.db.conn().await.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ()).await.unwrap();
+        };
+        rename("channels", "channels_away").await;
+        assert_eq!(membership(&state, agent.id, team.id).await, Membership::Unknown);
+        task.withdraw(&team).await;
+        rename("channels_away", "channels").await;
+        assert_eq!(crate::work::withdrawn::of(&state), vec![(agent.id, team.id, folders.clone()); 2]);
+        assert_eq!(jail_now(&task), Some(jail.without(&folders)));
+        // Added back while it was taken away: what runs its jobs is as it was again, unless narrowed from elsewhere
+        // since (another channel taken from it meanwhile), which is never undone.
+        let calls = crate::agent_tools::Calls::default();
+        calls.set_jail(Some(jail.clone()));
+        let narrowed = calls.narrow_jail(&folders).unwrap();
+        calls.restore_jail(narrowed);
+        assert_eq!(calls.jail().as_deref(), Some(&jail));
+        let narrowed = calls.narrow_jail(&folders).unwrap();
+        let home = [PathBuf::from("/srv/home")];
+        calls.narrow_jail(&home);
+        calls.restore_jail(narrowed);
+        assert_eq!(calls.jail().as_deref(), Some(&jail.without(&folders).without(&home)));
         // Through its handle: its task takes the note in order, and says so; with no task, the caller does it.
         let (notes, mut noted) = mpsc::unbounded_channel();
         let (_finished, done) = watch::channel(false);
@@ -3794,11 +3847,22 @@ pub(crate) mod tests {
         });
         assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Done);
         assert_eq!(answered.await.unwrap(), team.id);
-        // A task busy elsewhere: the caller takes it from the jobs' containers meanwhile, the task once it is free.
+        // A task busy elsewhere: its caller takes it away from all its containers at once, what runs its jobs narrowed
+        // first, never waiting for the task (which, once free, finds no one waiting).
+        let calls = Arc::new(crate::agent_tools::Calls::default());
+        calls.set_jail(Some(jail.clone()));
         let (notes, _noted) = mpsc::unbounded_channel();
         let (_finished, done) = watch::channel(false);
-        handles().insert(agent.id, handle_with(&state, &general, (general.id, None), agent, ada, Vec::new(), notes, done));
+        let busy =
+            handle_with_calls(&state, &general, (general.id, None), agent, ada, Vec::new(), vec![calls.clone()], notes, done);
+        handles().insert(agent.id, busy);
         assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Busy);
+        let within = Duration::from_millis(200);
+        let left = crate::work::agent_left_channel(&state, agent.id, team.id, "Ada", within);
+        tokio::time::timeout(WITHDRAW_WITHIN + Duration::from_secs(3), left).await.expect("never waits for its busy task");
+        assert_eq!(crate::work::withdrawn::of(&state).last(), Some(&(agent.id, team.id, folders.clone())));
+        assert_eq!(crate::work::withdrawn::of(&state).len(), 3, "once, by its caller");
+        assert_eq!(calls.jail().as_deref(), Some(&jail.without(&folders)), "the jobs it starts never have it");
         handles().remove(&agent.id);
         assert_eq!(withdraw_of(agent.id, &team).await, Withdrawn::Nobody, "no session: the caller does it");
         drop(task);
@@ -3820,10 +3884,22 @@ pub(crate) mod tests {
         resident::spawn_with(agent.id, context, fake_claude("let-go"), sender, QUICK).unwrap();
         resident::send(Queued::for_tests(), agent.id, "hold it in the background").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
-        // Its task answers what it is told, as its loop does.
+        // Its task answers what it is told, as its loop does; its jobs run with #general's data folder bound.
+        let data = crate::withdraw::of_channel(&state.layout, &general)[0].join("data");
+        let jail: crate::agent_jobs::Jail = serde_json::from_value(serde_json::json!({
+            "program": "sh",
+            "args": ["--bind", data, "/workspace/general.data", "true"],
+            "binds": [["/workspace/general.data", data]],
+            "masks": [],
+            "home": "/home/claude",
+            "hidden": [],
+        }))
+        .unwrap();
+        let calls = Arc::new(crate::agent_tools::Calls::default());
+        calls.set_jail(Some(jail.clone()));
         let (notes, mut noted) = mpsc::unbounded_channel();
         let (finished, done) = watch::channel(false);
-        let handle = handle_with(&state, &general, home, agent, ada, Vec::new(), notes, done);
+        let handle = handle_with_calls(&state, &general, home, agent, ada, Vec::new(), vec![calls.clone()], notes, done);
         handles().insert(agent.id, handle.clone());
         let told = tokio::spawn(async move {
             let mut told = Vec::new();
@@ -3852,6 +3928,10 @@ pub(crate) mod tests {
         let of = |channel: &Channel| crate::withdraw::of_channel(&state.layout, channel);
         assert_eq!(crate::work::withdrawn::of(&state), [(agent.id, general.id, of(&general)), (agent.id, 3, of(&team))]);
         assert!(of(&general)[0].ends_with(crate::layout::channel_folder(general.id)));
+        // What runs its jobs lost #general's folders before its containers were looked at: none set from now on, from
+        // whichever channel, has them (whether its session held a copy of it or not).
+        assert_eq!(calls.jail().as_deref(), Some(&jail.without(&of(&general))));
+        assert_ne!(jail.without(&of(&general)), jail);
         // Its rows changed, the caller changes its channels: made anew only once it is idle.
         crate::work::membership_changed(&state, agent.id).await;
         assert!(resident::is_live(agent.id) && resident::renewing(agent.id));

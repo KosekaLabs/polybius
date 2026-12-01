@@ -480,27 +480,63 @@ impl Input {
 
 /// The process at the other end of `stream`, held by a pidfd: the one the kernel gives of the process that connected
 /// (`SO_PEERPIDFD`), or, from a kernel that has none, one opened on the number it says (`SO_PEERCRED`), then taken
-/// only while the socket is still open at its end (the keeper's socket is its own: once it ends, nothing is there).
+/// only while the socket is still open at its end (the keeper's socket is its own: once it ends, its end is closed,
+/// whatever it wrote before is still to be read).
 fn peer(stream: &UnixStream) -> Option<crate::processes::Held> {
-    /// `SO_PEERPIDFD`, as the kernel's generic socket options number it (Linux 6.5 on).
-    const SO_PEERPIDFD: libc::c_int = 77;
     let pid = stream.peer_cred().ok()?.pid().and_then(|pid| u32::try_from(pid).ok())?;
     let socket = std::os::fd::AsRawFd::as_raw_fd(stream);
-    let mut fd: libc::c_int = -1;
-    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).ok()?;
-    // SAFETY: `getsockopt` writes at most `len` bytes into `fd`, which is that long; the socket is open.
-    let got = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, SO_PEERPIDFD, (&raw mut fd).cast(), &raw mut len) };
-    if got == 0 && fd >= 0 {
-        // SAFETY: the kernel just gave this file descriptor, ours alone.
-        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    if let Some(fd) = peer_pidfd(socket) {
         return Some(crate::processes::Held::of(pid, fd));
     }
     let held = crate::processes::Held::open(pid)?;
-    let mut probe = [0u8; 1];
-    // (Still open at its end: a peek that would block. Closed, it reads nothing: the number may be another's now.)
-    // SAFETY: `recv` reads at most one byte into `probe`, without waiting and without taking it from the socket.
-    let open = unsafe { libc::recv(socket, probe.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
-    (held.alive() && open != 0).then_some(held)
+    let mut asked = libc::pollfd { fd: socket, events: libc::POLLRDHUP, revents: 0 };
+    // SAFETY: `poll` reads and writes the one `pollfd` given, and waits for nothing.
+    let polled = unsafe { libc::poll(&raw mut asked, 1, 0) };
+    let closed = asked.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0;
+    (polled >= 0 && !closed && held.alive()).then_some(held)
+}
+
+/// The pidfd the kernel gives of the process that connected to `socket` (`SO_PEERPIDFD`, Linux 6.5 on). None from an
+/// older kernel, or on an architecture whose number for it is not the generic one.
+fn peer_pidfd(socket: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    /// `SO_PEERPIDFD`, as the kernel's generic socket options number it (`libc` does not name it yet): the
+    /// architectures that number their options their own way (Alpha, MIPS, PA-RISC, SPARC) go without it.
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ))]
+    const SO_PEERPIDFD: Option<libc::c_int> = Some(77);
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )))]
+    const SO_PEERPIDFD: Option<libc::c_int> = None;
+    let size = std::mem::size_of::<libc::c_int>();
+    let (mut fd, mut len): (libc::c_int, libc::socklen_t) = (-1, libc::socklen_t::try_from(size).ok()?);
+    // SAFETY: `getsockopt` writes at most `len` bytes into `fd`, which is that long; the socket is open.
+    let got = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, SO_PEERPIDFD?, (&raw mut fd).cast(), &raw mut len) };
+    // (Anything but a whole number written is not a file descriptor given: never taken, so never closed as one.)
+    if got != 0 || fd < 0 || usize::try_from(len).ok() != Some(size) {
+        return None;
+    }
+    // SAFETY: the kernel just gave this file descriptor, ours alone.
+    Some(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
 }
 
 impl Link {
