@@ -489,8 +489,8 @@ pub fn told(answers_here: bool) -> String {
          anyone, other agents included, whenever you need to. When someone asks you something, check that they may \
          have it before you tell them or do it for them: `may` says what a party may see and change by Polybius's \
          rules (the workspace's instructions may say more), and refuse plainly what they may not have. Whoever answers \
-         elsewhere is answered in that conversation, not here. `update` updates Polybius (it builds what Polybius \
-         follows in its update source, then restarts into it) when an admin lets you and the person you work for has \
+         elsewhere is answered in that conversation, not here. `update` updates Polybius (it installs what Polybius \
+         follows, its newest release or in developer mode a build of its source, then restarts into it) when an admin lets you and the person you work for has \
          a terminal on the server: it starts in the background, \
          and Polybius restarts only once your work ends, so after calling it, say that it started and end your turn at \
          once; `version` says which version runs, and what of its source is not live yet. Whatever Polybius tells you \
@@ -1140,8 +1140,8 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         crate::wakeups::updated_from(state, agent.id, seat.place, asker.id).await;
     }
     Ok(json!({
-        "updating_to": commit.chars().take(7).collect::<String>(),
-        "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
+        "updating_to": crate::deploy::named(None, &commit),
+        "next": "It gets ready now (a build, or a release downloaded and checked), then Polybius restarts into it once your work ends: say that it started, keep your \
                  memory current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
                  that it is live and carry on your work.",
     }))
@@ -1925,8 +1925,8 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "update",
-            "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
-                tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
+            "description": "Updates Polybius: installs what it follows (its newest release of a version, or a tag; in \
+                developer mode a build of its source's branch or tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
                 and the person you work for has a terminal on the server (people update only from there), and not while a call is under way (a restart ends it) or your own \
                 subagents or background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \

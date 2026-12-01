@@ -54,7 +54,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     db::{now, set_setting, setting},
-    deploy::{self, Target, named, short},
+    deploy::{self, Origin, Target, named, short},
     error::{ApiError, ApiResult, to_completion},
     layout::Layout,
 };
@@ -170,7 +170,7 @@ impl Follow {
 
     /// How tags are ordered: by generation, then by phase (by its first letter, as phases follow the alphabet; the loop
     /// back to `a` after `z` is not told apart), then by revision.
-    fn order(&self) -> (u32, u8, String, u32) {
+    pub(crate) fn order(&self) -> (u32, u8, String, u32) {
         match self {
             Self::Tag { generation, phase, revision } => {
                 (*generation, phase.bytes().next().unwrap_or_default(), phase.clone(), *revision)
@@ -447,11 +447,23 @@ struct Checked {
     /// followed is older than the running version: then no commits are listed.
     outside_history: bool,
     going_back: bool,
+    /// From releases: the tag of the release to install (`target` is then its commit, when the release names it, its
+    /// name and when it was published), and the tag of the release running, if it is one.
+    release: Option<String>,
+    running_tag: Option<String>,
 }
 
 impl Checked {
-    /// Whether what is followed has another commit than the one the running version was built from: an update.
+    /// Whether what is followed has another commit than the one the running version was built from (from releases:
+    /// another release than the one running, or, the version running being no release, another commit): an update.
     fn update(&self) -> bool {
+        if let Some(release) = &self.release {
+            return match (&self.running_tag, &self.target, &self.running) {
+                (Some(running), _, _) => running != release,
+                (None, Some(target), Some(running)) => target.id.is_empty() || !target.id.eq_ignore_ascii_case(running),
+                _ => false,
+            };
+        }
         match (&self.target, &self.running) {
             (Some(target), Some(running)) => !target.id.eq_ignore_ascii_case(running),
             _ => false,
@@ -623,9 +635,14 @@ async fn install_by_itself(state: &AppState) {
     }
     let Some(checked) = last() else { return };
     let Some(target) = checked.target.as_ref().filter(|_| checked.update() && !checked.going_back) else { return };
+    // (An update to a release is named by its commit, else by its tag: see `start_update`.)
+    let named = match &checked.release {
+        Some(tag) if target.id.is_empty() => tag.clone(),
+        _ => target.id.clone(),
+    };
     match deploy::phase() {
         UpdateState::Running { .. } => return,
-        UpdateState::Failed { commit: Some(failed), .. } if failed.eq_ignore_ascii_case(&target.id) => return,
+        UpdateState::Failed { commit: Some(failed), .. } if failed.eq_ignore_ascii_case(&named) => return,
         _ => {}
     }
     let Some(admin) = crate::access::admins(&state.db).await.ok().and_then(|a| a.into_iter().next()) else {
@@ -640,6 +657,16 @@ async fn install_by_itself(state: &AppState) {
 
 /// Makes a check (see `check`), the version running built from `running` (if known).
 async fn checked(state: &AppState, running: Option<&str>) -> Checked {
+    checked_with(state, running, deploy::FOLLOWED).await
+}
+
+/// The tag of the release running (what the build followed, when it is a tag), if it is one.
+fn release_running(followed: Option<&str>) -> Option<Follow> {
+    followed.and_then(Follow::parse).filter(|f| matches!(f, Follow::Tag { .. }))
+}
+
+/// `checked`, the version running built from `running` for `followed` (what it followed, if known).
+async fn checked_with(state: &AppState, running: Option<&str>, followed: Option<&str>) -> Checked {
     let at = now();
     let running = running.map(str::to_owned);
     let Ok(Place { mode, source, follow }) = place(state).await else {
@@ -647,8 +674,7 @@ async fn checked(state: &AppState, running: Option<&str>) -> Checked {
     };
     let mut checked = Checked { at, mode, source: source.clone(), follows: follow.name(), running, ..Checked::default() };
     if mode == UpdateMode::Releases {
-        checked.problem = Some("This version cannot install releases yet: choose developer mode".into());
-        checked.choices = vec![follow.name()];
+        checked_releases(&mut checked, &follow, release_running(followed)).await;
         return checked;
     }
     let refs = match look(state, &source).await {
@@ -689,6 +715,54 @@ async fn checked(state: &AppState, running: Option<&str>) -> Checked {
     checked.target = Some(UpdateCommit { id: target, summary: String::new(), author: String::new(), at: None });
     list(state, &source, &follow, &mut checked).await;
     checked
+}
+
+/// Checks the releases of the repository `checked.source`: the release to install for what is followed, the newer
+/// versions (or the newer tags, following one), and what can be followed (the versions released, and the tags);
+/// `running` is the release running, if it is one.
+async fn checked_releases(checked: &mut Checked, follow: &Follow, running: Option<Follow>) {
+    checked.choices = vec![follow.name()];
+    let listed = match crate::releases::api_of(&checked.source) {
+        Ok(api) => crate::releases::list(&api).await,
+        Err(why) => Err(why),
+    };
+    let releases = match listed {
+        Ok(releases) => releases,
+        Err(why) => {
+            checked.problem = Some(format!("The releases could not be read: {why}"));
+            return;
+        }
+    };
+    let tags: Vec<Follow> = releases.iter().map(crate::releases::Release::follow).collect();
+    let mut versions: Vec<u32> =
+        tags.iter().filter_map(|t| if let Follow::Tag { generation, .. } = t { Some(*generation) } else { None }).collect();
+    versions.dedup();
+    checked.newer = match follow {
+        Follow::Version(followed) => versions.iter().filter(|v| *v > followed).map(|v| format!("v{v}")).collect(),
+        Follow::Tag { .. } => tags.iter().filter(|t| t.order() > follow.order()).take(LISTED).map(Follow::name).collect(),
+        Follow::Branch(_) => Vec::new(),
+    };
+    let mut choices: Vec<String> = versions.iter().map(|v| format!("v{v}")).collect();
+    choices.extend(tags.iter().take(TAGS_OFFERED).map(Follow::name));
+    if !choices.contains(&follow.name()) {
+        choices.insert(0, follow.name());
+    }
+    checked.choices = choices;
+    let Some(release) = crate::releases::newest(&releases, follow) else {
+        checked.problem = Some(format!("The repository has no release of {}", follow.name()));
+        return;
+    };
+    checked.release = Some(release.tag.clone());
+    checked.target = Some(UpdateCommit {
+        id: release.commit.clone().unwrap_or_default(),
+        summary: release.name.clone(),
+        author: String::new(),
+        at: release.published_at,
+    });
+    if let Some(running) = running {
+        checked.going_back = release.follow().order() < running.order();
+        checked.running_tag = Some(running.name());
+    }
 }
 
 /// Fills in what the build folder can say of an update: what its commit is (fetched there first when there is an
@@ -808,7 +882,7 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
     Ok(Updates {
         mode: place.mode,
         releases: releases(state).await?,
-        release: None,
+        release: checked_ref.and_then(|c| c.release.clone()),
         follows: follow.name(),
         running: RunningVersion {
             commit: deploy::COMMIT.map(str::to_owned),
@@ -830,7 +904,7 @@ pub async fn overview(state: &AppState) -> ApiResult<Updates> {
         notice: deploy::last_notice(&state.layout),
         previous: if can_roll_back { deploy::previous(&state.layout) } else { None },
         can_roll_back,
-        problem: if managed.is_some() { None } else { deploy::cannot_start(state).await },
+        problem: if managed.is_some() { None } else { deploy::cannot_start(state, place.mode).await },
         managed,
         source: source(state).await?,
         automatic: automatic(state).await,
@@ -921,25 +995,29 @@ async fn start_update(
         return Err(ApiError::BadRequest(why.into()));
     }
     let Place { mode, source, follow } = place(state).await?;
-    if mode == UpdateMode::Releases {
-        return Err(ApiError::BadRequest("This version cannot install releases yet: choose developer mode.".into()));
-    }
-    let refs = look(state, &source)
-        .await
-        .map_err(|why| ApiError::BadRequest(words("The source could not be reached: {why}.").with("why", why)))?;
-    let commit = refs
-        .get(&follow.reference())
-        .cloned()
-        .ok_or_else(|| ApiError::BadRequest(format!("The source has no {}.", follow.described()).into()))?;
-    if deploy::COMMIT.is_some_and(|running| running.eq_ignore_ascii_case(&commit)) {
-        return Err(ApiError::BadRequest(
-            words("Polybius runs {version} already: there is nothing to update.")
-                .with("version", named(Some(&follow.name()), &commit)),
-        ));
-    }
+    let target = match mode {
+        UpdateMode::Releases => release_target(&source, &follow, by_itself).await?,
+        UpdateMode::Developer => {
+            let refs = look(state, &source)
+                .await
+                .map_err(|why| ApiError::BadRequest(words("The source could not be reached: {why}.").with("why", why)))?;
+            let commit = refs
+                .get(&follow.reference())
+                .cloned()
+                .ok_or_else(|| ApiError::BadRequest(format!("The source has no {}.", follow.described()).into()))?;
+            if deploy::COMMIT.is_some_and(|running| running.eq_ignore_ascii_case(&commit)) {
+                return Err(ApiError::BadRequest(
+                    words("Polybius runs {version} already: there is nothing to update.")
+                        .with("version", named(Some(&follow.name()), &commit)),
+                ));
+            }
+            let origin = Origin::Source { source, reference: follow.reference() };
+            Target { origin, followed: follow.name(), commit, by_itself }
+        }
+    };
     let text = format!(
         "Started an update to {}{}.",
-        named(Some(&follow.name()), &commit),
+        named(Some(&target.followed), &target.commit),
         if by_itself {
             ", by itself (it installs updates by itself)".to_owned()
         } else {
@@ -948,8 +1026,30 @@ async fn start_update(
     );
     let author = if by_itself { "Polybius" } else { who.display_name.as_str() };
     crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::SERVER, author, text)).await;
-    let target = Target { source, reference: follow.reference(), followed: follow.name(), commit, by_itself };
     deploy::start(state, who, asker, target, from).await
+}
+
+/// What an update from the releases of `repository` installs, for what is followed: its newest release (asked now),
+/// named by its commit when the release names one, else by its tag. Unless it runs already.
+async fn release_target(repository: &str, follow: &Follow, by_itself: bool) -> ApiResult<Target> {
+    let api = crate::releases::api_of(repository).map_err(|e| ApiError::BadRequest(e.into()))?;
+    let releases = crate::releases::list(&api)
+        .await
+        .map_err(|why| ApiError::BadRequest(words("The releases could not be read: {why}.").with("why", why)))?;
+    let release = crate::releases::newest(&releases, follow)
+        .cloned()
+        .ok_or_else(|| ApiError::BadRequest(format!("The repository has no release of {}.", follow.name()).into()))?;
+    let runs_it = match release_running(deploy::FOLLOWED) {
+        Some(running) => running.name() == release.tag,
+        None => release.commit.as_deref().is_some_and(|c| deploy::COMMIT.is_some_and(|r| r.eq_ignore_ascii_case(c))),
+    };
+    if runs_it {
+        return Err(ApiError::BadRequest(
+            words("Polybius runs {version} already: there is nothing to update.").with("version", &release.tag),
+        ));
+    }
+    let commit = release.commit.clone().unwrap_or_else(|| release.tag.clone());
+    Ok(Target { followed: release.tag.clone(), commit, by_itself, origin: Origin::Release(release) })
 }
 
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
@@ -1045,7 +1145,11 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
                 Some(n) => format!(", {n} new commits"),
                 None => String::new(),
             };
-            lines.push(format!("An update is out: {}{count}.", named(Some(&u.follows), &target.id)));
+            let version = match &u.release {
+                Some(tag) => named(Some(tag), &target.id),
+                None => named(Some(&u.follows), &target.id),
+            };
+            lines.push(format!("An update is out: {version}{count}."));
             if u.outside_history {
                 lines.push(
                     "This build's commit is not in the source's history (the history may have been rewritten): \
@@ -1064,9 +1168,10 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
                 lines.push("`polybius update apply` installs it.".to_owned());
             }
         }
-        (Some(target), None) if u.running.commit.is_none() => {
-            lines.push(format!("{} is {}: `polybius update apply` installs it.", u.follows, about(target)));
-        }
+        (Some(target), None) if u.running.commit.is_none() => match &u.release {
+            Some(tag) => lines.push(format!("The newest release of {} is {tag}: `polybius update apply` installs it.", u.follows)),
+            None => lines.push(format!("{} is {}: `polybius update apply` installs it.", u.follows, about(target))),
+        },
         (Some(_), None) => lines.push("It is up to date.".to_owned()),
     }
     if !u.newer.is_empty() {
@@ -1527,6 +1632,90 @@ mod tests {
         ] {
             assert!(checked_repository(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[tokio::test]
+    async fn from_releases_the_newest_release_of_the_version_followed_is_offered() {
+        use crate::releases::tests::{listed, stand_in};
+        let _one = one_update_at_a_time().await;
+        let (state, data, _) = people("updates-releases").await;
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let releases = serde_json::json!([
+            listed("v1-alameda.0", &a, &[]),
+            listed("v2-alameda.0", &c, &[]),
+            listed("v1-bravo.2", &b, &[]),
+        ]);
+        let repository = stand_in(releases, Vec::new()).await;
+        let form = EditUpdates { mode: Some(UpdateMode::Releases), releases: Some(repository.clone()), ..EditUpdates::default() };
+        choose(&state, None, &form).await.unwrap();
+        // Running v1-alameda.0: v1's newest release is offered; v2 is said to be out, never followed by itself.
+        let found = checked_with(&state, Some(&a), Some("v1-alameda.0")).await;
+        assert_eq!(found.problem, None);
+        assert_eq!(found.release.as_deref(), Some("v1-bravo.2"));
+        let target = found.target.clone().unwrap();
+        assert_eq!((target.id.as_str(), target.summary.as_str()), (b.as_str(), "Polybius v1-bravo.2"));
+        assert!(found.update() && !found.going_back);
+        assert_eq!(found.newer, ["v2"]);
+        assert_eq!(found.choices, ["v2", "v1", "v2-alameda.0", "v1-bravo.2", "v1-alameda.0"]);
+        // Running it: up to date, v2 still out.
+        let found = checked_with(&state, Some(&b), Some("v1-bravo.2")).await;
+        assert!(!found.update() && found.something());
+        // A build of a branch (developer mode before): its commit tells.
+        assert!(checked_with(&state, Some(&a), Some("dev")).await.update());
+        assert!(!checked_with(&state, Some(&b), Some("dev")).await.update());
+        // Following v2, once chosen: its release.
+        let to = |follows: &str| EditUpdates { follows: Some(follows.into()), ..EditUpdates::default() };
+        choose(&state, None, &to("v2")).await.unwrap();
+        let found = checked_with(&state, Some(&b), Some("v1-bravo.2")).await;
+        assert_eq!(found.release.as_deref(), Some("v2-alameda.0"));
+        assert!(found.update() && found.newer.is_empty());
+        // Following an older tag: an update goes back to it; the newer tags are said.
+        choose(&state, None, &to("v1-alameda.0")).await.unwrap();
+        let found = checked_with(&state, Some(&b), Some("v1-bravo.2")).await;
+        assert!(found.update() && found.going_back);
+        assert_eq!(found.newer, ["v2-alameda.0", "v1-bravo.2"]);
+        // A version with no release.
+        choose(&state, None, &to("v3")).await.unwrap();
+        let found = checked_with(&state, Some(&b), Some("v1-bravo.2")).await;
+        assert_eq!(found.problem.as_deref(), Some("The repository has no release of v3"));
+        // The section and the command line say it.
+        choose(&state, None, &to("")).await.unwrap();
+        *LAST.lock().unwrap() = Some(checked_with(&state, Some(&a), Some("v1-alameda.0")).await);
+        let shown = overview(&state).await.unwrap();
+        assert_eq!((shown.mode, shown.release.as_deref(), shown.available), (UpdateMode::Releases, Some("v1-bravo.2"), true));
+        assert!(shown.commits.is_empty());
+        let said = described(&state).await.unwrap();
+        assert!(said.contains("An update is out: v1-bravo.2 · bbbbbbb."), "{said}");
+        *LAST.lock().unwrap() = None;
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn releases_that_cannot_be_read_leave_the_version_in_place() {
+        let _one = one_update_at_a_time().await;
+        let (state, data, users) = people("updates-unreached").await;
+        // Nothing listens there.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let form = EditUpdates {
+            mode: Some(UpdateMode::Releases),
+            releases: Some(format!("http://{closed}/ada/polybius")),
+            ..EditUpdates::default()
+        };
+        choose(&state, None, &form).await.unwrap();
+        let found = checked_with(&state, None, None).await;
+        assert_eq!(found.problem.as_deref(), Some("The releases could not be read: it could not be reached"));
+        assert!(found.target.is_none() && !found.something());
+        let before = deploy::phase();
+        let refused = apply(&state, &as_now(&state, &users[0]).await.0, None, None).await;
+        assert!(
+            matches!(&refused, Err(ApiError::BadRequest(said)) if said.english().starts_with("The releases could not be read")),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(deploy::phase(), before);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

@@ -21,7 +21,11 @@ Unless someone chooses, it follows the version the running build came from, else
 
 ## Checks
 
-Polybius checks its source every 6 hours (or as often as an admin sets with `polybius update every MINUTES`, 5 at least), when the Updates card opens and when asked (Check now, or `polybius update`), with a cheap look at what the source has. The Updates card shows the version running, whether an update is out and its new commits (with their authors and dates); those who may update see a quiet mark on the settings' gear meanwhile.
+Polybius checks every 6 hours (or as often as an admin sets with `polybius update every MINUTES`, 5 at least), when the Updates card opens and when asked (Check now, or `polybius update`): from releases, the list of the repository's releases (drafts and pre-releases are never installed); in developer mode, a cheap look at what the source has. The Updates card shows the version running and whether an update is out: the release, or in developer mode its new commits (with their authors and dates); those who may update see a quiet mark on the settings' gear meanwhile.
+
+## Releases and their signatures
+
+Each release holds, for each machine (Linux on x86-64 or ARM64, built static), an archive `polybius-<tag>-<target>.tar.gz` (the server, its interface and its browser test) and its signature `….tar.gz.sig`: an Ed25519 signature of a short statement naming the release's tag, the archive's name and its SHA-256, so an older release's archive never passes for a newer one, nor one machine's for another's. Polybius checks it against the public keys built into the binary before it unpacks anything, and refuses an archive whose signature does not match. A build that carries no key installs no release: it updates only in developer mode. A release that names the commit it was built from must hold a server that says it was built from that commit.
 
 ## Who updates
 
@@ -29,7 +33,7 @@ The admins, and the members and agents an admin lets (May update, in the setting
 
 ## What an update does
 
-1. It fetches the commit followed into its build folder and builds it there (the server and its interface), at the lowest priority.
+1. From releases, it downloads the release's archive for its machine and checks its signature (nothing is built); in developer mode, it fetches the commit followed into its build folder and builds it there (the server and its interface), at the lowest priority.
 2. It tries the new binary: the agents' self-test (`polybius self-test`), the migration's rehearsal (`polybius rehearse-migration`: the new version opens copies of the installation's databases, never the databases themselves, migrates them and reads them through) and the whole interface in a real browser. A version that fails any of them is not installed.
 3. It waits for the calls under way to end (2 hours at most), then for the agents: no new piece of work starts meanwhile (what is asked waits, and runs once the server is back); the work under way finishes and comes in as usual, for 10 minutes at most. Past those, sessions still at work are told Polybius restarts in 2 minutes, to commit what is done; past those too, they are stopped (their commits come onto the main branch, what they left uncommitted onto a branch of its own), and what they were asked runs again after the restart.
 4. Then, nothing being written any more, it backs the installation's records up for a rollback (every database, the attachments, the pictures, the instructions): where backups go, else in `backups/` of the workspace's folder. So nothing written while the update waited is lost by a rollback. That backup is kept out of the rotation until a later update has made its own.

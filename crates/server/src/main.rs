@@ -83,6 +83,7 @@ mod providers;
 mod pulls;
 mod push;
 mod reads;
+mod releases;
 mod repos;
 mod resident;
 mod rollback;

@@ -1,4 +1,6 @@
-//! Polybius installing an update of itself (see `updates` for where updates come from and who asks for them). The
+//! Polybius installing an update of itself (see `updates` for where updates come from and who asks for them). From the
+//! releases, the release's archive for this machine is downloaded and its signature checked (see `releases`): nothing
+//! is built, and what follows from "its new binary tried" is the same. In developer mode, the
 //! commit followed in the update source is fetched and checked out in a build folder kept between updates
 //! (`POLYBIUS_BUILD`, by default the program folder's `build/`, and `~/polybius-build` for a development checkout, so
 //! each build compiles only what changed; `CARGO_TARGET_DIR` is honoured), built with the server's own toolchain (cargo and Trunk, from `~/.cargo/bin` and `~/.local/node/bin` or
@@ -142,11 +144,13 @@ pub(crate) fn short(id: &str) -> String {
     id.chars().take(7).collect()
 }
 
-/// A version as people read it: what it followed and its commit ("v1 · abc1234"), or its commit alone.
+/// A version as people read it: what it followed and its commit ("v1 · abc1234"), or its commit alone; a release whose
+/// commit is not known is named by its tag alone (`commit` its tag).
 pub(crate) fn named(followed: Option<&str>, commit: &str) -> String {
-    match followed.filter(|f| !f.is_empty()) {
-        Some(followed) => format!("{followed} · {}", short(commit)),
-        None => short(commit),
+    let commit = if crate::repos::is_object_id(commit) { short(commit) } else { commit.to_owned() };
+    match followed.filter(|f| !f.is_empty() && *f != commit) {
+        Some(followed) => format!("{followed} · {commit}"),
+        None => commit,
     }
 }
 
@@ -467,19 +471,36 @@ pub(crate) fn fetched_as(followed: &str) -> String {
     format!("refs/remotes/source/{followed}")
 }
 
-/// What an update builds: its source (a git address or a folder), the reference followed there (`refs/heads/v1`,
-/// `refs/tags/v1-alameda.0`) and how people read it (`v1`), and the commit it leads to.
+/// Where an update's version comes from: in developer mode, a source (a git address or a folder) and the reference
+/// followed there (`refs/heads/v1`, `refs/tags/v1-alameda.0`), built here; or a release, downloaded and checked.
+#[derive(Clone, Debug)]
+pub enum Origin {
+    Source { source: String, reference: String },
+    Release(crate::releases::Release),
+}
+
+/// What an update installs: where it comes from, how people read what it followed (`v1`; a release's tag), and the
+/// commit it brings (a release's, when the release names it, else its tag until its binary says).
 #[derive(Clone, Debug)]
 pub struct Target {
-    pub source: String,
-    pub reference: String,
+    pub origin: Origin,
     pub followed: String,
     pub commit: String,
     /// Polybius installs it by itself, no one having asked (see `updates::install_by_itself`).
     pub by_itself: bool,
 }
 
-/// What an update works with, once everything it needs is there.
+impl Target {
+    /// Where it comes from, in words for its log.
+    fn whence(&self) -> String {
+        match &self.origin {
+            Origin::Source { source, .. } => source.clone(),
+            Origin::Release(release) => format!("the release {}", release.tag),
+        }
+    }
+}
+
+/// What an update works with, once everything it needs is there (for a release, only its target: no build).
 struct Ready {
     target: Target,
     build: PathBuf,
@@ -488,14 +509,26 @@ struct Ready {
     env: Vec<(String, String)>,
 }
 
-/// Checks what an update needs: the server's own binary, a build folder of Polybius's own outside the workspace,
-/// cargo and Trunk. What is missing is said as a `BadRequest`.
+/// Checks what an update needs: the server's own binary; for a release, a machine releases are built for and a key to
+/// check them with; else a build folder of Polybius's own outside the workspace, cargo and Trunk. What is missing is
+/// said as a `BadRequest`.
 async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
     let missing = |text: String| ApiError::BadRequest(text.into());
-    state.git.available()?;
     if state.layout.program().is_none() {
         return Err(missing("The server cannot tell where its own binary is.".into()));
     }
+    if let Origin::Release(_) = &target.origin {
+        crate::releases::target().map_err(|e| missing(format!("{e}: update it in developer mode.")))?;
+        if crate::releases::keys().is_empty() {
+            return Err(missing(
+                "This build of Polybius carries no key to check a release's signature with, so it installs no release: \
+                 update it in developer mode (polybius update source local PATH|URL [BRANCH])."
+                    .into(),
+            ));
+        }
+        return Ok(Ready { target, build: PathBuf::new(), path: OsString::new(), env: Vec::new() });
+    }
+    state.git.available()?;
     let build = usable_build_folder(&state.layout).map_err(missing)?;
     let (path, env) = build_path(&state.layout);
     for program in ["cargo", "trunk"] {
@@ -509,15 +542,13 @@ async fn ready(state: &AppState, target: Target) -> ApiResult<Ready> {
     Ok(Ready { target, build, path, env })
 }
 
-/// Why an update cannot start here, if it cannot (what `ready` would say, without a target).
-pub(crate) async fn cannot_start(state: &AppState) -> Option<String> {
-    let target = Target {
-        source: String::new(),
-        reference: String::new(),
-        followed: String::new(),
-        commit: String::new(),
-        by_itself: false,
+/// Why an update cannot start here in `mode`, if it cannot (what `ready` would say, without a target).
+pub(crate) async fn cannot_start(state: &AppState, mode: polybius_protocol::UpdateMode) -> Option<String> {
+    let origin = match mode {
+        polybius_protocol::UpdateMode::Releases => Origin::Release(crate::releases::Release::default()),
+        polybius_protocol::UpdateMode::Developer => Origin::Source { source: String::new(), reference: String::new() },
     };
+    let target = Target { origin, followed: String::new(), commit: String::new(), by_itself: false };
     match ready(state, target).await {
         Ok(_) => None,
         Err(ApiError::BadRequest(problem)) => Some(problem.english()),
@@ -575,13 +606,17 @@ pub async fn start(
     let started_at = now();
     let commit = ready.target.commit.clone();
     let version = named(Some(&ready.target.followed), &commit);
-    step(&commit, words("Getting the source"), started_at);
-    tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.source);
+    let first = match &ready.target.origin {
+        Origin::Source { .. } => words("Getting the source"),
+        Origin::Release(_) => words("Downloading the release"),
+    };
+    step(&commit, first, started_at);
+    tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.whence());
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     remember(&state.layout, &words("{doing}…").with("doing", doing.clone()));
     crate::updates::tell_under_way(state).await;
     tell_agents(&format!(
-        "{} started an update of Polybius to {version} at {}. It builds now (your `session` tool says how far it is); \
+        "{} started an update of Polybius to {version} at {}. It gets ready now (your `session` tool says how far it is); \
          then Polybius restarts, once the work under way ends. Once it is back, your session goes on where it was (it \
          lives on through the restart, or resumes its conversation), and the work the restart cut short is carried \
          on.",
@@ -641,35 +676,127 @@ async fn run(
 ) -> Result<(), String> {
     let log = state.layout.update_log();
     let target = &ready.target;
-    let commit = target.commit.as_str();
+    let place = match &target.origin {
+        Origin::Source { .. } => format!(" in {}", ready.build.display()),
+        Origin::Release(_) => String::new(),
+    };
     std::fs::write(
         &log,
         format!(
-            "Updating to {commit}, {} of {}, asked by {} in {}.\n",
+            "Updating to {}, {} of {}, asked by {}{place}.\n",
+            target.commit,
             target.followed,
-            target.source,
-            who.username,
-            ready.build.display()
+            target.whence(),
+            who.username
         ),
     )
     .map_err(|e| format!("its log could not be written ({e})"))?;
-    check_out(state, &ready, &log).await.map_err(|e| format!("the source could not be checked out ({e})"))?;
     // (A clean of the build folders under way ends first: it never meets a build.)
-    let _no_clean = crate::builds::hold().await;
-    step(commit, words("Building the server"), started_at);
-    build_server(&ready, &log).await.map_err(|e| format!("the server did not build ({e})"))?;
-    step(commit, words("Building the web client"), started_at);
-    build(&ready, &ready.build.join("crates/web"), &["trunk", "build", "--release", "--dist", "dist-release"], &log)
-        .await
-        .map_err(|e| format!("the web client did not build ({e})"))?;
-    step(commit, words("Trying the new version"), started_at);
-    let binary = built_binary(&ready.build);
-    let site = ready.build.join("crates/web/dist-release");
-    if !site.join("index.html").is_file() {
-        return Err("the web client's build has no index.html".into());
+    let _no_clean = match &target.origin {
+        Origin::Source { .. } => Some(crate::builds::hold().await),
+        Origin::Release(_) => None,
+    };
+    let obtained = obtain(state, &ready, &log, started_at).await?;
+    let outcome = install(state, who, asker, &ready, &obtained, started_at, doing).await;
+    // (Still here: it failed. What was downloaded goes; a build stays, for the next one.)
+    if let Some(fetched) = &obtained.fetched {
+        fetched.remove();
     }
-    let printed = try_binary(&binary).await?;
-    note(&log, &format!("The new binary answers: {printed}"));
+    outcome
+}
+
+/// A new version, ready to try: its server, its web client, its browser test (if it has one), the commit it was built
+/// from, and, for a release, what was downloaded.
+#[derive(Debug)]
+pub(crate) struct Obtained {
+    binary: PathBuf,
+    site: PathBuf,
+    test: Option<PathBuf>,
+    commit: String,
+    printed: String,
+    fetched: Option<crate::releases::Fetched>,
+}
+
+/// Gets the new version: builds it from its source, or downloads the release and checks its signature; then tries
+/// its binary (`polybius version`): a release's must say it was built from the commit the release names.
+async fn obtain(state: &AppState, ready: &Ready, log: &Path, started_at: i64) -> Result<Obtained, String> {
+    let target = &ready.target;
+    let commit = target.commit.as_str();
+    let (binary, site, test, fetched) = match &target.origin {
+        Origin::Source { .. } => {
+            check_out(state, ready, log).await.map_err(|e| format!("the source could not be checked out ({e})"))?;
+            step(commit, words("Building the server"), started_at);
+            build_server(ready, log).await.map_err(|e| format!("the server did not build ({e})"))?;
+            step(commit, words("Building the web client"), started_at);
+            build(ready, &ready.build.join("crates/web"), &["trunk", "build", "--release", "--dist", "dist-release"], log)
+                .await
+                .map_err(|e| format!("the web client did not build ({e})"))?;
+            let site = ready.build.join("crates/web/dist-release");
+            if !site.join("index.html").is_file() {
+                return Err("the web client's build has no index.html".into());
+            }
+            let test = Some(ready.build.join("crates/web/tests/e2e/app.test.mjs")).filter(|t| t.is_file());
+            (built_binary(&ready.build), site, test, None)
+        }
+        Origin::Release(release) => {
+            let fetched = crate::releases::fetch(&state.layout, release, &crate::releases::keys(), |line| note(log, line))
+                .await
+                .map_err(|e| format!("the release could not be got ({e})"))?;
+            (fetched.binary.clone(), fetched.web.clone(), fetched.test.clone(), Some(fetched))
+        }
+    };
+    let mut obtained = Obtained { binary, site, test, commit: commit.to_owned(), printed: String::new(), fetched };
+    step(commit, words("Trying the new version"), started_at);
+    let tried = try_binary(&obtained.binary).await.and_then(|printed| {
+        let built = commit_in(&printed);
+        if let Origin::Release(release) = &target.origin {
+            match (&release.commit, &built) {
+                (Some(named), Some(built)) if !named.eq_ignore_ascii_case(built) => {
+                    return Err(format!(
+                        "the release {} says it was built from {}, but its binary from {}",
+                        release.tag,
+                        short(named),
+                        short(built)
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(built) = built {
+                obtained.commit = built;
+            }
+        }
+        Ok(printed)
+    });
+    match tried {
+        Ok(printed) => {
+            note(log, &format!("The new binary answers: {printed}"));
+            obtained.printed = printed;
+            Ok(obtained)
+        }
+        Err(problem) => {
+            if let Some(fetched) = &obtained.fetched {
+                fetched.remove();
+            }
+            Err(problem)
+        }
+    }
+}
+
+/// Tries the new version (its agents, the migration on a copy of the data, its interface), then installs it and
+/// restarts into it. Answers only if something failed (what is installed is then as it was).
+async fn install(
+    state: &AppState,
+    who: &User,
+    asker: Option<Id>,
+    ready: &Ready,
+    obtained: &Obtained,
+    started_at: i64,
+    doing: Words,
+) -> Result<(), String> {
+    let log = state.layout.update_log();
+    let target = &ready.target;
+    let commit = obtained.commit.as_str();
+    let (binary, site) = (obtained.binary.clone(), obtained.site.clone());
     // An agent's life, through the new version's own code (with a stand-in for its harness): a version that breaks
     // the agents is never installed.
     step(commit, words("Testing the agents"), started_at);
@@ -682,13 +809,13 @@ async fn run(
     note(&log, &rehearsed);
     // The interface, used as a person would in a real browser: a version that crashes there is never installed.
     step(commit, words("Trying the interface in a browser"), started_at);
-    let tried = try_in_browser(&state.layout, &ready.build, &binary, &site).await?;
+    let tried = try_in_browser(&state.layout, obtained.test.as_deref(), &binary, &site).await?;
     note(&log, &tried);
     let version = named(Some(&target.followed), commit);
     // (With what its browser test said, so an agent watching the update knows whether the interface was tried.)
     tell_agents(&format!(
-        "The update to {version} finished building at {}, and the new version answers: Polybius installs it and \
-         restarts next. {tried}",
+        "The update to {version} is ready at {} (built, or downloaded and checked), and the new version answers: \
+         Polybius installs it and restarts next. {tried}",
         time_now()
     ))
     .await;
@@ -747,11 +874,12 @@ async fn run(
 async fn check_out(state: &AppState, ready: &Ready, log: &Path) -> Result<(), String> {
     let build = &ready.build;
     let target = &ready.target;
+    let Origin::Source { source, reference } = &target.origin else { return Err("a release has no source".into()) };
     let _folder = FOLDER.lock().await;
     prepare_build_folder(state, build, Some(log)).await?;
-    let spec = format!("+{}:{}", target.reference, fetched_as(&target.followed));
+    let spec = format!("+{reference}:{}", fetched_as(&target.followed));
     let mut fetch = state.git.command();
-    fetch.arg("-C").arg(build).args(["fetch", "--quiet", "--no-tags", "--force", &target.source, &spec]);
+    fetch.arg("-C").arg(build).args(["fetch", "--quiet", "--no-tags", "--force", source, &spec]);
     crate::updates::remote_env(&mut fetch);
     logged(&mut fetch, log)?;
     finish(fetch, SOURCE_TIME, "git fetch").await?;
@@ -882,15 +1010,15 @@ async fn try_binary(binary: &Path) -> Result<String, String> {
     Ok(printed)
 }
 
-/// Runs the new version's test of the whole app in a real browser (`crates/web/tests/e2e/app.test.mjs`, contained:
-/// see `work::browser_test`): what it said, or why it failed. Without the test (an older version), Node or a headless
-/// browser on the server, or if the test cannot begin there (exit 2), it says so and the update goes on: only a step
-/// that ran and failed stops it.
-async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Path) -> Result<String, String> {
-    let test = build.join("crates/web/tests/e2e/app.test.mjs");
-    if !test.is_file() {
+/// Runs the new version's test of the whole app in a real browser (`test`: a build's
+/// `crates/web/tests/e2e/app.test.mjs`, a release's `tests/e2e/app.test.mjs`; contained: see `work::browser_test`):
+/// what it said, or why it failed. Without the test (an older version), Node or a headless browser on the server, or
+/// if the test cannot begin there (exit 2), it says so and the update goes on: only a step that ran and failed stops
+/// it.
+async fn try_in_browser(layout: &Layout, test: Option<&Path>, binary: &Path, site: &Path) -> Result<String, String> {
+    let Some(test) = test else {
         return Ok("The interface was not tried in a browser: this version has no browser test.".into());
-    }
+    };
     let node = crate::tools::current(layout, "node").map(|(_, at)| at).or_else(|| crate::work::node_folder(home().as_deref()));
     let Some(node) = node else {
         return Ok("The interface was not tried in a browser: the server has no Node (polybius tools install node).".into());
@@ -899,7 +1027,7 @@ async fn try_in_browser(layout: &Layout, build: &Path, binary: &Path, site: &Pat
         Ok(chrome) => chrome,
         Err(e) => return Ok(format!("The interface was not tried in a browser: there is no headless browser ({e}).")),
     };
-    let mut command = match crate::work::browser_test(&node, &chrome, &test, binary, site) {
+    let mut command = match crate::work::browser_test(&node, &chrome, test, binary, site) {
         Ok(command) => command,
         Err(e) => return Ok(format!("The interface was not tried in a browser ({e}).")),
     };
@@ -1729,6 +1857,8 @@ pub fn started(state: &AppState) {
     if restart.why == Why::Update {
         // (What the update's build left behind is cleaned at the next quiet moment.)
         crate::builds::due_now();
+        // (And what a release's download left, if anything.)
+        crate::releases::clear(&state.layout);
     }
     let state = state.clone();
     let kept = record.backup.clone().filter(|_| restart.why == Why::Update);
@@ -1856,6 +1986,9 @@ pub(crate) mod tests {
         assert_eq!(named(Some("v1"), id), "v1 · 0123456");
         assert_eq!(named(None, id), "0123456");
         assert_eq!(named(Some(""), id), "0123456");
+        // A release: named by its tag and commit, or its tag alone.
+        assert_eq!(named(Some("v1-alameda.2"), id), "v1-alameda.2 · 0123456");
+        assert_eq!(named(Some("v1-alameda.2"), "v1-alameda.2"), "v1-alameda.2");
     }
 
     #[test]
@@ -1994,6 +2127,61 @@ pub(crate) mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(folder("restart"));
+    }
+
+    #[tokio::test]
+    async fn a_release_is_downloaded_checked_and_tried_before_anything_else() {
+        use crate::releases::{
+            TEST_KEYS,
+            tests::{Signer, archive, listed, stand_in},
+        };
+        let _one = one_update_at_a_time().await;
+        let (state, data, _) = people("deploy-release").await;
+        let ada = Signer::new();
+        let commit = "c".repeat(40);
+        let (name, bytes) = archive(&data, "v1-bravo.2", &commit);
+        let sig = format!("{name}.sig");
+        let signature = ada.sign("v1-bravo.2", &name, &bytes);
+        let listed = serde_json::json!([listed("v1-bravo.2", &commit, &[&name, &sig])]);
+        let repository = stand_in(listed, vec![(name.clone(), bytes), (sig, signature)]).await;
+        let releases = crate::releases::list(&crate::releases::api_of(&repository).unwrap()).await.unwrap();
+        let target = |release: crate::releases::Release| Target {
+            followed: release.tag.clone(),
+            commit: release.commit.clone().unwrap_or_else(|| release.tag.clone()),
+            by_itself: false,
+            origin: Origin::Release(release),
+        };
+        let keys = |given: Vec<crate::releases::Key>| *TEST_KEYS.lock().unwrap() = given;
+        let log = state.layout.update_log();
+        // A build that carries no key installs no release: refused before anything is downloaded.
+        keys(Vec::new());
+        if crate::releases::keys().is_empty() {
+            let refused = ready(&state, target(releases[0].clone())).await.err().unwrap();
+            assert!(refused.to_string().contains("carries no key"), "{refused}");
+        }
+        // Signed by the project's key: downloaded, unpacked, and its binary tried (built from the commit it says).
+        keys(vec![ada.key()]);
+        let ready_now = ready(&state, target(releases[0].clone())).await.unwrap();
+        let obtained = obtain(&state, &ready_now, &log, now()).await.unwrap();
+        assert_eq!(obtained.commit, commit);
+        assert!(obtained.printed.starts_with(&format!("polybius 0.0.0 (commit {commit})")), "{}", obtained.printed);
+        assert!(obtained.site.join("index.html").is_file() && obtained.test.is_some());
+        obtained.fetched.as_ref().unwrap().remove();
+        // A release that says another commit than its binary: refused, and nothing is left.
+        let mut other = releases[0].clone();
+        other.commit = Some("d".repeat(40));
+        let refused = obtain(&state, &ready(&state, target(other)).await.unwrap(), &log, now()).await.unwrap_err();
+        assert!(refused.contains("says it was built from ddddddd, but its binary from ccccccc"), "{refused}");
+        assert!(!state.layout.cache().join("releases").exists());
+        // Signed by another key than the project's: refused.
+        keys(vec![Signer::new().key()]);
+        let refused = obtain(&state, &ready(&state, target(releases[0].clone())).await.unwrap(), &log, now()).await;
+        assert!(refused.unwrap_err().contains("is refused"));
+        assert!(!state.layout.cache().join("releases").exists());
+        keys(Vec::new());
+        set_phase(UpdateState::Idle);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
