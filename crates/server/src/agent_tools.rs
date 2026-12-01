@@ -2311,7 +2311,8 @@ fn workspace_listing() -> Value {
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
                 shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). \
                 Hearing takes the processor half a minute to a minute per minute of sound (the busier the server, the \
-                longer), so a call answers within two and a half minutes with what was heard by then: a longer file \
+                longer), so a call answers within three minutes with what was heard by then (about two minutes of sound \
+                when the model hears at real time, four and a half at twice that): a longer file \
                 (or a long stretch, an hour at most) takes several calls, its answer's `next` saying so and where to go \
                 on from (`from` \"12:34.56\", no word lost or repeated); `from` and `to` choose any stretch. Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \

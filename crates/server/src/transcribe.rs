@@ -24,7 +24,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{
+        LazyLock, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use axum::{Json, extract::State};
@@ -316,11 +319,23 @@ pub fn cut_at_sentence(words: &[Word], from: f64, until: f64) -> (usize, f64) {
 }
 
 /// The transcript of the part of the recording (or video) at `path` from `from` seconds to `to` (its end if none), by
-/// the model (waiting for it): for an agent's `transcribe` of a file, a part at a time, so that voice messages are heard
-/// between two.
-pub async fn transcript_of_part(state: &AppState, path: &Path, from: f64, to: Option<f64>) -> Result<Heard, String> {
-    let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), from, to, ..worker::Ask::default() };
-    part(state, ask, true).await.and_then(|heard| heard.ok_or_else(|| "the model is not loaded".into()))
+/// the model (waiting for it), with the admins' hints and corrections: for an agent's `transcribe` of a file, a part at
+/// a time, so that voice messages are heard between two. With how long the model took to hear it once it was its turn
+/// (see `worker::timed`).
+pub async fn transcript_of_part(
+    state: &AppState,
+    path: &Path,
+    from: f64,
+    to: Option<f64>,
+) -> Result<(Heard, std::time::Duration), String> {
+    if !on(state).await {
+        return Err("transcription is off".into());
+    }
+    let hints = hints::kept(state).await;
+    let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), from, to, hints };
+    let (mut heard, took) = worker::timed(state, &ask, true).await?.ok_or("the model is not loaded")?;
+    corrections::apply(&corrections::kept(state).await, &mut heard.words);
+    Ok((heard, took))
 }
 
 /// The transcript of what `ask` names (a part of a recording), by the model, with the admins' corrections: if it is
@@ -491,16 +506,28 @@ fn in_words(standing: &Standing) -> String {
 
 // ---- The audio -----------------------------------------------------------------------------------------------------
 
+/// Past this moment of a recording, in seconds, a part is reached by seeking in it (by the container's index, or its
+/// frames' headers), not by decoding all that comes before it: a part late in an hour of sound costs what the part does.
+const SEEK_PAST: f64 = 10.0;
+/// How long before a part a seek lands, in seconds, so the decoder has settled when the part begins (an MP3's bit
+/// reservoir, Opus's pre-roll): decoded, not kept.
+const SETTLE: f64 = 1.0;
+
 /// The part of a recording from `from` seconds to `to` (its end if none), decoded, mono at the model's 16 kHz. (Only that
 /// part is kept and resampled: a part of a long recording, or of an hour of video, costs the memory the part does, not
-/// the whole.)
+/// the whole; and a part far into it is sought, not decoded from the start, where the recording allows it.)
 fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<Vec<f32>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
+    let open = || std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"));
     // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
     let margin = 0.05;
     let start = (from - margin).max(0.0);
-    let (wider, rate) = decode_from(Box::new(file), start, to.map(|to| to + margin))
-        .map_err(|e| format!("Could not decode the recording: {e}"))?;
+    let end = to.map(|to| to + margin);
+    let decoded = match decode_part(Box::new(open()?), start, end, true) {
+        // (One that cannot be sought in, or not to before the part: decoded from its start, as any short one is.)
+        Err(Walked::Unseekable) => decode_part(Box::new(open()?), start, end, false),
+        decoded => decoded,
+    };
+    let (wider, rate) = decoded.map_err(|e| format!("Could not decode the recording: {e}"))?;
     let target = redux::RATE as u32;
     let before = from.max(0.0) - start;
     let resampled = resample(&wider, rate, target);
@@ -518,15 +545,27 @@ fn between(audio: &[f32], rate: u32, from: f64, to: Option<f64>) -> &[f32] {
 }
 
 /// Decodes the part of any recording Symphonia reads (Opus too) from `from` seconds to `to` (its end if none), its
-/// channels mixed down: only that part is kept, and decoding stops past it. Answers the samples and their rate.
+/// channels mixed down, from the recording's start: only that part is kept, and decoding stops past it. Answers the
+/// samples and their rate.
 fn decode_from(
     source: Box<dyn symphonia::core::io::MediaSource>,
     from: f64,
     to: Option<f64>,
 ) -> Result<(Vec<f32>, u32), String> {
+    decode_part(source, from, to, false).map_err(|e| e.to_string())
+}
+
+/// The same, sought (`seek`, past `SEEK_PAST`) rather than decoded from the start: `Walked::Unseekable` when the
+/// recording cannot be sought in to before the part.
+fn decode_part(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    from: f64,
+    to: Option<f64>,
+    seek: bool,
+) -> Result<(Vec<f32>, u32), Walked> {
     let mut mono = Vec::new();
-    let mut at: u64 = 0;
-    let rate = walk(source, |frames: &[f32], channels, rate| {
+    let sought = (seek && from > SEEK_PAST).then_some(from - SETTLE);
+    let rate = walk(source, sought, |frames: &[f32], channels, rate, mut at| {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let index = |seconds: f64| (seconds.max(0.0) * f64::from(rate)) as u64;
         let (first, last) = (index(from), to.map(index));
@@ -545,67 +584,130 @@ fn decode_from(
 /// says of itself (a recording made in pieces, as a browser's recorder makes it, may say a wrong length, or none).
 pub fn measure(path: &Path) -> Result<i64, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
-    measure_from(Box::new(file)).map_err(|e| format!("Could not decode the recording: {e}"))
+    measure_from(Box::new(file), &AtomicBool::new(false)).map_err(|e| format!("Could not decode the recording: {e}"))
 }
 
-fn measure_from(source: Box<dyn symphonia::core::io::MediaSource>) -> Result<i64, String> {
+/// The same, of an open file, stopped (an error) as soon as `stop` is set: what asked for it went away.
+pub fn measure_file(file: std::fs::File, stop: &AtomicBool) -> Result<i64, String> {
+    measure_from(Box::new(file), stop).map_err(|e| format!("Could not decode the recording: {e}"))
+}
+
+fn measure_from(source: Box<dyn symphonia::core::io::MediaSource>, stop: &AtomicBool) -> Result<i64, Walked> {
     let mut count: u64 = 0;
-    let rate = walk(source, |frames: &[f32], channels, _| {
+    let rate = walk(source, None, |frames: &[f32], channels, _, _| {
         count += (frames.len() / channels) as u64;
-        true
+        !stop.load(Ordering::Relaxed)
     })?;
+    if stop.load(Ordering::Relaxed) {
+        return Err(Walked::Failed("given up".into()));
+    }
     Ok(i64::try_from(count * 1000 / u64::from(rate)).unwrap_or(i64::MAX))
 }
 
-/// Decodes a recording (the sound of a video too), handing each decoded stretch to `each` (its samples interleaved, its
-/// channels' count and its rate), until it answers false. Answers the sample rate.
+/// Why a recording was not decoded.
+#[derive(Debug)]
+enum Walked {
+    /// It cannot be sought in, or the seek did not land at or before where it was asked to.
+    Unseekable,
+    /// It cannot be read (what went wrong).
+    Failed(String),
+}
+
+impl std::fmt::Display for Walked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Walked::Unseekable => f.write_str("it cannot be sought in"),
+            Walked::Failed(problem) => f.write_str(problem),
+        }
+    }
+}
+
+impl From<&str> for Walked {
+    fn from(problem: &str) -> Self {
+        Walked::Failed(problem.to_owned())
+    }
+}
+
+/// Decodes a recording (the sound of a video too), from its start, or from `seek` seconds (landing at or before it),
+/// handing each decoded stretch to `each` (its samples interleaved, its channels' count, its rate, and its first
+/// frame's place in the recording, counted at that rate), until it answers false. Answers the sample rate.
 fn walk(
     source: Box<dyn symphonia::core::io::MediaSource>,
-    mut each: impl FnMut(&[f32], usize, u32) -> bool,
-) -> Result<u32, String> {
+    seek: Option<f64>,
+    mut each: impl FnMut(&[f32], usize, u32, u64) -> bool,
+) -> Result<u32, Walked> {
     use symphonia::core::{
         codecs::{audio::AudioDecoderOptions, registry::CodecRegistry},
         common::Tier,
         errors::Error,
-        formats::{FormatOptions, TrackType, probe::Hint},
+        formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
         io::MediaSourceStream,
         meta::MetadataOptions,
+        units::Time,
     };
+    let failed = |e: &dyn std::fmt::Display| Walked::Failed(e.to_string());
     let stream = MediaSourceStream::new(source, Default::default());
     let mut format = symphonia::default::get_probe()
         .probe(&Hint::new(), stream, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| failed(&e))?;
     let mut codecs = CodecRegistry::new();
     symphonia::default::register_enabled_codecs(&mut codecs);
     codecs.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
     let track = format.default_track(TrackType::Audio).ok_or("it has no sound")?;
     let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("it has no sound")?.clone();
-    let id = track.id;
-    let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| e.to_string())?;
+    let (id, time_base, start_ts) = (track.id, track.time_base, track.start_ts);
+    let mut decoder = codecs.make_audio_decoder(&params, &AudioDecoderOptions::default()).map_err(|e| failed(&e))?;
+    if let Some(seek) = seek {
+        let time = Time::try_from_secs_f64(seek.max(0.0)).ok_or(Walked::Unseekable)?;
+        format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(id) }).map_err(|_| Walked::Unseekable)?;
+        decoder.reset();
+    }
     let mut frame = Vec::<f32>::new();
     let mut rate = params.sample_rate.unwrap_or(0);
+    // (The place of the next frame handed on; after a seek, counted from where the first packet decoded lies.)
+    let mut at: u64 = 0;
+    let mut placed = seek.is_none();
     loop {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             // (A recording cut short ends where it is cut.)
             Ok(None) | Err(Error::IoError(_)) => break,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(failed(&e)),
         };
         if packet.track_id != id {
             continue;
         }
+        let there = if placed {
+            None
+        } else {
+            let base = time_base.ok_or(Walked::Unseekable)?;
+            let seconds = |ts| base.calc_time_saturating(ts).as_secs_f64();
+            let there = seconds(packet.pts) - seconds(start_ts);
+            // (Landed past where it was asked: the start of the part would be missing.)
+            if there > seek.unwrap_or_default() + 0.001 {
+                return Err(Walked::Unseekable);
+            }
+            Some(there.max(0.0))
+        };
         match decoder.decode(&packet) {
             Ok(buffer) => {
                 rate = buffer.spec().rate();
+                if let Some(there) = there {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let first = (there * f64::from(rate)).round() as u64;
+                    (at, placed) = (first, true);
+                }
                 let channels = buffer.spec().channels().count().max(1);
                 frame.resize(buffer.samples_interleaved(), 0.0);
                 buffer.copy_to_slice_interleaved(&mut frame);
-                if !each(&frame, channels, rate) {
+                let going_on = each(&frame, channels, rate, at);
+                at += (frame.len() / channels) as u64;
+                if !going_on {
                     break;
                 }
             }
             Err(Error::DecodeError(_)) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(failed(&e)),
         }
     }
     if rate == 0 {
@@ -890,8 +992,35 @@ mod tests {
     fn a_recording_is_measured_by_its_sound() {
         // 1.5 s at 8 kHz, stereo: 1500 ms, whatever the channels.
         let samples: Vec<i16> = (0..12_000).flat_map(|_| [100, -100]).collect();
-        assert_eq!(measure_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples)))).unwrap(), 1_500);
-        assert!(measure_from(Box::new(std::io::Cursor::new(b"not a recording".to_vec()))).is_err());
+        let going_on = AtomicBool::new(false);
+        assert_eq!(measure_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples))), &going_on).unwrap(), 1_500);
+        assert!(measure_from(Box::new(std::io::Cursor::new(b"not a recording".to_vec())), &going_on).is_err());
+        // What asked for it went away: it stops, and says so rather than a length.
+        let stopped = measure_from(Box::new(std::io::Cursor::new(wav(8_000, 2, &samples))), &AtomicBool::new(true));
+        assert!(stopped.unwrap_err().to_string().contains("given up"));
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn a_part_far_into_a_recording_is_sought_and_the_same_as_decoded_from_its_start() {
+        // Thirty seconds at 16 kHz, mono, a tone rising all along: each moment its own.
+        let samples: Vec<i16> =
+            (0..480_000).map(|i| ((i as f32 * (0.01 + i as f32 / 4.8e7)).sin() * 8000.0) as i16).collect();
+        let recording = || Box::new(std::io::Cursor::new(wav(16_000, 1, &samples)));
+        let (sought, rate) = decode_part(recording(), 20.0, Some(21.5), true).unwrap();
+        let (whole, _) = decode_part(recording(), 20.0, Some(21.5), false).unwrap();
+        assert_eq!((sought.len(), rate), (24_000, 16_000));
+        assert_eq!(sought, whole);
+        // (It was sought: decoding began a moment before the part, not at the start.)
+        let mut began = None;
+        walk(recording(), Some(19.0), |_, _, _, at| {
+            began.get_or_insert(at);
+            false
+        })
+        .unwrap();
+        assert!(began.is_some_and(|at| at > 15 * 16_000 && at <= 19 * 16_000), "{began:?}");
+        // Near the start, nothing is sought.
+        assert_eq!(decode_part(recording(), 5.0, Some(6.0), true).unwrap().0.len(), 16_000);
     }
 
     #[test]
