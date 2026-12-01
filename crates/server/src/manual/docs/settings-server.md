@@ -14,12 +14,12 @@ What runs, what its source has that is not in it yet, and how Polybius updates (
 
 - **Running** `{version}`: what runs now, with what it follows, and **Up to date**, or the release to install (from releases), or the new commits (a new version may need care: read what changed before moving to it). A version built by hand says so; a build whose commit is not in the source's history (rewritten) installs the source's latest when updated.
 - **Check now**: checks the source at once.
-- Polybius is updated only from a terminal on the server, in the Server view: `polybius update apply` updates it, `polybius rollback` puts the version before back. Each builds the version (from releases: downloads the release and checks its signature), backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
-- **Installs updates by itself** (restarting once no call is under way) or **Installs an update only when someone asks, from the server**.
+- To update now or go back, from a terminal on the server, in the Server view: `polybius update apply` updates it now, `polybius rollback` puts the version before back. Each builds the version (from releases: downloads the release and checks its signature), backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
+- **Checks every … min** (a folder on the server every minute, another git address every 2 minutes, the releases every hour), and installs what it follows by itself: in developer mode each new commit, never an older one; from releases each new release of what it follows. Its restart waits until no call is under way (see `updates`, Updates by themselves).
 - **Updates from**: **Releases** (the project's signed releases, downloaded for this machine: nothing is built on the server) or **Developer mode** (a git repository, built on the server, for those who develop Polybius). Only an admin changes where Polybius updates from.
 - **Repository** (from releases): the repository on GitHub whose releases Polybius installs; empty for the project's own.
 - **Source** (developer mode): any git address (https or ssh) or a folder on the server; empty for the project's own repository.
-- **What Polybius follows**: a version (Versions, from releases: its newest release; Version branches, in developer mode: fixes and features, never a breaking change), in developer mode Development (`dev`, for those who develop Polybius: each new commit is an update), or a tag (Tags: it stays on one version).
+- **What Polybius follows**: a version (Versions, from releases: its newest release; Version branches, in developer mode: fixes and features, never a breaking change), in developer mode Development (`dev`, for those who develop Polybius: each new commit is installed) or another branch, or a tag (Tags: it stays on one version).
 - **Agents that may update**: each agent, with **May update**. An agent one lets updates only when someone with a terminal on the server asks it.
 
 ## Workspaces
