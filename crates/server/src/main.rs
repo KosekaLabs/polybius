@@ -75,6 +75,7 @@ mod notes_order;
 mod note_titles;
 mod notices;
 mod order;
+mod orphans;
 mod parties;
 mod pending;
 mod presence;
@@ -627,6 +628,11 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
+    // (What the version before started, should this process have restarted in place, is waited for as it ends.)
+    let inherited = orphans::adopt_inherited();
+    if inherited > 0 {
+        tracing::info!("{inherited} processes started before the restart are waited for as they end");
+    }
     if let Some(port) = inert {
         INERT.store(true, std::sync::atomic::Ordering::Relaxed);
         return serve_inert(layout, port).await;
