@@ -203,19 +203,14 @@ pub fn side_pill(store: Store) -> View {
 #[component]
 pub fn TasksView() -> View {
     let store = use_context::<Store>();
-    // (The channels a link led into, whose cards stay, open tasks or not.)
-    let linked = create_signal(Vec::<Id>::new());
-    create_effect(move || {
-        if let Some(channel) = store.task_target.with(|t| t.as_ref().and_then(|t| t.task.channel_id))
-            && !linked.with_untracked(|l| l.contains(&channel))
-        {
-            linked.update(|l| l.push(channel));
-        }
-    });
     let channels = create_memo(move || {
         let order = store.channels.with(|all| all.iter().map(|c| c.id).collect::<Vec<_>>());
         let with_tasks: std::collections::HashSet<Id> = store.tasks.with(|t| t.iter().filter_map(|t| t.channel_id).collect());
-        order.into_iter().filter(|id| with_tasks.contains(id) || linked.with(|l| l.contains(id))).collect::<Vec<_>>()
+        // (The channel of the task a link led to shows too, open tasks or not, while that task is looked for or kept
+        // among its closed ones: no longer once the link's job is done.)
+        let led = store.task_target.with(|t| t.as_ref().and_then(|t| t.task.channel_id));
+        let pinned = store.task_pin.with(|t| t.as_ref().and_then(|t| t.channel_id));
+        order.into_iter().filter(|id| with_tasks.contains(id) || [led, pinned].contains(&Some(*id))).collect::<Vec<_>>()
     });
     let page = create_node_ref();
     let missing = Some(tr("That task could not be shown here."));
