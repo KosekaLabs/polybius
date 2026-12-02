@@ -71,37 +71,32 @@ fn named(given: &Value) -> Option<Named> {
     })
 }
 
-/// The task a tool names by its identifier, with its list, if the person the agent works for sees it. A number is
-/// refused: if a task had it before tasks had identifiers, saying which identifier replaced it.
+/// The task a tool names by its identifier, with its list, if the person the agent works for sees it: one they do not
+/// see is answered as one there is not, as the web's route does. A number is refused: if a task had it before tasks had
+/// identifiers (and they see it), citing that task whole, so an agent that meant a rank sees it is another task.
 async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(Task, List), String> {
     let no_id = "Give the task's ID (`task`), as `tasks` shows it: letters and digits, never its rank.";
+    let seen = async |id: &str| -> Result<Option<(Task, List)>, String> {
+        let Some(task) = tasks::task(&state.db, id).await.map_err(said)? else { return Ok(None) };
+        let Ok(list) = tasks::list_of(&state.db, task.channel_id.unwrap_or(0)).await else { return Ok(None) };
+        Ok(tasks::may_see(&caller.asker, &list).then_some((task, list)))
+    };
     let id = match named(&args["task"]) {
         None => return Err(no_id.into()),
         Some(Named::Id(id)) => id,
         Some(Named::Number(number)) => {
             let Some(id) = tasks::renumbered(&state.db, number).await.map_err(said)? else { return Err(no_id.into()) };
-            let seen = match tasks::task(&state.db, &id).await.map_err(said)? {
-                Some(task) => tasks::list_of(&state.db, task.channel_id.unwrap_or(0))
-                    .await
-                    .is_ok_and(|list| tasks::may_see(&caller.asker, &list)),
-                None => false,
-            };
-            if !seen {
-                return Err(no_id.into());
-            }
+            let Some((task, list)) = seen(&id).await? else { return Err(no_id.into()) };
             return Err(format!(
-                "Task {number} is now {}: a task is named by its ID since tasks have one, never by a number. Give its ID \
-                 (`task`: \"{id}\").",
-                tasks::link(&id)
+                "Task {number} is now {}. That is the task numbered {number} before tasks had IDs, which may not be the \
+                 one you mean: a number is never a rank, so \"task {number}\" never names the task at rank {number} of a \
+                 list. A task is named by its ID only: give this one's (`task`: \"{id}\") if it is the one, or read the \
+                 list with `tasks` and give the ID of the task you mean.",
+                cited(&task, &list)
             ));
         }
     };
-    let found = tasks::task(&state.db, &id).await.map_err(said)?;
-    let Some(task) = found else { return Err(format!("There is no task {id}.")) };
-    let list = tasks::list_of(&state.db, task.channel_id.unwrap_or(0)).await.map_err(said)?;
-    if !tasks::may_see(&caller.asker, &list) {
-        return Err(format!("{} cannot see task {id}'s list, so neither can you for them.", caller.asker.display_name));
-    }
+    let Some((task, list)) = seen(&id).await? else { return Err(format!("There is no task {id}.")) };
     of_its_channel(state, caller, &list).await?;
     Ok((task, list))
 }
