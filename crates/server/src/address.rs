@@ -12,6 +12,7 @@ use std::{
 };
 
 use axum::{Json, extract::State};
+use axum_extra::extract::cookie::CookieJar;
 use polybius_protocol::{Address, EditAddress};
 
 use crate::{
@@ -316,16 +317,27 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     Ok(Json(overview(&state.accounts).await?))
 }
 
-/// `PUT /api/address`: an admin moves Polybius to another port.
+/// `PUT /api/address`: an admin moves Polybius to another port. When the session cookie's name follows the port and so
+/// changes, the answer gives the admin's session under the new name too: the page that follows to the new address stays
+/// signed in (everyone else signs in again there).
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
+    jar: CookieJar,
     Json(form): Json<EditAddress>,
-) -> ApiResult<Json<Address>> {
+) -> ApiResult<(CookieJar, Json<Address>)> {
     crate::access::require_of(&state.db, &me, polybius_protocol::access::Act::SetAddress).await?;
+    let before = state.install().session_cookie();
+    let token = jar.get(&before).map(|cookie| cookie.value().to_owned());
     to_completion(async move {
         change(&state, form.port).await?;
-        Ok(Json(overview(&state.accounts).await?))
+        let jar = match token {
+            Some(token) if state.install().session_cookie() != before => {
+                jar.add(crate::auth::session_cookie_now(&state, &token))
+            }
+            _ => jar,
+        };
+        Ok((jar, Json(overview(&state.accounts).await?)))
     })
     .await
 }
@@ -367,5 +379,50 @@ mod tests {
         assert!(url_problem("https://polybius.example.net:0").is_some_and(|p| p.contains("port")));
         assert!(url_problem("https://polybius.example.net:99999").is_some_and(|p| p.contains("port")));
         assert!(url_problem("https://polybius.example.net:https").is_some_and(|p| p.contains("port")));
+    }
+
+    /// The admin who moves Polybius to another port stays signed in at the new address: the answer gives their session
+    /// under the cookie's new name. (Polybius listening itself, on its default address, and not running: the port is
+    /// only stored.)
+    #[tokio::test]
+    async fn the_admin_who_moves_the_port_stays_signed_in() {
+        use crate::auth::{create_account, create_invite, open_session, session_open, token_hash};
+        if configured_url().is_some() || through_tailscale() || std::env::var("POLYBIUS_ADDR").is_ok() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("polybius-move-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
+        let invite = create_invite(&state, None).await.unwrap();
+        let ada = create_account(&state, "ada", "Ada", None, &token_hash(&invite.token)).await.unwrap();
+        let session = open_session(&state, ada.id).await.unwrap();
+        assert_eq!(session.name(), "polybius_session");
+        let moved = |port: u16, cookie: axum_extra::extract::cookie::Cookie<'static>| {
+            let state = state.clone();
+            let ada = ada.clone();
+            async move {
+                // (As a request carries it: only what the answer sets is in its delta.)
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(axum::http::header::COOKIE, format!("{}={}", cookie.name(), cookie.value()).parse().unwrap());
+                let jar = CookieJar::from_headers(&headers);
+                edit(State(state), CurrentUser(ada), jar, Json(EditAddress { port })).await.unwrap()
+            }
+        };
+        let (jar, Json(address)) = moved(3577, session.clone()).await;
+        assert_eq!(address.url, "http://127.0.0.1:3577");
+        assert_eq!(state.install().session_cookie(), "polybius_session_3577");
+        let carried = jar.get("polybius_session_3577").expect("the session under the new name");
+        assert_eq!(carried.value(), session.value());
+        assert!(carried.http_only().unwrap_or(false));
+        assert!(session_open(&state.accounts, &token_hash(carried.value())).await);
+        // Back to the default port: the plain name again. The same port again: nothing more is set.
+        let (jar, _) = moved(3500, carried.clone()).await;
+        assert_eq!(jar.get("polybius_session").map(|c| c.value().to_owned()), Some(session.value().to_owned()));
+        let (jar, _) = moved(3500, session.clone()).await;
+        use axum::response::IntoResponse;
+        assert!(jar.into_response().headers().get(axum::http::header::SET_COOKIE).is_none());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
