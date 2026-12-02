@@ -2127,7 +2127,8 @@ mod tests {
                   "api": { "messages": { "base_url": at("/inference/anthropic/v1/") } },
                   "recommended_api": "messages" },
                 { "id": "gpt-5.5", "name": "GPT-5.5", "type": "chat",
-                  "capabilities": { "reasoning": { "supported": true, "effort": ["low", "medium", "high"] } },
+                  "capabilities": { "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "xhigh"] } },
+                  "limit": { "context": 1_050_000, "input": 922_000, "output": 128_000 },
                   "api": { "responses": { "base_url": at("/inference/openai/v1") } },
                   "recommended_api": "responses" },
                 // (Recommended through an API Polybius does not speak: through the other it speaks.)
@@ -2237,6 +2238,10 @@ mod tests {
         assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("responses"), Some(format!("{site}/inference/openai/v1"))));
         let endpoint = crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"].clone();
         assert_eq!((endpoint["api"].as_str(), endpoint["thinking"].as_str()), (Some("responses"), Some("summarized")));
+        // (Its window holds what it writes too: what it reads, apart; the efforts it offers, for its summaries.)
+        let limits = (endpoint["window"].as_u64(), endpoint["input"].as_u64(), endpoint["output"].as_u64());
+        assert_eq!(limits, (Some(1_050_000), Some(922_000), Some(128_000)));
+        assert_eq!(endpoint["efforts"], json!(["none", "low", "medium", "high", "xhigh"]));
         let refused = choose_with(&state, claude, &code, Some("gemini-deep-think"), None).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))), "{refused:?}");
         assert_eq!(choice().await.model.as_deref(), Some("gpt-5.5"));

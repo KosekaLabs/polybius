@@ -19,9 +19,10 @@
 //!   given back as it came, with its summary.
 //! - **Google's Gemini** (`POST …/models/{model}:streamGenerateContent?alt=sse`, OpenCode Zen's Gemini models): the
 //!   system prompt as `systemInstruction`, the conversation as `contents` of the roles `user` and `model` (text,
-//!   `inlineData` pictures, `functionCall`, and `functionResponse` by the call's name, and its id when Gemini gave one),
-//!   the tools as `functionDeclarations`, their schemas brought to the part of JSON Schema Gemini takes
-//!   (`gemini_schema`); chunks of `candidates[0].content.parts`, a `finishReason`, `usageMetadata`. Each part's
+//!   `inlineData` pictures, `functionCall`, and `functionResponse` paired with its call by the call's name and place,
+//!   and by its id only for the model that named it), the tools as `functionDeclarations`, their schemas brought to the
+//!   part of JSON Schema Gemini takes (`gemini_schema`); chunks of `candidates[0].content.parts`, a `finishReason`
+//!   (`STOP`, or `MAX_TOKENS` when cut short; any other a failure by its name), `usageMetadata`. Each part's
 //!   `thoughtSignature` is given back on that part, as Gemini needs with tools while it thinks.
 //!
 //! - **Thinking:** a model thinks as its catalog says it can (`Endpoint::thinking`): an Anthropic model adaptively for
@@ -30,7 +31,7 @@
 //!   thinking level its effort names (or a budget, for one before levels), its thoughts summarized
 //!   (`includeThoughts`). An OpenAI-compatible model is given back its thoughts in the field its catalog names
 //!   (`reasoning_field`, Zen's `compatibility.reasoning_field`), and no other is (a server that does not know the field
-//!   may refuse it). What one API sealed is given back to that API alone (`conversation::Seal`).
+//!   may refuse it). What a model sealed is given back to that model alone (`conversation::Seal`).
 //! - **Failures:** a request that fails for a reason that passes (429, 5xx, Anthropic's `overloaded_error`, the
 //!   connection, a stream cut short, an error inside the stream of the same kinds) is tried again after a while that
 //!   grows (or the time `retry-after` says), up to `ATTEMPTS` and two minutes of waiting in all (`MOST_WAIT`); a
@@ -39,7 +40,8 @@
 //!   the harness compacts the conversation and tries again (see `compact`), and learns the window from the words when
 //!   they say it (`stated_window`); a request refused for what the stored conversation holds (a picture the model does
 //!   not take, tool uses' ids its API does not accept, a seal it cannot check) is mended and tried once more (`mend`);
-//!   any other failure ends the turn with the provider's own words.
+//!   a tool call Gemini wrote ill (`Failure::Slip`) is asked again once; any other failure ends the turn with the
+//!   provider's own words.
 //! - **What it may write:** each request asks for no more than the room its window has left (`Endpoint::limit`, see
 //!   `compact::Marks::room`), nor more than the model's most (`most_output`), in every API.
 
@@ -65,7 +67,8 @@ pub enum Api {
 }
 
 /// Where the model is reached, and how: the gateway's address and the session's token for it (never a key), the API,
-/// the model and its effort, and what is known of the model (its window, the most it writes, whether it reads pictures).
+/// the model and its effort, and what is known of the model (its window, the most it reads, the most it writes,
+/// whether it reads pictures, the efforts it offers).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub url: String,
@@ -74,8 +77,15 @@ pub struct Endpoint {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    /// The efforts the model offers, as its catalog lists them (none when it lists none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
     #[serde(default)]
     pub window: Option<u64>,
+    /// The most the model reads in one request, when its catalog says it apart from its window (OpenAI's models, whose
+    /// window holds what they write too): the conversation is kept within it (see `compact::Marks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
     #[serde(default)]
     pub output: Option<u64>,
     #[serde(default)]
@@ -150,6 +160,9 @@ pub enum Failure {
     Token(String),
     /// The conversation no longer fits the model's window (see `overflow`).
     Overflow(String),
+    /// The model slipped as it wrote (Gemini's tool call written ill, `MALFORMED_FUNCTION_CALL`): asked again at once,
+    /// once at most, then failed for good.
+    Slip(String),
     /// Refused for good: with the status, when an HTTP one said it (a 400 may be mended, see `mend`).
     Final {
         why: String,
@@ -300,9 +313,9 @@ fn stream_failure(error: &Value) -> Failure {
 
 /// Mends the conversation for a request its provider refused (a 400, its words `why`) for what the conversation holds,
 /// if it can: a picture the model does not take, each replaced by a note; tool uses' ids its API does not accept, each
-/// written anew in a form every API takes (nine letters and digits, the same for a use and its result); seals its API
-/// cannot check (OpenAI's Responses' sealed reasoning, Gemini's thought signatures: another model's, or spoilt), each
-/// let go. Whether it changed anything (then the request is tried once more).
+/// written anew in a form every API takes (nine letters and digits, the same for a use and its result); seals its model
+/// cannot check (OpenAI's Responses' sealed reasoning, Gemini's thought signatures, spoilt: another model's are never
+/// given), each let go. Whether it changed anything (then the request is tried once more).
 pub fn mend(messages: &mut [Message], why: &str) -> bool {
     let lower = why.to_lowercase();
     let mut changed = false;
@@ -333,12 +346,19 @@ pub fn mend(messages: &mut [Message], why: &str) -> bool {
     if lower.contains("tool") && (lower.contains("id") || lower.contains("pattern")) {
         for message in messages.iter_mut() {
             for block in &mut message.content {
-                if let Block::ToolUse { id, .. } | Block::ToolResult { id, .. } = block {
-                    let fresh = portable_id(id);
-                    if *id != fresh {
-                        *id = fresh;
-                        changed = true;
+                let (id, named_by) = match block {
+                    Block::ToolUse { id, named_by, .. } => (id, Some(named_by)),
+                    Block::ToolResult { id, .. } => (id, None),
+                    _ => continue,
+                };
+                let fresh = portable_id(id);
+                if *id != fresh {
+                    *id = fresh;
+                    // (No longer the id its model named.)
+                    if let Some(named_by) = named_by {
+                        *named_by = None;
                     }
+                    changed = true;
                 }
             }
         }
@@ -448,8 +468,8 @@ pub async fn ask(
     let mut reader = match endpoint.api {
         Api::OpenAi => Reader::OpenAi(OpenAiStream::default()),
         Api::Anthropic => Reader::Anthropic(AnthropicStream::default()),
-        Api::Responses => Reader::Responses(ResponsesStream::default()),
-        Api::Gemini => Reader::Gemini(GeminiStream::default()),
+        Api::Responses => Reader::Responses(ResponsesStream { model: endpoint.model.clone(), ..Default::default() }),
+        Api::Gemini => Reader::Gemini(GeminiStream { model: endpoint.model.clone(), ..Default::default() }),
     };
     // (A server that answers whole rather than streamed is read as one event.)
     let whole =
@@ -796,7 +816,7 @@ impl OpenAiStream {
         }
         for (n, (id, name, arguments)) in self.calls.into_iter().enumerate() {
             let id = if id.is_empty() { format!("call_{n}") } else { id };
-            content.push(Block::ToolUse { id, name, input: parsed_input(&arguments), seal: None });
+            content.push(Block::ToolUse { id, name, input: parsed_input(&arguments), seal: None, named_by: None });
         }
         let truncated = self.finish.as_deref() == Some("length");
         let id = if self.id.is_empty() { new_id("msg") } else { self.id };
@@ -1008,7 +1028,7 @@ impl AnthropicStream {
                     seal: None,
                 }),
                 "redacted_thinking" => Some(Block::Redacted { data: b.data }),
-                "tool_use" => Some(Block::ToolUse { id: b.id, name: b.name, input: parsed_input(&b.json), seal: None }),
+                "tool_use" => Some(Block::ToolUse { id: b.id, name: b.name, input: parsed_input(&b.json), seal: None, named_by: None }),
                 _ => None,
             })
             .collect();
@@ -1036,9 +1056,9 @@ pub fn responses_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
             Role::Assistant => {
                 for block in &message.content {
                     match block {
-                        // (Only its own reasoning, sealed: another API's thoughts it could not check.)
+                        // (Only its own reasoning, sealed: another model's thoughts it could not check.)
                         Block::Thinking { text, seal, .. } => {
-                            if let Some(sealed) = Seal::of(seal.as_ref(), Api::Responses) {
+                            if let Some(sealed) = Seal::of(seal.as_ref(), Api::Responses, &endpoint.model) {
                                 let summary: Vec<Value> = Some(text)
                                     .filter(|t| !t.is_empty())
                                     .map(|t| json!({ "type": "summary_text", "text": t }))
@@ -1134,9 +1154,11 @@ fn result_text(endpoint: &Endpoint, text: &str, is_error: bool, images: &[Image]
     text
 }
 
-/// A streamed answer of OpenAI's Responses, as it comes: its output items by index, and how it ended.
+/// A streamed answer of OpenAI's Responses, as it comes: its output items by index, and how it ended; the model it is of,
+/// whose seals its reasoning's are.
 #[derive(Default)]
 struct ResponsesStream {
+    model: String,
     id: String,
     items: Vec<Item>,
     /// Its end: `completed`, or `incomplete` with why.
@@ -1293,7 +1315,8 @@ impl ResponsesStream {
         for item in self.items {
             match item.kind.as_str() {
                 "reasoning" if !item.text.is_empty() || !item.sealed.is_empty() => {
-                    let seal = (!item.sealed.is_empty()).then_some(Seal { api: Api::Responses, data: item.sealed });
+                    let seal = (!item.sealed.is_empty())
+                        .then(|| Seal { api: Api::Responses, model: self.model.clone(), data: item.sealed });
                     content.push(Block::Thinking { text: item.text, signature: None, seal });
                 }
                 "message" => {
@@ -1304,7 +1327,7 @@ impl ResponsesStream {
                 }
                 "function_call" => {
                     let id = if item.call_id.is_empty() { new_id("call") } else { item.call_id };
-                    content.push(Block::ToolUse { id, name: item.name, input: parsed_input(&item.arguments), seal: None });
+                    content.push(Block::ToolUse { id, name: item.name, input: parsed_input(&item.arguments), seal: None, named_by: None });
                 }
                 _ => {}
             }
@@ -1331,20 +1354,34 @@ const GEMINI_OUTPUT: u64 = 65_536;
 const UNSEALED_CALL: &str = "skip_thought_signature_validator";
 
 /// A request's body in Gemini's `generateContent`: the system prompt as its `systemInstruction`, the conversation as
-/// `contents` (the model's parts with the seals Gemini put on them, a tool's result as a `functionResponse` by the
-/// call's name and id, the pictures tools gave after them when the model reads pictures), the tools as
-/// `functionDeclarations` (their schemas brought to what Gemini takes, `gemini_schema`), its thinking as its catalog
-/// says, and the most it may write.
+/// `contents` (the model's parts with the seals it put on them, a tool's result as a `functionResponse` by the call's
+/// name, and by its id only where the model named it, the pictures tools gave after them when the model reads
+/// pictures), the tools as `functionDeclarations` (their schemas brought to what Gemini takes, `gemini_schema`), its
+/// thinking as its catalog says (or as little as its lowest level, its thoughts not shown, for a summary: see
+/// `compact::summarising`), and the most it may write.
+///
+/// A call's id is Gemini's own, which only the model that named it is given back (`Block::ToolUse::named_by`); a
+/// call the harness named (Gemini gave it none, or it was another model's) goes without one, and its result is paired
+/// with it by its name and its place, as Gemini pairs them.
 pub fn gemini_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messages: &[Message]) -> Value {
-    let named: std::collections::HashMap<&str, &str> =
-        messages.iter().flat_map(Message::tool_uses).map(|(id, name, _)| (id, name)).collect();
+    let own = |named_by: &Option<String>| named_by.as_deref() == Some(endpoint.model.as_str());
+    // (Each call's name, and whether its id is the model's own.)
+    let calls: std::collections::HashMap<&str, (&str, bool)> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolUse { id, name, named_by, .. } => Some((id.as_str(), (name.as_str(), own(named_by)))),
+            _ => None,
+        })
+        .collect();
+    let sealed = |seal: &Option<Seal>| Seal::of(seal.as_ref(), Api::Gemini, &endpoint.model).map(str::to_owned);
     let thinks = endpoint.thinking.is_some();
     let contents: Vec<Value> = merged(messages)
         .iter()
         .map(|message| {
             let mut parts: Vec<Value> = Vec::new();
             let signed = |mut part: Value, seal: &Option<Seal>| {
-                if let Some(sealed) = Seal::of(seal.as_ref(), Api::Gemini) {
+                if let Some(sealed) = sealed(seal) {
                     part["thoughtSignature"] = json!(sealed);
                 }
                 part
@@ -1353,18 +1390,19 @@ pub fn gemini_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
                 Role::Assistant => {
                     for block in &message.content {
                         match block {
-                            // (Only its own thoughts, sealed: another API's it could not check.)
-                            Block::Thinking { text, seal, .. } if Seal::of(seal.as_ref(), Api::Gemini).is_some() => {
+                            // (Only its own thoughts, sealed: another model's it could not check.)
+                            Block::Thinking { text, seal, .. } if sealed(seal).is_some() => {
                                 parts.push(signed(json!({ "text": text, "thought": true }), seal));
                             }
-                            Block::Text { text, seal }
-                                if !text.is_empty() || Seal::of(seal.as_ref(), Api::Gemini).is_some() =>
-                            {
+                            Block::Text { text, seal } if !text.is_empty() || sealed(seal).is_some() => {
                                 parts.push(signed(json!({ "text": text }), seal));
                             }
-                            Block::ToolUse { id, name, input, seal } => {
-                                let call = json!({ "functionCall": { "id": id, "name": name, "args": input } });
-                                let mut part = signed(call, seal);
+                            Block::ToolUse { id, name, input, seal, named_by } => {
+                                let mut call = json!({ "name": name, "args": input });
+                                if own(named_by) {
+                                    call["id"] = json!(id);
+                                }
+                                let mut part = signed(json!({ "functionCall": call }), seal);
                                 if thinks && part.get("thoughtSignature").is_none() {
                                     part["thoughtSignature"] = json!(UNSEALED_CALL);
                                 }
@@ -1378,10 +1416,13 @@ pub fn gemini_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
                     let mut pictures: Vec<Value> = Vec::new();
                     for block in &message.content {
                         if let Block::ToolResult { id, text, is_error, images } = block {
-                            let name = named.get(id.as_str()).copied().unwrap_or("tool");
+                            let (name, own_id) = calls.get(id.as_str()).copied().unwrap_or(("tool", false));
                             let output = result_text(endpoint, text, *is_error, images);
-                            let response = json!({ "name": name, "content": output });
-                            parts.push(json!({ "functionResponse": { "id": id, "name": name, "response": response } }));
+                            let mut said = json!({ "name": name, "response": { "name": name, "content": output } });
+                            if own_id {
+                                said["id"] = json!(id);
+                            }
+                            parts.push(json!({ "functionResponse": said }));
                             if endpoint.images {
                                 for image in images {
                                     pictures.push(json!({ "text": format!("The picture that the tool use {id} gave:") }));
@@ -1433,23 +1474,25 @@ pub fn gemini_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
         config.insert("maxOutputTokens".into(), json!(asked_output(endpoint)));
     }
     // Its thinking, as its catalog says: at the level its effort names (Gemini 3 on), or with a budget its effort sets
-    // (those before; the model's own when none is), its thoughts summarized.
-    if let Some(thinking) = &endpoint.thinking {
-        let mut said = json!({ "includeThoughts": true });
-        match (thinking.as_str(), endpoint.effort.as_deref()) {
-            ("budget", effort) => {
-                said["thinkingBudget"] = json!(match effort {
-                    Some("minimal") => 512,
-                    Some("low") => 2048,
-                    Some("medium") => 8192,
-                    Some("high") => 24_576,
-                    _ => -1,
-                });
-            }
-            (_, Some(effort)) => said["thinkingLevel"] = json!(effort),
-            (_, None) => {}
-        }
-        config.insert("thinkingConfig".into(), said);
+    // (those before; the model's own when none is), its thoughts summarized. Asked to think not (a summary, see
+    // `compact::summarising`), a model of levels thinks at the one its effort names, its thoughts not shown: Gemini 3
+    // cannot be asked not to think at all, and would think at its own level, the highest.
+    let budget = |effort: Option<&str>| match effort {
+        Some("minimal") => 512,
+        Some("low") => 2048,
+        Some("medium") => 8192,
+        Some("high") => 24_576,
+        _ => -1,
+    };
+    let thinking = match (endpoint.thinking.as_deref(), endpoint.effort.as_deref()) {
+        (Some("budget"), effort) => Some(json!({ "includeThoughts": true, "thinkingBudget": budget(effort) })),
+        (Some(_), Some(effort)) => Some(json!({ "includeThoughts": true, "thinkingLevel": effort })),
+        (Some(_), None) => Some(json!({ "includeThoughts": true })),
+        (None, Some(effort)) => Some(json!({ "includeThoughts": false, "thinkingLevel": effort })),
+        (None, None) => None,
+    };
+    if let Some(thinking) = thinking {
+        config.insert("thinkingConfig".into(), thinking);
     }
     if !config.is_empty() {
         body["generationConfig"] = Value::Object(config);
@@ -1579,9 +1622,10 @@ pub fn gemini_schema(schema: &Value, root: bool) -> Option<Value> {
 }
 
 /// A streamed answer of Gemini's, as it comes: its parts made blocks (the parts of a text or a thought in a row made
-/// one, each with the seal it came with), why it finished, what it took.
+/// one, each with the seal it came with), why it finished, what it took; the model it is of, whose seals they are.
 #[derive(Default)]
 struct GeminiStream {
+    model: String,
     id: String,
     blocks: Vec<Block>,
     finish: Option<String>,
@@ -1616,21 +1660,26 @@ impl GeminiStream {
         for part in candidate["content"]["parts"].as_array().into_iter().flatten() {
             self.part(part);
         }
-        if let Some(finish) = candidate["finishReason"].as_str() {
+        // (None, or an empty one, while it streams on.)
+        if let Some(finish) = candidate["finishReason"].as_str().filter(|f| !f.is_empty()) {
             self.finish = Some(finish.to_owned());
         }
         Ok(())
     }
 
-    /// One part: a tool call a block of its own, a text or a thought added to the one before it of its kind (unless
-    /// each came with a seal of its own), a seal alone (an empty text, as a stream ends) put on the block before.
+    /// One part: a tool call a block of its own (its id kept as Gemini's when Gemini gave one, see `gemini_body`), a
+    /// text or a thought added to the one before it of its kind while that one has no seal yet (text after a sealed
+    /// part begins a block of its own), a seal alone (an empty text, as a stream ends) put on the block before.
     fn part(&mut self, part: &Value) {
-        let seal = part["thoughtSignature"].as_str().map(|data| Seal { api: Api::Gemini, data: data.to_owned() });
+        let seal =
+            part["thoughtSignature"].as_str().map(|data| Seal { api: Api::Gemini, model: self.model.clone(), data: data.to_owned() });
         if let Some(call) = part.get("functionCall") {
-            let id = call["id"].as_str().filter(|id| !id.is_empty()).map_or_else(|| new_id("call"), str::to_owned);
+            let given = call["id"].as_str().filter(|id| !id.is_empty());
+            let id = given.map_or_else(|| new_id("call"), str::to_owned);
+            let named_by = given.map(|_| self.model.clone());
             let name = call["name"].as_str().unwrap_or_default().to_owned();
             let input = call["args"].as_object().map_or_else(|| json!({}), |args| Value::Object(args.clone()));
-            self.blocks.push(Block::ToolUse { id, name, input, seal });
+            self.blocks.push(Block::ToolUse { id, name, input, seal, named_by });
             return;
         }
         let Some(text) = part["text"].as_str() else { return };
@@ -1654,11 +1703,9 @@ impl GeminiStream {
             _ => None,
         };
         match same {
-            Some((held, kept)) if kept.is_none() || seal.is_none() => {
+            Some((held, kept @ None)) => {
                 held.push_str(text);
-                if seal.is_some() {
-                    *kept = seal;
-                }
+                *kept = seal;
             }
             _ if thought => self.blocks.push(Block::Thinking { text: text.to_owned(), signature: None, seal }),
             _ => self.blocks.push(Block::Text { text: text.to_owned(), seal }),
@@ -1676,15 +1723,24 @@ impl GeminiStream {
         let Some(finish) = self.finish else {
             return Err(Failure::Passing { why: "the model's answer ended before it was whole".into(), after: None });
         };
+        // (It finished, or wrote all it was let write; any other end is a failure, by its name: for good, but for a
+        // tool call written ill, which another try may write well.)
         match finish.as_str() {
+            "STOP" | "MAX_TOKENS" => {}
             "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE" => {
                 return Err(declined(&finish));
             }
-            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
-                let why = format!("the model wrote a tool call it could not make ({finish})");
-                return Err(Failure::Passing { why, after: None });
+            "MALFORMED_FUNCTION_CALL" => {
+                return Err(Failure::Slip(format!("API Error: the model wrote a tool call it could not make ({finish})")));
             }
-            _ => {}
+            "UNEXPECTED_TOOL_CALL" => {
+                let why = format!("API Error: the model called a tool it may not use in this request ({finish})");
+                return Err(Failure::Final { why, status: None });
+            }
+            other => {
+                let why = format!("API Error: the model's answer ended without finishing ({other})");
+                return Err(Failure::Final { why, status: None });
+            }
         }
         let content = self
             .blocks
@@ -1800,7 +1856,7 @@ pub(crate) mod tests {
             [
                 Block::Thinking { text: "Let me see.".into(), signature: None, seal: None },
                 Block::Text { text: "I look.".into(), seal: None },
-                Block::ToolUse { id: "call_1".into(), name: "Read".into(), input: json!({ "file_path": "/workspace/a.rs" }), seal: None },
+                Block::ToolUse { id: "call_1".into(), name: "Read".into(), input: json!({ "file_path": "/workspace/a.rs" }), seal: None, named_by: None },
             ]
         );
         assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
@@ -1823,7 +1879,7 @@ pub(crate) mod tests {
                 role: Role::Assistant,
                 content: vec![
                     Block::Thinking { text: "Hm.".into(), signature: None, seal: None },
-                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None },
+                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None, named_by: None },
                 ],
             },
             Message {
@@ -1882,7 +1938,7 @@ pub(crate) mod tests {
             answer.message.content,
             [
                 Block::Thinking { text: "Edit it.".into(), signature: Some("sig==".into()), seal: None },
-                Block::ToolUse { id: "toolu_1".into(), name: "Edit".into(), input: json!({ "file_path": "/a" }), seal: None },
+                Block::ToolUse { id: "toolu_1".into(), name: "Edit".into(), input: json!({ "file_path": "/a" }), seal: None, named_by: None },
             ]
         );
         assert_eq!(answer.usage, Usage { input: 10, cache_read: 900, cache_write: 90, output: 42 });
@@ -1904,7 +1960,7 @@ pub(crate) mod tests {
                     // (Another API's thought is left out; Anthropic's is given back.)
                     Block::Thinking { text: "Hm.".into(), signature: None, seal: None },
                     Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
-                    Block::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None },
+                    Block::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None, named_by: None },
                 ],
             },
             Message::user("Wait."),
@@ -2027,7 +2083,7 @@ pub(crate) mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![Block::ToolUse { id: "toolu_01:x/y".into(), name: "Read".into(), input: json!({}), seal: None }],
+                content: vec![Block::ToolUse { id: "toolu_01:x/y".into(), name: "Read".into(), input: json!({}), seal: None, named_by: None }],
             },
             Message {
                 role: Role::User,
@@ -2174,6 +2230,7 @@ pub(crate) mod tests {
         let events = responses_events("I look.", &[("call_1", "Read", json!({ "file_path": "/workspace/a.rs" }))], None);
         let (url, seen) = fake_model(vec![Ok(events)]).await;
         let at = Endpoint {
+            model: "gpt-5.5".into(),
             effort: Some("high".into()),
             thinking: Some("summarized".into()),
             output: Some(128_000),
@@ -2181,7 +2238,8 @@ pub(crate) mod tests {
         };
         let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
         let answer = ask(&client(), &at, "Be good.", &tools, &[Message::user("Look.")]).await.unwrap();
-        let sealed = Some(Seal { api: Api::Responses, data: "sealed==".into() });
+        // (Its reasoning sealed by the model that wrote it.)
+        let sealed = Some(Seal { api: Api::Responses, model: "gpt-5.5".into(), data: "sealed==".into() });
         assert_eq!(
             answer.message.content,
             [
@@ -2191,7 +2249,8 @@ pub(crate) mod tests {
                     id: "call_1".into(),
                     name: "Read".into(),
                     input: json!({ "file_path": "/workspace/a.rs" }),
-                    seal: None
+                    seal: None,
+                    named_by: None,
                 },
             ]
         );
@@ -2210,19 +2269,23 @@ pub(crate) mod tests {
 
     #[test]
     fn a_conversation_in_responses_items() {
-        let at = endpoint("http://x/v1", Api::Responses);
+        let at = Endpoint { model: "gpt-5.5".into(), ..endpoint("http://x/v1", Api::Responses) };
         let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
+        let sealed = |api: Api, model: &str, data: &str| Some(Seal { api, model: model.into(), data: data.into() });
         let messages = [
             Message::user("Look."),
             Message {
                 role: Role::Assistant,
                 content: vec![
-                    // (Its own reasoning given back sealed; another API's thoughts are not.)
-                    Block::Thinking { text: "Hm.".into(), signature: None, seal: Some(Seal { api: Api::Responses, data: "enc".into() }) },
+                    // (Its own reasoning given back sealed; another model's thoughts are not, even of the same API,
+                    // nor a seal kept before seals named their model.)
+                    Block::Thinking { text: "Hm.".into(), signature: None, seal: sealed(Api::Responses, "gpt-5.5", "enc") },
                     Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
-                    Block::Thinking { text: "So.".into(), signature: None, seal: Some(Seal { api: Api::Gemini, data: "g".into() }) },
+                    Block::Thinking { text: "So.".into(), signature: None, seal: sealed(Api::Gemini, "gpt-5.5", "g") },
+                    Block::Thinking { text: "Grok's.".into(), signature: None, seal: sealed(Api::Responses, "grok-4.7", "x") },
+                    Block::Thinking { text: "Old.".into(), signature: None, seal: sealed(Api::Responses, "", "o") },
                     Block::Text { text: "I list.".into(), seal: None },
-                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None },
+                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None, named_by: None },
                 ],
             },
             Message {
@@ -2327,9 +2390,16 @@ pub(crate) mod tests {
                     id: "fc_1".into(),
                     name: "Read".into(),
                     input: json!({ "file_path": "/workspace/a.rs" }),
-                    seal: Some(Seal { api: Api::Gemini, data: "sig-gemini==".into() }),
+                    seal: Some(Seal { api: Api::Gemini, model: "gemini-4-neon".into(), data: "sig-gemini==".into() }),
+                    named_by: Some("gemini-4-neon".into()),
                 },
-                Block::ToolUse { id: "fc_2".into(), name: "Glob".into(), input: json!({ "pattern": "*" }), seal: None },
+                Block::ToolUse {
+                    id: "fc_2".into(),
+                    name: "Glob".into(),
+                    input: json!({ "pattern": "*" }),
+                    seal: None,
+                    named_by: Some("gemini-4-neon".into()),
+                },
             ]
         );
         assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
@@ -2358,22 +2428,45 @@ pub(crate) mod tests {
 
     #[test]
     fn a_conversation_in_gemini_contents() {
-        let at = Endpoint { thinking: Some("level".into()), images: true, ..endpoint("http://x/v1", Api::Gemini) };
+        let at = Endpoint {
+            model: "gemini-4-neon".into(),
+            thinking: Some("level".into()),
+            images: true,
+            ..endpoint("http://x/v1", Api::Gemini)
+        };
         let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
-        let gemini = |data: &str| Some(Seal { api: Api::Gemini, data: data.into() });
+        let sealed = |api: Api, model: &str, data: &str| Some(Seal { api, model: model.into(), data: data.into() });
+        let neon = |data: &str| sealed(Api::Gemini, "gemini-4-neon", data);
         let messages = [
             Message::user("Look."),
             Message {
                 role: Role::Assistant,
                 content: vec![
-                    // (Its own thought and seals given back; another API's thoughts and seals are not.)
-                    Block::Thinking { text: "Hm.".into(), signature: None, seal: gemini("t") },
+                    // (Its own thought and seals given back; another API's or another Gemini's thoughts and seals are
+                    // not.)
+                    Block::Thinking { text: "Hm.".into(), signature: None, seal: neon("t") },
                     Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
-                    Block::Thinking { text: "So.".into(), signature: None, seal: Some(Seal { api: Api::Responses, data: "e".into() }) },
+                    Block::Thinking { text: "So.".into(), signature: None, seal: sealed(Api::Responses, "gemini-4-neon", "e") },
+                    Block::Thinking { text: "Flash's.".into(), signature: None, seal: sealed(Api::Gemini, "gemini-3.5-flash", "f") },
                     Block::Text { text: "I list.".into(), seal: None },
-                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: gemini("u") },
-                    // (A call it did not see made: told so, for a model that thinks to go on.)
-                    Block::ToolUse { id: "toolu_2".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None },
+                    // (Its own call, by the id it named.)
+                    Block::ToolUse {
+                        id: "c1".into(),
+                        name: "Bash".into(),
+                        input: json!({ "command": "ls" }),
+                        seal: neon("u"),
+                        named_by: Some("gemini-4-neon".into()),
+                    },
+                    // (Calls it did not see made: another API's, another Gemini's, by no id, told so for a model
+                    // that thinks to go on.)
+                    Block::ToolUse { id: "toolu_2".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None, named_by: None },
+                    Block::ToolUse {
+                        id: "fc_3".into(),
+                        name: "Glob".into(),
+                        input: json!({}),
+                        seal: sealed(Api::Gemini, "gemini-3.5-flash", "v"),
+                        named_by: Some("gemini-3.5-flash".into()),
+                    },
                 ],
             },
             Message {
@@ -2381,6 +2474,7 @@ pub(crate) mod tests {
                 content: vec![
                     Block::ToolResult { id: "c1".into(), text: "a.rs".into(), is_error: false, images: vec![picture] },
                     Block::ToolResult { id: "toolu_2".into(), text: "gone".into(), is_error: true, images: Vec::new() },
+                    Block::ToolResult { id: "fc_3".into(), text: "b.rs".into(), is_error: false, images: Vec::new() },
                 ],
             },
             Message::user("Also b."),
@@ -2394,11 +2488,13 @@ pub(crate) mod tests {
                     { "text": "Hm.", "thought": true, "thoughtSignature": "t" },
                     { "text": "I list." },
                     { "functionCall": { "id": "c1", "name": "Bash", "args": { "command": "ls" } }, "thoughtSignature": "u" },
-                    { "functionCall": { "id": "toolu_2", "name": "Read", "args": { "file_path": "/a" } }, "thoughtSignature": UNSEALED_CALL },
+                    { "functionCall": { "name": "Read", "args": { "file_path": "/a" } }, "thoughtSignature": UNSEALED_CALL },
+                    { "functionCall": { "name": "Glob", "args": {} }, "thoughtSignature": UNSEALED_CALL },
                 ] },
                 { "role": "user", "parts": [
                     { "functionResponse": { "id": "c1", "name": "Bash", "response": { "name": "Bash", "content": "a.rs" } } },
-                    { "functionResponse": { "id": "toolu_2", "name": "Read", "response": { "name": "Read", "content": "Error: gone" } } },
+                    { "functionResponse": { "name": "Read", "response": { "name": "Read", "content": "Error: gone" } } },
+                    { "functionResponse": { "name": "Glob", "response": { "name": "Glob", "content": "b.rs" } } },
                     { "text": "The picture that the tool use c1 gave:" },
                     { "inlineData": { "mimeType": "image/png", "data": "AAAA" } },
                     { "text": "Also b." },
@@ -2411,6 +2507,13 @@ pub(crate) mod tests {
         let body = gemini_body(&plain, "S", &[], &messages);
         assert!(body.get("generationConfig").is_none());
         assert!(body["contents"][1]["parts"][3].get("thoughtSignature").is_none());
+        // Asked to think not (a summary), a model of levels thinks at the one its effort names, its thoughts not shown.
+        let summary = super::super::compact::summarising(&Endpoint { efforts: vec!["low".into(), "high".into()], ..at.clone() }, 9000);
+        let body = gemini_body(&summary, "S", &[], &messages);
+        assert_eq!(
+            body["generationConfig"],
+            json!({ "maxOutputTokens": 9000, "thinkingConfig": { "includeThoughts": false, "thinkingLevel": "low" } })
+        );
         // A model of thinking budgets: its budget from its effort; the tools barred are said so.
         let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
         let budget = Endpoint { thinking: Some("budget".into()), effort: Some("medium".into()), tools_barred: true, limit: Some(9000), ..at };
@@ -2437,6 +2540,9 @@ pub(crate) mod tests {
             Ok(gemini_chunks("", &[], "SAFETY")),
             Ok(blocked),
             Ok(gemini_chunks("", &[("", "Read", json!({}))], "MALFORMED_FUNCTION_CALL")),
+            Ok(gemini_chunks("", &[("", "Read", json!({}))], "UNEXPECTED_TOOL_CALL")),
+            Ok(gemini_chunks("Hal", &[], "OTHER")),
+            Ok(gemini_chunks("Hal", &[], "TOO_MANY_TOOL_CALLS")),
             Err(503),
         ];
         let (url, _) = fake_model(answers).await;
@@ -2451,21 +2557,36 @@ pub(crate) mod tests {
             let Err(Failure::Final { why, .. }) = ask_once(&at).await else { panic!() };
             assert!(why.contains("declined"), "{why}");
         }
-        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })), "a tool call written ill is asked again");
+        assert!(matches!(ask_once(&at).await, Err(Failure::Slip(_))), "a tool call written ill: asked again once");
+        let Err(Failure::Final { why, .. }) = ask_once(&at).await else { panic!() };
+        assert!(why.contains("UNEXPECTED_TOOL_CALL"), "a tool called where none may be: for good ({why})");
+        // Any other end is a failure, by its name, for good.
+        for reason in ["OTHER", "TOO_MANY_TOOL_CALLS"] {
+            let Err(Failure::Final { why, status: None }) = ask_once(&at).await else { panic!() };
+            assert!(why.contains(reason), "{why}");
+        }
         assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })));
-        // A seal alone, as a stream ends, goes on the part before it; a call without an id is given one; an answer
+        // A seal alone, as a stream ends, goes on the part before it; a call without an id is given one (its own, not
+        // Gemini's), one with an id keeps Gemini's; text after a sealed part begins a block of its own; an answer
         // given whole (a list of its chunks) reads as its stream would.
-        let mut reader = Reader::Gemini(GeminiStream::default());
+        let mut reader = Reader::Gemini(GeminiStream { model: "gemini-4-neon".into(), ..GeminiStream::default() });
         let whole = json!([
             { "candidates": [{ "content": { "parts": [{ "text": "Hi" }] } }] },
-            { "candidates": [{ "content": { "parts": [{ "text": " there." }, { "functionCall": { "name": "Read", "args": { "file_path": "/a" } } }] } }] },
+            { "candidates": [{ "content": { "parts": [{ "text": " there.", "thoughtSignature": "said" }, { "text": " And" }] } }] },
+            { "candidates": [{ "content": { "parts": [{ "text": " more." }, { "functionCall": { "name": "Read", "args": { "file_path": "/a" } } }] } }] },
+            { "candidates": [{ "content": { "parts": [{ "functionCall": { "id": "fc_9", "name": "Glob", "args": {} } }] } }] },
             { "candidates": [{ "content": { "parts": [{ "text": "", "thoughtSignature": "end" }] }, "finishReason": "STOP" }], "usageMetadata": { "promptTokenCount": 9 } },
         ]);
         reader.whole(&whole).unwrap();
         let answer = reader.finish().unwrap();
-        assert_eq!(answer.message.text(), "Hi there.");
-        let Block::ToolUse { id, seal, .. } = &answer.message.content[1] else { panic!() };
-        assert!(id.starts_with("call_") && seal == &Some(Seal { api: Api::Gemini, data: "end".into() }), "{id} {seal:?}");
+        let neon = |data: &str| Some(Seal { api: Api::Gemini, model: "gemini-4-neon".into(), data: data.into() });
+        let content = &answer.message.content;
+        assert_eq!(content[0], Block::Text { text: "Hi there.".into(), seal: neon("said") });
+        assert_eq!(content[1], Block::Text { text: " And more.".into(), seal: None });
+        let Block::ToolUse { id, seal: None, named_by: None, .. } = &content[2] else { panic!("{:?}", content[2]) };
+        assert!(id.starts_with("call_"), "{id}");
+        let Block::ToolUse { id, seal, named_by, .. } = &content[3] else { panic!() };
+        assert_eq!((id.as_str(), seal, named_by.as_deref()), ("fc_9", &neon("end"), Some("gemini-4-neon")));
         assert_eq!(answer.usage.input, 9);
     }
 
@@ -2513,13 +2634,33 @@ pub(crate) mod tests {
         let mut messages = vec![Message {
             role: Role::Assistant,
             content: vec![
-                Block::Thinking { text: "Hm.".into(), signature: None, seal: Some(Seal { api: Api::Responses, data: "e".into() }) },
-                Block::ToolUse { id: "c1".into(), name: "Read".into(), input: json!({}), seal: Some(Seal { api: Api::Gemini, data: "g".into() }) },
+                Block::Thinking {
+                    text: "Hm.".into(),
+                    signature: None,
+                    seal: Some(Seal { api: Api::Responses, model: "gpt-5.5".into(), data: "e".into() }),
+                },
+                Block::ToolUse {
+                    id: "c1".into(),
+                    name: "Read".into(),
+                    input: json!({}),
+                    seal: Some(Seal { api: Api::Gemini, model: "gemini-4-neon".into(), data: "g".into() }),
+                    named_by: Some("gemini-4-neon".into()),
+                },
             ],
         }];
         assert!(mend(&mut messages, "API Error: 400 The encrypted content for item rs_1 could not be verified."));
         assert!(messages[0].content.iter().all(|b| !matches!(b, Block::Thinking { seal: Some(_), .. } | Block::ToolUse { seal: Some(_), .. })));
         assert!(!mend(&mut messages, "API Error: 400 Corrupted thought signature."), "nothing left to let go");
+        // A call's id written anew is no longer the one its model named.
+        assert!(mend(&mut messages, "API Error: 400 tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"));
+        let Block::ToolUse { id, named_by, .. } = &messages[0].content[1] else { panic!() };
+        assert!(id.len() == 9 && named_by.is_none(), "{id} {named_by:?}");
+        // A seal kept before seals named their model is read, and given back to none.
+        let kept: Block = serde_json::from_value(json!({ "type": "thinking", "text": "Hm.", "seal": { "api": "responses", "data": "e" } })).unwrap();
+        let Block::Thinking { seal, .. } = &kept else { panic!() };
+        assert_eq!(seal.as_ref().map(|s| s.model.as_str()), Some(""));
+        assert_eq!(Seal::of(seal.as_ref(), Api::Responses, "gpt-5.5"), None);
+        assert_eq!(Seal::of(seal.as_ref(), Api::Responses, ""), None);
     }
 
     async fn ask_once(at: &Endpoint) -> Result<Answer, Failure> {

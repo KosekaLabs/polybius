@@ -109,6 +109,10 @@ pub enum Block {
         /// Gemini's seal on the part it came in, when it had one (see `Seal`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seal: Option<Seal>,
+        /// The model that named its id, when that model's API gives its own ids back to it alone (Gemini's, see
+        /// `model::gemini_body`); none when the harness named it, or its API takes any id back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        named_by: Option<String>,
     },
     ToolResult {
         id: String,
@@ -120,19 +124,22 @@ pub enum Block {
     },
 }
 
-/// What an API sealed a part of the model's answer with, to be given back with it, to that API alone (another could not
-/// check it): OpenAI's Responses' reasoning (`encrypted_content`, its thoughts sealed) and Gemini's `thoughtSignature`
-/// (on the part it came in), which models that think between tool calls need back.
+/// What a model sealed a part of its answer with, through its API, to be given back with it, to that model alone
+/// (another, even of the same API, could not check it): OpenAI's Responses' reasoning (`encrypted_content`, its
+/// thoughts sealed) and Gemini's `thoughtSignature` (on the part it came in), which models that think between tool
+/// calls need back. A seal kept before seals named their model names none, and is given back to none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seal {
     pub api: super::model::Api,
+    #[serde(default)]
+    pub model: String,
     pub data: String,
 }
 
 impl Seal {
-    /// Its data, if `api` sealed it.
-    pub fn of(seal: Option<&Seal>, api: super::model::Api) -> Option<&str> {
-        seal.filter(|s| s.api == api).map(|s| s.data.as_str())
+    /// Its data, if the model `model` sealed it through `api`.
+    pub fn of<'a>(seal: Option<&'a Seal>, api: super::model::Api, model: &str) -> Option<&'a str> {
+        seal.filter(|s| s.api == api && !s.model.is_empty() && s.model == model).map(|s| s.data.as_str())
     }
 }
 
@@ -503,7 +510,7 @@ mod tests {
             role: Role::Assistant,
             content: vec![
                 Block::Thinking { text: "Glob it.".into(), signature: Some("sig".into()), seal: None },
-                Block::ToolUse { id: "t1".into(), name: "Glob".into(), input: json!({ "pattern": "*" }), seal: None },
+                Block::ToolUse { id: "t1".into(), name: "Glob".into(), input: json!({ "pattern": "*" }), seal: None, named_by: None },
             ],
         };
         conversation.push(asked.clone());

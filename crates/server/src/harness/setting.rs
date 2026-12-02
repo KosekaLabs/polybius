@@ -30,11 +30,13 @@ pub struct Choice {
     pub provider_before: Option<String>,
 }
 
-/// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`; none: its
-/// provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its window and the most it
-/// writes at once (in tokens), whether it reads pictures, the efforts it offers, how it thinks (an Anthropic model:
-/// `adaptive`, `budget`), the field its thoughts are given back in (an OpenAI-compatible model's, `reasoning_content`),
-/// and which reading of the catalogs this is (`read`: facts kept by an older one are read again, see `FACTS`).
+/// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`, `responses`,
+/// `gemini`; none: its provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its
+/// window, the most it reads when its provider says it apart (`input`, OpenAI's models') and the most it writes at
+/// once (in tokens), whether it reads pictures, the efforts it offers, how it thinks (an Anthropic model: `adaptive`,
+/// `budget`; one of OpenAI's Responses: `summarized`; a Gemini model: `level`, `budget`), the field its thoughts are
+/// given back in (an OpenAI-compatible model's, `reasoning_content`), and which reading of the catalogs this is (`read`:
+/// facts kept by an older one are read again, see `FACTS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +45,8 @@ pub struct ModelFacts {
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -59,7 +63,7 @@ pub struct ModelFacts {
 
 /// Which reading of the providers' catalogs the facts kept now come from: raised when Polybius reads more of them, so
 /// the facts of a model chosen before are read again before its agent's next request (see `harness::native::target`).
-pub const FACTS: u32 = 1;
+pub const FACTS: u32 = 2;
 
 impl Choice {
     /// The harness it names: Claude Code unless it names another Polybius knows.
