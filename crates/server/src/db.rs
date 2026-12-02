@@ -942,7 +942,53 @@ Retired: agents no longer ask for this, so nothing was done.'
     ALTER TABLE memory_revisions ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE messages ADD COLUMN rewritten_at INTEGER;
     ",
+    // Each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
+    TASK_IDS,
 ];
+
+/// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`), made in Rust as
+/// the step begins (`task_ids`, in a table of its own by the task's number, gone at the step's end), and the table made
+/// again keyed by it, the number and its counter gone. The reviews the agents' kept sessions counted for a task (see
+/// `subagents::snapshot`) name it by its identifier from then on too.
+const TASK_IDS: &str = "
+    CREATE TABLE tasks_next (
+        id TEXT PRIMARY KEY,
+        channel_id INTEGER NOT NULL,
+        rank INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        asked_by INTEGER NOT NULL,
+        added_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        message_id INTEGER,
+        state TEXT NOT NULL DEFAULT 'open',
+        agent_id INTEGER,
+        started_at INTEGER,
+        waiting_on TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        outcome TEXT,
+        closed_by INTEGER,
+        closed_at INTEGER,
+        note TEXT NOT NULL DEFAULT '',
+        patched_at INTEGER,
+        patched_by INTEGER,
+        patch TEXT NOT NULL DEFAULT '',
+        patch_final TEXT NOT NULL DEFAULT '',
+        patch_agreed INTEGER
+    );
+    INSERT INTO tasks_next (id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id,
+            started_at, waiting_on, updated_at, outcome, closed_by, closed_at, note, patched_at, patched_by, patch,
+            patch_final, patch_agreed)
+        SELECT task_ids.id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id,
+            started_at, waiting_on, updated_at, outcome, closed_by, closed_at, note, patched_at, patched_by, patch,
+            patch_final, patch_agreed
+        FROM tasks JOIN task_ids ON task_ids.number = tasks.id;
+    DROP TABLE tasks;
+    DELETE FROM sqlite_sequence WHERE name = 'tasks';
+    ALTER TABLE tasks_next RENAME TO tasks;
+    CREATE INDEX tasks_by_list ON tasks(channel_id, outcome, rank);
+    DROP TABLE task_ids;
+";
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
 /// simple and safe (SQLite-style databases take one writer at a time), and ample for a team. A pool of readers can come
@@ -1066,13 +1112,67 @@ impl Db {
         let conn = self.conn().await;
         for (step, sql) in self.migrations.iter().enumerate().take(steps).skip(done) {
             let version = step + 1;
-            conn.execute_batch(format!("BEGIN; {sql} PRAGMA user_version = {version}; COMMIT;"))
-                .await
-                .context(format!("The database migration {version} failed."))?;
+            let migrated = async {
+                conn.execute("BEGIN", ()).await?;
+                if std::ptr::eq(self.migrations, MIGRATIONS) && *sql == TASK_IDS {
+                    task_ids(&conn).await?;
+                }
+                conn.execute_batch(format!("{sql} PRAGMA user_version = {version}; COMMIT;")).await
+            };
+            if let Err(e) = migrated.await {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e).context(format!("The database migration {version} failed."));
+            }
             tracing::info!("Database migrated to version {version}");
         }
         Ok(())
     }
+}
+
+/// What `TASK_IDS` needs that its SQL cannot make, in its transaction: an identifier for each task, by its number
+/// (`task_ids`), and the reviews each agent's kept session counted for a task (`subagents::snapshot`, in its record's
+/// `subagents`) naming the task by it.
+async fn task_ids(conn: &turso::Connection) -> turso::Result<()> {
+    let mut numbers = Vec::new();
+    let mut rows = conn.query("SELECT id FROM tasks", ()).await?;
+    while let Some(row) = rows.next().await? {
+        numbers.push(row.get::<i64>(0)?);
+    }
+    drop(rows);
+    conn.execute("CREATE TABLE task_ids (number INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)", ()).await?;
+    let mut ids = std::collections::HashMap::new();
+    let mut given = std::collections::HashSet::new();
+    for number in numbers {
+        let id = loop {
+            let id = crate::ids::random();
+            if given.insert(id.clone()) {
+                break id;
+            }
+        };
+        conn.execute("INSERT INTO task_ids (number, id) VALUES (?1, ?2)", (number, id.as_str())).await?;
+        ids.insert(number, id);
+    }
+    let mut kept = Vec::new();
+    let mut rows = conn.query("SELECT agent_id, record FROM agent_kept_session", ()).await?;
+    while let Some(row) = rows.next().await? {
+        kept.push((row.get::<i64>(0)?, row.get::<String>(1)?));
+    }
+    drop(rows);
+    for (agent, record) in kept {
+        let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&record) else { continue };
+        let mut renamed = false;
+        let finished = record["subagents"]["finished"].as_array_mut().into_iter().flatten();
+        for number in finished.filter_map(|f| f.get_mut("reviewed")).filter(|r| r.is_i64()) {
+            // (A task no longer there keeps its review counted, for none.)
+            let id = number.as_i64().and_then(|n| ids.get(&n).cloned()).unwrap_or_default();
+            *number = serde_json::Value::String(id);
+            renamed = true;
+        }
+        if renamed {
+            conn.execute("UPDATE agent_kept_session SET record = ?2 WHERE agent_id = ?1", (agent, record.to_string())).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Now, in milliseconds since the Unix epoch.
@@ -1213,6 +1313,72 @@ mod tests {
         let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (2, 'plans', 1, 4)";
         assert!(conn.execute(twice, ()).await.is_err());
         drop(conn);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn every_task_is_named_by_an_identifier_and_no_number_is_left() {
+        let folder = std::env::temp_dir().join(format!("polybius-task-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
+        // A workspace from before the tasks had identifiers: three tasks (one done), numbered as they were, and an
+        // agent's session kept through a restart, whose review counted for the second.
+        let version = MIGRATIONS.iter().position(|step| *step == TASK_IDS).unwrap() + 1;
+        let older = Db::open_before(&path, version).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(
+                r#"INSERT INTO tasks (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at)
+                 VALUES (1, 0, 1, 'A team lunch', 1, 1, 10, 10), (2, 3, 1, 'The search', 2, 4, 20, 20);
+                 INSERT INTO tasks (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at, outcome, closed_at)
+                 VALUES (5, 3, 0, 'The header', 2, 4, 30, 40, 'done', 40);
+                 INSERT INTO agent_kept_session (agent_id, record, updated_at) VALUES (4, '{"subagents": {"finished": [
+                     {"id": "r1", "began": 15, "description": "review the search", "reviewed": 2},
+                     {"id": "r2", "began": 16, "description": "look around", "reviewed": null}], "uses": []}}', 0);"#,
+            )
+            .await
+            .unwrap();
+        drop(older);
+        let db = Db::open(&path).await.unwrap();
+        let named = async |db: &Db| {
+            let conn = db.conn().await;
+            let mut rows = conn.query("SELECT id, title FROM tasks ORDER BY created_at", ()).await.unwrap();
+            let mut named = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                named.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
+            }
+            named
+        };
+        // Each task has an identifier of its own, the rest of it as it was.
+        let tasks = named(&db).await;
+        let titles: Vec<&str> = tasks.iter().map(|(_, title)| title.as_str()).collect();
+        assert_eq!(titles, ["A team lunch", "The search", "The header"]);
+        assert!(tasks.iter().all(|(id, _)| crate::ids::is_id(id)), "{tasks:?}");
+        assert!(tasks[0].0 != tasks[1].0 && tasks[1].0 != tasks[2].0 && tasks[0].0 != tasks[2].0);
+        let header = crate::tasks::task(&db, &tasks[2].0).await.unwrap().unwrap();
+        assert_eq!((header.title.as_str(), header.channel_id, header.closed_at), ("The header", Some(3), Some(40)));
+        // No number is left, nor its counter, nor what the step made on its way.
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM tasks WHERE typeof(id) <> 'text'").await, 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'tasks'").await, 0);
+        let conn = db.conn().await;
+        for gone in ["SELECT COUNT(*) FROM task_ids", "SELECT COUNT(*) FROM tasks_next"] {
+            assert!(conn.query(gone, ()).await.is_err(), "{gone}");
+        }
+        let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = 4", ()).await.unwrap();
+        let record: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+        drop(conn);
+        // The review counted for the search names it by its identifier; the one counted for none, none.
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["subagents"]["finished"][0]["reviewed"], tasks[1].0.as_str());
+        assert!(record["subagents"]["finished"][1]["reviewed"].is_null());
+        // Opened again, every task keeps its identifier.
+        drop(db);
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(named(&db).await, tasks);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }

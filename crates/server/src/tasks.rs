@@ -24,6 +24,10 @@
 //! - edit or drop a task: whoever asked for it, or someone who may set the order;
 //! - start it, say it waits, close it as done: anyone who may add to its list (the agent doing it, for them).
 //!
+//! Each task is named by its identifier (see `ids`), made as it is added and never changed: never a number, which would
+//! read as its rank. It is cited by it as a link that opens the task in the app's Tasks (`link`, `/?t=<id>`), always
+//! with its rank in its list and its title: in the log, and by the agents' tools.
+//!
 //! Every change is told to everyone (`Event::TasksChanged`, naming the list alone), and written in the list's log
 //! (the channel's, or the workspace's), kind `task`: the history of what was asked and done.
 //!
@@ -258,20 +262,26 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
     Ok(found)
 }
 
-/// The task `id`, if there is one.
-pub async fn task(db: &Db, id: Id) -> ApiResult<Option<Task>> {
+/// The task `id` (its identifier), if there is one.
+pub async fn task(db: &Db, id: &str) -> ApiResult<Option<Task>> {
     Ok(select(db, "id = ?1", [id]).await?.pop())
+}
+
+/// A task as it is cited, in the log and by the agents' tools: its identifier, as a link that opens it in the app's
+/// Tasks (`/?t=<id>`), always said with its rank in its list and its title.
+pub fn link(id: &str) -> String {
+    format!("[{id}](/?t={id})")
 }
 
 /// `list`'s open tasks, in their order.
 pub async fn open(db: &Db, list: &List) -> ApiResult<Vec<Task>> {
-    select(db, "channel_id = ?1 AND outcome IS NULL ORDER BY rank, id", [list.key()]).await
+    select(db, "channel_id = ?1 AND outcome IS NULL ORDER BY rank, created_at, id", [list.key()]).await
 }
 
 /// `list`'s latest closed tasks (at most `limit`), the latest first.
 pub async fn closed(db: &Db, list: &List, limit: usize) -> ApiResult<Vec<Task>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    select(db, "channel_id = ?1 AND outcome IS NOT NULL ORDER BY closed_at DESC, id DESC LIMIT ?2", (list.key(), limit)).await
+    select(db, "channel_id = ?1 AND outcome IS NOT NULL ORDER BY closed_at DESC, created_at DESC LIMIT ?2", (list.key(), limit)).await
 }
 
 /// Every list `user` sees: the workspace's, then each channel's they may see, in the channels' order.
@@ -314,7 +324,7 @@ pub async fn told(state: &AppState, me: &User, asker: &User) -> String {
             let patched = if task.patch.is_some() { ", patched for now" } else { "" };
             mine.push(format!(
                 "task {} in {} (rank {}, {}{waiting}{patched}): {}",
-                task.id,
+                link(&task.id),
                 list.name(),
                 task.rank,
                 task.state.as_str(),
@@ -434,6 +444,13 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
     }
     let id = {
         let _changing = changing(state, list).await;
+        // (An identifier no task has: drawn again in the unlikely case one has it.)
+        let id = loop {
+            let id = crate::ids::random();
+            if task(&state.db, &id).await?.is_none() {
+                break id;
+            }
+        };
         let length = u32::try_from(open(&state.db, list).await?.len()).unwrap_or(u32::MAX);
         let rank = match adding.rank {
             Some(rank) if rank != length + 1 && !may_rank(person, list) => return Err(refused_rank()),
@@ -450,8 +467,8 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
                     vec![V::Integer(list.key()), V::Integer(i64::from(rank))],
                 ),
                 (
-                    "INSERT INTO tasks (channel_id, rank, title, text, asked_by, added_by, created_at, message_id, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)"
+                    "INSERT INTO tasks (id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id,
+                     updated_at) VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)"
                         .into(),
                     vec![
                         V::Integer(list.key()),
@@ -462,24 +479,17 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
                         V::Integer(agent.map_or(person.id, |a| a.id)),
                         V::Integer(at),
                         adding.message.map_or(V::Null, V::Integer),
+                        V::Text(id.clone()),
                     ],
                 ),
             ],
         )
         .await?;
-        // (The task just added: the newest of its list, by its asker, at that moment.)
-        select(
-            &state.db,
-            "channel_id = ?1 AND asked_by = ?2 AND created_at = ?3 ORDER BY id DESC LIMIT 1",
-            (list.key(), person.id, at),
-        )
-        .await?
-        .pop()
-        .ok_or(ApiError::Internal)?
-        .id
+        id
     };
-    let task = task(&state.db, id).await?.ok_or(ApiError::Internal)?;
-    let said = format!("Task {} added, at rank {}, asked by {}: {}", task.id, task.rank, person.display_name, task.title);
+    let task = task(&state.db, &id).await?.ok_or(ApiError::Internal)?;
+    let said =
+        format!("Task {} added, at rank {}, asked by {}: {}", link(&task.id), task.rank, person.display_name, task.title);
     changed(state, list, &who(person, agent), said).await;
     Ok(task)
 }
@@ -501,27 +511,26 @@ pub async fn move_to(
     }
     let (from, to) = {
         let _changing = changing(state, list).await;
-        let ids: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
-        let Some(from) = ids.iter().position(|id| *id == task.id) else {
+        let mut order: Vec<String> = open(&state.db, list).await?.into_iter().map(|t| t.id).collect();
+        let Some(from) = order.iter().position(|id| *id == task.id) else {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
         };
-        let mut order = ids.clone();
         order.remove(from);
         let to = usize::try_from(rank.max(1) - 1).unwrap_or(usize::MAX).min(order.len());
-        order.insert(to, task.id);
+        order.insert(to, task.id.clone());
         rank_all(&state.db, &order).await?;
         (from + 1, to + 1)
     };
-    let moved = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let moved = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
     if from != to {
-        changed(state, list, &who(person, agent), format!("Task {} moved from rank {from} to {to}: {}", moved.id, moved.title))
-            .await;
+        let said = format!("Task {} moved from rank {from} to {to}: {}", link(&moved.id), moved.title);
+        changed(state, list, &who(person, agent), said).await;
     }
     Ok(moved)
 }
 
-/// Gives the tasks `order` their ranks, 1 to its length, in its order.
-async fn rank_all(db: &Db, order: &[Id]) -> ApiResult<()> {
+/// Gives the tasks `order` (by their identifiers) their ranks, 1 to its length, in its order.
+async fn rank_all(db: &Db, order: &[String]) -> ApiResult<()> {
     use turso::Value as V;
     let at = now();
     let statements = order
@@ -531,7 +540,7 @@ async fn rank_all(db: &Db, order: &[Id]) -> ApiResult<()> {
             let rank = i64::try_from(index + 1).unwrap_or(i64::MAX);
             (
                 "UPDATE tasks SET rank = ?1, updated_at = ?2 WHERE id = ?3 AND rank <> ?1".to_owned(),
-                vec![V::Integer(rank), V::Integer(at), V::Integer(*id)],
+                vec![V::Integer(rank), V::Integer(at), V::Text(id.clone())],
             )
         })
         .collect();
@@ -539,14 +548,15 @@ async fn rank_all(db: &Db, order: &[Id]) -> ApiResult<()> {
     Ok(())
 }
 
-/// Orders `list`'s open tasks as `ids` says (every one of them, each once), for `person`, who may set the order.
-pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[Id]) -> ApiResult<Vec<Task>> {
+/// Orders `list`'s open tasks as `ids` (their identifiers) says (every one of them, each once), for `person`, who may
+/// set the order.
+pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[String]) -> ApiResult<Vec<Task>> {
     if !may_rank(person, list) {
         return Err(refused_rank());
     }
     let moved = {
         let _changing = changing(state, list).await;
-        let before: Vec<Id> = open(&state.db, list).await?.iter().map(|t| t.id).collect();
+        let before: Vec<String> = open(&state.db, list).await?.into_iter().map(|t| t.id).collect();
         let mut given = ids.to_vec();
         given.sort_unstable();
         given.dedup();
@@ -560,7 +570,8 @@ pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[Id]) -
     };
     let tasks = open(&state.db, list).await?;
     if moved {
-        let order = tasks.iter().map(|t| format!("{}. {} (task {})", t.rank, t.title, t.id)).collect::<Vec<_>>().join("\n");
+        let order =
+            tasks.iter().map(|t| format!("{}. {} (task {})", t.rank, t.title, link(&t.id))).collect::<Vec<_>>().join("\n");
         changed(state, list, &person.display_name, format!("The tasks ordered anew:\n{order}")).await;
     }
     Ok(tasks)
@@ -603,18 +614,18 @@ pub async fn edit(
             .await
             .execute(
                 "UPDATE tasks SET title = ?1, text = ?2, updated_at = ?3 WHERE id = ?4 AND outcome IS NULL",
-                (title.as_str(), text.as_str(), now(), task.id),
+                (title.as_str(), text.as_str(), now(), task.id.as_str()),
             )
             .await?
     };
     if changed_rows == 0 {
         return Err(ApiError::Conflict("This task has left its list already: it is kept as it was.".into()));
     }
-    let edited = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let edited = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
     let said = if title == task.title {
-        format!("Task {} edited: {}", task.id, title)
+        format!("Task {}, at rank {}, edited: {}", link(&task.id), edited.rank, title)
     } else {
-        format!("Task {} edited: {} (was: {})", task.id, title, task.title)
+        format!("Task {}, at rank {}, edited: {} (was: {})", link(&task.id), edited.rank, title, task.title)
     };
     changed(state, list, &who(person, agent), said).await;
     Ok(edited)
@@ -663,18 +674,19 @@ pub async fn set_state(
             .execute(
                 "UPDATE tasks SET state = ?1, waiting_on = ?2, agent_id = ?3, started_at = ?4, updated_at = ?5
                  WHERE id = ?6 AND outcome IS NULL",
-                (kept_state(to), waiting_on.as_str(), working, started, now(), task.id),
+                (kept_state(to), waiting_on.as_str(), working, started, now(), task.id.as_str()),
             )
             .await?
     };
     if changed_rows == 0 {
         return Err(ApiError::Conflict("This task has left its list already.".into()));
     }
-    let now_is = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let now_is = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
+    let (cited, rank) = (link(&task.id), now_is.rank);
     let said = match to {
-        TaskState::UnderWay => format!("Task {} under way: {}", task.id, task.title),
-        TaskState::Waiting => format!("Task {} waits on {}: {}", task.id, waiting_on, task.title),
-        TaskState::Open => format!("Task {} open again: {}", task.id, task.title),
+        TaskState::UnderWay => format!("Task {cited}, at rank {rank}, under way: {}", task.title),
+        TaskState::Waiting => format!("Task {cited}, at rank {rank}, waits on {waiting_on}: {}", task.title),
+        TaskState::Open => format!("Task {cited}, at rank {rank}, open again: {}", task.title),
     };
     if task.state != to || task.waiting_on != now_is.waiting_on {
         changed(state, list, &who(person, agent), said).await;
@@ -779,7 +791,7 @@ pub async fn patch(
                     landed.as_str(),
                     final_solution.as_str(),
                     patching.agreed_in,
-                    task.id,
+                    task.id.as_str(),
                 ),
             )
             .await?
@@ -787,10 +799,12 @@ pub async fn patch(
     if changed_rows == 0 {
         return Err(ApiError::Conflict("This task has left its list already.".into()));
     }
-    let patched = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let patched = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
     let said = format!(
-        "Task {} patched, for now: {}\n\n{landed}\n\nThe final solution, still to come: {final_solution}",
-        task.id, task.title
+        "Task {}, at rank {}, patched, for now: {}\n\n{landed}\n\nThe final solution, still to come: {final_solution}",
+        link(&task.id),
+        patched.rank,
+        task.title
     );
     changed(state, list, &who(person, agent), said).await;
     Ok(patched)
@@ -843,7 +857,7 @@ pub async fn close(
             let since = task.started_at.unwrap_or(task.created_at);
             let seat = place.map(|place| crate::jobs::Seat::new(place, agent.id));
             let Some((seat, finished)) =
-                seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat.agent, since, task.id)?)))
+                seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat.agent, since, &task.id)?)))
             else {
                 return Err(ApiError::Conflict(
                     "No subagent of yours has reviewed this task's work since it began, here, for this task alone: \
@@ -859,13 +873,15 @@ pub async fn close(
     };
     let taken = take_out(state, person, list, task, outcome, &note).await;
     if let (Err(_), Some((agent, seat, ..))) = (&taken, &reviewed) {
-        crate::subagents::unreview(*agent, task.id);
+        crate::subagents::unreview(*agent, &task.id);
         crate::work::reviews_kept(state, *seat).await;
     }
-    let closed = taken?;
+    let (closed, taken_from) = taken?;
+    // (Its rank as it left the list.)
+    let (cited, rank) = (link(&task.id), taken_from);
     let mut said = match outcome {
-        TaskOutcome::Done => format!("Task {} done: {}", task.id, task.title),
-        TaskOutcome::Dropped => format!("Task {} dropped: {}", task.id, task.title),
+        TaskOutcome::Done => format!("Task {cited} done, from rank {rank}: {}", task.title),
+        TaskOutcome::Dropped => format!("Task {cited} dropped, from rank {rank}: {}", task.title),
     };
     if !note.is_empty() {
         said.push_str(&format!("\n\n{note}"));
@@ -879,11 +895,19 @@ pub async fn close(
 }
 
 /// Takes `task` out of `list` as `outcome` says, for `person`, with `note`: its rank given up, those after it moved up.
-async fn take_out(state: &AppState, person: &User, list: &List, task: &Task, outcome: TaskOutcome, note: &str) -> ApiResult<Task> {
-    {
+/// Answers it, and the rank it had.
+async fn take_out(
+    state: &AppState,
+    person: &User,
+    list: &List,
+    task: &Task,
+    outcome: TaskOutcome,
+    note: &str,
+) -> ApiResult<(Task, u32)> {
+    let rank = {
         let _changing = changing(state, list).await;
         // (Its rank as it is now: the list may have moved since it was read.)
-        let current = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+        let current = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
         if current.outcome.is_some() {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
         }
@@ -902,7 +926,7 @@ async fn take_out(state: &AppState, person: &User, list: &List, task: &Task, out
                         V::Integer(person.id),
                         V::Integer(at),
                         V::Text(note.to_owned()),
-                        V::Integer(task.id),
+                        V::Text(task.id.clone()),
                     ],
                 ),
                 (
@@ -912,8 +936,9 @@ async fn take_out(state: &AppState, person: &User, list: &List, task: &Task, out
             ],
         )
         .await?;
-    }
-    self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)
+        current.rank
+    };
+    Ok((self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?, rank))
 }
 
 // What the app asks.
@@ -978,16 +1003,29 @@ pub async fn create(
     Ok(Json(add(&state, &me, None, adding).await?))
 }
 
+/// The task `id` and its list, if `me` sees it; else not found, as one that does not exist.
+async fn seen_task(db: &Db, me: &User, id: &str) -> ApiResult<(Task, List)> {
+    let gone = || ApiError::NotFound("This task does not exist.".into());
+    let found = task(db, id).await?.ok_or_else(gone)?;
+    let list = seen_list(db, me, found.channel_id.unwrap_or(0)).await.map_err(|_| gone())?;
+    Ok((found, list))
+}
+
+/// `GET /api/tasks/{id}`: one task, open or closed (a link to it followed, see `link`).
+pub async fn one(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Task>> {
+    person(&me)?;
+    Ok(Json(seen_task(&state.db, &me, &id).await?.0))
+}
+
 /// `PATCH /api/tasks/{id}`: a person edits a task, moves it, or closes it.
 pub async fn change(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<String>,
     Json(form): Json<TaskChange>,
 ) -> ApiResult<Json<Task>> {
     person(&me)?;
-    let found = task(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This task does not exist.".into()))?;
-    let list = seen_list(&state.db, &me, found.channel_id.unwrap_or(0)).await?;
+    let (found, list) = seen_task(&state.db, &me, &id).await?;
     let mut now_is = found;
     if form.title.is_some() || form.text.is_some() {
         now_is = edit(&state, &me, None, &list, &now_is, form.title.as_deref(), form.text.as_deref()).await?;
@@ -1093,7 +1131,7 @@ mod tests {
         let now = open(&state.db, &team).await.unwrap();
         assert_eq!(titles(&now), [(1, "The search"), (2, "Urgent"), (3, "The header, redone"), (4, "The footer"), (5, "Last")]);
         // Ordered whole, by a lead: every open task, each once.
-        let mut ids: Vec<Id> = now.iter().map(|t| t.id).rev().collect();
+        let mut ids: Vec<String> = now.iter().map(|t| t.id.clone()).rev().collect();
         let ordered = reorder(&state, bo, &team, &ids).await.unwrap();
         assert_eq!(titles(&ordered)[0], (1, "Last"));
         assert!(reorder(&state, cy, &team, &ids).await.is_err());
@@ -1106,10 +1144,33 @@ mod tests {
         assert!(move_to(&state, bo, None, &workspace, &w, 2).await.is_err());
         move_to(&state, ada, None, &workspace, &w, 2).await.unwrap();
         assert_eq!(titles(&open(&state.db, &workspace).await.unwrap()), [(1, "New laptops"), (2, "A team lunch")]);
-        // The log says what happened.
+        // The log says what happened, each task cited by its identifier, as a link.
         let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };
         let logged = crate::logbook::read(&state, &team.book(), &span, |_| true).await;
-        assert!(logged.iter().any(|e| e.text.contains("moved from rank 3 to 1: The search")));
+        let moved = format!("Task [{0}](/?t={0}) moved from rank 3 to 1: The search", third.id);
+        assert!(logged.iter().any(|e| e.text.contains(&moved)), "{logged:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_task_is_named_by_an_identifier_made_as_it_is_added_that_never_changes() {
+        let (state, data, users, team) = team("tasks-ids").await;
+        let (bo, cy) = (&users[1], &users[2]);
+        let first = add(&state, cy, None, adding(&team, "The header", None)).await.unwrap();
+        let second = add(&state, cy, None, adding(&team, "The footer", None)).await.unwrap();
+        // Letters and digits, never a number that would read as a rank; each task its own.
+        assert!(crate::ids::is_id(&first.id) && crate::ids::is_id(&second.id));
+        assert!(first.id.parse::<i64>().is_err() && first.id != second.id);
+        // Moved, edited, under way, done: still the same.
+        let moved = move_to(&state, bo, None, &team, &second, 1).await.unwrap();
+        let edited = edit(&state, cy, None, &team, &first, Some("The header, redone"), None).await.unwrap();
+        let started = set_state(&state, cy, None, &team, &edited, TaskState::UnderWay, "").await.unwrap();
+        let closing = Closing { outcome: TaskOutcome::Done, note: "In 1a2b3c4.", review: None, place: None };
+        let done = close(&state, cy, None, &team, &started, closing).await.unwrap();
+        assert_eq!((moved.id.as_str(), done.id.as_str()), (second.id.as_str(), first.id.as_str()));
+        assert_eq!(task(&state.db, &first.id).await.unwrap().map(|t| t.rank), Some(0));
+        assert_eq!(closed(&state.db, &team, 10).await.unwrap()[0].id, first.id);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1182,7 +1243,9 @@ mod tests {
         assert_eq!(added["task"]["asked_by"], "@bo");
         assert_eq!(added["task"]["added_by"], "@claude");
         assert_eq!(added["first"]["title"], "The search");
-        let id = added["task"]["task"].as_i64().unwrap();
+        let id = added["task"]["task"].as_str().unwrap().to_owned();
+        // Cited by its ID, as a link, with its rank and its title.
+        assert_eq!(added["task"]["cite"], format!("[{id}](/?t={id}), rank 1 in #team: The search"));
         // Bo leads #team, so a rank may be given for Bo; to a list of a direct conversation, none.
         task(json!({ "action": "add", "list": "#team", "title": "Before all", "rank": 1 })).await.unwrap();
         assert!(task(json!({ "action": "add", "list": "@cy", "title": "X" })).await.unwrap_err().contains("A list of tasks"));
@@ -1195,7 +1258,7 @@ mod tests {
         // Each request then tells Claude to put it in a list, names the task it took up, and counts what is open.
         let said = told(&state, &users[3], &users[1]).await;
         assert!(said.contains("put this request into its list with `task`"));
-        assert!(said.contains(&format!("Yours taken up: task {id} in #team (rank 2, under way): The search.")));
+        assert!(said.contains(&format!("Yours taken up: task [{id}](/?t={id}) in #team (rank 2, under way): The search.")));
         assert!(said.contains("Open, in the lists Bo sees: #team 2."));
         // A temporary solution: only with Bo's agreement, in a message of Bo's; the task stays in its list.
         let patch = json!({ "action": "patch", "task": id, "note": "The box, without suggestions.", "final": "Suggestions as one types." });
@@ -1234,6 +1297,7 @@ mod tests {
         assert!(task(json!({ "action": "done", "task": id, "note": "In 1a2b3c4." })).await.unwrap_err().contains("`review`"));
         let closed = task(done).await.unwrap();
         assert_eq!(closed["task"]["outcome"], "done");
+        assert_eq!(closed["task"]["cite"], format!("[{id}](/?t={id}), done, in #team: The search"));
         assert_eq!(closed["open_in_list"], 1);
         let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };
         let logged = crate::logbook::read(&state, &team.book(), &span, |_| true).await;
@@ -1247,6 +1311,8 @@ mod tests {
             add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
         assert!(tasks(json!({ "task": design.id })).await.unwrap_err().contains("cannot see"));
         assert!(task(json!({ "action": "fly", "task": id })).await.unwrap_err().contains("There is no action fly"));
+        // A task is never named by a number: not even its rank.
+        assert!(tasks(json!({ "task": 1 })).await.unwrap_err().contains("never its rank"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

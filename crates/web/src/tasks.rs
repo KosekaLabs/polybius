@@ -4,10 +4,14 @@
 //! every request becomes a task, and they do them in order, the first first.
 //!
 //! Here a person adds a task (it goes last), opens one to read it whole, edits or drops one they asked for, closes one
-//! as done, and, a head (or a channel's lead, in its list), sets the order: dragging a task by its number
+//! as done, and, a head (or a channel's lead, in its list), sets the order: dragging a task by its rank
 //! (`public/ui/reorder.js`, the list named `tasks:<channel id, 0 for the workspace's>`), or moving it first. The open
 //! tasks of every list they see are kept in the store and read again as any list changes (`Event::TasksChanged`); a
 //! list's latest closed ones are read when asked for.
+//!
+//! Each task shows its identifier, discreetly, at the end of its row: a click copies its link (`/?t=<id>`). Followed, a
+//! link opens the workspace's view on the task (`go_to`): its list's card shows, unfolding what was done if the task
+//! was closed since, and the task comes into view, lit up a moment.
 
 use polybius_protocol::{
     Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState,
@@ -48,6 +52,20 @@ pub fn heard(store: Store, event: &Event) {
     if matches!(event, Event::TasksChanged { .. }) {
         load(store);
     }
+}
+
+/// Follows a link to the task `id` (`/?t=<id>`): the workspace's view opens on it, open or closed. One that is gone, or
+/// in a list the person does not see, is said so.
+pub fn go_to(store: Store, id: String) {
+    spawn_local(async move {
+        match api::get::<Task>(&format!("/api/tasks/{id}")).await {
+            Ok(task) => {
+                store.task_target.set(Some(task));
+                open(store);
+            }
+            Err(_) => store.notice.set(Some(tr("That task is gone, or in a list you cannot see.").into())),
+        }
+    });
 }
 
 /// Opens the workspace's view of every list (cross-faded, unless the sidebar slides away over it on a phone).
@@ -119,15 +137,27 @@ pub fn side_pill(store: Store) -> View {
     }
 }
 
-/// The workspace's view: the workspace's list, then each channel's with open tasks, in the sidebar's order.
+/// The workspace's view: the workspace's list, then each channel's with open tasks (or a task a link led to), in the
+/// sidebar's order. The task a link led to comes into view, lit up (`go_to`).
 #[component]
 pub fn TasksView() -> View {
     let store = use_context::<Store>();
+    // (The channels a link led into, whose cards stay, open tasks or not.)
+    let linked = create_signal(Vec::<Id>::new());
+    create_effect(move || {
+        if let Some(channel) = store.task_target.with(|t| t.as_ref().and_then(|t| t.channel_id))
+            && !linked.with_untracked(|l| l.contains(&channel))
+        {
+            linked.update(|l| l.push(channel));
+        }
+    });
     let channels = create_memo(move || {
         let order = store.channels.with(|all| all.iter().map(|c| c.id).collect::<Vec<_>>());
         let with_tasks: std::collections::HashSet<Id> = store.tasks.with(|t| t.iter().filter_map(|t| t.channel_id).collect());
-        order.into_iter().filter(|id| with_tasks.contains(id)).collect::<Vec<_>>()
+        order.into_iter().filter(|id| with_tasks.contains(id) || linked.with(|l| l.contains(id))).collect::<Vec<_>>()
     });
+    let page = create_node_ref();
+    crate::ui::light_up(store.task_target, page, "data-task", |task| task.id.clone());
     view! {
         section(class="tasks-page relative h-full") {
             header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
@@ -137,6 +167,7 @@ pub fn TasksView() -> View {
                 }
             }
             div(
+                r#ref=page,
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));",
             ) {
@@ -196,16 +227,17 @@ pub fn channel_pane(store: Store, id: Id) -> View {
     }
 }
 
-/// A list: the box to add a task (for those who may), its open tasks in order (dragged by their numbers, for those who
-/// may set the order), then, when asked for, its latest closed ones. Each row is kept by its task's id and reads its
-/// task from the store, so a change elsewhere (another list, another task) leaves an open task and its edit as they are.
+/// A list: the box to add a task (for those who may), its open tasks in order (dragged by their ranks, for those who
+/// may set the order), then, when asked for, its latest closed ones. Each row is kept by its task's identifier and
+/// reads its task from the store, so a change elsewhere (another list, another task) leaves an open task and its edit
+/// as they are.
 fn task_list(store: Store, channel: Option<Id>) -> View {
     let list_key = key(channel);
     let ids = create_selector(move || {
-        store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).map(|t| t.id).collect::<Vec<_>>())
+        store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).map(|t| t.id.clone()).collect::<Vec<_>>())
     });
     let ranks = create_selector(move || may_rank(store, channel));
-    let open_id = create_signal(None::<Id>);
+    let open_id = create_signal(None::<String>);
     view! {
         div(class="tasks-list-wrap") {
             (if may_add(store, channel) { add_box(store, channel) } else { view! {} })
@@ -219,7 +251,7 @@ fn task_list(store: Store, channel: Option<Id>) -> View {
                 data-reorder=format!("tasks:{list_key}"),
                 data-reorder-drag=move || ranks.get().then_some(""),
             ) {
-                Keyed(list=ids, view=move |id| row(store, id, open_id), key=|id| *id)
+                Keyed(list=ids, view=move |id| row(store, id, open_id), key=|id| id.clone())
             }
             (closed_section(store, channel))
         }
@@ -324,26 +356,53 @@ fn asked_words(store: Store, task: &Task) -> String {
     trf("Asked by {name}, {when}", &[("name", &name(store, task.asked_by)), ("when", &when)])
 }
 
-/// A task of the list, `id`, as the store has it now: its number (by which it is dragged), its title and where it
-/// stands; opened, what it is in full and what one may do with it.
-fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
-    let task = create_selector(move || store.tasks.with(|all| all.iter().find(|t| t.id == id).cloned()));
-    let opened = create_selector(move || open_id.get() == Some(id));
+/// A task's identifier, at the end of its row: discreet, and a click copies the task's link (`/?t=<id>`), which opens
+/// it from anywhere (`go_to`).
+fn id_pill(store: Store, id: String) -> View {
+    let shown = id.clone();
+    let copy = move |_| {
+        let address = crate::doc_links::task_address(&id);
+        let link = match web_sys::window().and_then(|w| w.location().origin().ok()) {
+            Some(origin) => format!("{origin}{address}"),
+            None => address,
+        };
+        crate::code::copy(store, link, tr("The task's link was copied."));
+    };
+    view! {
+        button(r#type="button", class="sha tasks-id", title=tr("Copy the task's link"), aria-label=tr("Copy the task's link"), on:click=copy) {
+            (shown)
+        }
+    }
+}
+
+/// A task of the list, `id`, as the store has it now: its rank (by which it is dragged), its title, where it stands
+/// and its identifier; opened, what it is in full and what one may do with it.
+fn row(store: Store, id: String, open_id: Signal<Option<String>>) -> View {
+    let task = {
+        let id = id.clone();
+        create_selector(move || store.tasks.with(|all| all.iter().find(|t| t.id == id).cloned()))
+    };
+    let opened = {
+        let id = id.clone();
+        create_selector(move || open_id.with(|open| open.as_ref() == Some(&id)))
+    };
     let rank = move || task.with(|t| t.as_ref().map(|t| t.rank.to_string()).unwrap_or_default());
     let rank_said = move || trf("Rank {rank}", &[("rank", &rank())]);
     let title = move || task.with(|t| t.as_ref().map(|t| t.title.clone()).unwrap_or_default());
     let asked = move || task.with(|t| t.as_ref().map(|t| asked_words(store, t)).unwrap_or_default());
     let state = move || task.with(|t| t.as_ref().and_then(|t| state_words(store, t).map(|words| (state_class(t.state), words))));
     let patched = move || task.with(|t| t.as_ref().is_some_and(|t| t.patch.is_some()));
+    let pill = id_pill(store, id.clone());
+    let reorder_id = id.clone();
     view! {
-        li(class=move || if opened.get() { "tasks-row open" } else { "tasks-row" }, data-reorder-id=id.to_string()) {
+        li(class=move || if opened.get() { "tasks-row open" } else { "tasks-row" }, data-reorder-id=reorder_id, data-task=id) {
             div(class="tasks-row-line") {
                 span(class="tasks-rank", data-reorder-handle="", aria-label=rank_said) { (rank) }
                 button(
                     r#type="button",
                     class="tasks-title",
                     aria-expanded=move || opened.get().to_string(),
-                    on:click=move |_| open_id.set(if open_id.get_untracked() == Some(id) { None } else { Some(id) }),
+                    on:click=move |_| open_id.set(if opened.get_untracked() { None } else { task.with_untracked(|t| t.as_ref().map(|t| t.id.clone())) }),
                 ) {
                     span(class="tasks-title-text") { (title) }
                     span(class="search-meta") {
@@ -359,8 +418,9 @@ fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
                         span { (asked) }
                     }
                 }
+                (pill)
             }
-            (move || if opened.get() { untrack(|| details(store, id, task)) } else { view! {} })
+            (move || if opened.get() { untrack(|| details(store, task)) } else { view! {} })
         }
     }
 }
@@ -368,13 +428,14 @@ fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
 /// An open task in full, as the store has it now (`task`): its text, and what the person may do with it. Its own
 /// signals may be gone by the time the server answers (the task left the list, or the row was closed): each is set only
 /// while it lives.
-fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
+fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
     let editing = create_signal(false);
     let title = create_signal(String::new());
     let text = create_signal(String::new());
     let busy = create_signal(false);
     let exists = create_selector(move || task.with(Option::is_some));
-    let change = move |id: Id, form: TaskChange| {
+    let change = move |form: TaskChange| {
+        let Some(id) = task.with_untracked(|t| t.as_ref().map(|t| t.id.clone())) else { return };
         if busy.get_untracked() {
             return;
         }
@@ -418,7 +479,7 @@ fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
                     return view! {
                         form(class="tasks-edit", on:submit=move |e: web_sys::SubmitEvent| {
                             e.prevent_default();
-                            change(id, TaskChange { title: Some(title.get_clone_untracked()), text: Some(text.get_clone_untracked()), ..TaskChange::default() });
+                            change(TaskChange { title: Some(title.get_clone_untracked()), text: Some(text.get_clone_untracked()), ..TaskChange::default() });
                         }) {
                             input(class="field", maxlength="200", aria-label=tr("The task's title"), bind:value=title)
                             textarea(class="field tasks-add-text", rows="6", maxlength="16000", aria-label=tr("What is asked, in full"), bind:value=text)
@@ -467,7 +528,7 @@ fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
                                     r#type="button",
                                     class="btn btn-small btn-primary",
                                     disabled=move || busy.get(),
-                                    on:click=move |_| change(id, TaskChange { close: Some(TaskOutcome::Done), ..TaskChange::default() }),
+                                    on:click=move |_| change(TaskChange { close: Some(TaskOutcome::Done), ..TaskChange::default() }),
                                 ) {
                                     (icon("check-circle", "h-4 w-4"))
                                     span { (tr("Done")) }
@@ -484,7 +545,7 @@ fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
                                     disabled=move || busy.get(),
                                     on:click=move |_| {
                                         crate::ui::before_reorder();
-                                        change(id, TaskChange { rank: Some(1), ..TaskChange::default() });
+                                        change(TaskChange { rank: Some(1), ..TaskChange::default() });
                                     },
                                 ) {
                                     (icon("double-alt-arrow-up", "h-4 w-4"))
@@ -509,7 +570,7 @@ fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
                                     r#type="button",
                                     class="btn btn-small btn-danger",
                                     disabled=move || busy.get(),
-                                    on:click=move |_| change(id, TaskChange { close: Some(TaskOutcome::Dropped), ..TaskChange::default() }),
+                                    on:click=move |_| change(TaskChange { close: Some(TaskOutcome::Dropped), ..TaskChange::default() }),
                                 ) {
                                     (icon("close-circle", "h-4 w-4"))
                                     span { (tr("Drop")) }
@@ -535,7 +596,8 @@ fn details(store: Store, id: Id, task: ReadSignal<Option<Task>>) -> View {
     }
 }
 
-/// The list's latest closed tasks, read when the person asks for them (and again as the list changes while they show).
+/// The list's latest closed tasks, read when the person asks for them (and again as the list changes while they show),
+/// or as a link leads to one of them (`go_to`).
 fn closed_section(store: Store, channel: Option<Id>) -> View {
     let shown = create_signal(false);
     let closed = create_signal(None::<Vec<Task>>);
@@ -552,6 +614,13 @@ fn closed_section(store: Store, channel: Option<Id>) -> View {
     create_effect(move || {
         store.tasks_changed.track();
         if untrack(|| shown.get()) {
+            read();
+        }
+    });
+    create_effect(move || {
+        let led_here = store.task_target.with(|t| t.as_ref().is_some_and(|t| t.outcome.is_some() && t.channel_id == channel));
+        if led_here && !shown.get_untracked() {
+            shown.set(true);
             read();
         }
     });
@@ -580,12 +649,16 @@ fn closed_section(store: Store, channel: Option<Id>) -> View {
                             view! { span(class="tasks-note") { (said) } }
                         };
                         let title = task.title.clone();
+                        let pill = id_pill(store, task.id.clone());
                         view! {
-                            li(class="tasks-row closed") {
-                                div(class="tasks-title") {
-                                    span(class="tasks-title-text") { (title) }
-                                    span(class="search-meta") { span { (meta) } }
-                                    (note)
+                            li(class="tasks-row closed", data-task=task.id) {
+                                div(class="tasks-row-line") {
+                                    div(class="tasks-title") {
+                                        span(class="tasks-title-text") { (title) }
+                                        span(class="search-meta") { span { (meta) } }
+                                        (note)
+                                    }
+                                    (pill)
                                 }
                             }
                         }
@@ -617,8 +690,8 @@ fn closed_section(store: Store, channel: Option<Id>) -> View {
 }
 
 /// The new order of a list a head (or lead) dragged a task in (`reorder.js`): it shows at once and goes to the server,
-/// which tells everyone. `list` is the list's name (`tasks:<key>`), `ids` its tasks in their new order.
-pub fn reordered(store: Store, list: &str, ids: Vec<Id>) {
+/// which tells everyone. `list` is the list's name (`tasks:<key>`), `ids` its tasks' identifiers in their new order.
+pub fn reordered(store: Store, list: &str, ids: Vec<String>) {
     let Some(key) = list.strip_prefix("tasks:").and_then(|k| k.parse::<Id>().ok()) else { return };
     let channel = (key != 0).then_some(key);
     if !untrack(|| may_rank(store, channel)) {

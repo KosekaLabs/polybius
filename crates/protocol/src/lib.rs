@@ -3393,12 +3393,15 @@ pub enum TaskOutcome {
 }
 
 /// A task: something a person asked to be done, in a ranked list, a channel's or the workspace's (`GET /api/tasks`,
-/// and `Event::TasksChanged` as lists change). The open ones are ranked from 1 (done first) to the list's length,
-/// with no gap; a new one goes last, unless a head (or, in a channel's list, one of its leads) places it. A task done
-/// or dropped leaves the list (its rank is then 0) and is kept, with how it ended.
+/// one by its identifier with `GET /api/tasks/{id}`, and `Event::TasksChanged` as lists change). The open ones are
+/// ranked from 1 (done first) to the list's length, with no gap; a new one goes last, unless a head (or, in a channel's
+/// list, one of its leads) places it. A task done or dropped leaves the list (its rank is then 0) and is kept, with
+/// how it ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
-    pub id: Id,
+    /// Its identifier, made as it is added and never changed: twelve lowercase letters and digits, never a number, so
+    /// that it never reads as its rank. Its link is `/?t=<id>`.
+    pub id: String,
     /// The channel whose list it is in; none for the workspace's list.
     pub channel_id: Option<Id>,
     pub rank: u32,
@@ -3456,7 +3459,7 @@ pub struct NewTask {
     pub rank: Option<u32>,
 }
 
-/// What `PATCH /api/tasks/{id}` takes: what changes (a field left out stays).
+/// What `PATCH /api/tasks/{id}` takes (the task by its identifier): what changes (a field left out stays).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskChange {
     #[serde(default)]
@@ -3479,7 +3482,7 @@ pub struct TaskChange {
 pub struct TaskOrder {
     #[serde(default)]
     pub channel_id: Option<Id>,
-    pub ids: Vec<Id>,
+    pub ids: Vec<String>,
 }
 
 /// An agent's piece of work under way in a conversation (or a thread in it), as its members see it (`GET

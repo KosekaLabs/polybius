@@ -6604,6 +6604,11 @@
 		text-align: left;
 	}
 
+	/* A task's identifier, at its row's end (a click copies its link): the commits' pill, level with the title. */
+	.tasks-id {
+		margin: 0.4375rem var(--space-1-2) 0 0;
+	}
+
 	.tasks-title-text {
 		overflow-wrap: anywhere;
 		color: rgb(var(--text));
