@@ -69,7 +69,7 @@ pub(in crate::work) struct Record {
     pub people: Vec<(Id, i64)>,
     pub now: Id,
     pub place: Place,
-    /// The place its process began in: its own copies and its folder of sockets are named after it.
+    /// The place its process began in: its own copies are named after it.
     pub home: Place,
     pub asks: Vec<KeptAsk>,
     pub taken: usize,
