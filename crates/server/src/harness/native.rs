@@ -1,7 +1,8 @@
 //! Polybius's own harness ("Polybius"): an agent works through a model of an API (OpenCode Zen, Anthropic, OpenAI or
-//! any server compatible with OpenAI's; `model` says which APIs it speaks) rather than a subscription's harness. Its harness is this very program, run in
-//! the agent's container as `polybius agent run CONFIG` (`run`), which speaks Claude Code's stream-json, so Polybius
-//! reads it with Claude Code's own protocol (`claude_code::stream`), and everything above the harness works the same.
+//! any server compatible with OpenAI's; `model` says which APIs it speaks) rather than a subscription's harness. Its
+//! harness is this very program, run in the agent's container as `polybius agent run CONFIG` (`run`), which speaks
+//! Claude Code's stream-json, so Polybius reads it with Claude Code's own protocol (`claude_code::stream`), and
+//! everything above the harness works the same.
 //!
 //! - **Launched** (`Native::launch`) with what the session's folder on the server holds for it (`session/polybius`,
 //!   outside the agent's home): its configuration (`config.json`, read only at `CONFIG_SHOWN`), what Polybius tells the
