@@ -26,28 +26,32 @@
 //!
 //! Only what was written before a move follows it, never what was written since for the channel that goes by the slug
 //! (a new channel that takes a slug given up included): with the batch, the journal keeps what each step stops at (the
-//! newest message and memory, each repository's main branch's tip, the instructions' text, see `journal`), and a
-//! message or memory edited since is left as it is.
+//! newest message and memory, the instructions' text, see `journal`, and each repository's main branch's tip, read just
+//! before, see `Tips`); a message or memory its author edited since is left as it is, and so is a note's line committed
+//! since (by `git blame`, a line moved or re-indented being as old as it was; a commit made before the move but merged
+//! after it counts as new, see `Since`). What Polybius rewrites is its own in the histories (a message's edits, a
+//! memory's earlier texts, a commit by Polybius), and stays as old as what it replaced for the moves after.
 //!
 //! **The journal.** A batch of moves is written in `slug_moves` in the same transaction as the new slugs, with the
 //! workspace's writes held, each channel with its slug and repository's name before and after, why it moved and for
-//! whom, and what its steps stop at in `slug_marks`. The rest follows outside the writes, in a round of its own
-//! (`Work`): the batch is taken through its steps, the links in each workspace's messages (`links`), the memories, the
-//! instructions, each repository's notes, what each channel is told of them (`told`), and the channel's log, each
-//! marked done in the journal as it is done, and the batch removed once all are. Posting waits for none of it but a
-//! short transaction now and then: the messages and the memories are read and changed by parts of `PART`, each in
-//! a transaction of its own; the instructions alone are rewritten with the writes held, being one file. Every step is
-//! safe to take again: each part of the messages and the memories changes in the transaction that says how far they
-//! went (in each workspace, `slug_links_done`); the instructions and a repository's commit are marked as about to be
-//! written before they are, with what they will be, and found written if they are; a log entry is marked with its
-//! second before it is written, and found written if it is. A step that fails is said in the workspace's error log and
-//! stays in the journal, tried again at each start and by a round of its own once it is due (`rearm`), a minute after
-//! its first failure, then twice as long each time, an hour at most, until it passes: texts naming a channel by its
-//! former slug never stay so. After `TRIES` failures, Polybius says so in the channels concerned, once (`failed`), and
-//! their logs say the move with what has not followed yet, then again once it has. The batches after a failing step
-//! leave what it covers alone meanwhile, so texts always follow the moves in order, and go on with the rest. As the
-//! server starts, the batches left unfinished are taken first, then every channel whose slug is not in line with its
-//! name is brought in line (`settle`).
+//! whom, and what its steps stop at: the newest message in `slug_links_done`, the rest in `slug_marks`. The rest follows
+//! outside the writes, in a round of its own (`Work`): the batch is taken through its steps, the links in each
+//! workspace's messages (`links`), the memories, the instructions, each repository's notes, what each channel is told
+//! of them (`told`), and the channel's log, each marked done in the journal as it is done, and the batch removed once
+//! all are. Posting waits for none of it but a short transaction now and then: the messages and the memories are read
+//! and changed by parts of `PART`, each in a transaction of its own; the instructions alone are rewritten with the
+//! writes held, being one file. Every step is safe to take again: each part of the messages and the memories changes in
+//! the transaction that says how far they went (the messages' in each workspace's `slug_links_done`, the memories' in
+//! `slug_marks`); the instructions and a repository's commit are marked as about to be written before they are, with
+//! what they will be, and found written if they are; a log entry is marked with its second before it is written, and
+//! found written if it is. A step that fails is said in the workspace's error log and stays in the journal, tried
+//! again at each start and by a round of its own once it is due (`rearm`), a minute after its first failure, then twice
+//! as long each time, an hour at most, until it passes: texts naming a channel by its former slug never stay so. After
+//! `TRIES` failures, Polybius says so in the channels concerned, once (`failed`), and their logs say the move with what
+//! has not followed yet, then again once it has. The batches after a failing step leave what it covers alone
+//! meanwhile, so texts always follow the moves in order, and go on with the rest. As the server starts, every channel
+//! whose slug is not in line with its name is brought in line, in a batch journaled before it goes on, and a round
+//! takes the batches left unfinished, then that one, without the start waiting for it (`settle`).
 //!
 //! Nothing on disk moves: its folder is named by an identifier that never changes (`layout::channel_folder`). A session
 //! started after a move has the channel's copy and data folder under the new names; a session under way, one its
@@ -114,6 +118,31 @@ fn decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where `text` ends if it starts with the slug `slug` in any case (as the app reads a link's, `doc_links`: in lower
+/// case), as many characters as it has.
+fn slug_at(text: &str, slug: &str) -> Option<usize> {
+    let end = text.char_indices().nth(slug.chars().count()).map_or(text.len(), |(at, _)| at);
+    (text[..end].to_lowercase() == slug.to_lowercase()).then_some(end)
+}
+
+/// What of `needle`, to be found in any case, a search that lowers ASCII letters alone finds surely (see
+/// `Rewrite::needles`): its longest run of ASCII characters but `i`, `k` and a percent-encoded byte, in lower case.
+fn findable(needle: &str) -> String {
+    let (mut runs, mut run, mut chars) = (Vec::new(), String::new(), needle.chars());
+    while let Some(c) = chars.next() {
+        if c.is_ascii() && !matches!(c.to_ascii_lowercase(), 'i' | 'k' | '%') {
+            run.push(c.to_ascii_lowercase());
+            continue;
+        }
+        runs.push(std::mem::take(&mut run));
+        if c == '%' {
+            chars.nth(1);
+        }
+    }
+    runs.push(run);
+    runs.into_iter().rev().max_by_key(String::len).unwrap_or_default()
 }
 
 /// Where the agents' containers show the channels' copies and data folders (`work::view`).
@@ -199,25 +228,28 @@ impl Rewrite {
         self.pairs.iter().enumerate().filter(|(_, p)| !p.from_repository.is_empty() && p.from_repository != p.to_repository)
     }
 
-    /// The strings a text has, in lower case (ASCII letters lowered), if it may follow the moves as `reach` says: to
-    /// find such texts, their lower case, before reading them whole.
+    /// The strings a text has if it may follow the moves as `reach` says, to find such texts before reading them whole:
+    /// as the database's `lower` and `git grep -i` find them, which lower ASCII letters alone, so in lower case and
+    /// searched for in the text's. A path matches as it is written: whole. A link, an address or a name matches its slug
+    /// in any case (see `link`), which such a search cannot follow beyond ASCII: its longest run that holds no other
+    /// character, nor `i` or `k` (which `İ` and the Kelvin sign become), nor a byte an address percent-encodes (which
+    /// encodes another case otherwise). A letter or a digit is taken as written, as the app writes it (`encoded`).
     fn needles(&self, reach: Reach) -> Vec<String> {
         let mut needles = Vec::new();
         for (pair, (from, _)) in self.pairs.iter().zip(&self.encoded) {
             if reach.links {
-                needles.extend([format!("c={from}"), format!("c={}", pair.from)]);
+                needles.extend([findable(&format!("c={from}")), findable(&format!("c={}", pair.from))]);
                 if reach.here {
-                    needles.push(format!("[[#{}/", pair.from));
+                    needles.push(findable(&format!("[[#{}/", pair.from)));
                 }
             }
             if reach.names {
-                needles.push(format!("#{}", pair.from));
+                needles.push(findable(&format!("#{}", pair.from)));
             }
         }
         if reach.paths {
-            needles.extend(self.paths_move().map(|(_, p)| format!("{ROOT}{}", p.from_repository)));
+            needles.extend(self.paths_move().map(|(_, p)| format!("{ROOT}{}", p.from_repository).to_ascii_lowercase()));
         }
-        let mut needles: Vec<String> = needles.iter().map(|n| n.to_ascii_lowercase()).collect();
         needles.sort();
         needles.dedup();
         needles
@@ -270,9 +302,8 @@ impl Rewrite {
     fn link(&self, rest: &str) -> Found {
         let after = rest.strip_prefix("[[#")?;
         self.pairs.iter().enumerate().find_map(|(k, p)| {
-            let end = after.char_indices().nth(p.from.chars().count()).map_or(after.len(), |(at, _)| at);
-            let named = after[..end].to_lowercase() == p.from.to_lowercase() && after[end..].starts_with('/');
-            named.then(|| (end + 4, format!("[[#{}/", p.to), k))
+            let end = slug_at(after, &p.from).filter(|end| after[*end..].starts_with('/'))?;
+            Some((end + 4, format!("[[#{}/", p.to), k))
         })
     }
 
@@ -316,8 +347,9 @@ impl Rewrite {
         Some((start + value.len(), format!("{}{}", &rest[..start], self.encoded[k].1), k))
     }
 
-    /// A channel named as the agents address it, `#slug`, at the start of `rest` (`before` it, what comes before): a
-    /// whole name, not the start of a longer one, nor a heading of a page's address, nor a link's (`[[#slug/…`).
+    /// A channel named as the agents address it, `#slug`, at the start of `rest` (`before` it, what comes before): its
+    /// slug in any case, as a link's (see `link`), a whole name, not the start of a longer one, nor a heading of a page's
+    /// address, nor a link's (`[[#slug/…`).
     fn name(&self, before: &str, rest: &str) -> Found {
         let previous = before.chars().next_back();
         if previous.is_some_and(|c| c.is_alphanumeric() || "&/#".contains(c)) || before.ends_with("[[") {
@@ -325,8 +357,8 @@ impl Rewrite {
         }
         let after = &rest[1..];
         self.pairs.iter().enumerate().find_map(|(k, p)| {
-            let tail = after.strip_prefix(p.from.as_str())?;
-            (!tail.chars().next().is_some_and(slug_char)).then(|| (p.from.len() + 1, format!("#{}", p.to), k))
+            let end = slug_at(after, &p.from).filter(|end| !after[*end..].chars().next().is_some_and(slug_char))?;
+            Some((end + 1, format!("#{}", p.to), k))
         })
     }
 
@@ -716,27 +748,26 @@ impl Journaled {
         self.steps.iter().any(|s| s == step)
     }
 
-    /// When the step `unit` failed, oldest first (`failed <at> <unit>`, see `failed`).
-    fn failures(&self, unit: &str) -> Vec<i64> {
-        let failure = |s: &String| {
-            let (at, failed) = s.strip_prefix("failed ")?.split_once(' ')?;
-            (failed == unit).then(|| at.parse().ok()).flatten()
-        };
-        self.steps.iter().filter_map(failure).collect()
+    /// How many times the step `unit` failed, and when it last did (see `failed`), if it did.
+    fn failures(&self, unit: &str) -> Option<(usize, i64)> {
+        self.steps.iter().find_map(|s| {
+            let (count, at, failed) = failure(s)?;
+            (failed == unit).then_some((count, at))
+        })
     }
 
     /// The steps that failed and are not done.
     fn failing(&self) -> BTreeSet<String> {
-        let failed = self.steps.iter().filter_map(|s| Some(s.strip_prefix("failed ")?.split_once(' ')?.1.to_owned()));
+        let failed = self.steps.iter().filter_map(|s| Some(failure(s)?.2.to_owned()));
         failed.filter(|unit| !self.done(unit)).collect()
     }
 
     /// When the step `unit`, which failed, is to be tried again (outside a start): `BACKOFF` after its last failure,
     /// doubled for each failure before it, `PATIENCE` at most. None if it never failed.
     fn due(&self, unit: &str) -> Option<i64> {
-        let failures = self.failures(unit);
-        let doublings = failures.len().clamp(1, 32) as u32 - 1;
-        Some(failures.last()? + BACKOFF.saturating_mul(1 << doublings).min(PATIENCE))
+        let (count, last) = self.failures(unit)?;
+        let doublings = count.clamp(1, 32) as u32 - 1;
+        Some(last + BACKOFF.saturating_mul(1 << doublings).min(PATIENCE))
     }
 
     /// Whether Polybius said the step `unit` could not follow yet (see `failed`).
@@ -744,8 +775,8 @@ impl Journaled {
         self.done(&format!("announced {unit}"))
     }
 
-    /// What its channel's log says of it (`late`: some texts have not followed yet, and Polybius keeps trying).
-    fn said(&self, late: bool) -> String {
+    /// What its channel's log says of it (`late`: what has not followed yet, which Polybius keeps trying).
+    fn said(&self, late: Option<Late>) -> String {
         let followed = format!(
             "the links to its documents followed in {} messages, {} repositories' notes and {} agents' memories",
             self.messages, self.repositories, self.memories
@@ -757,15 +788,52 @@ impl Journaled {
                 self.pair.from, self.name, self.pair.to
             ),
         };
-        if late {
-            format!(
+        match late {
+            None => said,
+            Some(Late::Texts) => format!(
                 "{said} Some texts have not followed yet and still name it #{}: Polybius keeps trying (see the error log).",
                 self.pair.from
-            )
-        } else {
-            said
+            ),
+            Some(Late::Notices) => format!(
+                "{said} Polybius has not yet told every channel whose notes followed: it keeps trying (see the error log)."
+            ),
         }
     }
+
+    /// What its channel's log says once what was late (`late`, see `said`) followed too.
+    fn caught_up(&self, late: Late) -> String {
+        let (from, to) = (&self.pair.from, &self.pair.to);
+        match late {
+            Late::Texts => format!("The texts that still named #{from} by its former short name follow #{to} now."),
+            Late::Notices => format!("Every channel whose notes followed the move of #{from} to #{to} is told now."),
+        }
+    }
+}
+
+/// What has not followed a batch yet, once nothing is left but what Polybius said cannot follow yet (see `take`):
+/// texts, or only the notices that tell channels what their notes did (`told`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Late {
+    Texts,
+    Notices,
+}
+
+impl Late {
+    /// The step that marks its channel's log written while it was late (see `log_once`).
+    fn step(self) -> &'static str {
+        match self {
+            Late::Texts => "logged early",
+            Late::Notices => "logged early notices",
+        }
+    }
+}
+
+/// A step's failures as the journal keeps them, one line for each step that failed (`failed <count> <at> <unit>`: how
+/// many times, when last, which step; see `failed`).
+fn failure(step: &str) -> Option<(usize, i64, &str)> {
+    let mut fields = step.strip_prefix("failed ")?.splitn(3, ' ');
+    let (count, at, unit) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?);
+    Some((count, at, unit))
 }
 
 /// Every move in the journal, batch by batch, oldest first.
@@ -798,32 +866,41 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
     Ok(found)
 }
 
-/// What the steps of a batch written now stop at, of what is not in the workspace's database (see `journal`): each
-/// channel's repository's main branch's tip (`notes <channel>`: empty if it has no commit yet), and the workspace's
-/// instructions for agents (`instructions`: none if there are none, or they cannot be read, and then nothing in them
-/// follows).
-async fn marks(state: &AppState) -> ApiResult<Vec<(String, String)>> {
+/// What the notes of a batch stop at (see `journal`): each channel's repository's main branch's tip (`notes <channel>`:
+/// empty if it has no commit yet), read before the batch is written, outside the workspace's writes, so that no one
+/// posting waits for git meanwhile. A commit that lands between the two counts as made after the batch, and its lines
+/// stay as they are: nothing written after a move is ever taken for older than it.
+pub struct Tips(Vec<(String, String)>);
+
+/// Reads the tips a batch written next stops at (see `Tips`). An error if a repository's cannot be read: its notes
+/// would not know what is older than the batch.
+async fn tips(state: &AppState) -> ApiResult<Tips> {
     use futures_util::StreamExt;
     let tip = |channel: Channel| async move {
         let repo = state.git.path_of(channel.id);
         if !repo.is_dir() {
             return None;
         }
-        let tip = main_tip(state, &repo).await.unwrap_or_else(|e| {
-            tracing::warn!("Could not read the main branch of #{}'s repository: {e:?}", channel.name);
-            None
-        });
-        Some((format!("notes {}", channel.id), tip.map(|(_, tip)| tip).unwrap_or_default()))
+        let tip = main_tip(state, &repo).await.map(|tip| tip.map(|(_, tip)| tip).unwrap_or_default());
+        Some(tip.map(|tip| (format!("notes {}", channel.id), tip)))
     };
     let channels = every_channel(state).await?;
-    let mut marks: Vec<(String, String)> =
+    let read: Vec<ApiResult<(String, String)>> =
         futures_util::stream::iter(channels).map(tip).buffer_unordered(4).filter_map(std::future::ready).collect().await;
-    match crate::instructions::current(&state.layout) {
-        Ok(Some(text)) => marks.push(("instructions".to_owned(), text)),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("Could not read the workspace's instructions for agents: {e}"),
+    Ok(Tips(read.into_iter().collect::<ApiResult<_>>()?))
+}
+
+/// The tips a move of the channel `channel` to go by the name `name` (`why`) stops at, read now, before the workspace's
+/// writes are taken for it (see `Tips`, `follow`), if it would move as things are.
+pub async fn tips_for(state: &AppState, channel: &Channel, name: &str, why: Why) -> ApiResult<Option<Tips>> {
+    if channel.kind != ChannelKind::Channel {
+        return Ok(None);
     }
-    Ok(marks)
+    let moves = {
+        let conn = state.db.conn().await;
+        plan(&conn, Asked::One { channel: channel.id, name, why }).await?
+    };
+    Ok(if moves.is_empty() { None } else { Some(tips(state).await?) })
 }
 
 /// The mark of the step `unit` of the batch `batch` (see `journal`), if it has one.
@@ -840,10 +917,16 @@ async fn mark_of(state: &AppState, batch: i64, unit: &str) -> ApiResult<Option<S
 /// same transaction as their new slugs, the names they follow and their repositories' names, with the workspace's
 /// writes held. With it, what each step stops at, so that only what was written before the batch follows it, never
 /// what was written for the channels that go by the slugs since (a new channel that takes a slug given up included):
-/// the newest message and memory, each repository's main branch's tip and the instructions' text (see `marks`). Answers
-/// the batch.
-async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str) -> ApiResult<i64> {
-    let marks = marks(state).await?;
+/// the newest message (`slug_links_done`) and memory, the instructions' text (`slug_marks`, none if there are none, or
+/// they cannot be read, and then nothing in them follows), and each repository's main branch's tip, read before
+/// (`tips`). Answers the batch.
+async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tips) -> ApiResult<i64> {
+    let mut marks = tips.0;
+    match crate::instructions::current(&state.layout) {
+        Ok(Some(text)) => marks.push(("instructions".to_owned(), text)),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("Could not read the workspace's instructions for agents: {e}"),
+    }
     let conn = state.db.conn().await;
     conn.execute("BEGIN", ()).await?;
     let done = async {
@@ -923,6 +1006,30 @@ async fn mark_on(conn: &turso::Connection, batch: i64, channel: Option<Id>, step
 
 async fn mark(state: &AppState, batch: i64, channel: Option<Id>, step: &str) -> ApiResult<()> {
     Ok(mark_on(&*state.db.conn().await, batch, channel, step).await?)
+}
+
+/// Marks the step `step` for the batch `batch` in place of those of its steps `replaced` says it replaces, so that a
+/// step kept again and again (a failure, a commit made anew) holds one line, whatever the times.
+async fn replace(state: &AppState, batch: i64, replaced: impl Fn(&str) -> bool, step: &str) -> ApiResult<()> {
+    let conn = state.db.conn().await;
+    conn.execute("BEGIN", ()).await?;
+    let done = async {
+        let mut rows = conn.query("SELECT channel_id, steps FROM slug_moves WHERE batch = ?1", [batch]).await?;
+        let mut found: Vec<(Id, String)> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            found.push((row.get(0)?, row.get(1)?));
+        }
+        drop(rows);
+        for (channel, steps) in found {
+            let mut kept: String = steps.lines().filter(|s| !replaced(s)).map(|s| format!("{s}\n")).collect();
+            kept.push_str(&format!("{step}\n"));
+            let sql = "UPDATE slug_moves SET steps = ?1 WHERE batch = ?2 AND channel_id = ?3";
+            conn.execute(sql, (kept.as_str(), batch, channel)).await?;
+        }
+        Ok(())
+    }
+    .await;
+    finish(&conn, done).await
 }
 
 /// Adds what a step moved to each move of the batch `batch` (`counts`, by the order of its moves, `moves`), in the
@@ -1049,17 +1156,22 @@ impl Unit {
     }
 }
 
-/// The steps the batches taken so far in a round left undone (by `Unit::key`), which the batches after them leave
-/// alone: `true` for one Polybius said cannot follow yet (see `failed`).
-type Blocked = HashMap<String, bool>;
+/// What a round found so far (see `work`): the steps the batches taken left undone (`blocked`, by `Unit::key`), which
+/// the batches after them leave alone (`true` for one Polybius said cannot follow yet, see `failed`), and whether a
+/// failure could not be kept in the journal (`unkept`), so that the round is tried again anyway (see `rearm`).
+#[derive(Default)]
+struct Round {
+    blocked: HashMap<String, bool>,
+    unkept: bool,
+}
 
 /// Takes every batch in the journal through the steps it has left, oldest first: at a start (`start`) every one, else
 /// those not waiting after a failure (see `Journaled::due`). A step that fails stays in the journal, tried again later
-/// (see `failed`, `rearm`); what it covers (`blocked`: a workspace's messages, the memories, the instructions, a
-/// repository's notes) is left alone by the batches after it meanwhile, so texts follow the moves in their order, while
-/// they go on with the rest. Answers whether the round went through: one that cannot read what it needs stops there, so
-/// that no batch ever runs ahead of one before it.
-async fn work(state: &AppState, blocked: &mut Blocked, start: bool) -> bool {
+/// (see `failed`, `rearm`); what it covers (a workspace's messages, the memories, the instructions, a repository's
+/// notes) is left alone by the batches after it meanwhile, so texts follow the moves in their order, while they go on
+/// with the rest. Answers whether the round went through: one that cannot read what it needs stops there, so that no
+/// batch ever runs ahead of one before it, and one that could not keep a failure did not go through either.
+async fn work(state: &AppState, start: bool) -> bool {
     let all = match journaled(&*state.db.conn().await).await {
         Ok(all) => all,
         Err(e) => {
@@ -1074,18 +1186,19 @@ async fn work(state: &AppState, blocked: &mut Blocked, start: bool) -> bool {
             _ => batches.push(vec![m]),
         }
     }
+    let mut round = Round::default();
     for moves in batches {
-        if !take(state, &moves, blocked, start).await {
+        if !take(state, &moves, &mut round, start).await {
             return false;
         }
     }
-    true
+    !round.unkept
 }
 
 /// Takes the batch `moves` through the steps it has left (see `work`), each at most once: those of the workspaces and
 /// channels there are now (one gone has nothing left to follow). Once nothing is left but what cannot follow yet (see
 /// `failed`), each channel's log says so; once everything followed, the batch goes. Answers whether the round goes on.
-async fn take(state: &AppState, moves: &[Journaled], blocked: &mut Blocked, start: bool) -> bool {
+async fn take(state: &AppState, moves: &[Journaled], round: &mut Round, start: bool) -> bool {
     let batch = moves[0].batch;
     let first = &moves[0];
     let rewrite = Rewrite::new(moves.iter().map(|m| m.pair.clone()).collect(), &state.workspace.slug(), &state.public_origin);
@@ -1102,26 +1215,28 @@ async fn take(state: &AppState, moves: &[Journaled], blocked: &mut Blocked, star
         units.extend([Unit::Notes(channel.clone()), Unit::Told(channel)]);
     }
     let now = crate::db::now();
-    // (For each step left undone, whether Polybius said it cannot follow yet, or it waits for one that cannot.)
-    let mut left: Vec<bool> = Vec::new();
+    // (For each step left undone, whether Polybius said it cannot follow yet, or it waits for one that cannot, and
+    // whether it is what a channel is told.)
+    let mut left: Vec<(bool, bool)> = Vec::new();
     for unit in &units {
         let key = unit.key();
         if first.done(&key) {
             continue;
         }
+        let tells = matches!(unit, Unit::Told(_));
         // (What a channel is told waits for its notes.)
         let waits = match unit {
-            Unit::Told(channel) => blocked.get(&Unit::Notes(channel.clone()).key()).copied(),
+            Unit::Told(channel) => round.blocked.get(&Unit::Notes(channel.clone()).key()).copied(),
             _ => None,
         };
-        if let Some(said) = waits.or_else(|| blocked.get(&key).copied()) {
-            left.push(said);
+        if let Some(said) = waits.or_else(|| round.blocked.get(&key).copied()) {
+            left.push((said, tells));
             continue;
         }
         if !start && first.due(&key).is_some_and(|due| now < due) {
             let said = first.announced(&key);
-            blocked.insert(key, said);
-            left.push(said);
+            round.blocked.insert(key, said);
+            left.push((said, tells));
             continue;
         }
         let outcome = match unit {
@@ -1132,12 +1247,15 @@ async fn take(state: &AppState, moves: &[Journaled], blocked: &mut Blocked, star
             Unit::Told(channel) => told(state, batch, channel).await,
         };
         if let Err(e) = outcome {
-            let said = failed(state, moves, unit, &e).await;
-            blocked.insert(key, said);
-            left.push(said);
+            let said = failed(state, moves, unit, &e).await.unwrap_or_else(|| {
+                round.unkept = true;
+                first.announced(&key)
+            });
+            round.blocked.insert(key, said);
+            left.push((said, tells));
         }
     }
-    if !left.iter().all(|said| *said) {
+    if !left.iter().all(|(said, _)| *said) {
         return true;
     }
     let fresh = match batch_of(state, batch).await {
@@ -1147,25 +1265,23 @@ async fn take(state: &AppState, moves: &[Journaled], blocked: &mut Blocked, star
             return false;
         }
     };
-    let late = !left.is_empty();
+    let late = (!left.is_empty()).then(|| if left.iter().all(|(_, tells)| *tells) { Late::Notices } else { Late::Texts });
     for m in &fresh {
-        let outcome = if m.done("logged") {
+        if m.done("logged") {
             continue;
-        } else if !m.done("logged early") {
-            log_once(state, m, if late { "logged early" } else { "logged" }, m.said(late)).await
-        } else if late {
-            continue;
-        } else {
-            let (from, to) = (&m.pair.from, &m.pair.to);
-            let said = format!("The texts that still named #{from} by its former short name follow #{to} now.");
-            log_once(state, m, "logged", said).await
+        }
+        let outcome = match ([Late::Texts, Late::Notices].into_iter().find(|l| m.done(l.step())), late) {
+            (None, Some(late)) => log_once(state, m, late.step(), m.said(Some(late))).await,
+            (None, None) => log_once(state, m, "logged", m.said(None)).await,
+            (Some(_), Some(_)) => continue,
+            (Some(early), None) => log_once(state, m, "logged", m.caught_up(early)).await,
         };
         if let Err(e) = outcome {
             tracing::error!("Could not write in #{}'s log that its slug moved: {e:?}", m.pair.to);
             return false;
         }
     }
-    if !late && let Err(e) = done(state, batch).await {
+    if late.is_none() && let Err(e) = done(state, batch).await {
         tracing::error!("Could not clear the slugs' moves done: {e:?}");
     }
     true
@@ -1180,19 +1296,21 @@ async fn batch_of(state: &AppState, batch: i64) -> ApiResult<Vec<Journaled>> {
 /// `Journaled::due`, `rearm`) or at the next start, and said in the workspace's error log, as Polybius. Failed `TRIES`
 /// times, it is said by Polybius too, once: in the channel whose notes it is, else in the channels that moved (none
 /// archived), by a notice; it is tried still, its failures said in the server's log from then on, and the batches after
-/// it leave what it covers alone as long as it fails, so that texts follow every move in order, however late. Answers
-/// whether Polybius said it.
-async fn failed(state: &AppState, moves: &[Journaled], unit: &Unit, e: &ApiError) -> bool {
+/// it leave what it covers alone as long as it fails, so that texts follow every move in order, however late. The
+/// journal keeps one line for its failures, how many and when the last was (`failure`). Answers whether Polybius said
+/// it; none if the failure could not be kept (the round is then tried again after `BACKOFF`, see `rearm`).
+async fn failed(state: &AppState, moves: &[Journaled], unit: &Unit, e: &ApiError) -> Option<bool> {
     let (key, what) = (unit.key(), unit.what());
     let (first, batch) = (&moves[0], moves[0].batch);
-    let tries = first.failures(&key).len() + 1;
-    if let Err(e) = mark(state, batch, None, &format!("failed {} {key}", crate::db::now())).await {
+    let tries = first.failures(&key).map_or(0, |(count, _)| count) + 1;
+    let step = format!("failed {tries} {} {key}", crate::db::now());
+    if let Err(e) = replace(state, batch, |s| failure(s).is_some_and(|(_, _, unit)| unit == key), &step).await {
         tracing::error!("Could not keep that a step of the slugs' moves failed: {e:?}");
-        return first.announced(&key);
+        return None;
     }
     if first.announced(&key) {
         tracing::warn!("Could not bring {what} in line with the channels' new short names ({e}), tried {tries} times so far");
-        return true;
+        return Some(true);
     }
     let former: Vec<String> = moves.iter().map(|m| format!("#{}", m.pair.from)).collect();
     let said = tries >= TRIES;
@@ -1216,11 +1334,11 @@ async fn failed(state: &AppState, moves: &[Journaled], unit: &Unit, e: &ApiError
     };
     crate::logbook::write_workspace(state, entry).await;
     if !said {
-        return false;
+        return Some(false);
     }
     if let Err(e) = mark(state, batch, None, &format!("announced {key}")).await {
         tracing::error!("Could not keep that Polybius said a step of the slugs' moves could not follow yet: {e:?}");
-        return false;
+        return Some(false);
     }
     let (told, notice): (Vec<Id>, Notice) = match unit {
         Unit::Notes(channel) => (
@@ -1250,7 +1368,7 @@ async fn failed(state: &AppState, moves: &[Journaled], unit: &Unit, e: &ApiError
             tracing::warn!("Could not say in #{} that its slug's texts could not all follow yet: {e}", channel.name);
         }
     }
-    true
+    Some(true)
 }
 
 /// Every channel of the workspace, archived ones too (their notes follow as any channel's do).
@@ -1287,11 +1405,12 @@ async fn links(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, other: 
 
 /// In the workspace `other` (`here`: the moves' own), the messages and message boxes linking to the moved channels'
 /// documents follow (each message's people told of it), those written before the batch of the workspace `origin`
-/// (`before`: when it was written; edited or saved since, they are left as they are) unless they did already: the
-/// messages up to the newest there was then (in the moves' own workspace, as the batch says it, see `journal`; in
-/// another, the newest as they begin), by parts of `PART`, each in a transaction of its own that says how far they
-/// went and how many changed (`slug_links_done`), then the message boxes, which are few, in the one that says they are
-/// done. Answers how many changed, by pair, then or before.
+/// (`before`: when it was written; edited by their authors or saved since, they are left as they are) unless they did
+/// already: the messages up to the newest there was then (in the moves' own workspace, as the batch says it, see
+/// `journal`; in another, the newest as they begin), by parts of `PART`, each in a transaction of its own that says how
+/// far they went and how many changed (`slug_links_done`), then the message boxes, which are few, in the one that says
+/// they are done. A message's edit is Polybius's, in its history (`message_edits`), which leaves it as old as its
+/// author's text for the batches after this one. Answers how many changed, by pair, then or before.
 async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, here: bool, before: i64) -> ApiResult<Vec<i64>> {
     let reach = message(here);
     let needles: Vec<turso::Value> = rewrite.needles(reach).into_iter().map(turso::Value::from).collect();
@@ -1330,23 +1449,33 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
             }
             let end = part_end(&conn, "messages", cursor, upto).await?;
             if cursor < end {
-                // (Written before the batch: in its own workspace, the messages up to its newest; in another, when.)
+                // (Written before the batch: in its own workspace, the messages up to its newest; in another, when. Last
+                // edited before it too, or by Polybius, its author's edits all before it.)
                 let sql = format!(
-                    "SELECT id, body FROM messages WHERE id > ?1 AND id <= ?2 AND (?3 = 1 OR created_at <= ?4)
-                     AND (edited_at IS NULL OR edited_at < ?4) AND ({})",
+                    "SELECT id, body, COALESCE(edited_at, created_at) FROM messages
+                     WHERE id > ?1 AND id <= ?2 AND (?3 = 1 OR created_at <= ?4)
+                     AND (edited_at IS NULL OR edited_at < ?4
+                          OR EXISTS (SELECT 1 FROM message_edits e
+                                     WHERE e.message_id = messages.id AND e.by_polybius = 1 AND e.at = messages.edited_at)
+                             AND NOT EXISTS (SELECT 1 FROM message_edits e
+                                             WHERE e.message_id = messages.id AND e.n > 0 AND e.by_polybius = 0 AND e.at >= ?4))
+                     AND ({})",
                     having(&["body"], 5, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), i64::from(here).into(), before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut found: Vec<(Id, String)> = Vec::new();
+                let mut found: Vec<(Id, String, i64)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    found.push((row.get(0)?, row.get(1)?));
+                    found.push((row.get(0)?, row.get(1)?, row.get(2)?));
                 }
                 drop(rows);
-                for (id, body) in found {
-                    let Some((body, pairs)) = rewrite.apply(&body, reach) else { continue };
-                    conn.execute("UPDATE messages SET body = ?1 WHERE id = ?2", (body.as_str(), id)).await?;
+                let at = crate::db::now();
+                for (id, body, since) in found {
+                    let Some((after, pairs)) = rewrite.apply(&body, reach) else { continue };
+                    crate::message_edits::record_by_polybius(&conn, id, since, &body, &after, at).await?;
+                    let sql = "UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3";
+                    conn.execute(sql, (after.as_str(), at, id)).await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
                     told.push(id);
                 }
@@ -1396,9 +1525,11 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
 }
 
 /// The agents' memories (those kept now) naming the moved channels, linking to their documents or naming their paths
-/// follow: those written before the batch (up to the newest then, and not changed since), by parts of `PART`, each
-/// in a transaction of its own that counts what followed and says how far they went (`slug_marks`), the last marking
-/// the step done.
+/// follow: those written before the batch (up to the newest then, and not changed since but by Polybius), by parts of
+/// `PART`, each in a transaction of its own that counts what followed and says how far they went (`slug_marks`), the
+/// last marking the step done. Each one's text so written is Polybius's (`by_polybius`), its text before kept in its
+/// history, as a correction's is; and a text Polybius wrote is as old as the one it replaced, written before an earlier
+/// batch, so older than the batches after it.
 async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> ApiResult<()> {
     let needles: Vec<turso::Value> = rewrite.needles(TOLD).into_iter().map(turso::Value::from).collect();
     let (batch, before) = (moves[0].batch, moves[0].created_at);
@@ -1417,7 +1548,7 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
             if cursor < end {
                 let sql = format!(
                     "SELECT id, text, COALESCE(summary, '') FROM memories
-                     WHERE id > ?1 AND id <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
+                     WHERE id > ?1 AND id <= ?2 AND (updated_at < ?3 OR by_polybius = 1) AND status != 'forgotten' AND ({})",
                     having(&["text", "COALESCE(summary, '')"], 4, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), before.into()];
@@ -1429,6 +1560,7 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
                 }
                 drop(rows);
                 let mut counts = vec![0_i64; moves.len()];
+                let at = crate::db::now();
                 for (id, text, summary) in found {
                     let (new_text, new_summary) = (rewrite.apply(&text, TOLD), rewrite.apply(&summary, TOLD));
                     if new_text.is_none() && new_summary.is_none() {
@@ -1443,10 +1575,19 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
                         pairs.extend(p);
                         s
                     });
-                    // (Its time stays: a memory changed so is as old as it was, for the batches after this one.)
                     conn.execute(
-                        "UPDATE memories SET text = ?1, summary = NULLIF(?2, '') WHERE id = ?3",
-                        (text.as_str(), summary.as_str(), id),
+                        "INSERT OR REPLACE INTO memory_revisions (memory_id, revision, text, summary, written_by, written_at,
+                             replaced_by, replaced_at, reason, by_polybius)
+                         SELECT id, revision, text, summary, written_by, updated_at, NULL, ?2, ?3, by_polybius
+                         FROM memories WHERE id = ?1",
+                        (id, at, "Its links and paths followed renamed channels."),
+                    )
+                    .await?;
+                    conn.execute(
+                        "UPDATE memories SET text = ?1, summary = NULLIF(?2, ''), written_by = NULL, by_polybius = 1,
+                             revision = revision + 1, updated_at = ?4
+                         WHERE id = ?3",
+                        (text.as_str(), summary.as_str(), id, at),
                     )
                     .await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
@@ -1538,8 +1679,9 @@ async fn carry(conn: &turso::Connection, batch: i64, now: &str, after: &str) -> 
 }
 
 /// What a channel's notes did with a batch, as the journal keeps it (`notes-made <channel> <JSON>`), marked before its
-/// commit is on the branch: found there, the commit was made already. What its channel is told comes from the last one
-/// (`told`), marked with no commit when there was nothing left to commit.
+/// commit is on the branch: found there, the commit was made already. One for each channel, the last made in place of
+/// those before (whose commits never reached the branch: each was marked only once the one before was refused); what
+/// its channel is told comes from it (`told`), marked with no commit when there was nothing left to commit.
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct Made {
     /// The branch, and the commit made on it, if any.
@@ -1560,14 +1702,21 @@ struct Held {
 }
 
 impl Made {
-    fn step(&self, channel: Id) -> String {
-        format!("notes-made {channel} {}", serde_json::to_string(self).unwrap_or_default())
+    fn prefix(channel: Id) -> String {
+        format!("notes-made {channel} ")
     }
 
-    /// What the journal keeps of the channel's notes for this batch, oldest first.
-    fn of(first: &Journaled, channel: Id) -> Vec<Made> {
-        let prefix = format!("notes-made {channel} ");
-        first.steps.iter().filter_map(|s| serde_json::from_str(s.strip_prefix(&prefix)?).ok()).collect()
+    /// Keeps it for the channel `channel` in the journal of the batch `batch`, in place of the one before.
+    async fn keep(&self, state: &AppState, batch: i64, channel: Id) -> ApiResult<()> {
+        let prefix = Made::prefix(channel);
+        let step = format!("{prefix}{}", serde_json::to_string(self).unwrap_or_default());
+        replace(state, batch, |s| s.starts_with(&prefix), &step).await
+    }
+
+    /// What the journal keeps of the channel's notes for this batch, if anything.
+    fn of(first: &Journaled, channel: Id) -> Option<Made> {
+        let prefix = Made::prefix(channel);
+        first.steps.iter().rev().find_map(|s| serde_json::from_str(s.strip_prefix(&prefix)?).ok())
     }
 
     /// One repository for each move it follows, by their order in the batch (`n` moves).
@@ -1586,54 +1735,66 @@ impl Made {
 /// `AGENTS.md` follow the moves, as far as they are older than the batch (see `Since`): one commit on its main branch,
 /// by Polybius. A file the channel publishes (its `AGENTS.md`, mostly: notes never are) is left as it is, for a person
 /// to decide, a commit's message being published along with it; its channel is told (`told`). Its branch moved
-/// meanwhile, it is tried again from where it is, a few times.
+/// meanwhile, it is tried again from where it is, a few times. The commit kept last is made again only if its branch
+/// moved since: on the same tip, the notes would be the same.
 async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel: &Channel) -> ApiResult<()> {
     let (batch, unit) = (moves[0].batch, format!("notes {}", channel.id));
     let repo = state.git.path_of(channel.id);
     let git = &state.git;
-    let made = Made::of(&moves[0], channel.id);
+    let mut made = Made::of(&moves[0], channel.id);
     // (A repository made since the batch, or with no commit then, has nothing older than it.)
     let since = match mark_of(state, batch, &unit).await? {
         Some(commit) if !commit.is_empty() => Since { commit, at: moves[0].created_at },
         _ => return mark(state, batch, None, &unit).await,
     };
-    let mut recorded = !made.is_empty();
+    let identity = crate::repos::Identity::polybius(&state.public_origin);
     for _attempt in 0..ATTEMPTS {
         let Some((branch, tip)) = main_tip(state, &repo).await? else { return mark(state, batch, None, &unit).await };
-        for record in &made {
-            if let Some(commit) = &record.commit
-                && (*commit == tip || git.is_ancestor(&repo, commit, &tip).await)
-            {
-                return tally(state, moves, "repositories", &record.counts(moves.len()), &unit).await;
-            }
+        let kept = made.as_ref().and_then(|record| Some((record, record.commit.as_deref()?)));
+        if let Some((record, commit)) = kept
+            && (commit == tip || git.is_ancestor(&repo, commit, &tip).await)
+        {
+            return tally(state, moves, "repositories", &record.counts(moves.len()), &unit).await;
         }
-        let rewritten = rewritten_notes(state, &repo, &tip, rewrite, &since).await?;
-        if rewritten.is_empty() {
-            // (Nothing left: a commit marked before, which never reached the branch, is not the one to tell of.)
-            if recorded {
-                mark(state, batch, None, &Made { branch, ..Made::default() }.step(channel.id)).await?;
+        // (Made on this very tip, the commit kept is the one to make.)
+        let on_tip = match kept {
+            Some((record, commit)) if record.branch == branch => {
+                let parent = format!("{commit}^1");
+                let ran = git.run(&repo, &["rev-parse", "--verify", "-q", &parent], None, 4096).await?;
+                ran.ok && ran.text().trim() == tip
             }
-            return mark(state, batch, None, &unit).await;
-        }
-        let publishes = crate::mirror::publishes(state, channel.id, &tip).await;
-        let (held, files): (Vec<_>, Vec<_>) = rewritten.into_iter().partition(|(path, _, _)| publishes(path));
-        let mut record = Made {
-            branch: branch.clone(),
-            commit: None,
-            pairs: files.iter().flat_map(|(_, _, pairs)| pairs.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect(),
-            held: held.into_iter().map(|(path, _, pairs)| Held { path, pairs: pairs.into_iter().collect() }).collect(),
+            _ => false,
         };
-        if files.is_empty() {
-            mark(state, batch, None, &record.step(channel.id)).await?;
-            return mark(state, batch, None, &unit).await;
-        }
-        let texts: Vec<(String, String)> = files.into_iter().map(|(path, text, _)| (path, text)).collect();
-        let identity = crate::repos::Identity::polybius(&state.public_origin);
-        let message = "docs: links and paths follow the channels' new short names";
-        let commit = crate::edits::texts_commit(git, &repo, &tip, &texts, message, &identity).await?;
-        record.commit = Some(commit.clone());
-        mark(state, batch, None, &record.step(channel.id)).await?;
-        recorded = true;
+        let record = match made.take() {
+            Some(record) if on_tip => record,
+            _ => {
+                let rewritten = rewritten_notes(state, &repo, &tip, rewrite, &since).await?;
+                if rewritten.is_empty() {
+                    // (Nothing left: a commit kept before, which never reached the branch, is not the one to tell of.)
+                    Made { branch, ..Made::default() }.keep(state, batch, channel.id).await?;
+                    return mark(state, batch, None, &unit).await;
+                }
+                let publishes = crate::mirror::publishes(state, channel.id, &tip).await;
+                let (held, files): (Vec<_>, Vec<_>) = rewritten.into_iter().partition(|(path, _, _)| publishes(path));
+                let pairs: BTreeSet<usize> = files.iter().flat_map(|(_, _, pairs)| pairs.iter().copied()).collect();
+                let mut record = Made {
+                    branch: branch.clone(),
+                    commit: None,
+                    pairs: pairs.into_iter().collect(),
+                    held: held.into_iter().map(|(path, _, pairs)| Held { path, pairs: pairs.into_iter().collect() }).collect(),
+                };
+                if files.is_empty() {
+                    record.keep(state, batch, channel.id).await?;
+                    return mark(state, batch, None, &unit).await;
+                }
+                let texts: Vec<(String, String)> = files.into_iter().map(|(path, text, _)| (path, text)).collect();
+                let message = "docs: links and paths follow the channels' new short names";
+                record.commit = Some(crate::edits::texts_commit(git, &repo, &tip, &texts, message, &identity).await?);
+                record.keep(state, batch, channel.id).await?;
+                record
+            }
+        };
+        let commit = record.commit.clone().unwrap_or_default();
         #[cfg(test)]
         tests::meanwhile(state, &repo, &branch, &tip).await;
         let full = format!("refs/heads/{branch}");
@@ -1642,6 +1803,7 @@ async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel
             return tally(state, moves, "repositories", &record.counts(moves.len()), &unit).await;
         }
         // (Its branch moved meanwhile: again, from where it is now.)
+        made = Some(record);
     }
     Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", channel.name.as_str())))
 }
@@ -1653,7 +1815,7 @@ async fn told(state: &AppState, batch: i64, channel: &Channel) -> ApiResult<()> 
     let step = format!("told {}", channel.id);
     let moves = batch_of(state, batch).await?;
     let Some(first) = moves.first() else { return Ok(()) };
-    let record = if first.done(&format!("notes {}", channel.id)) { Made::of(first, channel.id).pop() } else { None };
+    let record = if first.done(&format!("notes {}", channel.id)) { Made::of(first, channel.id) } else { None };
     let Some(record) = record else { return mark(state, batch, None, &step).await };
     let mut notice = Notice::default();
     let repo = state.git.path_of(channel.id);
@@ -1723,9 +1885,11 @@ fn reach_of(path: &str) -> Option<Reach> {
 }
 
 /// What of a repository's notes is older than a batch, and so follows it: the lines its main branch had at the batch's
-/// mark (`commit`, see `journal`), wherever `git blame` finds them now, and those Polybius wrote since (as the notes
-/// followed other batches: the lines it changed were older too). Should the repository no longer have the mark (its
-/// history rewritten), a line is as old as its commit says (`at`: when the batch was written).
+/// mark (`commit`, see `journal`), wherever `git blame` finds them now (moved or re-indented since included), and those
+/// Polybius wrote since (as the notes followed other batches: the lines it changed were older too). A commit made before
+/// the batch but merged after it is newer: it was not on the branch at the mark. Should the repository no longer have
+/// the mark among its tip's commits (its history rewritten), a line is as old as its commit says (`at`: when the batch
+/// was written).
 struct Since {
     commit: String,
     at: i64,
@@ -1748,6 +1912,11 @@ async fn rewritten_notes(
     }
     args.extend([tip, "--", crate::notes_order::NOTES, "AGENTS.md"]);
     let listed = git.run(repo, &args, None, 16 * 1024 * 1024).await?;
+    // (Nothing found is git's answer 1; a list cut short would leave notes out.)
+    if listed.truncated || !matches!(listed.code, Some(0 | 1)) {
+        tracing::error!("git grep could not list the notes naming the moved channels: {}", listed.stderr.trim());
+        return Err(ApiError::Internal);
+    }
     let prefix = format!("{tip}:");
     let paths: Vec<String> = listed
         .text()
@@ -1756,8 +1925,8 @@ async fn rewritten_notes(
         .filter(|p| reach_of(p).is_some())
         .map(str::to_owned)
         .collect();
-    // (The commits since the mark, read once, if any file needs them; none if the mark is gone.)
-    let mut newer: Option<Option<HashSet<String>>> = None;
+    // (Whether the tip still has the mark, read once, if any file needs it.)
+    let mut marked: Option<bool> = None;
     let mut files = Vec::new();
     for path in paths {
         let Some(reach) = reach_of(&path) else { continue };
@@ -1770,14 +1939,13 @@ async fn rewritten_notes(
         let rewritten = if since.commit == tip {
             Some(whole)
         } else {
-            if newer.is_none() {
-                let range = format!("^{}", since.commit);
-                let ran = git.run(repo, &["rev-list", tip, &range, "--"], None, 64 * 1024 * 1024).await?;
-                newer = Some((ran.ok && !ran.truncated).then(|| ran.text().lines().map(str::to_owned).collect()));
-            }
-            let old = old_lines(state, repo, tip, &path, newer.as_ref().and_then(Option::as_ref), since).await?;
+            let has_mark = match marked {
+                Some(has_mark) => has_mark,
+                None => *marked.insert(has_commit(state, repo, &since.commit, tip).await?),
+            };
             let starts = line_starts(&text);
-            rewrite.apply_where(&text, reach, |at| old.get(line_at(&starts, at)).copied().unwrap_or(false))
+            let old = old_lines(state, repo, tip, &path, starts.len(), since, has_mark).await?;
+            rewrite.apply_where(&text, reach, |at| old[line_at(&starts, at)])
         };
         if let Some((text, changed)) = rewritten {
             files.push((path, text, changed));
@@ -1786,42 +1954,88 @@ async fn rewritten_notes(
     Ok(files)
 }
 
-/// Which lines of the file `path` at the commit `tip` are older than the batch (see `Since`), by `git blame`: those of
-/// a commit not among the commits since its mark (`newer`; none if the mark is gone: then by when the commit was made),
-/// and those Polybius wrote. None is, if blame cannot say.
+/// Whether the repository at `repo` has the commit `commit` among those of the commit `tip` (false if it no longer has
+/// it at all).
+async fn has_commit(state: &AppState, repo: &std::path::Path, commit: &str, tip: &str) -> ApiResult<bool> {
+    let ran = state.git.run(repo, &["merge-base", "--is-ancestor", commit, tip], None, 4096).await?;
+    match ran.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let object = format!("{commit}^{{commit}}");
+            let found = state.git.run(repo, &["rev-parse", "--verify", "-q", &object], None, 4096).await?;
+            if found.ok {
+                tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
+                return Err(ApiError::Internal);
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Which lines of the file `path` at the commit `tip` (`lines` of them) are older than the batch (see `Since`), by `git
+/// blame`, a line moved in the file or re-indented taken back to where it came from (`-M`, `-w`): with the mark
+/// (`has_mark`), blamed from it on (`<mark>..<tip>`, which bounds the history it reads), those it finds there or before
+/// (its `boundary`); without it, those of a commit made before the batch; and those Polybius wrote. An error if blame
+/// fails, or does not account for every line, so that the step is tried again. What blame says is read whole: it names
+/// each run of lines and each commit once (`--incremental`), never the text, so it is as long as the file at most.
 async fn old_lines(
     state: &AppState,
     repo: &std::path::Path,
     tip: &str,
     path: &str,
-    newer: Option<&HashSet<String>>,
+    lines: usize,
     since: &Since,
+    has_mark: bool,
 ) -> ApiResult<Vec<bool>> {
-    let ran = state.git.run(repo, &["blame", "--line-porcelain", tip, "--", path], None, 256 * 1024 * 1024).await?;
+    let range = format!("{}..{tip}", since.commit);
+    let from = if has_mark { range.as_str() } else { tip };
+    let args = ["blame", "--incremental", "-w", "-M", "--root", from, "--", path];
+    let limit = lines.saturating_mul(512 + 8 * path.len()).saturating_add(64 << 20);
+    let ran = state.git.run(repo, &args, None, limit).await?;
+    let unreadable = |why: &str| {
+        tracing::error!("git blame could not say which lines of {path} are older than the move: {why}");
+        ApiError::Internal
+    };
     if !ran.ok || ran.truncated {
-        return Ok(Vec::new());
+        return Err(unreadable(if ran.truncated { "it said too much" } else { ran.stderr.trim() }));
     }
     let polybius = format!("<{}>", crate::repos::Identity::polybius(&state.public_origin).address);
-    let mut old = Vec::new();
-    let (mut commit, mut mail, mut time, mut heading) = (String::new(), String::new(), 0_i64, true);
-    for line in String::from_utf8_lossy(&ran.stdout).split('\n') {
-        if heading {
-            commit = line.split(' ').next().unwrap_or_default().to_owned();
-            heading = false;
-        } else if line.starts_with('\t') {
-            let before = match newer {
-                Some(newer) => !newer.contains(&commit),
-                None => time.saturating_mul(1000) < since.at,
+    let mut old: Vec<Option<bool>> = vec![None; lines];
+    // (Each commit's author, time and whether blame stopped at it, said the first time blame names it; the run of lines
+    // read, its commit, where it starts and how long it is.)
+    let mut commits: HashMap<String, (String, i64, bool)> = HashMap::new();
+    let mut run: Option<(String, usize, usize)> = None;
+    for line in String::from_utf8_lossy(&ran.stdout).lines() {
+        let Some((commit, start, count)) = run.as_ref() else {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let (Some(commit), Some(Ok(start)), Some(Ok(count))) =
+                (fields.first(), fields.get(2).map(|f| f.parse()), fields.get(3).map(|f| f.parse()))
+            else {
+                return Err(unreadable("a run of lines it could not read"));
             };
-            old.push(before || mail == polybius);
-            heading = true;
-        } else if let Some(value) = line.strip_prefix("author-mail ") {
-            mail = value.to_owned();
-        } else if let Some(value) = line.strip_prefix("committer-time ") {
-            time = value.parse().unwrap_or(i64::MAX);
+            run = Some(((*commit).to_owned(), start, count));
+            continue;
+        };
+        if line == "boundary" {
+            commits.entry(commit.clone()).or_default().2 = true;
+        } else if let Some(mail) = line.strip_prefix("author-mail ") {
+            commits.entry(commit.clone()).or_default().0 = mail.to_owned();
+        } else if let Some(time) = line.strip_prefix("committer-time ") {
+            commits.entry(commit.clone()).or_default().1 = time.parse().unwrap_or(i64::MAX);
+        } else if line.starts_with("filename ") {
+            let found = commits.get(commit.as_str());
+            let (mail, time, boundary) = found.ok_or_else(|| unreadable("a commit it never described"))?;
+            let older = if has_mark { *boundary } else { time.saturating_mul(1000) < since.at };
+            let lines = start.checked_sub(1).and_then(|first| old.get_mut(first..first + *count));
+            lines.ok_or_else(|| unreadable("lines that are not the file's"))?.fill(Some(older || *mail == polybius));
+            run = None;
         }
     }
-    Ok(old)
+    if run.is_some() || old.contains(&None) {
+        return Err(unreadable("not every line"));
+    }
+    Ok(old.into_iter().map(|line| line.unwrap_or(false)).collect())
 }
 
 /// Whether the channel's log has an entry with the text `text` at the second `at`.
@@ -1902,8 +2116,9 @@ impl Default for Work {
     }
 }
 
-/// Starts a round of what follows the moves (see `Work`), after the rounds under way.
-fn spawn_work(state: &AppState) {
+/// Starts a round of what follows the moves (see `Work`), after the rounds under way: at a start (`start`), one that
+/// tries every step, whatever its failures before (see `work`).
+fn spawn_work(state: &AppState, start: bool) {
     /// A round asked for, counted until it is over (or dropped).
     struct Pending(std::sync::Arc<Work>);
     impl Drop for Pending {
@@ -1917,14 +2132,14 @@ fn spawn_work(state: &AppState) {
     tokio::spawn(async move {
         let _pending = pending;
         let _one = state.slugs.gate.lock().await;
-        let through = work(&state, &mut Blocked::new(), false).await;
+        let through = work(&state, start).await;
         rearm(&state, through).await;
     });
 }
 
 /// Sets the round to come for the steps that wait after failing: when the first of them is due (see `Journaled::due`),
 /// each counted in the first batch that has it undone (those after it wait for it), or, if the round just over did not
-/// go through (`through`), after `BACKOFF`. None when nothing waits.
+/// go through (`through`: it stopped, or could not keep a failure), after `BACKOFF`. None when nothing waits.
 async fn rearm(state: &AppState, through: bool) {
     let now = crate::db::now();
     let mut next = (!through).then_some(now + BACKOFF);
@@ -1954,7 +2169,7 @@ async fn rearm(state: &AppState, through: bool) {
     let state = state.clone();
     let round = tokio::spawn(async move {
         tokio::time::sleep(wait).await;
-        spawn_work(&state);
+        spawn_work(&state, false);
     });
     *timer = Some(round.abort_handle());
 }
@@ -1969,9 +2184,16 @@ pub async fn idle(state: &AppState) {
 /// The channel `channel` is to go by the name `name` (`why`: renamed by `by`, or brought in line with its name by
 /// Polybius): it takes the slug that name makes, unless its slug is in line with it already (see `plan`), the name kept
 /// with it, and everything that goes by its slug follows (see the module's notes), after what the journal holds
-/// unfinished, in a round of its own (see `Work`). Called with the workspace's writes held. Answers its new slug, if it
-/// moved.
-pub async fn follow(state: &AppState, channel: &Channel, name: &str, why: Why, by: &str) -> ApiResult<Option<String>> {
+/// unfinished, in a round of its own (see `Work`). Called with the workspace's writes held, `tips` read before them
+/// (`tips_for`; read now if there are none, the channel moving after all). Answers its new slug, if it moved.
+pub async fn follow(
+    state: &AppState,
+    channel: &Channel,
+    name: &str,
+    why: Why,
+    by: &str,
+    tips: Option<Tips>,
+) -> ApiResult<Option<String>> {
     if channel.kind != ChannelKind::Channel {
         return Ok(None);
     }
@@ -1980,34 +2202,24 @@ pub async fn follow(state: &AppState, channel: &Channel, name: &str, why: Why, b
         plan(&conn, Asked::One { channel: channel.id, name, why }).await?
     };
     let Some(to) = moves.first().map(|m| m.pair.to.clone()) else { return Ok(None) };
-    journal(state, &moves, why, by).await?;
+    let tips = match tips {
+        Some(tips) => tips,
+        None => self::tips(state).await?,
+    };
+    journal(state, &moves, why, by, tips).await?;
     tracing::info!("#{} is #{to} now", channel.name);
-    spawn_work(state);
+    spawn_work(state, false);
     Ok(Some(to))
 }
 
-/// As the server starts: finishes the moves the journal holds unfinished, each step tried once whatever its failures
-/// before, then brings every channel's slug in line with its name (see `plan`), all in one batch: everything that goes
-/// by their slugs follows, and each one's log says so, by Polybius. A channel in line already is left as it is, so
-/// running it again moves nothing. The rounds of moves made meanwhile (see `follow`) wait for it. Answers how many
-/// moved.
+/// As the server starts: brings every channel's slug in line with its name (see `plan`), all in one batch, written in
+/// the journal before it goes on (the sessions that start next have the channels' copies and data folders under their
+/// repositories' new names), then starts a round (see `Work`) that takes every batch the journal holds through its
+/// steps, those left unfinished first, each step tried once whatever its failures before: everything that goes by the
+/// slugs follows, and each one's log says so, by Polybius. The start waits for no round. A channel in line already is
+/// left as it is, so running it again moves nothing. Answers how many moved.
 pub async fn settle(state: &AppState) -> usize {
-    let _one = state.slugs.gate.lock().await;
-    let mut blocked = Blocked::new();
-    let mut through = work(state, &mut blocked, true).await;
-    let journaled = {
-        let _gate = state.writes.lock().await;
-        let planned = {
-            let conn = state.db.conn().await;
-            plan(&conn, Asked::Every).await
-        };
-        match planned {
-            Ok(moves) if moves.is_empty() => Ok(moves),
-            Ok(moves) => journal(state, &moves, Why::Aligned, "Polybius").await.map(|_| moves),
-            Err(e) => Err(e),
-        }
-    };
-    let moves = journaled.unwrap_or_else(|e| {
+    let moves = align(state).await.unwrap_or_else(|e| {
         tracing::error!("Could not bring the channels' slugs in line with their names: {e:?}");
         Vec::new()
     });
@@ -2017,11 +2229,30 @@ pub async fn settle(state: &AppState) -> usize {
             state.live.send(crate::chat::audience(&channel), Event::ChannelUpdated(channel.clone()));
         }
     }
-    if !moves.is_empty() {
-        through = work(state, &mut blocked, true).await;
-    }
-    rearm(state, through).await;
+    spawn_work(state, true);
     moves.len()
+}
+
+/// Writes in the journal the batch that brings every channel's slug in line with its name (see `settle`), if any, the
+/// tips read before the workspace's writes are taken (see `Tips`), and answers its moves.
+async fn align(state: &AppState) -> ApiResult<Vec<Move>> {
+    let planned = {
+        let conn = state.db.conn().await;
+        plan(&conn, Asked::Every).await?
+    };
+    if planned.is_empty() {
+        return Ok(planned);
+    }
+    let tips = tips(state).await?;
+    let _gate = state.writes.lock().await;
+    let moves = {
+        let conn = state.db.conn().await;
+        plan(&conn, Asked::Every).await?
+    };
+    if !moves.is_empty() {
+        journal(state, &moves, Why::Aligned, "Polybius", tips).await?;
+    }
+    Ok(moves)
 }
 
 /// What the next start would do with the slugs of the workspace whose database is `db`, changing nothing: the moves
@@ -2285,6 +2516,13 @@ mod tests {
         said
     }
 
+    /// Brings the slugs in line as a start does (see `settle`), and waits for the round it starts.
+    async fn settled(state: &AppState) -> usize {
+        let moved = settle(state).await;
+        idle(state).await;
+        moved
+    }
+
     async fn journal_empty(state: &AppState) -> bool {
         journaled(&*state.db.conn().await).await.unwrap().is_empty()
     }
@@ -2314,7 +2552,7 @@ mod tests {
         stale(&state, ideas.id, "fixture-notes", None).await;
 
         // Each moves once, to its final slug.
-        assert_eq!(settle(&state).await, 6);
+        assert_eq!(settled(&state).await, 6);
         assert_eq!(slug(&state, alpha.id).await, "fixture-alpha");
         assert_eq!(body(&state, linking).await, "See [[#fixture-alpha/Base.md]] and #fixture-old.");
         assert_eq!(memory(&state, "fixture").await, "Alpha is #fixture-alpha.");
@@ -2337,7 +2575,7 @@ mod tests {
         assert!(logged(&state, design.id).await.is_empty() && logged(&state, site.id).await.is_empty());
         assert!(journal_empty(&state).await);
         // Again, nothing moves.
-        assert_eq!(settle(&state).await, 0);
+        assert_eq!(settled(&state).await, 0);
         assert_eq!(logged(&state, alpha.id).await.len(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -2367,13 +2605,13 @@ mod tests {
         let (direct, _) = crate::chat::direct_between(&state, ada.id, bo.id).await.unwrap();
         let direct_name = slug(&state, direct.id).await;
 
-        assert_eq!(settle(&state).await, 1);
+        assert_eq!(settled(&state).await, 1);
         assert_eq!(slug(&state, first.id).await, "fixture-site");
         assert_eq!(slug(&state, third.id).await, "fixture-site-3");
         assert_eq!(slug(&state, kept.id).await, "fixture-kept");
         assert_eq!(slug(&state, other.id).await, "fixture-kept-2");
         assert_eq!(slug(&state, direct.id).await, direct_name);
-        assert_eq!(settle(&state).await, 0);
+        assert_eq!(settled(&state).await, 0);
 
         // Brought back from the archive, a channel is brought in line with its name: taken by another meanwhile, the
         // name it makes is the other's, and it keeps its own.
@@ -2382,7 +2620,7 @@ mod tests {
         assert_eq!(slug(&state, kept.id).await, "fixture-kept");
         state.db.conn().await.execute("UPDATE channels SET name = 'fixture-gone' WHERE id = ?1", [kept.id]).await.unwrap();
         crate::archive::archive(&state, ada, kept.id).await.unwrap();
-        assert_eq!(settle(&state).await, 0, "an archived channel is not brought in line");
+        assert_eq!(settled(&state).await, 0, "an archived channel is not brought in line");
         let newer = make(&state, ada, "Fixture kept").await;
         assert_eq!(slug(&state, newer.id).await, "fixture-kept");
         crate::archive::unarchive(&state, ada, kept.id, &[]).await.unwrap();
@@ -2427,7 +2665,7 @@ mod tests {
         let told = "Web: #fixture-doc (`/workspace/fixture-doc`). Doc: #fixture-web.\n";
         write_instructions(&state, told);
 
-        assert_eq!(settle(&state).await, 2);
+        assert_eq!(settled(&state).await, 2);
         assert_eq!((slug(&state, web.id).await, slug(&state, doc.id).await), ("fixture-web".into(), "fixture-doc".into()));
         assert_eq!(repository(&state, web.id).await.as_deref(), Some("fixture-web"));
         assert_eq!(repository(&state, doc.id).await.as_deref(), Some("fixture-doc"));
@@ -2523,7 +2761,7 @@ mod tests {
         // The batch, journaled with the new slugs; then its steps taken, up to a stop.
         let moves = plan(&*state.db.conn().await, Asked::Every).await.unwrap();
         assert_eq!(moves.len(), 2);
-        let batch = journal(&state, &moves, Why::Aligned, "Polybius").await.unwrap();
+        let batch = journal(&state, &moves, Why::Aligned, "Polybius", tips(&state).await.unwrap()).await.unwrap();
         let rows = journaled(&*state.db.conn().await).await.unwrap();
         let pairs = rows.iter().map(|m| m.pair.clone()).collect();
         let rewrite = Rewrite::new(pairs, &state.workspace.slug(), &state.public_origin);
@@ -2540,13 +2778,13 @@ mod tests {
         let identity = crate::repos::Identity::polybius(&state.public_origin);
         let made = crate::edits::texts_commit(&state.git, &repo, &parent, &files, "docs: fixture", &identity).await.unwrap();
         let record = Made { branch: "dev".into(), commit: Some(made.clone()), pairs: vec![0, 1], held: Vec::new() };
-        mark(&state, batch, None, &record.step(shelf.id)).await.unwrap();
+        record.keep(&state, batch, shelf.id).await.unwrap();
         let moved = ["update-ref", "refs/heads/dev", made.as_str(), parent.as_str()];
         assert!(state.git.run_as(&repo, &moved, None, 100, Some(&identity)).await.unwrap().ok);
         assert!(!journal_empty(&state).await);
 
         // At start, the batch is finished first: each text follows the swap once, never twice (back).
-        assert_eq!(settle(&state).await, 0);
+        assert_eq!(settled(&state).await, 0);
         assert!(journal_empty(&state).await);
         assert_eq!(body(&state, linking).await, "[[#fixture-web/a]] [[#fixture-doc/b]]");
         assert_eq!(memory(&state, "fixture").await, "Web is #fixture-web.");
@@ -2575,19 +2813,19 @@ mod tests {
         remember(&state, claude.id, "fixture", "Alpha is #fixture-old.").await;
         write_instructions(&state, "Alpha is #fixture-old.\n");
         let moves = plan(&*state.db.conn().await, Asked::Every).await.unwrap();
-        journal(&state, &moves, Why::Aligned, "Polybius").await.unwrap();
+        journal(&state, &moves, Why::Aligned, "Polybius", tips(&state).await.unwrap()).await.unwrap();
         // Then the instructions cannot be read: a folder stands where they are.
         let instructions = state.layout.instructions();
         std::fs::remove_file(&instructions).unwrap();
         std::fs::create_dir_all(&instructions).unwrap();
-        assert_eq!(settle(&state).await, 0);
+        assert_eq!(settled(&state).await, 0);
         assert_eq!(slug(&state, alpha.id).await, "fixture-alpha");
         assert_eq!(memory(&state, "fixture").await, "Alpha is #fixture-alpha.");
         assert!(!journal_empty(&state).await && logged(&state, alpha.id).await.is_empty());
         // Once they can, the step is taken again, and the log written.
         std::fs::remove_dir(&instructions).unwrap();
         write_instructions(&state, "Alpha is #fixture-old.\n");
-        assert_eq!(settle(&state).await, 0);
+        assert_eq!(settled(&state).await, 0);
         assert_eq!(crate::instructions::current(&state.layout).unwrap().as_deref(), Some("Alpha is #fixture-alpha.\n"));
         assert!(journal_empty(&state).await);
         assert_eq!(logged(&state, alpha.id).await.len(), 1);
@@ -2635,7 +2873,7 @@ mod tests {
             Some(Meanwhile::Rename(id, name)) => {
                 let _gate = state.writes.lock().await;
                 let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
-                follow(state, &channel, &name, Why::Renamed, "Ada").await.unwrap();
+                follow(state, &channel, &name, Why::Renamed, "Ada", None).await.unwrap();
             }
         }
     }
@@ -2686,19 +2924,19 @@ mod tests {
         let ada = &users[0];
         let sprint = make(&state, ada, "Fixture sprint 3").await;
         assert_eq!(sprint.name, "fixture-sprint-3");
-        let moved = follow(&state, &sprint, "Fixture sprint", Why::Renamed, "Ada").await.unwrap();
+        let moved = follow(&state, &sprint, "Fixture sprint", Why::Renamed, "Ada", None).await.unwrap();
         assert_eq!(moved.as_deref(), Some("fixture-sprint"));
         idle(&state).await;
         // Its plain slug another's, a numbered one stays as it is, through a change of case.
         let site = make(&state, ada, "Fixture site").await;
         let other = make(&state, ada, "Fixture site").await;
         assert_eq!(other.name, "fixture-site-2");
-        assert_eq!(follow(&state, &other, "Fixture Site", Why::Renamed, "Ada").await.unwrap(), None);
+        assert_eq!(follow(&state, &other, "Fixture Site", Why::Renamed, "Ada", None).await.unwrap(), None);
         // Once it is free, the same rename takes it.
         crate::archive::archive(&state, ada, site.id).await.unwrap();
         crate::archive::delete(&state, ada, site.id).await.unwrap();
         let other = crate::chat::channel_by_id(&state.db, other.id).await.unwrap().unwrap();
-        let moved = follow(&state, &other, "Fixture SITE", Why::Renamed, "Ada").await.unwrap();
+        let moved = follow(&state, &other, "Fixture SITE", Why::Renamed, "Ada", None).await.unwrap();
         assert_eq!(moved.as_deref(), Some("fixture-site"));
         idle(&state).await;
         assert!(journal_empty(&state).await);
@@ -2721,7 +2959,7 @@ mod tests {
             let sql = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (?1, 'fixture-alpha', ?2, 0)";
             conn.execute(sql, (direct.id, ada.id)).await.unwrap();
         }
-        assert_eq!(settle(&state).await, 1);
+        assert_eq!(settled(&state).await, 1);
         assert_eq!(slug(&state, alpha.id).await, "fixture-alpha");
         let name = repository(&state, alpha.id).await.unwrap();
         assert!(name != "fixture-alpha" && name.starts_with("fixture-alpha-"), "{name}");
@@ -2747,7 +2985,7 @@ mod tests {
         let id = crate::chat::insert_record(&first.db, 1, two.ada.id, &written, None).await.unwrap();
 
         let moves = plan(&*second.db.conn().await, Asked::Every).await.unwrap();
-        let batch = journal(second, &moves, Why::Aligned, "Polybius").await.unwrap();
+        let batch = journal(second, &moves, Why::Aligned, "Polybius", tips(second).await.unwrap()).await.unwrap();
         let rows = journaled(&*second.db.conn().await).await.unwrap();
         let rewrite = Rewrite::new(rows.iter().map(|m| m.pair.clone()).collect(), &named, &second.public_origin);
         let before = rows[0].created_at;
@@ -2755,7 +2993,7 @@ mod tests {
         let followed = format!("/?w={named}&c=fixture-web /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
         assert_eq!(body(first, id).await, followed);
 
-        assert_eq!(settle(second).await, 0);
+        assert_eq!(settled(second).await, 0);
         assert_eq!(body(first, id).await, followed);
         assert!(journal_empty(second).await);
         let said = logged(second, web.id).await;
@@ -2778,7 +3016,7 @@ mod tests {
         let shelf = make(&state, ada, "Fixture shelf").await;
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-old/a]]\n")]).await;
         move_meanwhile(&state, shelf.id, 1);
-        assert_eq!(settle(&state).await, 1);
+        assert_eq!(settled(&state).await, 1);
         assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-alpha/a]]\n");
         let parent = show(&state, shelf.id, "--format=%s").await;
         assert_eq!(parent.trim(), "docs: links and paths follow the channels' new short names");
@@ -2794,8 +3032,8 @@ mod tests {
     async fn age_failures(state: &AppState, by: i64) {
         let conn = state.db.conn().await;
         for m in journaled(&conn).await.unwrap() {
-            let aged = |step: &String| match step.strip_prefix("failed ").and_then(|rest| rest.split_once(' ')) {
-                Some((at, unit)) => format!("failed {} {unit}\n", at.parse::<i64>().unwrap() - by),
+            let aged = |step: &String| match failure(step) {
+                Some((count, at, unit)) => format!("failed {count} {} {unit}\n", at - by),
                 None => format!("{step}\n"),
             };
             let steps: String = m.steps.iter().map(aged).collect();
@@ -2828,13 +3066,13 @@ mod tests {
         let linking = post(&state, shelf.id, ada, "[[#fixture-beta/b]]").await;
         // The shelf's branch moves whenever Polybius would move it, for the first batch's first `TRIES` tries.
         move_meanwhile(&state, shelf.id, TRIES * ATTEMPTS);
-        assert_eq!(settle(&state).await, 1);
+        assert_eq!(settled(&state).await, 1);
         assert!(!journal_empty(&state).await && logged(&state, alpha.id).await.is_empty());
         assert_eq!(errors_about(&state, "the notes of #fixture-shelf").await.len(), 1);
 
         // A later move goes on with what it can: its messages follow; the shelf's notes wait for the first batch's,
         // which is not tried again before it is due.
-        let moved = follow(&state, &beta, "Fixture gamma", Why::Renamed, "Ada").await.unwrap();
+        let moved = follow(&state, &beta, "Fixture gamma", Why::Renamed, "Ada", None).await.unwrap();
         assert_eq!(moved.as_deref(), Some("fixture-gamma"));
         idle(&state).await;
         assert_eq!(body(&state, linking).await, "[[#fixture-gamma/b]]");
@@ -2844,13 +3082,20 @@ mod tests {
         // At each start, it is tried again; after `TRIES` failures, Polybius says so, once, and the logs say the moves
         // with what has not followed yet.
         for _ in 1..TRIES {
-            assert_eq!(settle(&state).await, 0);
+            assert_eq!(settled(&state).await, 0);
         }
         assert!(!journal_empty(&state).await);
         let said = notices(&state, shelf.id).await;
         let yet = "Polybius could not bring this channel's notes in line with renamed channels yet: they may still name \
                    #fixture-old by their former short names. It keeps trying (the error log says why).";
         assert_eq!(said.iter().filter(|s| *s == yet).count(), 1, "{said:?}");
+        // The journal keeps one line of its failures, with their count, and one record of its notes' last commit.
+        let first = journaled(&*state.db.conn().await).await.unwrap().remove(0);
+        let failures: Vec<&String> = first.steps.iter().filter(|s| s.starts_with("failed ")).collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(first.failures(&format!("notes {}", shelf.id)).map(|(count, _)| count), Some(TRIES));
+        let records = first.steps.iter().filter(|s| s.starts_with(&Made::prefix(shelf.id))).count();
+        assert_eq!(records, 1, "{:?}", first.steps);
         let early = logged(&state, alpha.id).await;
         assert_eq!(early.len(), 1, "{early:?}");
         let late = "Some texts have not followed yet and still name it #fixture-old: Polybius keeps trying (see the error \
@@ -2901,7 +3146,7 @@ mod tests {
         let rename = async |id: Id, name: &str| {
             let _writes = state.writes.lock().await;
             let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
-            follow(&state, &channel, name, Why::Renamed, "Ada").await.unwrap().unwrap()
+            follow(&state, &channel, name, Why::Renamed, "Ada", None).await.unwrap().unwrap()
         };
 
         let round = state.slugs.gate.lock().await;
@@ -2926,6 +3171,32 @@ mod tests {
         assert_eq!(body(&state, after).await, "[[#fixture-beta/c]] [[#fixture-epsilon/c]]");
         assert_eq!(memory(&state, "first").await, "Alpha is #fixture-gamma.");
         assert_eq!(memory(&state, "between").await, "Beta is #fixture-gamma.");
+        // What Polybius rewrote is its own in the histories, and as old as what it replaced for the move after.
+        let message = crate::chat::message_by_id(&state.db, first).await.unwrap().unwrap();
+        let versions = crate::message_edits::history(&state.db, &message).await.unwrap().versions().unwrap();
+        let kept: Vec<(&str, bool)> = versions.iter().map(|v| (v.text.as_str(), v.by_polybius)).collect();
+        assert_eq!(
+            kept,
+            [
+                ("[[#fixture-alpha/a]] [[#fixture-delta/a]]", false),
+                ("[[#fixture-beta/a]] [[#fixture-delta/a]]", true),
+                ("[[#fixture-beta/a]] [[#fixture-epsilon/a]]", true),
+                ("[[#fixture-gamma/a]] [[#fixture-epsilon/a]]", true),
+                ("[[#fixture-gamma/a]] [[#fixture-delta/a]]", true),
+            ]
+        );
+        assert_eq!(message.edited_at, Some(versions[4].at));
+        let id: Id = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT id, revision, by_polybius FROM memories WHERE key = 'first'", ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!((row.get::<i64>(1).unwrap(), row.get::<i64>(2).unwrap()), (3, 1));
+            row.get(0).unwrap()
+        };
+        let revisions = crate::memory::history(&state.db, id).await.unwrap();
+        let kept: Vec<(&str, bool)> = revisions.iter().map(|r| (r.text.as_str(), r.by_polybius)).collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.contains(&("Alpha is #fixture-alpha.", false)) && kept.contains(&("Alpha is #fixture-beta.", true)));
         assert_eq!(
             file(&state, shelf.id, ".polybius/Base.md").await,
             "[[#fixture-gamma/a]]\n[[#fixture-gamma/b]]\n[[#fixture-beta/c]]\n"
@@ -2959,7 +3230,7 @@ mod tests {
         let round = state.slugs.gate.lock().await;
         {
             let _writes = state.writes.lock().await;
-            follow(&state, &design, "Fixture design old", Why::Renamed, "Ada").await.unwrap();
+            follow(&state, &design, "Fixture design old", Why::Renamed, "Ada", None).await.unwrap();
         }
         let newer = make(&state, ada, "Fixture design").await;
         assert_eq!(newer.name, "fixture-design");
@@ -3007,8 +3278,7 @@ mod tests {
         remember(&state, claude.id, "fixture", "Alpha is #fixture-old.").await;
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-old/a]]\n")]).await;
         list_meanwhile(&state, shelf.id, Meanwhile::Rename(alpha.id, "Fixture beta".into()));
-        assert_eq!(settle(&state).await, 1);
-        idle(&state).await;
+        assert_eq!(settled(&state).await, 1);
         assert_eq!(slug(&state, alpha.id).await, "fixture-beta");
         assert!(journal_empty(&state).await);
         assert_eq!(body(&state, linking).await, "[[#fixture-beta/a]]");
@@ -3032,7 +3302,7 @@ mod tests {
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-old/a]]\n")]).await;
         let fixed = vec![(".polybius/Base.md".to_owned(), "[[#fixture-alpha/a]]\n".to_owned())];
         list_meanwhile(&state, shelf.id, Meanwhile::Commit(fixed));
-        assert_eq!(settle(&state).await, 1);
+        assert_eq!(settled(&state).await, 1);
         assert!(journal_empty(&state).await);
         assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-alpha/a]]\n");
         assert_eq!(show(&state, shelf.id, "--format=%s").await.trim(), "docs: meanwhile");
@@ -3078,7 +3348,7 @@ mod tests {
         let key = format!("mirror:{}", shelf.id);
         crate::db::set_setting(&state.db, &key, Some(&serde_json::to_string(&settings).unwrap())).await.unwrap();
 
-        assert_eq!(settle(&state).await, 1);
+        assert_eq!(settled(&state).await, 1);
         assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-alpha/a]]\n");
         assert_eq!(file(&state, shelf.id, "AGENTS.md").await, "Read [[#fixture-old/a]].\n");
         let said: Vec<String> =
@@ -3092,6 +3362,189 @@ mod tests {
             "{said:?}"
         );
         assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A name matches its slug in any case, as a link does; and what finds texts before they are read finds every case
+    /// of a slug, beyond ASCII too.
+    #[test]
+    fn slugs_match_in_any_case() {
+        let rewrite = swap();
+        assert_eq!(
+            applied(&rewrite, "#Fixture-Web and [[#FIXTURE-WEB/a]]", TOLD).as_deref(),
+            Some("#fixture-doc and [[#fixture-doc/a]]")
+        );
+        assert_eq!(findable("[[#fixture-café/"), "xture-caf");
+        assert_eq!(findable("c=fixture-caf%C3%A9"), "xture-caf");
+        assert_eq!(findable("#kelvin-ink"), "elv");
+        // (`É` stays as it is in a search that lowers ASCII alone; the Kelvin sign is the app's `k`.)
+        for (slug, written) in [("fixture-café", "[[#FIXTURE-CAFÉ/a]]"), ("fixture-kiwi", "[[#FIXTURE-\u{212A}IWI/a]]")] {
+            let needle = findable(&format!("[[#{slug}/"));
+            assert!(written.to_ascii_lowercase().contains(&needle), "{slug}: {needle}");
+            let moved = Rewrite::new(vec![pair(slug, "fixture-new", "", "")], "fixture-ws", ORIGIN);
+            assert_eq!(applied(&moved, written, message(true)).as_deref(), Some("[[#fixture-new/a]]"), "{slug}");
+            assert!(moved.needles(message(true)).contains(&needle));
+        }
+    }
+
+    /// What a moved channel's log says while something has not followed, and once it has.
+    #[test]
+    fn the_log_says_what_has_not_followed_yet() {
+        let m = Journaled {
+            batch: 1,
+            channel: 1,
+            pair: pair("fixture-old", "fixture-new", "", ""),
+            name: "Fixture new".into(),
+            why: Why::Renamed,
+            by: "Ada".into(),
+            steps: vec!["failed 3 1000 notes 7".into(), "notes 8".into()],
+            messages: 1,
+            memories: 0,
+            repositories: 1,
+            created_at: 0,
+        };
+        let said = "Renamed #fixture-old to #fixture-new (Fixture new): the links to its documents followed in 1 messages, 1 \
+                    repositories' notes and 0 agents' memories.";
+        assert_eq!(m.said(None), said);
+        let texts = format!(
+            "{said} Some texts have not followed yet and still name it #fixture-old: Polybius keeps trying (see the error log)."
+        );
+        assert_eq!(m.said(Some(Late::Texts)), texts);
+        let notices = format!(
+            "{said} Polybius has not yet told every channel whose notes followed: it keeps trying (see the error log)."
+        );
+        assert_eq!(m.said(Some(Late::Notices)), notices);
+        let caught_up = "Every channel whose notes followed the move of #fixture-old to #fixture-new is told now.";
+        assert_eq!(m.caught_up(Late::Notices), caught_up);
+        // Its failures: how many, when last, and when it is due.
+        assert_eq!(m.failures("notes 7"), Some((3, 1000)));
+        assert_eq!(m.failing().into_iter().collect::<Vec<_>>(), ["notes 7"]);
+        assert_eq!(m.due("notes 7"), Some(1000 + 4 * BACKOFF));
+        assert_eq!(m.due("notes 8"), None);
+    }
+
+    /// The start waits for no round: the batch that brings the slugs in line is journaled, and a round takes it after.
+    #[tokio::test]
+    async fn the_start_waits_for_no_round() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-no-wait").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        stale(&state, alpha.id, "fixture-old", Some("fixture-old")).await;
+        remember(&state, claude.id, "fixture", "Alpha is #fixture-old.").await;
+        let round = state.slugs.gate.lock().await;
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), settle(&state)).await;
+        assert_eq!(started.ok(), Some(1), "the start waits for no round");
+        assert_eq!(slug(&state, alpha.id).await, "fixture-alpha");
+        assert_eq!(repository(&state, alpha.id).await.as_deref(), Some("fixture-alpha"));
+        assert_eq!(memory(&state, "fixture").await, "Alpha is #fixture-old.");
+        assert!(!journal_empty(&state).await);
+        drop(round);
+        idle(&state).await;
+        assert_eq!(memory(&state, "fixture").await, "Alpha is #fixture-alpha.");
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Blame that fails, or leaves lines out, is an error, so that the notes' step is tried again, never taken as done.
+    #[tokio::test]
+    async fn a_blame_that_fails_or_falls_short_is_an_error() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-blame-error").await;
+        let ada = &users[0];
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "a\nb\n")]).await;
+        let since = Since { commit: tip(&state, shelf.id).await, at: crate::db::now() };
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "a\nb\nc\n")]).await;
+        let (repo, at) = (state.git.path_of(shelf.id), tip(&state, shelf.id).await);
+        let path = ".polybius/Base.md";
+        assert_eq!(old_lines(&state, &repo, &at, path, 3, &since, true).await.unwrap(), [true, true, false]);
+        // (Without the mark, by the commits' times.)
+        let never = Since { commit: since.commit.clone(), at: 0 };
+        let ever = Since { commit: since.commit.clone(), at: i64::MAX };
+        assert_eq!(old_lines(&state, &repo, &at, path, 3, &never, false).await.unwrap(), [false; 3]);
+        assert_eq!(old_lines(&state, &repo, &at, path, 3, &ever, false).await.unwrap(), [true; 3]);
+        assert!(old_lines(&state, &repo, &at, path, 4, &since, true).await.is_err(), "a line left out");
+        assert!(old_lines(&state, &repo, &at, path, 2, &since, true).await.is_err(), "a line too many");
+        assert!(old_lines(&state, &repo, &at, ".polybius/Gone.md", 1, &since, true).await.is_err(), "no such file");
+        let gone = Since { commit: "0".repeat(40), at: since.at };
+        assert!(!has_commit(&state, &repo, &gone.commit, &at).await.unwrap());
+        assert!(has_commit(&state, &repo, &since.commit, &at).await.unwrap());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A note's line moved or re-indented since a move is as old as it was, and follows it; a commit made before the move
+    /// but merged after it is newer, and its lines stay as written.
+    #[tokio::test]
+    async fn moved_lines_follow_and_lines_merged_after_stay() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-blame").await;
+        let ada = &users[0];
+        let design = make(&state, ada, "Fixture design").await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        let moved = "See [[#fixture-design/Plan.md]] for the whole plan of the work.";
+        let indented = "- Read [[#fixture-design/Base.md]] first.";
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", &format!("{moved}\nIntro.\nMiddle.\n{indented}\n"))]).await;
+        let repo = state.git.path_of(shelf.id);
+        let identity = crate::repos::Identity::of(ada, &state.public_origin);
+        let side = vec![(".polybius/Side.md".to_owned(), "[[#fixture-design/s]]\n".to_owned())];
+        let base = tip(&state, shelf.id).await;
+        let side = crate::edits::texts_commit(&state.git, &repo, &base, &side, "docs: side", &identity).await.unwrap();
+
+        let round = state.slugs.gate.lock().await;
+        {
+            let _writes = state.writes.lock().await;
+            follow(&state, &design, "Fixture design old", Why::Renamed, "Ada", None).await.unwrap();
+        }
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", &format!("Intro.\nMiddle.\n  {indented}\n{moved}\n"))]).await;
+        let dev = tip(&state, shelf.id).await;
+        let tree = state.git.run(&repo, &["merge-tree", "--write-tree", &dev, &side], None, 4096).await.unwrap();
+        assert!(tree.ok, "{}", tree.stderr);
+        let tree = tree.text().lines().next().unwrap().to_owned();
+        let merge = ["commit-tree", tree.as_str(), "-p", dev.as_str(), "-p", side.as_str(), "-m", "Merge side"];
+        let merge = state.git.run_as(&repo, &merge, None, 4096, Some(&identity)).await.unwrap().text().trim().to_owned();
+        let moved_to = ["update-ref", "refs/heads/dev", merge.as_str(), dev.as_str()];
+        assert!(state.git.run_as(&repo, &moved_to, None, 100, Some(&identity)).await.unwrap().ok);
+        drop(round);
+        idle(&state).await;
+
+        assert!(journal_empty(&state).await);
+        assert_eq!(
+            file(&state, shelf.id, ".polybius/Base.md").await,
+            "Intro.\nMiddle.\n  - Read [[#fixture-design-old/Base.md]] first.\n\
+             See [[#fixture-design-old/Plan.md]] for the whole plan of the work.\n"
+        );
+        assert_eq!(file(&state, shelf.id, ".polybius/Side.md").await, "[[#fixture-design/s]]\n");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Stopped once its notes' commit was made, before its branch moved to it, a batch puts that very commit on the
+    /// branch it was made on at the next start, rather than making another.
+    #[tokio::test]
+    async fn a_notes_commit_made_before_a_stop_is_the_one_that_lands() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-reuse").await;
+        let ada = &users[0];
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        stale(&state, alpha.id, "fixture-old", None).await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-old/a]]\n")]).await;
+        let moves = plan(&*state.db.conn().await, Asked::Every).await.unwrap();
+        let batch = journal(&state, &moves, Why::Aligned, "Polybius", tips(&state).await.unwrap()).await.unwrap();
+        let (repo, parent) = (state.git.path_of(shelf.id), tip(&state, shelf.id).await);
+        let files = vec![(".polybius/Base.md".to_owned(), "[[#fixture-alpha/a]]\n".to_owned())];
+        let identity = crate::repos::Identity::polybius(&state.public_origin);
+        let message = "docs: made before the stop";
+        let made = crate::edits::texts_commit(&state.git, &repo, &parent, &files, message, &identity).await.unwrap();
+        let record = Made { branch: "dev".into(), commit: Some(made.clone()), pairs: vec![0], held: Vec::new() };
+        record.keep(&state, batch, shelf.id).await.unwrap();
+
+        assert_eq!(settled(&state).await, 0);
+        assert!(journal_empty(&state).await);
+        assert_eq!(tip(&state, shelf.id).await, made);
+        let said = notices(&state, shelf.id).await;
+        assert_eq!(said.iter().filter(|s| s.starts_with("Polybius brought")).count(), 1, "{said:?}");
+        assert!(logged(&state, alpha.id).await[0].contains("1 repositories' notes"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

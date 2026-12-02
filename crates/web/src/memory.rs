@@ -316,7 +316,11 @@ fn row(store: Store, memory: Memory, changed: Signal<u32>) -> View {
             let lines = past
                 .into_iter()
                 .map(|r| {
-                    let by = r.written_by.and_then(|w| store.user(w)).map(|u| u.display_name).unwrap_or_default();
+                    let by = match r.written_by.and_then(|w| store.user(w)) {
+                        _ if r.by_polybius => "Polybius".to_owned(),
+                        Some(writer) => writer.display_name,
+                        None => String::new(),
+                    };
                     let said = if by.is_empty() {
                         crate::code::when(r.written_at)
                     } else {

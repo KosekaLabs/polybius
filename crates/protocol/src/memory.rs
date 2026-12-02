@@ -187,6 +187,9 @@ pub struct MemoryRevision {
     pub replaced_at: Timestamp,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Polybius wrote it (as its links followed a renamed channel), not `written_by`.
+    #[serde(default)]
+    pub by_polybius: bool,
 }
 
 /// How many private memories of a member's an agent has (the heads see the counts, never the memories).

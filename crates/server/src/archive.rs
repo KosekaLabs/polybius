@@ -156,6 +156,16 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
 /// others are invited back by hand, if at all.
 pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> ApiResult<Channel> {
     heads_only(me, Act::UnarchiveChannel)?;
+    // (What its slug's move stops at, read before the writes, so that no one posting waits for it: see `slugs::Tips`.)
+    let archived = channel_of(&state.db, id).await?;
+    let why = crate::slugs::Why::Aligned;
+    let tips = match archived.display_name.as_str() {
+        "" => None,
+        name => crate::slugs::tips_for(state, &archived, name, why).await.unwrap_or_else(|e| {
+            tracing::error!("Could not read what the slug of #{} would follow: {e:?}", archived.name);
+            None
+        }),
+    };
     let channel = {
         let _gate = state.writes.lock().await;
         let channel = channel_of(&state.db, id).await?;
@@ -194,8 +204,7 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
         // taken its name meanwhile (see `slugs`). What follows is said in its log; it is back whatever comes of it.
         let restored = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         if !restored.display_name.is_empty()
-            && let Err(e) =
-                crate::slugs::follow(state, &restored, &restored.display_name, crate::slugs::Why::Aligned, "Polybius").await
+            && let Err(e) = crate::slugs::follow(state, &restored, &restored.display_name, why, "Polybius", tips).await
         {
             tracing::error!("Could not bring the slug of #{} in line with its name: {e:?}", restored.name);
         }

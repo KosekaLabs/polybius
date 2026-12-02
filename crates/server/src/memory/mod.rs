@@ -123,8 +123,8 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT revision, text, summary, written_by, written_at, replaced_by, replaced_at, reason FROM memory_revisions
-             WHERE memory_id = ?1 ORDER BY revision DESC",
+            "SELECT revision, text, summary, written_by, written_at, replaced_by, replaced_at, reason, by_polybius
+             FROM memory_revisions WHERE memory_id = ?1 ORDER BY revision DESC",
             [id],
         )
         .await?;
@@ -140,6 +140,7 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
             replaced_by: row.get(5)?,
             replaced_at: row.get(6)?,
             reason: row.get(7)?,
+            by_polybius: row.get::<i64>(8)? != 0,
         });
     }
     Ok(revisions)
@@ -316,7 +317,7 @@ async fn finish(conn: &turso::Connection, done: Result<(), turso::Error>) -> Api
 }
 
 /// Replaces a memory's text (and a skill's line, if given) by `by`, for `reason`: the text before goes into its
-/// history. Answers it as it is now.
+/// history (with whether Polybius wrote it, see `slugs`). Answers it as it is now.
 pub async fn rewrite(
     db: &Db,
     memory: &Memory,
@@ -332,8 +333,8 @@ pub async fn rewrite(
         let done = async {
             conn.execute(
                 "INSERT OR REPLACE INTO memory_revisions (memory_id, revision, text, summary, written_by, written_at,
-                     replaced_by, replaced_at, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     replaced_by, replaced_at, reason, by_polybius)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT by_polybius FROM memories WHERE id = ?1))",
                 vec![
                     turso::Value::from(memory.id),
                     i64::from(memory.revision).into(),
@@ -349,7 +350,8 @@ pub async fn rewrite(
             .await?;
             let summary = summary.map(str::to_owned).or_else(|| memory.summary.clone());
             conn.execute(
-                "UPDATE memories SET text = ?2, summary = ?3, written_by = ?4, revision = revision + 1, updated_at = ?5
+                "UPDATE memories SET text = ?2, summary = ?3, written_by = ?4, by_polybius = 0, revision = revision + 1,
+                     updated_at = ?5
                  WHERE id = ?1",
                 vec![turso::Value::from(memory.id), text.into(), summary.into(), by.into(), at.into()],
             )
