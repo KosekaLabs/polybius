@@ -15,9 +15,9 @@
 //! which workspace and which program's folder are its own (see `Recorded`).
 //!
 //! A workspace's folder and a channel's are named by an identifier of twelve lowercase letters and digits that never
-//! changes (`ids`: drawn for a workspace as it is made, `channel_folder` for a channel), whatever the workspace or the channel is called and however often it is
-//! renamed: names and slugs live only in the database, and nothing on disk moves when they change. No one is ever
-//! shown these identifiers.
+//! changes (`ids`: drawn for a workspace as it is made, `channel_folder` for a channel), whatever the workspace or the
+//! channel is called and however often it is renamed: names and slugs live only in the database, and nothing on disk
+//! moves when they change. No one is ever shown these identifiers.
 //!
 //! A data folder's layout is found from what is in it (`Layout::found_in`).
 
@@ -210,8 +210,8 @@ impl Layout {
     /// - a `layout.json`: what it records;
     /// - a `workspaces/` folder holding one workspace (restored from a backup, say, without its `layout.json`): that
     ///   workspace, and its one agent;
-    /// - anything else (a new workspace): a new folder for the workspace (an identifier drawn now, `ids::random`), and the agent named as a new
-    ///   one is (`POLYBIUS_AGENT_USERNAME`).
+    /// - anything else (a new workspace): a new folder for the workspace (an identifier drawn now, `ids::random`), and
+    ///   the agent named as a new one is (`POLYBIUS_AGENT_USERNAME`).
     ///
     /// In the last two, the installation's roots are those given (`program::roots_given`), else all in `.polybius` in
     /// the data folder (a development checkout).

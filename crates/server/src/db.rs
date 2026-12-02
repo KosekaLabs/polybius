@@ -2,15 +2,37 @@
 //! schema. Every change to the schema is a new entry in `MIGRATIONS`, never an edit of an old one; the database's
 //! `user_version` records how many have run.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use mabe::{Context, Result};
 use tokio::sync::{Mutex, MutexGuard};
 
+/// One step of a database's schema (`MIGRATIONS`, `accounts::ACCOUNT_MIGRATIONS`), run in a transaction of its own.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// Its statements.
+    Sql(&'static str),
+    /// What its statements need that SQL cannot make (identifiers drawn, JSON rewritten), made in Rust first, in the
+    /// same transaction; then its statements.
+    Prepared(Prepare, &'static str),
+}
+
+/// What a step makes in Rust before its statements run (see `Step::Prepared`), on the connection inside its transaction.
+pub type Prepare = for<'a> fn(&'a turso::Connection) -> Pin<Box<dyn Future<Output = turso::Result<()>> + Send + 'a>>;
+
+impl Step {
+    /// Its statements.
+    pub fn sql(&self) -> &'static str {
+        match self {
+            Step::Sql(sql) | Step::Prepared(_, sql) => sql,
+        }
+    }
+}
+
 /// The schema, one step per entry, applied in order.
-pub const MIGRATIONS: &[&str] = &[
+pub const MIGRATIONS: &[Step] = &[
     // 1: accounts, sessions, invites, channels and their members, messages.
-    "
+    Step::Sql("
     CREATE TABLE users (
         id INTEGER PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
@@ -58,9 +80,9 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_by_channel ON messages(channel_id, thread_root, id);
     CREATE INDEX messages_by_thread ON messages(thread_root, id);
     CREATE INDEX members_by_user ON members(user_id);
-    ",
+    "),
     // 2: attachments (files, images, voice messages), uploaded before their message is posted.
-    "
+    Step::Sql("
     CREATE TABLE attachments (
         id INTEGER PRIMARY KEY,
         message_id INTEGER REFERENCES messages(id),
@@ -74,14 +96,14 @@ pub const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE INDEX attachments_by_message ON attachments(message_id);
-    ",
+    "),
     // 3: agents are members too, marked as such (they never sign in).
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN is_agent INTEGER NOT NULL DEFAULT 0;
-    ",
+    "),
     // 4: messages and attachments never reuse the id of a deleted one (without AUTOINCREMENT, SQLite gives a new row
     // the highest id plus one, so deleting the latest message or attachment would hand its id to the next one).
-    "
+    Step::Sql("
     CREATE TABLE messages_next (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id INTEGER NOT NULL REFERENCES channels(id),
@@ -114,12 +136,12 @@ pub const MIGRATIONS: &[&str] = &[
     DROP TABLE attachments;
     ALTER TABLE attachments_next RENAME TO attachments;
     CREATE INDEX attachments_by_message ON attachments(message_id);
-    ",
+    "),
     // 5: channels become open to their members only, so everyone keeps the channels they could read until now (all of
     // them: membership only meant being in one's sidebar); profile pictures (the version of the one on disk), channel
     // icons, optional project folders, the space's own settings (its name, its font, its first channel), and the fonts
     // uploaded to it.
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN avatar INTEGER;
     ALTER TABLE channels ADD COLUMN icon TEXT;
     ALTER TABLE channels ADD COLUMN has_folder INTEGER NOT NULL DEFAULT 0;
@@ -139,9 +161,9 @@ pub const MIGRATIONS: &[&str] = &[
         SELECT 'home_channel', CAST(id AS TEXT) FROM channels WHERE kind = 'channel' AND name = 'general' ORDER BY id LIMIT 1;
     INSERT OR IGNORE INTO members (channel_id, user_id, joined_at)
         SELECT c.id, u.id, c.created_at FROM channels c, users u WHERE c.kind = 'channel' AND u.is_agent = 0;
-    ",
+    "),
     // 6: the devices that receive notifications (Web Push), each with where to send and its keys.
-    "
+    Step::Sql("
     CREATE TABLE push_subscriptions (
         endpoint TEXT PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id),
@@ -150,10 +172,10 @@ pub const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE INDEX push_by_user ON push_subscriptions(user_id);
-    ",
+    "),
     // 7: repositories in channels (a hosted one has a name, unique in the space; a linked one, its address on GitHub),
     // the tokens that clone, pull and push with one's account, and the pushes said in the conversations.
-    "
+    Step::Sql("
     CREATE TABLE repositories (
         channel_id INTEGER PRIMARY KEY REFERENCES channels(id),
         kind TEXT NOT NULL,
@@ -172,10 +194,10 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX git_tokens_by_user ON git_tokens(user_id);
     ALTER TABLE messages ADD COLUMN push TEXT;
-    ",
+    "),
     // 8: pull requests (numbered in their channel, each with its card in the conversation, and where its branches stood
     // once it was merged or closed) and their reviews (each member's latest).
-    "
+    Step::Sql("
     CREATE TABLE pull_requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id INTEGER NOT NULL REFERENCES channels(id),
@@ -204,10 +226,10 @@ pub const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL,
         PRIMARY KEY (pull_id, user_id)
     );
-    ",
+    "),
     // 9: comments on the lines of pull requests' changes: replies in their threads, each anchored to a line of a file
     // in the version it was written on, with the lines of the patch it quotes.
-    "
+    Step::Sql("
     CREATE TABLE line_comments (
         message_id INTEGER PRIMARY KEY REFERENCES messages(id),
         pull_id INTEGER NOT NULL REFERENCES pull_requests(id),
@@ -218,15 +240,15 @@ pub const MIGRATIONS: &[&str] = &[
         excerpt TEXT NOT NULL
     );
     CREATE INDEX line_comments_by_pull ON line_comments(pull_id);
-    ",
+    "),
     // 10: git tokens go: a repository is never cloned, pulled or pushed, only changed from Polybius.
-    "
+    Step::Sql("
     DROP INDEX git_tokens_by_user;
     DROP TABLE git_tokens;
-    ",
+    "),
     // 11: the agent's Claude Code sessions, one per place where it is asked (a conversation, and the thread in it: 0
     // for none), each with the newest message it has read there.
-    "
+    Step::Sql("
     CREATE TABLE agent_sessions (
         channel_id INTEGER NOT NULL REFERENCES channels(id),
         thread_root INTEGER NOT NULL DEFAULT 0,
@@ -235,10 +257,10 @@ pub const MIGRATIONS: &[&str] = &[
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (channel_id, thread_root)
     );
-    ",
+    "),
     // 12: what the agent asks to be allowed to do as it works, each card of a request (its first card's id is the
     // request's), who may decide (`members` or `admins`), its state, and who decided.
-    "
+    Step::Sql("
     CREATE TABLE agent_requests (
         message_id INTEGER PRIMARY KEY REFERENCES messages(id),
         request_id INTEGER NOT NULL,
@@ -252,48 +274,48 @@ pub const MIGRATIONS: &[&str] = &[
         decided_at INTEGER
     );
     CREATE INDEX agent_requests_by_request ON agent_requests(request_id);
-    ",
+    "),
     // 13: when each of the agent's sessions last read its place, so a message edited since is read again. A session
     // kept before counts as read when it was last kept.
-    "
+    Step::Sql("
     ALTER TABLE agent_sessions ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0;
     UPDATE agent_sessions SET seen_at = updated_at;
-    ",
+    "),
     // 14: strictly one admin. An agent is never the admin, and of several people marked so, the first stays the admin.
-    "
+    Step::Sql("
     UPDATE users SET is_admin = 0 WHERE is_agent = 1;
     UPDATE users SET is_admin = 0 WHERE is_admin = 1
         AND id <> (SELECT MIN(id) FROM users WHERE is_admin = 1);
     CREATE UNIQUE INDEX one_admin ON users(is_admin) WHERE is_admin = 1;
-    ",
+    "),
     // 15: the agent's proposals for the workspace's instructions, decided by the admin alone: what kind each request
     // is (`permission`, or `instructions`), and for a proposal the file as it was when its card was made (none if there
     // was none) and the whole new version, as the card shows it.
-    "
+    Step::Sql("
     ALTER TABLE agent_requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'permission';
     CREATE TABLE instructions_proposals (
         request_id INTEGER PRIMARY KEY,
         base TEXT,
         content TEXT NOT NULL
     );
-    ",
+    "),
     // 16: what the agent posted on its own (with its workspace tools), each with where and for whom: who asked the
     // work it was doing. The record stays when the message is deleted.
-    "
+    Step::Sql("
     CREATE TABLE agent_posts (
         message_id INTEGER PRIMARY KEY,
         channel_id INTEGER NOT NULL,
         asked_by INTEGER NOT NULL REFERENCES users(id),
         created_at INTEGER NOT NULL
     );
-    ",
+    "),
     // 17: when each person was last here (their last use of Polybius before they left).
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN last_seen INTEGER;
-    ",
+    "),
     // 18: what is asked of the agent, kept from the moment it is accepted until its answer is posted, so a restart
     // loses none: the message, its place (the conversation, and the thread in it: 0 for none) and who asked.
-    "
+    Step::Sql("
     CREATE TABLE agent_pending (
         message_id INTEGER PRIMARY KEY,
         channel_id INTEGER NOT NULL,
@@ -301,11 +323,11 @@ pub const MIGRATIONS: &[&str] = &[
         asked_by INTEGER NOT NULL REFERENCES users(id),
         created_at INTEGER NOT NULL
     );
-    ",
+    "),
     // 19: what each party is writing in each place (the conversation, and the thread in it: 0 for none), with its
     // files' ids in order, so a draft survives a reload and a restart; and whether each person's drafts show live to
     // the others (on unless they turn it off).
-    "
+    Step::Sql("
     CREATE TABLE drafts (
         user_id INTEGER NOT NULL REFERENCES users(id),
         channel_id INTEGER NOT NULL,
@@ -317,14 +339,14 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user_id, channel_id, thread_root)
     );
     ALTER TABLE users ADD COLUMN live_drafts INTEGER NOT NULL DEFAULT 1;
-    ",
+    "),
     // 20: whether each party may deploy Polybius (the admin always may; the others when the admin lets them).
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN may_deploy INTEGER NOT NULL DEFAULT 0;
-    ",
+    "),
     // 21: how far each party has read in each place (the conversation, and the thread in it: 0 for none): the newest
     // message read there, and when. Message ids only grow (migration 4), so a mark moves forward by its id.
-    "
+    Step::Sql("
     CREATE TABLE reads (
         user_id INTEGER NOT NULL REFERENCES users(id),
         channel_id INTEGER NOT NULL,
@@ -334,33 +356,33 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user_id, channel_id, thread_root)
     );
     CREATE INDEX reads_by_channel ON reads(channel_id);
-    ",
+    "),
     // 22: the GitHub account each person linked, if any: its login and its number, which the address of their commits
     // carries (GitHub's own address for an account), so GitHub shows them as theirs.
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN github_login TEXT;
     ALTER TABLE users ADD COLUMN github_id INTEGER;
-    ",
+    "),
     // 23: a channel's name stays as its slug, its fixed name, and the name people see becomes its own column, starting
     // as the slug.
-    "
+    Step::Sql("
     ALTER TABLE channels ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
     UPDATE channels SET display_name = name WHERE kind = 'channel';
-    ",
+    "),
     // 24: whether each member manages each channel they are in (its name, icon and topic, who is in it): the admin
     // always does; a member when the admin lets them.
-    "
+    Step::Sql("
     ALTER TABLE members ADD COLUMN may_manage INTEGER NOT NULL DEFAULT 0;
-    ",
+    "),
     // 25: a channel's picture, uploaded by whoever manages it (the version of the one on disk), shown in place of its
     // icon.
-    "
+    Step::Sql("
     ALTER TABLE channels ADD COLUMN picture INTEGER;
-    ",
+    "),
     // 26: the agent's work left on branches of their own, not on their channel's main branch: the branch, why (it
     // clashed, or was stopped), the files that clashed, and the place it was asked in (0: none). Each is forgotten once
     // its commits reach the main branch, or the branch is gone.
-    "
+    Step::Sql("
     CREATE TABLE agent_branches (
         channel_id INTEGER NOT NULL,
         branch TEXT NOT NULL,
@@ -371,11 +393,11 @@ pub const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL,
         PRIMARY KEY (channel_id, branch)
     );
-    ",
+    "),
     // 27: channels the admin archives (when, if they are), with who was in each when it was archived, and since when;
     // and a channel deleted never gives its id to the next one (its folders, and what devices keep by it, are named by
     // it), so the table is made again with AUTOINCREMENT, as messages were in migration 4.
-    "
+    Step::Sql("
     CREATE TABLE channels_next (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
@@ -400,11 +422,11 @@ pub const MIGRATIONS: &[&str] = &[
         archived_at INTEGER NOT NULL,
         PRIMARY KEY (channel_id, user_id, archived_at)
     );
-    ",
+    "),
     // 28: a few words about each party, on their profile; and the time each spent in Polybius (a person with a page of
     // theirs open and visible, an agent with a turn running), in milliseconds per bucket: a minute (its start), folded
     // into its hour after 30 days, per conversation shown (0: none) and kind of device ('' for an agent).
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT '';
     CREATE TABLE connected_time (
         user_id INTEGER NOT NULL,
@@ -414,10 +436,10 @@ pub const MIGRATIONS: &[&str] = &[
         ms INTEGER NOT NULL,
         PRIMARY KEY (user_id, start, channel_id, device)
     );
-    ",
+    "),
     // 29: where each person stopped in each voice message (milliseconds from its start), so it starts there again for
     // them, on any device. A message played to its end, or started over, has no row: it starts from the beginning.
-    "
+    Step::Sql("
     CREATE TABLE voice_positions (
         user_id INTEGER NOT NULL,
         attachment_id INTEGER NOT NULL,
@@ -426,11 +448,11 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user_id, attachment_id)
     );
     CREATE INDEX voice_positions_by_attachment ON voice_positions(attachment_id);
-    ",
+    "),
     // 30: each person's devices: the id each browser keeps (unique per person), the name and the kind (phone, laptop,
     // desktop) it was first seen with or its person gave it, how it shows Polybius (theme, mode, dark), when it was
     // first seen and when it was last used.
-    "
+    Step::Sql("
     CREATE TABLE devices (
         id INTEGER PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id),
@@ -444,7 +466,7 @@ pub const MIGRATIONS: &[&str] = &[
         last_active INTEGER NOT NULL
     );
     CREATE UNIQUE INDEX devices_by_key ON devices(user_id, key);
-    ",
+    "),
     // 31: roles and powers. Each party has a role in the workspace (`head`, `member` or `agent`), and each member of a
     // channel one in it (`lead` or `member`); the powers over the server (`admin`, `update`, `monitor` granted by an
     // admin, `monitor_passed` passed on by a head) are grants, each with who made it. The admin before becomes a head,
@@ -452,7 +474,7 @@ pub const MIGRATIONS: &[&str] = &[
     // could deploy may update. There may now be several admins. (`is_admin`, `may_deploy` and `may_manage` are no longer
     // read, kept for a build rolled back to; the watchers granted before, kept in a setting, become grants at the next
     // start: `access::settle`, which also gives a lead to each channel left without one.)
-    "
+    Step::Sql("
     ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
     UPDATE users SET role = 'agent' WHERE is_agent = 1;
     UPDATE users SET role = 'head' WHERE is_admin = 1 AND is_agent = 0;
@@ -477,12 +499,12 @@ pub const MIGRATIONS: &[&str] = &[
         SELECT id, 'update', (SELECT MIN(id) FROM users WHERE is_admin = 1 AND is_agent = 0), created_at
         FROM users WHERE may_deploy = 1 AND is_admin = 0;
     DROP INDEX one_admin;
-    ",
+    "),
     // 32: what Polybius keeps for its agents to look up (see `downloads` and `told`). Who fetched each file an agent
     // sent, by kind (`view`: shown in place, or opened in a tab; `download`: downloaded), with the first and latest
     // time and how many times; and the notices Polybius gave each agent on its own, newest kept (where, for whom, what
     // kind, its words).
-    "
+    Step::Sql("
     CREATE TABLE file_fetches (
         attachment_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
@@ -503,11 +525,11 @@ pub const MIGRATIONS: &[&str] = &[
         at INTEGER NOT NULL
     );
     CREATE INDEX agent_notices_by_agent ON agent_notices(agent_id, id);
-    ",
+    "),
     // 33: each message's edits, kept as git keeps a file's history (see `message_edits`): its text before its first edit
     // (`n` 0, `change` the text whole, `at` when it was posted, or last edited before edits were kept), then each edit
     // (`n` 1, 2…, `change` its delta from the version before, `at` when it was made).
-    "
+    Step::Sql("
     CREATE TABLE message_edits (
         message_id INTEGER NOT NULL,
         n INTEGER NOT NULL,
@@ -515,7 +537,7 @@ pub const MIGRATIONS: &[&str] = &[
         change TEXT NOT NULL,
         PRIMARY KEY (message_id, n)
     );
-    ",
+    "),
     // 34: the agents' memory (see `memory`): each memory an agent keeps (an episode, a fact or a skill), with its key
     // (a fact's, a skill's slug), its text, its audience (`workspace`, `channel`, `member`, `agent`; the channel or the
     // member in `audience_id`, 0 for none), whom it is about, when it comes due (a commitment), where it was written,
@@ -523,7 +545,7 @@ pub const MIGRATIONS: &[&str] = &[
     // import brought it, and how many times its text was written; one active memory per agent, kind, audience and key.
     // Each earlier text of a memory, with who wrote it and when, who replaced it, when and why. The agents there are
     // keep their own memory file until a head moves them to Polybius's (`agent_memory_<id>`: `own`).
-    "
+    Step::Sql("
     CREATE TABLE memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         agent_id INTEGER NOT NULL,
@@ -563,12 +585,12 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (memory_id, revision)
     );
     INSERT OR IGNORE INTO settings (key, value) SELECT 'agent_memory_' || CAST(id AS TEXT), 'own' FROM users WHERE is_agent = 1;
-    ",
+    "),
     // 35: several agents in a workspace. Each agent keeps its own session in each place (an agent's sessions, and the
     // requests kept for it, by its id: the workspace's one agent until now takes those kept before; 0, from a version
     // rolled back to, stands for the first agent), and a head may remove an agent made in the settings (when, kept so its
     // messages still show who wrote them).
-    "
+    Step::Sql("
     CREATE TABLE agent_sessions_next (
         channel_id INTEGER NOT NULL,
         thread_root INTEGER NOT NULL DEFAULT 0,
@@ -601,7 +623,7 @@ pub const MIGRATIONS: &[&str] = &[
     DROP TABLE agent_pending;
     ALTER TABLE agent_pending_next RENAME TO agent_pending;
     ALTER TABLE users ADD COLUMN removed_at INTEGER;
-    ",
+    "),
     // 36: requests wait until someone decides them (see `approvals`): for each request, the agent that made it, for
     // whom (who asked its work) and where (the conversation and thread it worked in, where it is told of a decision
     // that came after its call stopped waiting), a hash of what it asked (a tool's input), and for a terminal's read
@@ -610,7 +632,7 @@ pub const MIGRATIONS: &[&str] = &[
     // the server before this one, whose start expired them, and expire as they would have (they hold no hash to grant).
     // Then the one-time grants of the requests approved once their call had stopped waiting: the agent, the place, the
     // tool and the hash, until the agent asks the same again there.
-    "
+    Step::Sql("
     ALTER TABLE agent_requests ADD COLUMN agent_id INTEGER;
     ALTER TABLE agent_requests ADD COLUMN asked_by INTEGER;
     ALTER TABLE agent_requests ADD COLUMN asked_in INTEGER;
@@ -639,11 +661,11 @@ Expired: nobody answered in time.'
         used_at INTEGER
     );
     CREATE INDEX agent_grants_by_use ON agent_grants(agent_id, channel_id, tool, input_hash);
-    ",
+    "),
     // 37: what the agents' requests to their models take (see `usage`): per agent, day (since 1970, UTC) and place
     // (a conversation, and the thread in it or 0), the requests and their tokens (read anew, read from the cache,
     // written to it, written out), and how many of them, and their tokens, were subagents'.
-    "
+    Step::Sql("
     CREATE TABLE agent_usage (
         agent_id INTEGER NOT NULL,
         day INTEGER NOT NULL,
@@ -658,10 +680,10 @@ Expired: nobody answered in time.'
         subagent_tokens INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (agent_id, day, channel_id, thread_root)
     );
-    ",
+    "),
     // 38: the agents' work under way (see `under_way`), per agent and place (a conversation, and the thread in it or
     // 0): for whom, since when, and the subagents it runs (JSON), so whatever stops the server, the work picks up.
-    "
+    Step::Sql("
     CREATE TABLE agent_under_way (
         agent_id INTEGER NOT NULL,
         channel_id INTEGER NOT NULL,
@@ -671,10 +693,10 @@ Expired: nobody answered in time.'
         subagents TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (agent_id, channel_id, thread_root)
     );
-    ",
+    "),
     // 39: the resident sessions keepers hold (see `work::session::kept`), per agent and place (a conversation, and the
     // thread in it or 0): what the server back from a restart takes them again with (JSON).
-    "
+    Step::Sql("
     CREATE TABLE agent_kept_sessions (
         agent_id INTEGER NOT NULL,
         channel_id INTEGER NOT NULL,
@@ -683,20 +705,20 @@ Expired: nobody answered in time.'
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (agent_id, channel_id, thread_root)
     );
-    ",
+    "),
     // 40: whether a voice message's length was measured from its sound on the server (see `voice::measure_all`): those
     // from before kept the length the recording browser counted, wrong at times.
-    "
+    Step::Sql("
     ALTER TABLE attachments ADD COLUMN length_measured INTEGER NOT NULL DEFAULT 0;
-    ",
+    "),
     // 41: the device a message was sent from, as it was known then (JSON: its kind and its name; see `SentFrom`).
-    "
+    Step::Sql("
     ALTER TABLE messages ADD COLUMN sent_from TEXT;
-    ",
+    "),
     // 42: the agents' jobs and watches (see `agent_jobs`): per agent, the place it reports to (a conversation, and the
     // thread in it or 0), whom it was set for, what it is (`job` or `watch`, and its spec, JSON), when it began and is to
     // end at the latest, and when and how it ended.
-    "
+    Step::Sql("
     CREATE TABLE agent_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         agent_id INTEGER NOT NULL,
@@ -711,14 +733,14 @@ Expired: nobody answered in time.'
         outcome TEXT
     );
     CREATE INDEX agent_jobs_by_agent ON agent_jobs(agent_id, ended_at);
-    ",
+    "),
     // 43: what nothing reads any more goes. The tables the installation's accounts took over (the sessions, the
     // invites, the devices and the notification subscriptions: see `accounts`), and the fonts once uploaded to a
     // workspace; of a party, the hash of a password nobody signs in with, and what roles and powers replaced in
     // migration 31 (`is_admin`, `may_deploy`, and a member's `may_manage`); of a channel, whether it has a folder (it
     // has one when it has a repository, which its row in `repositories` says); of a repository, its kind and its
     // address elsewhere: each is hosted here.
-    "
+    Step::Sql("
     DROP TABLE sessions;
     DROP TABLE invites;
     DROP TABLE devices;
@@ -731,7 +753,7 @@ Expired: nobody answered in time.'
     ALTER TABLE channels DROP COLUMN has_folder;
     ALTER TABLE repositories DROP COLUMN kind;
     ALTER TABLE repositories DROP COLUMN remote;
-    ",
+    "),
     // 44: what is unread is said by the read marks alone, the same in every place. Two settings said from when
     // messages counted where a person had no mark (`unread_since`, outside threads) and from when a thread's replies
     // counted at all (`unread_threads_since`): the first starts of the versions that began counting them. What the
@@ -740,7 +762,7 @@ Expired: nobody answered in time.'
     // their own doing from before that time, past their mark there, their mark moves to the thread's newest reply from
     // before it, read at that time. Then the two settings go. (Outside threads a mark already counted alone; the
     // agents never counted from those times.)
-    "
+    Step::Sql("
     INSERT OR REPLACE INTO reads (user_id, channel_id, thread_root, message_id, read_at)
     SELECT mb.user_id, mb.channel_id, m.thread_root,
            (SELECT MAX(x.id) FROM messages x
@@ -766,33 +788,33 @@ Expired: nobody answered in time.'
            OR instr(lower(m.body), '@' || lower(me.username)) > 0)
     GROUP BY mb.user_id, mb.channel_id, m.thread_root;
     DELETE FROM settings WHERE key IN ('unread_since', 'unread_threads_since');
-    ",
+    "),
     // SVG pictures are shown as pictures (their scripts never run, see `files::SANDBOX`): those sent as files to
     // download until now become pictures too.
-    "UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';",
+    Step::Sql("UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';"),
     // How each channel's repository is versioned: Phased Versioning unless chosen.
-    "ALTER TABLE channels ADD COLUMN versioning TEXT NOT NULL DEFAULT 'phased';",
+    Step::Sql("ALTER TABLE channels ADD COLUMN versioning TEXT NOT NULL DEFAULT 'phased';"),
     // An agent writing a message in its author's name, at their request (see `Via`): the agent, and the conversation
     // (and thread) where it was asked.
-    "
+    Step::Sql("
     ALTER TABLE messages ADD COLUMN via_agent INTEGER;
     ALTER TABLE messages ADD COLUMN via_asked_in INTEGER;
     ALTER TABLE messages ADD COLUMN via_asked_thread INTEGER;
-    ",
+    "),
     // A channel with no icon of its own shows a hash: those given the speech bubble a new channel used to start with
     // go back to it.
-    "UPDATE channels SET icon = NULL WHERE icon = 'linear/chat-round-dots';",
+    Step::Sql("UPDATE channels SET icon = NULL WHERE icon = 'linear/chat-round-dots';"),
     // A message's sending key (`SEND_KEY_HEADER`): sent again with the same key by the same author, it is not posted
     // twice.
-    "
+    Step::Sql("
     ALTER TABLE messages ADD COLUMN send_key TEXT;
     CREATE UNIQUE INDEX messages_send_key ON messages(author_id, send_key) WHERE send_key IS NOT NULL;
-    ",
+    "),
     // The tasks (see `tasks`): what people asked to be done, in ranked lists, a channel's (`channel_id`) or the
     // workspace's (0). An open task has its rank in its list (1 first, no gap); one done or dropped has rank 0, and says
     // how it ended (`outcome`), by whom, when, and the word said on it (`note`). `started_at`: when an agent last took
     // it up (a review before it is closed is one begun since).
-    "
+    Step::Sql("
     CREATE TABLE tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         channel_id INTEGER NOT NULL,
@@ -819,20 +841,20 @@ Expired: nobody answered in time.'
         patch_agreed INTEGER
     );
     CREATE INDEX tasks_by_list ON tasks(channel_id, outcome, rank);
-    ",
+    "),
     // The suggestions in the message box are no model's any more: each person's are learned from their own words (see
     // `suggest`). The workspace's choice of a model goes (whether a head had them on, the provider and the model); each
     // person's own choice to have none stays. A person's messages are found by their author, as the suggestions learn
     // from them.
-    "
+    Step::Sql("
     DELETE FROM settings WHERE key IN ('suggestions_on', 'suggestions_provider', 'suggestions_model');
     CREATE INDEX messages_by_author ON messages(author_id, id);
-    ",
+    "),
     // One session for each agent, whichever place it is asked in: its harness's id for it (`agent_session`), and what
     // the server keeps of it while a keeper holds it, for a restart (`agent_kept_session`). The places' read marks stay
     // in `agent_sessions` (its session id is the agent's now); the per-place records stay, for an older version rolled
     // back to.
-    "
+    Step::Sql("
     CREATE TABLE agent_session (
         agent_id INTEGER PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -844,26 +866,26 @@ Expired: nobody answered in time.'
         record TEXT NOT NULL,
         updated_at INTEGER NOT NULL
     );
-    ",
+    "),
     // No permission modes any more: the cards of what agents no longer ask for (a command under a permission mode, a
     // read of a terminal) still waiting are retired, each saying so: nobody can decide them any more. (The settings of
     // the modes and of asker-scoped reading, `agent_approvals` and `agent_reads_own_channels`, are read by no code now
     // but stay this round: the live version's rollback puts the old program back on this data, without a backup, and
     // it reads them. A later migration deletes them. An agent's `permissions` in `agent_harness_<id>` stays until its
     // setting next changes, which drops it: an older version then runs that agent unrestricted, its default.)
-    "
+    Step::Sql("
     UPDATE messages SET body = body || '
 
 Retired: agents no longer ask for this, so nothing was done.'
         WHERE id IN (SELECT message_id FROM agent_requests WHERE kind IN ('permission', 'terminal') AND state = 'pending');
     UPDATE agent_requests SET state = 'outdated', decided_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
         WHERE kind IN ('permission', 'terminal') AND state = 'pending';
-    ",
+    "),
     // The requests an agent answered, kept a day (`agent_answered`, see `pending::answered_lately`), so a call may still
     // name one after a restart; the request each job or watch was set for (`agent_jobs.request_id`), and each notice no
     // session could take was for (`agent_notices.request_id`), so the turn its end begins follows that request up (see
     // `agent_tools::for_request`). None for what was set or kept before.
-    "
+    Step::Sql("
     CREATE TABLE agent_answered (
         message_id INTEGER NOT NULL,
         agent_id INTEGER NOT NULL,
@@ -877,7 +899,7 @@ Retired: agents no longer ask for this, so nothing was done.'
     CREATE INDEX agent_answered_by_agent ON agent_answered(agent_id, answered_at);
     ALTER TABLE agent_jobs ADD COLUMN request_id INTEGER;
     ALTER TABLE agent_notices ADD COLUMN request_id INTEGER;
-    ",
+    "),
     // The channels' slugs under way to their new ones (see `slugs`): each channel a batch moves, its slug and its
     // repository's name before and after, why it moved and for whom, the steps done and what each moved, written in the
     // same transaction as its new slug and removed once every step is done, so a move a stop cut short is finished at
@@ -892,7 +914,7 @@ Retired: agents no longer ask for this, so nothing was done.'
     // edits Polybius makes as a message's or a memory's links follow, told
     // apart in their histories (`by_polybius`: a memory's text as it is now, and each earlier one), as Polybius's, and
     // a message's last one apart from its author's (`rewritten_at`), so that it is not read as edited since.
-    "
+    Step::Sql("
     CREATE TABLE slug_moves (
         batch INTEGER NOT NULL,
         channel_id INTEGER NOT NULL,
@@ -941,18 +963,20 @@ Retired: agents no longer ask for this, so nothing was done.'
     ALTER TABLE memories ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE memory_revisions ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE messages ADD COLUMN rewritten_at INTEGER;
-    ",
-    // Each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
-    TASK_IDS,
+    "),
+    // 57: each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
+    Step::Prepared(task_ids, TASK_IDS),
 ];
 
-/// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`), made in Rust as
-/// the step begins (`task_ids`, in a table of its own by the task's number, gone at the step's end), and the table made
-/// again keyed by it, the number and its counter gone. The reviews the agents' kept sessions counted for a task (see
-/// `subagents::snapshot`) name it by its identifier from then on too.
+/// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
+/// in Rust (`task_ids`, kept by the task's old number in `task_numbers`), and the table made again keyed by it, the
+/// number and its counter gone. The reviews the agents' kept sessions counted for a task (see `subagents::snapshot`)
+/// name it by its identifier from then on too. `task_numbers` stays, for the numbers past messages, logs and memories
+/// cite: the first start after it writes in each list's log which number each task's identifier replaces (its `logged`,
+/// see `tasks::cite_old_numbers`), and the agents' `task` tool, given an old number, says the task's identifier.
 const TASK_IDS: &str = "
     CREATE TABLE tasks_next (
-        id TEXT PRIMARY KEY,
+        id TEXT PRIMARY KEY NOT NULL,
         channel_id INTEGER NOT NULL,
         rank INTEGER NOT NULL,
         title TEXT NOT NULL,
@@ -979,15 +1003,14 @@ const TASK_IDS: &str = "
     INSERT INTO tasks_next (id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id,
             started_at, waiting_on, updated_at, outcome, closed_by, closed_at, note, patched_at, patched_by, patch,
             patch_final, patch_agreed)
-        SELECT task_ids.id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id,
+        SELECT task_numbers.id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id, state, agent_id,
             started_at, waiting_on, updated_at, outcome, closed_by, closed_at, note, patched_at, patched_by, patch,
             patch_final, patch_agreed
-        FROM tasks JOIN task_ids ON task_ids.number = tasks.id;
+        FROM tasks JOIN task_numbers ON task_numbers.number = tasks.id;
     DROP TABLE tasks;
     DELETE FROM sqlite_sequence WHERE name = 'tasks';
     ALTER TABLE tasks_next RENAME TO tasks;
     CREATE INDEX tasks_by_list ON tasks(channel_id, outcome, rank);
-    DROP TABLE task_ids;
 ";
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
@@ -997,7 +1020,7 @@ const TASK_IDS: &str = "
 pub struct Db {
     conn: Arc<Mutex<turso::Connection>>,
     /// Its schema's steps (a workspace's `MIGRATIONS`, or the installation's accounts' own: see `accounts`).
-    migrations: &'static [&'static str],
+    migrations: &'static [Step],
 }
 
 /// What a migration's rehearsal found in a copy of a database (see `Db::rehearse`).
@@ -1019,12 +1042,12 @@ impl Db {
 
     /// Opens (or creates) the database file at `path` with a schema of its own, `migrations` (the installation's
     /// accounts: see `accounts`), and runs the steps it lacks.
-    pub async fn open_with(path: &str, migrations: &'static [&'static str]) -> Result<Self> {
+    pub async fn open_with(path: &str, migrations: &'static [Step]) -> Result<Self> {
         Self::open_at(path, migrations, migrations.len()).await
     }
 
     /// Opens the database file at `path` with the schema of its first `steps` migrations (a test's older workspace).
-    async fn open_at(path: &str, migrations: &'static [&'static str], steps: usize) -> Result<Self> {
+    async fn open_at(path: &str, migrations: &'static [Step], steps: usize) -> Result<Self> {
         let db = turso::Builder::new_local(path).build().await.context(format!("Could not open the database {path}."))?;
         let conn = db.connect().context("Could not connect to the database.")?;
         conn.busy_timeout(Duration::from_secs(5)).context("Could not set the database's busy timeout.")?;
@@ -1050,14 +1073,14 @@ impl Db {
 
     /// A database of `migrations` as it was before migration `version` (a test's older installation).
     #[cfg(test)]
-    pub async fn open_with_before(path: &str, migrations: &'static [&'static str], version: usize) -> Result<Self> {
+    pub async fn open_with_before(path: &str, migrations: &'static [Step], version: usize) -> Result<Self> {
         Self::open_at(path, migrations, version - 1).await
     }
 
     /// Opens a *copy* of a database at `path`, runs the migrations of `migrations` it lacks, then reads every row of
     /// every table: the migration's rehearsal (see `migration_rehearsal`). Never given the live file: a migration that
     /// ran cannot be taken back. Data newer than these migrations (an update to an older version) fails too.
-    pub async fn rehearse(path: &str, migrations: &'static [&'static str]) -> Result<Rehearsed> {
+    pub async fn rehearse(path: &str, migrations: &'static [Step]) -> Result<Rehearsed> {
         let db = Self::open_at(path, migrations, 0).await?;
         let before = db.version().await?;
         if before > migrations.len() {
@@ -1110,14 +1133,14 @@ impl Db {
     async fn migrate(&self, steps: usize) -> Result<()> {
         let done = self.version().await?;
         let conn = self.conn().await;
-        for (step, sql) in self.migrations.iter().enumerate().take(steps).skip(done) {
-            let version = step + 1;
+        for (index, step) in self.migrations.iter().enumerate().take(steps).skip(done) {
+            let version = index + 1;
             let migrated = async {
                 conn.execute("BEGIN", ()).await?;
-                if std::ptr::eq(self.migrations, MIGRATIONS) && *sql == TASK_IDS {
-                    task_ids(&conn).await?;
+                if let Step::Prepared(prepare, _) = step {
+                    prepare(&conn).await?;
                 }
-                conn.execute_batch(format!("{sql} PRAGMA user_version = {version}; COMMIT;")).await
+                conn.execute_batch(format!("{} PRAGMA user_version = {version}; COMMIT;", step.sql())).await
             };
             if let Err(e) = migrated.await {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1129,17 +1152,25 @@ impl Db {
     }
 }
 
-/// What `TASK_IDS` needs that its SQL cannot make, in its transaction: an identifier for each task, by its number
-/// (`task_ids`), and the reviews each agent's kept session counted for a task (`subagents::snapshot`, in its record's
-/// `subagents`) naming the task by it.
-async fn task_ids(conn: &turso::Connection) -> turso::Result<()> {
+/// What `TASK_IDS` needs that its SQL cannot make, in its transaction (see `draw_task_ids`).
+fn task_ids(conn: &turso::Connection) -> Pin<Box<dyn Future<Output = turso::Result<()>> + Send + '_>> {
+    Box::pin(draw_task_ids(conn))
+}
+
+/// An identifier for each task, kept by its number (`task_numbers`), and the reviews each agent's kept session counted
+/// for a task (`subagents::snapshot`, in its record's `subagents`) naming the task by it.
+async fn draw_task_ids(conn: &turso::Connection) -> turso::Result<()> {
     let mut numbers = Vec::new();
     let mut rows = conn.query("SELECT id FROM tasks", ()).await?;
     while let Some(row) = rows.next().await? {
         numbers.push(row.get::<i64>(0)?);
     }
     drop(rows);
-    conn.execute("CREATE TABLE task_ids (number INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)", ()).await?;
+    conn.execute(
+        "CREATE TABLE task_numbers (number INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, logged INTEGER NOT NULL DEFAULT 0)",
+        (),
+    )
+    .await?;
     let mut ids = std::collections::HashMap::new();
     let mut given = std::collections::HashSet::new();
     for number in numbers {
@@ -1149,7 +1180,7 @@ async fn task_ids(conn: &turso::Connection) -> turso::Result<()> {
                 break id;
             }
         };
-        conn.execute("INSERT INTO task_ids (number, id) VALUES (?1, ?2)", (number, id.as_str())).await?;
+        conn.execute("INSERT INTO task_numbers (number, id) VALUES (?1, ?2)", (number, id.as_str())).await?;
         ids.insert(number, id);
     }
     let mut kept = Vec::new();
@@ -1161,7 +1192,8 @@ async fn task_ids(conn: &turso::Connection) -> turso::Result<()> {
     for (agent, record) in kept {
         let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&record) else { continue };
         let mut renamed = false;
-        let finished = record["subagents"]["finished"].as_array_mut().into_iter().flatten();
+        // (A record of another shape is left as it is: never a panic in a migration.)
+        let finished = record.pointer_mut("/subagents/finished").and_then(|f| f.as_array_mut()).into_iter().flatten();
         for number in finished.filter_map(|f| f.get_mut("reviewed")).filter(|r| r.is_i64()) {
             // (A task no longer there keeps its review counted, for none.)
             let id = number.as_i64().and_then(|n| ids.get(&n).cloned()).unwrap_or_default();
@@ -1323,9 +1355,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("workspace.db").to_string_lossy().into_owned();
-        // A workspace from before the tasks had identifiers: three tasks (one done), numbered as they were, and an
-        // agent's session kept through a restart, whose review counted for the second.
-        let version = MIGRATIONS.iter().position(|step| *step == TASK_IDS).unwrap() + 1;
+        // A workspace from before the tasks had identifiers: three tasks (one done), numbered as they were, an agent's
+        // session kept through a restart, whose review counted for the second, and a record of another shape.
+        let version = MIGRATIONS.iter().position(|step| step.sql() == TASK_IDS).unwrap() + 1;
         let older = Db::open_before(&path, version).await.unwrap();
         older
             .conn()
@@ -1337,11 +1369,17 @@ mod tests {
                  VALUES (5, 3, 0, 'The header', 2, 4, 30, 40, 'done', 40);
                  INSERT INTO agent_kept_session (agent_id, record, updated_at) VALUES (4, '{"subagents": {"finished": [
                      {"id": "r1", "began": 15, "description": "review the search", "reviewed": 2},
-                     {"id": "r2", "began": 16, "description": "look around", "reviewed": null}], "uses": []}}', 0);"#,
+                     {"id": "r2", "began": 16, "description": "look around", "reviewed": null}], "uses": []}}', 0),
+                     (5, '[1, 2]', 0);"#,
             )
             .await
             .unwrap();
         drop(older);
+        // Its rehearsal, on a copy, runs the step's Rust as a start does.
+        let copy = folder.join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let rehearsed = Db::rehearse(&copy.to_string_lossy(), MIGRATIONS).await.unwrap();
+        assert_eq!((rehearsed.before, rehearsed.after), (version - 1, MIGRATIONS.len()));
         let db = Db::open(&path).await.unwrap();
         let named = async |db: &Db| {
             let conn = db.conn().await;
@@ -1364,9 +1402,16 @@ mod tests {
         assert_eq!(count(&db, "SELECT COUNT(*) FROM tasks WHERE typeof(id) <> 'text'").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'tasks'").await, 0);
         let conn = db.conn().await;
-        for gone in ["SELECT COUNT(*) FROM task_ids", "SELECT COUNT(*) FROM tasks_next"] {
-            assert!(conn.query(gone, ()).await.is_err(), "{gone}");
+        assert!(conn.query("SELECT COUNT(*) FROM tasks_next", ()).await.is_err());
+        // Each old number is kept with the identifier that replaces it, still to be written in the logs.
+        let mut rows = conn.query("SELECT number, id, logged FROM task_numbers ORDER BY number", ()).await.unwrap();
+        let mut numbers = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            numbers.push((row.get::<i64>(0).unwrap(), row.get::<String>(1).unwrap(), row.get::<i64>(2).unwrap()));
         }
+        drop(rows);
+        let kept = [(1, tasks[0].0.clone(), 0), (2, tasks[1].0.clone(), 0), (5, tasks[2].0.clone(), 0)];
+        assert_eq!(numbers, kept);
         let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = 4", ()).await.unwrap();
         let record: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
         drop(rows);
@@ -1375,6 +1420,7 @@ mod tests {
         let record: serde_json::Value = serde_json::from_str(&record).unwrap();
         assert_eq!(record["subagents"]["finished"][0]["reviewed"], tasks[1].0.as_str());
         assert!(record["subagents"]["finished"][1]["reviewed"].is_null());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session WHERE agent_id = 5 AND record = '[1, 2]'").await, 1);
         // Opened again, every task keeps its identifier.
         drop(db);
         let db = Db::open(&path).await.unwrap();

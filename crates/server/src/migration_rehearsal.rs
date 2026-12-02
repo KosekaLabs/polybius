@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::db::{Db, MIGRATIONS};
+use crate::db::{Db, MIGRATIONS, Step};
 
 /// The accounts' copy in a rehearsal's folder; each workspace's is `workspaces/<its folder>.db`, and the copy of its
 /// instructions for agents, if it has any, `workspaces/<its folder>.AGENTS.md` (see `instructions_copy`).
@@ -119,15 +119,26 @@ async fn copy_installation(data: &Path, into: &Path) -> io::Result<usize> {
     Ok(copied)
 }
 
-/// Rehearses the migration on the copies in `folder`, with the schemas `accounts` and `workspaces`, then what a start
+/// Rehearses the migration on the copies in `folder`, with this version's schemas (see `migrated`), then what a start
 /// does with the data before it serves (see `started`), the installation's signing keys being `signs`: a line for each
 /// database, and for what a start would change; or why one failed. A folder not marked as a rehearsal's is refused.
-async fn check(
+async fn check(folder: &Path, signs: &[crate::handle_history::Sign]) -> Result<Vec<String>, String> {
+    let (mut said, databases) = migrated(folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await?;
+    let instructions = folder.join(INSTRUCTIONS).is_file();
+    said.extend(started(&databases, signs, instructions).await?);
+    Ok(said)
+}
+
+/// A database copied for a rehearsal: what it is (`the accounts`, `the workspace ada`), where, and its schema.
+type Copied = (String, PathBuf, &'static [Step]);
+
+/// Migrates the copies in `folder` with the schemas `accounts` and `workspaces`, and reads every row of them: a line for
+/// each database, and the databases; or why one failed. A folder not marked as a rehearsal's is refused.
+async fn migrated(
     folder: &Path,
-    accounts: &'static [&'static str],
-    workspaces: &'static [&'static str],
-    signs: &[crate::handle_history::Sign],
-) -> Result<Vec<String>, String> {
+    accounts: &'static [Step],
+    workspaces: &'static [Step],
+) -> Result<(Vec<String>, Vec<Copied>), String> {
     if !folder.join(MARK).is_file() {
         return Err(format!("{} is not a rehearsal's copies (it has no {MARK}): never the data itself", folder.display()));
     }
@@ -161,11 +172,7 @@ async fn check(
         };
         said.push(format!("{name}: {migrated}, {} tables and {} rows read", done.tables, done.rows));
     }
-    if accounts == crate::accounts::ACCOUNT_MIGRATIONS && workspaces == MIGRATIONS {
-        let instructions = folder.join(INSTRUCTIONS).is_file();
-        said.extend(started(&databases, signs, instructions).await?);
-    }
-    Ok(said)
+    Ok((said, databases))
 }
 
 /// Runs on the copies `databases` (the accounts' first, if copied, then each workspace's: what it is, where), migrated,
@@ -178,7 +185,7 @@ async fn check(
 /// much, and one for each workspace's instructions; an error if a step fails, or a message's history cannot be read
 /// back after them.
 async fn started(
-    databases: &[(String, PathBuf, &[&str])],
+    databases: &[Copied],
     signs: &[crate::handle_history::Sign],
     instructions: bool,
 ) -> Result<Vec<String>, String> {
@@ -337,7 +344,7 @@ pub async fn run(data: &Path, signing: &Path, words: &[String]) -> mabe::Result<
         _ => mabe::bail!("Usage: polybius rehearse-migration [--copies FOLDER]"),
     };
     let said = match copies {
-        Some(folder) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &signs).await,
+        Some(folder) => check(&folder, &signs).await,
         None => {
             // (Run by hand from a binary that is not the installed one, the data folder may be `./data`, where there
             // is nothing: say so, rather than fail on the copies' folder.)
@@ -352,7 +359,7 @@ pub async fn run(data: &Path, signing: &Path, words: &[String]) -> mabe::Result<
                 outcome = match new_folder(&folder) {
                     Err(e) => Err(format!("the copies' folder could not be made ({e})")),
                     Ok(()) => match copy_installation(data, &folder).await {
-                        Ok(_) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &signs).await,
+                        Ok(_) => check(&folder, &signs).await,
                         Err(e) => Err(format!("the data could not be copied ({e})")),
                     },
                 };
@@ -417,7 +424,7 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         assert_eq!(copy_installation(&data, &copies).await.unwrap(), 2);
-        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        let said = check(&copies, &[]).await.unwrap();
         assert_eq!(said.len(), 5, "{said:?}");
         assert!(said[0].starts_with("the accounts: at version"), "{said:?}");
         // (Its conduct never moved, and no file: a start would write it, the default followed and no own part.)
@@ -450,7 +457,7 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
-        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        let said = check(&copies, &[]).await.unwrap();
         assert_eq!(said.len(), 6, "{said:?}");
         assert_eq!(said[3], "the workspace ada: its start would keep 0 messages' mentions by id");
         assert_eq!(said[5], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
@@ -492,7 +499,7 @@ mod tests {
             let copies = data.join(format!("{PREFIX}{name}"));
             new_folder(&copies).unwrap();
             copy_installation(&data, &copies).await.unwrap();
-            check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await
+            check(&copies, &[]).await
         };
         let said = rehearse("sound").await.unwrap();
         assert_eq!(
@@ -538,7 +545,7 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
-        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        let said = check(&copies, &[]).await.unwrap();
         assert_eq!(
             said[2],
             "the workspace ada: its start would split its AGENTS.md after the version of Polybius's default rules it \
@@ -562,7 +569,7 @@ mod tests {
         new_folder(&older).unwrap();
         copy_installation(&data, &older).await.unwrap();
         std::fs::remove_file(older.join(INSTRUCTIONS)).unwrap();
-        let said = check(&older, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        let said = check(&older, &[]).await.unwrap();
         assert!(said[2].starts_with("the workspaces' instructions for agents were not copied"), "{said:?}");
         assert!(!said.iter().any(|line| line.contains(crate::work::INSTRUCTIONS)), "{said:?}");
         let _ = std::fs::remove_dir_all(&data);
@@ -571,7 +578,8 @@ mod tests {
     /// A migration that fails on the copy fails the rehearsal, naming the database and the migration.
     #[tokio::test]
     async fn a_failing_migration_fails_the_rehearsal() {
-        static BROKEN: &[&str] = &["CREATE TABLE things (id INTEGER PRIMARY KEY);", "INSERT INTO nowhere VALUES (1);"];
+        static BROKEN: &[Step] =
+            &[Step::Sql("CREATE TABLE things (id INTEGER PRIMARY KEY);"), Step::Sql("INSERT INTO nowhere VALUES (1);")];
         let data = folder("broken");
         let workspace = data.join("workspaces/ada");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -580,7 +588,7 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
-        let failed = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, BROKEN, &[]).await.unwrap_err();
+        let failed = migrated(&copies, crate::accounts::ACCOUNT_MIGRATIONS, BROKEN).await.unwrap_err();
         assert!(failed.starts_with("the workspace ada:") && failed.contains("migration 2"), "{failed}");
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -589,11 +597,11 @@ mod tests {
     #[tokio::test]
     async fn the_data_itself_is_refused() {
         let data = older_installation("live").await;
-        let refused = check(&data, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap_err();
+        let refused = check(&data, &[]).await.unwrap_err();
         assert!(refused.contains("never the data itself"), "{refused}");
         let empty = data.join(format!("{PREFIX}empty"));
         new_folder(&empty).unwrap();
-        assert!(check(&empty, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.is_err());
+        assert!(check(&empty, &[]).await.is_err());
         assert!(new_folder(&empty).is_err(), "a folder already there is never taken over");
         let _ = std::fs::remove_dir_all(&data);
     }

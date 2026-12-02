@@ -671,7 +671,7 @@ async fn the_models_choice_goes_and_ones_own_stays() {
     let _ = std::fs::remove_dir_all(&data);
     std::fs::create_dir_all(&data).unwrap();
     let path = data.join("workspace.db").to_string_lossy().into_owned();
-    let version = crate::db::MIGRATIONS.iter().position(|m| m.contains("messages_by_author")).unwrap() + 1;
+    let version = crate::db::MIGRATIONS.iter().position(|m| m.sql().contains("messages_by_author")).unwrap() + 1;
     let older = Db::open_before(&path, version).await.unwrap();
     older
         .conn()

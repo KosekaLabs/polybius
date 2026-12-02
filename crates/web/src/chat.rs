@@ -1783,7 +1783,7 @@ fn conversation_body(
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
     let newer_ahead = load_newer_ahead(store, list);
-    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string);
+    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string, |_| true, None);
     let away = create_signal(false);
     // (Set only when it changes: a scroll otherwise changes nothing of the page.)
     let note_away = move || {
@@ -1912,7 +1912,7 @@ pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
-    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string);
+    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string, |_| true, None);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());

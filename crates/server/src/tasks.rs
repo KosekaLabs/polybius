@@ -273,6 +273,64 @@ pub fn link(id: &str) -> String {
     format!("[{id}](/?t={id})")
 }
 
+/// The identifier that replaced the task number `number`, from before tasks had identifiers (see `cite_old_numbers`),
+/// if a task had it.
+pub async fn renumbered(db: &Db, number: i64) -> ApiResult<Option<String>> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT id FROM task_numbers WHERE number = ?1", [number]).await?;
+    Ok(match rows.next().await? {
+        Some(row) => Some(row.get(0)?),
+        None => None,
+    })
+}
+
+/// Writes in each list's log, once, which identifier replaced each of its tasks' numbers from before tasks had
+/// identifiers (kept by that migration in `task_numbers`, see `db::TASK_IDS`): one entry per list, each number with
+/// the task's identifier as a link and its title, so that a number past messages, logs or memories cite can be traced.
+/// Then it is marked written, so no later start writes it again; the numbers stay, for the agents' `task` tool to say
+/// which identifier replaced one it is given (see `renumbered`). A list that is gone has no log: its tasks are left out.
+pub async fn cite_old_numbers(state: &AppState) {
+    if let Err(e) = cite_old_numbers_in(state).await {
+        tracing::warn!("Could not write the tasks' old numbers in their lists' logs: {e}");
+    }
+}
+
+async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
+    let mut by_list: std::collections::BTreeMap<Id, Vec<String>> = std::collections::BTreeMap::new();
+    {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT n.number, n.id, t.channel_id, t.title FROM task_numbers n JOIN tasks t ON t.id = n.id
+                 WHERE n.logged = 0 ORDER BY n.number",
+                (),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let (number, id, title): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(3)?);
+            by_list.entry(row.get(2)?).or_default().push(format!("- task {number} is now {}: {title}", link(&id)));
+        }
+    }
+    if by_list.is_empty() {
+        return Ok(());
+    }
+    for (key, lines) in by_list {
+        let list = match list_of(&state.db, key).await {
+            Ok(list) => list,
+            Err(ApiError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let said = format!(
+            "Tasks are named by an ID now, never by a number. The numbers this list's tasks had, which earlier messages, \
+             logs and memories cite, and the ID of each:\n{}",
+            lines.join("\n")
+        );
+        logbook::write(state, &list.book(), Entry::new(logbook::kind::TASK, "Polybius", said)).await;
+    }
+    state.db.conn().await.execute("UPDATE task_numbers SET logged = 1 WHERE logged = 0", ()).await?;
+    Ok(())
+}
+
 /// `list`'s open tasks, in their order.
 pub async fn open(db: &Db, list: &List) -> ApiResult<Vec<Task>> {
     select(db, "channel_id = ?1 AND outcome IS NULL ORDER BY rank, created_at, id", [list.key()]).await
@@ -1003,11 +1061,15 @@ pub async fn create(
     Ok(Json(add(&state, &me, None, adding).await?))
 }
 
-/// The task `id` and its list, if `me` sees it; else not found, as one that does not exist.
+/// The task `id` and its list, if `me` sees it; else not found, as one that does not exist (its list gone, or not
+/// one `me` may see). Anything else that fails (the database) fails as it is.
 async fn seen_task(db: &Db, me: &User, id: &str) -> ApiResult<(Task, List)> {
     let gone = || ApiError::NotFound("This task does not exist.".into());
     let found = task(db, id).await?.ok_or_else(gone)?;
-    let list = seen_list(db, me, found.channel_id.unwrap_or(0)).await.map_err(|_| gone())?;
+    let list = seen_list(db, me, found.channel_id.unwrap_or(0)).await.map_err(|e| match e {
+        ApiError::NotFound(_) | ApiError::Forbidden(_) => gone(),
+        e => e,
+    })?;
     Ok((found, list))
 }
 
@@ -1311,8 +1373,78 @@ mod tests {
             add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
         assert!(tasks(json!({ "task": design.id })).await.unwrap_err().contains("cannot see"));
         assert!(task(json!({ "action": "fly", "task": id })).await.unwrap_err().contains("There is no action fly"));
-        // A task is never named by a number: not even its rank.
+        // A task is never named by a number: not even its rank. Its ID, though, is taken in any case, or as its link.
         assert!(tasks(json!({ "task": 1 })).await.unwrap_err().contains("never its rank"));
+        let cited = format!("[{id}](/?t={id}), rank 1 in #team: The search");
+        for given in [id.to_uppercase(), cited, format!("https://polybius.example/?w=team&t={}", id.to_uppercase())] {
+            assert_eq!(tasks(json!({ "task": given })).await.unwrap()["task"]["task"], id.as_str(), "{given}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn one_task_is_read_by_its_identifier_by_a_person_who_sees_its_list() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        let (state, data, users, _) = team("tasks-one").await;
+        let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
+        let design = list_of(&state.db, 2).await.unwrap();
+        let colours = add(&state, cy, None, adding(&design, "Colours", None)).await.unwrap();
+        let read = async |who: &User, id: &str| {
+            let read = one(State(state.clone()), CurrentUser(who.clone()), Path(id.to_owned())).await;
+            read.map(|Json(task)| task.title).map_err(|e| e.into_response().status())
+        };
+        // In #design: Cy reads it, and Ada, a head, who reaches every channel.
+        assert_eq!(read(cy, &colours.id).await, Ok("Colours".to_owned()));
+        assert_eq!(read(ada, &colours.id).await, Ok("Colours".to_owned()));
+        // Bo, outside #design, is told it does not exist, as for a task there is not; an agent uses its own tools.
+        assert_eq!(read(bo, &colours.id).await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(read(cy, "k3j9x0aq2m7b").await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(read(claude, &colours.id).await, Err(StatusCode::FORBIDDEN));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_numbers_tasks_had_are_written_in_their_lists_logs_once_and_kept_for_the_tools() {
+        let (state, data, users, team) = team("tasks-numbers").await;
+        let lunch = add(&state, &users[0], None, adding(&List::Workspace, "A team lunch", None)).await.unwrap();
+        let search = add(&state, &users[1], None, adding(&team, "The search", None)).await.unwrap();
+        let design = list_of(&state.db, 2).await.unwrap();
+        let colours = add(&state, &users[2], None, adding(&design, "Colours", None)).await.unwrap();
+        // As the migration that gave the tasks their IDs left them: the number each had (see `db::TASK_IDS`).
+        let numbers = format!(
+            "INSERT INTO task_numbers (number, id) VALUES (12, '{}'), (31, '{}'), (40, '{}')",
+            lunch.id, search.id, colours.id
+        );
+        state.db.conn().await.execute_batch(&numbers).await.unwrap();
+        cite_old_numbers(&state).await;
+        let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };
+        let by_polybius = async |book: &Book| {
+            let read = crate::logbook::read(&state, book, &span, |_| true).await;
+            read.into_iter().filter(|e| e.who == "Polybius").map(|e| e.text).collect::<Vec<_>>()
+        };
+        // One entry in each list's log, for its own tasks: each old number, and the task's ID as a link.
+        let in_team = by_polybius(&team.book()).await;
+        assert_eq!(in_team.len(), 1, "{in_team:?}");
+        assert!(in_team[0].contains(&format!("- task 31 is now [{0}](/?t={0}): The search", search.id)), "{in_team:?}");
+        assert!(!in_team[0].contains("task 12") && !in_team[0].contains("task 40"));
+        let in_workspace = by_polybius(&Book::Workspace).await;
+        assert!(in_workspace.len() == 1 && in_workspace[0].contains(&format!("- task 12 is now [{0}](/?t={0})", lunch.id)));
+        assert_eq!(by_polybius(&design.book()).await.len(), 1);
+        // Written once: a later start writes nothing again.
+        cite_old_numbers(&state).await;
+        assert_eq!((by_polybius(&team.book()).await.len(), by_polybius(&Book::Workspace).await.len()), (1, 1));
+        // The agents' tools, given an old number, say which ID replaced it, to whoever sees its list.
+        let calls = Calls::default();
+        let for_bo = crate::agent_tools::Caller { place: Some((3, None)), ..caller(&users, 1) };
+        for given in [json!(31), json!("31"), json!("#31")] {
+            let refused = call(&state, &for_bo, &calls, "task", &json!({ "action": "start", "task": given })).await.unwrap_err();
+            assert!(refused.contains(&format!("Task 31 is now [{0}](/?t={0})", search.id)), "{refused}");
+        }
+        // Bo does not see #design: its old number says nothing of it.
+        let refused = call(&state, &for_bo, &calls, "tasks", &json!({ "task": 40 })).await.unwrap_err();
+        assert!(refused.contains("never its rank") && !refused.contains(&colours.id), "{refused}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
