@@ -299,7 +299,7 @@ pub fn connect(store: Store) {
                     store.online.set(false);
                 }
             } else if let Err(e) = crate::api::get::<polybius_protocol::User>("/api/session").await
-                && e.status == 401
+                && e.ends_session()
             {
                 // The socket would not open because the session ended (expired, or signed out elsewhere).
                 store.fail(e);

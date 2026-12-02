@@ -1,7 +1,9 @@
 // What this device keeps through a reload: the bytes of files still uploading into a draft, and the pieces of a voice
 // message being recorded, in IndexedDB, for the app (Rust, `keep.rs`) to call. Each function returns a promise, and
 // none fails: a browser without IndexedDB (some private modes) simply keeps nothing. The operations run in the order
-// they are asked (a piece written, then the recording's pieces removed, never the other way round).
+// they are asked (a piece written, then the recording's pieces removed, never the other way round), one after another.
+// A blob is kept as it is; where the browser keeps no blob in IndexedDB (WebKit's private sessions), its bytes are kept
+// instead, with its type, and given back as a blob all the same.
 
 const NAME = "polybius-keep"
 const STORE = "blobs"
@@ -43,37 +45,63 @@ async function run(mode, work, fallback) {
 	}
 }
 
+// The operations, one after another in the order asked: one that waits on something else (a blob's bytes read) never
+// lets a later one pass it.
+let queue = Promise.resolve()
+function inTurn(operation) {
+	const done = queue.then(operation)
+	queue = done.catch(() => {})
+	return done
+}
+
+// Keeps `value` under `key`; resolves to whether it was kept.
+const putValue = (key, value) => run("readwrite", (store, done) => (store.put(value, key).onsuccess = () => done(true)), false)
+
+// A kept value as a blob (kept as a blob, or as its bytes and type), or null.
+const blobOf = (value) => (value instanceof Blob ? value : value && value.bytes ? new Blob([value.bytes], {type: value.type || ""}) : null)
+
 window.polybiusKeep = {
 	// Keeps a blob under `key`; resolves to whether it was kept.
 	put(key, blob) {
-		return run("readwrite", (store, done) => (store.put(blob, key).onsuccess = () => done(true)), false)
+		return inTurn(async () => {
+			if (await putValue(key, blob)) return true
+			try {
+				return await putValue(key, {type: blob.type, bytes: await blob.arrayBuffer()})
+			} catch {
+				return false
+			}
+		})
 	},
 	// The blob kept under `key`, or null.
 	get(key) {
-		return run("readonly", (store, done) => (store.get(key).onsuccess = (e) => done(e.target.result || null)), null)
+		return inTurn(() => run("readonly", (store, done) => (store.get(key).onsuccess = (e) => done(blobOf(e.target.result))), null))
 	},
 	// The blobs kept under keys starting with `prefix`, in the order of their keys.
 	list(prefix) {
-		return run("readonly", (store, done) => (store.getAll(under(prefix)).onsuccess = (e) => done(e.target.result)), [])
+		return inTurn(() =>
+			run("readonly", (store, done) => (store.getAll(under(prefix)).onsuccess = (e) => done(e.target.result.map(blobOf).filter(Boolean))), [])
+		)
 	},
 	// Forgets the blob under `key`.
 	remove(key) {
-		return run("readwrite", (store) => store.delete(key), undefined)
+		return inTurn(() => run("readwrite", (store) => store.delete(key), undefined))
 	},
 	// Forgets every blob under a key starting with `prefix`, but those under the keys in `keep`.
 	clean(prefix, keep) {
 		const kept = new Set(keep || [])
-		return run(
-			"readwrite",
-			(store) => {
-				store.openKeyCursor(under(prefix)).onsuccess = (e) => {
-					const cursor = e.target.result
-					if (!cursor) return
-					if (!kept.has(cursor.key)) store.delete(cursor.primaryKey)
-					cursor.continue()
-				}
-			},
-			undefined
+		return inTurn(() =>
+			run(
+				"readwrite",
+				(store) => {
+					store.openKeyCursor(under(prefix)).onsuccess = (e) => {
+						const cursor = e.target.result
+						if (!cursor) return
+						if (!kept.has(cursor.key)) store.delete(cursor.primaryKey)
+						cursor.continue()
+					}
+				},
+				undefined
+			)
 		)
 	},
 }
