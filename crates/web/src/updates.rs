@@ -239,7 +239,7 @@ pub fn updates_card(store: Store) -> View {
                             break;
                         }
                     }
-                    Err(e) if e.status == 401 || e.status == 403 => {
+                    Err(e) if e.ends_session() || e.status == 403 => {
                         store.fail(e);
                         break;
                     }

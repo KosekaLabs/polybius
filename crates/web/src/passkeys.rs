@@ -41,12 +41,12 @@ fn browser_problem(error: &JsValue) -> ApiError {
         _ => tr("The passkey did not work here. Try again, or with another device."),
     };
     // (Status 0: the browser's, not the server's.)
-    ApiError { status: 0, message: message.into() }
+    ApiError::new(0, message)
 }
 
 async fn ceremony(name: &str, options: &str) -> ApiResult<String> {
     if !supported() {
-        return Err(ApiError { status: 0, message: tr("Passkeys need Polybius opened at its HTTPS address, in a recent browser.").into() });
+        return Err(ApiError::new(0, tr("Passkeys need Polybius opened at its HTTPS address, in a recent browser.")));
     }
     let promise = call(name, &[JsValue::from_str(options)]).ok_or_else(|| browser_problem(&JsValue::NULL))?;
     let answer = JsFuture::from(js_sys::Promise::from(promise)).await.map_err(|e| browser_problem(&e))?;
