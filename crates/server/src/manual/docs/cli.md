@@ -293,15 +293,15 @@ Checks Polybius's source for an update, and says what runs, what is out (the com
 
 ### `polybius update apply`
 
-Installs the update now, rather than at the next check (from releases, downloads the release and checks its signature; in developer mode, builds it on the server), then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back.
+Gets the update (from releases, downloads the release and checks its signature; in developer mode, builds it on the server), then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back. Polybius never installs an update by itself: this, or an agent's `update` tool, is how one starts.
 
 ### `polybius update source releases [--follow NAME] [--repository URL|default]`
 
-Polybius installs its releases (the default for a new installation), each by itself once a check finds it: the newest release of the version followed (`v1`, the default: the version it runs; or one tag, `v1-alameda.0`), signed, downloaded for this machine; nothing is built on the server. `--repository`: another repository's releases on GitHub (`default`: the project's own).
+Polybius updates from its releases (the default for a new installation): the newest release of the version followed (`v1`, the default: the version it runs; or one tag, `v1-alameda.0`), signed, downloaded for this machine; nothing is built on the server. `--repository`: another repository's releases on GitHub (`default`: the project's own).
 
 ### `polybius update source local PATH|URL [BRANCH]`
 
-Developer mode: Polybius builds `BRANCH` (or a tag; without one, the version it runs) of a git repository, a folder on the server or an address (https, ssh), on the server, and installs each new commit of it by itself.
+Developer mode: Polybius builds `BRANCH` (or a tag; without one, the version it runs) of a git repository, a folder on the server or an address (https, ssh), on the server: each new commit of it is an update.
 
 ### `polybius update follow NAME|default`
 
