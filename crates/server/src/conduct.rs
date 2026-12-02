@@ -12,8 +12,11 @@
 //!
 //! A file from before the default was followed that begins with a version Polybius shipped (`BEFORE`, `DEFAULT`) is
 //! split once, at the next start (`adopt`): that version becomes the default followed, as it is now, and what follows
-//! it the file's own part (see `shipped_own` for how a version a workspace amended is still known, and look-alikes are
-//! not). Any other is left as it is, its whole text the workspace's own.
+//! it the file's own part (see `split` for how a version a workspace amended is still known, and look-alikes are not).
+//! A line of such a version that mostly matches a rule of today's default (`ALIKE`) is taken as that rule, in the
+//! default's words: what its own words added is not kept in the file, but the file before stays in the instructions'
+//! history, and the workspace's log names each line so taken, for its heads to check. Any other file is left as it
+//! is, its whole text the workspace's own.
 //!
 //! Polybius once gave every agent an "agents' conduct" first, a text the heads set apart from `AGENTS.md` (Polybius's
 //! default, their own, or none), kept in each workspace's settings (`agent_conduct`: `edited`, `off`, or none for the
@@ -46,41 +49,58 @@ const BEFORE: [&str; 9] = [
     include_str!("conduct/shipped/09.md"),
 ];
 
+/// A file that follows no default, split after the version of the default Polybius shipped it begins with (see
+/// `split`): what follows that version, its own part; and the lines of the version, as the workspace amended it, that
+/// were taken as a rule of today's default though their words were not that rule's (none for a version as shipped).
+#[derive(Debug, PartialEq, Eq)]
+struct Split<'a> {
+    own: &'a str,
+    taken: Vec<&'a str>,
+}
+
 /// The own part of `text`, a file that follows no default, when it begins with a version of the default Polybius
-/// shipped: what follows that version. None when it begins with none (a file of the workspace's own, or a look-alike:
-/// it stays as it is).
+/// shipped (see `split`).
+fn shipped_own(text: &str) -> Option<&str> {
+    split(text).map(|split| split.own)
+}
+
+/// `text`, a file that follows no default, split after the version of the default Polybius shipped it begins with:
+/// what follows that version (its own part), and the lines of that version taken as rules of today's default. None
+/// when it begins with none (a file of the workspace's own, or a look-alike: it stays as it is).
 ///
 /// The version as it was shipped, else as a workspace amended it before the default could be followed (a copy whose
 /// rules its heads brought up to date by hand, from later versions): amended only in its rules, every line it adds a
 /// rule (`- **Title.** …`, or a numbered step) that the default of now holds under that title, in nearly its words
-/// (`ALIKE`), every rule it drops changed so (a line under its title nearer the rule of now than the one dropped), no
-/// heading added or dropped, its other lines as shipped. The default of now then holds every amendment, so following
-/// it loses nothing the workspace wrote; anything else (a rule of its own, a rule of the default in other words, a
-/// section, other lines) makes it no version, and the file stays whole its own. An amended version
-/// ends before a heading (the first one at which the text before is that version), or at the end; one as shipped, at
-/// its end.
-fn shipped_own(text: &str) -> Option<&str> {
+/// (`ALIKE`: two thirds of their words shared), every rule it drops changed so (a line under its title nearer the rule
+/// of now than the one dropped), no heading added or dropped, its other lines as shipped. Each line so added is taken
+/// as the rule of now under its title, in the default's words: a few words of the workspace's own in it (a name, a
+/// date, a clause) are not kept in the file, and are named in `taken` (the workspace's log says them, see `adopt`).
+/// Anything else (a rule of its own, a rule of the default in words mostly its own, a section, other lines) makes it
+/// no version, and the file stays whole its own. An amended version ends before a heading (the first one at which the
+/// text before is that version), or at the end; one as shipped, at its end.
+fn split(text: &str) -> Option<Split<'_>> {
     let versions = || std::iter::once(DEFAULT).chain(BEFORE.iter().rev().copied());
     for version in versions() {
         if let Some(rest) = text.strip_prefix(version.trim_end())
             && (rest.is_empty() || rest.starts_with(['\n', '\r']))
         {
-            return Some(rest.trim_start_matches(['\n', '\r']));
+            return Some(Split { own: rest.trim_start_matches(['\n', '\r']), taken: Vec::new() });
         }
     }
     let rules: Vec<(&str, &str)> = DEFAULT.lines().filter_map(|line| Some((title(line)?, line))).collect();
     let ends = text.match_indices('\n').map(|(at, _)| at + 1).filter(|&at| text[at..].starts_with('#')).chain([text.len()]);
     for end in ends {
-        if versions().any(|version| amended(&text[..end], version, &rules)) {
-            return Some(text[end..].trim_start_matches(['\n', '\r']));
+        if let Some(taken) = versions().find_map(|version| amended(&text[..end], version, &rules)) {
+            return Some(Split { own: text[end..].trim_start_matches(['\n', '\r']), taken });
         }
     }
     None
 }
 
-/// Whether `head` is `version` amended only in its rules, toward the default of now (`rules`: its rules, by title; see
-/// `shipped_own`). Blank lines and spaces at the ends of lines do not count.
-fn amended(head: &str, version: &str, rules: &[(&str, &str)]) -> bool {
+/// If `head` is `version` amended only in its rules, toward the default of now (`rules`: its rules, by title; see
+/// `split`), the lines it added that are not word for word the rule of now they are taken as. Blank lines and spaces at
+/// the ends of lines do not count.
+fn amended<'a>(head: &'a str, version: &str, rules: &[(&str, &str)]) -> Option<Vec<&'a str>> {
     fn lines(text: &str) -> Vec<&str> {
         text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect()
     }
@@ -91,7 +111,7 @@ fn amended(head: &str, version: &str, rules: &[(&str, &str)]) -> bool {
     }
     let (shipped, now) = (lines(version), lines(head));
     if shipped.first() != now.first() {
-        return false;
+        return None;
     }
     let stays = crate::instructions::matched(&shipped, &now);
     let mut kept = vec![false; now.len()];
@@ -99,18 +119,21 @@ fn amended(head: &str, version: &str, rules: &[(&str, &str)]) -> bool {
         kept[at] = true;
     }
     // Every line added is a rule of now, in nearly its words…
-    let added: Option<Vec<(&str, usize)>> = now
+    let added: Option<Vec<(&str, &str, usize)>> = now
         .iter()
         .zip(&kept)
         .filter(|&(_, &kept)| !kept)
-        .map(|(line, _)| to_now(line, rules).filter(|&(_, alike)| alike >= ALIKE))
+        .map(|(line, _)| to_now(line, rules).filter(|&(_, alike)| alike >= ALIKE).map(|(title, alike)| (*line, title, alike)))
         .collect();
-    let Some(added) = added else { return false };
+    let added = added?;
     // …and every line dropped a rule one of those brings nearer the rule of now (a rule brought up to date; never one
     // put in other words, or dropped).
-    shipped.iter().zip(&stays).filter(|(_, stays)| stays.is_none()).all(|(line, _)| {
-        to_now(line, rules).is_some_and(|(title, was)| added.iter().any(|&(changed, alike)| changed == title && alike > was))
-    })
+    let changed = shipped.iter().zip(&stays).filter(|(_, stays)| stays.is_none()).all(|(line, _)| {
+        to_now(line, rules).is_some_and(|(title, was)| added.iter().any(|&(_, changed, alike)| changed == title && alike > was))
+    });
+    // (Those not word for word the rule of now: the workspace's own words in them are not kept.)
+    let verbatim = |line: &str| rules.iter().any(|(_, rule)| rule.trim_end() == line);
+    changed.then(|| added.iter().map(|&(line, _, _)| line).filter(|line| !verbatim(line)).collect())
 }
 
 /// How alike a rule added to a version must be to the rule of now under its title (see `alike`) to count as that rule:
@@ -303,32 +326,57 @@ async fn into_instructions(install: &crate::workspaces::Installation) {
     if all {
         for key in [MODE, TEXT] {
             if let Err(e) = crate::db::set_setting(&install.accounts, key, None).await {
-                tracing::error!("The installation's agents' conduct could not be forgotten (the next start tries again): {e:?}");
+                tracing::error!("The installation's agents' conduct could not be forgotten (the next start tries again): {e}");
             }
         }
     }
 }
 
 /// Once per workspace (at the first start that has it, so never a file its heads turned off since): a file that follows
-/// no default but begins with a version of the default Polybius shipped (see `shipped_own`) follows the default from
-/// now on, as it is now, what came after that version its own part. Any other is left as it is. The version before
-/// stays in the instructions' history.
-async fn adopt(db: &Db, layout: &Layout) -> ApiResult<()> {
+/// no default but begins with a version of the default Polybius shipped (see `split`) follows the default from now on,
+/// as it is now, what came after that version its own part. Any other is left as it is. The version before stays in the
+/// instructions' history, and the workspace's log says the split (`settings`), with each line of the version taken as
+/// a rule of today's default, so its heads can check that nothing of theirs was lost.
+async fn adopt(state: &AppState) -> ApiResult<()> {
+    let (db, layout) = (&state.db, &state.layout);
     if crate::db::setting(db, ADOPTED).await?.is_some() {
         return Ok(());
     }
     let now = read(layout, "to see whether they begin with the default")?;
     if let Some(now) = now.as_deref()
         && parts(now).default.is_none()
-        && let Some(own) = shipped_own(now)
+        && let Some(split) = split(now)
     {
-        rewrite(layout, Some(now), &compose(own), "The workspace's instructions could not follow the default")?;
+        rewrite(layout, Some(now), &compose(split.own), "The workspace's instructions could not follow the default")?;
         tracing::info!(
             "The workspace's {} began with Polybius's default: it follows the default now, the rest its own part",
             crate::work::INSTRUCTIONS
         );
+        let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, "Polybius", split_said(&split.taken));
+        crate::logbook::write_workspace(state, entry).await;
     }
     crate::db::set_setting(db, ADOPTED, Some("1")).await
+}
+
+/// What the workspace's log says of its file split after a version of the default (see `adopt`), `taken` the lines of
+/// it taken as rules of today's default.
+fn split_said(taken: &[&str]) -> String {
+    let file = crate::work::INSTRUCTIONS;
+    let mut said = format!(
+        "The workspace's {file} began with a version of Polybius's default rules: it follows the default now, as it is \
+         today, and what came after that version is the workspace's own part. The file before is kept in the \
+         instructions' history."
+    );
+    if !taken.is_empty() {
+        said.push_str(
+            " Each of these lines of it mostly matched a rule of today's default, and was taken as that rule, in the \
+             default's words (what its own words added is in the file before):\n",
+        );
+        for line in taken {
+            said.push_str(&format!("\n{line}"));
+        }
+    }
+    said
 }
 
 /// A workspace's `AGENTS.md` that follows the default gets the default as it is now (an update brought a new version),
@@ -366,7 +414,7 @@ pub async fn settle(install: &crate::workspaces::Installation) {
 
 /// Settles one workspace's file (see `settle`): adopted as the default, once, then the default's version of now.
 async fn settle_one(state: &AppState) -> ApiResult<()> {
-    adopt(&state.db, &state.layout).await?;
+    adopt(state).await?;
     follow(&state.layout)?;
     Ok(())
 }
@@ -599,6 +647,20 @@ mod tests {
         assert_ne!(amended.trim(), BEFORE[3].trim());
         assert_eq!(shipped_own(&format!("{amended}\n{own}")), Some(own));
         assert_eq!(shipped_own(&amended), Some(""));
+        // Each line it added, with words of the workspace's own, is taken as the rule of now: they are named. (A
+        // version as shipped has none.)
+        let taken = split(&amended).unwrap().taken;
+        assert_eq!(taken.len(), 5, "{taken:?}");
+        assert!(taken.iter().all(|line| amended.lines().any(|l| l == *line) && !DEFAULT.lines().any(|l| l == *line)));
+        assert!(taken.iter().any(|line| line.ends_with("Ask Ada when in doubt.")));
+        assert_eq!(split(BEFORE[3]).unwrap().taken, Vec::<&str>::new());
+        // A rule added word for word as the default of now has it is not named: nothing of the workspace's is lost.
+        let verbatim = BEFORE[3].replacen(
+            "- **Speak to people, not about them.**",
+            &format!("{}\n- **Speak to people, not about them.**", rule_now("Never name a message by its number.")),
+            1,
+        );
+        assert_eq!(split(&verbatim).map(|split| split.taken), Some(Vec::new()));
         // Look-alikes stay whole the workspace's own: a rule of its own among the default's…
         let novel = amended.replacen("- **No time estimates.**", "- **Sing your answers.** Always.\n- **No time estimates.**", 1);
         assert_eq!(shipped_own(&format!("{novel}\n{own}")), None);
@@ -651,6 +713,16 @@ mod tests {
         assert_eq!(read().as_deref(), Some(compose(own).as_str()));
         let history = std::fs::read_dir(state.layout.instructions_history()).map_or(0, Iterator::count);
         assert_eq!(history, 1, "the file before is kept");
+        // The workspace's log says it, with each line taken as a rule of today's default.
+        let kinds = [crate::logbook::kind::SETTINGS.to_owned()];
+        let span = crate::logbook::Span { from: 0, to: i64::MAX, kinds: &kinds, last: 10 };
+        let logged = crate::logbook::read(&state, &crate::logbook::Book::Workspace, &span, |_| true).await;
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].who, "Polybius");
+        assert!(logged[0].text.contains("is kept in the instructions' history"), "{}", logged[0].text);
+        for line in split(&before).unwrap().taken {
+            assert!(logged[0].text.contains(line), "{line}");
+        }
         // Once: turned off since (the own part alone, though it began with a version), it stays so.
         let off = format!("{}\n\n{own}", DEFAULT.trim_end());
         std::fs::write(state.layout.instructions(), &off).unwrap();
