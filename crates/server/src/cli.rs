@@ -1742,6 +1742,12 @@ mod tests {
         assert!(recover(&layout, &words(&["--as-is"])).err().unwrap().to_string().starts_with("Stop the server first"));
         assert!(crate::rollback::journaled(&folder));
         drop(lock);
+        // (A program another test starts at that moment holds a copy of the lock's file until it runs, which keeps the
+        // lock: the test waits for it to let go, as a server that stops would.)
+        let free = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::lock_workspace(&layout).is_err() && std::time::Instant::now() < free {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         recover(&layout, &words(&["--as-is"])).unwrap();
         assert!(!crate::rollback::journaled(&folder));
         // Nothing left to do: said, and the copies a rollback stopped as it copied left removed.
