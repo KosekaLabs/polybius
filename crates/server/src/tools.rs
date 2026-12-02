@@ -34,7 +34,7 @@ pub const FOLDER: &str = "tools";
 /// The link in a tool's folder to the version in use.
 pub const CURRENT: &str = "current";
 /// What a version's folder holds once it is whole: what was installed, from where, checked how.
-const MARKER: &str = ".polybius-tool.json";
+pub(crate) const MARKER: &str = ".polybius-tool.json";
 /// Playwright's version: pinned in the source, so an update of Polybius moves it (its browsers go with it).
 pub const PLAYWRIGHT: &str = "1.65.1";
 /// The browsers Playwright installs: the agents' (Chromium's headless shell), and those the tests run in.
