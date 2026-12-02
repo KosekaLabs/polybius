@@ -86,6 +86,25 @@ window.polybiusKeep = {
 	remove(key) {
 		return inTurn(() => run("readwrite", (store) => store.delete(key), undefined))
 	},
+	// Moves every blob under a key starting with `from` to the same key starting with `to` instead (what was kept before
+	// the keys named the workspace takes the key it has now).
+	move(from, to) {
+		return inTurn(() =>
+			run(
+				"readwrite",
+				(store) => {
+					store.openCursor(under(from)).onsuccess = (e) => {
+						const cursor = e.target.result
+						if (!cursor) return
+						store.put(cursor.value, to + cursor.key.slice(from.length))
+						store.delete(cursor.primaryKey)
+						cursor.continue()
+					}
+				},
+				undefined
+			)
+		)
+	},
 	// Forgets every blob under a key starting with `prefix`, but those under the keys in `keep`.
 	clean(prefix, keep) {
 		const kept = new Set(keep || [])

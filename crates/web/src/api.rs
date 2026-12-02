@@ -158,10 +158,11 @@ pub fn start_workspace() {
         .and_then(|search| web_sys::UrlSearchParams::new_with_str(&search).ok())
         .and_then(|params| params.get("w"))
         .filter(|slug| valid_slug(slug));
-    let remembered = || {
-        window.local_storage().ok().flatten().and_then(|s| s.get_item(LAST_WORKSPACE).ok().flatten()).filter(|s| valid_slug(s))
-    };
-    if let Some(slug) = named.or_else(remembered) {
+    let remembered =
+        window.local_storage().ok().flatten().and_then(|s| s.get_item(LAST_WORKSPACE).ok().flatten()).filter(|s| valid_slug(s));
+    // (What this device kept before the workspace was in its keys goes to the one it showed last.)
+    crate::keep::note_old_owner(remembered.as_deref());
+    if let Some(slug) = named.or(remembered) {
         WORKSPACE.with(|w| *w.borrow_mut() = Some(slug));
     }
 }
