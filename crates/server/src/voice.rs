@@ -308,7 +308,7 @@ mod tests {
         let file = std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap());
         let cut = tokio::time::timeout(std::time::Duration::from_millis(500), async {
             let held = crate::transcribe::hold(&state, crate::transcribe::deadline()).await?;
-            crate::transcribe::heard_of_part(held, &file, "slow.mp3", 0.0, Some(60.0), &[], Default::default()).await
+            crate::transcribe::heard_of_part(held, &file, "slow.mp3", 0.0, Some(60.0), &[], false, Default::default()).await
         })
         .await;
         assert!(cut.is_err());
