@@ -355,7 +355,9 @@ pub fn correct(corrections: &[Correction], words: &mut Vec<Word>) {
 /// The part of the open recording (or video) `file`, called `name`, from `from` seconds to `to` (its end if none), heard
 /// by the model `held` with the admins' `hints` (the worker reads the very file, handed over to it: see
 /// `worker::pass`), without the corrections (see `correct`): with how long the model took (see `worker::Held::ask`).
-/// What the worker says of the part before its answer is kept in `told`, as it comes (see `Progress`).
+/// Decoded from the recording's start, never sought in, if `from_start` (it is known not to be). What the worker says
+/// of the part before its answer is kept in `told`, as it comes (see `Progress`).
+#[allow(clippy::too_many_arguments)]
 pub async fn heard_of_part(
     held: worker::Held,
     file: &std::sync::Arc<std::fs::File>,
@@ -363,6 +365,7 @@ pub async fn heard_of_part(
     from: f64,
     to: Option<f64>,
     hints: &[String],
+    from_start: bool,
     told: worker::Told,
 ) -> Result<Part, String> {
     let ask = worker::Ask {
@@ -372,6 +375,7 @@ pub async fn heard_of_part(
         hints: hints.to_vec(),
         file: Some(file.clone()),
         passed: None,
+        from_start,
     };
     held.ask(&ask, &told).await.and_then(|heard| heard)
 }
@@ -565,15 +569,17 @@ fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<(Vec<f32>, Reached)
         let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
         Ok(Box::new(file) as Box<dyn symphonia::core::io::MediaSource>)
     };
-    decode_opened(open, from, to, &mut || ())
+    decode_opened(open, from, to, false, &mut || ())
 }
 
-/// The same, of a recording open (handed to the worker: see `worker::pass`), read from its start each time;
-/// `falling_back` told as soon as the seek failed, before the recording is decoded from its start.
+/// The same, of a recording open (handed to the worker: see `worker::pass`), read from its start each time, never
+/// sought in if `from_start` (it cannot be); `falling_back` told as soon as it is to be decoded from its start, before
+/// it is.
 fn decode_file(
     file: &std::fs::File,
     from: f64,
     to: Option<f64>,
+    from_start: bool,
     falling_back: &mut dyn FnMut(),
 ) -> Result<(Vec<f32>, Reached), String> {
     use std::io::{Seek, SeekFrom};
@@ -582,16 +588,18 @@ fn decode_file(
         file.seek(SeekFrom::Start(0)).map_err(|e| format!("Could not read the recording: {e}"))?;
         Ok(Box::new(file) as Box<dyn symphonia::core::io::MediaSource>)
     };
-    decode_opened(open, from, to, falling_back)
+    decode_opened(open, from, to, from_start, falling_back)
 }
 
 /// The same, of the recording `open` opens, at its start (once, or twice when the seek fails); with how the part was
 /// reached: near the start, decoded from it; sought; or decoded from the start, the seek having failed (the recording
-/// cannot be sought in, there at least), `falling_back` told so before it is decoded from its start.
+/// cannot be sought in, there at least) or never tried (`from_start`: it is known not to be), `falling_back` told so
+/// before it is decoded from its start.
 fn decode_opened(
     open: impl Fn() -> Result<Box<dyn symphonia::core::io::MediaSource>, String>,
     from: f64,
     to: Option<f64>,
+    from_start: bool,
     falling_back: &mut dyn FnMut(),
 ) -> Result<(Vec<f32>, Reached), String> {
     // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
@@ -599,14 +607,19 @@ fn decode_opened(
     let start = (from - margin).max(0.0);
     let end = to.map(|to| to + margin);
     let tried = if start > SEEK_PAST { Reached::Sought } else { Reached::Near };
-    let (decoded, reached) = match decode_part(open()?, start, end, true) {
-        // (One that cannot be sought in, or not to before the part, or that fails once sought in: decoded from its
-        // start, as any short one is.)
-        Err(_) if start > SEEK_PAST => {
-            falling_back();
-            (decode_part(open()?, start, end, false), Reached::FellBack)
+    let mut from_its_start = || {
+        falling_back();
+        Ok::<_, String>((decode_part(open()?, start, end, false), Reached::FellBack))
+    };
+    let (decoded, reached) = if from_start && start > SEEK_PAST {
+        from_its_start()?
+    } else {
+        match decode_part(open()?, start, end, true) {
+            // (One that cannot be sought in, or not to before the part, or that fails once sought in: decoded from its
+            // start, as any short one is.)
+            Err(_) if start > SEEK_PAST => from_its_start()?,
+            decoded => (decoded, tried),
         }
-        decoded => (decoded, tried),
     };
     let (wider, rate) = decoded.map_err(|e| format!("Could not decode the recording: {e}"))?;
     let target = redux::RATE as u32;
@@ -1225,19 +1238,22 @@ mod tests {
         let file = || Ok(Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn MediaSource>);
         let unsized_ = || Ok(Box::new(Unsized(std::io::Cursor::new(bytes.clone()))) as Box<dyn MediaSource>);
         let mut told = 0;
-        let (sought, reached) = decode_opened(file, 20.0, Some(21.0), &mut || told += 1).unwrap();
+        let (sought, reached) = decode_opened(file, 20.0, Some(21.0), false, &mut || told += 1).unwrap();
         assert_eq!((sought.len(), reached, told), (16_000, Reached::Sought, 0));
         // (Told it falls back before it decodes from the start.)
-        let (decoded, reached) = decode_opened(unsized_, 20.0, Some(21.0), &mut || told += 1).unwrap();
+        let (decoded, reached) = decode_opened(unsized_, 20.0, Some(21.0), false, &mut || told += 1).unwrap();
         assert_eq!((decoded.len(), reached, told), (16_000, Reached::FellBack, 1));
         // The same sound either way, within what the decoder started again a moment before may change.
         let energy = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
         let sound = energy(&decoded, &vec![0.0; decoded.len()]);
         assert!(sound > 0.0 && energy(&sought, &decoded) < sound * 1e-3, "{} against {sound}", energy(&sought, &decoded));
         // Near the start, nothing is sought, in either.
-        assert_eq!(decode_opened(file, 5.0, Some(6.0), &mut || told += 1).unwrap().1, Reached::Near);
-        assert_eq!(decode_opened(unsized_, 5.0, Some(6.0), &mut || told += 1).unwrap().1, Reached::Near);
+        assert_eq!(decode_opened(file, 5.0, Some(6.0), true, &mut || told += 1).unwrap().1, Reached::Near);
+        assert_eq!(decode_opened(unsized_, 5.0, Some(6.0), true, &mut || told += 1).unwrap().1, Reached::Near);
         assert_eq!(told, 1);
+        // Known not to be sought in, far into it: decoded from its start, never sought, and told so first.
+        let (from_start, reached) = decode_opened(file, 20.0, Some(21.0), true, &mut || told += 1).unwrap();
+        assert_eq!((from_start.len(), reached, told), (16_000, Reached::FellBack, 2));
     }
 
     #[test]

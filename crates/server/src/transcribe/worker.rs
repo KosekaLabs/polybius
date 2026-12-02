@@ -166,6 +166,10 @@ pub struct Ask {
     /// checks: the file it reads is the one this line asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<u64>,
+    /// Whether to decode it from its start, never seeking in it: it is known not to be sought in (see
+    /// `super::decode_opened`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_start: bool,
 }
 
 /// What the worker answers: first that the model is loaded (`ready`), then what each recording says (its words with
@@ -715,7 +719,8 @@ fn heard(
     let decoding = std::time::Instant::now();
     let (mut audio, reached) = match file {
         Some(file) => {
-            super::decode_file(file, ask.from, ask.to, &mut || tell(Progress { reached: Reached::FellBack, decoding: None }))?
+            let falling_back = &mut || tell(Progress { reached: Reached::FellBack, decoding: None });
+            super::decode_file(file, ask.from, ask.to, ask.from_start, falling_back)?
         }
         None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
     };
