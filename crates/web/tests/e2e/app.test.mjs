@@ -1987,40 +1987,170 @@ async function steps(page) {
 		await page.until(heading("Settings"), "the settings in English again", 30_000)
 	})
 
-	await test(page, "a session that ends shows the sign-in at once, and the session cookie is the server's port's", async () => {
-		// Browsers send a host's cookies to every port: named after the port its address shows, the session cookie of a
-		// server beside this one on the host (a test server beside the live one) is another.
-		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
-		const found = cookies.find((c) => c.name.startsWith("polybius_session"))
-		const {name, value, domain, path, expires, httpOnly, secure, sameSite} = found || {}
-		const session = {name, value, domain, path, expires, httpOnly, secure, ...(sameSite ? {sameSite} : {})}
-		const port = new URL(site).port
-		assert.equal(found?.name, port === "3500" ? "polybius_session" : `polybius_session_${port}`, "the session cookie's name")
-		// The session ends under the open app (as when another server on the host took its cookie): the next action meets
-		// it, here a language chosen in the settings, and the sign-in shows at once, never an action failing without a word.
-		// (The menu open and the language in sight first, then the session ended and the language chosen at once.)
-		await page.until(
-			`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
-				if (!pill) return null; pill.setAttribute("data-e2e", "language"); return true })()`,
-			"the Language menu"
-		)
-		await page.click('[data-e2e="language"]')
-		await mark("[role=option]", "Français", "french")
-		const french = await page.still('[data-e2e="french"]')
-		await page.send("Network.setCookie", {...session, value: "no-one-s"})
-		// (The page was just loaded again, for the language set back: what it still asks the server as it starts may meet
-		// the ended session before the click does, and the sign-in shows first. Either way it shows, the language kept.)
-		if (!(await page.eval(heading("Sign in to Polybius")))) {
-			for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
-				await page.send("Input.dispatchMouseEvent", {type, x: french.x, y: french.y, button: "left", clickCount: 1})
+	// The page's `fetch` answered "no one is signed in" (401) for the calls a rule names ({method, path}: a regular
+	// expression of the address's path, in a workspace or not), as when the session ends under the open app (signed out
+	// elsewhere, expired, or its cookie taken by another server on the host): each step ends it on the one call it
+	// chooses, and nothing else meets it. A rule that `hold`s keeps its answer until the step lets it go (a call that
+	// comes back late). The calls refused are told in `refused`.
+	const refusing = (rules) =>
+		page.eval(`(() => {
+			const fake = (window.e2eFake ??= {open: window.fetch, rules: [], held: [], refused: []})
+			fake.rules = ${JSON.stringify(rules)}
+			window.fetch = function (input, init) {
+				const request = input instanceof Request ? input : null
+				const path = new URL(request ? request.url : String(input), location.href).pathname
+				const method = (init?.method || request?.method || "GET").toUpperCase()
+				const rule = fake.rules.find((r) => r.method === method && new RegExp(r.path).test(path))
+				if (!rule) return fake.open.call(window, input, init)
+				fake.refused.push(method + " " + path)
+				const refusal = () => new Response(JSON.stringify({error: "No one is signed in."}), {status: 401, headers: {"content-type": "application/json"}})
+				return rule.hold ? new Promise((done) => fake.held.push(() => done(refusal()))) : Promise.resolve(refusal())
 			}
+			return true
+		})()`)
+	const apiPath = (rest) => `^/api/(w/[^/]+/)?${rest}$`
+	const signInShows = heading("Sign in to Polybius")
+	const appAgain = `document.readyState === "complete" && !!document.querySelector("aside, nav") && !(${signInShows})`
+	// The sign-in shown, the person signs in again: on this page with their passkey where the browser has one to give
+	// (Chromium's made-up authenticator), else by loading the page again with their session (the step's stand-in: the
+	// session never really ended).
+	const signInAgain = async () => {
+		await page.until(signInShows, "the sign-in", 10_000)
+		// (The calls of the view the sign-in took away, sent as it went, meet the ended session too; then nothing is refused.)
+		await sleep(500)
+		await page.eval(`window.e2eFake ? ((window.e2eFake.rules = []), true) : true`)
+		if (ENGINE === "chromium") await page.click('button[type="submit"]')
+		else await page.eval(`location.reload()`).catch(() => {})
+		await page.until(appAgain, "the app, signed in again", LOAD_MS)
+	}
+	const unfaked = () => page.eval(`(() => { const fake = window.e2eFake; if (fake) { window.fetch = fake.open; delete window.e2eFake } return true })()`)
+	// The conversation of the test's channel, in sight.
+	const inChannel = async (name) => {
+		if (!(await page.eval(`!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0`))) {
+			await mark("a, button, [role=button], li", channel, name)
+			await page.click(`[data-e2e="${name}"]`)
 		}
-		await page.until(heading("Sign in to Polybius"), "the sign-in", 10_000)
-		// Its own session back (the step's stand-in for signing in again), the app opens again, still in English.
-		await page.send("Network.setCookie", session)
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation's message box")
+	}
+
+	await test(page, "the session cookie is the server's port's, and a session that ends shows the sign-in at once", async () => {
+		// Browsers send a host's cookies to every port: named after the port its address shows, the session cookie of a
+		// server beside this one on the host (a test server beside the live one) is another. (No port shown, or the
+		// default one: the name it always had, so the sessions open keep.)
+		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
+		const port = new URL(site).port
+		const named = cookies.filter((c) => c.name.startsWith("polybius_session")).map((c) => c.name)
+		assert.deepEqual(named, [port === "" || port === "3500" ? "polybius_session" : `polybius_session_${port}`], "the session cookie's name")
+		// The session ends under the open app, met by a call whose code says nothing of a failure (where the person
+		// stands in their places, asked again as the page comes back in front): the sign-in shows at once all the same.
+		await page.until(appAgain, "the app")
+		await refusing([{method: "GET", path: apiPath("reads")}])
+		// (Asked at most every two seconds: the page comes back in front until it is.)
+		for (let tries = 0; tries < 20 && !(await page.eval(signInShows)); tries++) {
+			await page.eval(`document.dispatchEvent(new Event("visibilitychange"))`)
+			await sleep(500)
+		}
+		await page.until(signInShows, "the sign-in", 10_000)
+		assert.ok((await page.eval(`window.e2eFake.refused`)).every((r) => /reads$/.test(r)), "only the chosen call was refused")
 		await page.eval(`location.reload()`).catch(() => {})
-		await page.until(`document.readyState === "complete" && !!document.querySelector("aside, nav")`, "the app, signed in again", LOAD_MS)
-		assert.ok(!(await page.eval(heading("Paramètres"))), "the language changed though the session had ended")
+		await page.until(appAgain, "the app, signed in again", LOAD_MS)
+	})
+
+	await test(page, "a session that ends while the live connection is down shows the sign-in", async () => {
+		// The live connection, cut, cannot open again; the server says then that the session ended: the sign-in shows.
+		// (The page's sockets, kept to close; the live one refused while `e2eRefuseLive` is set.)
+		await page.send("Page.addScriptToEvaluateOnNewDocument", {
+			source: `if (sessionStorage.getItem("e2e-sockets")) {
+				const Open = window.WebSocket
+				window.e2eSockets = []
+				window.WebSocket = class extends Open {
+					constructor(url, protocols) {
+						super(window.e2eRefuseLive ? String(url).replace("/live?", "/e2e-no-live?") : url, protocols)
+						window.e2eSockets.push(this)
+					}
+				}
+			}`,
+		})
+		await page.eval(`sessionStorage.setItem("e2e-sockets", "1")`)
+		try {
+			await page.eval(`location.reload()`).catch(() => {})
+			await page.until(`${appAgain} && (window.e2eSockets || []).some((s) => s.readyState === 1 && s.url.includes("/live?"))`, "the app, its live connection open", LOAD_MS)
+			await refusing([{method: "GET", path: apiPath("session")}])
+			await page.eval(`(() => { window.e2eRefuseLive = true; for (const s of window.e2eSockets) if (s.url.includes("/live?")) s.close(); return true })()`)
+			await page.until(signInShows, "the sign-in", 20_000)
+			assert.ok((await page.eval(`window.e2eFake.refused`)).every((r) => /session$/.test(r)), "only the chosen call was refused")
+		} finally {
+			await page.eval(`sessionStorage.removeItem("e2e-sockets")`).catch(() => {})
+		}
+		await page.eval(`location.reload()`).catch(() => {})
+		await page.until(appAgain, "the app, signed in again", LOAD_MS)
+	})
+
+	await test(page, "a file the session's end refused stays in the box, and goes once the person signs in again", async () => {
+		await inChannel("channel-upload")
+		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "an empty message box")
+		// (Chromium: a call asked before the session ended comes back refused after the person signed in again; it says
+		// nothing of the session now, which stays.)
+		const late = ENGINE === "chromium"
+		if (late) {
+			await refusing([{method: "GET", path: apiPath("reads"), hold: true}])
+			for (let tries = 0; tries < 20 && !(await page.eval(`window.e2eFake.held.length`)); tries++) {
+				await page.eval(`document.dispatchEvent(new Event("visibilitychange"))`)
+				await sleep(500)
+			}
+			assert.ok(await page.eval(`window.e2eFake.held.length`), "a call held, asked before the session ended")
+		}
+		try {
+			await refusing([{method: "POST", path: apiPath("uploads")}])
+			const {root} = await page.send("DOM.getDocument", {depth: 0})
+			const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})
+			await page.send("DOM.setFileInputFiles", {nodeId, files: [picture]})
+			await signInAgain()
+			if (late) {
+				await page.eval(`(() => { for (const go of window.e2eFake.held.splice(0)) go(); return true })()`)
+				await sleep(1500)
+				assert.ok(await page.eval(appAgain), "a call asked before the person signed in again signed them out")
+			}
+			await inChannel("channel-upload-again")
+			await page.until(`(() => { const chip = document.querySelector(".pbx-editor .pbx-chip"); return !!chip && !chip.hasAttribute("data-pending") })()`, "the picture in the box, uploaded", 30_000)
+		} finally {
+			await unfaked()
+		}
+		// It sends as any other.
+		await page.eval(`document.querySelector(".pbx-editor").focus()`)
+		await page.key("Enter", "Enter", 13)
+		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the picture sent")
+	})
+
+	await test(page, "a note's words the session's end kept from saving come back and are saved once the person signs in again", async () => {
+		const words = "Kept through the session's end."
+		const openPlan = async () => {
+			await inChannel("channel-note")
+			await page.eval(`window.dispatchEvent(new CustomEvent("polybius-open-note", {detail: ".polybius/Plan.md"}))`)
+			await page.until(`[...document.querySelectorAll(".note-body h1")].some((h) => h.textContent.trim() === "Plan")`, "the note Plan, open")
+		}
+		await openPlan()
+		await mark("button", "Edit", "edit-plan")
+		await page.click('[data-e2e="edit-plan"]')
+		await page.until(`!!document.querySelector("textarea.font-mono")`, "the note's text to edit")
+		await page.eval(`(() => { const t = document.querySelector("textarea.font-mono"); t.focus(); t.setSelectionRange(t.value.length, t.value.length) })()`)
+		try {
+			await refusing([{method: "PUT", path: apiPath("channels/\\d+/note")}])
+			await page.send("Input.insertText", {text: `\n\n${words}`})
+			await signInAgain()
+			if (!(await page.eval(`[...document.querySelectorAll(".note-body h1")].some((h) => h.textContent.trim() === "Plan")`))) await openPlan()
+			await page.until(
+				`(async () => { const note = await fetch("/api/channels/${channelId}/note?path=.polybius/Plan.md"); return note.ok && (await note.json()).content.includes(${JSON.stringify(words)}) })()`,
+				"the words saved on the server",
+				30_000
+			)
+			await page.until(`[...document.querySelectorAll(".note-body p")].some((p) => p.textContent.includes(${JSON.stringify(words)}))`, "the note shown with them")
+		} finally {
+			await unfaked()
+		}
+		await mark("button, [role=tab], [role=radio]", "Chat", "chat-after-note")
+		await page.click('[data-e2e="chat-after-note"]')
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 	})
 
 	// Last, as on a phone: a phone's screen, touch for a pointer (the message box types with Polybius's own keyboard
