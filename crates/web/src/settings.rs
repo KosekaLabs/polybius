@@ -1002,8 +1002,9 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
     // Through an API: the models its provider lists (for the provider as it was set up when asked last), offered as the
-    // model is typed; its address and its key, as they are typed.
+    // model is typed, and those its harness cannot speak with yet, shown apart; its address and its key, as typed.
     let listed = create_signal(Vec::<polybius_protocol::Choice>::new());
+    let unspoken = create_signal(Vec::<polybius_protocol::UnspokenModel>::new());
     let listed_for = create_signal(None::<String>);
     let listing_problem = create_signal(None::<String>);
     let url_text = create_signal(String::new());
@@ -1152,6 +1153,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             if through_api && setup.provider_kind.is_some() && listed_for.get_clone_untracked().as_ref() != Some(&set_up) {
                 listed_for.set(Some(set_up.clone()));
                 listed.set(Vec::new());
+                unspoken.set(Vec::new());
                 listing_problem.set(None);
                 spawn_local(async move {
                     let answer = api::get::<polybius_protocol::ProviderModels>(&path("models")).await;
@@ -1161,6 +1163,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     match answer {
                         Ok(models) => {
                             listed.set(models.models);
+                            unspoken.set(models.unspoken);
                             listing_problem.set(models.problem);
                         }
                         Err(e) => store.fail(e),
@@ -1172,11 +1175,22 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                 let offered = move || {
                     listed.get_clone().into_iter().map(|m| view! { option(value=m.id) { (m.label) } }).collect::<Vec<_>>()
                 };
-                // (Why some of its provider's models are not offered: the APIs Polybius's harness does not speak yet.)
-                let spoken = if through_api {
-                    view! { p(class="hint") { (tr("Only the models that speak OpenAI's chat completions or Anthropic's messages are offered: those that speak only OpenAI's Responses API or Google's Gemini API come with a later phase of Polybius's harness.")) } }
-                } else {
-                    view! {}
+                // (Its provider's models that are not offered, each with why: the APIs they speak, none of them one
+                // Polybius's harness speaks yet.)
+                let spoken = move || {
+                    let models = unspoken.get_clone();
+                    if !through_api || models.is_empty() {
+                        return view! {};
+                    }
+                    let each: Vec<String> = models
+                        .iter()
+                        .map(|m| trf("{model} (not yet spoken: {apis})", &[("model", &m.label), ("apis", &m.apis.join(", "))]))
+                        .collect();
+                    let said = trf(
+                        "Not offered, as Polybius's harness does not speak their APIs yet: {models}.",
+                        &[("models", &each.join(", "))],
+                    );
+                    view! { p(class="hint") { (said) } }
                 };
                 let problem = move || match listing_problem.get_clone() {
                     Some(problem) if through_api => {

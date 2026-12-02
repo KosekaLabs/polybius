@@ -17,7 +17,7 @@ use super::{
     conversation::{Block, Conversation, Message, Role},
     model::{
         Api, Endpoint,
-        tests::{fake_model, openai_events},
+        tests::{fake_model, gemini_chunks, openai_events, responses_events},
     },
     run::{Out, run},
 };
@@ -168,6 +168,79 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
     lost.session = "s-none".into();
     let events = once(lost, "x").await.events();
     assert_eq!(events, [HarnessEvent::Result { text: "No conversation found with session ID: s-none".into(), is_error: true }]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// OpenAI's Responses, end to end: a tool call run, and on the next request its output given back by the call's id,
+/// after the call and the reasoning sealed as it came; what it took counted as for any API.
+#[tokio::test]
+async fn a_responses_turn_gives_back_its_calls_output_and_its_sealed_reasoning() {
+    let folder = folder("turn-responses");
+    let answers = vec![
+        Ok(responses_events("I look.", &[("call_9", own("shell").as_str(), json!({ "command": "echo hi" }))], None)),
+        Ok(responses_events("It says hi.", &[], None)),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let mut through = config(&folder, &url, false);
+    if let Some(endpoint) = &mut through.endpoint {
+        endpoint.api = Api::Responses;
+        endpoint.thinking = Some("summarized".into());
+        endpoint.reasoning_field = None;
+    }
+    let events = once(through, "Say hi.").await.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "It says hi.".into(), is_error: false }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.cache_read == 1000 && s.output == 30)));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    let input = asked[1].1["input"].as_array().unwrap().clone();
+    assert_eq!(input.len(), 5, "{input:?}");
+    assert_eq!(input[0], json!({ "role": "user", "content": [{ "type": "input_text", "text": "Say hi." }] }));
+    let summary = json!([{ "type": "summary_text", "text": "Let me see.\n\nThen act." }]);
+    assert_eq!(input[1], json!({ "type": "reasoning", "summary": summary, "encrypted_content": "sealed==" }));
+    assert_eq!(input[2]["content"][0]["text"], "I look.");
+    assert_eq!((input[3]["type"].as_str(), input[3]["call_id"].as_str()), (Some("function_call"), Some("call_9")));
+    assert_eq!((input[4]["type"].as_str(), input[4]["call_id"].as_str()), (Some("function_call_output"), Some("call_9")));
+    assert!(input[4]["output"].as_str().unwrap().contains("hi"), "{}", input[4]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Gemini's API, end to end: a tool call run, and on the next request the call given back with its id and the seal
+/// Gemini put on it, and its result as a `functionResponse` by the call's name and id.
+#[tokio::test]
+async fn a_gemini_turn_gives_back_its_calls_seal_and_its_result() {
+    let folder = folder("turn-gemini");
+    let shell = own("shell");
+    let answers = vec![
+        Ok(gemini_chunks("I look.", &[("fc_9", shell.as_str(), json!({ "command": "echo hi" }))], "STOP")),
+        Ok(gemini_chunks("It says hi.", &[], "STOP")),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let mut through = config(&folder, &url, false);
+    if let Some(endpoint) = &mut through.endpoint {
+        endpoint.api = Api::Gemini;
+        endpoint.thinking = Some("level".into());
+        endpoint.reasoning_field = None;
+    }
+    let events = once(through, "Say hi.").await.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "It says hi.".into(), is_error: false }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.cache_read == 1000 && s.output == 30)));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].0["x-asked"], "/v1/models/kimi-k3.1-pro:streamGenerateContent?alt=sse");
+    let contents = asked[1].1["contents"].as_array().unwrap().clone();
+    assert_eq!(contents.len(), 3, "{contents:?}");
+    assert_eq!(contents[0], json!({ "role": "user", "parts": [{ "text": "Say hi." }] }));
+    assert_eq!(
+        contents[1],
+        json!({ "role": "model", "parts": [
+            { "text": "I look." },
+            { "functionCall": { "id": "fc_9", "name": shell, "args": { "command": "echo hi" } }, "thoughtSignature": "sig-gemini==" },
+        ] })
+    );
+    let answered = &contents[2]["parts"][0]["functionResponse"];
+    assert_eq!((answered["id"].as_str(), answered["name"].as_str()), (Some("fc_9"), Some(shell.as_str())));
+    assert!(answered["response"]["content"].as_str().unwrap().contains("hi"), "{answered}");
+    assert_eq!(asked[1].1["generationConfig"]["thinkingConfig"], json!({ "includeThoughts": true, "thinkingLevel": "high" }));
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -410,10 +483,10 @@ fn earlier(folder: &Path, turns: usize, asked: usize, result: usize) -> PathBuf 
         conversation.push(Message::user(format!("Request {n}: {}", "r".repeat(asked))));
         let id = format!("call_{n}");
         let input = json!({ "command": "ls" });
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.clone(), name: own("shell"), input }] });
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.clone(), name: own("shell"), input, seal: None }] });
         let text = "x".repeat(result);
         conversation.push(Message { role: Role::User, content: vec![Block::ToolResult { id, text, is_error: false, images: Vec::new() }] });
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}.") }] });
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}."), seal: None }] });
     }
     path
 }

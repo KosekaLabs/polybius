@@ -864,9 +864,9 @@ impl Agent {
             .content
             .iter()
             .filter_map(|block| match block {
-                Block::Text { text } => Some(json!({ "type": "text", "text": text })),
+                Block::Text { text, .. } => Some(json!({ "type": "text", "text": text })),
                 Block::Thinking { text, .. } => Some(json!({ "type": "thinking", "thinking": text })),
-                Block::ToolUse { id, name, input } => {
+                Block::ToolUse { id, name, input, .. } => {
                     Some(json!({ "type": "tool_use", "id": id, "name": name, "input": input }))
                 }
                 _ => None,

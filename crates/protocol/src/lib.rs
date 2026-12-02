@@ -3270,11 +3270,23 @@ pub struct Suggestion {
     pub text: String,
 }
 
-/// What `GET /api/agents/{id}/models` answers: the models an agent's own provider lists, or why it could not be asked.
+/// What `GET /api/agents/{id}/models` answers: the models an agent's own provider lists, those of them its harness
+/// cannot speak with yet (shown with why, never chosen), or why it could not be asked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModels {
     pub models: Vec<Choice>,
+    #[serde(default)]
+    pub unspoken: Vec<UnspokenModel>,
     pub problem: Option<String>,
+}
+
+/// A model a provider lists that Polybius's harness cannot speak with yet: what is stored, what people read, and the
+/// APIs it speaks (none of them the harness's), as its provider names them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnspokenModel {
+    pub id: String,
+    pub label: String,
+    pub apis: Vec<String>,
 }
 
 /// A harness an agent can work through (see `AgentSetup`): what is stored, and what people read.

@@ -43,7 +43,7 @@ pub struct Message {
 impl Message {
     /// A message of the people's, of one text.
     pub fn user(text: impl Into<String>) -> Message {
-        Message { role: Role::User, content: vec![Block::Text { text: text.into() }] }
+        Message { role: Role::User, content: vec![Block::Text { text: text.into(), seal: None }] }
     }
 
     /// Its text, its blocks of text joined.
@@ -52,7 +52,7 @@ impl Message {
             .content
             .iter()
             .filter_map(|b| match b {
-                Block::Text { text } => Some(text.as_str()),
+                Block::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -64,7 +64,7 @@ impl Message {
         self.content
             .iter()
             .filter_map(|b| match b {
-                Block::ToolUse { id, name, input } => Some((id.as_str(), name.as_str(), input)),
+                Block::ToolUse { id, name, input, .. } => Some((id.as_str(), name.as_str(), input)),
                 _ => None,
             })
             .collect()
@@ -84,13 +84,19 @@ pub struct Image {
 pub enum Block {
     Text {
         text: String,
+        /// Gemini's seal on the part it came in, when it had one (see `Seal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal: Option<Seal>,
     },
-    /// What the model thought, as its API gave it: Anthropic's with its signature (given back as it came), others'
-    /// without (an OpenAI-compatible model's `reasoning_content`).
+    /// What the model thought, as its API gave it: Anthropic's with its signature (given back as it came), OpenAI's
+    /// Responses' and Gemini's with their seal (see `Seal`), others' with neither (an OpenAI-compatible model's
+    /// `reasoning_content`).
     Thinking {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal: Option<Seal>,
     },
     /// What the model thought that its API gave back sealed (Anthropic's `redacted_thinking`).
     Redacted {
@@ -100,6 +106,9 @@ pub enum Block {
         id: String,
         name: String,
         input: Value,
+        /// Gemini's seal on the part it came in, when it had one (see `Seal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal: Option<Seal>,
     },
     ToolResult {
         id: String,
@@ -109,6 +118,22 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
     },
+}
+
+/// What an API sealed a part of the model's answer with, to be given back with it, to that API alone (another could not
+/// check it): OpenAI's Responses' reasoning (`encrypted_content`, its thoughts sealed) and Gemini's `thoughtSignature`
+/// (on the part it came in), which models that think between tool calls need back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seal {
+    pub api: super::model::Api,
+    pub data: String,
+}
+
+impl Seal {
+    /// Its data, if `api` sealed it.
+    pub fn of(seal: Option<&Seal>, api: super::model::Api) -> Option<&str> {
+        seal.filter(|s| s.api == api).map(|s| s.data.as_str())
+    }
 }
 
 /// One line of a conversation's file.
@@ -454,7 +479,7 @@ mod tests {
         let mut conversation = Conversation::new(path.clone());
         conversation.push(Message::user("One."));
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"message\":{\"role\":7}}\n").unwrap();
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Two.".into() }] });
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Two.".into(), seal: None }] });
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"not json\n").unwrap();
         let mut loaded = Conversation::load(path.clone()).unwrap();
         assert_eq!(loaded.messages.len(), 2, "what can be read is loaded");
@@ -477,8 +502,8 @@ mod tests {
         let asked = Message {
             role: Role::Assistant,
             content: vec![
-                Block::Thinking { text: "Glob it.".into(), signature: Some("sig".into()) },
-                Block::ToolUse { id: "t1".into(), name: "Glob".into(), input: json!({ "pattern": "*" }) },
+                Block::Thinking { text: "Glob it.".into(), signature: Some("sig".into()), seal: None },
+                Block::ToolUse { id: "t1".into(), name: "Glob".into(), input: json!({ "pattern": "*" }), seal: None },
             ],
         };
         conversation.push(asked.clone());
@@ -507,7 +532,7 @@ mod tests {
         broken.push(Message::user("A."));
         broken.push(asked.clone());
         broken.push(Message::user("Meanwhile."));
-        broken.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Ok.".into() }] });
+        broken.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Ok.".into(), seal: None }] });
         broken.push(Message {
             role: Role::User,
             content: vec![Block::ToolResult { id: "stray".into(), text: "x".into(), is_error: false, images: Vec::new() }],
@@ -517,7 +542,7 @@ mod tests {
         let mended = Conversation::load(middle.clone()).unwrap();
         let Block::ToolResult { id, text, .. } = &mended.messages[2].content[0] else { panic!("{:?}", mended.messages) };
         assert_eq!((id.as_str(), text.as_str()), ("t1", INTERRUPTED));
-        assert_eq!(mended.messages[2].content[1], Block::Text { text: "Meanwhile.".into() });
+        assert_eq!(mended.messages[2].content[1], Block::Text { text: "Meanwhile.".into(), seal: None });
         assert_eq!(mended.messages.len(), 5, "the stray result's message is gone");
         let text = std::fs::read_to_string(&middle).unwrap();
         assert_eq!(text.lines().count(), lines + 1);
@@ -544,7 +569,7 @@ mod tests {
         let mut conversation = Conversation::new(path.clone());
         for n in 0..4 {
             conversation.push(Message::user(format!("Request {n}.")));
-            conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}.") }] });
+            conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}."), seal: None }] });
         }
         conversation.set_todos(json!([{ "content": "Ship", "status": "pending" }]));
         let before = conversation.messages.clone();

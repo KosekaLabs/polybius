@@ -1,5 +1,5 @@
 //! Polybius's own harness ("Polybius"): an agent works through a model of an API (OpenCode Zen, Anthropic, OpenAI or
-//! any server compatible with OpenAI's) rather than a subscription's harness. Its harness is this very program, run in
+//! any server compatible with OpenAI's; `model` says which APIs it speaks) rather than a subscription's harness. Its harness is this very program, run in
 //! the agent's container as `polybius agent run CONFIG` (`run`), which speaks Claude Code's stream-json, so Polybius
 //! reads it with Claude Code's own protocol (`claude_code::stream`), and everything above the harness works the same.
 //!
@@ -179,6 +179,8 @@ impl Target {
         match self.facts.api.as_deref() {
             Some("anthropic") => Style::Anthropic,
             Some("openai") => Style::OpenAi,
+            Some("responses") => Style::Responses,
+            Some("gemini") => Style::Gemini,
             _ => self.provider.kind().style,
         }
     }
@@ -241,7 +243,7 @@ async fn current(state: &AppState, agent: Id, mut choice: super::setting::Choice
     else {
         return choice;
     };
-    if let Some(found) = listed.into_iter().find(|m| m.id == model) {
+    if let Some(found) = listed.into_iter().find(|m| m.id == model && m.unspoken.is_empty()) {
         choice.facts = Some(found.facts.clone());
         let username = crate::auth::user_by_id(&state.db, agent).await.ok().flatten().map(|u| u.username);
         if let Some(username) = username {
@@ -330,13 +332,15 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
         api: match style {
             Style::Anthropic => model::Api::Anthropic,
             Style::OpenAi => model::Api::OpenAi,
+            Style::Responses => model::Api::Responses,
+            Style::Gemini => model::Api::Gemini,
         },
         model: target.model.clone(),
         effort: choice.effort.clone(),
         window: facts.window,
         output: facts.output,
         images: facts.images,
-        thinking: facts.thinking.clone().filter(|_| style == Style::Anthropic),
+        thinking: facts.thinking.clone().filter(|_| style != Style::OpenAi),
         reasoning_field: facts.reasoning_field.clone().filter(|_| style == Style::OpenAi),
         completion_tokens: target.provider.kind == "openai" && style == Style::OpenAi,
         limit: None,

@@ -240,13 +240,13 @@ fn render_within(message: &Message, most: usize) -> String {
     let mut out = String::new();
     for block in &message.content {
         match block {
-            Block::Text { text } if !text.trim().is_empty() => {
+            Block::Text { text, .. } if !text.trim().is_empty() => {
                 out.push_str(&format!("[{who}]\n{}\n", indented(&shortened(text.trim(), most), "  ")));
             }
             Block::Thinking { text, .. } if !text.trim().is_empty() => {
                 out.push_str(&format!("[{who}, thinking]\n{}\n", indented(&shortened(text.trim(), RESULT_CHARS), "  ")));
             }
-            Block::ToolUse { id, name, input } => {
+            Block::ToolUse { id, name, input, .. } => {
                 let input = shortened(&input.to_string(), RESULT_CHARS);
                 out.push_str(&format!("[tool use {id}: {name}]\n{}\n", indented(&input, "  ")));
             }
@@ -343,20 +343,21 @@ pub fn overhead() -> u64 {
 const SUMMARY_EFFORT: &str = "low";
 
 /// The endpoint a summary is asked at with the conversation as it is (`IN_PLACE`): the model's own, no tool to be used,
-/// and the most it may write `SUMMARY_OUTPUT`, or less, `room`. OpenAI's API is asked at low effort (where an effort is
-/// asked at all); Anthropic's keeps its thinking and its effort as they are, as changing either loses the cached
-/// conversation, which is what this request is for.
+/// and the most it may write `SUMMARY_OUTPUT`, or less, `room`. OpenAI's APIs and Gemini's are asked at low effort
+/// (where an effort is asked at all); Anthropic's keeps its thinking and its effort as they are, as changing either
+/// loses the cached conversation, which is what this request is for.
 pub fn in_place(endpoint: &Endpoint, room: u64) -> Endpoint {
     let effort = match endpoint.api {
-        Api::OpenAi => endpoint.effort.as_ref().map(|_| SUMMARY_EFFORT.to_owned()),
         Api::Anthropic => endpoint.effort.clone(),
+        Api::OpenAi | Api::Responses | Api::Gemini => endpoint.effort.as_ref().map(|_| SUMMARY_EFFORT.to_owned()),
     };
     Endpoint { effort, limit: Some(SUMMARY_OUTPUT.min(room)), tools_barred: true, ..endpoint.clone() }
 }
 
 /// The endpoint a summary of the conversation written out is asked at (no cache to keep there): the model's own, asked
-/// to think not (where its API lets it be asked: an Anthropic model's thinking is asked for), at low effort (where an
-/// effort is asked at all), and to write `SUMMARY_OUTPUT` at most, or less, `room`.
+/// to think not (where its API lets it be asked: an Anthropic model's thinking, a Gemini model's, are asked for; no
+/// summary of its thoughts is asked for either), at low effort (where an effort is asked at all), and to write
+/// `SUMMARY_OUTPUT` at most, or less, `room`.
 pub fn summarising(endpoint: &Endpoint, room: u64) -> Endpoint {
     let effort = endpoint.effort.as_ref().map(|_| SUMMARY_EFFORT.to_owned());
     Endpoint { thinking: None, effort, limit: Some(SUMMARY_OUTPUT.min(room)), tools_barred: false, ..endpoint.clone() }
@@ -500,15 +501,15 @@ mod tests {
     use super::*;
 
     fn said(role: Role, text: &str) -> Message {
-        Message { role, content: vec![Block::Text { text: text.into() }] }
+        Message { role, content: vec![Block::Text { text: text.into(), seal: None }] }
     }
 
     fn uses(id: &str, thought: Option<&str>) -> Message {
         let mut content = Vec::new();
         if let Some(thought) = thought {
-            content.push(Block::Thinking { text: thought.into(), signature: Some(format!("sig-{id}")) });
+            content.push(Block::Thinking { text: thought.into(), signature: Some(format!("sig-{id}")), seal: None });
         }
-        content.push(Block::ToolUse { id: id.into(), name: "Bash".into(), input: json!({ "command": "ls" }) });
+        content.push(Block::ToolUse { id: id.into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None });
         Message { role: Role::Assistant, content }
     }
 
@@ -674,7 +675,7 @@ mod tests {
         let parts = chunks(&big, 2_000);
         assert_eq!(parts.len(), 1);
         assert!(parts[0].len() < 8_100 && parts[0].starts_with("[user]\n  www"), "{}", &parts[0][..40]);
-        let many: Vec<Message> = vec![Message { role: Role::User, content: (0..400).map(|n| Block::Text { text: format!("Line {n}.") }).collect() }];
+        let many: Vec<Message> = vec![Message { role: Role::User, content: (0..400).map(|n| Block::Text { text: format!("Line {n}."), seal: None }).collect() }];
         let parts = chunks(&many, 500);
         assert!(parts[0].lines().all(|l| l.starts_with("[user]") || l.starts_with("  ") || l.starts_with("[…") || l.is_empty()), "{}", parts[0]);
     }

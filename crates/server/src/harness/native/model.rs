@@ -1,5 +1,5 @@
 //! The model, as Polybius's harness asks it: one request at a time, streamed, through Polybius's gateway (see
-//! `gateway`), in either of the two APIs it speaks.
+//! `gateway`), in any of the four APIs it speaks.
 //!
 //! - **OpenAI's chat completions** (`POST …/chat/completions`), which most providers speak (OpenCode Zen's
 //!   chat-completions models among them): server-sent events of `choices[0].delta` (its `content`, its
@@ -10,11 +10,27 @@
 //!   thinking with its signature, a tool use's input as JSON in parts), `message_delta` (the stop reason, the tokens
 //!   written). Thinking blocks are given back as they came; the prompt is cached (`cache_control`, the top-level form,
 //!   which puts the cache's mark on the last block).
+//! - **OpenAI's Responses** (`POST …/responses`, OpenCode Zen's GPT models): the system prompt as `instructions`, the
+//!   conversation as items (messages, `function_call` and `function_call_output` paired by their call's id, pictures as
+//!   `input_image`), nothing kept by the provider (`store` false); events of each output item (`response.output_item.
+//!   added`/`.done`, `response.output_text.delta`, `response.function_call_arguments.delta`/`.done`,
+//!   `response.reasoning_summary_text.delta`), then `response.completed` (or `response.incomplete`, cut short) with the
+//!   usage, or `response.failed`/`error`. Its reasoning comes sealed (`include` `reasoning.encrypted_content`) and is
+//!   given back as it came, with its summary.
+//! - **Google's Gemini** (`POST …/models/{model}:streamGenerateContent?alt=sse`, OpenCode Zen's Gemini models): the
+//!   system prompt as `systemInstruction`, the conversation as `contents` of the roles `user` and `model` (text,
+//!   `inlineData` pictures, `functionCall`, and `functionResponse` by the call's name, and its id when Gemini gave one),
+//!   the tools as `functionDeclarations`, their schemas brought to the part of JSON Schema Gemini takes
+//!   (`gemini_schema`); chunks of `candidates[0].content.parts`, a `finishReason`, `usageMetadata`. Each part's
+//!   `thoughtSignature` is given back on that part, as Gemini needs with tools while it thinks.
 //!
-//! - **Thinking:** an Anthropic model thinks as its catalog says it can (`Endpoint::thinking`): adaptively for those that
-//!   decide how much themselves (Claude 4.6 on), its thoughts summarized, or with a budget for those before; an
-//!   OpenAI-compatible model is given back its thoughts in the field its catalog names (`reasoning_field`, Zen's
-//!   `compatibility.reasoning_field`), and no other is (a server that does not know the field may refuse it).
+//! - **Thinking:** a model thinks as its catalog says it can (`Endpoint::thinking`): an Anthropic model adaptively for
+//!   those that decide how much themselves (Claude 4.6 on), its thoughts summarized, or with a budget for those before;
+//!   a model of OpenAI's Responses at its effort (`reasoning.effort`), its reasoning summarized; a Gemini model at the
+//!   thinking level its effort names (or a budget, for one before levels), its thoughts summarized
+//!   (`includeThoughts`). An OpenAI-compatible model is given back its thoughts in the field its catalog names
+//!   (`reasoning_field`, Zen's `compatibility.reasoning_field`), and no other is (a server that does not know the field
+//!   may refuse it). What one API sealed is given back to that API alone (`conversation::Seal`).
 //! - **Failures:** a request that fails for a reason that passes (429, 5xx, Anthropic's `overloaded_error`, the
 //!   connection, a stream cut short, an error inside the stream of the same kinds) is tried again after a while that
 //!   grows (or the time `retry-after` says), up to `ATTEMPTS` and two minutes of waiting in all (`MOST_WAIT`); a
@@ -22,19 +38,19 @@
 //!   never a rate limit, a 429 or a server's error, whatever their words), is told as such (`Failure::Overflow`), so
 //!   the harness compacts the conversation and tries again (see `compact`), and learns the window from the words when
 //!   they say it (`stated_window`); a request refused for what the stored conversation holds (a picture the model does
-//!   not take, tool uses' ids its API does not accept) is mended and tried once more (`mend`); any other failure ends
-//!   the turn with the provider's own words.
+//!   not take, tool uses' ids its API does not accept, a seal it cannot check) is mended and tried once more (`mend`);
+//!   any other failure ends the turn with the provider's own words.
 //! - **What it may write:** each request asks for no more than the room its window has left (`Endpoint::limit`, see
-//!   `compact::Marks::room`), nor more than the model's most (`most_output`), in both APIs.
+//!   `compact::Marks::room`), nor more than the model's most (`most_output`), in every API.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::conversation::{Block, Image, Message, Role};
+use super::conversation::{Block, Image, Message, Role, Seal};
 
-/// The two APIs the harness speaks.
+/// The APIs the harness speaks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Api {
@@ -42,6 +58,10 @@ pub enum Api {
     #[default]
     OpenAi,
     Anthropic,
+    /// OpenAI's Responses.
+    Responses,
+    /// Google's Gemini (its `generateContent`).
+    Gemini,
 }
 
 /// Where the model is reached, and how: the gateway's address and the session's token for it (never a key), the API,
@@ -60,7 +80,9 @@ pub struct Endpoint {
     pub output: Option<u64>,
     #[serde(default)]
     pub images: bool,
-    /// How an Anthropic model thinks, as its catalog says (`adaptive`, `budget`; none: it is not asked to).
+    /// How the model thinks, as its catalog says (none: it is not asked to): an Anthropic model `adaptive` or with a
+    /// `budget`; one of OpenAI's Responses `summarized` (its reasoning summarized, and given back sealed); a Gemini
+    /// model at the thinking `level` its effort names, or with a `budget` (one before levels), its thoughts summarized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
     /// The field an OpenAI-compatible model is given its thoughts back in, when its catalog names one.
@@ -74,8 +96,9 @@ pub struct Endpoint {
     #[serde(skip)]
     pub limit: Option<u64>,
     /// Whether the model may use none of the tools it is shown (a request that summarises the conversation, see
-    /// `compact`). OpenAI's API is told so (`tool_choice` `none`); Anthropic's is not, as a `tool_choice` changed would
-    /// cost the conversation's cache, which is the reason the tools are shown at all: the request says it in words.
+    /// `compact`). OpenAI's APIs are told so (`tool_choice` `none`), as Gemini's is (`functionCallingConfig` `NONE`);
+    /// Anthropic's is not, as a `tool_choice` changed would cost the conversation's cache, which is the reason the tools
+    /// are shown at all: the request says it in words.
     #[serde(skip)]
     pub tools_barred: bool,
 }
@@ -194,8 +217,8 @@ pub fn overflow(code: &str, words: &str) -> bool {
 }
 
 /// The window a provider's words say the model has, when they say it, in tokens: OpenAI's (and most servers') "maximum
-/// context length is 131072 tokens", Anthropic's "prompt is too long: 210000 tokens > 200000 maximum", and the like
-/// ("context window of …", "context length of …").
+/// context length is 131072 tokens", Anthropic's "prompt is too long: 210000 tokens > 200000 maximum", Gemini's "exceeds
+/// the maximum number of tokens allowed (1048576)", and the like ("context window of …", "context length of …").
 pub fn stated_window(words: &str) -> Option<u64> {
     let words = words.to_lowercase();
     // A number written at the start of `text`, its digits grouped or not ("131,072", "131_072").
@@ -205,8 +228,14 @@ pub fn stated_window(words: &str) -> Option<u64> {
             text.chars().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '_').filter(char::is_ascii_digit).collect();
         digits.parse::<u64>().ok().filter(|n| *n >= 1000)
     };
-    const BEFORE: [&str; 5] =
-        ["maximum context length is", "context window of", "context length of", "context window is", "context limit of"];
+    const BEFORE: [&str; 6] = [
+        "maximum context length is",
+        "context window of",
+        "context length of",
+        "context window is",
+        "context limit of",
+        "maximum number of tokens allowed (",
+    ];
     for before in BEFORE {
         if let Some(found) = words.find(before).and_then(|at| number(&words[at + before.len()..])) {
             return Some(found);
@@ -271,8 +300,9 @@ fn stream_failure(error: &Value) -> Failure {
 
 /// Mends the conversation for a request its provider refused (a 400, its words `why`) for what the conversation holds,
 /// if it can: a picture the model does not take, each replaced by a note; tool uses' ids its API does not accept, each
-/// written anew in a form every API takes (nine letters and digits, the same for a use and its result). Whether it
-/// changed anything (then the request is tried once more).
+/// written anew in a form every API takes (nine letters and digits, the same for a use and its result); seals its API
+/// cannot check (OpenAI's Responses' sealed reasoning, Gemini's thought signatures: another model's, or spoilt), each
+/// let go. Whether it changed anything (then the request is tried once more).
 pub fn mend(messages: &mut [Message], why: &str) -> bool {
     let lower = why.to_lowercase();
     let mut changed = false;
@@ -284,6 +314,17 @@ pub fn mend(messages: &mut [Message], why: &str) -> bool {
                 {
                     images.clear();
                     text.push_str("\n\n(A picture was here, which this model refused.)");
+                    changed = true;
+                }
+            }
+        }
+    }
+    if lower.contains("signature") || lower.contains("encrypted content") || lower.contains("encrypted_content") {
+        for message in messages.iter_mut() {
+            for block in &mut message.content {
+                if let Block::Text { seal, .. } | Block::Thinking { seal, .. } | Block::ToolUse { seal, .. } = block
+                    && seal.take().is_some()
+                {
                     changed = true;
                 }
             }
@@ -328,7 +369,7 @@ pub fn estimate(system: &str, tools: &[ToolSpec], messages: &[Message]) -> u64 {
     for message in messages {
         for block in &message.content {
             chars += match block {
-                Block::Text { text } | Block::Thinking { text, .. } => text.len(),
+                Block::Text { text, .. } | Block::Thinking { text, .. } => text.len(),
                 Block::Redacted { data } => data.len(),
                 Block::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
                 Block::ToolResult { text, images, .. } => {
@@ -360,14 +401,20 @@ pub async fn ask(
     messages: &[Message],
 ) -> Result<Answer, Failure> {
     let (path, body) = match endpoint.api {
-        Api::OpenAi => ("chat/completions", openai_body(endpoint, system, tools, messages)),
-        Api::Anthropic => ("messages", anthropic_body(endpoint, system, tools, messages)),
+        Api::OpenAi => ("chat/completions".to_owned(), openai_body(endpoint, system, tools, messages)),
+        Api::Anthropic => ("messages".to_owned(), anthropic_body(endpoint, system, tools, messages)),
+        Api::Responses => ("responses".to_owned(), responses_body(endpoint, system, tools, messages)),
+        // (Gemini names the model in the path, not in the body.)
+        Api::Gemini => {
+            (format!("models/{}:streamGenerateContent?alt=sse", endpoint.model), gemini_body(endpoint, system, tools, messages))
+        }
     };
     let url = format!("{}/{path}", endpoint.url.trim_end_matches('/'));
     let mut request = client.post(url).header("content-type", "application/json").header("accept", "text/event-stream");
     request = match endpoint.api {
-        Api::OpenAi => request.bearer_auth(&endpoint.token),
+        Api::OpenAi | Api::Responses => request.bearer_auth(&endpoint.token),
         Api::Anthropic => request.header("x-api-key", &endpoint.token).header("anthropic-version", "2023-06-01"),
+        Api::Gemini => request.header("x-goog-api-key", &endpoint.token),
     };
     let mut response = match request.body(body.to_string()).send().await {
         Ok(response) => response,
@@ -401,6 +448,8 @@ pub async fn ask(
     let mut reader = match endpoint.api {
         Api::OpenAi => Reader::OpenAi(OpenAiStream::default()),
         Api::Anthropic => Reader::Anthropic(AnthropicStream::default()),
+        Api::Responses => Reader::Responses(ResponsesStream::default()),
+        Api::Gemini => Reader::Gemini(GeminiStream::default()),
     };
     // (A server that answers whole rather than streamed is read as one event.)
     let whole =
@@ -453,6 +502,8 @@ fn error_words(text: &str) -> String {
 enum Reader {
     OpenAi(OpenAiStream),
     Anthropic(AnthropicStream),
+    Responses(ResponsesStream),
+    Gemini(GeminiStream),
 }
 
 impl Reader {
@@ -464,6 +515,8 @@ impl Reader {
         match self {
             Reader::OpenAi(stream) => stream.event(&event),
             Reader::Anthropic(stream) => stream.event(&event),
+            Reader::Responses(stream) => stream.event(&event),
+            Reader::Gemini(stream) => stream.event(&event),
         }
     }
 
@@ -490,6 +543,25 @@ impl Reader {
                 }
                 stream.event(&json!({ "type": "message_delta", "delta": { "stop_reason": answer["stop_reason"] }, "usage": { "output_tokens": answer["usage"]["output_tokens"] } }))
             }
+            Reader::Responses(stream) => {
+                if answer["error"].is_object() && !answer["output"].is_array() {
+                    return stream.event(&json!({ "type": "error", "error": answer["error"] }));
+                }
+                for (index, item) in answer["output"].as_array().into_iter().flatten().enumerate() {
+                    stream.event(&json!({ "type": "response.output_item.done", "output_index": index, "item": item }))?;
+                }
+                let end = match answer["status"].as_str() {
+                    Some("incomplete") => "response.incomplete",
+                    Some("failed") => "response.failed",
+                    _ => "response.completed",
+                };
+                stream.event(&json!({ "type": end, "response": answer }))
+            }
+            // (Gemini's stream, asked without `alt=sse`, comes as one list of its chunks.)
+            Reader::Gemini(stream) => match answer.as_array() {
+                Some(chunks) => chunks.iter().try_for_each(|chunk| stream.event(chunk)),
+                None => stream.event(answer),
+            },
         }
     }
 
@@ -497,6 +569,8 @@ impl Reader {
         match self {
             Reader::OpenAi(stream) => stream.finish(),
             Reader::Anthropic(stream) => stream.finish(),
+            Reader::Responses(stream) => stream.finish(),
+            Reader::Gemini(stream) => stream.finish(),
         }
     }
 }
@@ -607,7 +681,7 @@ pub fn openai_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
     body
 }
 
-/// The most a model of OpenAI's API is asked to write in one answer, when it may write more.
+/// The most a model of OpenAI's APIs is asked to write in one answer, when it may write more.
 const OPENAI_OUTPUT: u64 = 64_000;
 
 /// The most a model is asked to write in one answer, or may write when it is not asked (an OpenAI-compatible model
@@ -615,8 +689,9 @@ const OPENAI_OUTPUT: u64 = 64_000;
 /// besides the conversation (see `compact::Marks`).
 pub fn most_output(endpoint: &Endpoint) -> u64 {
     let ceiling = match endpoint.api {
-        Api::OpenAi => OPENAI_OUTPUT,
+        Api::OpenAi | Api::Responses => OPENAI_OUTPUT,
         Api::Anthropic => ANTHROPIC_OUTPUT,
+        Api::Gemini => GEMINI_OUTPUT,
     };
     endpoint.output.map_or(ceiling, |output| output.min(ceiling))
 }
@@ -714,17 +789,17 @@ impl OpenAiStream {
         }
         let mut content = Vec::new();
         if !self.thought.is_empty() {
-            content.push(Block::Thinking { text: self.thought, signature: None });
+            content.push(Block::Thinking { text: self.thought, signature: None, seal: None });
         }
         if !self.text.is_empty() {
-            content.push(Block::Text { text: self.text });
+            content.push(Block::Text { text: self.text, seal: None });
         }
         for (n, (id, name, arguments)) in self.calls.into_iter().enumerate() {
             let id = if id.is_empty() { format!("call_{n}") } else { id };
-            content.push(Block::ToolUse { id, name, input: parsed_input(&arguments) });
+            content.push(Block::ToolUse { id, name, input: parsed_input(&arguments), seal: None });
         }
         let truncated = self.finish.as_deref() == Some("length");
-        let id = if self.id.is_empty() { new_id() } else { self.id };
+        let id = if self.id.is_empty() { new_id("msg") } else { self.id };
         Ok(Answer { id, message: Message { role: Role::Assistant, content }, usage: self.usage, truncated })
     }
 }
@@ -741,11 +816,11 @@ fn parsed_input(written: &str) -> Value {
     }
 }
 
-/// An id for an answer its API gave none to.
-fn new_id() -> String {
+/// An id for an answer (`msg`) or a tool call (`call`) its API gave none to.
+fn new_id(kind: &str) -> String {
     let mut bytes = [0u8; 12];
     let _ = getrandom::fill(&mut bytes);
-    format!("msg_{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("{kind}_{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 // Anthropic's messages.
@@ -804,14 +879,14 @@ pub fn anthropic_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
 /// A block as Anthropic's API takes it back (none for a thought of another API's, which it could not check).
 fn anthropic_block(block: &Block) -> Option<Value> {
     Some(match block {
-        Block::Text { text } if text.is_empty() => return None,
-        Block::Text { text } => json!({ "type": "text", "text": text }),
-        Block::Thinking { text, signature: Some(signature) } => {
+        Block::Text { text, .. } if text.is_empty() => return None,
+        Block::Text { text, .. } => json!({ "type": "text", "text": text }),
+        Block::Thinking { text, signature: Some(signature), .. } => {
             json!({ "type": "thinking", "thinking": text, "signature": signature })
         }
         Block::Thinking { signature: None, .. } => return None,
         Block::Redacted { data } => json!({ "type": "redacted_thinking", "data": data }),
-        Block::ToolUse { id, name, input } => json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
+        Block::ToolUse { id, name, input, .. } => json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
         Block::ToolResult { id, text, is_error, images } => {
             let mut content = vec![json!({ "type": "text", "text": if text.is_empty() { "(nothing)" } else { text } })];
             for image in images {
@@ -926,16 +1001,18 @@ impl AnthropicStream {
             .blocks
             .into_iter()
             .filter_map(|b| match b.kind.as_str() {
-                "text" => Some(Block::Text { text: b.text }),
-                "thinking" => {
-                    Some(Block::Thinking { text: b.text, signature: (!b.signature.is_empty()).then_some(b.signature) })
-                }
+                "text" => Some(Block::Text { text: b.text, seal: None }),
+                "thinking" => Some(Block::Thinking {
+                    text: b.text,
+                    signature: (!b.signature.is_empty()).then_some(b.signature),
+                    seal: None,
+                }),
                 "redacted_thinking" => Some(Block::Redacted { data: b.data }),
-                "tool_use" => Some(Block::ToolUse { id: b.id, name: b.name, input: parsed_input(&b.json) }),
+                "tool_use" => Some(Block::ToolUse { id: b.id, name: b.name, input: parsed_input(&b.json), seal: None }),
                 _ => None,
             })
             .collect();
-        let id = if self.id.is_empty() { new_id() } else { self.id };
+        let id = if self.id.is_empty() { new_id("msg") } else { self.id };
         Ok(Answer {
             id,
             message: Message { role: Role::Assistant, content },
@@ -945,8 +1022,690 @@ impl AnthropicStream {
     }
 }
 
+// OpenAI's Responses.
+
+/// A request's body in OpenAI's Responses: the system prompt as its `instructions`, the conversation as items (a
+/// message's text, its tool calls and their outputs paired by the call's id, the pictures tools gave after the outputs
+/// in a user message when the model reads pictures, its reasoning given back sealed as it came), the tools as
+/// functions, its effort and reasoning as its catalog says, and nothing kept by the provider (`store` false: its
+/// reasoning comes back sealed instead, `include` `reasoning.encrypted_content`).
+pub fn responses_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messages: &[Message]) -> Value {
+    let mut input: Vec<Value> = Vec::new();
+    for message in merged(messages) {
+        match message.role {
+            Role::Assistant => {
+                for block in &message.content {
+                    match block {
+                        // (Only its own reasoning, sealed: another API's thoughts it could not check.)
+                        Block::Thinking { text, seal, .. } => {
+                            if let Some(sealed) = Seal::of(seal.as_ref(), Api::Responses) {
+                                let summary: Vec<Value> = Some(text)
+                                    .filter(|t| !t.is_empty())
+                                    .map(|t| json!({ "type": "summary_text", "text": t }))
+                                    .into_iter()
+                                    .collect();
+                                input.push(json!({ "type": "reasoning", "summary": summary, "encrypted_content": sealed }));
+                            }
+                        }
+                        Block::Text { text, .. } if !text.is_empty() => {
+                            input.push(json!({ "role": "assistant", "content": [{ "type": "output_text", "text": text }] }));
+                        }
+                        Block::ToolUse { id, name, input: arguments, .. } => input.push(
+                            json!({ "type": "function_call", "call_id": id, "name": name, "arguments": arguments.to_string() }),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            Role::User => {
+                let mut content: Vec<Value> = Vec::new();
+                for block in &message.content {
+                    if let Block::ToolResult { id, text, is_error, images } = block {
+                        let output = result_text(endpoint, text, *is_error, images);
+                        input.push(json!({ "type": "function_call_output", "call_id": id, "output": output }));
+                        if endpoint.images {
+                            for image in images {
+                                let said = format!("The picture that the tool use {id} gave:");
+                                content.push(json!({ "type": "input_text", "text": said }));
+                                let url = format!("data:{};base64,{}", image.media_type, image.data);
+                                content.push(json!({ "type": "input_image", "image_url": url }));
+                            }
+                        }
+                    }
+                }
+                let text = message.text();
+                if !text.is_empty() {
+                    content.push(json!({ "type": "input_text", "text": text }));
+                }
+                if !content.is_empty() {
+                    input.push(json!({ "role": "user", "content": content }));
+                }
+            }
+        }
+    }
+    let mut body = json!({
+        "model": endpoint.model,
+        "stream": true,
+        "store": false,
+        "instructions": system,
+        "input": input,
+    });
+    if !tools.is_empty() {
+        // (Not strict: the tools' schemas are not all of the form strict mode asks.)
+        let functions: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({ "type": "function", "name": t.name, "description": t.description, "parameters": t.schema, "strict": false })
+            })
+            .collect();
+        body["tools"] = Value::Array(functions);
+        if endpoint.tools_barred {
+            body["tool_choice"] = json!("none");
+        }
+    }
+    // Its effort, and, for a model that reasons, its reasoning summarized and given back sealed.
+    let mut reasoning = serde_json::Map::new();
+    if let Some(effort) = &endpoint.effort {
+        reasoning.insert("effort".into(), json!(effort));
+    }
+    if endpoint.thinking.is_some() {
+        reasoning.insert("summary".into(), json!("auto"));
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
+    if !reasoning.is_empty() {
+        body["reasoning"] = Value::Object(reasoning);
+    }
+    if endpoint.output.is_some() || endpoint.limit.is_some() {
+        body["max_output_tokens"] = json!(asked_output(endpoint));
+    }
+    body
+}
+
+/// A tool's result as text, as OpenAI's APIs and Gemini's take it: an error said as one, and a picture the model cannot
+/// see said so.
+fn result_text(endpoint: &Endpoint, text: &str, is_error: bool, images: &[Image]) -> String {
+    let mut text = text.to_owned();
+    if is_error && !text.starts_with("Error") {
+        text = format!("Error: {text}");
+    }
+    if !images.is_empty() && !endpoint.images {
+        text.push_str("\n\n(This tool gave a picture too, which this model cannot see.)");
+    }
+    text
+}
+
+/// A streamed answer of OpenAI's Responses, as it comes: its output items by index, and how it ended.
+#[derive(Default)]
+struct ResponsesStream {
+    id: String,
+    items: Vec<Item>,
+    /// Its end: `completed`, or `incomplete` with why.
+    end: Option<(String, Option<String>)>,
+    usage: Usage,
+}
+
+/// An output item as it comes in parts: what it is (`message`, `function_call`, `reasoning`), its text (a message's,
+/// or a reasoning's summary), what it declined to write, its call (id, name, arguments), and its reasoning sealed.
+#[derive(Default)]
+struct Item {
+    kind: String,
+    text: String,
+    refusal: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+    sealed: String,
+    /// The part of its summary being written (a new one starts a new paragraph).
+    summary_part: Option<u64>,
+}
+
+impl ResponsesStream {
+    fn event(&mut self, event: &Value) -> Result<(), Failure> {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let part = |key: &str| event[key].as_str().unwrap_or_default();
+        match kind {
+            "error" => return Err(stream_failure(if event["error"].is_object() { &event["error"] } else { event })),
+            "response.failed" => {
+                let error = &event["response"]["error"];
+                return Err(if error.is_object() {
+                    stream_failure(error)
+                } else {
+                    Failure::Final { why: "API Error: the model failed".into(), status: None }
+                });
+            }
+            "response.created" | "response.in_progress" | "response.completed" | "response.incomplete" => {
+                let response = &event["response"];
+                if let Some(id) = response["id"].as_str().filter(|_| self.id.is_empty()) {
+                    self.id = id.to_owned();
+                }
+                if kind == "response.completed" || kind == "response.incomplete" {
+                    let why = response["incomplete_details"]["reason"].as_str().map(str::to_owned);
+                    self.end = Some((kind.trim_start_matches("response.").to_owned(), why));
+                    let usage = &response["usage"];
+                    let n = |v: &Value| v.as_u64().unwrap_or(0);
+                    let cached = n(&usage["input_tokens_details"]["cached_tokens"]);
+                    self.usage = Usage {
+                        input: n(&usage["input_tokens"]).saturating_sub(cached),
+                        cache_read: cached,
+                        cache_write: 0,
+                        output: n(&usage["output_tokens"]),
+                    };
+                }
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let item = &event["item"];
+                let held = self.item(event)?;
+                held.kind = item["type"].as_str().unwrap_or_default().to_owned();
+                if let Some(id) = item["call_id"].as_str() {
+                    held.call_id = id.to_owned();
+                }
+                if let Some(name) = item["name"].as_str() {
+                    held.name = name.to_owned();
+                }
+                // (Whole once done: what came in parts is replaced by it.)
+                if kind == "response.output_item.done" {
+                    // (The parts of a list of the kind `kind`, their `field` joined by `between`.)
+                    let parts = |list: &str, kind: &str, field: &str, between: &str| -> Option<String> {
+                        let parts: Vec<&str> = item[list]
+                            .as_array()?
+                            .iter()
+                            .filter(|p| p["type"] == kind)
+                            .filter_map(|p| p[field].as_str())
+                            .collect();
+                        (!parts.is_empty()).then(|| parts.join(between))
+                    };
+                    match held.kind.as_str() {
+                        "message" => {
+                            if let Some(written) = parts("content", "output_text", "text", "") {
+                                held.text = written;
+                            }
+                            if let Some(refused) = parts("content", "refusal", "refusal", "") {
+                                held.refusal = refused;
+                            }
+                        }
+                        "reasoning" => {
+                            if let Some(summary) = parts("summary", "summary_text", "text", "\n\n") {
+                                held.text = summary;
+                            }
+                            if let Some(sealed) = item["encrypted_content"].as_str() {
+                                held.sealed = sealed.to_owned();
+                            }
+                        }
+                        "function_call" => {
+                            if let Some(arguments) = item["arguments"].as_str() {
+                                held.arguments = arguments.to_owned();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "response.output_text.delta" => self.item(event)?.text.push_str(part("delta")),
+            "response.refusal.delta" => self.item(event)?.refusal.push_str(part("delta")),
+            "response.function_call_arguments.delta" => self.item(event)?.arguments.push_str(part("delta")),
+            "response.function_call_arguments.done" => {
+                if let Some(arguments) = event["arguments"].as_str() {
+                    self.item(event)?.arguments = arguments.to_owned();
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                let at = event["summary_index"].as_u64();
+                let held = self.item(event)?;
+                if held.summary_part != at && !held.text.is_empty() {
+                    held.text.push_str("\n\n");
+                }
+                held.summary_part = at;
+                held.text.push_str(part("delta"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The item an event is of, by its `output_index`.
+    fn item(&mut self, event: &Value) -> Result<&mut Item, Failure> {
+        let last = self.items.len().max(1) - 1;
+        let index = event["output_index"].as_u64().map_or(last, |i| usize::try_from(i).unwrap_or(usize::MAX));
+        if index >= MOST_CALLS {
+            return Err(Failure::Final {
+                why: format!("API Error: the model's answer named output item {index}, more than the {MOST_CALLS} taken"),
+                status: None,
+            });
+        }
+        while self.items.len() <= index {
+            self.items.push(Item::default());
+        }
+        Ok(&mut self.items[index])
+    }
+
+    fn finish(self) -> Result<Answer, Failure> {
+        let Some((end, why)) = self.end else {
+            return Err(Failure::Passing { why: "the model's answer ended before it was whole".into(), after: None });
+        };
+        if why.as_deref() == Some("content_filter") {
+            return Err(Failure::Final {
+                why: "API Error: the model declined to answer this request (content_filter)".into(),
+                status: None,
+            });
+        }
+        let mut content = Vec::new();
+        let mut refusal = String::new();
+        for item in self.items {
+            match item.kind.as_str() {
+                "reasoning" if !item.text.is_empty() || !item.sealed.is_empty() => {
+                    let seal = (!item.sealed.is_empty()).then_some(Seal { api: Api::Responses, data: item.sealed });
+                    content.push(Block::Thinking { text: item.text, signature: None, seal });
+                }
+                "message" => {
+                    if !item.text.is_empty() {
+                        content.push(Block::Text { text: item.text, seal: None });
+                    }
+                    refusal.push_str(&item.refusal);
+                }
+                "function_call" => {
+                    let id = if item.call_id.is_empty() { new_id("call") } else { item.call_id };
+                    content.push(Block::ToolUse { id, name: item.name, input: parsed_input(&item.arguments), seal: None });
+                }
+                _ => {}
+            }
+        }
+        if !refusal.is_empty() && !content.iter().any(|b| matches!(b, Block::Text { .. } | Block::ToolUse { .. })) {
+            return Err(Failure::Final {
+                why: format!("API Error: the model declined to answer this request (refusal: {refusal})"),
+                status: None,
+            });
+        }
+        let truncated = end == "incomplete" && why.as_deref() == Some("max_output_tokens");
+        let id = if self.id.is_empty() { new_id("msg") } else { self.id };
+        Ok(Answer { id, message: Message { role: Role::Assistant, content }, usage: self.usage, truncated })
+    }
+}
+
+// Google's Gemini.
+
+/// The most a Gemini model writes in one answer.
+const GEMINI_OUTPUT: u64 = 65_536;
+
+/// What Gemini takes as a thought signature for a tool call it did not see made (one of another API's, or whose seal
+/// was let go, see `mend`), so that a model that thinks takes the conversation on.
+const UNSEALED_CALL: &str = "skip_thought_signature_validator";
+
+/// A request's body in Gemini's `generateContent`: the system prompt as its `systemInstruction`, the conversation as
+/// `contents` (the model's parts with the seals Gemini put on them, a tool's result as a `functionResponse` by the
+/// call's name and id, the pictures tools gave after them when the model reads pictures), the tools as
+/// `functionDeclarations` (their schemas brought to what Gemini takes, `gemini_schema`), its thinking as its catalog
+/// says, and the most it may write.
+pub fn gemini_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messages: &[Message]) -> Value {
+    let named: std::collections::HashMap<&str, &str> =
+        messages.iter().flat_map(Message::tool_uses).map(|(id, name, _)| (id, name)).collect();
+    let thinks = endpoint.thinking.is_some();
+    let contents: Vec<Value> = merged(messages)
+        .iter()
+        .map(|message| {
+            let mut parts: Vec<Value> = Vec::new();
+            let signed = |mut part: Value, seal: &Option<Seal>| {
+                if let Some(sealed) = Seal::of(seal.as_ref(), Api::Gemini) {
+                    part["thoughtSignature"] = json!(sealed);
+                }
+                part
+            };
+            match message.role {
+                Role::Assistant => {
+                    for block in &message.content {
+                        match block {
+                            // (Only its own thoughts, sealed: another API's it could not check.)
+                            Block::Thinking { text, seal, .. } if Seal::of(seal.as_ref(), Api::Gemini).is_some() => {
+                                parts.push(signed(json!({ "text": text, "thought": true }), seal));
+                            }
+                            Block::Text { text, seal }
+                                if !text.is_empty() || Seal::of(seal.as_ref(), Api::Gemini).is_some() =>
+                            {
+                                parts.push(signed(json!({ "text": text }), seal));
+                            }
+                            Block::ToolUse { id, name, input, seal } => {
+                                let call = json!({ "functionCall": { "id": id, "name": name, "args": input } });
+                                let mut part = signed(call, seal);
+                                if thinks && part.get("thoughtSignature").is_none() {
+                                    part["thoughtSignature"] = json!(UNSEALED_CALL);
+                                }
+                                parts.push(part);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Role::User => {
+                    let mut pictures: Vec<Value> = Vec::new();
+                    for block in &message.content {
+                        if let Block::ToolResult { id, text, is_error, images } = block {
+                            let name = named.get(id.as_str()).copied().unwrap_or("tool");
+                            let output = result_text(endpoint, text, *is_error, images);
+                            let response = json!({ "name": name, "content": output });
+                            parts.push(json!({ "functionResponse": { "id": id, "name": name, "response": response } }));
+                            if endpoint.images {
+                                for image in images {
+                                    pictures.push(json!({ "text": format!("The picture that the tool use {id} gave:") }));
+                                    let data = json!({ "mimeType": image.media_type, "data": image.data });
+                                    pictures.push(json!({ "inlineData": data }));
+                                }
+                            }
+                        }
+                    }
+                    parts.extend(pictures);
+                    let text = message.text();
+                    if !text.is_empty() {
+                        parts.push(json!({ "text": text }));
+                    }
+                }
+            }
+            if parts.is_empty() {
+                parts.push(json!({ "text": "…" }));
+            }
+            let role = match message.role {
+                Role::User => "user",
+                Role::Assistant => "model",
+            };
+            json!({ "role": role, "parts": parts })
+        })
+        .collect();
+    let mut body = json!({
+        "systemInstruction": { "parts": [{ "text": system }] },
+        "contents": contents,
+    });
+    if !tools.is_empty() {
+        let declarations: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let mut declared = json!({ "name": t.name, "description": t.description });
+                if let Some(parameters) = gemini_schema(&t.schema, true) {
+                    declared["parameters"] = parameters;
+                }
+                declared
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": declarations }]);
+        if endpoint.tools_barred {
+            body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
+        }
+    }
+    let mut config = serde_json::Map::new();
+    if endpoint.output.is_some() || endpoint.limit.is_some() {
+        config.insert("maxOutputTokens".into(), json!(asked_output(endpoint)));
+    }
+    // Its thinking, as its catalog says: at the level its effort names (Gemini 3 on), or with a budget its effort sets
+    // (those before; the model's own when none is), its thoughts summarized.
+    if let Some(thinking) = &endpoint.thinking {
+        let mut said = json!({ "includeThoughts": true });
+        match (thinking.as_str(), endpoint.effort.as_deref()) {
+            ("budget", effort) => {
+                said["thinkingBudget"] = json!(match effort {
+                    Some("minimal") => 512,
+                    Some("low") => 2048,
+                    Some("medium") => 8192,
+                    Some("high") => 24_576,
+                    _ => -1,
+                });
+            }
+            (_, Some(effort)) => said["thinkingLevel"] = json!(effort),
+            (_, None) => {}
+        }
+        config.insert("thinkingConfig".into(), said);
+    }
+    if !config.is_empty() {
+        body["generationConfig"] = Value::Object(config);
+    }
+    body
+}
+
+/// A tool's schema in the part of JSON Schema (OpenAPI's) Gemini takes, as the Vercel AI SDK's Google provider brings
+/// it: the words it knows kept (a `format` only of those it knows), a type that may be null made `nullable`, several
+/// types made `anyOf`, `oneOf` read as `anyOf`, `allOf`'s schemas merged, `const` an `enum` of one; anything else
+/// (`$schema`, `additionalProperties`, `default`, examples…) left out. An object with no properties is an object alone,
+/// or, as a tool's whole schema (`root`), none: the tool takes no parameters.
+pub fn gemini_schema(schema: &Value, root: bool) -> Option<Value> {
+    const KEPT: [&str; 13] = [
+        "description",
+        "title",
+        "enum",
+        "required",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "pattern",
+        "minProperties",
+        "maxProperties",
+    ];
+    const FORMATS: [&str; 6] = ["float", "double", "int32", "int64", "enum", "date-time"];
+    let Some(object) = schema.as_object() else {
+        // (`true`, any value: Gemini has no such schema; a text holds any.)
+        return Some(json!({ "type": "string" }));
+    };
+    let mut out = serde_json::Map::new();
+    let mut nullable = object.get("nullable") == Some(&Value::Bool(true));
+    match object.get("type") {
+        Some(Value::String(kind)) if kind == "null" => nullable = true,
+        Some(Value::String(kind)) => {
+            out.insert("type".into(), json!(kind));
+        }
+        Some(Value::Array(kinds)) => {
+            let others: Vec<&Value> = kinds.iter().filter(|k| k.as_str() != Some("null")).collect();
+            nullable |= others.len() < kinds.len();
+            match others.as_slice() {
+                [] => {}
+                [one] => {
+                    out.insert("type".into(), (*one).clone());
+                }
+                many => {
+                    out.insert("anyOf".into(), many.iter().map(|k| json!({ "type": k })).collect());
+                }
+            }
+        }
+        _ => {}
+    }
+    for key in KEPT {
+        if let Some(value) = object.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(format) = object.get("format").and_then(Value::as_str).filter(|f| FORMATS.contains(f)) {
+        out.insert("format".into(), json!(format));
+    }
+    if let Some(value) = object.get("const") {
+        out.insert("enum".into(), json!([value]));
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        let converted: serde_json::Map<String, Value> =
+            properties.iter().filter_map(|(name, p)| gemini_schema(p, false).map(|p| (name.clone(), p))).collect();
+        out.insert("properties".into(), Value::Object(converted));
+    }
+    if let Some(items) = object.get("items") {
+        // (A tuple's items: as the first of them.)
+        let items = items.as_array().and_then(|i| i.first()).unwrap_or(items);
+        if let Some(items) = gemini_schema(items, false) {
+            out.insert("items".into(), items);
+        }
+    }
+    let alternatives: Vec<&Value> =
+        ["anyOf", "oneOf"].iter().filter_map(|k| object.get(*k).and_then(Value::as_array)).flatten().collect();
+    if !alternatives.is_empty() {
+        let mut kept = Vec::new();
+        for alternative in alternatives {
+            if alternative.get("type").and_then(Value::as_str) == Some("null") {
+                nullable = true;
+            } else if let Some(converted) = gemini_schema(alternative, false) {
+                kept.push(converted);
+            }
+        }
+        match kept.len() {
+            0 => {}
+            1 => {
+                if let Some(Value::Object(only)) = kept.pop() {
+                    out.extend(only);
+                }
+            }
+            _ => {
+                out.insert("anyOf".into(), Value::Array(kept));
+            }
+        }
+    }
+    for part in object.get("allOf").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(Value::Object(part)) = gemini_schema(part, false) {
+            for (key, value) in part {
+                match (out.get_mut(&key), value) {
+                    (Some(Value::Object(held)), Value::Object(more)) => held.extend(more),
+                    (_, value) => {
+                        out.insert(key, value);
+                    }
+                }
+            }
+        }
+    }
+    if nullable {
+        out.insert("nullable".into(), json!(true));
+    }
+    let empty_object = out.get("type").and_then(Value::as_str) == Some("object")
+        && out.get("properties").and_then(Value::as_object).is_none_or(serde_json::Map::is_empty);
+    if empty_object {
+        if root {
+            return None;
+        }
+        out.remove("properties");
+        out.remove("required");
+    }
+    Some(Value::Object(out))
+}
+
+/// A streamed answer of Gemini's, as it comes: its parts made blocks (the parts of a text or a thought in a row made
+/// one, each with the seal it came with), why it finished, what it took.
+#[derive(Default)]
+struct GeminiStream {
+    id: String,
+    blocks: Vec<Block>,
+    finish: Option<String>,
+    /// Why the prompt was refused whole, when it was (`promptFeedback.blockReason`).
+    blocked: Option<String>,
+    usage: Usage,
+}
+
+impl GeminiStream {
+    fn event(&mut self, chunk: &Value) -> Result<(), Failure> {
+        if chunk["error"].is_object() {
+            return Err(stream_failure(&chunk["error"]));
+        }
+        if let Some(id) = chunk["responseId"].as_str().filter(|_| self.id.is_empty()) {
+            self.id = id.to_owned();
+        }
+        let usage = &chunk["usageMetadata"];
+        if usage.is_object() {
+            let n = |v: &Value| v.as_u64().unwrap_or(0);
+            let cached = n(&usage["cachedContentTokenCount"]);
+            self.usage = Usage {
+                input: n(&usage["promptTokenCount"]).saturating_sub(cached),
+                cache_read: cached,
+                cache_write: 0,
+                output: n(&usage["candidatesTokenCount"]) + n(&usage["thoughtsTokenCount"]),
+            };
+        }
+        if let Some(blocked) = chunk["promptFeedback"]["blockReason"].as_str() {
+            self.blocked = Some(blocked.to_owned());
+        }
+        let Some(candidate) = chunk["candidates"].get(0) else { return Ok(()) };
+        for part in candidate["content"]["parts"].as_array().into_iter().flatten() {
+            self.part(part);
+        }
+        if let Some(finish) = candidate["finishReason"].as_str() {
+            self.finish = Some(finish.to_owned());
+        }
+        Ok(())
+    }
+
+    /// One part: a tool call a block of its own, a text or a thought added to the one before it of its kind (unless
+    /// each came with a seal of its own), a seal alone (an empty text, as a stream ends) put on the block before.
+    fn part(&mut self, part: &Value) {
+        let seal = part["thoughtSignature"].as_str().map(|data| Seal { api: Api::Gemini, data: data.to_owned() });
+        if let Some(call) = part.get("functionCall") {
+            let id = call["id"].as_str().filter(|id| !id.is_empty()).map_or_else(|| new_id("call"), str::to_owned);
+            let name = call["name"].as_str().unwrap_or_default().to_owned();
+            let input = call["args"].as_object().map_or_else(|| json!({}), |args| Value::Object(args.clone()));
+            self.blocks.push(Block::ToolUse { id, name, input, seal });
+            return;
+        }
+        let Some(text) = part["text"].as_str() else { return };
+        let thought = part["thought"] == true;
+        if text.is_empty() && !thought {
+            if let Some(seal) = seal {
+                match self.blocks.last_mut() {
+                    Some(
+                        Block::Text { seal: held @ None, .. }
+                        | Block::Thinking { seal: held @ None, .. }
+                        | Block::ToolUse { seal: held @ None, .. },
+                    ) => *held = Some(seal),
+                    _ => self.blocks.push(Block::Text { text: String::new(), seal: Some(seal) }),
+                }
+            }
+            return;
+        }
+        let same = match self.blocks.last_mut() {
+            Some(Block::Thinking { text: held, seal: kept, .. }) if thought => Some((held, kept)),
+            Some(Block::Text { text: held, seal: kept }) if !thought => Some((held, kept)),
+            _ => None,
+        };
+        match same {
+            Some((held, kept)) if kept.is_none() || seal.is_none() => {
+                held.push_str(text);
+                if seal.is_some() {
+                    *kept = seal;
+                }
+            }
+            _ if thought => self.blocks.push(Block::Thinking { text: text.to_owned(), signature: None, seal }),
+            _ => self.blocks.push(Block::Text { text: text.to_owned(), seal }),
+        }
+    }
+
+    fn finish(self) -> Result<Answer, Failure> {
+        let declined = |why: &str| Failure::Final {
+            why: format!("API Error: the model declined to answer this request ({why})"),
+            status: None,
+        };
+        if let Some(blocked) = self.blocked.filter(|_| self.blocks.is_empty()) {
+            return Err(declined(&blocked));
+        }
+        let Some(finish) = self.finish else {
+            return Err(Failure::Passing { why: "the model's answer ended before it was whole".into(), after: None });
+        };
+        match finish.as_str() {
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "LANGUAGE" => {
+                return Err(declined(&finish));
+            }
+            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
+                let why = format!("the model wrote a tool call it could not make ({finish})");
+                return Err(Failure::Passing { why, after: None });
+            }
+            _ => {}
+        }
+        let content = self
+            .blocks
+            .into_iter()
+            .filter(|b| match b {
+                Block::Text { text, seal } | Block::Thinking { text, seal, .. } => !text.is_empty() || seal.is_some(),
+                _ => true,
+            })
+            .collect();
+        let id = if self.id.is_empty() { new_id("msg") } else { self.id };
+        Ok(Answer {
+            id,
+            message: Message { role: Role::Assistant, content },
+            usage: self.usage,
+            truncated: finish == "MAX_TOKENS",
+        })
+    }
+}
+
 /// The conversation's messages with those of the same role in a row made one (a message sent in while the last was
-/// not answered yet, after a stop), as both APIs prefer.
+/// not answered yet, after a stop), as every API prefers.
 fn merged(messages: &[Message]) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::new();
     for message in messages {
@@ -966,15 +1725,18 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A stand-in for a model's API on the loopback, which answers each request with the next of `answers` (each a
-    /// list of server-sent events' data, or a status to fail with), and keeps what it was asked.
+    /// A stand-in for a model's API on the loopback, in each API the harness speaks, which answers each request with
+    /// the next of `answers` (each a list of server-sent events' data, or a status to fail with), and keeps what it was
+    /// asked (the path and query asked kept as the header `x-asked`).
     pub(crate) async fn fake_model(answers: Vec<Result<Vec<Value>, u16>>) -> (String, Arc<Mutex<Vec<(HeaderMap, Value)>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
         let kept = seen.clone();
-        let answer = move |headers: HeaderMap, Json(asked): Json<Value>| {
+        let answer = move |uri: axum::http::Uri, mut headers: HeaderMap, Json(asked): Json<Value>| {
             let (kept, queue) = (kept.clone(), queue.clone());
             async move {
+                let path = uri.path_and_query().map(ToString::to_string).unwrap_or_default();
+                headers.insert("x-asked", path.parse().unwrap());
                 kept.lock().unwrap().push((headers, asked));
                 match queue.lock().unwrap().pop_front() {
                     Some(Ok(events)) => {
@@ -991,7 +1753,11 @@ pub(crate) mod tests {
                 }
             }
         };
-        let app = Router::new().route("/v1/chat/completions", post(answer.clone())).route("/v1/messages", post(answer));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(answer.clone()))
+            .route("/v1/messages", post(answer.clone()))
+            .route("/v1/responses", post(answer.clone()))
+            .route("/v1/models/{call}", post(answer));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1032,9 +1798,9 @@ pub(crate) mod tests {
         assert_eq!(
             answer.message.content,
             [
-                Block::Thinking { text: "Let me see.".into(), signature: None },
-                Block::Text { text: "I look.".into() },
-                Block::ToolUse { id: "call_1".into(), name: "Read".into(), input: json!({ "file_path": "/workspace/a.rs" }) },
+                Block::Thinking { text: "Let me see.".into(), signature: None, seal: None },
+                Block::Text { text: "I look.".into(), seal: None },
+                Block::ToolUse { id: "call_1".into(), name: "Read".into(), input: json!({ "file_path": "/workspace/a.rs" }), seal: None },
             ]
         );
         assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
@@ -1056,8 +1822,8 @@ pub(crate) mod tests {
             Message {
                 role: Role::Assistant,
                 content: vec![
-                    Block::Thinking { text: "Hm.".into(), signature: None },
-                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }) },
+                    Block::Thinking { text: "Hm.".into(), signature: None, seal: None },
+                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None },
                 ],
             },
             Message {
@@ -1115,8 +1881,8 @@ pub(crate) mod tests {
         assert_eq!(
             answer.message.content,
             [
-                Block::Thinking { text: "Edit it.".into(), signature: Some("sig==".into()) },
-                Block::ToolUse { id: "toolu_1".into(), name: "Edit".into(), input: json!({ "file_path": "/a" }) },
+                Block::Thinking { text: "Edit it.".into(), signature: Some("sig==".into()), seal: None },
+                Block::ToolUse { id: "toolu_1".into(), name: "Edit".into(), input: json!({ "file_path": "/a" }), seal: None },
             ]
         );
         assert_eq!(answer.usage, Usage { input: 10, cache_read: 900, cache_write: 90, output: 42 });
@@ -1136,9 +1902,9 @@ pub(crate) mod tests {
                 role: Role::Assistant,
                 content: vec![
                     // (Another API's thought is left out; Anthropic's is given back.)
-                    Block::Thinking { text: "Hm.".into(), signature: None },
-                    Block::Thinking { text: "Ok.".into(), signature: Some("s".into()) },
-                    Block::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({ "file_path": "/a" }) },
+                    Block::Thinking { text: "Hm.".into(), signature: None, seal: None },
+                    Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
+                    Block::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None },
                 ],
             },
             Message::user("Wait."),
@@ -1261,7 +2027,7 @@ pub(crate) mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![Block::ToolUse { id: "toolu_01:x/y".into(), name: "Read".into(), input: json!({}) }],
+                content: vec![Block::ToolUse { id: "toolu_01:x/y".into(), name: "Read".into(), input: json!({}), seal: None }],
             },
             Message {
                 role: Role::User,
@@ -1339,6 +2105,421 @@ pub(crate) mod tests {
         assert_eq!(body["max_tokens"], 20_000);
         assert!(body.get("tool_choice").is_none());
         assert_eq!(anthropic_body(&Endpoint { limit: None, ..anthropic }, "S", &tools, &[])["max_tokens"], 64_000);
+    }
+
+    /// OpenAI's Responses' events for an answer: its reasoning (summarized in two parts, sealed), its text, then each
+    /// tool call with its arguments in two parts, then its end with the usage (`completed`, or `incomplete` for
+    /// `why`).
+    pub(crate) fn responses_events(text: &str, calls: &[(&str, &str, Value)], incomplete: Option<&str>) -> Vec<Value> {
+        let mut events = vec![
+            json!({ "type": "response.created", "response": { "id": "resp_1", "status": "in_progress" } }),
+            json!({ "type": "response.output_item.added", "output_index": 0, "item": { "type": "reasoning", "id": "rs_1", "summary": [] } }),
+            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": "Let me" }),
+            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": " see." }),
+            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 1, "delta": "Then act." }),
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": { "type": "reasoning", "id": "rs_1", "encrypted_content": "sealed==",
+                "summary": [{ "type": "summary_text", "text": "Let me see." }, { "type": "summary_text", "text": "Then act." }] } }),
+        ];
+        let mut at = 1;
+        if !text.is_empty() {
+            events.push(json!({ "type": "response.output_item.added", "output_index": at, "item": { "type": "message", "id": "msg_1", "role": "assistant", "content": [] } }));
+            events.push(json!({ "type": "response.output_text.delta", "output_index": at, "content_index": 0, "delta": text }));
+            at += 1;
+        }
+        for (id, name, input) in calls {
+            let arguments = input.to_string();
+            let (first, rest) = arguments.split_at(arguments.len() / 2);
+            events.push(json!({ "type": "response.output_item.added", "output_index": at, "item": { "type": "function_call", "id": "fc_x", "call_id": id, "name": name, "arguments": "" } }));
+            events.push(json!({ "type": "response.function_call_arguments.delta", "output_index": at, "delta": first }));
+            events.push(json!({ "type": "response.function_call_arguments.delta", "output_index": at, "delta": rest }));
+            events.push(json!({ "type": "response.function_call_arguments.done", "output_index": at, "arguments": arguments }));
+            at += 1;
+        }
+        let usage = json!({ "input_tokens": 1200, "input_tokens_details": { "cached_tokens": 1000 }, "output_tokens": 30 });
+        events.push(match incomplete {
+            None => json!({ "type": "response.completed", "response": { "id": "resp_1", "status": "completed", "usage": usage } }),
+            Some(why) => json!({ "type": "response.incomplete", "response": { "id": "resp_1", "status": "incomplete", "incomplete_details": { "reason": why }, "usage": usage } }),
+        });
+        events
+    }
+
+    /// Gemini's chunks for an answer: its thought in two parts, its text, then each tool call (its id and its seal as
+    /// Gemini 3 gives them), the last with why it finished (`finish`) and the usage.
+    pub(crate) fn gemini_chunks(text: &str, calls: &[(&str, &str, Value)], finish: &str) -> Vec<Value> {
+        let parts = |parts: Value| json!({ "candidates": [{ "content": { "role": "model", "parts": parts }, "index": 0 }], "responseId": "gem_1" });
+        let mut chunks = vec![
+            parts(json!([{ "text": "Let me", "thought": true }])),
+            parts(json!([{ "text": " see.", "thought": true }])),
+        ];
+        if !text.is_empty() {
+            chunks.push(parts(json!([{ "text": text }])));
+        }
+        for (n, (id, name, input)) in calls.iter().enumerate() {
+            let mut part = json!({ "functionCall": { "id": id, "name": name, "args": input } });
+            if n == 0 {
+                part["thoughtSignature"] = json!("sig-gemini==");
+            }
+            chunks.push(parts(json!([part])));
+        }
+        let mut last = parts(json!([{ "text": "" }]));
+        last["candidates"][0]["finishReason"] = json!(finish);
+        last["usageMetadata"] =
+            json!({ "promptTokenCount": 1200, "cachedContentTokenCount": 1000, "candidatesTokenCount": 20, "thoughtsTokenCount": 10 });
+        chunks.push(last);
+        chunks
+    }
+
+    #[tokio::test]
+    async fn a_responses_answer_streams_in_with_its_reasoning_sealed_and_its_tool_calls() {
+        let events = responses_events("I look.", &[("call_1", "Read", json!({ "file_path": "/workspace/a.rs" }))], None);
+        let (url, seen) = fake_model(vec![Ok(events)]).await;
+        let at = Endpoint {
+            effort: Some("high".into()),
+            thinking: Some("summarized".into()),
+            output: Some(128_000),
+            ..endpoint(&url, Api::Responses)
+        };
+        let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
+        let answer = ask(&client(), &at, "Be good.", &tools, &[Message::user("Look.")]).await.unwrap();
+        let sealed = Some(Seal { api: Api::Responses, data: "sealed==".into() });
+        assert_eq!(
+            answer.message.content,
+            [
+                Block::Thinking { text: "Let me see.\n\nThen act.".into(), signature: None, seal: sealed },
+                Block::Text { text: "I look.".into(), seal: None },
+                Block::ToolUse {
+                    id: "call_1".into(),
+                    name: "Read".into(),
+                    input: json!({ "file_path": "/workspace/a.rs" }),
+                    seal: None
+                },
+            ]
+        );
+        assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
+        assert_eq!((answer.id.as_str(), answer.truncated), ("resp_1", false));
+        let (headers, asked) = seen.lock().unwrap()[0].clone();
+        assert_eq!((headers["authorization"].to_str().unwrap(), headers["x-asked"].to_str().unwrap()), ("Bearer polybius-token", "/v1/responses"));
+        assert_eq!((asked["instructions"].as_str(), asked["store"].as_bool(), asked["stream"].as_bool()), (Some("Be good."), Some(false), Some(true)));
+        assert_eq!(asked["input"], json!([{ "role": "user", "content": [{ "type": "input_text", "text": "Look." }] }]));
+        assert_eq!(asked["reasoning"], json!({ "effort": "high", "summary": "auto" }));
+        assert_eq!(asked["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(asked["tools"][0], json!({ "type": "function", "name": "Read", "description": "Reads.", "parameters": { "type": "object" }, "strict": false }));
+        assert_eq!(asked["max_output_tokens"], OPENAI_OUTPUT);
+        assert!(asked.get("messages").is_none() && asked.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn a_conversation_in_responses_items() {
+        let at = endpoint("http://x/v1", Api::Responses);
+        let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
+        let messages = [
+            Message::user("Look."),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    // (Its own reasoning given back sealed; another API's thoughts are not.)
+                    Block::Thinking { text: "Hm.".into(), signature: None, seal: Some(Seal { api: Api::Responses, data: "enc".into() }) },
+                    Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
+                    Block::Thinking { text: "So.".into(), signature: None, seal: Some(Seal { api: Api::Gemini, data: "g".into() }) },
+                    Block::Text { text: "I list.".into(), seal: None },
+                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None },
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![Block::ToolResult { id: "c1".into(), text: "a.rs".into(), is_error: true, images: vec![picture] }],
+            },
+            Message::user("Also b."),
+        ];
+        let body = responses_body(&at, "S", &[], &messages);
+        assert_eq!(
+            body["input"],
+            json!([
+                { "role": "user", "content": [{ "type": "input_text", "text": "Look." }] },
+                { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "Hm." }], "encrypted_content": "enc" },
+                { "role": "assistant", "content": [{ "type": "output_text", "text": "I list." }] },
+                { "type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{\"command\":\"ls\"}" },
+                { "type": "function_call_output", "call_id": "c1", "output": "Error: a.rs\n\n(This tool gave a picture too, which this model cannot see.)" },
+                { "role": "user", "content": [{ "type": "input_text", "text": "Also b." }] },
+            ])
+        );
+        // No effort, no reasoning asked; nor the most it writes, when neither its catalog nor its room says it.
+        assert!(body.get("reasoning").is_none() && body.get("include").is_none() && body.get("max_output_tokens").is_none());
+        // A model that reads pictures is shown them, after the outputs; the tools barred are said so; the room left.
+        let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
+        let seeing = Endpoint { images: true, tools_barred: true, limit: Some(12_000), effort: Some("low".into()), ..at };
+        let body = responses_body(&seeing, "S", &tools, &messages);
+        let shown = &body["input"][5]["content"];
+        assert_eq!(shown[0]["text"], "The picture that the tool use c1 gave:");
+        assert_eq!(shown[1], json!({ "type": "input_image", "image_url": "data:image/png;base64,AAAA" }));
+        assert_eq!(shown[2]["text"], "Also b.");
+        assert_eq!((body["tool_choice"].as_str(), body["max_output_tokens"].as_u64()), (Some("none"), Some(12_000)));
+        assert_eq!(body["reasoning"], json!({ "effort": "low" }));
+    }
+
+    #[tokio::test]
+    async fn a_responses_answer_cut_short_failed_or_too_long_is_told_as_such() {
+        let failed = vec![
+            json!({ "type": "response.created", "response": { "id": "resp_2" } }),
+            json!({ "type": "response.failed", "response": { "id": "resp_2", "status": "failed",
+                "error": { "code": "context_length_exceeded", "message": "Your input exceeds the context window of this model." } } }),
+        ];
+        let limited = vec![json!({ "type": "error", "code": "rate_limit_exceeded", "message": "Rate limit reached." })];
+        let wrong = vec![json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "Unknown parameter." } })];
+        let unfinished = responses_events("Half", &[], None)[..7].to_vec();
+        let answers = vec![
+            Ok(responses_events("A long", &[], Some("max_output_tokens"))),
+            Ok(failed),
+            Ok(limited),
+            Ok(wrong),
+            Ok(unfinished),
+            Ok(responses_events("", &[], Some("content_filter"))),
+        ];
+        let (url, _) = fake_model(answers).await;
+        let at = endpoint(&url, Api::Responses);
+        let cut = ask_once(&at).await.unwrap();
+        assert!(cut.truncated && cut.message.text() == "A long");
+        assert!(matches!(ask_once(&at).await, Err(Failure::Overflow(_))));
+        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })));
+        assert!(matches!(ask_once(&at).await, Err(Failure::Final { .. })));
+        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })), "a stream that never ended");
+        let Err(Failure::Final { why, .. }) = ask_once(&at).await else { panic!() };
+        assert!(why.contains("declined"), "{why}");
+        // An answer given whole reads as its stream would.
+        let mut reader = Reader::Responses(ResponsesStream::default());
+        let whole = json!({ "id": "resp_9", "status": "completed", "usage": { "input_tokens": 9, "output_tokens": 2 }, "output": [
+            { "type": "message", "content": [{ "type": "output_text", "text": "Hi." }] },
+            { "type": "function_call", "call_id": "t1", "name": "Read", "arguments": "{\"file_path\":\"/a\"}" }] });
+        reader.whole(&whole).unwrap();
+        let answer = reader.finish().unwrap();
+        assert_eq!((answer.id.as_str(), answer.message.text(), answer.usage.input), ("resp_9", "Hi.".to_owned(), 9));
+        assert_eq!(answer.message.tool_uses(), [("t1", "Read", &json!({ "file_path": "/a" }))]);
+    }
+
+    #[tokio::test]
+    async fn a_gemini_answer_streams_in_with_its_thoughts_and_its_seals() {
+        let chunks = gemini_chunks(
+            "I look.",
+            &[("fc_1", "Read", json!({ "file_path": "/workspace/a.rs" })), ("fc_2", "Glob", json!({ "pattern": "*" }))],
+            "STOP",
+        );
+        let (url, seen) = fake_model(vec![Ok(chunks)]).await;
+        let at = Endpoint {
+            model: "gemini-4-neon".into(),
+            effort: Some("high".into()),
+            thinking: Some("level".into()),
+            output: Some(65_536),
+            ..endpoint(&url, Api::Gemini)
+        };
+        let schema = json!({ "$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "additionalProperties": false,
+            "properties": { "file_path": { "type": "string", "description": "The file." } }, "required": ["file_path"] });
+        let tools = [
+            ToolSpec { name: "Read".into(), description: "Reads.".into(), schema },
+            ToolSpec { name: "Now".into(), description: "Says when.".into(), schema: json!({ "type": "object", "properties": {} }) },
+        ];
+        let answer = ask(&client(), &at, "Be good.", &tools, &[Message::user("Look.")]).await.unwrap();
+        assert_eq!(
+            answer.message.content,
+            [
+                Block::Thinking { text: "Let me see.".into(), signature: None, seal: None },
+                Block::Text { text: "I look.".into(), seal: None },
+                Block::ToolUse {
+                    id: "fc_1".into(),
+                    name: "Read".into(),
+                    input: json!({ "file_path": "/workspace/a.rs" }),
+                    seal: Some(Seal { api: Api::Gemini, data: "sig-gemini==".into() }),
+                },
+                Block::ToolUse { id: "fc_2".into(), name: "Glob".into(), input: json!({ "pattern": "*" }), seal: None },
+            ]
+        );
+        assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
+        assert_eq!((answer.id.as_str(), answer.truncated), ("gem_1", false));
+        let (headers, asked) = seen.lock().unwrap()[0].clone();
+        assert_eq!(headers["x-goog-api-key"], "polybius-token");
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(headers["x-asked"], "/v1/models/gemini-4-neon:streamGenerateContent?alt=sse");
+        assert_eq!(asked["systemInstruction"], json!({ "parts": [{ "text": "Be good." }] }));
+        assert_eq!(asked["contents"], json!([{ "role": "user", "parts": [{ "text": "Look." }] }]));
+        assert_eq!(
+            asked["generationConfig"],
+            json!({ "maxOutputTokens": 65_536, "thinkingConfig": { "includeThoughts": true, "thinkingLevel": "high" } })
+        );
+        // The tools' schemas as Gemini takes them: what it does not know left out; one with no parameters, none.
+        assert_eq!(
+            asked["tools"],
+            json!([{ "functionDeclarations": [
+                { "name": "Read", "description": "Reads.", "parameters": { "type": "object", "required": ["file_path"],
+                    "properties": { "file_path": { "type": "string", "description": "The file." } } } },
+                { "name": "Now", "description": "Says when." },
+            ] }])
+        );
+        assert!(asked.get("model").is_none() && asked.get("toolConfig").is_none());
+    }
+
+    #[test]
+    fn a_conversation_in_gemini_contents() {
+        let at = Endpoint { thinking: Some("level".into()), images: true, ..endpoint("http://x/v1", Api::Gemini) };
+        let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
+        let gemini = |data: &str| Some(Seal { api: Api::Gemini, data: data.into() });
+        let messages = [
+            Message::user("Look."),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    // (Its own thought and seals given back; another API's thoughts and seals are not.)
+                    Block::Thinking { text: "Hm.".into(), signature: None, seal: gemini("t") },
+                    Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
+                    Block::Thinking { text: "So.".into(), signature: None, seal: Some(Seal { api: Api::Responses, data: "e".into() }) },
+                    Block::Text { text: "I list.".into(), seal: None },
+                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: gemini("u") },
+                    // (A call it did not see made: told so, for a model that thinks to go on.)
+                    Block::ToolUse { id: "toolu_2".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None },
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    Block::ToolResult { id: "c1".into(), text: "a.rs".into(), is_error: false, images: vec![picture] },
+                    Block::ToolResult { id: "toolu_2".into(), text: "gone".into(), is_error: true, images: Vec::new() },
+                ],
+            },
+            Message::user("Also b."),
+        ];
+        let body = gemini_body(&at, "S", &[], &messages);
+        assert_eq!(
+            body["contents"],
+            json!([
+                { "role": "user", "parts": [{ "text": "Look." }] },
+                { "role": "model", "parts": [
+                    { "text": "Hm.", "thought": true, "thoughtSignature": "t" },
+                    { "text": "I list." },
+                    { "functionCall": { "id": "c1", "name": "Bash", "args": { "command": "ls" } }, "thoughtSignature": "u" },
+                    { "functionCall": { "id": "toolu_2", "name": "Read", "args": { "file_path": "/a" } }, "thoughtSignature": UNSEALED_CALL },
+                ] },
+                { "role": "user", "parts": [
+                    { "functionResponse": { "id": "c1", "name": "Bash", "response": { "name": "Bash", "content": "a.rs" } } },
+                    { "functionResponse": { "id": "toolu_2", "name": "Read", "response": { "name": "Read", "content": "Error: gone" } } },
+                    { "text": "The picture that the tool use c1 gave:" },
+                    { "inlineData": { "mimeType": "image/png", "data": "AAAA" } },
+                    { "text": "Also b." },
+                ] },
+            ])
+        );
+        // No thinking asked, no effort, no most known: no configuration; a model that does not think is told nothing
+        // of a call it did not see made.
+        let plain = Endpoint { thinking: None, ..at.clone() };
+        let body = gemini_body(&plain, "S", &[], &messages);
+        assert!(body.get("generationConfig").is_none());
+        assert!(body["contents"][1]["parts"][3].get("thoughtSignature").is_none());
+        // A model of thinking budgets: its budget from its effort; the tools barred are said so.
+        let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
+        let budget = Endpoint { thinking: Some("budget".into()), effort: Some("medium".into()), tools_barred: true, limit: Some(9000), ..at };
+        let body = gemini_body(&budget, "S", &tools, &[Message::user("Hi.")]);
+        assert_eq!(
+            body["generationConfig"],
+            json!({ "maxOutputTokens": 9000, "thinkingConfig": { "includeThoughts": true, "thinkingBudget": 8192 } })
+        );
+        assert_eq!(body["toolConfig"], json!({ "functionCallingConfig": { "mode": "NONE" } }));
+    }
+
+    #[tokio::test]
+    async fn a_gemini_answer_cut_short_failed_refused_or_too_long_is_told_as_such() {
+        let too_long = "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).";
+        let overflowed = vec![json!({ "error": { "code": 400, "message": too_long, "status": "INVALID_ARGUMENT" } })];
+        let exhausted = vec![json!({ "error": { "code": 429, "message": "Resource has been exhausted.", "status": "RESOURCE_EXHAUSTED" } })];
+        let unfinished = gemini_chunks("Half", &[], "STOP")[..3].to_vec();
+        let blocked = vec![json!({ "promptFeedback": { "blockReason": "PROHIBITED_CONTENT" } })];
+        let answers = vec![
+            Ok(gemini_chunks("A long", &[], "MAX_TOKENS")),
+            Ok(overflowed),
+            Ok(exhausted),
+            Ok(unfinished),
+            Ok(gemini_chunks("", &[], "SAFETY")),
+            Ok(blocked),
+            Ok(gemini_chunks("", &[("", "Read", json!({}))], "MALFORMED_FUNCTION_CALL")),
+            Err(503),
+        ];
+        let (url, _) = fake_model(answers).await;
+        let at = endpoint(&url, Api::Gemini);
+        let cut = ask_once(&at).await.unwrap();
+        assert!(cut.truncated && cut.message.text() == "A long");
+        let Err(Failure::Overflow(why)) = ask_once(&at).await else { panic!() };
+        assert_eq!(stated_window(&why), Some(1_048_576));
+        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })));
+        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })), "a stream that never finished");
+        for _ in 0..2 {
+            let Err(Failure::Final { why, .. }) = ask_once(&at).await else { panic!() };
+            assert!(why.contains("declined"), "{why}");
+        }
+        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })), "a tool call written ill is asked again");
+        assert!(matches!(ask_once(&at).await, Err(Failure::Passing { .. })));
+        // A seal alone, as a stream ends, goes on the part before it; a call without an id is given one; an answer
+        // given whole (a list of its chunks) reads as its stream would.
+        let mut reader = Reader::Gemini(GeminiStream::default());
+        let whole = json!([
+            { "candidates": [{ "content": { "parts": [{ "text": "Hi" }] } }] },
+            { "candidates": [{ "content": { "parts": [{ "text": " there." }, { "functionCall": { "name": "Read", "args": { "file_path": "/a" } } }] } }] },
+            { "candidates": [{ "content": { "parts": [{ "text": "", "thoughtSignature": "end" }] }, "finishReason": "STOP" }], "usageMetadata": { "promptTokenCount": 9 } },
+        ]);
+        reader.whole(&whole).unwrap();
+        let answer = reader.finish().unwrap();
+        assert_eq!(answer.message.text(), "Hi there.");
+        let Block::ToolUse { id, seal, .. } = &answer.message.content[1] else { panic!() };
+        assert!(id.starts_with("call_") && seal == &Some(Seal { api: Api::Gemini, data: "end".into() }), "{id} {seal:?}");
+        assert_eq!(answer.usage.input, 9);
+    }
+
+    #[test]
+    fn a_tools_schema_is_brought_to_what_gemini_takes() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file": { "type": ["integer", "string"], "description": "Its id or its name." },
+                "since": { "type": ["string", "null"], "default": "now", "format": "date-time" },
+                "address": { "type": "string", "format": "uri", "pattern": "^https://" },
+                "kind": { "const": "plain" },
+                "either": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+                "loose": { "type": "object", "properties": {}, "additionalProperties": true },
+                "both": { "allOf": [{ "type": "object", "properties": { "a": { "type": "string" } } }, { "properties": { "b": { "type": "number" } }, "required": ["b"] }] },
+                "list": { "type": "array", "items": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1 } }, "examples": [] } },
+            },
+            "required": ["file"],
+        });
+        assert_eq!(
+            gemini_schema(&schema, true).unwrap(),
+            json!({
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": { "anyOf": [{ "type": "integer" }, { "type": "string" }], "description": "Its id or its name." },
+                    "since": { "type": "string", "format": "date-time", "nullable": true },
+                    "address": { "type": "string", "pattern": "^https://" },
+                    "kind": { "enum": ["plain"] },
+                    "either": { "type": "string", "nullable": true },
+                    "loose": { "type": "object" },
+                    "both": { "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": "number" } }, "required": ["b"] },
+                    "list": { "type": "array", "items": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1 } } } },
+                },
+            })
+        );
+        assert_eq!(gemini_schema(&json!({ "type": "object", "properties": {} }), true), None);
+        assert_eq!(gemini_schema(&json!({ "type": "object" }), true), None);
+    }
+
+    #[test]
+    fn a_seal_its_api_cannot_check_is_let_go() {
+        let mut messages = vec![Message {
+            role: Role::Assistant,
+            content: vec![
+                Block::Thinking { text: "Hm.".into(), signature: None, seal: Some(Seal { api: Api::Responses, data: "e".into() }) },
+                Block::ToolUse { id: "c1".into(), name: "Read".into(), input: json!({}), seal: Some(Seal { api: Api::Gemini, data: "g".into() }) },
+            ],
+        }];
+        assert!(mend(&mut messages, "API Error: 400 The encrypted content for item rs_1 could not be verified."));
+        assert!(messages[0].content.iter().all(|b| !matches!(b, Block::Thinking { seal: Some(_), .. } | Block::ToolUse { seal: Some(_), .. })));
+        assert!(!mend(&mut messages, "API Error: 400 Corrupted thought signature."), "nothing left to let go");
     }
 
     async fn ask_once(at: &Endpoint) -> Result<Answer, Failure> {

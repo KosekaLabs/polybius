@@ -459,7 +459,7 @@ fn effort_choice(id: &str) -> Choice {
 }
 
 /// `GET /api/agents/{id}/models` (a head): the models the agent's own provider lists (through Polybius's harness),
-/// asked of its API with its key, or why they could not be.
+/// asked of its API with its key, those its harness cannot speak with yet apart, or why they could not be.
 pub async fn models(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -468,14 +468,21 @@ pub async fn models(
     let agent = for_head(&state, &me, id).await?;
     let Some(provider) = crate::providers::own(&state, agent.id).await? else {
         let problem = Some("Set its provider up first.".to_owned());
-        return Ok(Json(polybius_protocol::ProviderModels { models: Vec::new(), problem }));
+        return Ok(Json(polybius_protocol::ProviderModels { problem, ..Default::default() }));
     };
     Ok(Json(match catalog_of(&state, &provider).await {
-        Ok(models) => {
-            let models = models.into_iter().map(|m| Choice { id: m.id, label: m.label }).collect();
-            polybius_protocol::ProviderModels { models, problem: None }
+        Ok(listed) => {
+            let (models, unspoken): (Vec<_>, Vec<_>) = listed.into_iter().partition(|m| m.unspoken.is_empty());
+            polybius_protocol::ProviderModels {
+                models: models.into_iter().map(|m| Choice { id: m.id, label: m.label }).collect(),
+                unspoken: unspoken
+                    .into_iter()
+                    .map(|m| polybius_protocol::UnspokenModel { id: m.id, label: m.label, apis: m.unspoken })
+                    .collect(),
+                problem: None,
+            }
         }
-        Err(problem) => polybius_protocol::ProviderModels { models: Vec::new(), problem: Some(problem) },
+        Err(problem) => polybius_protocol::ProviderModels { problem: Some(problem), ..Default::default() },
     }))
 }
 
@@ -567,7 +574,8 @@ pub async fn sign_out_agent(
 /// Sets the agent `agent`'s model and effort, each if given (empty: back to the default), in its
 /// harness's setting (see `harness::setting`). Claude Code on a Claude backend takes a Claude model (one of `MODELS`,
 /// or another by its full name) and one of `EFFORTS`; Polybius's harness, a model its provider lists (with what it says
-/// of it) or another by its name there, and an effort that model offers; another backend, any model it names.
+/// of it; never one it lists as speaking no API the harness speaks) or another by its name there, and an effort that
+/// model offers; another backend, any model it names.
 pub async fn choose(
     state: &AppState,
     agent: &User,
@@ -606,7 +614,15 @@ async fn choose_with(
                 .await?
                 .ok_or_else(|| ApiError::BadRequest("Set the agent's provider up first.".into()))?;
             let listed = catalog_of(state, &provider).await.unwrap_or_default();
-            Some(listed.into_iter().find(|m| m.id == model).map(|m| m.facts).unwrap_or_default())
+            let found = listed.into_iter().find(|m| m.id == model);
+            if let Some(unspoken) = found.as_ref().filter(|m| !m.unspoken.is_empty()) {
+                return Err(ApiError::BadRequest(
+                    words("{model} speaks only APIs Polybius's harness does not speak yet ({apis}).")
+                        .with("model", model)
+                        .with("apis", unspoken.unspoken.join(", ")),
+                ));
+            }
+            Some(found.map(|m| m.facts).unwrap_or_default())
         }
         _ => None,
     };
@@ -2110,9 +2126,28 @@ mod tests {
                   "capabilities": { "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh"] } },
                   "api": { "messages": { "base_url": at("/inference/anthropic/v1/") } },
                   "recommended_api": "messages" },
-                // (Only through an API Polybius does not speak yet: not offered.)
-                { "id": "gpt-5.5", "api": { "responses": { "base_url": at("/inference/openai/v1") } },
+                { "id": "gpt-5.5", "name": "GPT-5.5", "type": "chat",
+                  "capabilities": { "reasoning": { "supported": true, "effort": ["low", "medium", "high"] } },
+                  "api": { "responses": { "base_url": at("/inference/openai/v1") } },
                   "recommended_api": "responses" },
+                // (Recommended through an API Polybius does not speak: through the other it speaks.)
+                { "id": "gemini-4-neon", "name": "Gemini 4 Neon", "type": "chat",
+                  "capabilities": { "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh"] } },
+                  "limit": { "context": 1_048_576, "output": 65_536 },
+                  "api": { "generate-content": { "base_url": at("/inference/google/v1beta") },
+                      "interactions": { "base_url": at("/inference/google/v1beta") } },
+                  "recommended_api": "interactions" },
+                // (A chat model only through an API Polybius does not speak yet: shown, never offered.)
+                { "id": "gemini-deep-think", "name": "Gemini Deep Think", "type": "chat",
+                  "api": { "interactions": { "base_url": at("/inference/google/v1beta") } },
+                  "recommended_api": "interactions" },
+                // (No chat models: not listed at all.)
+                { "id": "gemini-nano-banana", "type": "image",
+                  "api": { "images": { "base_url": at("/inference/google/v1beta") },
+                      "generate-content": { "base_url": at("/inference/google/v1beta") } },
+                  "recommended_api": "images" },
+                { "id": "text-embedding-4", "type": "embedding",
+                  "api": { "embeddings": { "base_url": at("/inference/openai/v1") } } },
             ] });
             (axum::http::StatusCode::OK, Json(list))
         }
@@ -2139,11 +2174,22 @@ mod tests {
         let own = own_now().await;
         assert_eq!((own.kind.as_str(), own.url.as_str(), own.hint.as_deref()), ("opencode-zen", zen.as_str(), Some("…wxyz")));
         assert!(!own.sealed.as_deref().unwrap().contains("zen-key"), "the key is sealed");
-        // Its catalog: the models Polybius speaks with, each with what Zen says of it.
+        // Its catalog: its chat models, each with what Zen says of it, those Polybius speaks with offered, the one it
+        // cannot speak with yet shown apart with the APIs it speaks.
         let listed = catalog_of(&state, &own).await.unwrap();
-        assert_eq!(listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5-5", "kimi-k3.1-pro"]);
+        assert_eq!(
+            listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["claude-opus-5-5", "gemini-4-neon", "gemini-deep-think", "gpt-5.5", "kimi-k3.1-pro"]
+        );
         let Json(models) = models(State(state.clone()), CurrentUser(ada.clone()), Path(claude.id)).await.unwrap();
-        assert_eq!((models.models.len(), models.problem), (2, None));
+        let offered: Vec<&str> = models.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!((offered, models.problem), (vec!["claude-opus-5-5", "gemini-4-neon", "gpt-5.5", "kimi-k3.1-pro"], None));
+        let unspoken = polybius_protocol::UnspokenModel {
+            id: "gemini-deep-think".into(),
+            label: "Gemini Deep Think".into(),
+            apis: vec!["interactions".into()],
+        };
+        assert_eq!(models.unspoken, [unspoken]);
         // A model chosen with what is known of it; an effort it offers, not another.
         choose_with(&state, claude, &code, Some("kimi-k3.1-pro"), None).await.unwrap();
         let facts = choice().await.facts.unwrap();
@@ -2176,6 +2222,24 @@ mod tests {
         assert!(token.starts_with("polybius-") && !answer.to_string().contains("zen-key"));
         // (The same token while the model is the same.)
         assert_eq!(crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"]["token"], token.as_str());
+        // A Gemini model and one of OpenAI's Responses: each its own API, address and thinking, as the gateway reaches
+        // it; one whose APIs Polybius speaks none of is never chosen.
+        choose_with(&state, claude, &code, Some("gemini-4-neon"), Some("xhigh")).await.unwrap();
+        let facts = choice().await.facts.unwrap();
+        assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("gemini"), Some(format!("{site}/inference/google/v1beta"))));
+        let endpoint = crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"].clone();
+        let said = |key: &str| endpoint[key].as_str().map(str::to_owned);
+        let api = (said("api"), said("thinking"), said("effort"));
+        assert_eq!(api, (Some("gemini".into()), Some("level".into()), Some("xhigh".into())));
+        assert_eq!((endpoint["window"].as_u64(), endpoint["output"].as_u64()), (Some(1_048_576), Some(65_536)));
+        choose_with(&state, claude, &code, Some("gpt-5.5"), None).await.unwrap();
+        let facts = choice().await.facts.unwrap();
+        assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("responses"), Some(format!("{site}/inference/openai/v1"))));
+        let endpoint = crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"].clone();
+        assert_eq!((endpoint["api"].as_str(), endpoint["thinking"].as_str()), (Some("responses"), Some("summarized")));
+        let refused = choose_with(&state, claude, &code, Some("gemini-deep-think"), None).await;
+        assert!(matches!(refused, Err(ApiError::BadRequest(_))), "{refused:?}");
+        assert_eq!(choice().await.model.as_deref(), Some("gpt-5.5"));
         // Another kind: its key and model go; the key is never shown back.
         set_provider(&state, ada, claude, Some("anthropic"), None, None).await.unwrap();
         let now = choice().await;
