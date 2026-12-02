@@ -15,7 +15,7 @@
 
 ### `polybius serve`
 
-Runs the server: what `polybius` alone does. It serves the web app and its API on its address (see `polybius port`), runs the agents' work, the backups, the checks for updates and the cleaning of build folders. Usually run by the system service `polybius install` sets up (as its own user, `polybius`), or by a user service where it was installed in a home folder; the service restarts it after an update.
+Runs the server: what `polybius` alone does. It serves the web app and its API on its address (see `polybius port`), runs the agents' work, the backups, the checks for updates and the cleaning of build folders. Usually run by the system service `polybius install` sets up (as its own user, `polybius`), or by a user service set up by hand; the service restarts it after an update.
 
 ### `polybius install`
 

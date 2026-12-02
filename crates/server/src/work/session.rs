@@ -855,7 +855,7 @@ async fn send_once(
             Err(Undelivered::Paused) => return Ok(Sent::Paused),
             Err(Undelivered::Refused(problem)) => {
                 tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.place.0);
-                // (Someone waits: it shows at work meanwhile, and rolling over it ends with its turn.)
+                // (Someone waits: it shows at work meanwhile, and the session ends with its turn.)
                 resident::awaited(at.agent);
             }
             Err(Undelivered::Idle) => {}
@@ -1616,7 +1616,7 @@ pub(super) async fn note_for(at: Seat, text: &str) -> bool {
 /// if it is idle, as `ask` (a note, or a scheduled wake-up). Kept for its `notices` tool. Answers whether it went in.
 async fn message(at: Seat, text: &str, kind: &str, ask: Ask) -> bool {
     let Some(handle) = handle(at) else { return false };
-    // (A session rolling over or retiring takes no more work, Polybius's words included: they wait for it to close, and
+    // (A session ending or retiring takes no more work, Polybius's words included: they wait for it to close, and
     // go to a fresh one, see `resident_told`. Otherwise a wake-up every half hour kept a full session going for ever.)
     if !resident::is_live(at.agent) || resident::ending(at.agent) {
         return false;

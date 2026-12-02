@@ -1072,7 +1072,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 Err(text) => Err(format!("{said_now}\n{text}")),
             }
         }
-        ("restore", _) => Err("Stop the server first (`sudo systemctl stop polybius`, say), then restore.".into()),
+        ("restore", _) => Err(format!("{STOP_FIRST}, then restore.")),
         (command, _) => Err(format!(
             "`{}` is not a command of Polybius: see `polybius help`.",
             if command.is_empty() { "?" } else { command }
@@ -1430,6 +1430,10 @@ const WAY_OUT: &str = "To end it: start the server, which finishes or undoes it 
                        neither version it names can, put back by hand what its journal says, or keep the data as it \
                        stands with `polybius recover --as-is`.";
 
+/// What a command that needs the server stopped says first, for either way it runs.
+const STOP_FIRST: &str =
+    "Stop the server first (`sudo systemctl stop polybius`, or `systemctl --user stop polybius` where it runs as a user service)";
+
 /// Finishes or undoes a rollback stopped in the middle (`polybius recover`), as the server's start would, the server
 /// stopped; or, `--as-is`, leaves one neither program it names can end as it stands (see `rollback::keep_as_is`). With
 /// none, removes the copies of a backup a rollback stopped as it copied left beside the data.
@@ -1445,7 +1449,7 @@ fn recover(layout: &Layout, words: &[String]) -> Result<()> {
             println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
             return Ok(());
         }
-        bail!("Stop the server first (`sudo systemctl stop polybius`, or `systemctl --user stop polybius` where it runs as a user service): its start finishes or undoes it too.")
+        bail!("{STOP_FIRST}: its start finishes or undoes it too.")
     };
     if as_is && journaled {
         match crate::deploy::keep_as_is(layout) {
@@ -1470,7 +1474,7 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let Ok(_lock) = crate::lock_workspace(layout) else {
-        bail!("Stop the server first (`sudo systemctl stop polybius`, say), then restore.")
+        bail!("{STOP_FIRST}, then restore.")
     };
     // (A rollback stopped in the middle is finished or undone first, as the next start would: else that start would
     // take what is restored for what the rollback put in place. The backup it set aside stays: it may be the one
@@ -1703,6 +1707,15 @@ mod tests {
         assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
     }
 
+    /// Waits for the workspace's lock to be free, as a server that stops lets it go: a program another test starts
+    /// holds a copy of the lock's file, taken a moment before, until it runs. 10 s at most, then the call after says it.
+    fn free(layout: &Layout) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::lock_workspace(layout).is_err() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[tokio::test]
     async fn a_command_never_opens_data_a_rollback_left_half_put_back_and_says_the_way_out() {
         let folder = std::env::temp_dir().join(format!("polybius-cli-recover-{}", std::process::id()));
@@ -1723,9 +1736,11 @@ mod tests {
         // A command on the workspace, a restore, a rehearsal: each refuses, saying how to end it; nothing is opened.
         let refused = run_directly(&layout, &words(&["channels"]), false).await.err().unwrap().to_string();
         assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
+        free(&layout);
         let refused = restore(&layout, &words(&["/nowhere/backup"])).await.err().unwrap().to_string();
         assert!(refused.contains("Nothing was restored.") && refused.ends_with(WAY_OUT), "{refused}");
         let data = folder.to_string_lossy();
+        free(&layout);
         let refused = super::run(words(&["--data", &data, "rehearse-migration"])).await.err().unwrap().to_string();
         assert!(refused.contains("A rollback stopped in the middle") && refused.contains("polybius recover"), "{refused}");
         // (An update's rehearsal, on the copies it made, is not refused for it.)
@@ -1735,23 +1750,21 @@ mod tests {
         assert_eq!(std::fs::read(layout.database()).unwrap(), b"");
         // `polybius recover` acts only as one of the two programs, as the others do.
         assert!(recover(&layout, &words(&["--now"])).is_err());
+        free(&layout);
         let refused = recover(&layout, &[]).err().unwrap().to_string();
         assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
         // With `--as-is`, the data is kept as it stands, the server stopped only.
+        free(&layout);
         let lock = crate::lock_workspace(&layout).unwrap();
         assert!(recover(&layout, &words(&["--as-is"])).err().unwrap().to_string().starts_with("Stop the server first"));
         assert!(crate::rollback::journaled(&folder));
         drop(lock);
-        // (A program another test starts at that moment holds a copy of the lock's file until it runs, which keeps the
-        // lock: the test waits for it to let go, as a server that stops would.)
-        let free = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while crate::lock_workspace(&layout).is_err() && std::time::Instant::now() < free {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        free(&layout);
         recover(&layout, &words(&["--as-is"])).unwrap();
         assert!(!crate::rollback::journaled(&folder));
         // Nothing left to do: said, and the copies a rollback stopped as it copied left removed.
         std::fs::create_dir_all(folder.join(".rolling-back-2")).unwrap();
+        free(&layout);
         recover(&layout, &[]).unwrap();
         assert!(!folder.join(".rolling-back-2").exists());
         let _ = std::fs::remove_dir_all(&folder);
