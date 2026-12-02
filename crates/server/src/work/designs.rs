@@ -1,11 +1,11 @@
 //! The agent's design branches: work on another version of a project (a new look, a new feature), kept beside its main
-//! branch for the team to try or review before it is merged. The agent makes one in its copy as a local branch `design/<name>` (from the main branch as it came in), commits there, and
-//! goes back to the main branch; as its work comes in, each such branch comes into the channel's repository onto the
-//! branch of the same name: made there the first time, then moved forward only (never forced: a branch that moved
-//! elsewhere meanwhile is left as it is, and the agent told so). Its commits are checked and signed as those that come
-//! onto the main branch are (see `authorship` and `signed`); commits held for a head's decision wait on a branch of
-//! their own, as any. The main branch never takes a design branch's commits but through a merge someone asks for (a
-//! pull request).
+//! branch for the team to try or review before it is merged. The agent makes one in its copy as a local branch
+//! `design/<name>` (from the main branch as it came in), commits there, and goes back to the main branch; as its work
+//! comes in, each such branch comes into the channel's repository onto the branch of the same name: made there the
+//! first time, then moved forward only (never forced: a branch that moved elsewhere meanwhile is left as it is, and the
+//! agent told so). Its commits are checked and signed as those that come onto the main branch are (see `authorship` and
+//! `signed`); commits held for a head's decision wait on a branch of their own, as any. The main branch never takes a
+//! design branch's commits but through a merge someone asks for (a pull request).
 
 use std::path::Path as FsPath;
 
