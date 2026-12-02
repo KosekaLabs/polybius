@@ -101,6 +101,12 @@ fn session_cookie(name: String, token: String, secure: bool) -> Cookie<'static> 
         .build()
 }
 
+/// The cookie that carries the open session `token` under the name the installation gives it now: after the port
+/// changed (`address::edit`), the admin who moved it stays signed in at the new address.
+pub(crate) fn session_cookie_now(state: &AppState, token: &str) -> Cookie<'static> {
+    session_cookie(state.install().session_cookie(), token.to_owned(), state.secure_cookies)
+}
+
 /// Opens a session for `user_id` (in the installation's accounts) and returns the cookie that carries it (named as the
 /// installation names it, marked secure when people open Polybius over HTTPS).
 pub(crate) async fn open_session(state: &AppState, user_id: Id) -> ApiResult<Cookie<'static>> {
@@ -293,7 +299,7 @@ pub async fn sign_up(
 /// the workspace's copy of its parties takes them in. The workspace's first person is its head; the installation's
 /// first, an admin too, and the invites the server printed at its starts are then spent. No account joins a channel by
 /// itself, the first one included: heads make the channels and add people to them.
-async fn create_account(
+pub(crate) async fn create_account(
     state: &AppState,
     username: &str,
     display_name: &str,
