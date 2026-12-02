@@ -43,7 +43,10 @@ self.addEventListener("fetch", (event) => {
 // Keeps a copy once the page is answered (the worker kept alive until it is in): a copy that cannot be kept (the
 // device's storage full, a browser that keeps nothing) is only not kept, and never fails what was asked.
 function keep(event, put) {
-	event.waitUntil(put().catch(() => {}))
+	const kept = put().catch(() => {})
+	try {
+		event.waitUntil(kept)
+	} catch {}
 }
 
 // The cache, if the browser gives one (none: nothing is kept, everything comes from the network).
