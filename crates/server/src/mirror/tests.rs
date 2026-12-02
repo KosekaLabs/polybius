@@ -433,8 +433,22 @@ async fn what_a_party_made_under_the_handle_their_account_was_made_with_stays_th
         let set = "UPDATE users SET github_login = ?2, github_id = ?3 WHERE id = ?1";
         state.db.conn().await.execute(set, (user.id, login, id)).await.unwrap();
     }
+    // Each one's key made as they signed up (as a sign-up that signs makes it), under the handle their account was
+    // made with: what tells it, where nothing was written.
+    let folder = state.layout.signing_keys();
+    for user in [ada, bo, claude] {
+        let key = std::fs::File::options().write(true).open(folder.join(format!("{}.pub", user.id))).unwrap();
+        key.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis((made + 5_000) as u64)).unwrap();
+    }
+    let signs = crate::handle_history::signs_in(&folder);
+    assert_eq!(signs.len(), 3);
     let none = HashMap::new();
-    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), now).await.unwrap() > 0);
+    // Without them, nothing tells which handle each account was made with: what was made before it was is no one's.
+    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), &[], now).await.unwrap() > 0);
+    let (owners, _) = people(&state).await;
+    assert_eq!(owners.party(&format!("ada@{host}"), (now / 1000 - 86_400) * 1000), None);
+    state.accounts.conn().await.execute("DELETE FROM handle_history", ()).await.unwrap();
+    assert!(crate::handle_history::reconcile(&state.accounts, &none, &HashMap::new(), &signs, now).await.unwrap() > 0);
     crate::signing::write_allowed_signers(&state).await;
     // Each made a signed commit a day before, as `<handle>@host`, the handle their account was made with.
     let work = clone(&state, &data);
@@ -480,6 +494,29 @@ async fn what_a_party_made_under_the_handle_their_account_was_made_with_stays_th
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&public);
+}
+
+#[tokio::test]
+async fn a_rule_kept_before_rules_named_their_party_names_whoever_has_the_username_at_the_next_start() {
+    let (state, data, users, _, _) = workspace("parties").await;
+    let ada = &users[0];
+    let rule = |from: &str, to: &str| AddressRewrite { from: from.into(), to: to.into(), party: None };
+    let kept = MirrorSettings {
+        rewrites: vec![
+            rule("ada@old.example", &format!("{GITHUB_OF}{}", ada.username)),
+            rule("x@old.example", "github:nobody"),
+            rule("y@old.example", GITHUB),
+        ],
+        ..defaults(&state)
+    };
+    write(&state, &settings_key(1), &kept).await.unwrap();
+    assert_eq!(name_parties(&state).await.unwrap(), 1);
+    let named: Vec<Option<Id>> = settings_of(&state, 1).await.rewrites.iter().map(|r| r.party).collect();
+    assert_eq!(named, [Some(ada.id), None, None]);
+    // Named once: the next start has nothing more to do.
+    assert_eq!(name_parties(&state).await.unwrap(), 0);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 #[tokio::test]
@@ -662,8 +699,8 @@ async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes(
     aim(&state, ada, &public).await;
     let admin = standing(&state, ada).await;
     let rewrite = vec![
-        AddressRewrite { from: format!("*@{host}"), to: GITHUB.into() },
-        AddressRewrite { from: "ada@*".into(), to: "github:ada".into() },
+        AddressRewrite { from: format!("*@{host}"), to: GITHUB.into(), party: None },
+        AddressRewrite { from: "ada@*".into(), to: "github:ada".into(), party: None },
     ];
     let form =
         EditMirror { on: Some(true), words: Some(vec!["garden".into()]), rewrites: Some(rewrite), ..EditMirror::default() };
