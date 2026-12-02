@@ -1325,6 +1325,11 @@ fn save_soon(store: Store, url: String, saving: Rc<Saving>, after: Rc<dyn Fn()>)
                     if e.status == 409 {
                         saving.blocked.set(true);
                     }
+                    // The note is gone, or no longer the person's to change: what was kept of it is forgotten, so that
+                    // it does not come back, and fail again, each time it opens (it stays shown while its view does).
+                    if saving.keep && matches!(e.status, 403 | 404) {
+                        keep::forget_note(&url);
+                    }
                     store.fail(e);
                     break;
                 }
@@ -1423,7 +1428,13 @@ impl TextFile {
                                 save_soon(store, url, saving, after);
                             }
                         }
-                        Err(e) => store.fail(e),
+                        Err(e) => {
+                            // The note is gone (or no longer the person's to read): what was kept of it goes too.
+                            if matches!(e.status, 403 | 404) {
+                                keep::forget_note(&url);
+                            }
+                            store.fail(e);
+                        }
                     }
                 });
             })
