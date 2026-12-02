@@ -771,6 +771,11 @@ fn next(stopped: &Stopped, length: Option<Length>, from: f64, reached: f64, hear
                  enough for that before",
                 from_its_start(length)
             ),
+            Busy::NoShorter => format!(
+                "{}, and decoding it from its start did not get there in nearly a whole call, so the next call could \
+                 ask no shorter a part there",
+                from_its_start(length)
+            ),
             Busy::NotBegun => "the model did not even begin that part in a call's time".to_owned(),
         };
         return format!(
@@ -967,10 +972,12 @@ enum Busy {
     /// stretch) though it had nearly all the call's time, or at a speed that would not hear even that in a call's time
     /// once it is reached.
     Heard,
-    /// Given up as it was still reached, decoding the recording from its start: slower than a call allows, though it
-    /// was decoded fast enough for that before; or, though it had nearly all the call's time, so slowly that the next
-    /// call would plan its first part no shorter.
+    /// Given up as it was still reached, decoding the recording from its start slower than a call allows, though it was
+    /// decoded fast enough for that before.
     Reaching,
+    /// Given up as it was still reached, decoding the recording from its start, though it had nearly all the call's
+    /// time: the next call, planned with what reaching was found to cost, would ask no shorter a part there.
+    NoShorter,
     /// Not begun by the worker, though it had nearly all the call's time.
     NotBegun,
 }
@@ -1056,7 +1063,7 @@ enum Stopped {
 /// shorter) though it had nearly all the call's time, or at a speed that would not hear even that much once it is
 /// reached; given up as it was still reached, where reaching it at the speed decoding went now would take longer than
 /// a call (the recording having been decoded fast enough before), or, with nearly all the call's time, where the next
-/// call's first part, planned with the reaching now found, would be no shorter; or not begun by the worker though it
+/// call's first part, planned with the reaching now found, would be no shorter (`Busy::NoShorter`); or not begun by the worker though it
 /// had nearly all the call's time. Otherwise the answer invites another call, which plans that first part differently
 /// whenever it was given up with nearly all the call's time (halved, shorter, or decoded from the start once its seek
 /// hung), and is asked again as it was only when this call began too late to hear it.
@@ -1209,6 +1216,8 @@ where
                 // from the start once its seek hung. One given up in a call begun late is asked again: a call of
                 // its own has the time this one lacked.)
                 let room = GIVEN_UP.saturating_sub(UNREACHABLE_MARGIN).as_secs_f64() - at * reach;
+                // (The next call planned as if it began at once, at this call's first speed: one held later plans a
+                // shorter part still.)
                 let no_shorter = || {
                     let (next, _) = planned_length(first, Duration::ZERO, at, reach, true, before);
                     (at + next).min(end) >= until - 1e-6
@@ -1221,8 +1230,12 @@ where
                     let shortest = until - at <= SHORTEST_GUARANTEED + 1e-6;
                     let too_slow = part_heard_in(slower, reach, room) < SHORTEST_GUARANTEED;
                     ((shortest && whole_call) || too_slow).then_some(Busy::Heard)
+                } else if !reaching {
+                    None
+                } else if fresh(reach) > limit {
+                    Some(Busy::Reaching)
                 } else {
-                    (reaching && (fresh(reach) > limit || (whole_call && no_shorter()))).then_some(Busy::Reaching)
+                    (whole_call && no_shorter()).then_some(Busy::NoShorter)
                 };
                 break;
             }
@@ -1248,8 +1261,10 @@ where
             _ => {}
         }
         spoken += heard.speech.clamp(0.0, until - at);
-        // (The model's own time: without this part's decoding from the recording's start, which is the file's.)
-        took += (hearing.as_secs_f64() - until * part_reach).max(0.0);
+        // (The model's own time: without this part's decoding from the recording's start, which is the file's, as it
+        // was planned (near the start of one not sought in too).)
+        let from_its_start = if from_start || part_reach > 0.0 { decoding.as_secs_f64() } else { 0.0 };
+        took += (hearing.as_secs_f64() - from_its_start).max(0.0);
         if spoken >= MEASURED_SPEECH && took > 0.0 {
             listened.speed = Some(spoken / took);
         }
@@ -2013,6 +2028,12 @@ mod tests {
         let (hold, hear, _) = model();
         let near = listen(0.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), true, hold, hear).await;
         assert!(near.seeking.is_none(), "{near:?}");
+        // Near the start of one known not to be sought in, decoded from its start all the same: its decoding planned
+        // with it, and left out of the model's speed.
+        let (hold, hear, parts) = model();
+        let near = listen(0.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, unsought(), true, hold, hear).await;
+        assert!(parts.get() >= 1 && near.seeking.is_none(), "{near:?}");
+        assert!(near.speed.is_some_and(|s| (s - 1.0).abs() < 1e-6), "{near:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2146,6 +2167,23 @@ mod tests {
         // Its least reaching cost only ever raised by a part given up as it was reached.
         let Some(Seeking::FromStart { decoded: slower, .. }) = heard.seeking else { panic!("{heard:?}") };
         assert!(slower < decoded, "{slower} against {decoded}");
+        // Asked for its last ten seconds, held after 25 seconds of the call: still reached 140 seconds on. A call can
+        // still reach there at the cost found (about 145 seconds), but the next would ask the same ten seconds, no
+        // shorter: busy, for now, and said as such.
+        let (hold, hear, _) = told_by(Duration::from_secs(25), |_, from: f64, until: f64| {
+            let part = crate::transcribe::Part {
+                heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                took: Duration::from_secs(1000),
+                ..crate::transcribe::Part::default()
+            };
+            (part, Some(Progress { reached: Reached::FellBack, decoding: None }))
+        });
+        let heard = listen(2000.0, 2010.0, 2010.0, Instant::now(), FIRST_SPEED, measured, true, hold, hear).await;
+        assert!(!heard.unreachable && heard.busy == Some(Busy::NoShorter), "{heard:?}");
+        let kept = found_length(measured, &heard);
+        let said = next(&Stopped::Time, Some(kept), 2000.0, 2000.0, false, Verdict { busy: heard.busy, unreachable: false }, "");
+        assert!(said.contains("too busy right now to hear past 33:20") && said.contains("no shorter a part"), "{said}");
+        assert!(!said.contains("takes longer than a call"), "{said}");
     }
 
     #[tokio::test(start_paused = true)]
