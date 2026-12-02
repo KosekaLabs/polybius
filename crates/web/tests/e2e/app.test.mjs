@@ -2011,6 +2011,15 @@ async function steps(page) {
 	const apiPath = (rest) => `^/api/(w/[^/]+/)?${rest}$`
 	const signInShows = heading("Sign in to Polybius")
 	const appAgain = `document.readyState === "complete" && !!document.querySelector("aside, nav") && !(${signInShows})`
+	// The page loaded again, once its requests are done (one begun as it goes, cut short, WebKit says as an error of the
+	// page), and waited for until it is a new one (Chromium's reload answers as soon as it starts): the app in it, and
+	// `also`, if given.
+	const reloaded = async (also = "true", what = "the app, loaded again") => {
+		await page.until(`(window.e2eUnderWay || []).length === 0`, "the page's requests done", 20_000)
+		await page.eval(`window.e2eOld = true`)
+		await page.send("Page.reload")
+		await page.until(`!window.e2eOld && ${appAgain} && (${also})`, what, LOAD_MS)
+	}
 	// The sign-in shown, the person signs in again: on this page with their passkey where the browser has one to give
 	// (Chromium's made-up authenticator), else by loading the page again with their session (the step's stand-in: the
 	// session never really ended).
@@ -2019,9 +2028,10 @@ async function steps(page) {
 		// (The calls of the view the sign-in took away, sent as it went, meet the ended session too; then nothing is refused.)
 		await sleep(500)
 		await page.eval(`window.e2eFake ? ((window.e2eFake.rules = []), true) : true`)
-		if (ENGINE === "chromium") await page.click('button[type="submit"]')
-		else await page.send("Page.reload")
-		await page.until(appAgain, "the app, signed in again", LOAD_MS)
+		if (ENGINE === "chromium") {
+			await page.click('button[type="submit"]')
+			await page.until(appAgain, "the app, signed in again", LOAD_MS)
+		} else await reloaded("true", "the app, signed in again")
 	}
 	const unfaked = () => page.eval(`(() => { const fake = window.e2eFake; if (fake) { window.fetch = fake.open; delete window.e2eFake } return true })()`)
 	// The conversation of the test's channel, in sight.
@@ -2052,8 +2062,7 @@ async function steps(page) {
 		}
 		await page.until(signInShows, "the sign-in", 10_000)
 		assert.ok((await page.eval(`window.e2eFake.refused`)).every((r) => /reads$/.test(r)), "only the chosen call was refused")
-		await page.send("Page.reload")
-		await page.until(appAgain, "the app, signed in again", LOAD_MS)
+		await reloaded()
 	})
 
 	await test(page, "a session that ends while the live connection is down shows the sign-in", async () => {
@@ -2073,8 +2082,7 @@ async function steps(page) {
 		})
 		await page.eval(`sessionStorage.setItem("e2e-sockets", "1")`)
 		try {
-			await page.send("Page.reload")
-			await page.until(`${appAgain} && (window.e2eSockets || []).some((s) => s.readyState === 1 && s.url.includes("/live?"))`, "the app, its live connection open", LOAD_MS)
+			await reloaded(`(window.e2eSockets || []).some((s) => s.readyState === 1 && s.url.includes("/live?"))`, "the app, its live connection open")
 			await refusing([{method: "GET", path: apiPath("session")}])
 			await page.eval(`(() => { window.e2eRefuseLive = true; for (const s of window.e2eSockets) if (s.url.includes("/live?")) s.close(); return true })()`)
 			await page.until(signInShows, "the sign-in", 20_000)
@@ -2082,8 +2090,7 @@ async function steps(page) {
 		} finally {
 			await page.eval(`sessionStorage.removeItem("e2e-sockets")`).catch(() => {})
 		}
-		await page.send("Page.reload")
-		await page.until(appAgain, "the app, signed in again", LOAD_MS)
+		await reloaded()
 	})
 
 	await test(page, "a file the session's end refused stays in the box, and goes once the person signs in again", async () => {
