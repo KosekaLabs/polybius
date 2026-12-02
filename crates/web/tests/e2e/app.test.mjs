@@ -1724,6 +1724,31 @@ async function steps(page) {
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 	})
 
+	// A task's link (`/?t=<id>`), in a message: the workspace's Tasks open on the task, lit up a moment; one done since
+	// shows among what was done, unfolded. Each row shows its task's ID, discreetly.
+	await test(page, "a link to a task opens the Tasks on it, lit up, even once it is done", async () => {
+		const {said: open} = await api(page, "GET", `/api/tasks?channel=${channelId}`)
+		const {said: closed} = await api(page, "GET", `/api/tasks?channel=${channelId}&closed=true`)
+		const notes = open.find((t) => t.title === "Write the release notes")
+		const links = closed.find((t) => t.title === "Check the links")
+		assert.ok(notes && links, "the tasks of the step before are not there")
+		assert.match(notes.id, /^[a-z0-9]{12}$/, "a task's ID is not twelve letters and digits")
+		const posted = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the notes](/?t=${notes.id}) and [the links](/?t=${links.id}).`, thread_root: null})
+		assert.ok(posted.status < 300, `the message with the links was not posted (${posted.status})`)
+		for (const [words, task, where] of [["the notes", notes, ".tasks-list-wrap > .tasks-list"], ["the links", links, ".tasks-closed .tasks-list"]]) {
+			const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === ${JSON.stringify(words)})`
+			await page.until(`!!${link}`, `the link to ${words}, shown as a link`)
+			await page.eval(`${link}.scrollIntoView({block: "center"})`)
+			await page.eval(`${link}.click()`)
+			const row = `document.querySelector('.tasks-page ${where} [data-task="${task.id}"]')`
+			await page.until(`!!${row} && ${row}.classList.contains("lit")`, `the task behind ${words}, lit up in the Tasks`)
+			assert.equal(await page.eval(`${row}.querySelector(".tasks-id").textContent.trim()`), task.id, "the row does not show its task's ID")
+			await mark("aside button, nav button, aside li, nav li", channel, "back")
+			await page.click('[data-e2e="back"]')
+			await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+		}
+	})
+
 	await test(page, "a document's page stays inside its miniature", async () => {
 		const {root} = await page.send("DOM.getDocument", {depth: 0})
 		const {nodeId} = await page.send("DOM.querySelector", {nodeId: root.nodeId, selector: 'input[type="file"][multiple]'})

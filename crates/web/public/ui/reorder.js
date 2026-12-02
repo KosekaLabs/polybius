@@ -6,7 +6,7 @@
 // opens the entry and a swipe still scrolls. Then the entry lifts (glass, a soft shadow) and follows the pointer up and
 // down, the entries it passes sliding out of its way, the list scrolling by itself near its visible edges. Let go, it
 // settles into its place, and the list says so with a `polybius-reorder` event (bubbling, its detail {list, ids}: the
-// list's name and its entries' ids in their new order), which the app takes in (chat.rs). Escape, the window losing
+// list's name and its entries' ids in their new order, as strings), which the app takes in (chat.rs). Escape, the window losing
 // the focus, or the browser taking the touch over put it back. A finger that rests and lifts without moving clicks
 // the entry's part marked `data-reorder-hold` (a channel's settings). While a finger drags, the page neither scrolls
 // nor selects text nor shows its callout: the app stops the touch's moves on the list while it is marked
@@ -38,7 +38,7 @@ const pictured = new Map() // list → (id → top), from the last snapshot
 const observed = new WeakSet()
 
 const entries = (list) => [...list.querySelectorAll("[data-reorder-id]")].filter((el) => el.closest("[data-reorder]") === list)
-const idOf = (el) => Number(el.dataset.reorderId)
+const idOf = (el) => el.dataset.reorderId // as the entry gives it: a channel's number, a task's identifier
 const px = (value) => Number.parseFloat(value) || 0
 
 // The element that scrolls the list (the sidebar's), if any.

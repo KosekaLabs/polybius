@@ -2436,14 +2436,16 @@ fn workspace_listing() -> Value {
                 task staying in its list; `done` closes it once its work landed (`note`: what landed; `review`: what your subagent's \
                 review found and ran; refused until a subagent of yours ran to its end since the task began), `drop` \
                 takes it out unfinished (`note`: why, and who decided). Every change is told to the list's people and \
-                written in its log. Answers the task, with how many stay open and the first.",
+                written in its log. Answers the task (its ID, rank and title, and `cite`: how to cite it to people, the \
+                ID as a link), with how many stay open and the first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "patch", "done", "drop"],
                         "description": "What to do." },
                     "list": { "type": "string", "description": "For `add`: the list, `#channel` or `workspace`." },
-                    "task": { "type": "integer", "description": "The task's number (all but `add`), as `tasks` shows it." },
+                    "task": { "type": "string", "description": "The task's ID (all but `add`), as `tasks` shows it: \
+                        letters and digits, never its rank." },
                     "title": { "type": "string", "description": "What it is, in a few words (one line, 200 characters at \
                         most)." },
                     "text": { "type": "string", "description": "What is asked, in full, in Markdown (16,000 characters at \
@@ -2468,16 +2470,17 @@ fn workspace_listing() -> Value {
         {
             "name": "tasks",
             "description": "The tasks, in their order (1 first): a list's (`#channel`, or `workspace`), or every list the \
-                person you work for sees (the workspace's, then each channel's with tasks). Each with its number, rank, \
-                title, text (cut short past 600 characters: `task` for one whole), who asked and when, the message it \
-                came from, its state (open, under way, waiting and on what) and the agent on it; with `closed`, the \
-                latest done or dropped instead, with how each ended. Each list says whether that person may set its \
+                person you work for sees (the workspace's, then each channel's with tasks). Each with its ID, rank, \
+                title, how to cite it to people (`cite`: the ID as a link, the rank and the title), text (cut short \
+                past 600 characters: `task` for one whole), who asked and when, the message it came from, its state \
+                (open, under way, waiting and on what) and the agent on it; with `closed`, the latest done or dropped \
+                instead, with how each ended. Each list says whether that person may set its \
                 order (`may_rank`). Look at it before you start work, and after a compaction: the first open task is next.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "list": { "type": "string", "description": "`#channel`, or `workspace`; not given: every list." },
-                    "task": { "type": "integer", "description": "One task, whole, by its number." },
+                    "task": { "type": "string", "description": "One task, whole, by its ID." },
                     "closed": { "type": "boolean", "description": "true: the latest closed tasks (done or dropped)." },
                     "limit": { "type": "integer", "description": "With `closed`: how many per list (50 if not given, at \
                         most 200)." },

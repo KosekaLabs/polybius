@@ -108,10 +108,12 @@ pub fn listen_for_reorder(store: Store) {
         else {
             return;
         };
-        let ids: Vec<Id> = ids.iter().filter_map(|id| id.as_f64()).map(|id| id as Id).collect();
+        let ids: Vec<String> = ids.iter().filter_map(|id| id.as_string()).collect();
         scope.run_in(|| {
             match list.as_deref() {
-                Some("channels") if store.may_untracked(Act::OrderChannels) => store.reorder_channels(ids),
+                Some("channels") if store.may_untracked(Act::OrderChannels) => {
+                    store.reorder_channels(ids.iter().filter_map(|id| id.parse::<Id>().ok()).collect())
+                }
                 Some(list) if list.starts_with("tasks:") => crate::tasks::reordered(store, list, ids),
                 _ => {}
             }

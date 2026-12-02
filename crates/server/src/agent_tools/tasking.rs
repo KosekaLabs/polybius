@@ -40,10 +40,10 @@ async fn list_named(state: &AppState, given: &str) -> Result<List, String> {
     }
 }
 
-/// The task a tool names by its number, with its list, if the person the agent works for sees it.
+/// The task a tool names by its identifier, with its list, if the person the agent works for sees it.
 async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(Task, List), String> {
-    let Some(id) = args["task"].as_i64() else {
-        return Err("Give the task's number (`task`), as `tasks` shows it.".into());
+    let Some(id) = args["task"].as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+        return Err("Give the task's ID (`task`), as `tasks` shows it: letters and digits, never its rank.".into());
     };
     let found = tasks::task(&state.db, id).await.map_err(said)?;
     let Some(task) = found else { return Err(format!("There is no task {id}.")) };
@@ -70,6 +70,17 @@ async fn handles(state: &AppState) -> Result<HashMap<Id, String>, String> {
     Ok(users.into_iter().map(|u: User| (u.id, format!("@{}", u.username))).collect())
 }
 
+/// How a task is cited to people (see `tasks::link`): its ID as a link, its rank in its list (or how it left it) and
+/// its title.
+fn cited(task: &Task, list: &List) -> String {
+    let place = match task.outcome {
+        None => format!("rank {} in {}", task.rank, list.name()),
+        Some(TaskOutcome::Done) => format!("done, in {}", list.name()),
+        Some(TaskOutcome::Dropped) => format!("dropped, in {}", list.name()),
+    };
+    format!("{}, {place}: {}", tasks::link(&task.id), task.title)
+}
+
 /// A task as the tools show it (its text cut short in a list, unless `whole`).
 fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Value {
     let name = |id: Id| who.get(&id).cloned().unwrap_or_else(|| "someone no longer here".to_owned());
@@ -80,6 +91,7 @@ fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Va
     }
     let mut shown = json!({
         "task": task.id,
+        "cite": cited(task, list),
         "list": list.name(),
         "title": task.title,
         "asked_by": name(task.asked_by),
@@ -244,7 +256,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
         "task": shown(&task, &list, &who, false),
         "list": list.name(),
         "open_in_list": open.len(),
-        "first": open.first().map(|t| json!({ "task": t.id, "title": t.title })),
+        "first": open.first().map(|t| json!({ "task": t.id, "rank": t.rank, "title": t.title, "cite": cited(t, &list) })),
     }))
 }
 
