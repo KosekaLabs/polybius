@@ -720,22 +720,33 @@ impl Store {
     /// once the code that met the problem has finished (it often goes on after saying so, with its own view's state,
     /// which leaving the workspace's screen takes away).
     pub fn fail(&self, error: api::ApiError) {
-        if error.status == 401 && self.phase.get_untracked() == Phase::Ready {
-            self.notice.set(Some(crate::i18n::tr("Your session ended. Sign in again.").into()));
-            let phase = self.phase;
-            spawn_local(async move {
-                if phase.get_untracked() == Phase::Ready {
-                    phase.set(Phase::SignedOut);
-                }
-            });
+        if error.status == 401 {
+            self.session_ended();
             return;
         }
         self.notice.set(Some(error.message));
     }
 
+    /// The server answered that no one is signed in while the workspace shows: back to the sign-in screen, saying why
+    /// (every call's answer comes here, `api::when_signed_out`). Before the workspace shows (signing in, starting), a
+    /// 401 is expected and changes nothing.
+    pub fn session_ended(&self) {
+        if self.phase.get_untracked() != Phase::Ready {
+            return;
+        }
+        self.notice.set(Some(crate::i18n::tr("Your session ended. Sign in again.").into()));
+        let phase = self.phase;
+        spawn_local(async move {
+            if phase.get_untracked() == Phase::Ready {
+                phase.set(Phase::SignedOut);
+            }
+        });
+    }
+
     /// Asks the server who is signed in, and loads the workspace if someone is. While the server cannot be reached (a
     /// restart, a phone still reconnecting to the network), it keeps trying, waiting longer each time.
     pub fn start(self) {
+        api::when_signed_out(move || self.session_ended());
         spawn_local(async move {
             let mut delay = 1_000;
             loop {

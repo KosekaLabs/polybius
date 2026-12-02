@@ -239,13 +239,13 @@ async fn after_restart(state: &AppState, agent: &User) -> Vec<crate::jobs::Place
         Ok(Ok(said)) => said.clone().unwrap_or_default(),
         _ => return Vec::new(),
     };
-    // (Sessions its keepers still hold, which the server did not take back, end first: their work is carried on anew.
-    // Those taken back were before the server served.)
+    // (The session its keeper still holds, if the server did not take it back, ends first: its work is carried on anew.
+    // One taken back was before the server served.)
     let own = crate::agents::state_for(state, agent.id).await;
     // (Its own alone: the folder of the sessions' sockets is the installation's, every workspace's agents in it.)
     let left = crate::keeper::end_left(&own.layout.request_sockets(), &std::collections::HashSet::from([agent.id])).await;
     if left > 0 {
-        tracing::info!("{left} of {}'s sessions its keepers held were not taken back, and ended", agent.username);
+        tracing::info!("{}'s session its keeper held was not taken back, and ended ({left})", agent.username);
     }
     if !works(state, agent.id).await {
         return Vec::new();
@@ -315,22 +315,31 @@ fn carry_on_words(at: &str, said: &str, cut: &crate::under_way::UnderWay) -> Str
 }
 
 /// Carries on, in a new session, the agent's work in `place` for `asker` that its session there ended on its own (its
-/// harness stopped while it was at work, nothing asking it to): told when, whether it had sent a message there in its
-/// last turn (`answered`: it may be done), what came of what it did, and the subagents that stopped with it.
+/// harness stopped while it was at work, nothing asking it to), or that Polybius ended as it stopped reading its input
+/// (`cut`): told when, whether it had sent a message there in its last turn (`answered`: it may be done), what came of
+/// what it did, and the subagents that stopped with it.
 pub(crate) fn carry_on_ended(
     state: &AppState,
     agent: &User,
     asker: Id,
     place: crate::jobs::Place,
     answered: bool,
+    cut: bool,
     subagents: &[crate::under_way::Subagent],
 ) {
     let at = crate::db::utc(now());
     let at = at.get(11..16).unwrap_or(&at);
+    let after = if answered { ", after you had sent a message here" } else { "" };
+    let why = if cut {
+        format!(
+            "Polybius ended your session here at {at} UTC while you were at work{after}: it had stopped reading what \
+             Polybius sent it, and what was being sent then was not given (it comes to you again)."
+        )
+    } else {
+        format!("Your session here ended on its own at {at} UTC while you were at work{after}: nothing asked it to stop.")
+    };
     let mut words = format!(
-        "Your session here ended on its own at {at} UTC while you were at work{}: nothing asked it to stop. What you had \
-         committed came in, and what you left uncommitted is on a branch of its own (`unmerged`).",
-        if answered { ", after you had sent a message here" } else { "" }
+        "{why} What you had committed came in, and what you left uncommitted is on a branch of its own (`unmerged`)."
     );
     words.push_str(&stopped_subagents(subagents));
     words.push_str(
@@ -362,6 +371,16 @@ fn stopped_subagents(subagents: &[crate::under_way::Subagent]) -> String {
 async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs::Place, words: &str, what: &str) {
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else { return };
     let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
+    // (Never in a channel archived since, or one it was taken out of: nothing of it runs there again. While that cannot
+    // be told, it waits for the session's next input.)
+    match crate::work::membership(&own, agent.id, place.0).await {
+        crate::work::Membership::Member => {}
+        crate::work::Membership::Out => {
+            tracing::info!("{} no longer works in channel {}: it does not carry on there", agent.username, place.0);
+            return;
+        }
+        crate::work::Membership::Unknown => return crate::work::note_for(&own, place, agent.id, asker.id, words).await,
+    }
     let Ok(Some(channel)) = crate::chat::channel_by_id(&own.db, place.0).await else { return };
     let words = |_: bool| words.to_owned();
     crate::told::deliver_as_work(&own, &config, agent, &asker, &channel, place.1, &words, SERVING_WAIT, what).await;

@@ -46,9 +46,11 @@ fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard>
 pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
+        // (One wait for the model in all: what is left of it after the live recording's rest, for the whole.)
+        let until = crate::transcribe::deadline();
         let heard_live = match &live {
             Some((owner, key)) if !crate::transcribe::by_command() => {
-                crate::transcribe::live::finish(&state, *owner, key, &path).await
+                crate::transcribe::live::finish(&state, *owner, key, &path, until).await
             }
             _ => None,
         };
@@ -60,7 +62,7 @@ pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
             // (The admins' corrections, on what the command printed too.)
             crate::transcribe::corrected_text(&state, &by_command(id, &path).await).await
         } else if crate::transcribe::on(&state).await {
-            match crate::transcribe::transcript(&state, &path).await {
+            match crate::transcribe::transcript(&state, &path, until).await {
                 Ok(whole) => crate::transcribe::written(heard.insert(whole)),
                 Err(problem) => {
                     tracing::warn!("The transcription of {id} failed: {problem}");
@@ -289,10 +291,43 @@ mod tests {
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
     fn a_live_transcription_amiss_is_transcribed_whole() {
-        let heard = Heard { words: vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }], speech: 1.0 };
+        let words = vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }];
+        let heard = Heard { words, speech: 1.0, from: 0.0, to: 1.2 };
         assert_eq!(kept_live(1, Some(Ok(heard.clone()))), Some(heard));
         assert_eq!(kept_live(1, Some(Err("nothing heard".into()))), None);
         assert_eq!(kept_live(1, None), None);
+    }
+
+    #[tokio::test]
+    async fn a_voice_message_is_transcribed_as_ever_after_an_agent_s_call_is_given_up() {
+        let (state, data, _) = workspace("given-up").await;
+        let heard = r#"{"words":[{"from":0.0,"to":1.0,"text":"Heard"},{"from":1.0,"to":1.5,"text":"again."}],"speech":1.5}"#;
+        let _stand_in = crate::transcribe::StandIn::run(&state, heard, 30, "*slow*").await;
+        let worker = crate::transcribe::StandIn::pid().unwrap();
+        // An agent's call to the model, given up while the model is at it: its work stops.
+        let file = std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap());
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let held = crate::transcribe::hold(&state, crate::transcribe::deadline()).await?;
+            crate::transcribe::heard_of_part(held, &file, "slow.mp3", 0.0, Some(60.0), &[], false, Default::default()).await
+        })
+        .await;
+        assert!(cut.is_err());
+        assert!(crate::transcribe::StandIn::ended(worker).await);
+        // Ada's voice message (attachment 1) is transcribed in the background as ever, by the model loaded again.
+        transcribe_later(state.clone(), 1, None);
+        let mut kept = None;
+        // (Ten seconds at most, for a loaded machine.)
+        for _ in 0..200 {
+            let (attachment, _, _) = crate::files::attachment_by_id(&state.db, 1).await.unwrap().unwrap();
+            kept = attachment.transcript.filter(|t| !t.is_empty());
+            if kept.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(kept.as_deref(), Some("Heard again."));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data);
     }
 
     /// A workspace of its own: Ada (the admin), Bo and Cy; #general (Ada, Bo) with Ada's voice message (attachment 1),

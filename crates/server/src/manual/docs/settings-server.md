@@ -1,6 +1,6 @@
 # Server settings
 
-The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, transcription, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
+The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, transcription, the tools, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
 
 ## Where they are
 
@@ -12,12 +12,14 @@ An **admin** is not a role in a workspace but an access to the server itself: it
 
 What runs, what its source has that is not in it yet, and how Polybius updates (see `updates`).
 
-- **Running** `{version}`: what runs now, with what it follows, and **Up to date**, or the new commits (a new version may need care: read what changed before moving to it). A version built by hand says so; a build whose commit is not in the source's history (rewritten) installs the source's latest when updated.
+- **Running** `{version}`: what runs now, with what it follows, and **Up to date**, or the release to install (from releases), or the new commits (a new version may need care: read what changed before moving to it). A version built by hand says so; a build whose commit is not in the source's history (rewritten) installs the source's latest when updated.
 - **Check now**: checks the source at once.
-- Polybius is updated only from a terminal on the server, in the Server view: `polybius update apply` updates it, `polybius rollback` puts the version before back. Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
-- **Installs updates by itself** (restarting once no call is under way) or **Installs an update only when someone asks, from the server**.
-- **Source**: any git address (https or ssh) or a folder on the server; empty for the project's own repository. Only an admin changes where Polybius updates from.
-- **What Polybius follows**: a version branch (Version branches: fixes and features, never a breaking change), Development (`dev`, for those who develop Polybius: each new commit is an update) or a tag (Tags: it stays on one version).
+- To update now or go back, from a terminal on the server, in the Server view: `polybius update apply` updates it now, `polybius rollback` puts the version before back. Each builds the version (from releases: downloads the release and checks its signature), backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.
+- **Checks every … min** (a folder on the server every minute, another git address every 2 minutes, the releases every hour), and it never installs an update by itself: one starts only when asked (see `updates`, Only when asked).
+- **Updates from**: **Releases** (the project's signed releases, downloaded for this machine: nothing is built on the server) or **Developer mode** (a git repository, built on the server, for those who develop Polybius). Only an admin changes where Polybius updates from.
+- **Repository** (from releases): the repository on GitHub whose releases Polybius installs; empty for the project's own.
+- **Source** (developer mode): any git address (https or ssh) or a folder on the server; empty for the project's own repository.
+- **What Polybius follows**: a version (Versions, from releases: its newest release; Version branches, in developer mode: fixes and features, never a breaking change), in developer mode Development (`dev`, for those who develop Polybius: each new commit is an update) or another branch, or a tag (Tags: it stays on one version).
 - **Agents that may update**: each agent, with **May update**. An agent one lets updates only when someone with a terminal on the server asks it.
 
 ## Workspaces
@@ -59,11 +61,21 @@ How voice messages get their transcripts, and agents transcribe audio and video 
 - **Transcribe speech**: on, voice messages get their transcript as they arrive, and agents transcribe audio and video files when asked (Polybius keeps nothing of those). Parakeet Redux, on the server's processor: no recording leaves the server. Off, voice messages arrive without a transcript (their senders can write one), and agents cannot transcribe files.
 - It says the state of the model: downloading, loading, ready (and the memory it holds), waiting for the busy file, or what failed. A command of the server's may transcribe instead (`POLYBIUS_TRANSCRIBE`).
 - The busy file is set on the server: `polybius transcription busy-file`.
-- **Corrections**: one a line, what the model writes wrongly, then `=>` and what it should be (`Polybus => Polybius`, a name it does not know), applied to every transcript before it is kept (a server command's too): whole words, whatever their case, the punctuation around them kept. **Save** keeps them.
+- **Hints**: one a line, a word or phrase to expect (a name, a product, jargon, a number as it should be written), which the model leans towards as it decodes every transcript, whatever their case (not a server command's): a hint tips a close call, where the model hears it nearly as well as what it would have written, and counts only as whole words (a word begun for a hint stays only if the model hears it to its end). One holding a character the model never writes is refused. 200 at most.
+- **Corrections**: one a line, what the model writes wrongly, then `=>` and what it should be (`Polybus => Polybius`, a name it does not know), applied to every transcript before it is kept (a server command's too): whole words, whatever their case, the punctuation around them kept. **Save** keeps both.
+
+## Tools
+
+The tools that come with Polybius, which the agents' containers are given (see `polybius tools`): Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code, which Polybius itself needs, always (**Included**, no switch); ffmpeg and the Tailscale command line from the system's packages. Admins only.
+
+- Each tool with its version in use (and the others kept), or **Not installed yet**; one from the system says whether the system has it.
+- **Its switch**: turned off, a tool is no longer given to the agents' containers started from then on (one from the system's packages is hidden in them); those running keep what they started with.
+- **Key**, for the tools that take one (Wrangler: a Cloudflare API token; Tailscale: an OAuth client's secret; Node and Python: a private registry's token): sealed on the server, never shown again (only its last characters), and used only by Polybius outside the containers: the agents never see it. Each agent's tools reach the key's host (Cloudflare's API for Wrangler's, Tailscale's for its own) through a proxy of Polybius's, outside its containers, which puts the key into each request; in the containers the tools see a stand-in (`CLOUDFLARE_API_TOKEN=polybius-brokered`), and each use is in the server's log, without the key. A private registry's token (Node's, Python's) is kept, and not used yet: the proxy will add it once the registry's address can be given.
+- **Update now** brings every tool installed and on to its latest version now, as Polybius does each day and after each update of Polybius (never while something builds): each new version is installed beside the one in use, tried in a container, and only then used; the version before is kept, older ones go once no agent's container uses them. Playwright's version moves with Polybius's; when its browsers need libraries the system lacks, the card says to run `sudo polybius install --tools`, and the version before stays in use. **Last checked** says when, and what failed, if anything did.
 
 ## Address
 
-How people reach Polybius. **People open** its address. **Port**: a number from 1 to 65535; Tailscale serves Polybius on this port, over HTTPS, to the team's devices, or Polybius listens on this port itself. **Move**: moving it moves everyone: open links and installed apps then need the new address. On the server: `polybius port`.
+How people reach Polybius. **People open** its address. **Port**: a number from 1 to 65535; Tailscale serves Polybius on this port, over HTTPS, to the team's devices, or Polybius listens on this port itself. **Move**: moving it moves everyone: open links and installed apps then need the new address, and everyone signs in again there (the sign-in is kept per port). On the server: `polybius port`.
 
 ## Agents' server access
 

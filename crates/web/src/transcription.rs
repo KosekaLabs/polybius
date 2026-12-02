@@ -1,9 +1,10 @@
 //! How voice messages are transcribed, in the settings (the admins): one switch, and a line saying where it stands
 //! (downloading the model, loading it, ready and how much memory it holds, or why not), saved at once and read again
-//! every two seconds while something is under way; and the corrections applied to every transcript (a wrong spelling,
-//! then what it should be, one a line), saved with their button.
+//! every two seconds while something is under way; the hints weighed as every transcript is decoded (words or phrases
+//! to expect, one a line); and the corrections applied to every transcript (a wrong spelling, then what it should be,
+//! one a line), both saved with their button.
 
-use polybius_protocol::{Standing, Transcription, corrections_text, parse_corrections};
+use polybius_protocol::{Standing, Transcription, corrections_text, hints_text, parse_corrections, parse_hints};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -56,6 +57,25 @@ fn known_correction_problem(problem: &str) -> Option<&'static str> {
     })
 }
 
+/// A problem with the hints, in the language shown, as for the corrections (`check_hints`).
+fn hint_problem(problem: &'static str) -> &'static str {
+    known_hint_problem(problem).unwrap_or(problem)
+}
+
+fn known_hint_problem(problem: &str) -> Option<&'static str> {
+    Some(match problem {
+        "200 hints at most." => tr("200 hints at most."),
+        "Each hint holds a word at least." => tr("Each hint holds a word at least."),
+        "Each hint is 100 characters at most." => tr("Each hint is 100 characters at most."),
+        "Each hint is given once." => tr("Each hint is given once."),
+        _ => return None,
+    })
+}
+
+/// The fields of the card, as `came` numbers them: the corrections, the hints.
+const CORRECTIONS: usize = 0;
+const HINTS: usize = 1;
+
 /// Whether the line may change by itself soon, and is read again.
 fn under_way(t: &Transcription) -> bool {
     matches!(t.stands, Standing::Downloading { .. } | Standing::Loading | Standing::Failed { .. } | Standing::Busy)
@@ -67,15 +87,23 @@ pub fn transcription_card(store: Store) -> View {
     // The corrections as written in their field, and as last saved (unchanged while they are the same).
     let corrections = create_signal(String::new());
     let saved = create_signal(String::new());
+    // The hints, the same way.
+    let hints = create_signal(String::new());
+    let saved_hints = create_signal(String::new());
     let problem = create_signal(None::<&'static str>);
     let saving = create_signal(false);
-    // (What the server keeps comes into the field, unless something not saved yet is being written there.)
-    let came = move |got: &Transcription| {
-        let text = corrections_text(&got.corrections);
-        if corrections.get_clone_untracked() == saved.get_clone_untracked() {
-            corrections.set(text.clone());
+    // (What the server keeps comes into each field, unless something not saved yet is being written there; and into
+    // the field just saved (`CORRECTIONS` or `HINTS`), whatever it holds.)
+    let fields = move |got: &Transcription| {
+        [(corrections, saved, corrections_text(&got.corrections)), (hints, saved_hints, hints_text(&got.hints))]
+    };
+    let came = move |got: &Transcription, just_saved: Option<usize>| {
+        for (index, (field, kept, text)) in fields(got).into_iter().enumerate() {
+            if just_saved == Some(index) || field.get_clone_untracked() == kept.get_clone_untracked() {
+                field.set(text.clone());
+            }
+            kept.set(text);
         }
-        saved.set(text);
     };
     // Read again, every two seconds while something is under way.
     let read = move || {
@@ -84,7 +112,7 @@ pub fn transcription_card(store: Store) -> View {
                 match api::get::<Transcription>("/api/transcription").await {
                     Ok(got) if info.is_alive() => {
                         let again = under_way(&got);
-                        came(&got);
+                        came(&got, None);
                         info.set(Some(got));
                         if !again {
                             return;
@@ -124,34 +152,61 @@ pub fn transcription_card(store: Store) -> View {
             }
         });
     };
+    let differs = |field: Signal<String>, kept: Signal<String>| field.with(|now| kept.with(|kept| now.trim() != kept.trim()));
     let save = move |_| {
         problem.set(None);
-        let list = match parse_corrections(&corrections.get_clone_untracked()) {
+        // (Each field that changed, both checked before either is sent.)
+        let new_hints = match differs(hints, saved_hints).then(|| parse_hints(&hints.get_clone_untracked())).transpose() {
             Ok(list) => list,
             Err(why) => {
-                problem.set(Some(correction_problem(why)));
+                problem.set(Some(hint_problem(why)));
                 return;
             }
         };
+        let new_corrections =
+            match differs(corrections, saved).then(|| parse_corrections(&corrections.get_clone_untracked())).transpose() {
+                Ok(list) => list,
+                Err(why) => {
+                    problem.set(Some(correction_problem(why)));
+                    return;
+                }
+            };
         saving.set(true);
         spawn_local(async move {
-            let done = api::put::<Transcription>("/api/transcription/corrections", &list).await;
+            // (The hints first: once kept, they are shown as kept, whatever then becomes of the corrections.)
+            let mut failed = None;
+            if let Some(list) = new_hints {
+                match api::put::<Transcription>("/api/transcription/hints", &list).await {
+                    Ok(got) if info.is_alive() => {
+                        came(&got, Some(HINTS));
+                        info.set(Some(got));
+                    }
+                    Ok(_) => return,
+                    Err(e) => failed = Some(e),
+                }
+            }
+            if let Some(list) = new_corrections
+                && failed.is_none()
+            {
+                match api::put::<Transcription>("/api/transcription/corrections", &list).await {
+                    Ok(got) if info.is_alive() => {
+                        came(&got, Some(CORRECTIONS));
+                        info.set(Some(got));
+                    }
+                    Ok(_) => return,
+                    Err(e) => failed = Some(e),
+                }
+            }
             if !info.is_alive() {
                 return;
             }
             saving.set(false);
-            match done {
-                Ok(got) => {
-                    let text = corrections_text(&got.corrections);
-                    corrections.set(text.clone());
-                    saved.set(text);
-                    info.set(Some(got));
-                }
-                Err(e) => store.fail(e),
+            if let Some(e) = failed {
+                store.fail(e);
             }
         });
     };
-    let changed = create_memo(move || corrections.with(|now| saved.with(|kept| now.trim() != kept.trim())));
+    let changed = create_memo(move || differs(corrections, saved) || differs(hints, saved_hints));
     let content = view! {
         div(class="space-y-1") {
             div(class="setting-row") {
@@ -170,6 +225,20 @@ pub fn transcription_card(store: Store) -> View {
                 None => view! { p(class="hint") { (tr("Looking…")) } },
                 Some(t) => view! { p(class="text-sm text-muted") { (standing(&t)) } },
             })
+            label(class="block") {
+                span(class="label") { (tr("Hints")) }
+                textarea(
+                    class="field font-mono text-xs",
+                    rows="4",
+                    "spellcheck"="false",
+                    autocapitalize="off",
+                    placeholder="Polybius",
+                    bind:value=hints,
+                )
+                p(class="hint") {
+                    (tr("One a line: a word or phrase to expect (a name, a product, jargon, a number as it is written). The model leans towards them as it hears, whatever their case."))
+                }
+            }
             label(class="block") {
                 span(class="label") { (tr("Corrections")) }
                 textarea(
@@ -216,6 +285,17 @@ mod tests {
             assert_eq!(known_correction_problem(problem), Some(problem), "{problem:?}");
         }
         assert_eq!(parse_corrections("\n Polybus => Polybius \n\n").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn every_problem_with_the_hints_has_its_words() {
+        let long = "x".repeat(101);
+        let many: String = (0..201).map(|i| format!("w{i}\n")).collect();
+        for text in ["...", &long, "Bo Cy\nbo  cy", &many] {
+            let problem = parse_hints(text).unwrap_err();
+            assert_eq!(known_hint_problem(problem), Some(problem), "{problem:?}");
+        }
+        assert_eq!(parse_hints("\n Polybius \n\n100 000\nL’homme\n").unwrap(), ["Polybius", "100 000", "L'homme"]);
     }
 
     #[test]

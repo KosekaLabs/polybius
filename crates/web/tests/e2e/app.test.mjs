@@ -1914,6 +1914,44 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
 
+	await test(page, "the server's settings show the tools, one turned off and on again, a key never sent back", async () => {
+		await page.click(".server-pill")
+		await page.until(heading("Server"), "the server's view")
+		// The admin's side, where the server's settings are.
+		await mark("button, [role=radio], [role=tab]", "Admin", "server-admin")
+		await page.click('[data-e2e="server-admin"]')
+		await page.until(`!!document.querySelector('[data-tool="wrangler"] [role=switch]')`, "the Tools card")
+		// Every tool shows; those Polybius needs say they are included, with no switch.
+		const shown = await page.eval(`[...document.querySelectorAll("[data-tool]")].map((t) => t.dataset.tool)`)
+		for (const name of ["node", "wrangler", "uv", "python", "rust", "trunk", "playwright", "claude", "ffmpeg", "tailscale"]) {
+			assert.ok(shown.includes(name), `the Tools card has no ${name}: ${shown}`)
+		}
+		assert.equal(await page.eval(`!!document.querySelector('[data-tool="playwright"] [role=switch]')`), false, "a switch for Playwright, which is always on")
+		// Turned off, the server keeps it off (no container started from then on is given it); then on again.
+		const wranglerOn = async () => (await api(page, "GET", "/api/tools")).said?.tools?.find((t) => t.name === "wrangler")?.on
+		for (const on of [false, true]) {
+			await page.click('[data-tool="wrangler"] [role=switch]')
+			await page.until(`document.querySelector('[data-tool="wrangler"] [role=switch]').getAttribute("aria-checked") === "${on}"`, `Wrangler ${on ? "on" : "off"}`)
+			for (let i = 0; i < 50 && (await wranglerOn()) !== on; i++) await sleep(100)
+			assert.equal(await wranglerOn(), on, `the server keeps Wrangler ${on ? "on" : "off"}`)
+		}
+		// One always on cannot be turned off.
+		const refused = await api(page, "PUT", "/api/tools", {name: "playwright", on: false})
+		assert.equal(refused.status, 400, "Playwright turned off")
+		// A key given is never sent back: only its hint.
+		const secret = "cf-example-token-0123456789"
+		const {status, said} = await api(page, "PUT", "/api/tools", {name: "wrangler", key: secret})
+		assert.equal(status, 200, `the key refused: ${JSON.stringify(said)}`)
+		assert.ok(said.tools.find((t) => t.name === "wrangler").key_hint, "no hint of the key")
+		assert.ok(!JSON.stringify(said).includes(secret) && !JSON.stringify((await api(page, "GET", "/api/tools")).said).includes(secret), "the key sent back")
+		await api(page, "PUT", "/api/tools", {name: "wrangler", key: ""})
+		await blursFollowTheMethod(page)
+		// Back to the conversation.
+		await mark("a, button, [role=button], li", channel, "back-to-channel")
+		await page.click('[data-e2e="back-to-channel"]')
+		await page.until(`!!document.querySelector(".pbx-editor") && !document.querySelector(".pbx-editor").closest(".view-layer.away, [inert]")`, "the conversation again")
+	})
+
 	await test(page, "the settings change the mode and the language", async () => {
 		// The stage's two blurs keep the conversation's heights in the settings, and the settings draw none of their own.
 		const stageBlurs = `[...document.querySelectorAll(".main-area > .stage-blur")].map((b) => getComputedStyle(b).visibility === "hidden" ? 0 : Math.round(b.getBoundingClientRect().height))`
@@ -1947,6 +1985,40 @@ async function steps(page) {
 		await mark("[role=option]", "English", "english")
 		await page.click('[data-e2e="english"]')
 		await page.until(heading("Settings"), "the settings in English again", 30_000)
+	})
+
+	await test(page, "a session that ends shows the sign-in at once, and the session cookie is the server's port's", async () => {
+		// Browsers send a host's cookies to every port: named after the port its address shows, the session cookie of a
+		// server beside this one on the host (a test server beside the live one) is another.
+		const {cookies} = await page.send("Network.getCookies", {urls: [site]})
+		const found = cookies.find((c) => c.name.startsWith("polybius_session"))
+		const {name, value, domain, path, expires, httpOnly, secure, sameSite} = found || {}
+		const session = {name, value, domain, path, expires, httpOnly, secure, ...(sameSite ? {sameSite} : {})}
+		const port = new URL(site).port
+		assert.equal(found?.name, port === "3500" ? "polybius_session" : `polybius_session_${port}`, "the session cookie's name")
+		// The session ends under the open app (as when another server on the host took its cookie): whatever meets it
+		// first shows the sign-in at once, never an action failing without a word. Here a language chosen in the
+		// settings, unless the app's own requests met it first (the sign-in then shows already, the language unchanged).
+		await page.send("Network.setCookie", {...session, value: "no-one-s"})
+		const pill = `(() => { if (${heading("Sign in to Polybius")}) return "sign-in";
+			const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
+			if (!pill) return null; pill.setAttribute("data-e2e", "language"); return "pill" })()`
+		if ((await page.until(pill, "the Language menu, or the sign-in")) === "pill") {
+			try {
+				await page.click('[data-e2e="language"]')
+				await mark("[role=option]", "Français", "french")
+				await page.click('[data-e2e="french"]')
+			} catch (problem) {
+				// (The app met the ended session between two clicks: the sign-in took the settings' place.)
+				if (!(await page.eval(heading("Sign in to Polybius")))) throw problem
+			}
+		}
+		await page.until(heading("Sign in to Polybius"), "the sign-in", 10_000)
+		// Its own session back (the step's stand-in for signing in again), the app opens again, still in English.
+		await page.send("Network.setCookie", session)
+		await page.eval(`location.reload()`).catch(() => {})
+		await page.until(`document.readyState === "complete" && !!document.querySelector("aside, nav")`, "the app, signed in again", LOAD_MS)
+		assert.ok(!(await page.eval(heading("Paramètres"))), "the language changed though the session had ended")
 	})
 
 	// Last, as on a phone: a phone's screen, touch for a pointer (the message box types with Polybius's own keyboard

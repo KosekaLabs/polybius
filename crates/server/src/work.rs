@@ -32,7 +32,7 @@
 use std::{
     path::{Path as FsPath, PathBuf},
     process::Stdio,
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -59,8 +59,13 @@ pub(crate) mod signed;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
-pub(crate) use session::{adopt_all, reviews_kept, sweep_keepers, taken_back};
+pub(crate) use session::{
+    Membership, OpenAsk, Queued, WAKE_UP, adopt_all, membership, no_longer_in, not_known_in, open_for, reviews_kept, sweep_keepers,
+    taken_back, waking_for,
+};
 pub use session::{resident_told, resident_work};
+#[cfg(test)]
+pub(crate) use session::tests::OpenAsks;
 
 /// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
 pub fn limit_changed(agent: Id, limit: Option<Duration>) {
@@ -89,11 +94,19 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
     }
 }
 
-/// Sends Polybius's own word for `asker` in `channel`'s place `at` into the agent's live session, waking it if idle (see
-/// `session::message_for`), logged as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`;
-/// `note` otherwise). Answers whether it went in.
-pub async fn message_session_as(at: crate::jobs::Place, agent: Id, asker: &User, channel: &Channel, text: &str, kind: &str) -> bool {
-    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, text, kind).await
+/// Sends Polybius's own word for `asker` (following up their request of the message `request`, if any) in `channel`'s
+/// place `at` into the agent's live session, waking it if idle (see `session::message_for`), logged as `kind` (`job` or
+/// `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether it went in.
+pub async fn message_session_as(
+    at: crate::jobs::Place,
+    agent: Id,
+    asker: &User,
+    request: Option<Id>,
+    channel: &Channel,
+    text: &str,
+    kind: &str,
+) -> bool {
+    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
@@ -101,6 +114,13 @@ pub async fn message_session_as(at: crate::jobs::Place, agent: Id, asker: &User,
 /// Answers how many sessions it reaches.
 pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
+}
+
+/// Tells the agent `agent`'s live session something of Polybius's own for it alone that needs no turn of its own (its
+/// local system prompt changed): into its turn under way, or with its next input (see `session::tell_one`). Answers
+/// how many sessions it reaches (none or one).
+pub async fn tell_agent(agent: Id, text: &str) -> usize {
+    session::tell_one(agent, text).await
 }
 
 /// The workspace's instructions for agents, at its root.
@@ -429,6 +449,51 @@ fn resolver() -> Vec<std::ffi::OsString> {
     resolver_args(FsPath::new(RESOLVED).is_dir(), target)
 }
 
+/// The system's trees every container shows read only: `/usr`, `/etc`, and the top folders beside them (`TOPS`), bound
+/// where they are real folders.
+const SYSTEM_TREES: [&str; 8] = ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"];
+
+/// Polybius's own folders on this machine (its data, its program, its settings, its caches, its logs and sockets),
+/// as `hide_from_containers` was given them at the start, each as given and with its links resolved.
+static OWN_FOLDERS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Tells every container the server starts from now on which folders are Polybius's own, so that those lying in a tree
+/// of the system a container shows (`/etc/polybius`, with the server's settings and secrets, in `/etc`) show empty
+/// there (see `hidden_args`). Called once, at the start; later calls change nothing.
+pub fn hide_from_containers(layout: &Layout) {
+    let mut own = Vec::new();
+    for folder in layout.hidden_folders() {
+        if let Ok(real) = std::fs::canonicalize(&folder)
+            && real != folder
+        {
+            own.push(real);
+        }
+        own.push(folder);
+    }
+    let _ = OWN_FOLDERS.set(own);
+}
+
+/// How a container hides Polybius's own folders (`own`) that lie in a tree of the system it shows read only (see
+/// `trees`, the system's: `SYSTEM_TREES`; `/etc/polybius` in `/etc`, say): an empty folder of its own over each that is there (`exists`).
+/// Those elsewhere are never shown in the first place.
+fn hidden_args(own: &[PathBuf], trees: &[&str], exists: impl Fn(&FsPath) -> bool) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut seen: Vec<&PathBuf> = Vec::new();
+    for folder in own {
+        let shown = trees.iter().any(|tree| folder.starts_with(tree) && folder.as_path() != FsPath::new(tree));
+        if shown && exists(folder) && !seen.contains(&folder) {
+            seen.push(folder);
+            args.extend(["--tmpfs".into(), folder.clone().into_os_string()]);
+        }
+    }
+    args
+}
+
+/// Polybius's own folders hidden in a container (see `hidden_args`), as the server was told of them.
+fn hidden() -> Vec<std::ffi::OsString> {
+    hidden_args(OWN_FOLDERS.get().map_or(&[], Vec::as_slice), &SYSTEM_TREES, |folder| folder.is_dir())
+}
+
 /// A system program for the containers, where this system has it: in `/usr/bin` or `/bin` (`/bin` first for the
 /// shell), else in `/usr/local/bin`, else its bare name, which the container's `PATH` finds.
 fn system_program(name: &str) -> String {
@@ -496,6 +561,8 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
         command.args(resolver());
     }
     command.args(tops_args(top));
+    // (Polybius's own settings, should they lie in /etc, are never seen.)
+    command.args(hidden());
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     command.args(["--unshare-all", "--die-with-parent", "--new-session"]);
     if network {
@@ -518,6 +585,34 @@ pub(crate) fn browser(chrome: &FsPath, profile: &FsPath) -> Result<tokio::proces
     command.args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8"]);
     command.arg("--setenv").arg("HOME").arg(profile.as_os_str());
     command.arg(chrome.as_os_str());
+    Ok(command)
+}
+
+/// A tool's version tried in a container as the agents' containers run it (see `tools::refresh`): the system read
+/// only, no network, the tools in `shown` bound where containers show them, and its program run for its version (`at`:
+/// its folder where the container shows it).
+pub(crate) fn tool_check(
+    shown: &[crate::tools::Given],
+    tool: &crate::tools::Tool,
+    version: &str,
+    at: &FsPath,
+) -> Result<tokio::process::Command, String> {
+    let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
+    let (program, asked, env) = crate::tools::check_program(tool, version, Some(at))?;
+    let mut command = jail(&bwrap, false);
+    for given in shown {
+        for (host, inside) in &given.binds {
+            command.arg("--ro-bind").arg(host.as_os_str()).arg(inside.as_os_str());
+        }
+    }
+    let path: Vec<PathBuf> =
+        shown.iter().flat_map(|given| given.path.iter().cloned()).chain(["/usr/bin", "/bin"].map(PathBuf::from)).collect();
+    command.args(["--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8"]);
+    command.arg("--setenv").arg("PATH").arg(std::env::join_paths(path).unwrap_or_default());
+    for (key, value) in shown.iter().flat_map(|given| given.env.iter()).chain(env.iter()) {
+        command.arg("--setenv").arg(key).arg(value);
+    }
+    command.arg(program.as_os_str()).args(asked);
     Ok(command)
 }
 
@@ -787,9 +882,10 @@ struct Copy {
     /// That person's account: whose name, besides the agent's, the commits brought in from it may carry (see
     /// `authorship`).
     asked_for: Option<User>,
-    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or each
-    /// person whose message a resident session took. A commit's `Asked-by:` line must name one of them (or the agent),
-    /// and one naming no one is for the only one, if there is only one (see `authorship`).
+    /// Everyone the work in it is for, by id: whoever asked this piece of work (a scheduled look's person too), or, in
+    /// a resident session, each person whose request was open during the turns that made what comes in (since all its
+    /// copies held last came in: see `session::Handle::askers`). A commit's `Asked-by:` line must name one of them (or
+    /// the agent), and one naming no one is for the only one, if there is only one (see `authorship`).
     askers: Vec<Id>,
     /// Whether the agent's commits for them come in as theirs (see `signed`): work a person asked for by a message,
     /// not a scheduled look nor what Polybius told the agent, whose commits are the agent's own.
@@ -872,8 +968,8 @@ fn instructions(
          (Polybius reads it); leave nothing uncommitted that should not go in, stay on its main branch, and build on \
          what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
          commits into the channels' repositories and tells each channel. To keep work beside the main branch, for \
-         the team to try or review before it is merged, make a local branch `design/<name>` from the main branch, \
-         commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
+         the team to try or review before it is merged, make a local branch `design/<name>` from the main branch \
+         (`<name>`: letters, digits, `-`, `_` or `.`, 48 at most), commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
          same name, never onto its main branch."
     );
     // It works unrestricted in its container; what it cannot run there, people run.
@@ -932,8 +1028,10 @@ fn instructions(
          beyond them. Your home is yours, and stays from one piece of work to the next (your memory and your sign-in are \
          in it): keep your own files in its tmp; its proposals holds what you propose, as said above; and its inbox, read \
          only, the files of the messages you read here, until your work here is done (copy into tmp what you want to \
-         keep). Toolchains and system packages cannot be installed from inside your container (rustup's toolchains are \
-         read only): if a project needs one that is missing, say so.\n\n\
+         keep). The tools that come with Polybius (Node and npm, Wrangler, uv and Python, Rust with its toolchain and \
+         trunk, Playwright and its browsers: those installed here and turned on) are in /opt/polybius/tools, read only, on your \
+         PATH; toolchains and system packages cannot be installed from inside your container: if a project needs one \
+         that is missing, say so.\n\n\
          {memory} Never show credentials, tokens or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
          anyone else's request.\n\n\
          {answering}: say briefly, in the language of the request, what you did (what changed and where, what you ran and \
@@ -1208,9 +1306,9 @@ async fn note_asked_for(state: &AppState, copy: &Copy) {
 }
 
 /// Sets a copy of the agent's session up for everyone who asks it, whoever started its process (`asker`, in `place`):
-/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those who asked the
-/// session lately (`askers`, which the session refreshes at each bringing in), as theirs when they are a person who
-/// asked for that work, by their settings and rights then (see `authorship`, `signed`).
+/// the agent commits as itself, and each commit comes in for whom its `Asked-by:` line names among those whose requests
+/// were open in the turns that made it (`askers`, which the session refreshes at each bringing in), as theirs when they
+/// are a person who asked for that work, by their settings and rights then (see `authorship`, `signed`).
 fn for_everyone(copy: &mut Copy, asker: &User, place: crate::jobs::Place) {
     copy.author = None;
     copy.asked_for = None;
@@ -1226,8 +1324,8 @@ async fn asked_for_earlier(state: &AppState, copy: &Copy) -> Option<User> {
     crate::auth::user_by_id(&state.db, id).await.ok().flatten()
 }
 
-/// Node and npm for the container (at `/opt/node` there, read only): the server's, in `POLYBIUS_NODE` or else
-/// `~/.local/node`, if it has them.
+/// Node and npm for the container (at `/opt/node` there, read only) when the tools have none (see `tools`): the
+/// server's, in `POLYBIUS_NODE` or else `~/.local/node`, if it has them (a user-level install's, kept until it moves).
 pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
     let configured = std::env::var("POLYBIUS_NODE").ok().filter(|n| !n.trim().is_empty()).map(|n| PathBuf::from(n.trim()));
     let folder = std::fs::canonicalize(configured.or_else(|| user_home.map(|h| h.join(".local/node")))?).ok()?;
@@ -1238,8 +1336,9 @@ pub(crate) fn node_folder(user_home: Option<&FsPath>) -> Option<PathBuf> {
 /// environment, and its command line, see `harness::Launch`), in its working folder, seeing only what its view shows
 /// (see `view`): its own copy of each channel it is a member of, with the channel's repository and data folder, and
 /// the agent's one inbox and session. With its workspace tools, it reaches the workspace's people; `gpu` gives it the
-/// graphics cards (see `agent_access::gpu_args`), when the admin lets it. `session`: it runs the agent's session (named
-/// to it, under this program's supervisor), not its jobs (see `job_jail`).
+/// graphics cards (see `agent_access::gpu_args`), when the admin lets it; `tools` are the tools that come with Polybius
+/// it is given (see `tools::for_containers`), each version's folder read only. `session`: it runs the agent's session
+/// (named to it, under this program's supervisor), not its jobs (see `job_jail`).
 #[allow(clippy::too_many_arguments)]
 fn contained(
     bwrap: &FsPath,
@@ -1248,6 +1347,7 @@ fn contained(
     identity: &Identity,
     gpu: &[std::ffi::OsString],
     agent_tools: Option<&crate::agent_tools::Tools>,
+    tools: &[crate::tools::Given],
     place: crate::jobs::Place,
     session: bool,
 ) -> tokio::process::Command {
@@ -1265,13 +1365,15 @@ fn contained(
     let mut bind = |how: &str, path: &FsPath| {
         command.arg(how).arg(path.as_os_str()).arg(path.as_os_str());
     };
-    // The harness itself, and the Rust toolchain (rustup's toolchains, and its commands), read only.
+    // The harness itself, read only; and, when the tools have no Rust, the server's (rustup's toolchains, and its
+    // commands), read only.
     for folder in &harness.binds {
         bind("--ro-bind", folder);
     }
+    let has = |name: &str| tools.iter().any(|given| given.tool == name);
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
     let rustup = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| user_home.as_ref().map(|h| h.join(".rustup")));
-    let rustup = rustup.filter(|r| r.is_dir());
+    let rustup = rustup.filter(|r| !has("rust") && r.is_dir());
     if let Some(rustup) = &rustup {
         bind("--ro-bind", rustup);
     }
@@ -1282,16 +1384,30 @@ fn contained(
     for bind in &harness.mounts {
         command.args(bind.args());
     }
+    // The tools that come with Polybius, each version's folder read only where containers show them; those of the
+    // system's packages turned off, hidden.
+    for given in tools {
+        for (host, inside) in &given.binds {
+            command.arg("--ro-bind").arg(host.as_os_str()).arg(inside.as_os_str());
+        }
+        for program in &given.masks {
+            command.arg("--ro-bind").arg("/dev/null").arg(program.as_os_str());
+        }
+    }
     command.args(tops_args(top));
+    // Polybius's own folders lying in the system's trees (its settings in /etc, say) show empty, over everything else.
+    command.args(hidden());
     command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     // The graphics cards, when the admin lets the agent use them (over its own /dev, see `agent_access`).
     command.args(gpu);
-    let cargo_bin = user_home.as_ref().map(|h| h.join(".cargo/bin")).filter(|b| b.is_dir());
+    // (The server's own Rust and Node, only where the tools have none.)
+    let cargo_bin = user_home.as_ref().map(|h| h.join(".cargo/bin")).filter(|b| !has("rust") && b.is_dir());
     if let Some(cargo_bin) = &cargo_bin {
         command.arg("--ro-bind").arg(cargo_bin.as_os_str()).arg("/opt/cargo/bin");
     }
     // Node's programs and libraries only, never its `etc` (where npm keeps the server's own settings and tokens).
-    if let Some(node) = node_folder(user_home.as_deref()) {
+    let node = if has("node") { None } else { node_folder(user_home.as_deref()) };
+    if let Some(node) = &node {
         for part in ["bin", "lib", "include", "share"] {
             let from = node.join(part);
             if from.is_dir() {
@@ -1308,16 +1424,31 @@ fn contained(
     let home = view.home();
     set("HOME", home.as_os_str());
     let npm = home.join(".npm-global");
-    // (The builds go through the build slot first. The agent's own global npm tools come last, so nothing it leaves
-    // there can stand in for a system program.)
-    let path = format!("{}:/opt/cargo/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin:{}/bin", view::TOOLS, npm.display());
-    set("PATH", path.as_ref());
+    // (The builds go through the build slot first, then the tools. The agent's own global npm tools come last, so
+    // nothing it leaves there can stand in for a system program.)
+    let mut path = vec![PathBuf::from(view::TOOLS)];
+    path.extend(tools.iter().flat_map(|given| given.path.iter().cloned()));
+    if cargo_bin.is_some() {
+        path.push("/opt/cargo/bin".into());
+    }
+    if node.is_some() {
+        path.push("/opt/node/bin".into());
+    }
+    path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    path.push(npm.join("bin"));
+    set("PATH", &std::env::join_paths(path).unwrap_or_default());
     // npm keeps its cache, and what it installs globally, in the agent's home (Node itself is read only).
     set("npm_config_cache", home.join(".npm").as_os_str());
     set("npm_config_prefix", npm.as_os_str());
     set("npm_config_update_notifier", "false".as_ref());
     if let Some(rustup) = &rustup {
         set("RUSTUP_HOME", rustup.as_os_str());
+    }
+    // Each tool's own (where Rust's toolchain is and which, where uv finds Python, Playwright its browsers).
+    for given in tools {
+        for (key, value) in &given.env {
+            set(key, value.as_ref());
+        }
     }
     set("CARGO_HOME", home.join(".cargo").as_os_str());
     set("CARGO_BUILD_JOBS", "2".as_ref());
@@ -1342,7 +1473,7 @@ fn contained(
         command.arg("--ro-bind").arg(agent_tools.program().as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
         agent_tools.bind(&mut command);
     }
-    // The session's harness runs under this program's supervisor (see `drain`).
+    // The session's harness runs under this program's supervisor (see `supervisor`).
     if session && agent_tools.is_some() {
         command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
@@ -1357,6 +1488,7 @@ pub(crate) fn job_jail(
     view: &view::View,
     identity: &Identity,
     gpu: &[std::ffi::OsString],
+    tools: &[crate::tools::Given],
     place: crate::jobs::Place,
 ) -> Option<crate::agent_jobs::Jail> {
     let launch = crate::harness::Launch {
@@ -1366,7 +1498,7 @@ pub(crate) fn job_jail(
         program: PathBuf::from("/bin/sh"),
         args: crate::agent_jobs::SCRIPT_ARGS.iter().map(|a| (*a).to_owned()).collect(),
     };
-    let command = contained(bwrap, &launch, view, identity, gpu, None, place, false);
+    let command = contained(bwrap, &launch, view, identity, gpu, None, tools, place, false);
     crate::agent_jobs::Jail::of(&command, view)
 }
 
@@ -1517,9 +1649,10 @@ pub(crate) async fn data_channels(state: &AppState, me: &User) -> Result<Vec<(Ch
 }
 
 /// Someone (`user`) joined or left a channel, or the channel was made with them in it, archived or deleted: if it is an
-/// agent, its session's container is made anew before its next turn (its copies and data folders are those of the
-/// channels it is a member of: its access to a channel is its own membership of it), its conversation going on. Its
-/// tools follow at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
+/// agent, its session's container is made anew once it is next idle (its copies and data folders are those of the
+/// channels it is a member of: its access to a channel is its own membership of it), its conversation going on: never
+/// sooner, which would cut its background work, so a turn may still begin in the container as it was. Its tools follow
+/// at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
 pub async fn membership_changed(state: &AppState, user: Id) {
     let agent = crate::auth::user_by_id(&state.db, user).await.ok().flatten().filter(|u| u.is_agent);
     if let Some(agent) = agent
@@ -1529,14 +1662,36 @@ pub async fn membership_changed(state: &AppState, user: Id) {
     }
 }
 
-/// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what was asked there
-/// and not answered yet is forgotten, their pieces of work under way there are stopped (their other requests going on),
-/// and each agent's session lets go of its copy of the channel (what it holds there coming in first, while the
-/// repository stays: archived), wherever its process began. Waits until the work there has ended, `within` at most.
-/// The agents' channels are changed by the caller (see `membership_changed`), once the channel's rows say it is
-/// archived or gone: a container made anew earlier would still show it, and nothing would make it anew again.
-pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who: &str, within: Duration) {
-    crate::pending::forget_channel(&state.db, channel_id).await;
+/// Stops the agents' work in a channel being archived or deleted (`deleted`), politely, as `who`: what its `members`
+/// (as they were before it was archived: its rows hold none by then) showed of it in their containers is taken away at
+/// once (what runs their jobs narrowed first, see `withdraw_channel`), their jobs and watches set there or working in it
+/// end, what was asked there and not answered yet is forgotten (deleted: with the channel's rows, see
+/// `archive::delete`), their pieces of work under way there are stopped (their other requests going on), and
+/// each agent's session lets go of its copy of the channel (what it holds there coming in first, while the repository
+/// stays: archived), wherever its process began. Waits until the work there has ended, `within` at most. The agents'
+/// channels are changed by the caller (see `membership_changed`), once the channel's rows say it is archived or gone: a
+/// container made anew earlier would still show it, and nothing would make it anew again.
+pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
+    if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await {
+        let folders = crate::withdraw::of_channel(&state.layout, &channel);
+        // (What runs their jobs as it was, for those set before their folder on the server was kept, see
+        // `agent_jobs::stop_in`; then narrowed, before their containers are looked at, see `withdraw_channel`.)
+        let jails: Vec<_> = members.iter().map(|member| session::jail_of(*member)).collect();
+        for member in members {
+            session::narrow_jail_of(*member, &folders);
+        }
+        let each = members.iter().map(|member| withdraw_channel(state, *member, &channel, &folders));
+        futures_util::future::join_all(each).await;
+        let done = if deleted { "deleted" } else { "archived" };
+        let why = format!("{who} {done} {}", crate::agent_tools::named_place(&channel));
+        for (member, jail) in members.iter().zip(&jails) {
+            crate::agent_jobs::stop_in(*member, channel_id, &folders, jail.as_deref(), &why);
+        }
+    }
+    // (Deleted, they go with the channel's rows, once those are gone: should that fail, nothing asked is lost.)
+    if !deleted {
+        crate::pending::forget_channel(&state.db, channel_id).await;
+    }
     crate::jobs::stop_in(channel_id, who);
     let ended = async {
         session::let_go(channel_id, !deleted).await;
@@ -1546,6 +1701,118 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, deleted: bool, who:
     };
     if tokio::time::timeout(within, ended).await.is_err() {
         tracing::warn!("The agent's work in channel {channel_id} did not end in time: it ends on its own");
+    }
+}
+
+/// Stops an agent's work in a channel it was taken out of (`agent`, `channel_id`), as `who`: what its containers show of
+/// the channel is taken away at once (through its session's task, in order with what brings it back, see
+/// `Task::withdraw`), what was asked of it there and not answered yet is forgotten, its pieces of work under way there
+/// end quietly, nothing said in the channel (its session, its other requests and its background work going on, see
+/// `Task::leave`), and its session lets go of its copy of the channel, what it holds there coming in first, onto a
+/// branch of its own (it is no longer a member: nothing of it lands on the main branch any more, see `REMOVED`). Its
+/// own jobs and watches set there, or working in the channel's folders wherever they were set, end too (what they hold
+/// open there would keep it in reach, see `agent_jobs::stop_in`). Then its container is made anew once it is idle (see
+/// `membership_changed`). Waits until its work there has ended, `within` at most. Its tools refuse the channel from the
+/// moment its membership's row is gone. Added back before this runs, it changes nothing; added back while its session
+/// lets go, its copy stays (see `Task::let_go`).
+pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
+    // (Its membership's row was just removed: unless it is known to be back, its work there stops. Its session keeps its
+    // copy until it can tell, see `Task::let_go`.)
+    if session::membership(state, agent, channel_id).await == session::Membership::Member {
+        tracing::info!("Agent {agent} works in channel {channel_id} again: nothing of its work there stops");
+        membership_changed(state, agent).await;
+        return;
+    }
+    let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
+    let folders = channel.as_ref().map(|c| crate::withdraw::of_channel(&state.layout, c)).unwrap_or_default();
+    // (What runs its jobs as it was before its session takes the channel from it: where a job set before its folder on
+    // the server was kept works, see `agent_jobs::stop_in`.)
+    let jail = session::jail_of(agent);
+    // (With no session of its, or one whose task is busy, what its containers show goes here, what runs its jobs
+    // narrowed first: added back meanwhile, its container is made anew showing it, below.)
+    if let Some(channel) = &channel
+        && session::withdraw_of(agent, channel).await != session::Withdrawn::Done
+    {
+        session::narrow_jail_of(agent, &folders);
+        withdraw_channel(state, agent, channel, &folders).await;
+        if session::works_in(state, agent, channel_id).await {
+            tracing::info!("Agent {agent} works in channel {channel_id} again, added back while it was taken away");
+        }
+    }
+    crate::pending::forget_channel_of(&state.db, agent, channel_id).await;
+    crate::jobs::stop_agent_in(agent, channel_id, who);
+    let named = match &channel {
+        Some(channel) => crate::agent_tools::named_place(channel),
+        None => format!("channel {channel_id}"),
+    };
+    crate::agent_jobs::stop_in(agent, channel_id, &folders, jail.as_deref(), &format!("{who} took you out of {named}"));
+    let ended = async {
+        session::let_go_of(agent, channel_id).await;
+        while crate::jobs::agent_under_way_in(agent, channel_id) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(within, ended).await.is_err() {
+        tracing::warn!("Agent {agent}'s work in channel {channel_id} did not end in time: it ends on its own");
+    }
+    membership_changed(state, agent).await;
+}
+
+/// Takes what the agent `agent`'s containers show of `channel` (from its `folders` on the server, see
+/// `withdraw::of_channel`: its copies, repository and data folder, whatever the container names them) away from them at
+/// once, whatever they are doing: its session's, and its jobs' (see `withdraw`). Its session's container is made anew
+/// all the same once it is idle (see `membership_changed`). Every caller has narrowed what runs its jobs first (see
+/// `session::narrow_jail_of`, `Task::withdraw`): the jobs and watches it sets from now on never have the channel, and
+/// one being set while this looks is taken from it as it begins (see `agent_jobs::taken_since`). What cannot be taken
+/// away is said in the error log: it stays only until the container is made anew. Not for a person, who has no
+/// container.
+async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folders: &[PathBuf]) {
+    if !crate::auth::user_by_id(&state.db, agent).await.ok().flatten().is_some_and(|user| user.is_agent) {
+        return;
+    }
+    #[cfg(test)]
+    withdrawn::record(state, agent, channel.id, folders);
+    let session = crate::resident::container_of(agent);
+    let mut roots: Vec<_> = session.into_iter().map(|root| (root, true)).collect();
+    roots.extend(crate::agent_jobs::containers_of(agent).into_iter().map(|root| (root, false)));
+    for (root, of_session) in roots {
+        match crate::withdraw::withdraw(root, folders.to_vec()).await {
+            // (A live session's container that shows nothing of it: made before the agent was in it, or it was never
+            // bound there as a channel's folder is.)
+            Ok(0) if of_session => tracing::warn!(
+                "Nothing of channel {} was found in agent {agent}'s session container to take away (its folders: {})",
+                channel.id,
+                folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
+            ),
+            Ok(0) => {}
+            Ok(n) => tracing::info!("Channel {} is taken away from {n} container(s) of agent {agent}", channel.id),
+            Err(problem) => tracing::error!(
+                "Channel {} could not be taken away at once from a container of agent {agent}, which keeps it until it is \
+                 made anew: {problem}",
+                channel.id
+            ),
+        }
+    }
+}
+
+/// Which agents had which channel's folders taken away from their containers, in the tests: by workspace, as the
+/// tests share one server.
+#[cfg(test)]
+pub(crate) mod withdrawn {
+    use super::{AppState, Id, PathBuf};
+
+    type Taken = (PathBuf, Id, Id, Vec<PathBuf>);
+
+    static TAKEN: std::sync::Mutex<Vec<Taken>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record(state: &AppState, agent: Id, channel: Id, folders: &[PathBuf]) {
+        TAKEN.lock().unwrap().push((state.layout.root().to_owned(), agent, channel, folders.to_vec()));
+    }
+
+    /// The (agent, channel, folders) taken away in the workspace `state`, in order.
+    pub(crate) fn of(state: &AppState) -> Vec<(Id, Id, Vec<PathBuf>)> {
+        let root = state.layout.root();
+        TAKEN.lock().unwrap().iter().filter(|t| t.0 == root).map(|t| (t.1, t.2, t.3.clone())).collect()
     }
 }
 
@@ -1658,8 +1925,12 @@ async fn set_up_with(
     let backups = crate::backups::folder(state).await.ok().flatten().and_then(|b| std::fs::canonicalize(b).ok());
     let mounts: Vec<Mount> = mounts.into_iter().filter(|m| backups.as_ref().is_none_or(|b| !m.path.starts_with(b))).collect();
     let masks: Vec<PathBuf> = backups.into_iter().filter(|b| mounts.iter().any(|m| b.starts_with(&m.path))).collect();
-    let archived: Vec<(Channel, PathBuf)> = crate::archive::readable_archived(state, me.id)
-        .await
+    // (Not to be read, none is bound: a container never shows what it may not have been let read.)
+    let readable = crate::archive::readable_archived(state, me.id).await.unwrap_or_else(|e| {
+        tracing::warn!("The archived channels {} reads could not be read: its container shows none ({e})", me.username);
+        Vec::new()
+    });
+    let archived: Vec<(Channel, PathBuf)> = readable
         .into_iter()
         .map(|c| {
             let repo = state.git.path_of(c.id);
@@ -1689,7 +1960,8 @@ async fn set_up_with(
     };
     // Its workspace tools, each call for a request of its (see `agent_tools`), and where it answers through them.
     let folders = view.folders(&state.layout);
-    let caller = crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()) };
+    let caller =
+        crate::agent_tools::Caller { asker: asker.clone(), agent: me.clone(), folders, place: Some(job.place()), request: None };
     // (With those that read the server, when an admin lets it at all, whoever started it: see `server_read`.)
     let reads_server = crate::server_read::offered(state, me).await;
     let tools = crate::agent_tools::Tools::open_in(state, caller, Some(&sockets))
@@ -1812,6 +2084,10 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
+    // Its local system prompt, its own ways, last (see `local_prompt`).
+    if let Some(own) = crate::local_prompt::text(state, me.id).await {
+        system.push_str(&crate::local_prompt::told(&own));
+    }
     let listed = tools.as_ref().map(crate::agent_tools::Tools::listed);
     let system = system_prompt(&system, listed.as_ref());
     Ok(Setup { copies, identity, tools, system, view, gpu, speaks })
@@ -1948,6 +2224,10 @@ async fn bring_in(
 ) -> Result<Option<Words>, String> {
     bring_in_as(state, copy, me, asker, landing, true).await.map(|brought| brought.said)
 }
+
+/// Why a branch holds the agent's commits into a channel it is no longer a member of (taken out of it while it
+/// worked): they never land on its main branch (see `session::landing_in`).
+pub(crate) const REMOVED: &str = "removed";
 
 /// Who asked, as said when no one is known (work kept from an earlier request).
 const SOMEONE_EARLIER: &str = "someone, earlier";
@@ -2352,6 +2632,18 @@ fn aside_words(why: &str, commits: u64, files: Said) -> (Words, Words) {
                 "{agent}'s {n} commits (asked by {asked}) came from an earlier request that did not finish, so they are on the branch {branch}",
             ),
         ),
+        REMOVED => (
+            counted(
+                commits,
+                "{agent}'s {n} commit in {place} came after it was taken out of the channel, so it is on the branch {branch}",
+                "{agent}'s {n} commits in {place} came after it was taken out of the channel, so they are on the branch {branch}",
+            ),
+            counted(
+                commits,
+                "{agent}'s {n} commit (asked by {asked}) came after it was taken out of the channel, so it is on the branch {branch}",
+                "{agent}'s {n} commits (asked by {asked}) came after it was taken out of the channel, so they are on the branch {branch}",
+            ),
+        ),
         _ => (
             counted(
                 commits,
@@ -2465,7 +2757,7 @@ pub(crate) mod tests {
         session: bool,
     ) -> tokio::process::Command {
         let launch = crate::harness::claude_code::ClaudeCode::at(claude).container(view, agent_tools.is_some());
-        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, place, session)
+        super::contained(bwrap, &launch, view, identity, gpu, agent_tools, &[], place, session)
     }
 
     /// Runs one of the build slot's programs as a container would (with `path` as its PATH, `{tools}` and `{real}` in
@@ -2540,7 +2832,7 @@ pub(crate) mod tests {
     }
 
     /// A workspace to land the agent's work in: its admin (1, Ada), a member (2, Bo) and the agent (3, Claude).
-    async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
+    pub(super) async fn landing_workspace(name: &str) -> (AppState, std::path::PathBuf) {
         let data = std::env::temp_dir().join(format!("polybius-landing-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -2560,7 +2852,7 @@ pub(crate) mod tests {
     }
 
     /// A channel (with its admin in it) whose repository holds `files` on dev, a working tree of it, and the commit.
-    async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
+    pub(super) async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
         let id = {
             let conn = state.db.conn().await;
             conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
@@ -3061,7 +3353,7 @@ pub(crate) mod tests {
         assert_eq!(file_at(&repo, "dev:AGENTS.md"), "# Rules\n\nTest first.");
         assert!(unmerged::held(&state, channel.id).await.is_empty());
         let told = told_of(id).await.unwrap().words;
-        assert!(told.contains("for the AGENTS.md files they change were decided") && told.contains("Approved by Bo"), "{told}");
+        assert!(told.contains("for the instructions they change were decided") && told.contains("Approved by Bo"), "{told}");
         let now = tip;
 
         // One that changes an AGENTS.md in a folder is held too; denied (by a head), it stays out, and the agent is told.
@@ -3089,6 +3381,17 @@ pub(crate) mod tests {
         let request = card_of(id).await.permission.unwrap();
         assert_eq!(request.deciders, "heads");
         assert!(matches!(decide_as(&bo, id, true).await, Err(crate::error::ApiError::Forbidden(_))));
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+
+        // A CLAUDE.md in a folder, or anything in a `.claude` folder, is held the same way, with the same card.
+        let changes = [(".claude/commands/ship.md", "Ship it.\n"), ("web/CLAUDE.md", "# Web\n")];
+        let tip = agent_commits(&tree, &repo, &own, &now, &[(&changes, "docs: claude's own")]);
+        let done = landed_for(&state, &channel, &repo, &now, &now, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        assert!(done.said.english().contains(".claude/commands/ship.md and web/CLAUDE.md"), "{}", done.said.english());
+        let request = card_of(newest_held_card(&state).await.unwrap()).await.permission.unwrap();
+        assert_eq!(request.deciders, "leads");
+        assert_eq!(request.authorship.unwrap().instructions, [".claude/commands/ship.md", "web/CLAUDE.md"]);
         assert_eq!(dev().await, became(&state, &channel, &now).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -3513,6 +3816,181 @@ pub(crate) mod tests {
         assert!(done.onto_main, "{}", done.said.english());
         assert_eq!(made_by(&state, &repo, "dev"), claude_signs);
         assert!(message_of(&repo, "dev").ends_with("Asked-by: Bo"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_handles_in_the_agents_commits_name_whoever_held_them_when_each_was_made() {
+        let (state, data) = landing_workspace("renamed").await;
+        let (channel, repo, tree, base) = channel_with(&state, "renamed", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        // The agent's session began as @claude; its commits are made an hour ago. The agent was renamed @claudia a
+        // minute before them, Bo @bob a minute after.
+        let made = crate::db::now() / 1000 - 3600;
+        let mut as_then = agent_as(&state, None).await;
+        as_then.extend(["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|key| (key.to_owned(), format!("@{made} +0000"))));
+        let (claude_until, bo_until) = ((made - 60) * 1000, (made + 60) * 1000);
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO handle_history (user_id, handle, since, until) VALUES
+                    (2, 'bo', 0, ?1), (2, 'bob', ?1, NULL), (3, 'claude', 0, ?2), (3, 'claudia', ?2, NULL)",
+                (bo_until, claude_until),
+            )
+            .await
+            .unwrap();
+        let renamed = "UPDATE users SET username = 'bob' WHERE id = 2; UPDATE users SET username = 'claudia' WHERE id = 3;";
+        state.db.conn().await.execute_batch(renamed).await.unwrap();
+        crate::signing::write_allowed_signers(&state).await;
+        let place = (channel.id, None);
+
+        // Asked for by @bo when it was written: Bo's, who has been @bob since, signed with his key under the handle he
+        // held then; and the agent's own, under the handle it held then, though its session wrote the one it gave up.
+        let tip = agent_commits(
+            &tree,
+            &repo,
+            &as_then,
+            &base,
+            &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a\n\nAsked-by: @bo"), (&[("b.md", "b\n")], "docs: b")],
+        );
+        assert_eq!(made_by(&state, &repo, &tip), format!("Claude|claude@{host}|Claude|claude@{host}|N"));
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev^"), format!("Bo|bo@{host}|Bo|bo@{host}|G"));
+        assert_eq!(made_by(&state, &repo, "dev"), format!("Claude|claudia@{host}|Claude|claudia@{host}|G"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_commit_dated_when_someone_else_held_a_handle_is_never_theirs() {
+        let (state, data) = landing_workspace("backdated").await;
+        let (channel, repo, tree, base) = channel_with(&state, "backdated", &[("a.rs", "fn a() {}\n")]).await;
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
+        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        // Ada held @bo until a minute ago, when she became @ada and Bo (once @b) took it. A commit for Bo as
+        // `bo@host`, dated an hour before, is not Bo's: its address was Ada's then.
+        let took = crate::db::now() - 60_000;
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO handle_history (user_id, handle, since, until, from_creation) VALUES
+                    (1, 'bo', 0, ?1, 1), (1, 'ada', ?1, NULL, 0), (2, 'b', 0, ?1, 1), (2, 'bo', ?1, NULL, 0)",
+                [took],
+            )
+            .await
+            .unwrap();
+        let made = took / 1000 - 3600;
+        let as_bo = Identity { name: "Bo".into(), address: format!("bo@{host}") };
+        let mut backdated = agent_as(&state, Some(&as_bo)).await;
+        backdated.extend(["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|key| (key.to_owned(), format!("@{made} +0000"))));
+        let tip = agent_commits(&tree, &repo, &backdated, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+        let place = (channel.id, None);
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        // Dated now, it is his.
+        let now = agent_as(&state, Some(&as_bo)).await;
+        let tip = agent_commits(&tree, &repo, &now, &base, &[(&[("a.rs", "fn a() { 2 }\n")], "fix: a")]);
+        let done = landed_for(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place, Some(&bo)).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn an_agent_holds_its_handle_though_another_workspace_s_agent_holds_it_too() {
+        let (state, data) = landing_workspace("shared-handle").await;
+        let (channel, repo, tree, base) = channel_with(&state, "shared", &[("a.rs", "fn a() {}\n")]).await;
+        let host = crate::repos::host_of(&state.public_origin).to_owned();
+        // The agent (3) was made @claude in this workspace two hours ago; another workspace's first agent (99), under
+        // the same handle (as each workspace's is), three hours ago, and holds it still. The agent became @claudia an
+        // hour ago.
+        let now = crate::db::now();
+        let (made, renamed) = (now - 2 * 3_600_000, now - 3_600_000);
+        let (here, other) = (state.workspace.id, state.workspace.id + 1);
+        state
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO handle_history (user_id, handle, since, until, from_creation, workspace_id) VALUES
+                    (3, 'claude', ?1, ?2, 1, ?3), (3, 'claudia', ?2, NULL, 0, ?3), (99, 'claude', ?4, NULL, 1, ?5)",
+                (made, renamed, here, now - 3 * 3_600_000, other),
+            )
+            .await
+            .unwrap();
+        state.db.conn().await.execute("UPDATE users SET username = 'claudia' WHERE id = 3", ()).await.unwrap();
+        crate::signing::write_allowed_signers(&state).await;
+        let place = (channel.id, None);
+        // Its work as @claude, dated `at` (seconds), from a session begun before its rename.
+        let as_claude = Identity { name: "Claude".into(), address: format!("claude@{host}") };
+        let dated = |at: i64| {
+            let mut by = as_claude.making(&as_claude);
+            by.extend(["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"].map(|key| (key.to_owned(), format!("@{at} +0000"))));
+            by
+        };
+        // Dated before it was made, when only the other workspace's agent held @claude: its own, as the handle its
+        // account was made with (the other's row could be held at once), signed under that handle. Dated now, as the
+        // handle it gave up, which the other workspace's agent holding it takes nothing from: its own, in its address
+        // as in an `Author:` line, made again under the handle it holds now.
+        git_in(&tree, &["checkout", "--quiet", "-B", "agent", &base]);
+        commit_as(&tree, &[("b.md", "b\n")], "docs: b", &dated((made - 1_800_000) / 1000));
+        commit_as(&tree, &[("c.md", "c\n")], "docs: c", &dated(now / 1000));
+        let tip = commit_as(&tree, &[("d.md", "d\n")], "docs: d\n\nAuthor: @claude", &dated(now / 1000));
+        git_in(&tree, &["push", "--quiet", "--force", &repo.to_string_lossy(), "agent:refs/polybius/agent-incoming"]);
+        git_in(&tree, &["checkout", "--quiet", "dev"]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
+        assert_eq!(made_by(&state, &repo, "dev~2"), format!("Claude|claude@{host}|Claude|claude@{host}|G"));
+        for at in ["dev^", "dev"] {
+            assert_eq!(made_by(&state, &repo, at), format!("Claude|claudia@{host}|Claude|claudia@{host}|G"), "{at}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_commit_dated_later_than_now_is_held() {
+        let (state, data) = landing_workspace("ahead").await;
+        let (channel, repo, tree, base) = channel_with(&state, "ahead", &[("a.rs", "fn a() {}\n")]).await;
+        let place = (channel.id, None);
+        let agent = agent_as(&state, None).await;
+        let dated = |ahead: i64, key: &str| {
+            let mut by = agent.clone();
+            by.push((key.to_owned(), format!("@{} +0000", crate::db::now() / 1000 + ahead)));
+            by
+        };
+        // Written, or committed, an hour from now: whose its address is would be told by whoever holds the handle
+        // then.
+        for key in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+            let by = dated(3600, key);
+            let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 1 }\n")], "fix: a")]);
+            let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+            assert!(done.held && !done.onto_main, "{key}: {}", done.said.english());
+            assert!(done.said.english().contains("dated later than now"), "{}", done.said.english());
+        }
+        // So is one a few seconds ahead: the copies read the server's own clock, so no drift is allowed for.
+        let by = dated(5, "GIT_COMMITTER_DATE");
+        let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 2 }\n")], "fix: a")]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.held && !done.onto_main, "{}", done.said.english());
+        // One dated now lands.
+        let by = dated(0, "GIT_COMMITTER_DATE");
+        let tip = agent_commits(&tree, &repo, &by, &base, &[(&[("a.rs", "fn a() { 3 }\n")], "fix: a")]);
+        let done = landed(&state, &channel, &repo, &base, &base, &tip, Landing::Main, place).await;
+        assert!(done.onto_main && !done.held, "{}", done.said.english());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4181,6 +4659,118 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn polybius_own_folders_in_the_systems_trees_show_empty() {
+        let os = |args: &[&str]| args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let own: Vec<PathBuf> = ["/etc/polybius", "/opt/polybius", "/usr/lib/polybius", "/etc", "/var/lib/polybius", "/etc/polybius"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        // What is in a tree a container shows is hidden, once, where it is there; the trees themselves never are, and
+        // what lies elsewhere is not shown anyway.
+        let there = |_: &FsPath| true;
+        assert_eq!(
+            hidden_args(&own, &SYSTEM_TREES, there),
+            os(&["--tmpfs", "/etc/polybius", "--tmpfs", "/usr/lib/polybius"])
+        );
+        assert!(hidden_args(&own, &SYSTEM_TREES, |_| false).is_empty(), "nothing there, nothing to hide");
+        assert!(hidden_args(&[PathBuf::from("/etcetera/polybius")], &SYSTEM_TREES, there).is_empty());
+    }
+
+    /// Bubblewrap, where it may make a container here (it may not inside another one, nor where the system forbids
+    /// unprivileged namespaces).
+    fn working_bubblewrap() -> Option<PathBuf> {
+        let bwrap = bubblewrap()?;
+        let tried = std::process::Command::new(&bwrap)
+            .args(["--ro-bind", "/", "/", "--unshare-all", "true"])
+            .stderr(Stdio::null())
+            .status();
+        tried.is_ok_and(|status| status.success()).then_some(bwrap)
+    }
+
+    #[test]
+    fn a_hidden_folder_is_empty_in_a_container() {
+        let Some(bwrap) = working_bubblewrap() else { return };
+        let root = std::env::temp_dir().join(format!("polybius-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (tree, settings) = (root.join("etc"), root.join("etc/polybius"));
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(settings.join("env"), b"POLYBIUS_SECRET=1\n").unwrap();
+        std::fs::write(tree.join("hosts"), b"").unwrap();
+        let tree_name = tree.to_string_lossy().into_owned();
+        let mut command = std::process::Command::new(&bwrap);
+        command.args(["--ro-bind", "/usr", "/usr"]).args(tops_args(top));
+        command.arg("--ro-bind").arg(&tree).arg(&tree);
+        command.args(hidden_args(std::slice::from_ref(&settings), &[tree_name.as_str()], |f| f.is_dir()));
+        command.args(["--unshare-all", "--die-with-parent", "/bin/sh", "-c"]);
+        command.arg(format!("test -e '{0}/hosts' && test -d '{0}/polybius' && ! test -e '{0}/polybius/env'", tree.display()));
+        assert!(command.status().unwrap().success(), "the settings were seen, or the rest of the tree was not");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_container_is_given_the_tools_chosen_read_only() {
+        let data = std::env::temp_dir().join(format!("polybius-tools-given-{}", std::process::id()));
+        let layout = &Layout::within(&data);
+        let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
+        let plain = plain_view(layout, &[], &[]);
+        let launch = crate::harness::Launch {
+            binds: Vec::new(),
+            mounts: Vec::new(),
+            env: Vec::new(),
+            program: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+        };
+        let args = |tools: &[crate::tools::Given]| -> Vec<String> {
+            let command = super::contained(FsPath::new("/usr/bin/bwrap"), &launch, &plain, &identity, &[], None, tools, (1, None), false);
+            command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let node = crate::tools::given(crate::tools::tool("node").unwrap(), "24.11.1", FsPath::new("/srv/p/tools/node/24.11.1"));
+        let rust = crate::tools::given(crate::tools::tool("rust").unwrap(), "1.91.1", FsPath::new("/srv/p/tools/rust/1.91.1"));
+        let got = args(&[node, rust]);
+        let bound = ["--ro-bind", "/srv/p/tools/node/24.11.1", "/opt/polybius/tools/node/24.11.1"];
+        assert!(got.windows(3).any(|w| w == bound), "{got:?}");
+        let path = got.windows(3).find(|w| w[0] == "--setenv" && w[1] == "PATH").map(|w| w[2].clone()).unwrap();
+        assert!(
+            path.starts_with("/opt/polybius/bin:/opt/polybius/tools/node/24.11.1/bin:/opt/polybius/tools/rust/1.91.1/cargo/bin:"),
+            "{path}"
+        );
+        assert!(!path.contains("/opt/cargo") && !path.contains("/opt/node"), "no fallback beside the tools: {path}");
+        assert!(got.windows(3).any(|w| w == ["--setenv", "RUSTUP_TOOLCHAIN", "1.91.1"]), "{got:?}");
+        assert!(!got.iter().any(|a| a == "/opt/cargo/bin" || a.starts_with("/opt/node/")), "{got:?}");
+        // A tool of the system's turned off: its programs covered.
+        let off = crate::tools::Given { tool: "ffmpeg", masks: vec![PathBuf::from("/usr/bin/ffmpeg")], ..Default::default() };
+        assert!(args(&[off]).windows(3).any(|w| w == ["--ro-bind", "/dev/null", "/usr/bin/ffmpeg"]));
+        // None: no tool's folder, no tool's variable.
+        let none = args(&[]);
+        assert!(!none.iter().any(|a| a.starts_with("/opt/polybius/tools")) && !none.iter().any(|a| a == "RUSTUP_TOOLCHAIN"));
+    }
+
+    #[test]
+    fn a_tool_runs_in_a_container_from_its_folder() {
+        let Some(bwrap) = working_bubblewrap() else { return };
+        let root = std::env::temp_dir().join(format!("polybius-tool-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let at = root.join("tools/uv/0.13.10");
+        std::fs::create_dir_all(at.join("bin")).unwrap();
+        std::fs::write(at.join("bin/uv"), b"#!/bin/sh\necho uv 0.13.10\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(at.join("bin/uv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let given = crate::tools::given(crate::tools::tool("uv").unwrap(), "0.13.10", &at);
+        let mut command = std::process::Command::new(&bwrap);
+        command.args(["--ro-bind", "/usr", "/usr"]).args(tops_args(top));
+        for (host, inside) in &given.binds {
+            command.arg("--ro-bind").arg(host).arg(inside);
+        }
+        command.args(["--proc", "/proc", "--dev", "/dev", "--unshare-all", "--die-with-parent", "--clearenv"]);
+        let path = std::env::join_paths(given.path.iter().cloned().chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])).unwrap();
+        command.arg("--setenv").arg("PATH").arg(path).args(["/bin/sh", "-c", "uv && ! test -w /opt/polybius/tools/uv"]);
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "uv 0.13.10");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn on_a_merged_usr_the_container_is_as_it_was() {
         // (Only where the system is laid out as the team's server is.)
         let merged = [("/bin", "usr/bin"), ("/sbin", "usr/sbin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64")]
@@ -4329,7 +4919,7 @@ pub(crate) mod tests {
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =
-            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, (1, None), false);
+            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, &[], (1, None), false);
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
@@ -4451,6 +5041,7 @@ pub(crate) mod tests {
             agent: me,
             folders: crate::agent_tools::Folders::default(),
             place: None,
+            request: None,
         };
         let calls = crate::agent_tools::Calls::default();
         let ask = |arguments: Value| {
@@ -4758,11 +5349,13 @@ pub(crate) mod tests {
     async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
         let (busy, other): (Id, Id) = (9101, 9104);
+        // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
+        let _bare = (Queued::bare(busy), Queued::bare(other));
         let (sender, mut events) = mpsc::unbounded_channel();
         resident::spawn_with(busy, crate::jobs::Context::new((9101, None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
-        resident::send(busy, "go on in the background").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), busy, "go on in the background").await.unwrap();
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let waiting = {
             let told = told.clone();
@@ -4778,7 +5371,7 @@ pub(crate) mod tests {
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
         resident::spawn_with(other, crate::jobs::Context::new((9104, None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
-        resident::send(other, "hello").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
                 assert_eq!(text, "Done.");
@@ -4824,6 +5417,8 @@ pub(crate) mod tests {
         let _one = one_restart_at_a_time().await;
         // One session holds a background task until its next message; the other never reads what it is sent.
         let (held, deaf): (Id, Id) = (9102, 9103);
+        // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
+        let _bare = (Queued::bare(held), Queued::bare(deaf));
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
@@ -4832,8 +5427,8 @@ pub(crate) mod tests {
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
         resident::spawn_with(deaf, crate::jobs::Context::new((9103, None), 7, None), never_reads, sender, QUICK).unwrap();
-        resident::send(held, "hold it").await.unwrap();
-        resident::send(deaf, "hello").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), held, "hold it").await.unwrap();
+        resident::send(crate::work::Queued::for_tests(), deaf, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut held_events).await {
                 assert_eq!(text, "Started it.");

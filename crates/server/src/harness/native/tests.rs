@@ -309,7 +309,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let focus = crate::jobs::Context::new(place, users[0].id, None);
     resident::spawn(seat.agent, focus, command, Native.protocol(), sender, resident::LIMITS).unwrap();
-    resident::send(seat.agent, "What does it say?").await.unwrap();
+    resident::send(crate::work::Queued::for_tests(), seat.agent, "What does it say?").await.unwrap();
     let mut said = Vec::new();
     loop {
         let (_, happened) =

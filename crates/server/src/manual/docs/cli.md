@@ -8,18 +8,46 @@
 - `--data DIR` (or `--data=DIR`) names the workspace's folder; else the environment variable `POLYBIUS_DATA`; else `~/polybius` once installed (`./data` otherwise).
 - With the server running, a command goes through it: through a socket in the program folder's `run/`, which only the server's own user can open. With the server stopped, it works on the workspace directly, holding the workspace's lock so that the two never meet.
 - A server with several workspaces is told which one a workspace's command is for with `--workspace SLUG` (its short name): for `invite`, `workspace`, `channels`, `channel`, `import`, `export`, `memory`, `agent` and `mirror`. With one workspace, it is that one.
-- A few commands are for root only (`sudo polybius …`): making and unmaking admins, setting someone's commit identity. `polybius link` puts the command where `sudo` finds it.
+- A few commands are for root only (`sudo polybius …`): making and unmaking admins, setting someone's commit identity. Installed with `polybius install`, `/usr/local/bin/polybius` is root's launcher: as root, it connects to the server (or, the server stopped, opens a file only root may open) and hands that proof to the installed program, run as the service's user, so nothing it writes belongs to root; run by an admin of the server (the `polybius-admins` group), it runs the program as the service's user through `sudo`. (A user-level install puts the command where `sudo` finds it with `polybius link`.)
 - Each command prints what it did, or why it could not, and exits with a non-zero code when it failed.
 
 ## The server and its program
 
 ### `polybius serve`
 
-Runs the server: what `polybius` alone does. It serves the web app and its API on its address (see `polybius port`), runs the agents' work, the backups, the checks for updates and the cleaning of build folders. Usually run as a user service of the server's user, which restarts it after an update.
+Runs the server: what `polybius` alone does. It serves the web app and its API on its address (see `polybius port`), runs the agents' work, the backups, the checks for updates and the cleaning of build folders. Usually run by the system service `polybius install` sets up (as its own user, `polybius`), or by a user service set up by hand; the service restarts it after an update.
+
+### `polybius install`
+
+Installs Polybius on the server, as root (`sudo polybius install`), and repairs or upgrades an installation when run again: the service's user (`polybius`, a system user whose password is locked, in the groups that open the graphics cards and read the journal), its six folders (`/opt/polybius` the program and its tools, `/etc/polybius` its settings, root's and readable by its user, `/var/lib/polybius` the data, `/var/cache/polybius`, `/var/log/polybius`, `/run/polybius`), the mark that names them, the systemd unit, the system's packages (bubblewrap, git, ffmpeg, gnupg, and those Playwright's browsers need), the sudoers rule that lets the `polybius-admins` group run the command line as its user, lingering, then, as its user and never as root, the tools and the program (built from `--source URL|DIR`, given with `--binary FILE` and `--web DIR`, or this very binary); then it starts the service. `--prefix DIR` installs under a root of its own, `--no-system` leaves the system alone (as yourself, under a prefix), `--dry-run` says each step, `--check` says whether all is as it should be, `--tools` only installs the libraries the tools' browsers need.
+
+### `polybius serve --inert [PORT]`
+
+Runs the server for a rehearsal on a copy of the data: on the loopback's `PORT` (3600 by default) alone, it opens the workspaces and answers, and does nothing else that touches the world or the live installation: no agent, no session or job taken back, no request run again, no backup, update, clean, terminal, transcription, call relay, command socket, Tailscale serve, notification or publication.
 
 ### `polybius link`
 
 Puts the command line where every `PATH` finds it, `sudo`'s too: `/usr/local/bin/polybius`, a link to the installed binary that follows its updates. Run as root, once: `sudo ~/.polybius/bin/polybius link`.
+
+### `polybius tools`
+
+Lists the tools that come with Polybius, which the agents' containers are given: Node and npm, Wrangler, uv and Python, Rust and trunk, Playwright and its browsers, Claude Code; ffmpeg and the Tailscale command line come from the system's packages. Each with the version in use and the others kept.
+
+### `polybius tools install NAME...|--all`
+
+Installs each tool named (its latest version, or `NAME@VERSION`), or every one with `--all`, as Polybius's own user, never as root: from its official source, checked before anything of it is used (Node's checksums signed by one of its releasers, the others' published checksums; npm, rustup and uv check what they install), into the program's `tools/<tool>/<version>/`, tried, then made the one in use. A failure leaves the version in use as it was. A tool installed with another needs it first (Wrangler and Playwright need Node, Python needs uv, trunk needs Rust).
+
+### `polybius tools update [NAME...]`
+
+Installs the latest version of each tool installed (or of those named) beside the one in use, and makes it the one in use.
+
+### `polybius tools check`
+
+Runs each tool in use for its version, and says which fail (exiting with a non-zero code if one does).
+
+### `polybius tools libraries`
+
+Lists the system's packages Playwright's browsers need that the system lacks, read from the Playwright in use (`install-deps --dry-run`): what `sudo polybius install --tools` installs, and why the daily update of the tools keeps Playwright's version before in use while any is missing.
 
 ### `polybius layout`
 
@@ -27,7 +55,7 @@ Says where the workspace's data and the program are kept: the workspace's folder
 
 ### `polybius port [N]`
 
-Shows the address people open and its port; with `N` (1 to 65535), moves Polybius to port `N`. When Tailscale serves Polybius over HTTPS to the team's devices, it serves it on that port; otherwise Polybius listens on it itself. Moving it moves everyone: open links and installed apps then need the new address. The Address card of the server's settings does the same.
+Shows the address people open and its port; with `N` (1 to 65535), moves Polybius to port `N`. When Tailscale serves Polybius over HTTPS to the team's devices, it serves it on that port; otherwise Polybius listens on it itself. Moving it moves everyone: open links and installed apps then need the new address, and everyone signs in again there (the sign-in is kept per port, so a test server beside the live one on the same host keeps its own). The Address card of the server's settings does the same.
 
 ### `polybius self-test`
 
@@ -35,7 +63,7 @@ Runs the agents' self-test: an agent's life through the code that runs it (a req
 
 ### `polybius rehearse-migration`
 
-Starts this version on copies of the installation's databases (its accounts and every workspace's), never on the databases themselves: it migrates each copy, reads every row of it, says what it found, and removes the copies. Every update runs it on the new version first, with copies it makes while it holds each database, and refuses a version that fails it. Run by hand while the server runs, it copies the files as they are and tries a second copy before failing, as the server may have been writing one meanwhile. `--copies FOLDER` rehearses on copies already made (a folder marked as a rehearsal's: never the data folder).
+Starts this version on copies of the installation's databases (its accounts and every workspace's), never on the databases themselves: it migrates each copy, reads every row of it, says what it found, and removes the copies. Every update runs it on the new version first, with copies it makes while it holds each database, and refuses a version that fails it. Run by hand while the server runs, it copies the files as they are and tries a second copy before failing, as the server may have been writing one meanwhile. `--copies FOLDER` rehearses on copies already made (a folder marked as a rehearsal's: never the data folder). Without it, it refuses while a rollback stopped in the middle is in the data folder; with it (an update's own copies), it does not.
 
 ### `polybius help`
 
@@ -142,6 +170,12 @@ Sets how many backups are kept; older ones go.
 ### `polybius restore NAME|PATH`
 
 Puts a backup back in place of the workspace, by its name (as `polybius backups` lists it) or its path. The server must be stopped. What was there is set aside in the workspace's folder first, so nothing is lost. A backup of the records alone (an update's where backups go nowhere, or what a rollback set aside) puts back only those: the repositories, the data folders, the agents' homes, the keys and the environment file stay as they are.
+
+### `polybius recover [--as-is]`
+
+Finishes or undoes a rollback stopped in the middle (one Polybius stopped during, see `updates`, Rolling back), as the server's start would: finished if the program running the command is the version the rollback brings back, undone if it is the one it began from, in both cases only when it is in place with the other beside it as `.old`, as the rollback left them. The server must be stopped. Any other build (a local build, or the program beside the one in place) does nothing and says to start the server, whose own start does the same with the version in place. With no rollback stopped in the middle, it removes the copies of a backup a rollback left beside the data, if any.
+
+`--as-is` is for a rollback neither version can end: something stands where no rollback leaves it, or a copy of the backup the rollback had still to put in place is gone and something was written since in what it changed. Otherwise it changes nothing and says which version ends it, but for a rollback that put everything in place and that a version ran on since (a version from before rollback journals, brought back, which never ends one): then it removes the journal and keeps the data as it is, as any later version's start would, and what the rollback replaced is tidied once that version serves. In the first case it keeps the data as it stands. What the rollback set aside goes back where nothing stands now, so no database is made anew empty. The folders made since the update stay aside. Then the rollback's journal and its copies of the backup are removed. It lists, path by path, what is in place with the original aside, what is only aside, and what is missing. What it set aside stays in its folder (`.rolled-back-<moment>/` in the data folder), and the backup it set aside stays too. Look at the data before starting the server.
 
 ### `polybius archive`
 
@@ -259,23 +293,19 @@ Checks Polybius's source for an update, and says what runs, what is out (the com
 
 ### `polybius update apply`
 
-Builds the update on the server, then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back.
+Gets the update (from releases, downloads the release and checks its signature; in developer mode, builds it on the server), then installs it and restarts into it (the server running). It runs the self-test and the migration's rehearsal on the new version (a version that fails is not installed), and at the restart, once the calls and the agents are done, backs the installation's records up for a rollback to put back. Polybius never installs an update by itself: this, or an agent's `update` tool, is how one starts.
 
-### `polybius update source URL|default`
+### `polybius update source releases [--follow NAME] [--repository URL|default]`
 
-Sets the git source Polybius updates from: an address (https, ssh) or a folder on the server. `default`: the project's own repository.
+Polybius updates from its releases (the default for a new installation): the newest release of the version followed (`v1`, the default: the version it runs; or one tag, `v1-alameda.0`), signed, downloaded for this machine; nothing is built on the server. `--repository`: another repository's releases on GitHub (`default`: the project's own).
+
+### `polybius update source local PATH|URL [BRANCH]`
+
+Developer mode: Polybius builds `BRANCH` (or a tag; without one, the version it runs) of a git repository, a folder on the server or an address (https, ssh), on the server: each new commit of it is an update.
 
 ### `polybius update follow NAME|default`
 
-Sets what is followed there: a version branch (`v1`), `dev`, or a tag (`v1-alameda.0`).
-
-### `polybius update auto on|off`
-
-Whether Polybius installs an update by itself once a check finds it (off by default). Its restart waits for the calls under way to end, and for the agents.
-
-### `polybius update every MINUTES|default`
-
-How often Polybius checks its source: every 360 minutes by default, 5 at least.
+Sets what is followed: a version (`v1`) or a tag (`v1-alameda.0`), and in developer mode `dev` or any other branch.
 
 ### `polybius update allow USERNAME`
 

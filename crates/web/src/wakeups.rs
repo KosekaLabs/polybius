@@ -25,7 +25,7 @@ pub fn interval(minutes: i64) -> String {
 }
 
 /// A moment, as the settings say it: `9:15 PM`, `yesterday at 9:15 PM`, `on Nov 3 at 9:15 PM`.
-fn moment(at: i64) -> String {
+pub(crate) fn moment(at: i64) -> String {
     let clock = time::clock(at);
     match time::day_of(at) {
         time::Day::Today => clock,

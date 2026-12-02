@@ -764,8 +764,9 @@ pub const DEFAULT_IDLE_COMPACT: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
 /// only field a `PUT` takes), where that stands now, the busy file the server's command line named (a path on the
-/// server, empty for none), and the corrections applied to every transcript (set with `PUT
-/// /api/transcription/corrections`). One model only, Parakeet Redux, on the processor.
+/// server, empty for none), the corrections applied to every transcript (set with `PUT
+/// /api/transcription/corrections`), and the hints weighed as each is decoded (set with `PUT
+/// /api/transcription/hints`). One model only, Parakeet Redux, on the processor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transcription {
     pub on: bool,
@@ -775,6 +776,8 @@ pub struct Transcription {
     pub busy_file: String,
     #[serde(default)]
     pub corrections: Vec<Correction>,
+    #[serde(default)]
+    pub hints: Vec<String>,
 }
 
 /// A correction the admins keep (`Transcription::corrections`): a word or words the model writes wrongly, and what
@@ -825,6 +828,50 @@ pub fn check_corrections(corrections: &[Correction]) -> Result<(), &'static str>
         }
         if !seen.insert(c.wrong.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()) {
             return Err("Each wrong spelling is corrected once.");
+        }
+    }
+    Ok(())
+}
+
+/// The most hints kept (`Transcription::hints`: words or phrases to expect, weighed as a transcript is decoded).
+pub const MAX_HINTS: usize = 200;
+/// The longest hint, in characters.
+pub const MAX_HINT: usize = 100;
+
+/// The hints as the settings show them: one a line.
+pub fn hints_text(hints: &[String]) -> String {
+    hints.join("\n")
+}
+
+/// A hint as it is kept: its words one space apart, and the apostrophes that look alike (’ ‘ ʼ) as the plain one, the
+/// model's. (The server also composes its accents, Unicode's NFC, as the model's pieces are.)
+pub fn clean_hint(hint: &str) -> String {
+    hint.split_whitespace().collect::<Vec<_>>().join(" ").replace(['\u{2019}', '\u{2018}', '\u{2bc}'], "'")
+}
+
+/// The hints written one a line (empty lines left out, each `clean_hint`), checked (`check_hints`).
+pub fn parse_hints(text: &str) -> Result<Vec<String>, &'static str> {
+    let hints: Vec<String> = text.lines().map(clean_hint).filter(|l| !l.is_empty()).collect();
+    check_hints(&hints)?;
+    Ok(hints)
+}
+
+/// Whether hints may be kept: each some words on one line, `MAX_HINT` characters at most, given once (whatever its case
+/// and spaces), `MAX_HINTS` at most.
+pub fn check_hints(hints: &[String]) -> Result<(), &'static str> {
+    if hints.len() > MAX_HINTS {
+        return Err("200 hints at most.");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for hint in hints {
+        if !hint.chars().any(char::is_alphanumeric) || hint.contains(['\n', '\r']) {
+            return Err("Each hint holds a word at least.");
+        }
+        if hint.chars().count() > MAX_HINT {
+            return Err("Each hint is 100 characters at most.");
+        }
+        if !seen.insert(clean_hint(hint).to_lowercase()) {
+            return Err("Each hint is given once.");
         }
     }
     Ok(())
@@ -1125,13 +1172,31 @@ pub struct EditSpace {
 }
 
 /// The workspace's instructions for agents (`AGENTS.md`), as its heads edit them in its settings (`GET` and `PUT
-/// /api/space/instructions`): the text (empty: no file), and, when saved, the text the editing began from (`base`), so
-/// a change made meanwhile (an agent's proposal approved) is merged with it rather than lost.
+/// /api/space/instructions`): the workspace's own part (`content`; empty: none, or no file), and, when saved, the own
+/// part the editing began from (`base`), so a change made meanwhile (an agent's proposal approved) is merged with it
+/// rather than lost. The file may follow Polybius's default rules (`follows_default`): they come first in it, kept
+/// current by Polybius's updates, then the own part. Read, `default` is the default's text as this version ships it
+/// (shown, never changed); saved, `follows_default` chooses whether the file follows it (none: as it does now).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instructions {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows_default: Option<bool>,
+}
+
+/// An agent's local system prompt (`GET` and `PUT /api/agents/{id}/local-prompt`, the heads): its own ways, tied to
+/// no channel (empty: none), and, read, who changed it last (a head, or the agent itself) and when.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<i64>,
 }
 
 /// A passkey ceremony begun (`POST /api/passkeys/.../start`): its id, to give back with the answer, and the options for
@@ -1293,14 +1358,15 @@ pub fn clean_commit_name(raw: &str) -> Result<String, &'static str> {
 }
 
 /// An address on commits as it is kept (trimmed), or what is wrong with it: something@somewhere, 254 characters at
-/// most, without spaces, control characters, quotes, commas, `<` or `>`; empty for the suggested one.
+/// most, without spaces, control characters, quotes, commas, `<`, `>`, or the wildcards of a signers' list (`*`, `?`,
+/// `!`: the address names who signs, see the server's `signing`); empty for the suggested one.
 pub fn clean_commit_email(raw: &str) -> Result<String, &'static str> {
     let address = raw.trim();
     if address.is_empty() {
         return Ok(String::new());
     }
     let well_formed = address.len() <= 254
-        && !address.chars().any(|c| c.is_control() || c.is_whitespace() || "<>\",".contains(c))
+        && !address.chars().any(|c| c.is_control() || c.is_whitespace() || "<>\",*?!".contains(c))
         && address.split_once('@').is_some_and(|(local, host)| !local.is_empty() && !host.is_empty() && !host.contains('@'));
     if !well_formed {
         return Err("An address on commits looks like name@example.com.");
@@ -2816,6 +2882,45 @@ pub struct EditBackups {
     pub keep: Option<i64>,
 }
 
+/// A tool that comes with Polybius, as the settings show it (Server → Settings → Tools): its name and title, whether it
+/// is always on (Polybius needs it), from the system's packages, on (given to the agents' containers), there (installed,
+/// or on the system), the version in use and those installed, whether it takes a key, and that key's hint (never the
+/// key: it is used only outside the containers).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolState {
+    pub name: String,
+    pub title: String,
+    pub always: bool,
+    pub system: bool,
+    pub on: bool,
+    pub installed: bool,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub versions: Vec<String>,
+    pub takes_key: bool,
+    pub key_hint: Option<String>,
+}
+
+/// What `GET /api/tools` answers (admins only): every tool, when their versions were last checked, whether they are
+/// being updated, and what failed the last time, if anything did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tools {
+    pub tools: Vec<ToolState>,
+    pub checked_at: Option<Timestamp>,
+    pub updating: bool,
+    pub problem: Option<String>,
+}
+
+/// What `PUT /api/tools` takes, for the tool `name`: turned on or off, its key given (empty: removed), each if given.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EditTool {
+    pub name: String,
+    #[serde(default)]
+    pub on: Option<bool>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
 /// Where the archive is (`GET` and `PUT /api/archive-folder`, admins only): the folder of Polybius's own that files and
 /// folders taken out of a channel's repository are kept in (none: no archive, and nothing can be archived).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2956,16 +3061,34 @@ pub struct UpdateNotice {
     pub words: Option<words::Words>,
 }
 
-/// What `GET /api/updates` answers (the admins, and those an admin lets update): the git source Polybius follows and
-/// what it follows there (a version branch `vN`, `dev`, or a tag `vN-phase.i`), the version running, the newest
-/// commit of what it follows when the last check found it, whether that is an update, the new commits (newest first,
-/// the first few) and how many there are in all, the newer versions out (newer version branches when it follows one,
-/// newer tags when it follows a tag), what can be followed, the last check (when, whether one runs now, why it
-/// failed), where an update stands, the last notice, why updates are managed
+/// Where Polybius updates from: the project's signed releases (the default for a new installation: it downloads the
+/// release's archive for its machine and checks its signature, building nothing), or developer mode (a git repository,
+/// a folder on the server or any git address, whose branch or tag it builds on the server).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    #[default]
+    Releases,
+    Developer,
+}
+
+/// What `GET /api/updates` answers (the admins, and those an admin lets update): where Polybius updates from (its
+/// releases, from the repository `releases`; or in developer mode the git source `source`) and what it follows there
+/// (a version `vN`, a tag `vN-phase.i`, and in developer mode `dev` or another branch), the version running, the newest
+/// commit (or release, `release`, its tag) of what it follows when the last check found it, whether that is an update,
+/// the new commits (newest first, the first few; none for a release) and how many there are in all, the newer versions
+/// out (newer versions when it follows one, newer tags when it follows a tag), what can be followed, the last check
+/// (when, whether one runs now, why it failed), where an update stands, the last notice, why updates are managed
 /// outside Polybius here (a package manager), the commit a rollback would put back and whether there is one, and why
 /// an update cannot start, if it cannot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Updates {
+    #[serde(default)]
+    pub mode: UpdateMode,
+    #[serde(default)]
+    pub releases: String,
+    #[serde(default)]
+    pub release: Option<String>,
     pub source: String,
     pub follows: String,
     pub running: RunningVersion,
@@ -2995,11 +3118,9 @@ pub struct Updates {
     pub previous: Option<String>,
     pub can_roll_back: bool,
     pub problem: Option<String>,
-    /// Whether Polybius installs an update by itself once a check finds it (restarting once no call is under way), and
-    /// how often it checks, in minutes: both set from a terminal on the server (`polybius update auto`, `polybius
-    /// update every`).
-    #[serde(default)]
-    pub automatic: bool,
+    /// How often Polybius checks what it follows, in minutes, as where it comes from calls for: a folder on the server
+    /// every minute, a remote source every 2, the releases every 60. It only shows what it finds: an update starts only
+    /// when asked.
     #[serde(default)]
     pub every_minutes: u32,
 }
@@ -3010,10 +3131,15 @@ pub struct UpdateGrant {
     pub may_update: bool,
 }
 
-/// What `PUT /api/updates` takes, each only if given: the source (the admins only; empty: the default), what is followed
-/// (empty: the default).
+/// What `PUT /api/updates` takes, each only if given: where Polybius updates from, its releases or developer mode, the
+/// repository whose releases it installs, and developer mode's source (these three the admins' only; an address left
+/// empty: the default), what is followed (empty: the default).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EditUpdates {
+    #[serde(default)]
+    pub mode: Option<UpdateMode>,
+    #[serde(default)]
+    pub releases: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]

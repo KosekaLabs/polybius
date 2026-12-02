@@ -1,0 +1,2 @@
+# The public keys that sign Polybius's releases (see `releases.rs`): one Ed25519 key a line, its 32 bytes in base64, as
+# `tools/release-key.sh` prints it. A build with none installs no release: it updates only in developer mode.

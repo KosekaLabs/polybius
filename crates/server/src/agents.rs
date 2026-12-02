@@ -8,7 +8,8 @@
 //! anywhere, it works in the workspace, contained on the server, with every channel's repository (see `work`).
 //!
 //! Where its answers come from is set by `POLYBIUS_AGENT`:
-//! - `claude-code`: Claude Code on this server (`claude -p`, the binary in `POLYBIUS_CLAUDE_BIN`, `claude` by default),
+//! - `claude-code`: Claude Code on this server (`claude -p`, the binary in `POLYBIUS_CLAUDE_BIN`, else the tools' (see
+//!   `tools`), else `claude` on the `PATH`),
 //!   under the account it is signed in with, so a team's Claude subscription. Talking, it runs with every tool switched
 //!   off; working in a channel's repository, with its tools, contained, and signed in on its own.
 //! - `anthropic`: the Claude API, with the key in `ANTHROPIC_API_KEY`.
@@ -119,7 +120,7 @@ fn configured_from(var: impl Fn(&str) -> Option<String>) -> Option<Agent> {
     let kind = var("POLYBIUS_AGENT").or_else(|| var("ANTHROPIC_API_KEY").map(|_| "anthropic".to_owned()))?;
     let backend = match kind.as_str() {
         "claude-code" => {
-            Backend::ClaudeCode { bin: var("POLYBIUS_CLAUDE_BIN").unwrap_or_else(|| "claude".to_owned()), model, effort }
+            Backend::ClaudeCode { bin: var("POLYBIUS_CLAUDE_BIN").unwrap_or_else(crate::tools::claude_bin), model, effort }
         }
         "anthropic" => Backend::Anthropic {
             key: var("ANTHROPIC_API_KEY")?,
@@ -345,6 +346,7 @@ async fn join_space(state: &AppState) -> bool {
                         .await
                         .is_ok()
                 {
+                    crate::signing::write_allowed_signers(state).await;
                     if let Ok(Some(user)) = user_where(&state.db, "username = ?1", username.as_str()).await {
                         state.live.send_all(Event::UserJoined(user));
                     }
@@ -882,6 +884,7 @@ pub async fn rename(state: &AppState, me: &User, agent: &User, form: &polybius_p
             let change = crate::accounts::Change { username: Some(&handle), ..Default::default() };
             crate::accounts::change(&state.accounts, agent.id, change).await?;
             crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(agent.id)).await?;
+            crate::signing::write_allowed_signers(state).await;
         }
         crate::auth::user_by_id(&state.db, agent.id).await?.ok_or(ApiError::Internal)?
     };
@@ -912,6 +915,7 @@ pub async fn remove(state: &AppState, me: &User, agent: &User, erase_memory: boo
     {
         let _gate = state.writes.lock().await;
         crate::accounts::remove_agent(&state.accounts, &state.db, state.workspace.id, agent.id).await?;
+        crate::signing::write_allowed_signers(state).await;
         // Out of every channel (its direct conversations stay, read only, with what was said there).
         let channels = crate::chat::all_channels(&state.db).await?;
         for channel in channels.into_iter().filter(|c| c.kind == ChannelKind::Channel && c.members.contains(&agent.id)) {
@@ -1269,7 +1273,8 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
 }
 
 /// Runs a request kept again (at start-up, or when a restart did not happen after all), in its place, by the agent it
-/// asked. One whose message, conversation or agent is gone, or whose channel was archived, is dropped.
+/// asked. One whose message, conversation or agent is gone, whose channel was archived, or whose agent is no longer a
+/// member of its channel (taken out of it since), is dropped.
 pub(crate) async fn carry_again(state: AppState, pending: crate::pending::Pending) {
     carry_kept(state, pending, true).await;
 }
@@ -1289,7 +1294,9 @@ async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bo
         crate::pending::answered(&state.db, pending.agent, &[pending.message]).await;
         return;
     };
-    let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await.map(|c| c.filter(|c| c.archived_at.is_none()));
+    let channel = crate::chat::channel_by_id(&state.db, pending.place.0)
+        .await
+        .map(|c| c.filter(|c| c.archived_at.is_none() && c.members.contains(&agent.id)));
     let message = crate::chat::message_by_id(&state.db, pending.message).await;
     let (Ok(Some(channel)), Ok(Some(message))) = (channel, message) else {
         tracing::info!("The request of message {} to the agent is gone: it is dropped", pending.message);
@@ -1345,7 +1352,8 @@ pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Op
     state.live.send(crate::chat::audience(&channel), thinking(true));
     // It goes into the agent's one session: what it starts (subagents, background tasks) lives past its turn. With
     // nothing left running, the session's process closes at once.
-    let run = crate::work::resident_told(state, &config, &agent, &channel, &head, &standing, "wake-up", job, true).await;
+    let kind = crate::work::WAKE_UP;
+    let run = crate::work::resident_told(state, &config, &agent, &channel, &head, None, &standing, kind, job, true).await;
     if let Err(problem) = &run {
         state.live.send(crate::chat::audience(&channel), thinking(false));
         tracing::warn!("{}'s wake-up could not go into its session: {problem}", agent.username);

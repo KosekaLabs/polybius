@@ -1,12 +1,11 @@
 //! What the server keeps of each agent's session while a keeper holds it (see `crate::keeper`), so that the server back
-//! from a restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket, who
-//! asked it lately and the request it works on now (whose, where), the messages it was given and not answered yet (each
-//! with its place), its state as its events said, how long it has lived, its copies and where each started, what its
+//! from a restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket,
+//! whose requests were open since its copies last came in and the request it works on now (whose, where), the messages
+//! it was given and not answered yet (each with its place), its state as its events said, how long it has lived, its copies and where each started, what its
 //! tools and approvals were made with, where its work is under way, and the subagents it runs. Written as it changes
 //! (so a crash finds it nearly as it was) and as the server lets it go for a restart; gone when the session closes.
 //!
-//! Kept in the workspace's database, one record for each agent (`agent_kept_session`). The records of the places' own
-//! sessions from before (`agent_kept_sessions`) are left for an older version rolled back to.
+//! Kept in the workspace's database, one record for each agent (`agent_kept_session`).
 
 use std::path::PathBuf;
 
@@ -20,8 +19,25 @@ use crate::{db::Db, jobs::Place};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) enum KeptAsk {
     Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: Id },
-    Note { place: Place },
+    /// Polybius's own word: a scheduled wake-up for the head who set it (`head`), a follow-up of someone's work
+    /// (`follows`), or a plain note (neither). Fields with defaults, left out when empty, so a record reads both ways: a
+    /// version that knows them not reads a plain note, as it wrote one, and one written by it reads as a plain note here.
+    Note {
+        place: Place,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows: Option<KeptFollowUp>,
+    },
     LastCall,
+}
+
+/// Whose work a note kept follows up (see `KeptAsk::Note`): their request of the message `request`, when known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::work) struct KeptFollowUp {
+    pub asker: Id,
+    #[serde(default)]
+    pub request: Option<Id>,
 }
 
 /// One of its copies (see `super::super::Copy`).
@@ -48,11 +64,12 @@ pub(in crate::work) struct Record {
     pub version: Option<String>,
     /// Its keeper's socket.
     pub socket: PathBuf,
-    /// Who asked it lately (with when each last did), and whose request it works on now, where.
+    /// Whose requests were open in it since all its copies held last came in (see `Shared::asked`; each with when it was
+    /// kept), and whose request it works on now, where.
     pub people: Vec<(Id, i64)>,
     pub now: Id,
     pub place: Place,
-    /// The place its process began in: its own copies and its folder of sockets are named after it.
+    /// The place its process began in: its own copies are named after it.
     pub home: Place,
     pub asks: Vec<KeptAsk>,
     pub taken: usize,
@@ -75,10 +92,6 @@ pub(in crate::work) struct Record {
     pub notices: bool,
     /// What its workspace tools were made with (none: it had none).
     pub tools: Option<KeptTools>,
-    /// It had an approvals desk, from before agents worked unrestricted: always false now, written so that a Polybius
-    /// rolled back to then takes the record back.
-    #[serde(default)]
-    pub desk: bool,
     /// Its work was under way (see `under_way`), in these places.
     pub under_way: bool,
     pub under_way_in: Vec<Place>,
@@ -94,40 +107,6 @@ pub(in crate::work) struct KeptTools {
     pub memory: bool,
     /// What runs its jobs (see `agent_jobs`), if anything does.
     pub jail: Option<crate::agent_jobs::Jail>,
-}
-
-/// A place's own session that a keeper held for the version before an agent had one session (its record in
-/// `agent_kept_sessions`): its place, its keeper's socket, whom it worked for last, and its copies.
-pub(in crate::work) struct Legacy {
-    pub place: Place,
-    pub socket: PathBuf,
-    pub now: Option<Id>,
-    pub copies: Vec<KeptCopy>,
-}
-
-/// The places' own sessions kept for the agent `agent` by the version before, taken (their records go).
-pub(in crate::work) async fn take_legacy(db: &Db, agent: Id) -> Vec<Legacy> {
-    let conn = db.conn().await;
-    let read = async {
-        let mut found = Vec::new();
-        let mut rows =
-            conn.query("SELECT channel_id, thread_root, record FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
-        while let Some(row) = rows.next().await? {
-            let thread: Id = row.get(1)?;
-            let place = (row.get(0)?, (thread != 0).then_some(thread));
-            let record: Value = serde_json::from_str(&row.get::<String>(2)?).unwrap_or(Value::Null);
-            let Some(socket) = record["socket"].as_str() else { continue };
-            let copies = serde_json::from_value(record["copies"].clone()).unwrap_or_default();
-            found.push(Legacy { place, socket: PathBuf::from(socket), now: record["now"].as_i64(), copies });
-        }
-        drop(rows);
-        conn.execute("DELETE FROM agent_kept_sessions WHERE agent_id = ?1", [agent]).await?;
-        Ok::<_, turso::Error>(found)
-    };
-    read.await.unwrap_or_else(|e| {
-        tracing::warn!("Could not read the sessions kept for agent {agent} by the version before: {e}");
-        Vec::new()
-    })
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session.
@@ -176,83 +155,48 @@ pub(in crate::work) async fn forget(db: &Db, agent: Id) {
     }
 }
 
-/// The agent `agent`'s session kept, taken (the record goes: one taken back is kept anew).
+/// The agent `agent`'s session kept, to be taken back. Read only: the record stays until the session taken back keeps
+/// itself anew, or it could not be taken back (`forget`), so that a restart before either finds it again. One that
+/// cannot be read is forgotten: no version of the server takes it back.
 pub(in crate::work) async fn take(db: &Db, agent: Id) -> Option<Record> {
-    let conn = db.conn().await;
     let read = async {
+        let conn = db.conn().await;
         let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
-        let found = match rows.next().await? {
-            Some(row) => Some(row.get::<String>(0)?),
-            None => None,
-        };
-        drop(rows);
-        conn.execute("DELETE FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
-        Ok::<_, turso::Error>(found)
+        match rows.next().await? {
+            Some(row) => Ok::<_, turso::Error>(Some(row.get::<String>(0)?)),
+            None => Ok(None),
+        }
     };
     let record = read.await.unwrap_or_else(|e| {
         tracing::warn!("Could not read agent {agent}'s kept session: {e}");
         None
     })?;
-    serde_json::from_str::<Record>(&record)
-        .inspect_err(|e| tracing::warn!("The session kept for agent {agent} cannot be read ({e}): it is not taken back"))
-        .ok()
+    match serde_json::from_str::<Record>(&record) {
+        Ok(record) => Some(record),
+        Err(e) => {
+            tracing::warn!("The session kept for agent {agent} cannot be read ({e}): it is not taken back");
+            forget(db, agent).await;
+            None
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::work) mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_places_session_the_version_before_kept_is_read_and_taken_once() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("kept-legacy").await;
-        let agent = users[3].id;
-        // As the version before wrote it: one record for each place, people and asks without places.
-        let old = serde_json::json!({
-            "version": "abc1234",
-            "socket": "/run/s/session-4-5-6/keeper.sock",
-            "people": [users[0].id],
-            "now": users[0].id,
-            "asks": [{ "Request": { "message": 12, "anchor": null } }, "Note"],
-            "copies": [{
-                "channel": 5, "path": "/data/copies/claude@5-6", "name": "x", "main": "dev", "base": "a",
-                "writable": true, "asked_for": null, "askers": [users[0].id], "in_their_name": true, "own": true,
-            }],
-        });
-        state
-            .db
-            .conn()
-            .await
-            .execute(
-                "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, 5, 6, ?2, 0)",
-                (agent, old.to_string()),
-            )
-            .await
-            .unwrap();
-        let taken = take_legacy(&state.db, agent).await;
-        assert_eq!(taken.len(), 1);
-        assert_eq!((taken[0].place, taken[0].now), ((5, Some(6)), Some(users[0].id)));
-        assert_eq!(taken[0].socket, PathBuf::from("/run/s/session-4-5-6/keeper.sock"));
-        assert_eq!(taken[0].copies.len(), 1);
-        assert!(taken[0].copies[0].own && taken[0].copies[0].writable);
-        assert!(take_legacy(&state.db, agent).await.is_empty(), "taken once");
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    #[tokio::test]
-    async fn a_kept_session_is_taken_back_once() {
-        let (state, data, users) = crate::agent_tools::tests::workspace("kept-sessions").await;
-        let agent = users[3].id;
-        let record = Record {
+    /// A session kept for an agent, working for `now` (and for `before` earlier), its keeper at `socket`.
+    pub(in crate::work) fn a_record(socket: &str, before: Id, now: Id) -> Record {
+        Record {
             version: Some("abc1234".into()),
-            socket: "/run/s/keeper.sock".into(),
-            people: vec![(users[0].id, 10), (users[1].id, 20)],
-            now: users[1].id,
+            socket: socket.into(),
+            people: vec![(before, 10), (now, 20)],
+            now,
             place: (5, Some(6)),
             home: (7, None),
             asks: vec![
-                KeptAsk::Request { message: 12, anchor: None, place: (5, Some(6)), asker: users[1].id },
-                KeptAsk::Note { place: (7, None) },
+                KeptAsk::Request { message: 12, anchor: None, place: (5, Some(6)), asker: now },
+                KeptAsk::Note { place: (7, None), head: None, follows: None },
             ],
             taken: 1,
             task_pending: 1,
@@ -273,18 +217,61 @@ mod tests {
                 base: "a".repeat(40),
                 writable: true,
                 asked_for: None,
-                askers: vec![users[0].id],
+                askers: vec![before],
                 in_their_name: true,
                 own: true,
             }],
             speaks: true,
             notices: true,
             tools: None,
-            desk: false,
             under_way: true,
             under_way_in: vec![(5, Some(6))],
             subagents: Value::Array(Vec::new()),
-        };
+        }
+    }
+
+    /// A wake-up and a follow-up are kept as notes with what they were for: read back as they were, and read as plain
+    /// notes by a version that knows nothing of it (as a plain note is written as it always was).
+    #[test]
+    fn a_wake_up_and_a_follow_up_are_kept_with_whom_they_are_for_and_read_both_ways() {
+        let asks = vec![
+            KeptAsk::Note { place: (7, None), head: None, follows: None },
+            KeptAsk::Note { place: (7, None), head: Some(1), follows: None },
+            KeptAsk::Note { place: (5, Some(6)), head: None, follows: Some(KeptFollowUp { asker: 2, request: Some(12) }) },
+        ];
+        let written = serde_json::to_value(&asks).unwrap();
+        assert_eq!(written[0], serde_json::json!({ "Note": { "place": [7, null] } }), "a plain note as before");
+        assert_eq!(serde_json::from_value::<Vec<KeptAsk>>(written.clone()).unwrap(), asks);
+        // As a version before them reads them: plain notes, in their places.
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum Before {
+            Note { place: Place },
+        }
+        let before: Vec<Before> = serde_json::from_value(written).unwrap();
+        assert_eq!(before, [Before::Note { place: (7, None) }, Before::Note { place: (7, None) }, Before::Note { place: (5, Some(6)) }]);
+        // A plain note written before them reads as one; a follow-up with no request, with none.
+        let old: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, null] } })).unwrap();
+        assert_eq!(old, KeptAsk::Note { place: (7, None), head: None, follows: None });
+        let unknown: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, 8], "follows": { "asker": 2 } } })).unwrap();
+        assert_eq!(unknown, KeptAsk::Note { place: (7, Some(8)), head: None, follows: Some(KeptFollowUp { asker: 2, request: None }) });
+    }
+
+    /// A record written by another version, with fields this one does not know (the version before wrote `desk`), is
+    /// taken back all the same.
+    #[test]
+    fn a_record_with_fields_this_version_does_not_know_reads() {
+        let mut written = serde_json::to_value(a_record("/run/s/keeper.sock", 1, 2)).unwrap();
+        written["desk"] = Value::Bool(false);
+        written["unknown"] = serde_json::json!({ "any": [1, 2] });
+        let read: Record = serde_json::from_value(written).unwrap();
+        assert_eq!((read.socket, read.now, read.place), (PathBuf::from("/run/s/keeper.sock"), 2, (5, Some(6))));
+    }
+
+    #[tokio::test]
+    async fn a_kept_session_stays_until_it_is_kept_anew_or_forgotten() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("kept-sessions").await;
+        let agent = users[3].id;
+        let record = a_record("/run/s/keeper.sock", users[0].id, users[1].id);
         keep(&state.db, agent, &record).await;
         // Another agent's, kept then forgotten: not this one's.
         keep(&state.db, users[0].id, &record).await;
@@ -296,8 +283,21 @@ mod tests {
         let taken = take(&state.db, agent).await.expect("its session kept");
         assert_eq!(taken.subagents, reviewed);
         assert_eq!((taken.asks.clone(), taken.copies.clone(), taken.place), (record.asks.clone(), record.copies.clone(), record.place));
-        assert!(take(&state.db, agent).await.is_none(), "taken once");
+        // Taking reads it only: a restart before the session taken back keeps itself anew finds it again.
+        assert!(take(&state.db, agent).await.is_some(), "read, not removed");
         assert!(take(&state.db, users[0].id).await.is_none());
+        forget(&state.db, agent).await;
+        assert!(take(&state.db, agent).await.is_none(), "gone once forgotten");
+        // One no version can read is forgotten as it is found.
+        let conn = state.db.conn().await;
+        conn.execute("INSERT INTO agent_kept_session (agent_id, record, updated_at) VALUES (?1, '{', 0)", [agent]).await.unwrap();
+        drop(conn);
+        assert!(take(&state.db, agent).await.is_none());
+        {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT COUNT(*) FROM agent_kept_session WHERE agent_id = ?1", [agent]).await.unwrap();
+            assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0, "the unreadable record is gone");
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -19,6 +19,7 @@
 //! while a message waits to be taken, while a turn runs, and while a background task runs; nothing is counted from the
 //! notifications or the steps, which also come from its subagents.
 
+use crate::work::Queued;
 use std::{
     collections::HashMap,
     process::Stdio,
@@ -221,6 +222,9 @@ pub enum Why {
     Retired,
     /// It was stopped, and killed.
     Stopped,
+    /// A message being written to it was cut off midway, its process not reading (see `Refused::Cut`): killed, as its
+    /// input holds a line never finished, which would garble what it reads next.
+    Cut,
     /// The server let it go for a restart, its keeper holding it on (see `keeper`): it did not close, and the server
     /// back from the restart takes it again.
     Released,
@@ -235,8 +239,14 @@ pub enum Refused {
     Ending,
     /// No turn runs, and what was to go into one would begin one.
     NoTurn,
-    /// The message could not be written to it.
+    /// The message could not be written to it: none of it went in (another write held its input too long), or its
+    /// process no longer reads anything (its input closed), so nothing will answer it.
     Failed(String),
+    /// The message was being written when its process, still running, stopped reading, and its write was cut off in
+    /// time: some of it may be in its input, a line never finished, which the harness never reads as a message, and
+    /// what it read next would be garbled. The session is ended (killed, see `Why::Cut`) and the message was not given:
+    /// it goes to the next process, as one refused otherwise does (see `work::session`).
+    Cut(String),
     /// A ping to keep it warm is no longer due: a turn runs or a message waits.
     Busy,
 }
@@ -248,6 +258,7 @@ impl std::fmt::Display for Refused {
             Refused::Ending => f.write_str("the session is ending"),
             Refused::NoTurn => f.write_str("no turn is under way"),
             Refused::Failed(problem) => write!(f, "the message could not be written: {problem}"),
+            Refused::Cut(problem) => write!(f, "the session stopped reading the message ({problem}), and is ended"),
             Refused::Busy => f.write_str("it is busy"),
         }
     }
@@ -365,6 +376,8 @@ struct Session {
     state: Mutex<State>,
     /// It is asked to end once idle, taking no more messages meanwhile.
     retiring: AtomicBool,
+    /// A message's write to it was cut off midway (see `Refused::Cut`): it is stopped for that (`Why::Cut`).
+    cut: AtomicBool,
     /// It renews itself once idle (taken back from another version, see `renew_when_idle`): it closes then, as a
     /// retiring one does, but takes messages until then.
     renewing: AtomicBool,
@@ -377,6 +390,9 @@ struct Session {
     kept: bool,
     /// Its keeper's process, when its socket said.
     keeper: Option<u32>,
+    /// The process its container runs under (its own, or its keeper's), when known, held from its spawn or its socket
+    /// on (never another's given its number since): see `container_of`.
+    root: Option<crate::processes::Held>,
     /// Its reader looks again at whether it should close.
     check: Notify,
     phase: watch::Sender<Phase>,
@@ -513,6 +529,12 @@ pub fn is_kept(agent: Id) -> bool {
     find(agent).is_some_and(|session| session.kept)
 }
 
+/// The process the agent's live session's container runs under (its own, or its keeper's), if known: what is bound into
+/// that container may be taken away at once (see `withdraw`).
+pub fn container_of(agent: Id) -> Option<crate::processes::Held> {
+    find(agent).and_then(|session| session.root.clone())
+}
+
 /// The processes of the keepers holding the live sessions (see `keeper::sweep`).
 pub fn keepers() -> std::collections::HashSet<u32> {
     live().values().filter_map(|session| session.keeper).collect()
@@ -639,8 +661,13 @@ pub fn spawn(
         let _ = child.start_kill();
         return Err(std::io::Error::other("the session's input or output is missing"));
     };
+    // (Held at once: not waited for yet, its number is its own.)
+    let root = child.id().and_then(crate::processes::Held::open);
+    if root.is_none() {
+        tracing::warn!("Agent {agent}'s session process could not be held: nothing can be taken from its container at once");
+    }
     let session =
-        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), State::new(Instant::now()), events.clone());
+        new_session(agent, focus, limits, protocol, Input::Pipe(stdin), root, State::new(Instant::now()), events.clone());
     // What it says on its error output is read alongside (so it never waits on a full pipe), its end kept.
     if let Some(mut stream) = child.stderr.take() {
         let session = session.clone();
@@ -665,13 +692,15 @@ pub fn spawn(
     Ok(())
 }
 
-/// A session's state and ways in, as `spawn` and `spawn_kept` make it.
+/// A session's state and ways in, as `spawn` and `spawn_kept` make it (`root`: the process its container runs under).
+#[allow(clippy::too_many_arguments)]
 fn new_session(
     agent: Id,
     focus: Context,
     limits: Limits,
     protocol: Box<dyn Protocol>,
     input: Input,
+    root: Option<crate::processes::Held>,
     state: State,
     events: mpsc::UnboundedSender<(Id, Happening)>,
 ) -> Arc<Session> {
@@ -687,12 +716,14 @@ fn new_session(
         stdin: tokio::sync::Mutex::new(Some(input)),
         state: Mutex::new(state),
         retiring: AtomicBool::new(false),
+        cut: AtomicBool::new(false),
         renewing: AtomicBool::new(false),
         awaited: AtomicBool::new(false),
         stop: Notify::new(),
         release: Notify::new(),
         kept,
         keeper,
+        root,
         check: Notify::new(),
         phase: watch::Sender::new(Phase::Starting),
         stderr: Mutex::new(Vec::new()),
@@ -740,7 +771,11 @@ pub(crate) async fn attach(
         return Err(std::io::Error::other(format!("its keeper speaks version {version} of the protocol")));
     }
     let input = link.input();
-    let session = new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), state, events.clone());
+    if input.process().is_none() {
+        tracing::warn!("Agent {agent}'s session keeper could not be held: nothing can be taken from its container at once");
+    }
+    let session =
+        new_session(agent, focus, limits, protocol, Input::Kept(input.clone()), input.process(), state, events.clone());
     if adopted {
         session.phase.send_replace(Phase::Began);
     }
@@ -771,27 +806,28 @@ pub fn spawn_with(
 }
 
 /// Sends a message to the agent's session, as its harness reads one. A session about to close (idle too long, stuck,
-/// retiring, or near its limit) takes none: the message goes to a new session.
-pub async fn send(agent: Id, text: &str) -> Result<(), Refused> {
+/// retiring, or near its limit) takes none: the message goes to a new session. Like every write into a session, only
+/// with leave (`Queued`), which its task gives as it queues what is written (see `work::session::Queued`).
+pub async fn send(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
     write(agent, text, false, false).await
 }
 
 /// Tells the agent's session something of Polybius's own (that a restart waits, that its limit nears), as a message.
 /// Unlike a message, it goes in even near the session's limit, or while it retires: only a session closing takes none.
-pub async fn tell(agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn tell(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
     write(agent, text, true, false).await
 }
 
 /// Tells the agent's session something of Polybius's own as `tell` does, but only into the turn under way: refused
 /// (`Refused::NoTurn`) if none runs, so it never begins one.
-pub async fn slip(agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn slip(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
     write(agent, text, true, true).await
 }
 
 /// Pings the agent's session to keep its context warm in its model's cache (`text`, Polybius's own word, asking for
 /// nothing), as `Happening::Warm` asked: only if it is still due, no turn running and no message waiting (else
 /// `Refused::Busy`). Its turn does not show the agent at work.
-pub async fn warm(agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn warm(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
     let refused = write_as(agent, text, Kind::Warm).await;
     if refused.is_err() {
         cool(agent);
@@ -802,7 +838,7 @@ pub async fn warm(agent: Id, text: &str) -> Result<(), Refused> {
 /// Asks the agent's session to compact its context now, with its harness's command for it (`command`, written as it
 /// is, unstamped: see `context::idle_compaction`): only while no turn runs and no message waits (else `Refused::Busy`),
 /// and never into a session ending.
-pub async fn compact(agent: Id, command: &str) -> Result<(), Refused> {
+pub async fn compact(_: Queued, agent: Id, command: &str) -> Result<(), Refused> {
     write_as(agent, command, Kind::Command).await
 }
 
@@ -902,17 +938,24 @@ async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
         state.warm = if kind == Kind::Warm { Warm::Sent } else { Warm::No };
     }
     let written = tokio::time::timeout(limits.write, pipe.send(&line)).await;
-    let problem = match written {
+    let refused = match written {
         Ok(Ok(())) => return Ok(()),
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "it took too long".to_owned(),
+        // (Its input is closed: nothing reads it, whatever went in.)
+        Ok(Err(e)) => Refused::Failed(e.to_string()),
+        // Its process lives but reads no more, and part of the message may be in its input, a line never finished: the
+        // message was not given, and the session is ended, what it would read next garbled.
+        Err(_) => {
+            session.cut.store(true, Ordering::SeqCst);
+            session.stop.notify_one();
+            Refused::Cut("it took too long".to_owned())
+        }
     };
     let mut state = session.state();
     state.pending = state.pending.saturating_sub(1);
     if kind == Kind::Warm {
         state.warm = Warm::No;
     }
-    Err(Refused::Failed(problem))
+    Err(refused)
 }
 
 /// Stops the agent's session now (its process is killed). Returns whether one was live.
@@ -1199,7 +1242,7 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
         // turn it begins for it come together, and it is idle only in between.)
         let due = tokio::select! {
             biased;
-            () = session.stop.notified() => Some(Why::Stopped),
+            () = session.stop.notified() => Some(if session.cut.load(Ordering::SeqCst) { Why::Cut } else { Why::Stopped }),
             () = session.release.notified(), if session.kept => Some(Why::Released),
             line = output.next(&session) => {
                 let Some((seq, line)) = line else { break (None, session.stdin.lock().await.take()) };
@@ -1226,7 +1269,7 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
         }
         // Stopped, it is killed now, which also ends a write under way. Otherwise its input is taken only between
         // messages: one being written is taken (it made the session busy again), and the session looked at again.
-        if why == Why::Stopped {
+        if matches!(why, Why::Stopped | Why::Cut) {
             output.kill();
             break (Some(why), session.stdin.lock().await.take());
         }
@@ -1308,11 +1351,33 @@ pub(crate) mod tests {
 
     /// Tests whose sessions are of an agent every test workspace has (its id the same in each) take turns with it: an
     /// agent has one session at most.
-    pub(crate) async fn agent_turn(agent: Id) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn agent_turn(agent: Id) -> Turn {
         type Turns = HashMap<Id, Arc<tokio::sync::Mutex<()>>>;
         static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Default::default);
         let turn = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(agent).or_default().clone();
-        turn.lock_owned().await
+        Turn { agent, _held: turn.lock_owned().await }
+    }
+
+    /// A test's turn with an agent (see `agent_turn`). Its end lets go of the agent's session it sees live then (the
+    /// test's own: no other test's runs with the agent meanwhile) before the next test's turn begins: a test that ends
+    /// without closing it (a failed assertion, a timeout) leaves it live no more, so the next starts its own rather than
+    /// failing on it, and it is asked to stop, ending rather than left running unseen.
+    pub(crate) struct Turn {
+        agent: Id,
+        _held: tokio::sync::OwnedMutexGuard<()>,
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            let Some(seen) = find(self.agent) else { return };
+            {
+                let mut live = live();
+                if live.get(&self.agent).is_some_and(|s| Arc::ptr_eq(s, &seen)) {
+                    live.remove(&self.agent);
+                }
+            }
+            seen.stop.notify_one();
+        }
     }
 
     /// A request of `asker`'s to the agent `agent` (in a place of the agent's own number).
@@ -1692,7 +1757,7 @@ pub(crate) mod tests {
             ..QUICK
         };
         spawn_with(place, asked(place, 7), fake_claude("warm"), sender, limits).unwrap();
-        send(place, "hold").await.unwrap();
+        send(Queued::for_tests(), place, "hold").await.unwrap();
         while next(&mut events).await != (Happening::Result { text: "Started it.".into(), is_error: false }) {}
         // Its task runs: pinged once its last request is old enough, it answers quiet, never shown at work.
         let mut pings = 0;
@@ -1701,7 +1766,7 @@ pub(crate) mod tests {
             let Ok(Some((_, happening))) = happening else { break Instant::now() };
             match happening {
                 Happening::Warm => {
-                    warm(place, "This only keeps your context warm.").await.unwrap();
+                    warm(Queued::for_tests(), place, "This only keeps your context warm.").await.unwrap();
                     pings += 1;
                 }
                 Happening::Turn | Happening::Taken => {
@@ -1718,7 +1783,7 @@ pub(crate) mod tests {
         let input = std::fs::read_to_string(folder("warm").join("input.jsonl")).unwrap();
         assert_eq!(input.matches("keeps your context warm").count(), pings);
         // Not due, a ping is refused.
-        assert_eq!(warm(place, "keeps your context warm").await, Err(Refused::Busy));
+        assert_eq!(warm(Queued::for_tests(), place, "keeps your context warm").await, Err(Refused::Busy));
         close(place).await;
         std::fs::remove_dir_all(folder("warm")).unwrap();
     }
@@ -1740,7 +1805,7 @@ pub(crate) mod tests {
         let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol();
         attach(place, asked(place, 7), protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_live(place));
-        send(place, "hello").await.unwrap();
+        send(Queued::for_tests(), place, "hello").await.unwrap();
         assert!(began(place).await);
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -1774,7 +1839,7 @@ pub(crate) mod tests {
         attach(place, asked(place, 7), protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_kept(place));
         // It starts a task in the background, answers, and is let go while the task runs.
-        send(place, "go on in the background").await.unwrap();
+        send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         loop {
             if next(&mut events).await == (Happening::Result { text: "Started it.".into(), is_error: false }) {
                 break;
@@ -1815,7 +1880,7 @@ pub(crate) mod tests {
         assert_eq!(focus(place).map(|f| f.asker), Some(7));
         assert!(spawn_with(place, asked(place, 7), fake_claude("idle"), mpsc::unbounded_channel().0, QUICK).is_err());
 
-        send(place, "hello").await.unwrap();
+        send(Queued::for_tests(), place, "hello").await.unwrap();
         assert!(began(place).await);
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -1823,7 +1888,7 @@ pub(crate) mod tests {
         assert_eq!(next(&mut events).await, Happening::Result { text: "Done.".into(), is_error: false });
         assert!(state(place).unwrap().idle());
 
-        send(place, "go on in the background").await.unwrap();
+        send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
         assert!(matches!(next(&mut events).await, Happening::Step(_)));
@@ -1844,7 +1909,7 @@ pub(crate) mod tests {
         // Idle long enough, it closes, and is gone.
         assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Idle) });
         assert!(!is_live(place));
-        assert!(send(place, "anyone?").await.is_err());
+        assert!(send(Queued::for_tests(), place, "anyone?").await.is_err());
         std::fs::remove_dir_all(folder("idle")).unwrap();
     }
 
@@ -1854,15 +1919,15 @@ pub(crate) mod tests {
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("roll"), sender, QUICK).unwrap();
         // With no turn under way, what may only go into one is refused: it begins none.
-        assert_eq!(slip(place, "A notice.").await, Err(Refused::NoTurn));
-        send(place, "fill").await.unwrap();
+        assert_eq!(slip(Queued::for_tests(), place, "A notice.").await, Err(Refused::NoTurn));
+        send(Queued::for_tests(), place, "fill").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
         // Its own request's context: input, cache creation and cache read.
         assert_eq!(next(&mut events).await, Happening::Context { tokens: 873_000 });
         // And what it took, counted (see `usage`).
         assert!(matches!(next(&mut events).await, Happening::Spent(spent) if spent.cache_read == 871_997));
-        slip(place, "Your context holds about 873,000 of 1,000,000 tokens.").await.unwrap();
+        slip(Queued::for_tests(), place, "Your context holds about 873,000 of 1,000,000 tokens.").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Taken, "taken into the turn under way");
         assert_eq!(next(&mut events).await, Happening::Window { tokens: 1_000_000 });
         assert_eq!(next(&mut events).await, Happening::Result { text: "Saved.".into(), is_error: false });
@@ -1876,7 +1941,7 @@ pub(crate) mod tests {
         let place = 9002007;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("stop"), sender, QUICK).unwrap();
-        send(place, "go on in the background").await.unwrap();
+        send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
         assert!(matches!(next(&mut events).await, Happening::Step(_)));
@@ -1897,7 +1962,7 @@ pub(crate) mod tests {
         let place = 9002027;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("exit"), sender, QUICK).unwrap();
-        send(place, "exit").await.unwrap();
+        send(Queued::for_tests(), place, "exit").await.unwrap();
         loop {
             if let Happening::Closed { why } = next(&mut events).await {
                 assert_eq!(why, None);
@@ -1921,7 +1986,7 @@ pub(crate) mod tests {
         assert_eq!((focus(one).map(|f| f.asker), focus(other).map(|f| f.asker)), (Some(1), Some(2)));
         assert_eq!(live_agents().iter().filter(|agent| [one, other].contains(agent)).count(), 2);
         // A message goes into the agent it is sent to, and only its events come back.
-        send(other, "hello").await.unwrap();
+        send(Queued::for_tests(), other, "hello").await.unwrap();
         loop {
             let (agent, happening) =
                 tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("in time").expect("an event");
@@ -1946,12 +2011,12 @@ pub(crate) mod tests {
         let (sender, _events) = mpsc::unbounded_channel();
         let limits = Limits { last_call: Duration::from_secs(60), ..QUICK };
         spawn_with(place, asked(place, 7), fake_claude("last-call"), sender, limits).unwrap();
-        assert_eq!(send(place, "hello").await, Err(Refused::Ending));
-        assert_eq!(send(9007047, "hello").await, Err(Refused::Gone));
+        assert_eq!(send(Queued::for_tests(), place, "hello").await, Err(Refused::Ending));
+        assert_eq!(send(Queued::for_tests(), 9007047, "hello").await, Err(Refused::Gone));
         // (Nor another agent's.)
-        assert_eq!(send(9003008, "hello").await, Err(Refused::Gone));
+        assert_eq!(send(Queued::for_tests(), 9003008, "hello").await, Err(Refused::Gone));
         // Polybius's own word still goes in.
-        assert_eq!(tell(place, "Polybius restarts soon.").await, Ok(()));
+        assert_eq!(tell(Queued::for_tests(), place, "Polybius restarts soon.").await, Ok(()));
         close(place).await;
         std::fs::remove_dir_all(folder("last-call")).unwrap();
     }
@@ -1961,12 +2026,12 @@ pub(crate) mod tests {
         let place = 9004007;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("retire"), sender, QUICK).unwrap();
-        send(place, "go on in the background").await.unwrap();
+        send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         let retiring = tokio::spawn(retire(place));
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Retiring, it takes no new message, but finishes what it was doing.
-        assert_eq!(send(place, "hello").await, Err(Refused::Ending));
+        assert_eq!(send(Queued::for_tests(), place, "hello").await, Err(Refused::Ending));
         let mut seen = Vec::new();
         loop {
             match next(&mut events).await {
@@ -1989,7 +2054,7 @@ pub(crate) mod tests {
         spawn_with(place, asked(place, 7), fake_claude("renew"), sender, QUICK).unwrap();
         // Taken back from another version while its background task runs: it renews itself once idle, and meanwhile
         // still takes messages (its background tasks may run for hours).
-        send(place, "hold it in the background").await.unwrap();
+        send(Queued::for_tests(), place, "hold it in the background").await.unwrap();
         loop {
             if let Happening::Result { .. } = next(&mut events).await {
                 break;
@@ -1998,7 +2063,7 @@ pub(crate) mod tests {
         assert!(renew_when_idle(place));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(is_live(place));
-        assert_eq!(send(place, "hello").await, Ok(()));
+        assert_eq!(send(Queued::for_tests(), place, "hello").await, Ok(()));
         let mut seen = Vec::new();
         loop {
             match next(&mut events).await {
@@ -2023,11 +2088,27 @@ pub(crate) mod tests {
         deaf.arg("30");
         spawn_with(place, asked(place, 7), deaf, sender, QUICK).unwrap();
         let long = "x".repeat(1 << 20);
-        let writing = tokio::spawn(async move { send(place, &long).await });
+        let writing = tokio::spawn(async move { send(Queued::for_tests(), place, &long).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
         tokio::time::timeout(Duration::from_millis(1500), close(place)).await.expect("a stop in time");
         assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Stopped) });
         assert!(matches!(writing.await.unwrap(), Err(Refused::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn a_write_cut_off_midway_ends_the_session_and_is_not_given() {
+        let place = 9005008;
+        let (sender, mut events) = mpsc::unbounded_channel();
+        // It lives but never reads its input, so a long message fills the pipe and its write is cut off in time, maybe
+        // partly written.
+        let mut deaf = Command::new("sleep");
+        deaf.arg("30");
+        let limits = Limits { write: Duration::from_millis(300), ..QUICK };
+        spawn_with(place, asked(place, 7), deaf, sender, limits).unwrap();
+        let long = "x".repeat(1 << 20);
+        assert_eq!(send(Queued::for_tests(), place, &long).await, Err(Refused::Cut("it took too long".into())));
+        assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Cut) });
+        assert!(!is_live(place));
     }
 
     #[tokio::test]
@@ -2038,7 +2119,7 @@ pub(crate) mod tests {
         let limits =
             Limits { limit: Some(Duration::from_millis(500)), last_call: Duration::ZERO, overtime: Duration::ZERO, ..QUICK };
         spawn_with(place, asked(place, 7), fake_claude("limit"), sender, limits).unwrap();
-        send(place, "go on in the background").await.unwrap();
+        send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         let mut seen = Vec::new();
         loop {
             match next(&mut events).await {
@@ -2076,14 +2157,14 @@ pub(crate) mod tests {
         let spawned = Instant::now();
         spawn_with(place, asked(place, 7), fake_claude("overtime"), sender, limits).unwrap();
         // It leaves a task running: at work, and told nothing yet.
-        send(place, "hold it").await.unwrap();
+        send(Queued::for_tests(), place, "hold it").await.unwrap();
         // Near its limit: told to round things up, with when it comes; it takes no more messages.
         let (nearing, at) = limit_news(&mut events).await;
         let Happening::Nearing { ends_at } = nearing else { panic!("{nearing:?}") };
         assert!(at >= spawned + Duration::from_millis(450), "told too early");
         let left = ends_at - crate::db::now();
         assert!((0..=1100).contains(&left), "its limit comes in {left} ms");
-        assert_eq!(send(place, "hello").await, Err(Refused::Ending));
+        assert_eq!(send(Queued::for_tests(), place, "hello").await, Err(Refused::Ending));
         // At its limit, still at work (nobody told it anything): told to finish, once.
         let (reached, reached_at) = limit_news(&mut events).await;
         assert_eq!(reached, Happening::Reached);
@@ -2109,13 +2190,13 @@ pub(crate) mod tests {
             ..QUICK
         };
         spawn_with(place, asked(place, 7), fake_claude("finish"), sender, limits).unwrap();
-        send(place, "hold it").await.unwrap();
+        send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert!(matches!(limit_news(&mut events).await.0, Happening::Nearing { .. }));
         let (reached, at) = limit_news(&mut events).await;
         assert_eq!(reached, Happening::Reached);
         // Told (as Polybius tells it), it finishes what it held and answers: with nothing left to do, it closes at
         // once, long before its overtime is over.
-        tell(place, "Your session has reached its limit: finish now and say where you stopped.").await.unwrap();
+        tell(Queued::for_tests(), place, "Your session has reached its limit: finish now and say where you stopped.").await.unwrap();
         let mut said = Vec::new();
         let why = loop {
             match next(&mut events).await {
@@ -2136,7 +2217,7 @@ pub(crate) mod tests {
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits { idle: Duration::from_secs(5), last_call: Duration::from_millis(800), ..QUICK };
         spawn_with(place, asked(place, 7), fake_claude("changed"), sender, limits).unwrap();
-        send(place, "hold it").await.unwrap();
+        send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Lowered below its age, it is not cut off: it has its time to round things up, from now.
         assert!(set_limit(place, Some(Duration::from_millis(10))));
@@ -2149,7 +2230,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(is_live(place));
         assert!(!state(place).unwrap().finishing);
-        send(place, "hello").await.unwrap();
+        send(Queued::for_tests(), place, "hello").await.unwrap();
         assert_eq!(until_answered(&mut events, 2).await, ["Done.", "It finished."]);
         close(place).await;
         assert!(!set_limit(place, None));
@@ -2186,7 +2267,7 @@ pub(crate) mod tests {
         let place = 9007007;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("subagent"), sender, WATCHFUL).unwrap();
-        send(place, "ask a subagent").await.unwrap();
+        send(Queued::for_tests(), place, "ask a subagent").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Its steps come while no turn runs: only its task keeps the session at work.
         loop {
@@ -2200,9 +2281,9 @@ pub(crate) mod tests {
         // Its report begins a turn; then two short messages, each answered.
         assert_eq!(until_answered(&mut events, 1).await, ["Its report."]);
         assert!(state(place).unwrap().idle());
-        send(place, "thanks").await.unwrap();
+        send(Queued::for_tests(), place, "thanks").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Done."]);
-        send(place, "bye").await.unwrap();
+        send(Queued::for_tests(), place, "bye").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Done."]);
         assert!(state(place).unwrap().idle());
         assert_eq!(closed(&mut events).await, Some(Why::Idle));
@@ -2214,10 +2295,10 @@ pub(crate) mod tests {
         let place = 9008007;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("race"), sender, WATCHFUL).unwrap();
-        send(place, "hold it").await.unwrap();
+        send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // The message's turn, then the one it begins by itself for the task.
-        send(place, "hello").await.unwrap();
+        send(Queued::for_tests(), place, "hello").await.unwrap();
         assert_eq!(until_answered(&mut events, 2).await, ["Done.", "It finished."]);
         assert!(state(place).unwrap().idle());
         assert_eq!(closed(&mut events).await, Some(Why::Idle));
@@ -2229,16 +2310,16 @@ pub(crate) mod tests {
         let place = 9009007;
         let (sender, mut events) = mpsc::unbounded_channel();
         spawn_with(place, asked(place, 7), fake_claude("fold"), sender, WATCHFUL).unwrap();
-        send(place, "hold it").await.unwrap();
+        send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
-        send(place, "slow down").await.unwrap();
+        send(Queued::for_tests(), place, "slow down").await.unwrap();
         loop {
             if let Happening::Step(_) = next(&mut events).await {
                 break;
             }
         }
         // Sent while the turn runs, the message is taken into it, as is the held task's news: one answer for all.
-        send(place, "and this too").await.unwrap();
+        send(Queued::for_tests(), place, "and this too").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Slept."]);
         assert!(state(place).unwrap().idle());
         assert_eq!(closed(&mut events).await, Some(Why::Idle));

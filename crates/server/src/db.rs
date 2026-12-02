@@ -859,6 +859,25 @@ Retired: agents no longer ask for this, so nothing was done.'
     UPDATE agent_requests SET state = 'outdated', decided_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
         WHERE kind IN ('permission', 'terminal') AND state = 'pending';
     ",
+    // The requests an agent answered, kept a day (`agent_answered`, see `pending::answered_lately`), so a call may still
+    // name one after a restart; the request each job or watch was set for (`agent_jobs.request_id`), and each notice no
+    // session could take was for (`agent_notices.request_id`), so the turn its end begins follows that request up (see
+    // `agent_tools::for_request`). None for what was set or kept before.
+    "
+    CREATE TABLE agent_answered (
+        message_id INTEGER NOT NULL,
+        agent_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        thread_root INTEGER NOT NULL,
+        asked_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        answered_at INTEGER NOT NULL,
+        PRIMARY KEY (message_id, agent_id)
+    );
+    CREATE INDEX agent_answered_by_agent ON agent_answered(agent_id, answered_at);
+    ALTER TABLE agent_jobs ADD COLUMN request_id INTEGER;
+    ALTER TABLE agent_notices ADD COLUMN request_id INTEGER;
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:
@@ -902,6 +921,15 @@ impl Db {
         let db = Self { conn: Arc::new(Mutex::new(conn)), migrations };
         db.migrate(steps).await?;
         Ok(db)
+    }
+
+    /// Opens the database file at `path` as it is, its migrations left alone: to read what a workspace not served (an
+    /// archived one, one that failed to open) keeps, never to write.
+    pub async fn open_as_is(path: &str) -> Result<Self> {
+        let db = turso::Builder::new_local(path).build().await.context(format!("Could not open the database {path}."))?;
+        let conn = db.connect().context("Could not connect to the database.")?;
+        conn.busy_timeout(Duration::from_secs(5)).context("Could not set the database's busy timeout.")?;
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), migrations: &[] })
     }
 
     /// A workspace's database as it was before migration `version` (a test's older workspace).
