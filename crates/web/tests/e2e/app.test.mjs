@@ -2124,8 +2124,9 @@ async function steps(page) {
 
 	await test(page, "a note's words the session's end kept from saving come back and are saved once the person signs in again", async () => {
 		const words = "Kept through the session's end."
-		// (In sight: a view kept but hidden says nothing.)
-		const planShown = `[...document.querySelectorAll(".note-body h1, textarea.font-mono")].some((e) => (e.tagName === "TEXTAREA" || e.textContent.trim() === "Plan") && e.getClientRects().length > 0)`
+		// (The note's own text to edit, not another; and in sight: a view kept but hidden says nothing.)
+		const planText = `[...document.querySelectorAll("textarea.font-mono")].find((t) => t.value.startsWith("# Plan"))`
+		const planShown = `[...document.querySelectorAll(".note-body h1"), ${planText}].some((e) => !!e && (e.tagName === "TEXTAREA" || e.textContent.trim() === "Plan") && e.getClientRects().length > 0)`
 		const openPlan = async () => {
 			await inChannel("channel-note")
 			await page.eval(`window.dispatchEvent(new CustomEvent("polybius-open-note", {detail: ".polybius/Plan.md"}))`)
@@ -2134,8 +2135,8 @@ async function steps(page) {
 		await openPlan()
 		await mark("button", "Edit", "edit-plan")
 		await page.click('[data-e2e="edit-plan"]')
-		await page.until(`!!document.querySelector("textarea.font-mono")`, "the note's text to edit")
-		await page.eval(`(() => { const t = document.querySelector("textarea.font-mono"); t.focus(); t.setSelectionRange(t.value.length, t.value.length) })()`)
+		await page.until(`!!${planText}`, "the note's text to edit")
+		await page.eval(`(() => { const t = ${planText}; t.focus(); t.setSelectionRange(t.value.length, t.value.length) })()`)
 		try {
 			await refusing([{method: "PUT", path: apiPath("channels/\\d+/note")}])
 			await page.send("Input.insertText", {text: `\n\n${words}`})
