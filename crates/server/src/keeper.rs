@@ -205,8 +205,8 @@ async fn keep(spec: Spec, mut ready: std::fs::File) {
     drop(ready);
     let own = socket_id(&socket);
     serve(listener, child).await;
-    // (Only its own: a session drained as it rolled over goes on after the next one there took the socket's name, see
-    // `drain`.)
+    // (Only its own: a keeper the server gave up on as it started may end after a later one took the socket's name, see
+    // `sweep`.)
     if own.is_some() && socket_id(&socket) == own {
         let _ = std::fs::remove_file(&socket);
     }
@@ -666,13 +666,12 @@ pub async fn end_left(sockets: &Path, agents: &std::collections::HashSet<polybiu
     for entry in entries.flatten() {
         let socket = entry.path().join(SOCKET);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((agent, place)) = name.strip_prefix("session-").and_then(agent_named) else { continue };
+        let Some(agent) = name.strip_prefix("session-").and_then(agent_named) else { continue };
         if !agents.contains(&agent) {
             continue;
         }
-        // (A session the server took back is its own again. One a place's own session held before the agent had one
-        // session never is.)
-        if !socket.exists() || (place.is_none() && crate::resident::is_live(agent)) {
+        // (A session the server took back is its own again.)
+        if !socket.exists() || crate::resident::is_live(agent) {
             continue;
         }
         if end_at(&socket).await {
@@ -723,7 +722,7 @@ fn keeper_of(cmdline: &[u8], sockets: &Path) -> Option<polybius_protocol::Id> {
     args.windows(2).filter(|pair| pair[0] == b"session-keeper").find_map(|pair| {
         let spec = Path::new(std::ffi::OsStr::from_bytes(pair[1])).strip_prefix(sockets).ok()?;
         let folder = spec.components().next()?.as_os_str().to_str()?;
-        folder.strip_prefix("session-").and_then(agent_named).map(|(agent, _)| agent)
+        folder.strip_prefix("session-").and_then(agent_named)
     })
 }
 
@@ -735,15 +734,12 @@ fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
         .any(|pair| pair[0] == b"session-keeper" && Path::new(std::ffi::OsStr::from_bytes(pair[1])).starts_with(sockets))
 }
 
-/// The agent a session's folder of sockets is named after (`<agent>`, see `Layout::session_sockets`), with the place
-/// for one a place's own session had before the agent had one session (`<agent>-<channel>-<thread or 0>`).
-fn agent_named(name: &str) -> Option<(polybius_protocol::Id, Option<crate::jobs::Place>)> {
-    let numbers: Vec<polybius_protocol::Id> = name.split('-').map(str::parse).collect::<Result<_, _>>().ok()?;
-    match numbers[..] {
-        [agent] => Some((agent, None)),
-        [agent, channel, thread] => Some((agent, Some((channel, (thread != 0).then_some(thread))))),
-        _ => None,
+/// The agent a session's folder of sockets is named after (`<agent>`, see `Layout::session_sockets`).
+fn agent_named(name: &str) -> Option<polybius_protocol::Id> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    name.parse().ok()
 }
 
 /// `systemd-run`, when the server runs under the user's systemd (its `XDG_RUNTIME_DIR` holds the user manager's bus):
@@ -766,17 +762,14 @@ mod tests {
 
     #[test]
     fn a_folder_of_sockets_names_its_agent() {
-        assert_eq!(agent_named("7"), Some((7, None)));
-        // (A place's own session's, from before an agent had one session.)
-        assert_eq!(agent_named("7-120-0"), Some((7, Some((120, None)))));
-        assert_eq!(agent_named("7-120-45"), Some((7, Some((120, Some(45))))));
-        for other in ["", "120-45", "a-120-0", "1-2-3-4", "7-120-"] {
+        assert_eq!(agent_named("7"), Some(7));
+        for other in ["", "120-45", "7-120-0", "a", "+7", "-7", "7a"] {
             assert_eq!(agent_named(other), None, "{other:?}");
         }
         let layout = crate::layout::Layout::within("/data");
         let sockets = layout.session_sockets(7);
         let name = sockets.file_name().unwrap().to_str().unwrap();
-        assert_eq!(agent_named(name.strip_prefix("session-").unwrap()), Some((7, None)));
+        assert_eq!(agent_named(name.strip_prefix("session-").unwrap()), Some(7));
     }
 
     /// A keeper for `script` (a shell's), in this process, on a socket in `folder`.
