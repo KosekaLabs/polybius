@@ -2020,7 +2020,7 @@ async function steps(page) {
 		await sleep(500)
 		await page.eval(`window.e2eFake ? ((window.e2eFake.rules = []), true) : true`)
 		if (ENGINE === "chromium") await page.click('button[type="submit"]')
-		else await page.eval(`location.reload()`).catch(() => {})
+		else await page.send("Page.reload")
 		await page.until(appAgain, "the app, signed in again", LOAD_MS)
 	}
 	const unfaked = () => page.eval(`(() => { const fake = window.e2eFake; if (fake) { window.fetch = fake.open; delete window.e2eFake } return true })()`)
@@ -2052,7 +2052,7 @@ async function steps(page) {
 		}
 		await page.until(signInShows, "the sign-in", 10_000)
 		assert.ok((await page.eval(`window.e2eFake.refused`)).every((r) => /reads$/.test(r)), "only the chosen call was refused")
-		await page.eval(`location.reload()`).catch(() => {})
+		await page.send("Page.reload")
 		await page.until(appAgain, "the app, signed in again", LOAD_MS)
 	})
 
@@ -2073,7 +2073,7 @@ async function steps(page) {
 		})
 		await page.eval(`sessionStorage.setItem("e2e-sockets", "1")`)
 		try {
-			await page.eval(`location.reload()`).catch(() => {})
+			await page.send("Page.reload")
 			await page.until(`${appAgain} && (window.e2eSockets || []).some((s) => s.readyState === 1 && s.url.includes("/live?"))`, "the app, its live connection open", LOAD_MS)
 			await refusing([{method: "GET", path: apiPath("session")}])
 			await page.eval(`(() => { window.e2eRefuseLive = true; for (const s of window.e2eSockets) if (s.url.includes("/live?")) s.close(); return true })()`)
@@ -2082,7 +2082,7 @@ async function steps(page) {
 		} finally {
 			await page.eval(`sessionStorage.removeItem("e2e-sockets")`).catch(() => {})
 		}
-		await page.eval(`location.reload()`).catch(() => {})
+		await page.send("Page.reload")
 		await page.until(appAgain, "the app, signed in again", LOAD_MS)
 	})
 
