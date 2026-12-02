@@ -374,8 +374,9 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
                 status = MemoryStatus::Proposed;
             }
             if status == MemoryStatus::Active {
-                let now =
-                    super::rewrite(&state.db, old, &text, summary.as_deref(), Some(agent.id), None).await.map_err(failed)?;
+                let now = super::rewrite(&state.db, old, &text, summary.as_deref(), Some(agent.id), None, None)
+                    .await
+                    .map_err(failed)?;
                 retouch(state, now.id, pin, due, subject).await?;
                 tracing::info!("The agent replaced memory {} ({key}), for {}", now.id, asker.username);
                 return Ok(json!({
