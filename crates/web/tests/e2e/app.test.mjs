@@ -1733,20 +1733,53 @@ async function steps(page) {
 		const links = closed.find((t) => t.title === "Check the links")
 		assert.ok(notes && links, "the tasks of the step before are not there")
 		assert.match(notes.id, /^[a-z0-9]{12}$/, "a task's ID is not twelve letters and digits")
-		const posted = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the notes](/?t=${notes.id}) and [the links](/?t=${links.id}).`, thread_root: null})
+		const body = `See [the notes](/?t=${notes.id}) and [the links](/?t=${links.id}).`
+		const posted = await api(page, "POST", `/api/channels/${channelId}/messages`, {body, thread_root: null})
 		assert.ok(posted.status < 300, `the message with the links was not posted (${posted.status})`)
-		for (const [words, task, where] of [["the notes", notes, ".tasks-list-wrap > .tasks-list"], ["the links", links, ".tasks-closed .tasks-list"]]) {
+		const linked = [
+			["the notes", notes, ".tasks-list-wrap > .tasks-list"],
+			["the links", links, ".tasks-closed .tasks-list"],
+		]
+		for (const [words, task, where] of linked) {
 			const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === ${JSON.stringify(words)})`
 			await page.until(`!!${link}`, `the link to ${words}, shown as a link`)
 			await page.eval(`${link}.scrollIntoView({block: "center"})`)
 			await page.eval(`${link}.click()`)
 			const row = `document.querySelector('.tasks-page ${where} [data-task="${task.id}"]')`
 			await page.until(`!!${row} && ${row}.classList.contains("lit")`, `the task behind ${words}, lit up in the Tasks`)
-			assert.equal(await page.eval(`${row}.querySelector(".tasks-id").textContent.trim()`), task.id, "the row does not show its task's ID")
+			const shownId = await page.eval(`${row}.querySelector(".tasks-id").textContent.trim()`)
+			assert.equal(shownId, task.id, "the row does not show its task's ID")
 			await mark("aside button, nav button, aside li, nav li", channel, "back")
 			await page.click('[data-e2e="back"]')
 			await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 		}
+	})
+
+	// The page opened at a task's link (`/?t=<id>`, from another app, say): the workspace's Tasks come up on it, lit up,
+	// once its lists are read, and the link leaves the address. A link to a task there is not (gone, or in a list the
+	// person does not see: the server says neither apart) is said so, over the conversation.
+	await test(page, "the page opened at a task's link shows the Tasks on it, and one to no task says so", async () => {
+		const {said: open} = await api(page, "GET", `/api/tasks?channel=${channelId}`)
+		const notes = open.find((t) => t.title === "Write the release notes")
+		assert.ok(notes, "the task of the steps before is not there")
+		const opened = async (id) => {
+			const address = new URL(await page.eval(`location.href`))
+			address.searchParams.set("t", id)
+			await page.eval(`window.e2eOld = true`)
+			await page.send("Page.navigate", {url: address.href})
+			await page.until(`!window.e2eOld && document.readyState === "complete"`, "the page opened at the task's link", LOAD_MS)
+		}
+		await opened(notes.id)
+		const row = `document.querySelector('.tasks-page .tasks-list-wrap > .tasks-list [data-task="${notes.id}"]')`
+		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the task, lit up in the Tasks the page opened on", LOAD_MS)
+		assert.equal(await page.eval(`new URLSearchParams(location.search).has("t")`), false, "the task's link stays in the address")
+		// (Twelve letters, as an ID may be, of no task.)
+		await opened("zzzzzzzzzzzz")
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation, the page opened at a link to no task", LOAD_MS)
+		const told = `document.querySelector(".toast")?.textContent.includes("That task is gone")`
+		await page.until(told, "the person told the task is gone")
+		await page.click(".toast-close")
+		await page.until(`!document.querySelector(".toast")`, "the notice closed")
 	})
 
 	await test(page, "a document's page stays inside its miniature", async () => {
