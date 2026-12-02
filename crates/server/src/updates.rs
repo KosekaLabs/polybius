@@ -1,13 +1,15 @@
 //! Polybius's updates. Polybius updates from one of two places, as an admin chooses (`update_mode`):
 //!
-//! - **Its releases** (the default for a new installation): the signed releases of the project's repository on GitHub
-//!   (`update_releases`, the project's own unless the admin chooses another). It downloads the archive built for its
-//!   machine, checks its signature, and installs it: nothing is built on the server (see `releases`).
+//! - **Its releases** (the default for a new installation whose build carries the release key): the signed releases
+//!   of the project's repository on GitHub (`update_releases`, the project's own unless the admin chooses another). It
+//!   downloads the archive built for its machine, checks its signature, and installs it: nothing is built on the server
+//!   (see `releases`).
 //! - **Developer mode**: a git source, as a project follows a dependency under Phased Versioning, built on the server.
 //!   The source is any git address (`https://`, `ssh://`, `git://`, `file://`, `user@host:path`) or a folder on the
 //!   server (`update_source`; `POLYBIUS_UPDATE_SOURCE` gives it at the first start, in developer mode). An installation
 //!   from before the choice whose source is not the project's own repository stays in developer mode; one that
-//!   followed the project's own repository moves to its releases.
+//!   followed the project's own repository moves to its releases. A build that carries no release key begins (or
+//!   stays) in developer mode, as it could install no release (see `establish`).
 //!
 //! What it follows is a version (`v1`, `v2`…: fixes and features, never a breaking change: in developer mode the
 //! version branch, from its releases the newest release tagged in that version), a tag (`v1-alameda.0`: one version,
@@ -382,8 +384,16 @@ pub async fn follows(state: &AppState) -> ApiResult<Follow> {
 /// Sets where Polybius updates from the first time, kept from then on. `POLYBIUS_UPDATE_SOURCE`, given at the first
 /// start, is developer mode's source, and the mode. Else an installation from before the choice keeps developer mode
 /// when its source is not the project's own repository (a folder on the server, say), and moves to the releases when
-/// it is; a new one installs the releases. The settings of before that are read no more (`RETIRED`) go.
+/// it is; a new one installs the releases. Only a build that carries a key to check releases with installs them,
+/// though (see `releases::keys`): one that carries none keeps developer mode (on the project's own repository, unless
+/// another source was set), since it could install no release. The settings of before that are read no more
+/// (`RETIRED`) go.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
+    establish_with(state, !crate::releases::keys().is_empty()).await
+}
+
+/// `establish`, `keys` saying whether this build carries a key to check releases with.
+async fn establish_with(state: &AppState, keys: bool) -> ApiResult<()> {
     let had_source = setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty());
     let mut given = None;
     if had_source.is_none()
@@ -399,7 +409,7 @@ pub async fn establish(state: &AppState) -> ApiResult<()> {
     }
     if setting(&state.accounts, MODE).await?.and_then(|m| mode_named(&m)).is_none() {
         let own = |source: &str| source.trim_end_matches('/').trim_end_matches(".git") == DEFAULT_SOURCE;
-        let developer = given.is_some() || had_source.is_some_and(|source| !own(&source));
+        let developer = !keys || given.is_some() || had_source.is_some_and(|source| !own(&source));
         let mode = if developer { UpdateMode::Developer } else { UpdateMode::Releases };
         set_setting(&state.accounts, MODE, Some(mode_name(mode))).await?;
     }
@@ -1547,6 +1557,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_installation_installs_the_projects_own_releases() {
         let (state, data, _) = people("updates-new").await;
+        // (A build that carries the release key.)
+        establish_with(&state, true).await.unwrap();
         assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
         assert_eq!(releases(&state).await.unwrap(), DEFAULT_RELEASES);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
@@ -1557,6 +1569,17 @@ mod tests {
         assert!(described(&state).await.unwrap().starts_with(&format!(
             "Polybius installs the releases of {DEFAULT_RELEASES}, following v1."
         )));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // A build that carries no key could install no release: developer mode, on the project's own repository.
+        let (state, data, _) = people("updates-new-no-key").await;
+        establish_with(&state, false).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        // (Kept from then on, whatever a later start carries: the mode, once set, is the admin's to change.)
+        establish_with(&state, true).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1581,6 +1604,7 @@ mod tests {
         let (state, data, _) = people("updates-before-own").await;
         set_setting(&state.accounts, SOURCE, Some("https://github.com/KosekaLabs/polybius.git")).await.unwrap();
         set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        establish_with(&state, true).await.unwrap();
         assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
         // From releases, a branch is not followed; a version or a tag is.
@@ -1598,6 +1622,16 @@ mod tests {
         let default = EditUpdates { releases: Some(String::new()), ..EditUpdates::default() };
         choose(&state, None, &default).await.unwrap();
         assert_eq!(releases(&state).await.unwrap(), DEFAULT_RELEASES);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // The same, from a build that carries no release key: it keeps developer mode, and its source.
+        let (state, data, _) = people("updates-before-own-no-key").await;
+        set_setting(&state.accounts, SOURCE, Some("https://github.com/KosekaLabs/polybius.git")).await.unwrap();
+        set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        establish_with(&state, false).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        assert_eq!(source(&state).await.unwrap(), "https://github.com/KosekaLabs/polybius.git");
+        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

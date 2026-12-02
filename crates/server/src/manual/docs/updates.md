@@ -6,10 +6,10 @@ How Polybius updates itself, from its releases or in developer mode from a git r
 
 Polybius updates from one of two places, as an admin chooses (Updates card, or `polybius update source`):
 
-- **Its releases** (the default for a new installation): the signed releases of the project's repository on GitHub, or of another repository an admin names (`polybius update source releases --repository URL`). It downloads the release built for its machine and checks its signature: nothing is built on the server.
+- **Its releases** (the default for a new installation whose build carries the project's release key; one that carries none begins in developer mode, on the project's own repository, as it could install no release): the signed releases of the project's repository on GitHub, or of another repository an admin names (`polybius update source releases --repository URL`). It downloads the release built for its machine and checks its signature: nothing is built on the server.
 - **Developer mode**, for those who develop Polybius: a git repository, a folder on the server or any address (`https://…`, `ssh://…`, `git@host:path`), whose branch or tag it builds on the server (`polybius update source local PATH|URL [BRANCH]`).
 
-An installation from before this choice whose source was a repository of its own (a folder on the server, say) stays in developer mode, as it was; one that followed the project's own repository installs its releases.
+An installation from before this choice whose source was a repository of its own (a folder on the server, say) stays in developer mode, as it was; one that followed the project's own repository installs its releases, when its build carries the release key (else it stays in developer mode).
 
 What it follows is chosen by those who may update (Updates card, or `polybius update follow NAME`):
 
