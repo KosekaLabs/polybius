@@ -319,8 +319,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
     };
 
     // A comment to show, asked for from its thread: this file opens (and its comments on an earlier version, if it is
-    // one), and the comment comes into view, lit up a moment, as what any link leads to (`ui::light_up`, which lets it
-    // go once shown).
+    // one), for the pull request to bring the comment into view, lit up a moment (`pulls::pull`).
     create_effect(move || {
         let Some(target) = store.code_focus.get() else { return };
         let Some(row) = placed.with(|p| p.iter().find(|(id, _, _)| *id == target).map(|(_, row, _)| *row)) else {
@@ -336,8 +335,6 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
             }
         });
     });
-    let file = create_node_ref();
-    crate::ui::light_up(store.code_focus, file, "data-comment", Id::to_string, |_| true, None);
 
     let count = create_selector(move || placed.with(Vec::len));
     let badge = view! {
@@ -445,7 +442,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
         }
     };
     view! {
-        section(r#ref=file, class="diff-file") {
+        section(class="diff-file") {
             (head)
             (earlier_view)
             (body)

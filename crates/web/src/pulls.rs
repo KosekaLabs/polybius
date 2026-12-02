@@ -461,23 +461,33 @@ pub fn pull(store: Store, channel: Id, id: Id) -> View {
             match loaded {
                 Ok(list) => {
                     // A comment asked for but not among them (deleted since, say) is not looked for any longer; one
-                    // among them is, by its file, until it shows (`ui::light_up`).
+                    // among them is, until it shows (`ui::light_up`, below).
                     let sought = store.code_focus.get_untracked();
                     if sought.is_some_and(|sought| !list.iter().any(|c| c.message.id == sought)) {
                         store.code_focus.set(None);
                     }
                     choices.comments.set(list);
                 }
-                Err(e) => store.fail(e),
+                Err(e) => {
+                    if store.code_focus.with_untracked(Option::is_some) {
+                        store.code_focus.set(None);
+                    }
+                    store.fail(e);
+                }
             }
         });
     });
-    // A comment asked for from its thread is among the changes.
+    // A comment asked for from its thread is among the changes: once read with the others, its file opens
+    // (`review::reviewed_change`), and it comes into view, lit up a moment, as what any link leads to.
     create_effect(move || {
         if store.code_focus.with(Option::is_some) {
             choices.tab.set(1);
         }
     });
+    let root = create_node_ref();
+    let comments = choices.comments;
+    let read = move |sought: &Id| comments.with(|all| all.iter().any(|c| c.message.id == *sought));
+    crate::ui::light_up(store.code_focus, root, "data-comment", Id::to_string, read, None, web_sys::ScrollBehavior::Smooth);
     let body = move || match (shown.get_clone(), failed.get_clone()) {
         (Some(view), _) => untrack(|| pull_body(store, view, choices)),
         (None, Some(message)) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
@@ -501,7 +511,7 @@ pub fn pull(store: Store, channel: Id, id: Id) -> View {
         None => view! {},
     };
     view! {
-        div(class="space-y-2 px-1 pb-3 sm:px-2") {
+        div(r#ref=root, class="space-y-2 px-1 pb-3 sm:px-2") {
             (back)
             (body)
             (what)
