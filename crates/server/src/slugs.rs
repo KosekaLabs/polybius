@@ -3537,21 +3537,21 @@ mod tests {
     /// its notes' lines are as old as their commits say.
     #[tokio::test]
     async fn a_tip_that_cannot_be_read_holds_up_no_move() {
-        use std::os::unix::fs::PermissionsExt;
         let (state, data, users) = crate::deploy::tests::people("slugs-unknown-tip").await;
         let ada = &users[0];
         let design = make(&state, ada, "Fixture design").await;
         let shelf = make(&state, ada, "Fixture shelf").await;
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-design/a]]\n")]).await;
-        let repo = state.git.path_of(shelf.id);
-        let readable = std::fs::metadata(&repo).unwrap().permissions();
+        // (A HEAD git cannot read makes the repository unreadable to anyone, root too, whatever its permissions.)
+        let head = state.git.path_of(shelf.id).join("HEAD");
+        let readable = std::fs::read(&head).unwrap();
         let round = state.slugs.gate.lock().await;
-        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(&head, "not a reference\n").unwrap();
         let renamed = {
             let _writes = state.writes.lock().await;
             follow(&state, &design, "Fixture design old", Why::Renamed, "Ada", None).await
         };
-        std::fs::set_permissions(&repo, readable).unwrap();
+        std::fs::write(&head, readable).unwrap();
         assert_eq!(renamed.unwrap().as_deref(), Some("fixture-design-old"));
         let batch = journaled(&*state.db.conn().await).await.unwrap()[0].batch;
         assert_eq!(mark_of(&state, batch, &format!("notes {}", shelf.id)).await.unwrap().as_deref(), Some(UNKNOWN));
