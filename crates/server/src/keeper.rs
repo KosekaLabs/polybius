@@ -686,7 +686,7 @@ pub async fn end_left(sockets: &Path, agents: &std::collections::HashSet<polybiu
 /// Ends the keepers of this server's sessions for the agents `agents` (those started for a socket in `sockets`, the
 /// folder of the sessions' sockets, in a session's folder named after one of them: never another workspace's agent's)
 /// that hold none of its live sessions (`keep`: the processes of the keepers that do, see `resident::keepers`): one a
-/// server gave up on while it started, whose socket a later keeper of the same place took, is reached by no one else.
+/// server gave up on while it started, whose socket a later keeper of the same agent took, is reached by no one else.
 /// Run once the sessions kept through a restart are taken back, before any other starts. Answers how many it ended.
 pub fn sweep(
     sockets: &Path,
