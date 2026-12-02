@@ -225,18 +225,51 @@ fn next_backup(before: Option<Backup>, draft: &Draft, at: f64) -> Backup {
     Backup { draft: draft.clone(), at, told }
 }
 
+/// The key of `owner`'s draft of a place, in the browser's storage.
+fn draft_item_of(owner: &str, key: DraftKey) -> String {
+    format!("{DRAFT_PREFIX}{owner}-{}", place_name(key))
+}
+
 fn draft_item(key: DraftKey) -> String {
-    format!("{DRAFT_PREFIX}{}-{}", me(), place_name(key))
+    draft_item_of(&me(), key)
+}
+
+fn read_of(owner: &str, key: DraftKey) -> Option<Backup> {
+    storage()?.get_item(&draft_item_of(owner, key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
 }
 
 fn read(key: DraftKey) -> Option<Backup> {
-    storage()?.get_item(&draft_item(key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+    read_of(&me(), key)
+}
+
+fn write_of(owner: &str, key: DraftKey, backup: &Backup) {
+    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(backup)) {
+        let _ = storage.set_item(&draft_item_of(owner, key), &text);
+    }
 }
 
 fn write(key: DraftKey, backup: &Backup) {
-    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(backup)) {
-        let _ = storage.set_item(&draft_item(key), &text);
+    write_of(&me(), key, backup);
+}
+
+/// What could not be sent (`sent`), put back before what was written in its place since (`later`): its words, then a
+/// line and theirs; its files, then theirs.
+pub fn put_before(sent: Draft, later: Draft) -> Draft {
+    let text = if later.text.is_empty() { sent.text } else { format!("{}\n{}", sent.text, later.text) };
+    let mut files = sent.files;
+    files.extend(later.files);
+    Draft { text, files }
+}
+
+/// Keeps what `owner` could not send in a place (`sent`) for them on this device, when whoever is signed in now is
+/// someone else, or the same person in another workspace: before their draft of the place as this device keeps it,
+/// and not told to the server, so it comes back into that draft when Polybius next opens for them there.
+pub fn keep_for(owner: &str, key: DraftKey, sent: &Draft) {
+    if owner.is_empty() || sent.is_empty() {
+        return;
     }
+    let later = read_of(owner, key).map(|backup| backup.draft).unwrap_or_default();
+    write_of(owner, key, &Backup { draft: put_before(sent.clone(), later), at: now(), told: false });
 }
 
 /// Keeps a place's draft as it is now (an empty one is forgotten).
@@ -430,13 +463,23 @@ async fn answer(promise: Option<js_sys::Promise>) -> JsValue {
     }
 }
 
+fn upload_item_of(owner: &str, key: &str) -> String {
+    format!("{owner}:up:{key}")
+}
+
 fn upload_item(key: &str) -> String {
-    format!("{}:up:{key}", me())
+    upload_item_of(&me(), key)
 }
 
 /// Keeps the bytes of a file being uploaded until it is in.
 pub fn keep_upload(key: &str, blob: &web_sys::Blob) {
     let _ = ask("put", &[JsValue::from_str(&upload_item(key)), blob.into()]);
+}
+
+/// Keeps the bytes of a file for `owner` (not the one signed in now), to upload when Polybius next opens for them, as
+/// their draft says (`keep_for`).
+pub fn keep_upload_for(owner: &str, key: &str, blob: &web_sys::Blob) {
+    let _ = ask("put", &[JsValue::from_str(&upload_item_of(owner, key)), blob.into()]);
 }
 
 /// The bytes kept of a file that was uploading, if any.
@@ -475,16 +518,28 @@ struct RecordingNote {
     with: Option<Draft>,
 }
 
+fn recording_item_of(owner: &str, key: DraftKey) -> String {
+    format!("{RECORDING_PREFIX}{owner}-{}", place_name(key))
+}
+
 fn recording_item(key: DraftKey) -> String {
-    format!("{RECORDING_PREFIX}{}-{}", me(), place_name(key))
+    recording_item_of(&me(), key)
+}
+
+fn pieces_prefix_of(owner: &str, key: DraftKey, id: u64) -> String {
+    format!("{owner}:rec:{}:{id}:", place_name(key))
 }
 
 fn pieces_prefix(key: DraftKey, id: u64) -> String {
-    format!("{}:rec:{}:{id}:", me(), place_name(key))
+    pieces_prefix_of(&me(), key, id)
+}
+
+fn read_note_of(owner: &str, key: DraftKey) -> Option<RecordingNote> {
+    storage()?.get_item(&recording_item_of(owner, key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
 }
 
 fn read_note(key: DraftKey) -> Option<RecordingNote> {
-    storage()?.get_item(&recording_item(key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+    read_note_of(&me(), key)
 }
 
 fn write_note(key: DraftKey, note: &RecordingNote) {
@@ -534,11 +589,17 @@ pub fn send_with_recording(key: DraftKey, id: u64, draft: &Draft) {
 
 /// Forgets a recording's pieces: it was sent, kept in its draft, or thrown away.
 pub fn forget_recording(key: DraftKey, id: u64) {
-    let _ = ask("clean", &[JsValue::from_str(&pieces_prefix(key, id)), js_sys::Array::new().into()]);
-    if read_note(key).is_some_and(|n| n.id == id)
+    forget_recording_of(&me(), key, id);
+}
+
+/// Forgets the pieces of `owner`'s recording (the one signed in as it was recorded): it was sent, or kept in their
+/// draft.
+pub fn forget_recording_of(owner: &str, key: DraftKey, id: u64) {
+    let _ = ask("clean", &[JsValue::from_str(&pieces_prefix_of(owner, key, id)), js_sys::Array::new().into()]);
+    if read_note_of(owner, key).is_some_and(|n| n.id == id)
         && let Some(storage) = storage()
     {
-        let _ = storage.remove_item(&recording_item(key));
+        let _ = storage.remove_item(&recording_item_of(owner, key));
     }
     RECORDING_HERE.with(|here| here.borrow_mut().retain(|k| *k != key));
 }
@@ -691,6 +752,26 @@ mod tests {
         assert!(takes_old("gone", "beta", &["atlas", "beta"]));
         assert!(takes_old("", "beta", &["atlas", "beta"]));
         assert!(takes_old("atlas", "beta", &["beta"]));
+    }
+
+    /// What one could not send goes back before what was written in its place since, and under its owner's keys,
+    /// never another's (another person's, or the same person's in another workspace).
+    #[test]
+    fn what_could_not_be_sent_goes_back_to_its_owner() {
+        let sent = Draft { text: "See \u{FFFC}".into(), files: vec![file(3)] };
+        assert_eq!(put_before(sent.clone(), Draft::default()), sent);
+        let later = Draft { text: "Also \u{FFFC}".into(), files: vec![file(4)] };
+        assert_eq!(
+            put_before(sent, later),
+            Draft { text: "See \u{FFFC}\nAlso \u{FFFC}".into(), files: vec![file(3), file(4)] }
+        );
+        let (ada_here, ada_there, bo_here) = (owner_of(5, 2), owner_of(5, 3), owner_of(6, 2));
+        assert_eq!(draft_item_of(&ada_here, (4, None)), "polybius-draft-5@2-4-0");
+        assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&ada_there, (4, None)));
+        assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&bo_here, (4, None)));
+        assert_eq!(upload_item_of(&ada_here, "u1"), "5@2:up:u1");
+        assert_eq!(recording_item_of(&ada_here, (4, Some(12))), "polybius-recording-5@2-4-12");
+        assert_eq!(pieces_prefix_of(&ada_here, (4, None), 9), "5@2:rec:4-0:9:");
     }
 
     #[test]
