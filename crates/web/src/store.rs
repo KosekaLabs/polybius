@@ -410,6 +410,9 @@ pub struct Store {
     /// The task a link led to (`tasks::go_to`), until the Tasks show it: its list's card shows (its closed tasks
     /// unfolded, with it among them, if it is one), and it comes into view, lit up.
     pub task_target: Signal<Option<crate::tasks::Target>>,
+    /// The closed task the latest link led to (`tasks::go_to`): kept among its list's closed ones in the Tasks, even when
+    /// it closed before the latest, until they are folded or another link is followed.
+    pub task_pin: Signal<Option<Task>>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,
@@ -611,6 +614,7 @@ impl Store {
             tasks: create_signal(Vec::new()),
             tasks_changed: create_signal(0),
             task_target: create_signal(None),
+            task_pin: create_signal(None),
             faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
