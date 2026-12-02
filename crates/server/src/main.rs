@@ -661,7 +661,7 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
         instructions::recover(&workspace.layout);
     }
     // (Each workspace's instructions that follow Polybius's default rules get this version's: see `conduct`.)
-    conduct::settle(&install).await.context("Could not settle the workspaces' instructions for agents.")?;
+    conduct::settle(&install).await;
     // (Each model provider is one agent's own: those of before are given to the agents that named them, once, and those
     // of agents removed go.)
     let providers::Settled { given, removed, failed } = providers::settle(&install).await;
@@ -742,6 +742,11 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
         if !adopted.is_empty() {
             tracing::info!("{} of the agents' sessions were taken back after the restart", adopted.len());
         }
+    }
+    // (Those sessions are told when the workspace's instructions changed as the server started: see `conduct::settle`.)
+    let told = conduct::tell_sessions(&install).await;
+    if told > 0 {
+        tracing::info!("{told} of the agents' sessions were told that the workspace's instructions changed");
     }
     // (The keepers holding none of the sessions taken back end, with what they hold: no one would ever reach them.)
     for workspace in install.all() {

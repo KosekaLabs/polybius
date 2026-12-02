@@ -1,13 +1,15 @@
 //! Polybius's updates. Polybius updates from one of two places, as an admin chooses (`update_mode`):
 //!
-//! - **Its releases** (the default for a new installation): the signed releases of the project's repository on GitHub
-//!   (`update_releases`, the project's own unless the admin chooses another). It downloads the archive built for its
-//!   machine, checks its signature, and installs it: nothing is built on the server (see `releases`).
+//! - **Its releases** (the default for a new installation whose build carries the release key): the signed releases
+//!   of the project's repository on GitHub (`update_releases`, the project's own unless the admin chooses another). It
+//!   downloads the archive built for its machine, checks its signature, and installs it: nothing is built on the server
+//!   (see `releases`).
 //! - **Developer mode**: a git source, as a project follows a dependency under Phased Versioning, built on the server.
 //!   The source is any git address (`https://`, `ssh://`, `git://`, `file://`, `user@host:path`) or a folder on the
 //!   server (`update_source`; `POLYBIUS_UPDATE_SOURCE` gives it at the first start, in developer mode). An installation
 //!   from before the choice whose source is not the project's own repository stays in developer mode; one that
-//!   followed the project's own repository moves to its releases.
+//!   followed the project's own repository moves to its releases. A build that carries no release key begins (or
+//!   stays) in developer mode, as it could install no release (see `establish`).
 //!
 //! What it follows is a version (`v1`, `v2`…: fixes and features, never a breaking change: in developer mode the
 //! version branch, from its releases the newest release tagged in that version), a tag (`v1-alameda.0`: one version,
@@ -382,8 +384,16 @@ pub async fn follows(state: &AppState) -> ApiResult<Follow> {
 /// Sets where Polybius updates from the first time, kept from then on. `POLYBIUS_UPDATE_SOURCE`, given at the first
 /// start, is developer mode's source, and the mode. Else an installation from before the choice keeps developer mode
 /// when its source is not the project's own repository (a folder on the server, say), and moves to the releases when
-/// it is; a new one installs the releases. The settings of before that are read no more (`RETIRED`) go.
+/// it is; a new one installs the releases. Only a build that carries a key to check releases with installs them,
+/// though (see `releases::keys`): one that carries none keeps developer mode (on the project's own repository, unless
+/// another source was set), since it could install no release. The settings of before that are read no more
+/// (`RETIRED`) go.
 pub async fn establish(state: &AppState) -> ApiResult<()> {
+    establish_with(state, !crate::releases::keys().is_empty()).await
+}
+
+/// `establish`, `keys` saying whether this build carries a key to check releases with.
+async fn establish_with(state: &AppState, keys: bool) -> ApiResult<()> {
     let had_source = setting(&state.accounts, SOURCE).await?.filter(|s| !s.is_empty());
     let mut given = None;
     if had_source.is_none()
@@ -399,7 +409,7 @@ pub async fn establish(state: &AppState) -> ApiResult<()> {
     }
     if setting(&state.accounts, MODE).await?.and_then(|m| mode_named(&m)).is_none() {
         let own = |source: &str| source.trim_end_matches('/').trim_end_matches(".git") == DEFAULT_SOURCE;
-        let developer = given.is_some() || had_source.is_some_and(|source| !own(&source));
+        let developer = !keys || given.is_some() || had_source.is_some_and(|source| !own(&source));
         let mode = if developer { UpdateMode::Developer } else { UpdateMode::Releases };
         set_setting(&state.accounts, MODE, Some(mode_name(mode))).await?;
     }
@@ -465,7 +475,8 @@ struct Checked {
     newer: Vec<String>,
     choices: Vec<String>,
     /// The running version's commit is not in the history of what is followed (it was rewritten, say), or what is
-    /// followed is older than the running version: then no commits are listed.
+    /// followed is older than the running version: then no commits are listed. From releases, the release is older
+    /// than the version running (see `older_than_build` when that version is no release).
     outside_history: bool,
     going_back: bool,
     /// From releases: the tag of the release to install (`target` is then its commit, when the release names it, its
@@ -477,11 +488,16 @@ struct Checked {
 impl Checked {
     /// Whether what is followed has another commit than the one the running version was built from (from releases:
     /// another release than the one running, or, the version running being no release, another commit): an update.
+    /// From releases, a release older than a version running that is no release (a developer build) is no update, but
+    /// going back, unless its very tag is followed, chosen so (see `older_than_build`).
     fn update(&self) -> bool {
         if let Some(release) = &self.release {
             return match (&self.running_tag, &self.target, &self.running) {
                 (Some(running), _, _) => running != release,
-                (None, Some(target), Some(running)) => target.id.is_empty() || !target.id.eq_ignore_ascii_case(running),
+                (None, Some(target), Some(running)) => {
+                    let other = target.id.is_empty() || !target.id.eq_ignore_ascii_case(running);
+                    other && (!self.going_back || matches!(Follow::parse(&self.follows), Some(Follow::Tag { .. })))
+                }
                 _ => false,
             };
         }
@@ -673,7 +689,8 @@ async fn checked_with(state: &AppState, running: Option<&str>, followed: Option<
     };
     let mut checked = Checked { at, mode, source: source.clone(), follows: follow.name(), running, ..Checked::default() };
     if mode == UpdateMode::Releases {
-        checked_releases(&mut checked, &follow, release_running(followed)).await;
+        let built_at = deploy::built_at(&state.layout);
+        checked_releases(state, &mut checked, &follow, release_running(followed), built_at).await;
         return checked;
     }
     let refs = match look(state, &source).await {
@@ -724,8 +741,14 @@ async fn checked_with(state: &AppState, running: Option<&str>, followed: Option<
 
 /// Checks the releases of the repository `checked.source`: the release to install for what is followed, the newer
 /// versions (or the newer tags, following one), and what can be followed (the versions released, and the tags);
-/// `running` is the release running, if it is one.
-async fn checked_releases(checked: &mut Checked, follow: &Follow, running: Option<Follow>) {
+/// `running` is the release running, if it is one, else `checked.running` the commit running, built at `built_at`.
+async fn checked_releases(
+    state: &AppState,
+    checked: &mut Checked,
+    follow: &Follow,
+    running: Option<Follow>,
+    built_at: Option<i64>,
+) {
     checked.choices = vec![follow.name()];
     let listed = match crate::releases::api_of(&checked.source) {
         Ok(api) => crate::releases::list(&api).await,
@@ -767,7 +790,36 @@ async fn checked_releases(checked: &mut Checked, follow: &Follow, running: Optio
     if let Some(running) = running {
         checked.going_back = release.follow().order() < running.order();
         checked.running_tag = Some(running.name());
+    } else if let Some(commit) = checked.running.clone()
+        && release.commit.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case(&commit))
+    {
+        checked.going_back = older_than_build(state, release, &commit, built_at).await;
     }
+}
+
+/// Whether `release` is older than the version running when that version is no release (a developer build, from a
+/// branch), built from the commit `running` at `built_at`: installing it would go back. Its commit an ancestor of the
+/// running one, as the build folder knows them (it holds every commit before the running one when that one was built
+/// there): older; any other, it is not (newer, or on another line). When the build folder does not know the running
+/// commit, or the release names no commit: older if it was published before the running version was built.
+async fn older_than_build(state: &AppState, release: &crate::releases::Release, running: &str, built_at: Option<i64>) -> bool {
+    let published_before = || release.published_at.zip(built_at).is_some_and(|(published, built)| published < built);
+    let Ok(build) = deploy::usable_build_folder(&state.layout) else { return published_before() };
+    let repo = build.join(".git");
+    if !repo.is_dir() {
+        return published_before();
+    }
+    let _folder = deploy::FOLDER.lock().await;
+    let git = |args: Vec<String>| {
+        let repo = repo.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            state.git.run(&repo, &args, None, 1024).await.is_ok_and(|r| r.ok)
+        }
+    };
+    let has = |id: &str| git(vec!["cat-file".into(), "-e".into(), format!("{id}^{{commit}}")]);
+    let (Some(commit), true) = (release.commit.as_deref(), has(running).await) else { return published_before() };
+    has(commit).await && git(vec!["merge-base".into(), "--is-ancestor".into(), commit.into(), running.into()]).await
 }
 
 /// Fills in what the build folder can say of an update: what its commit is (fetched there first when there is an
@@ -927,50 +979,55 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
     }
     // (Where it updates from is settled first, from the settings as they were: a source given alone changes no mode.)
     establish(state).await?;
-    if let Some(repository) = &form.releases {
-        let repository = if repository.trim().is_empty() {
-            DEFAULT_RELEASES.to_owned()
-        } else {
-            checked_repository(repository).map_err(|e| ApiError::BadRequest(e.into()))?
-        };
-        set_setting(&state.accounts, RELEASES, Some(&repository)).await?;
+    // Everything given is checked first, and only then written: a change refused changes nothing, not even the rest.
+    let repository = match form.releases.as_deref().map(str::trim) {
+        Some("") => Some(DEFAULT_RELEASES.to_owned()),
+        Some(given) => Some(checked_repository(given).map_err(|e| ApiError::BadRequest(e.into()))?),
+        None => None,
+    };
+    let source = match form.source.as_deref().map(str::trim) {
+        Some("") => Some(DEFAULT_SOURCE.to_owned()),
+        Some(given) => Some(checked_source(given).map_err(|e| ApiError::BadRequest(e.into()))?),
+        None => None,
+    };
+    // (Some(None): the default followed.)
+    let follows = match form.follows.as_deref().map(str::trim) {
+        Some("") => Some(None),
+        Some(given) => Some(Some(Follow::parse(given).ok_or_else(|| {
+            ApiError::BadRequest(
+                format!("{given} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).").into(),
+            )
+        })?)),
+        None => None,
+    };
+    // (What may be followed is the mode's as it will be: the one given, else the one there is.)
+    let mode_then = match form.mode {
+        Some(mode) => mode,
+        None => mode(state).await?,
+    };
+    if let Some(Some(follow @ Follow::Branch(_))) = &follows
+        && mode_then == UpdateMode::Releases
+    {
+        return Err(ApiError::BadRequest(
+            format!(
+                "Polybius installs releases: it follows a version (v1) or a tag (v1-alameda.0), not {}. A branch is \
+                 followed in developer mode.",
+                follow.name()
+            )
+            .into(),
+        ));
     }
-    if let Some(source) = &form.source {
-        let source = if source.trim().is_empty() {
-            DEFAULT_SOURCE.to_owned()
-        } else {
-            checked_source(source).map_err(|e| ApiError::BadRequest(e.into()))?
-        };
-        set_setting(&state.accounts, SOURCE, Some(&source)).await?;
+    if let Some(repository) = &repository {
+        set_setting(&state.accounts, RELEASES, Some(repository)).await?;
+    }
+    if let Some(source) = &source {
+        set_setting(&state.accounts, SOURCE, Some(source)).await?;
     }
     if let Some(mode) = form.mode {
         set_setting(&state.accounts, MODE, Some(mode_name(mode))).await?;
     }
-    if let Some(follows) = &form.follows {
-        if follows.trim().is_empty() {
-            set_setting(&state.accounts, FOLLOWS, None).await?;
-        } else {
-            let follow = Follow::parse(follows).ok_or_else(|| {
-                ApiError::BadRequest(
-                    format!(
-                        "{} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).",
-                        follows.trim()
-                    )
-                    .into(),
-                )
-            })?;
-            if matches!(follow, Follow::Branch(_)) && mode(state).await? == UpdateMode::Releases {
-                return Err(ApiError::BadRequest(
-                    format!(
-                        "Polybius installs releases: it follows a version (v1) or a tag (v1-alameda.0), not {}. A \
-                         branch is followed in developer mode.",
-                        follow.name()
-                    )
-                    .into(),
-                ));
-            }
-            set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
-        }
+    if let Some(follows) = &follows {
+        set_setting(&state.accounts, FOLLOWS, follows.as_ref().map(Follow::name).as_deref()).await?;
     }
     Ok(())
 }
@@ -989,7 +1046,11 @@ pub async fn apply(
     }
     let Place { mode, source, follow } = place(state).await?;
     let target = match mode {
-        UpdateMode::Releases => release_target(&source, &follow).await?,
+        UpdateMode::Releases => {
+            let built_at = deploy::built_at(&state.layout);
+            let running = Running { commit: deploy::COMMIT, followed: deploy::FOLLOWED, built_at };
+            release_target(state, &source, &follow, &running).await?
+        }
         UpdateMode::Developer => {
             let refs = look(state, &source)
                 .await
@@ -1020,9 +1081,19 @@ pub async fn apply(
     Ok(started)
 }
 
+/// The version running, as an update from releases compares a release with it: the commit it was built from, what it
+/// followed (a tag, when it is a release), and when it was built, each if known.
+struct Running<'a> {
+    commit: Option<&'a str>,
+    followed: Option<&'a str>,
+    built_at: Option<i64>,
+}
+
 /// What an update from the releases of `repository` installs, for what is followed: its newest release (asked now),
-/// named by its commit when the release names one, else by its tag. Unless it runs already.
-async fn release_target(repository: &str, follow: &Follow) -> ApiResult<Target> {
+/// named by its commit when the release names one, else by its tag. Unless it runs already, or it is older than the
+/// version `running` when that is no release (see `older_than_build`) and was not chosen by its tag: an update never
+/// goes back to it unasked (following its tag asks it).
+async fn release_target(state: &AppState, repository: &str, follow: &Follow, running: &Running<'_>) -> ApiResult<Target> {
     let api = crate::releases::api_of(repository).map_err(|e| ApiError::BadRequest(e.into()))?;
     let releases = crate::releases::list(&api)
         .await
@@ -1030,13 +1101,28 @@ async fn release_target(repository: &str, follow: &Follow) -> ApiResult<Target> 
     let release = crate::releases::newest(&releases, follow)
         .cloned()
         .ok_or_else(|| ApiError::BadRequest(format!("The repository has no release of {}.", follow.name()).into()))?;
-    let runs_it = match release_running(deploy::FOLLOWED) {
+    let tag_running = release_running(running.followed);
+    let runs_it = match &tag_running {
         Some(running) => running.name() == release.tag,
-        None => release.commit.as_deref().is_some_and(|c| deploy::COMMIT.is_some_and(|r| r.eq_ignore_ascii_case(c))),
+        None => release.commit.as_deref().is_some_and(|c| running.commit.is_some_and(|r| r.eq_ignore_ascii_case(c))),
     };
     if runs_it {
         return Err(ApiError::BadRequest(
             words("Polybius runs {version} already: there is nothing to update.").with("version", &release.tag),
+        ));
+    }
+    if tag_running.is_none()
+        && !matches!(follow, Follow::Tag { .. })
+        && let Some(commit) = running.commit
+        && older_than_build(state, &release, commit, running.built_at).await
+    {
+        return Err(ApiError::BadRequest(
+            words(
+                "Polybius runs a build newer than {release}, the newest release of {version}: installing it would go \
+                 back. To go back to it all the same, follow its tag (`polybius update follow {release}`), then update.",
+            )
+            .with("release", &release.tag)
+            .with("version", follow.name()),
         ));
     }
     let commit = release.commit.clone().unwrap_or_else(|| release.tag.clone());
@@ -1163,7 +1249,14 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
             Some(tag) => lines.push(format!("The newest release of {} is {tag}: `polybius update apply` installs it.", u.follows)),
             None => lines.push(format!("{} is {}: `polybius update apply` installs it.", u.follows, about(target))),
         },
-        (Some(_), None) => lines.push("It is up to date.".to_owned()),
+        (Some(_), None) => match older_release(state).await {
+            Some(tag) => lines.push(format!(
+                "This build is newer than {tag}, the newest release of {}: it is not offered, as installing it would go \
+                 back (`polybius update follow {tag}` goes back to it all the same).",
+                u.follows
+            )),
+            None => lines.push("It is up to date.".to_owned()),
+        },
     }
     if !u.newer.is_empty() {
         let newest = &u.newer[0];
@@ -1233,6 +1326,13 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
     });
     lines.push(format!("The log: {}", state.layout.update_log().display()));
     Ok(lines.join("\n"))
+}
+
+/// The release the last check found older than the build running, which is no release, and so did not offer (see
+/// `Checked::update`), if it did.
+async fn older_release(state: &AppState) -> Option<String> {
+    let checked = last_of(&place(state).await.ok()?)?;
+    checked.release.clone().filter(|_| checked.going_back && !checked.update())
 }
 
 /// Whether a party may update Polybius (and roll it back): an admin always, anyone else once an admin lets them (as
@@ -1547,6 +1647,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_installation_installs_the_projects_own_releases() {
         let (state, data, _) = people("updates-new").await;
+        // (A build that carries the release key.)
+        establish_with(&state, true).await.unwrap();
         assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
         assert_eq!(releases(&state).await.unwrap(), DEFAULT_RELEASES);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
@@ -1557,6 +1659,17 @@ mod tests {
         assert!(described(&state).await.unwrap().starts_with(&format!(
             "Polybius installs the releases of {DEFAULT_RELEASES}, following v1."
         )));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // A build that carries no key could install no release: developer mode, on the project's own repository.
+        let (state, data, _) = people("updates-new-no-key").await;
+        establish_with(&state, false).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        assert_eq!(source(&state).await.unwrap(), DEFAULT_SOURCE);
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        // (Kept from then on, whatever a later start carries: the mode, once set, is the admin's to change.)
+        establish_with(&state, true).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1581,6 +1694,7 @@ mod tests {
         let (state, data, _) = people("updates-before-own").await;
         set_setting(&state.accounts, SOURCE, Some("https://github.com/KosekaLabs/polybius.git")).await.unwrap();
         set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        establish_with(&state, true).await.unwrap();
         assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
         // From releases, a branch is not followed; a version or a tag is.
@@ -1598,6 +1712,59 @@ mod tests {
         let default = EditUpdates { releases: Some(String::new()), ..EditUpdates::default() };
         choose(&state, None, &default).await.unwrap();
         assert_eq!(releases(&state).await.unwrap(), DEFAULT_RELEASES);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        // The same, from a build that carries no release key: it keeps developer mode, and its source.
+        let (state, data, _) = people("updates-before-own-no-key").await;
+        set_setting(&state.accounts, SOURCE, Some("https://github.com/KosekaLabs/polybius.git")).await.unwrap();
+        set_setting(&state.accounts, FOLLOWS, Some("dev")).await.unwrap();
+        establish_with(&state, false).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        assert_eq!(source(&state).await.unwrap(), "https://github.com/KosekaLabs/polybius.git");
+        assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_change_refused_changes_nothing() {
+        let (state, data, _) = people("updates-refused").await;
+        let local = "/srv/ada/polybius.git";
+        set(&state, Some(local), Some("dev")).await;
+        let settings = || async {
+            let mut all = Vec::new();
+            for key in [MODE, RELEASES, SOURCE, FOLLOWS] {
+                all.push(setting(&state.accounts, key).await.unwrap());
+            }
+            all
+        };
+        let before = settings().await;
+        // To the releases, still following a branch: refused, and the mode stays developer mode.
+        let to_releases = EditUpdates {
+            mode: Some(UpdateMode::Releases),
+            releases: Some("https://github.com/ada/polybius".into()),
+            follows: Some("dev".into()),
+            ..EditUpdates::default()
+        };
+        assert!(matches!(choose(&state, None, &to_releases).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(settings().await, before);
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        // A follow that names nothing, or a repository or a source that is not one: nothing written either.
+        for wrong in [
+            EditUpdates { source: Some("/srv/bo/polybius.git".into()), follows: Some("a..b".into()), ..EditUpdates::default() },
+            EditUpdates { mode: Some(UpdateMode::Releases), releases: Some("ftp://x/y/z".into()), ..EditUpdates::default() },
+            EditUpdates { follows: Some("v2".into()), source: Some("ext::sh".into()), ..EditUpdates::default() },
+        ] {
+            assert!(matches!(choose(&state, None, &wrong).await, Err(ApiError::BadRequest(_))), "{wrong:?}");
+            assert_eq!(settings().await, before, "{wrong:?}");
+        }
+        // The same move, following a version: all of it is written.
+        let to_releases = EditUpdates { follows: Some("v1".into()), ..to_releases };
+        choose(&state, None, &to_releases).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
+        assert_eq!(releases(&state).await.unwrap(), "https://github.com/ada/polybius");
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        assert_eq!(source(&state).await.unwrap(), local);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1759,8 +1926,8 @@ mod tests {
         // Running it: up to date, v2 still out.
         let found = checked_with(&state, Some(&b), Some("v1-bravo.2")).await;
         assert!(!found.update() && found.something());
-        // A build of a branch (developer mode before): its commit tells.
-        assert!(checked_with(&state, Some(&a), Some("dev")).await.update());
+        // A build of a branch (developer mode before): its commit tells (see also
+        // `a_developer_build_is_never_offered_an_older_release`).
         assert!(!checked_with(&state, Some(&b), Some("dev")).await.update());
         // Following v2, once chosen: its release.
         let to = |follows: &str| EditUpdates { follows: Some(follows.into()), ..EditUpdates::default() };
@@ -1788,6 +1955,95 @@ mod tests {
         *LAST.lock().unwrap() = None;
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_developer_build_is_never_offered_an_older_release() {
+        use crate::releases::tests::{listed, stand_in};
+        let _one = one_update_at_a_time().await;
+        let (state, data, _) = people("updates-developer-build").await;
+        // A source on the server, three commits on dev; running a developer build of the second, which a check in
+        // developer mode brings into the build folder with all that comes before it.
+        let source = data.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "--quiet", "--initial-branch=dev"]);
+        let commit = |message: &str| {
+            git(&source, &["commit", "--quiet", "--allow-empty", "-m", message]);
+            git(&source, &["rev-parse", "HEAD"])
+        };
+        let (one, two, three) = (commit("feat: one"), commit("feat: two"), commit("feat: three"));
+        set(&state, Some(&source.to_string_lossy()), Some("dev")).await;
+        assert!(checked_with(&state, Some(&two), Some("dev")).await.update());
+        // A release, published at `at`.
+        let release = |tag: &str, commit: &str, at: &str| {
+            let mut release = listed(tag, commit, &[]);
+            release["published_at"] = serde_json::Value::from(at);
+            release
+        };
+        let (long_ago, far_ahead) = ("2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z");
+        let from = |releases: serde_json::Value| {
+            let state = &state;
+            async move {
+                let repository = stand_in(releases, Vec::new()).await;
+                let form = EditUpdates {
+                    mode: Some(UpdateMode::Releases),
+                    releases: Some(repository),
+                    follows: Some(String::new()),
+                    ..EditUpdates::default()
+                };
+                choose(state, None, &form).await.unwrap();
+            }
+        };
+        let to = |follows: &str| EditUpdates { follows: Some(follows.into()), ..EditUpdates::default() };
+        // The developer build running, of `commit`, built at `built_at`.
+        fn running(commit: &str, built_at: Option<i64>) -> Running<'_> {
+            Running { commit: Some(commit), followed: Some("dev"), built_at }
+        }
+        let built = Some(now());
+        let follow = |name: &str| Follow::parse(name).unwrap();
+        // v1's newest release is the first commit, an ancestor of the one running: going back, never an update, though
+        // it was published after the build (the history tells first).
+        from(serde_json::json!([release("v1-alameda.0", &one, far_ahead)])).await;
+        let found = checked_with(&state, Some(&two), Some("dev")).await;
+        assert_eq!(found.release.as_deref(), Some("v1-alameda.0"));
+        assert!(found.going_back && !found.update() && !found.something());
+        *LAST.lock().unwrap() = Some(found.clone());
+        let shown = overview(&state).await.unwrap();
+        assert!(!shown.available && !shown.going_back);
+        // (The command line says it, a build of a known commit running: see `described`.)
+        assert_eq!(older_release(&state).await.as_deref(), Some("v1-alameda.0"));
+        *LAST.lock().unwrap() = None;
+        let refused = release_target(&state, &found.source, &follow("v1"), &running(&two, built)).await;
+        assert!(
+            matches!(&refused, Err(ApiError::BadRequest(said)) if said.english().contains("installing it would go back")),
+            "{:?}",
+            refused.err()
+        );
+        // Its very tag followed, chosen so: an update that goes back to it, as asked.
+        choose(&state, None, &to("v1-alameda.0")).await.unwrap();
+        let found = checked_with(&state, Some(&two), Some("dev")).await;
+        assert!(found.going_back && found.update());
+        let target = release_target(&state, &found.source, &follow("v1-alameda.0"), &running(&two, built)).await.unwrap();
+        assert_eq!(target.followed, "v1-alameda.0");
+        // A release of a commit after the one running is an update, though it was published before the build.
+        from(serde_json::json!([release("v1-bravo.0", &three, long_ago)])).await;
+        let found = checked_with(&state, Some(&two), Some("dev")).await;
+        assert!(!found.going_back && found.update());
+        assert!(release_target(&state, &found.source, &follow("v1"), &running(&two, built)).await.is_ok());
+        // A running commit the build folder does not know: the release's date tells, against when the build was made.
+        let unknown = "0123456789abcdef0123456789abcdef01234567";
+        from(serde_json::json!([release("v1-bravo.0", &one, long_ago)])).await;
+        let found = checked_with(&state, Some(unknown), Some("dev")).await;
+        assert!(found.going_back && !found.update(), "published before this build");
+        assert!(release_target(&state, &found.source, &follow("v1"), &running(unknown, built)).await.is_err());
+        // (Not known when it was built: nothing says it is older, and the update stays offered.)
+        assert!(release_target(&state, &found.source, &follow("v1"), &running(unknown, None)).await.is_ok());
+        from(serde_json::json!([release("v1-bravo.0", &one, far_ahead)])).await;
+        let found = checked_with(&state, Some(unknown), Some("dev")).await;
+        assert!(!found.going_back && found.update(), "published after this build");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::within("/nonexistent")).unwrap_or_default());
     }
 
     #[tokio::test]
