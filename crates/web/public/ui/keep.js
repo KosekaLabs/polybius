@@ -3,10 +3,14 @@
 // none fails: a browser without IndexedDB (some private modes) simply keeps nothing. The operations run in the order
 // they are asked (a piece written, then the recording's pieces removed, never the other way round), one after another.
 // A blob is kept as it is; where the browser keeps no blob in IndexedDB (WebKit's private sessions), its bytes are kept
-// instead, with its type, and given back as a blob all the same.
+// instead, with its type, and given back as a blob all the same, up to `FALLBACK_MOST` bytes: reading a file's bytes
+// holds them all in memory, so a larger one is not kept there (it still uploads, but a reload loses it).
 
 const NAME = "polybius-keep"
 const STORE = "blobs"
+// The largest file kept as its bytes where the browser keeps no blob: 32 MiB, the largest file the app adds to a
+// repository itself (`MAX_UPLOAD` in `edit.rs`), well within a phone's memory.
+const FALLBACK_MOST = 32 * 1024 * 1024
 
 let opening = null
 
@@ -65,6 +69,7 @@ window.polybiusKeep = {
 	put(key, blob) {
 		return inTurn(async () => {
 			if (await putValue(key, blob)) return true
+			if (blob.size > FALLBACK_MOST) return false
 			try {
 				return await putValue(key, {type: blob.type, bytes: await blob.arrayBuffer()})
 			} catch {
