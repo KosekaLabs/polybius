@@ -414,6 +414,11 @@ impl Tools {
         listing(self.reads_server, self.offered)
     }
 
+    /// A fingerprint of the tools as listed to this agent (see `fingerprint`).
+    pub fn fingerprint(&self) -> String {
+        fingerprint(self.reads_server, self.offered)
+    }
+
     /// Whether the tools that read the server are offered.
     pub fn reads_server(&self) -> bool {
         self.reads_server
@@ -1883,6 +1888,21 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         }
     }
     listed
+}
+
+/// A fingerprint of the tools as the MCP server lists them (`reads_server`, `offered`: see `listing`), their names,
+/// descriptions and schemas, with the reviewer Polybius's harness adds to them (`harness::native::tools::REVIEW`): the
+/// SHA-256 of their listing, in hexadecimal. A session lists its tools once, as it starts, from the program it started
+/// (the relay for Claude Code, Polybius's harness itself), and a session its keeper holds through an update goes on
+/// with that older program, whose own tools (files, commands) run its older code too: no `tools/list_changed` can come
+/// from it, as it knows nothing of the new tools. So its record keeps the fingerprint of the tools it was started with,
+/// and a version whose tools differ does not take it back, but ends it (see `work::session::adopt`): its conversation
+/// goes on in a new session, with the new tools.
+pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
+    use sha2::{Digest, Sha256};
+    let review = crate::harness::native::tools::review_spec();
+    let listed = json!([listing(reads_server, offered), [review.name, review.description, review.schema]]);
+    Sha256::digest(listed.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What a workspace tool's `for` is.
