@@ -517,6 +517,8 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
         crate::keep::keep_upload(&upload.key, &blob);
     }
     crate::activity::begin_attaching(key);
+    // (Whose upload it is: the person, in the workspace, signed in as it starts.)
+    let owner = crate::keep::owner();
     spawn_local(async move {
         let result = upload_retrying(store, key, &upload, &blob).await;
         crate::activity::end_attaching(key);
@@ -526,7 +528,7 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
         if let Some(Err(e)) = &result
             && e.status == 401
         {
-            after_sign_in(store, key, upload, blob, e.ends_session());
+            after_sign_in(store, key, upload, blob, e.ends_session(), owner);
             return;
         }
         // A voice message the server refused stays: in its message box, and its bytes on this device, so that it is
@@ -569,12 +571,12 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
 }
 
 /// An upload the session's end refused, waiting for the person to sign in again on this page: its place, its file
-/// and bytes, and whose it is.
+/// and bytes, and whose it is (the person and the workspace, `keep::owner`).
 struct AfterSignIn {
     key: DraftKey,
     upload: Upload,
     blob: web_sys::Blob,
-    me: Option<Id>,
+    owner: Option<String>,
 }
 
 thread_local! {
@@ -582,25 +584,26 @@ thread_local! {
     static AFTER_SIGN_IN: RefCell<Vec<AfterSignIn>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Holds an upload the session's end refused until the person signs in again (`ended`: the session it was sent under
-/// is the current one), or sends it again at once if they signed in again meanwhile.
-fn after_sign_in(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, ended: bool) {
-    if !ended {
+/// Holds an upload the session's end refused until its owner (who started it, in its workspace: `owner`) signs in
+/// again (`ended`: the session it was sent under is the current one), or sends it again at once if they signed in
+/// again meanwhile. Signed in again as someone else, or in another workspace, it is not sent: it waits for its owner,
+/// its bytes on this device.
+fn after_sign_in(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, ended: bool, owner: Option<String>) {
+    if !ended && owner.is_some() && owner == crate::keep::owner() {
         upload_into(store, key, upload, blob, false);
         return;
     }
-    let me = store.me.with_untracked(|me| me.as_ref().map(|me| me.id));
-    AFTER_SIGN_IN.with(|waiting| waiting.borrow_mut().push(AfterSignIn { key, upload, blob, me }));
+    AFTER_SIGN_IN.with(|waiting| waiting.borrow_mut().push(AfterSignIn { key, upload, blob, owner }));
 }
 
 /// Someone signed in again on this page: the uploads the session's end refused go again, those still wanted (their
-/// file still in its message box, or in a message on its way), if it is the same person. Another's stay on this
-/// device, with their drafts, for when they sign in again.
+/// file still in its message box, or in a message on its way), if it is the same person in the same workspace.
+/// Another's stay on this device, with their drafts, for when they sign in again.
 pub fn signed_in_again(store: Store) {
     let waiting = AFTER_SIGN_IN.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
-    let me = store.me.with_untracked(|me| me.as_ref().map(|me| me.id));
-    for AfterSignIn { key, upload, blob, me: whose } in waiting {
-        if whose != me {
+    let owner = crate::keep::owner();
+    for AfterSignIn { key, upload, blob, owner: whose } in waiting {
+        if whose.is_none() || whose != owner {
             continue;
         }
         if wanted(store, key, &upload.key) {

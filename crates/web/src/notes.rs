@@ -1240,6 +1240,9 @@ struct Saving {
     /// Whether what is not saved yet is kept on this device until a save takes it (`keep::keep_note`): for a note or
     /// a page, so that what a session ending or a reload cut off comes back when it opens again.
     keep: bool,
+    /// Set once its view is gone (closed, or the workspace's screen left as the session ended): the text kept on this
+    /// device is then the note's next view's to save, not this one's.
+    closed: Cell<bool>,
 }
 
 impl Saving {
@@ -1293,6 +1296,8 @@ fn save_soon(store: Store, url: String, saving: Rc<Saving>, after: Rc<dyn Fn()>)
             let Some(content) = saving.unsaved.borrow().clone() else { break };
             saving.started.set(saving.started.get().wrapping_add(1));
             let form = SaveNote { content: content.clone(), base_version: saving.version(), create: false };
+            // (Whose save it is: the person, in the workspace, signed in as it goes.)
+            let owner = keep::owner();
             match api::put::<NoteContent>(&url, &form).await {
                 Ok(note) => {
                     saving.set_version(note.version.clone());
@@ -1307,8 +1312,15 @@ fn save_soon(store: Store, url: String, saving: Rc<Saving>, after: Rc<dyn Fn()>)
                         }
                     }
                 }
-                // Refused for a session that has ended since, and was signed into again: it goes again.
-                Err(e) if e.status == 401 && !e.ends_session() => {}
+                // Refused for a session that has ended since, and was signed into again: it goes again, if the same person
+                // is signed in, in the same workspace, and its view still shows. Otherwise it stops there, quietly: what
+                // was typed stays kept on this device for its owner, and the note's next view saves it (two saving it
+                // at once would take each other's save for someone else's change).
+                Err(e) if e.status == 401 && !e.ends_session() => {
+                    if owner.is_none() || owner != keep::owner() || (saving.keep && saving.closed.get()) {
+                        break;
+                    }
+                }
                 Err(e) => {
                     if e.status == 409 {
                         saving.blocked.set(true);
@@ -1441,6 +1453,7 @@ impl TextFile {
                 timer.borrow_mut().take();
                 store.note_dirty.set(false);
                 unregister_open(&saving);
+                saving.closed.set(true);
                 let renames = saving.edited.get();
                 let followed = Rc::clone(&saving);
                 let then: Rc<dyn Fn()> =
