@@ -692,9 +692,10 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     let web = state.layout.web();
     // (The web client's files are compressed once, from now, rather than for each browser: see `static_files`.)
     static_files::warm(web.clone());
-    // Each workspace's own: its agent, its looks, who is here, the time spent, the drafts.
+    // Each workspace's own: its data converted once, every workspace's before any starts; then its agent, its looks,
+    // who is here, the time spent, the drafts.
+    workspaces::start_all(&install).await;
     for workspace in install.all() {
-        workspaces::start(&workspace).await;
         // (The agents' key brokers, on the ports the sessions that lived through the restart know.)
         broker::restart_kept(&workspace).await;
     }
