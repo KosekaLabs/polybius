@@ -1114,6 +1114,11 @@ impl Pieces {
     pub fn forget(&self) {
         crate::keep::forget_recording(self.place, self.id);
     }
+
+    /// Forgets them under `owner`'s keys (the one signed in as it was recorded), when someone else is signed in now.
+    pub fn forget_of(&self, owner: &str) {
+        crate::keep::forget_recording_of(owner, self.place, self.id);
+    }
 }
 
 thread_local! {
