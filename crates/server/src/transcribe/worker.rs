@@ -208,9 +208,10 @@ pub struct Part {
 }
 
 /// What the worker says of a part before it answers, so that who asked learns it even if the part is given up before
-/// the answer: how it reached the part, as soon as it fell back to decoding from the start (`decoding` none: under
-/// way), then, once decoded (near the recording's start too), how long decoding took, in seconds (all before the part
-/// too, when it fell back). Nothing said yet: the part is still being reached.
+/// the answer: how it is reaching a part far into the recording as it goes (`decoding` none: under way): seeking, before
+/// the seek; sought, as soon as the seek returned; fallen back to decoding from the start, as soon as it did. Then, once
+/// decoded (near the recording's start too), how long decoding took, in seconds (all before the part too, when it fell
+/// back). Nothing said yet: the worker has not begun the part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     pub reached: Reached,
@@ -231,6 +232,8 @@ pub enum Reached {
     Near,
     /// Sought: the recording can be sought in, there at least.
     Sought,
+    /// Being sought: the seek has not returned yet (only said before the answer: see `Progress`).
+    Seeking,
     /// Decoded from the recording's start, the seek having failed: it cannot be sought in, there at least.
     FellBack,
 }
@@ -707,8 +710,9 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
 /// its hints made ready (`boost`): its words' times, and the stretch heard, from the recording's start; with how long
 /// decoding it took, in seconds, and how the part was reached (see `Answer`). Before it is transcribed, a part far
-/// into the recording is told of to `tell` (see `Progress`) as soon as it falls back to decoding from the start, and any
-/// part once decoded, near the start too: a part of which nothing was told is still being reached.
+/// into the recording is told of to `tell` (see `Progress`) as it is reached (before its seek, as soon as the seek
+/// returns, as soon as it falls back to decoding from the start), and any part once decoded, near the start too:
+/// a part of which nothing was told was not begun.
 fn heard(
     engine: &Engine,
     ask: &Ask,
@@ -719,8 +723,8 @@ fn heard(
     let decoding = std::time::Instant::now();
     let (mut audio, reached) = match file {
         Some(file) => {
-            let falling_back = &mut || tell(Progress { reached: Reached::FellBack, decoding: None });
-            super::decode_file(file, ask.from, ask.to, ask.from_start, falling_back)?
+            let reaching = &mut |reached| tell(Progress { reached, decoding: None });
+            super::decode_file(file, ask.from, ask.to, ask.from_start, reaching)?
         }
         None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
     };
@@ -986,6 +990,11 @@ pub(super) mod tests {
         let line = serde_json::to_string(&Answer { progress: Some(told), ..Answer::default() }).unwrap();
         assert_eq!(progress_of(&line), Some(told));
         assert_eq!(progress_of(r#"{"progress":{"reached":"fell_back"}}"#), Some(Progress { reached: Reached::FellBack, decoding: None }));
+        for reached in [Reached::Seeking, Reached::Sought] {
+            let line = serde_json::to_string(&Answer { progress: Some(Progress { reached, decoding: None }), ..Answer::default() });
+            assert_eq!(progress_of(&line.unwrap()), Some(Progress { reached, decoding: None }));
+        }
+        assert_eq!(progress_of(r#"{"progress":{"reached":"seeking"}}"#).map(|told| told.reached), Some(Reached::Seeking));
         assert_eq!(progress_of(r#"{"heard":{"words":[],"speech":0.0},"reached":"sought"}"#), None);
     }
 
