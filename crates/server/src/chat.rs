@@ -1670,9 +1670,13 @@ mod tests {
         // and in an agent's memory.
         let kept = crate::channel_data::ready(&state.layout, &first).unwrap().join("run.log");
         std::fs::write(&kept, "kept").unwrap();
-        let body = "Read [[#fixture-alpha/Base.md]] and https://x.example/?c=fixture-alpha&file=Plan.md, \
-                    not [[#fixture-alpha-2/Base.md]]";
-        let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        // (An address at another site is not one of the app's: it stays.)
+        let origin = &state.public_origin;
+        let body = format!(
+            "Read [[#fixture-alpha/Base.md]] and {origin}/?c=fixture-alpha&file=Plan.md, not [[#fixture-alpha-2/Base.md]] \
+             nor https://x.example/?c=fixture-alpha"
+        );
+        let form = NewMessage { body, thread_root: None, attachments: Vec::new(), anchor: None };
         let (linking, _) = post_as(&state, second.id, ada, form).await.unwrap();
         let repo = state.git.path_of(second.id);
         let tip = state.git.run(&repo, &["rev-parse", "refs/heads/dev"], None, 100).await.unwrap().text().trim().to_owned();
@@ -1711,8 +1715,10 @@ mod tests {
         let linked = message_by_id(&state.db, linking.id).await.unwrap().unwrap();
         assert_eq!(
             linked.body,
-            "Read [[#fixture-beta/Base.md]] and https://x.example/?c=fixture-beta&file=Plan.md, \
-             not [[#fixture-alpha-2/Base.md]]"
+            format!(
+                "Read [[#fixture-beta/Base.md]] and {origin}/?c=fixture-beta&file=Plan.md, not [[#fixture-alpha-2/Base.md]] \
+                 nor https://x.example/?c=fixture-alpha"
+            )
         );
         // Its notes follow, outside code; nothing else in the repository does.
         let shown = |path: &str| {
