@@ -408,8 +408,8 @@ pub struct Store {
     /// Counts each time the tasks were read again (a list's closed ones read again too, where they show).
     pub tasks_changed: Signal<u64>,
     /// The task a link led to (`tasks::go_to`), until the Tasks show it: its list's card shows (its closed tasks
-    /// unfolded, if it is one), and it comes into view, lit up.
-    pub task_target: Signal<Option<Task>>,
+    /// unfolded, with it among them, if it is one), and it comes into view, lit up.
+    pub task_target: Signal<Option<crate::tasks::Target>>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,

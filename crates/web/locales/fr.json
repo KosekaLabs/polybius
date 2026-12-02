@@ -2268,6 +2268,8 @@
 	"Copy the task's link": "Copier le lien de la tâche",
 	"The task's link was copied.": "Le lien de la tâche a été copié.",
 	"That task is gone, or in a list you cannot see.": "Cette tâche n’existe plus, ou elle est dans une liste que vous ne voyez pas.",
+	"That task could not be shown here.": "Cette tâche n’a pas pu être affichée ici.",
+	"That task is in a channel you are not in: it cannot be shown here.": "Cette tâche est dans un canal dont vous ne faites pas partie : elle ne peut pas être affichée ici.",
 	"Under way": "En cours",
 	"Under way: {name}": "En cours : {name}",
 	"Waiting on {what}": "En attente de {what}",
