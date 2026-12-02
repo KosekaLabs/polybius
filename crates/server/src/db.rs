@@ -1375,9 +1375,14 @@ mod tests {
             .await
             .unwrap();
         drop(older);
-        // Its rehearsal, on a copy, runs the step's Rust as a start does.
+        // Its rehearsal, on a copy, runs the step's Rust as a start does. (The copy has the file's log too: what was
+        // written last may be in it alone.)
         let copy = folder.join("copy.db");
         std::fs::copy(&path, &copy).unwrap();
+        let log = format!("{path}-wal");
+        if std::path::Path::new(&log).exists() {
+            std::fs::copy(&log, folder.join("copy.db-wal")).unwrap();
+        }
         let rehearsed = Db::rehearse(&copy.to_string_lossy(), MIGRATIONS).await.unwrap();
         assert_eq!((rehearsed.before, rehearsed.after), (version - 1, MIGRATIONS.len()));
         let db = Db::open(&path).await.unwrap();
