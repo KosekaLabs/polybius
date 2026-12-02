@@ -1,6 +1,6 @@
 // What a page keeps through a reload, in IndexedDB (public/ui/keep.js): a file's bytes come back as the blob they were,
-// kept as a blob where the browser takes one, else as its bytes and type (WebKit's private sessions keep no blob); what
-// was kept under the keys of before moves to the keys of now; and the operations run in the order asked.
+// kept as a blob where the browser takes one, else as its bytes and type (WebKit's private sessions keep no blob), up to
+// a size; what was kept under the keys of before moves to the keys of now; and the operations run in the order asked.
 // node crates/web/tests/ui/keep.test.mjs
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -138,6 +138,25 @@ for (const blobs of ["kept", "thrown", "failed"]) {
 		// (Once everything asked is done.)
 		await new Promise((done) => setTimeout(done, 20))
 		assert.equal(await api.get("1:rec:a"), null, "the piece removed was kept again after")
+	})
+}
+
+// Where the browser keeps no blob, a file larger than 32 MiB is not read into memory to be kept: it is not kept.
+for (const blobs of ["kept", "thrown", "failed"]) {
+	await test(`a large file is kept only as a blob (blobs ${blobs})`, async () => {
+		const {api, kept} = keep(blobs)
+		const big = new Blob([new Uint8Array(32 * 1024 * 1024 + 1)])
+		let read = false
+		big.arrayBuffer = () => {
+			read = true
+			return Blob.prototype.arrayBuffer.call(big)
+		}
+		assert.equal(await api.put("1:up:big", big), blobs === "kept")
+		assert.equal(read, false, "the large file's bytes were read into memory")
+		assert.equal(kept.has("1:up:big"), blobs === "kept")
+		// (One at the most is kept as its bytes.)
+		assert.equal(await api.put("1:up:most", new Blob([new Uint8Array(32 * 1024 * 1024)])), true)
+		assert.equal((await api.get("1:up:most")).size, 32 * 1024 * 1024)
 	})
 }
 
