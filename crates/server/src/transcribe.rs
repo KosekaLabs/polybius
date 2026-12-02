@@ -96,26 +96,10 @@ pub fn by_command() -> bool {
     std::env::var("POLYBIUS_TRANSCRIBE").is_ok_and(|c| !c.trim().is_empty())
 }
 
-/// Starts what transcription keeps running: the model's process, and the live recordings' care. The files of the
-/// models used before (Whisper's) are removed.
+/// Starts what transcription keeps running: the model's process, and the live recordings' care.
 pub fn start(state: &AppState) {
-    tidy(&state.layout.models());
     worker::start(state);
     live::start(state);
-}
-
-/// Removes the folders of the models no longer used (`whisper-…/`) from `models`.
-fn tidy(models: &Path) {
-    let Ok(entries) = std::fs::read_dir(models) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("whisper-") && entry.path().is_dir() {
-            match std::fs::remove_dir_all(entry.path()) {
-                Ok(()) => tracing::info!("Removed the speech-to-text model {name}, no longer used"),
-                Err(e) => tracing::warn!("Could not remove {}: {e}", entry.path().display()),
-            }
-        }
-    }
 }
 
 /// Whether the switch is on (on unless an admin turned it off).
@@ -1482,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn the_model_is_kept_in_its_folder_and_the_others_removed() {
+    fn the_model_is_kept_in_its_folder_and_a_file_found_wrong_is_removed() {
         let models = std::env::temp_dir().join(format!("polybius-models-{}", std::process::id()));
         assert_eq!(folder(&models), models.join("parakeet-redux"));
         assert!(!downloaded(&models));
@@ -1505,15 +1489,6 @@ mod tests {
         assert!(intact_file(&known, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert!(!intact_file(&known, 4, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         assert_eq!(SIZE, 179_005_408);
-        std::fs::remove_dir_all(&dir).unwrap();
-        for name in ["whisper-base", "whisper-large-v3-turbo", "parakeet-redux", "browser"] {
-            std::fs::create_dir_all(models.join(name)).unwrap();
-        }
-        tidy(&models);
-        let mut left: Vec<String> =
-            std::fs::read_dir(&models).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        assert_eq!(left, ["browser", "parakeet-redux"]);
         std::fs::remove_dir_all(&models).unwrap();
     }
 

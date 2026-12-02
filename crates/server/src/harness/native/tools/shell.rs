@@ -2,7 +2,7 @@
 //! command blocks the agent (see `bash_gate`): what is known to take long, or that the agent sends to the background,
 //! starts there; anything else runs in the foreground under the agent's ceiling (the heads' setting, asked of the
 //! server), and past it goes on in the background by itself. A command's output goes to a file of its own from its
-//! start (`/tmp/polybius-agent/<session>/tasks/<id>.output`, where Polybius's drain and its quiet note look for a
+//! start (`/tmp/polybius-agent/<session>/tasks/<id>.output`, where a head's Stop and Polybius's quiet note look for a
 //! background command's output), so a command that goes to the background loses nothing. When one ends, the agent is
 //! told, in its turn under way or in a turn of its own; the commands running are listed to Polybius as they change
 //! (Claude Code's `background_tasks_changed`). The working folder carries from one command to the next.
