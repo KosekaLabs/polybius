@@ -41,8 +41,8 @@ pub const EXEMPT_FILE: &str = ".mirror-exempt";
 pub const GITHUB: &str = "github";
 
 /// An address rewrite's target meaning the address GitHub gives the person named after it (`github:ada`, by their
-/// username), else the fallback address with their username: for addresses Polybius does not know as theirs (one
-/// they used before, say).
+/// username: the one who had it when the rule was kept, through their renames, see `AddressRewrite::party`), else the
+/// fallback address with their username: for addresses Polybius does not know as theirs (one they used before, say).
 pub const GITHUB_OF: &str = "github:";
 
 /// The address an internal one becomes when its person has no GitHub account linked (or is no one known), unless a head
@@ -58,6 +58,12 @@ pub const DEFAULT_FALLBACK: &str = "{user}@users.noreply.invalid";
 pub struct AddressRewrite {
     pub from: String,
     pub to: String,
+    /// The party a `github:username` names, by their id: the one who had that username when the rule was kept. It
+    /// names them through their renames (shown by their username now), never whoever takes the one they gave up. None
+    /// for any other target, and for a username no one had then: it names whoever has that username now, and the
+    /// server names them by their id at its next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub party: Option<Id>,
 }
 
 /// A text replaced in what is published: wherever `from` is in a file's text or a commit's message, it becomes `to`.
@@ -396,6 +402,16 @@ pub enum MirrorBaseCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rewrite_kept_before_rewrites_named_their_party_is_read() {
+        let kept: AddressRewrite = serde_json::from_str(r#"{"from":"*@old.example","to":"github:ada"}"#).unwrap();
+        assert_eq!(kept, AddressRewrite { from: "*@old.example".into(), to: "github:ada".into(), party: None });
+        // Written again, it is as it was.
+        assert_eq!(serde_json::to_string(&kept).unwrap(), r#"{"from":"*@old.example","to":"github:ada"}"#);
+        let named = AddressRewrite { party: Some(7), ..kept };
+        assert_eq!(serde_json::from_str::<AddressRewrite>(&serde_json::to_string(&named).unwrap()).unwrap(), named);
+    }
 
     #[test]
     fn a_repository_is_named_from_its_channel_and_checked() {

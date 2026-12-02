@@ -1351,11 +1351,33 @@ pub(crate) mod tests {
 
     /// Tests whose sessions are of an agent every test workspace has (its id the same in each) take turns with it: an
     /// agent has one session at most.
-    pub(crate) async fn agent_turn(agent: Id) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn agent_turn(agent: Id) -> Turn {
         type Turns = HashMap<Id, Arc<tokio::sync::Mutex<()>>>;
         static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Default::default);
         let turn = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(agent).or_default().clone();
-        turn.lock_owned().await
+        Turn { agent, _held: turn.lock_owned().await }
+    }
+
+    /// A test's turn with an agent (see `agent_turn`). Its end lets go of the agent's session it sees live then (the
+    /// test's own: no other test's runs with the agent meanwhile) before the next test's turn begins: a test that ends
+    /// without closing it (a failed assertion, a timeout) leaves it live no more, so the next starts its own rather than
+    /// failing on it, and it is asked to stop, ending rather than left running unseen.
+    pub(crate) struct Turn {
+        agent: Id,
+        _held: tokio::sync::OwnedMutexGuard<()>,
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            let Some(seen) = find(self.agent) else { return };
+            {
+                let mut live = live();
+                if live.get(&self.agent).is_some_and(|s| Arc::ptr_eq(s, &seen)) {
+                    live.remove(&self.agent);
+                }
+            }
+            seen.stop.notify_one();
+        }
     }
 
     /// A request of `asker`'s to the agent `agent` (in a place of the agent's own number).
