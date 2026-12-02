@@ -111,7 +111,7 @@ pub async fn live(
         Ok(upgrade) => upgrade,
         Err(refused) => return refused.into_response(),
     };
-    let session = crate::auth::session_hash(&headers).unwrap_or_default();
+    let session = crate::auth::session_hash(&state.install(), &headers).unwrap_or_default();
     upgrade.on_upgrade(move |socket| watch(socket, state, session))
 }
 
