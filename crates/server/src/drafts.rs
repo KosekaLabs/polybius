@@ -466,6 +466,27 @@ impl Drafts {
         told
     }
 
+    /// Polybius rewrote drafts' texts (see `rewritten`): each of `keys` kept here, last changed before `before`, takes
+    /// `rewrite` (none: it changes nothing), with a revision of its own that no page made; its writer's pages, and those
+    /// who see it, are told it as another page's change.
+    fn rewrite(&mut self, keys: &[Key], before: Timestamp, rewrite: impl Fn(&str) -> Option<String>) -> Told {
+        let mut told = Vec::new();
+        for key in keys {
+            let kept = self.kept.get(key).filter(|kept| kept.updated_at < before);
+            let Some(body) = kept.and_then(|kept| rewrite(&kept.body).filter(|body| *body != kept.body)) else { continue };
+            let revision = self.next_revision();
+            let Some(kept) = self.kept.get_mut(key) else { continue };
+            kept.body = body;
+            kept.revision = revision;
+            kept.page = None;
+            let (audience, draft) = (kept.audience.clone(), shown(*key, kept));
+            self.unwritten.insert(*key);
+            told.push((Arc::from([key.0]), Event::Draft(draft.clone())));
+            told.extend(self.telling(key.0, &audience, Event::Draft(draft)));
+        }
+        told
+    }
+
     /// The files a draft holds now.
     pub fn attachments(&self, key: Key) -> Vec<Attachment> {
         self.kept.get(&key).map(|k| k.attachments.clone()).unwrap_or_default()
@@ -488,6 +509,21 @@ pub fn tell(state: &AppState, told: Told) {
             state.live.send(Some(audience.to_vec()), event);
         }
     }
+}
+
+/// Polybius rewrote drafts in the database, in a transaction now ended (their links followed a renamed channel or
+/// workspace, see `slugs`, `workspace_moves`): each of `keys` the server keeps, last changed before `before` (the
+/// move), takes the same rewrite (`rewrite`; none: it changes nothing), and is written so in its turn. Its writer's
+/// pages are told it live, as another page's change (and those who see it), so their message box shows it and none
+/// puts the text of before back: a page that sends a change made on what it had before is told the draft as it is
+/// (see `Drafts::stale`). A page being written in at that very moment keeps its own text, as with another device's
+/// change (see the web client's `drafts::take_own`).
+pub fn rewritten(state: &AppState, keys: &[Key], before: Timestamp, rewrite: impl Fn(&str) -> Option<String>) {
+    if keys.is_empty() {
+        return;
+    }
+    let told = state.live.drafts(|d| d.rewrite(keys, before, rewrite));
+    tell(state, told);
 }
 
 /// Typing begins or goes on (`true`), or stops, for `user` in a place, as its members hear it (`audience`, with the

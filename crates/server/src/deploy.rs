@@ -1171,11 +1171,13 @@ async fn run_new(binary: &Path, args: &[&std::ffi::OsStr], limit: Duration, what
 }
 
 /// Rehearses the migration on the new binary (`polybius rehearse-migration`, see `migration_rehearsal`), with copies
-/// of the installation's databases made here, each one moment of it (held, its log written into it, while it is
-/// copied), in a private folder beside the database's copies, removed after (and those a stopped server left, before):
-/// what it said, or why it failed.
+/// of the installation's databases (and each workspace's instructions for agents) made here, each one moment of it
+/// (held, its log written into it, while it is copied), in a private folder beside the database's copies, removed
+/// after (and those a stopped server left, before): what it said, or why it failed.
 async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, String> {
-    use crate::migration_rehearsal::{ACCOUNTS, PREFIX, WORKSPACES, copy_database, new_folder, remove_old};
+    use crate::migration_rehearsal::{
+        ACCOUNTS, PREFIX, WORKSPACES, copy_database, copy_instructions, instructions_copied, new_folder, remove_old,
+    };
     let copies = state.layout.database_copies();
     let folder = copies.join(format!("{PREFIX}{}", now()));
     let made = async {
@@ -1192,7 +1194,10 @@ async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, S
             checkpoint(&conn, workspace.layout.workspace()).await;
             let to = folder.join(WORKSPACES).join(format!("{}.db", workspace.layout.workspace()));
             copy_database(&workspace.layout.database(), &to).await.map_err(|e| e.to_string())?;
+            // (Its instructions for agents too, for the rehearsal to say what the start would do to them.)
+            copy_instructions(&workspace.layout.instructions(), &to).await.map_err(|e| e.to_string())?;
         }
+        instructions_copied(&folder).map_err(|e| e.to_string())?;
         Ok::<(), String>(())
     };
     let outcome = match made.await {

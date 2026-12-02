@@ -1823,7 +1823,7 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     if m.reply_count > 0 && m.thread_root.is_none() {
         shown["replies"] = json!(m.reply_count);
     }
-    if m.edited_at.is_some() {
+    if m.last_edit().is_some() {
         shown["edited"] = Value::Bool(true);
     }
     if m.edits > 0 {

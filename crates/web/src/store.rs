@@ -718,10 +718,21 @@ impl Store {
 
     /// Shows a problem. A 401 means the session ended (signed out elsewhere, or expired): back to the sign-in screen,
     /// once the code that met the problem has finished (it often goes on after saying so, with its own view's state,
-    /// which leaving the workspace's screen takes away).
+    /// which leaving the workspace's screen takes away). Unless it answers a call made before the person last signed in
+    /// on this page (`ApiError::ends_session`): then only a change they asked for is said (`ApiError::late_action`).
     pub fn fail(&self, error: api::ApiError) {
-        if error.status == 401 {
+        if error.ends_session() {
             self.session_ended();
+            return;
+        }
+        // (Asked under a session that ended before the person signed in again on this page: what it asked was not
+        // done, and the session now is not in question. A change they asked for is said; a reading, the page's own, made
+        // again as its views open, says nothing.)
+        if error.late_action() {
+            self.notice.set(Some(crate::i18n::tr("That was asked before you signed in again, and was not done. Do it again.").into()));
+            return;
+        }
+        if error.status == 401 {
             return;
         }
         self.notice.set(Some(error.message));
@@ -752,6 +763,8 @@ impl Store {
             loop {
                 match api::get::<Workspace>("/api/workspace").await {
                     Ok(workspace) => {
+                        // (A call made before this sign-in no longer speaks for the session: `api::signed_in`.)
+                        api::signed_in();
                         self.notice.set(None);
                         self.take(workspace, true);
                         self.load_faults();
@@ -759,6 +772,8 @@ impl Store {
                         crate::tasks::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
+                        // What met the session's end waiting for this sign-in goes now (the files it was uploading).
+                        crate::composer::signed_in_again(self);
                         // An invite opened while signed in: an offer to join its workspace; and the other workspaces'
                         // news, now and then, for the switcher.
                         crate::workspaces::offer_invite(self);
@@ -794,7 +809,11 @@ impl Store {
         crate::i18n::adopt(workspace.language.as_deref(), initial);
         crate::clock::adopt(workspace.clock.as_deref());
         let me = workspace.me.id;
-        crate::keep::set_me(me);
+        // What this device keeps is the person's in this workspace (its id: a channel's id is only its workspace's).
+        let slugs: Vec<&str> = workspace.workspaces.iter().map(|w| w.slug.as_str()).collect();
+        let here = workspace.workspaces.iter().find(|w| w.slug == workspace.slug).map_or(0, |w| w.id);
+        crate::keep::set_owner(me, here);
+        crate::keep::take_in_old(me, &workspace.slug, &slugs);
         self.me.set(Some(workspace.me));
         self.users.set(workspace.users);
         let mut channels = workspace.channels;
@@ -880,7 +899,7 @@ impl Store {
                     self.open_thread(root);
                 }
             }
-            Err(e) if e.status == 401 => self.fail(e),
+            Err(e) if e.ends_session() => self.fail(e),
             Err(_) => {}
         }
         // A card posted or decided while the connection was down is missed no more, nor a task.

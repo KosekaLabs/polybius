@@ -515,7 +515,7 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
         let Some(message) = message.get_clone() else { return view! {} };
         let name = store.user(message.author_id).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
         let at = when(message.created_at);
-        let at = if message.edited_at.is_some() { trf("{time} (edited)", &[("time", &at)]) } else { at };
+        let at = if message.last_edit().is_some() { trf("{time} (edited)", &[("time", &at)]) } else { at };
         // (Its files show as chips, those it placed where they sit and the others after its text.)
         let (mut html, placed) = crate::markdown::render_message(
             &message.body,

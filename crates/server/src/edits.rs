@@ -358,6 +358,8 @@ impl Drop for TemporaryIndex {
 
 /// Commits `files` (path, text: each already there, written anew) on `branch`, on top of `parent`, as `identity`; answers
 /// the commit. Refused (a conflict) when the branch moved meanwhile: nothing is lost, it is for the caller to try again.
+/// (The tests' way to put files in a repository.)
+#[cfg(test)]
 pub(crate) async fn commit_texts(
     git: &Git,
     repo: &FsPath,
@@ -367,11 +369,7 @@ pub(crate) async fn commit_texts(
     message: &str,
     identity: &Identity,
 ) -> ApiResult<String> {
-    let edits: Vec<Edit> = files
-        .iter()
-        .map(|(path, text)| Edit::Write { path: path.clone(), content: Content::Text(text.clone()), new: false })
-        .collect();
-    let commit = write_commit(git, repo, Some(parent), &edits, message, identity).await?;
+    let commit = texts_commit(git, repo, parent, files, message, identity).await?;
     let full = format!("refs/heads/{branch}");
     let moved = git.run_as(repo, &["update-ref", "-m", "commit", &full, &commit, parent], None, 1024, Some(identity)).await?;
     if !moved.ok {
@@ -379,6 +377,23 @@ pub(crate) async fn commit_texts(
         return Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", branch)));
     }
     Ok(commit)
+}
+
+/// Writes the commit of `files` (path, text: each already there, written anew) on top of `parent`, as `identity`, and
+/// answers it, without moving any branch to it: for a caller that records it before it moves the branch (see `slugs`).
+pub(crate) async fn texts_commit(
+    git: &Git,
+    repo: &FsPath,
+    parent: &str,
+    files: &[(String, String)],
+    message: &str,
+    identity: &Identity,
+) -> ApiResult<String> {
+    let edits: Vec<Edit> = files
+        .iter()
+        .map(|(path, text)| Edit::Write { path: path.clone(), content: Content::Text(text.clone()), new: false })
+        .collect();
+    write_commit(git, repo, Some(parent), &edits, message, identity).await
 }
 
 /// Makes a new, empty repository's first commit on `branch`, holding `files` (path, text), as `identity`; answers it.

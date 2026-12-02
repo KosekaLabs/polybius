@@ -1453,7 +1453,13 @@ impl Counts {
     async fn of_workspace(conn: &turso::Connection, since: i64) -> Counts {
         Counts {
             messages: count(conn, "SELECT COUNT(*) FROM messages WHERE created_at > ?1", since).await,
-            edited: count(conn, "SELECT COUNT(*) FROM messages WHERE created_at <= ?1 AND edited_at > ?1", since).await,
+            // (Edited by their authors, or by Polybius as their links followed a renamed channel or workspace.)
+            edited: count(
+                conn,
+                "SELECT COUNT(*) FROM messages WHERE created_at <= ?1 AND (edited_at > ?1 OR rewritten_at > ?1)",
+                since,
+            )
+            .await,
             tasks: count(conn, "SELECT COUNT(*) FROM tasks WHERE created_at > ?1 OR updated_at > ?1", since).await,
             channels: count(conn, "SELECT COUNT(*) FROM channels WHERE created_at > ?1 AND kind <> 'direct'", since).await,
             files: count(conn, "SELECT COUNT(*) FROM attachments WHERE created_at > ?1", since).await,
@@ -1495,11 +1501,19 @@ impl Counts {
         all
     }
 
-    /// In words: "12 new messages, 2 messages edited, 3 tasks added or changed, 0 channels, 1 file and 0 accounts".
+    /// In words: "12 new messages, 2 messages edited (by their authors or Polybius), 3 tasks added or changed, 0
+    /// channels, 1 file and 0 accounts".
     pub fn said(&self) -> Words {
         words("{messages}, {edited}, {tasks}, {channels}, {files} and {accounts}")
             .with("messages", counted(self.messages, "{n} new message", "{n} new messages"))
-            .with("edited", counted(self.edited, "{n} message edited", "{n} messages edited"))
+            .with(
+                "edited",
+                counted(
+                    self.edited,
+                    "{n} message edited (by its author or Polybius)",
+                    "{n} messages edited (by their authors or Polybius)",
+                ),
+            )
             .with("tasks", counted(self.tasks, "{n} task added or changed", "{n} tasks added or changed"))
             .with("channels", counted(self.channels, "{n} new channel", "{n} new channels"))
             .with("files", counted(self.files, "{n} new file", "{n} new files"))
@@ -2530,12 +2544,37 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The messages edited since are counted whoever edited them: their authors, or Polybius as their links followed a
+    /// renamed channel or workspace.
+    #[tokio::test]
+    async fn messages_edited_by_polybius_are_counted_too() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("rollback-edited").await;
+        let since = 10_000;
+        {
+            let conn = state.db.conn().await;
+            for (edited, rewritten) in [(Some(since + 1), None), (None, Some(since + 1)), (Some(5), Some(5)), (None, None)] {
+                conn.execute(
+                    "INSERT INTO messages (channel_id, author_id, body, created_at, edited_at, rewritten_at)
+                     VALUES (1, ?1, 'Text.', 0, ?2, ?3)",
+                    (users[0].id, edited, rewritten),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let counts = Counts::of_workspace(&*state.db.conn().await, since).await;
+        assert_eq!(counts.edited, 2);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn what_goes_is_said_with_its_counts() {
         let mut counts = Counts { messages: 12, edited: 1, tasks: 3, channels: 0, files: 2, accounts: 1, instructions: 0 };
         assert_eq!(
             counts.said().english(),
-            "12 new messages, 1 message edited, 3 tasks added or changed, 0 new channels, 2 new files and 1 new account"
+            "12 new messages, 1 message edited (by its author or Polybius), 3 tasks added or changed, 0 new channels, 2 new \
+             files and 1 new account"
         );
         // The workspace's instructions said apart, only when they go back.
         assert_eq!(counts.instructions_said(), None);

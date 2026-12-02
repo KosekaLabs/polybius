@@ -37,6 +37,14 @@ pub struct Leaving {
     pub after: Id,
     /// Its text as the server is being sent it, once it is.
     pub body: Option<String>,
+    /// Whose it is: the person, in the workspace, who sent it (`keep::owner`). It shows only to them.
+    pub owner: Option<String>,
+}
+
+/// The messages on their way in a place that show to `owner` (the one signed in now): theirs, never another person's
+/// (signed out since), nor theirs in another workspace.
+fn shown_in<'a>(all: &'a [Leaving], place: DraftKey, owner: Option<&'a str>) -> impl Iterator<Item = &'a Leaving> {
+    all.iter().filter(move |l| l.place == place && l.owner.as_deref() == owner)
 }
 
 /// Puts a file in where its upload sat, in the message waiting for it (`None`: it could not be uploaded). Answers that
@@ -91,7 +99,8 @@ pub fn begin(store: Store, place: DraftKey, draft: Draft, voice_ms: Option<i64>)
     if voice_ms.is_none() {
         keep::keep_sending(&id, place, &draft);
     }
-    let leaving = Leaving { id: id.clone(), place, draft, voice_ms, lost: false, after, body: None };
+    let owner = keep::owner();
+    let leaving = Leaving { id: id.clone(), place, draft, voice_ms, lost: false, after, body: None, owner };
     store.sending.update(|all| all.push(leaving));
     id
 }
@@ -150,15 +159,23 @@ pub fn end(store: Store, id: &str) {
     store.sending.update(|all| all.retain(|l| l.id != id));
 }
 
-/// How many messages are on their way in a place.
+/// A message whose owner is no longer the one signed in leaves this page unsent, but stays kept on this device under
+/// their keys (`keep::keep_sending`): it comes back to its box when Polybius next opens for them, in its workspace.
+pub fn leave(store: Store, id: &str) {
+    store.sending.update(|all| all.retain(|l| l.id != id));
+}
+
+/// How many messages on their way in a place show to the one signed in.
 pub fn count(store: Store, place: DraftKey) -> usize {
-    store.sending.with(|all| all.iter().filter(|l| l.place == place).count())
+    let owner = keep::owner();
+    store.sending.with(|all| shown_in(all, place, owner.as_deref()).count())
 }
 
 /// The messages on their way in a place, at the end of its messages (each gone as the message itself comes in).
 pub fn bubbles(store: Store, place: DraftKey) -> View {
     let ids = create_selector(move || {
-        let here: Vec<Leaving> = store.sending.with(|all| all.iter().filter(|l| l.place == place).cloned().collect());
+        let owner = keep::owner();
+        let here: Vec<Leaving> = store.sending.with(|all| shown_in(all, place, owner.as_deref()).cloned().collect());
         if here.is_empty() {
             return Vec::new();
         }
@@ -314,7 +331,28 @@ mod tests {
 
     fn leaving(id: &str, place: DraftKey, files: Vec<DraftFile>) -> Leaving {
         let text = format!("Look{}", OBJECT.to_string().repeat(files.len()));
-        Leaving { id: id.into(), place, draft: Draft { text, files }, voice_ms: None, lost: false, after: 10, body: None }
+        Leaving {
+            id: id.into(),
+            place,
+            draft: Draft { text, files },
+            voice_ms: None,
+            lost: false,
+            after: 10,
+            body: None,
+            owner: Some("5@2".into()),
+        }
+    }
+
+    /// A message on its way shows only to whoever sent it, in the workspace it was sent in: never to someone else
+    /// signed in on the page since, in a channel of the same id, nor to the same person in another workspace.
+    #[test]
+    fn a_message_on_its_way_shows_only_to_its_owner() {
+        let all = vec![leaving("a", (1, None), Vec::new()), leaving("b", (2, None), Vec::new())];
+        let ids = |owner: Option<&str>| shown_in(&all, (1, None), owner).map(|l| l.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(Some("5@2")), ["a"]);
+        assert!(ids(Some("6@2")).is_empty());
+        assert!(ids(Some("5@3")).is_empty());
+        assert!(ids(None).is_empty());
     }
 
     /// A message sent while its file uploads waits for it on its way, never in the box (it used to be refused there).

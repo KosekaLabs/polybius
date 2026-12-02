@@ -517,14 +517,24 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
         crate::keep::keep_upload(&upload.key, &blob);
     }
     crate::activity::begin_attaching(key);
+    // (Whose upload it is: the person, in the workspace, signed in as it starts.)
+    let owner = crate::keep::owner();
     spawn_local(async move {
         let result = upload_retrying(store, key, &upload, &blob).await;
         crate::activity::end_attaching(key);
+        // Refused because the session ended: the file stays in its message box and its bytes on this device, and it
+        // goes once the person signs in again (at once, if they did meanwhile). A voice message included: a recording
+        // is never lost to the session's end.
+        if let Some(Err(e)) = &result
+            && e.status == 401
+        {
+            after_sign_in(store, key, upload, blob, e.ends_session(), owner);
+            return;
+        }
         // A voice message the server refused stays: in its message box, and its bytes on this device, so that it is
         // tried again when Polybius opens next. A recording is never lost to an upload that failed.
         if upload.voice_ms.is_some()
             && let Some(Err(e)) = &result
-            && e.status != 401
         {
             store.notice.set(Some(trf(
                 "The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.",
@@ -558,6 +568,53 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
             None => {}
         }
     });
+}
+
+/// An upload the session's end refused, waiting for the person to sign in again on this page: its place, its file
+/// and bytes, and whose it is (the person and the workspace, `keep::owner`).
+struct AfterSignIn {
+    key: DraftKey,
+    upload: Upload,
+    blob: web_sys::Blob,
+    owner: Option<String>,
+}
+
+thread_local! {
+    /// The uploads the session's end refused, to go once the person signs in again (`signed_in_again`).
+    static AFTER_SIGN_IN: RefCell<Vec<AfterSignIn>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Holds an upload the session's end refused until its owner (who started it, in its workspace: `owner`) signs in
+/// again (`ended`: the session it was sent under is the current one), or sends it again at once if they signed in
+/// again meanwhile. Signed in again as someone else, or in another workspace, it is not sent: it waits for its owner,
+/// its bytes on this device.
+fn after_sign_in(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, ended: bool, owner: Option<String>) {
+    if !ended && owner.is_some() && owner == crate::keep::owner() {
+        upload_into(store, key, upload, blob, false);
+        return;
+    }
+    AFTER_SIGN_IN.with(|waiting| waiting.borrow_mut().push(AfterSignIn { key, upload, blob, owner }));
+}
+
+/// Someone signed in again on this page: the uploads the session's end refused go again, those still wanted (their
+/// file still in its message box, or in a message on its way), if it is the same person in the same workspace.
+/// Another's stay on this device, with their drafts, for when they sign in again.
+pub fn signed_in_again(store: Store) {
+    let waiting = AFTER_SIGN_IN.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
+    let owner = crate::keep::owner();
+    for AfterSignIn { key, upload, blob, owner: whose } in waiting {
+        if whose.is_none() || whose != owner {
+            continue;
+        }
+        if wanted(store, key, &upload.key) {
+            upload_into(store, key, upload, blob, false);
+        } else {
+            crate::keep::forget_upload(&upload.key);
+            if let Some(url) = PREVIEWS.with(|p| p.borrow_mut().remove(&upload.key)) {
+                let _ = web_sys::Url::revoke_object_url(&url);
+            }
+        }
+    }
 }
 
 /// How long a voice message in a message box waits for its transcript at most (the server makes it as it is uploaded:
@@ -669,14 +726,47 @@ fn restore(store: Store, key: DraftKey, written: Content) {
         }
         None => {
             let sent = written.draft();
-            store.update_draft(key, |d| {
-                d.text = if d.text.is_empty() { sent.text } else { format!("{}\n{}", sent.text, d.text) };
-                let later = std::mem::take(&mut d.files);
-                d.files = sent.files;
-                d.files.extend(later);
-            });
+            store.update_draft(key, |d| *d = crate::keep::put_before(sent, std::mem::take(d)));
         }
     }
+}
+
+/// The owner of a message (who sent it, `keep::owner`), if they are no longer the one signed in, in the same
+/// workspace: what they sent is then theirs alone, never to go into the drafts, or to the server, of whoever is signed
+/// in now.
+fn gone(owner: Option<&String>) -> Option<&str> {
+    owner.filter(|owner| crate::keep::owner().as_ref() != Some(*owner)).map(String::as_str)
+}
+
+/// A voice message (and what was written beside it, `written`) that could not be sent before its owner (`owner`) was
+/// no longer the one signed in: kept on this device for them, before their draft of its place in its workspace, the
+/// recording as the file it was uploaded as (`voice`), else as its bytes, uploaded when Polybius next opens for them
+/// there. Its pieces are then forgotten, so it does not come back twice.
+fn keep_voice_for(owner: &str, key: DraftKey, written: &Content, voice: Option<Attachment>, recorded: Recorded) {
+    let Recorded { blob, ms, pieces } = recorded;
+    let mut draft = written.draft();
+    draft.text.push(OBJECT);
+    match voice {
+        Some(voice) => draft.files.push(DraftFile::Uploaded(voice)),
+        None => {
+            let mime = blob.type_();
+            #[allow(clippy::cast_possible_truncation)]
+            let size = blob.size() as i64;
+            let name = voice_name(&mime).to_owned();
+            let upload = Upload { key: new_key(), name, mime, size, voice_ms: Some(ms), live: Some(pieces.live_key()) };
+            crate::keep::keep_upload_for(owner, &upload.key, &blob);
+            draft.files.push(DraftFile::Uploading(upload));
+        }
+    }
+    crate::keep::keep_for(owner, key, &draft);
+    pieces.forget_of(owner);
+}
+
+/// A recording stopped to be sent: its bytes, its length in milliseconds, and its pieces kept on this device.
+struct Recorded {
+    blob: web_sys::Blob,
+    ms: i64,
+    pieces: crate::attachments::Pieces,
 }
 
 /// At the start, after a reload: the uploads the drafts kept on this device hold start again (their bytes kept, else
@@ -970,8 +1060,16 @@ async fn when_ready(store: Store, written: &Content, leaving: &str) -> (Content,
 
 /// Sends a message that left its box, once its files are in; if it cannot go, what was written comes back to the box,
 /// before whatever has been written since.
+///
+/// When its owner (who sent it) is no longer the one signed in, in its workspace, it neither goes to the server nor
+/// comes back to whoever's box is open now: it stays kept on this device for them (`sending::leave`).
 async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String) {
+    let owner = crate::keep::owner();
     let (written, lost) = when_ready(store, &written, &leaving).await;
+    if gone(owner.as_ref()).is_some() {
+        crate::sending::leave(store, &leaving);
+        return;
+    }
     if lost {
         restore(store, key, written);
         crate::sending::end(store, &leaving);
@@ -984,6 +1082,10 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
     if let Err(e) = result
         && !crate::sending::arrived(store, &leaving)
     {
+        if gone(owner.as_ref()).is_some() {
+            crate::sending::leave(store, &leaving);
+            return;
+        }
         restore(store, key, written);
         store.fail(e);
     }
@@ -1083,6 +1185,8 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             let (written, leaving) = WITH_VOICE
                 .with_borrow_mut(|w| w.remove(&key))
                 .unwrap_or_else(|| (Content::default(), crate::sending::begin(store, key, Draft::default(), Some(ms))));
+            // (Whose it is: the person, in the workspace, signed in as it is sent.)
+            let owner = crate::keep::owner();
             spawn_local(async move {
                 let waits = if written.is_empty() {
                     tr("The voice message could not be sent. It waits in the message box: send it again.")
@@ -1092,6 +1196,12 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 let uploaded = api::upload(&blob, voice_name(&blob.type_()), Some(ms), Some(&pieces.live_key())).await;
                 // (The files sent with it may still be uploading, and what was sent before it goes first.)
                 let (written, lost) = when_ready(store, &written, &leaving).await;
+                // Someone else signed in meanwhile, or the same person in another workspace: it is kept for its owner.
+                if let Some(owner) = gone(owner.as_ref()) {
+                    keep_voice_for(owner, key, &written, uploaded.ok(), Recorded { blob, ms, pieces });
+                    crate::sending::end(store, &leaving);
+                    return;
+                }
                 match uploaded {
                     Ok(voice) if lost => {
                         restore(store, key, written);
@@ -1107,15 +1217,20 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         if let Err(e) = result
                             && !crate::sending::arrived(store, &leaving)
                         {
+                            if let Some(owner) = gone(owner.as_ref()) {
+                                keep_voice_for(owner, key, &written, Some(voice), Recorded { blob, ms, pieces });
+                                crate::sending::end(store, &leaving);
+                                return;
+                            }
                             restore(store, key, written);
                             add_file(store, key, voice);
-                            if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
+                            if e.ends_session() { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                         }
                     }
                     Err(e) => {
                         restore(store, key, written);
                         keep_clip(store, key, blob, ms, Some(pieces.live_key()));
-                        if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
+                        if e.ends_session() { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                     }
                 }
                 crate::sending::end(store, &leaving);

@@ -239,7 +239,7 @@ pub fn updates_card(store: Store) -> View {
                             break;
                         }
                     }
-                    Err(e) if e.status == 401 || e.status == 403 => {
+                    Err(e) if e.ends_session() || e.status == 403 => {
                         store.fail(e);
                         break;
                     }
@@ -632,7 +632,7 @@ pub fn updates_card(store: Store) -> View {
         let hint = if releases {
             tr("A version brings its newest release: fixes and features, never a breaking change. A tag stays on one release.")
         } else {
-            tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is installed. A tag stays on one version.")
+            tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: it shows each new commit, installed when someone asks. A tag stays on one version.")
         };
         view! {
             div {

@@ -123,8 +123,8 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT revision, text, summary, written_by, written_at, replaced_by, replaced_at, reason FROM memory_revisions
-             WHERE memory_id = ?1 ORDER BY revision DESC",
+            "SELECT revision, text, summary, written_by, written_at, replaced_by, replaced_at, reason, by_polybius
+             FROM memory_revisions WHERE memory_id = ?1 ORDER BY revision DESC",
             [id],
         )
         .await?;
@@ -140,6 +140,7 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
             replaced_by: row.get(5)?,
             replaced_at: row.get(6)?,
             reason: row.get(7)?,
+            by_polybius: row.get::<i64>(8)? != 0,
         });
     }
     Ok(revisions)
@@ -316,7 +317,11 @@ async fn finish(conn: &turso::Connection, done: Result<(), turso::Error>) -> Api
 }
 
 /// Replaces a memory's text (and a skill's line, if given) by `by`, for `reason`: the text before goes into its
-/// history. Answers it as it is now.
+/// history (with whether Polybius wrote it, see `slugs`). `seen`, the revision the change was made on, if it must still
+/// be the one there (a person's correction in the app, made on the text they read, which Polybius may have rewritten
+/// since as its links followed a renamed channel or workspace): a conflict if it changed meanwhile. None for a
+/// replacement (a fact remembered again under its key, a proposal accepted), which replaces whatever is there. Answers
+/// it as it is now.
 pub async fn rewrite(
     db: &Db,
     memory: &Memory,
@@ -324,42 +329,88 @@ pub async fn rewrite(
     summary: Option<&str>,
     by: Option<Id>,
     reason: Option<&str>,
+    seen: Option<u32>,
 ) -> ApiResult<Memory> {
     let at = now();
     {
         let conn = db.conn().await;
         conn.execute("BEGIN", ()).await?;
+        let seen = seen.map(i64::from);
         let done = async {
+            if !keep_revision(&conn, memory.id, seen, by, at, reason).await? {
+                return Ok(false);
+            }
             conn.execute(
-                "INSERT OR REPLACE INTO memory_revisions (memory_id, revision, text, summary, written_by, written_at,
-                     replaced_by, replaced_at, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                vec![
-                    turso::Value::from(memory.id),
-                    i64::from(memory.revision).into(),
-                    memory.text.clone().into(),
-                    memory.summary.clone().into(),
-                    memory.written_by.into(),
-                    memory.updated_at.into(),
-                    by.into(),
-                    at.into(),
-                    reason.map(str::to_owned).into(),
-                ],
-            )
-            .await?;
-            let summary = summary.map(str::to_owned).or_else(|| memory.summary.clone());
-            conn.execute(
-                "UPDATE memories SET text = ?2, summary = ?3, written_by = ?4, revision = revision + 1, updated_at = ?5
+                "UPDATE memories SET text = ?2, summary = COALESCE(?3, summary), written_by = ?4, by_polybius = 0,
+                     revision = revision + 1, updated_at = ?5
                  WHERE id = ?1",
-                vec![turso::Value::from(memory.id), text.into(), summary.into(), by.into(), at.into()],
+                vec![turso::Value::from(memory.id), text.into(), summary.map(str::to_owned).into(), by.into(), at.into()],
             )
             .await?;
-            Ok(())
+            Ok(true)
         }
         .await;
-        finish(&conn, done).await?;
+        match done {
+            Ok(false) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(match seen {
+                    Some(_) => ApiError::Conflict("It changed meanwhile: look at it again.".into()),
+                    None => ApiError::NotFound("This memory does not exist.".into()),
+                });
+            }
+            done => finish(&conn, done.map(drop)).await?,
+        }
     }
     by_id(db, memory.id).await?.ok_or(ApiError::Internal)
+}
+
+/// Polybius replaces the memory `id`'s text and its line (empty for none) at `at`, for `reason` (as its links follow
+/// a renamed channel or workspace), on `conn`, which the caller holds (in its transaction): the text before goes into
+/// its history, and the memory stays as old as its author's text (`updated_at`), where it was among the others.
+pub(crate) async fn rewrite_by_polybius(
+    conn: &turso::Connection,
+    id: Id,
+    text: &str,
+    summary: &str,
+    at: i64,
+    reason: &str,
+) -> turso::Result<()> {
+    keep_revision(conn, id, None, None, at, Some(reason)).await?;
+    conn.execute(
+        "UPDATE memories SET text = ?2, summary = NULLIF(?3, ''), written_by = NULL, by_polybius = 1, revision = revision + 1
+         WHERE id = ?1",
+        (id, text, summary),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Keeps the memory `id`'s text as it is now in its history, replaced at `at` by `by` for `reason`, if it is still at
+/// `revision` (any, if none): false if it is not, or no longer exists. A text Polybius wrote is dated by when it did
+/// (as it replaced the text before), not by its memory's time, which stays its author's (see `rewrite_by_polybius`).
+async fn keep_revision(
+    conn: &turso::Connection,
+    id: Id,
+    revision: Option<i64>,
+    by: Option<Id>,
+    at: i64,
+    reason: Option<&str>,
+) -> turso::Result<bool> {
+    let kept = conn
+        .execute(
+            "INSERT INTO memory_revisions (memory_id, revision, text, summary, written_by, written_at, replaced_by,
+                 replaced_at, reason, by_polybius)
+             SELECT id, revision, text, summary, written_by,
+                 CASE WHEN by_polybius = 1
+                     THEN COALESCE((SELECT MAX(r.replaced_at) FROM memory_revisions r WHERE r.memory_id = memories.id),
+                                   updated_at)
+                     ELSE updated_at END,
+                 ?3, ?4, ?5, by_polybius
+             FROM memories WHERE id = ?1 AND (?2 IS NULL OR revision = ?2)",
+            (id, revision, by, at, reason),
+        )
+        .await?;
+    Ok(kept > 0)
 }
 
 /// Pins a fact, or no longer.
@@ -434,6 +485,7 @@ pub async fn accept(db: &Db, proposal: &Memory, by: Id) -> ApiResult<Memory> {
                 proposal.summary.as_deref(),
                 proposal.written_by,
                 Some("a proposal accepted"),
+                None,
             )
             .await?;
             if proposal.pinned && !now.pinned {
@@ -599,11 +651,46 @@ pub(crate) mod tests {
             imported: false,
         };
         let first = insert(&state.db, &new).await.unwrap();
-        let second = rewrite(&state.db, &first, "We release on Thursdays.", None, Some(agent), None).await.unwrap();
+        let seen = Some(first.revision);
+        let second = rewrite(&state.db, &first, "We release on Thursdays.", None, Some(agent), None, seen).await.unwrap();
         assert_eq!((second.id, second.revision, second.text.as_str()), (first.id, 2, "We release on Thursdays."));
         let past = history(&state.db, first.id).await.unwrap();
         assert_eq!(past.len(), 1);
         assert_eq!((past[0].revision, past[0].text.as_str()), (1, "We release on Fridays."));
+        // A correction made on what it was before (another rewrite came between) is a conflict, and nothing changes.
+        let stale = rewrite(&state.db, &first, "We release on Tuesdays.", None, Some(agent), None, seen).await;
+        assert!(matches!(stale, Err(ApiError::Conflict(_))), "{stale:?}");
+        assert_eq!(by_id(&state.db, first.id).await.unwrap().unwrap(), second);
+        assert_eq!(history(&state.db, first.id).await.unwrap(), past);
+        // Polybius rewrites it (its links follow a renamed channel): a correction made on the text before is a
+        // conflict, but a replacement (remembered again under its key) replaces it, made on whatever was read.
+        {
+            let conn = state.db.conn().await;
+            rewrite_by_polybius(&conn, first.id, "We release on Thursdays, see #beta.", "", now(), "Links.").await.unwrap();
+        }
+        let seen = Some(second.revision);
+        let stale = rewrite(&state.db, &second, "We release on Wednesdays.", None, Some(agent), None, seen).await;
+        assert!(matches!(stale, Err(ApiError::Conflict(_))), "{stale:?}");
+        let replaced = rewrite(&state.db, &second, "We release on Wednesdays.", None, Some(agent), None, None).await.unwrap();
+        let now_kept = (replaced.revision, replaced.text.as_str(), replaced.written_by);
+        assert_eq!(now_kept, (4, "We release on Wednesdays.", Some(agent)));
+        let past = history(&state.db, first.id).await.unwrap();
+        let kept: Vec<(u32, &str, bool)> = past.iter().map(|r| (r.revision, r.text.as_str(), r.by_polybius)).collect();
+        assert_eq!(
+            kept,
+            [
+                (3, "We release on Thursdays, see #beta.", true),
+                (2, "We release on Thursdays.", false),
+                (1, "We release on Fridays.", false)
+            ]
+        );
+        // So is a proposal accepted while Polybius rewrites the one it replaces: made on what was read before.
+        {
+            let conn = state.db.conn().await;
+            rewrite_by_polybius(&conn, first.id, "We release on Wednesdays, see #beta.", "", now(), "Links.").await.unwrap();
+        }
+        let raced = rewrite(&state.db, &replaced, "We release on Wednesdays.", None, None, Some("a proposal accepted"), None);
+        assert_eq!(raced.await.unwrap().revision, 6);
         // A proposal under the same key replaces it once accepted, and is gone itself.
         let proposal = insert(
             &state.db,
@@ -617,9 +704,9 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let accepted = accept(&state.db, &proposal, users[0].id).await.unwrap();
-        assert_eq!((accepted.id, accepted.revision, accepted.text.as_str()), (first.id, 3, "We release on Mondays."));
+        assert_eq!((accepted.id, accepted.revision, accepted.text.as_str()), (first.id, 7, "We release on Mondays."));
         assert!(by_id(&state.db, proposal.id).await.unwrap().is_none());
-        assert_eq!(history(&state.db, first.id).await.unwrap().len(), 2);
+        assert_eq!(history(&state.db, first.id).await.unwrap().len(), 6);
         // Episodes only ever add up.
         let episode = New { kind: MemoryKind::Episode, key: None, text: "Bo shipped the build.".into(), ..new.clone() };
         let one = insert(&state.db, &episode).await.unwrap();

@@ -57,7 +57,8 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name
             }
         }
         let forced = match (&was, &now) {
-            (Some(was), Some(now)) if !tag => !state.git.is_ancestor(path, was, now).await,
+            // (Not said to be forced when git cannot tell.)
+            (Some(was), Some(now)) if !tag => state.git.is_ancestor(path, was, now).await.is_ok_and(|ancestor| !ancestor),
             _ => false,
         };
         refs.push(RefUpdate { name: short.to_owned(), tag, before: was, after: now, forced, commits, total });

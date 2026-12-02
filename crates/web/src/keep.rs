@@ -4,9 +4,15 @@
 //! it is newer, or when the server was told this one (it was then sent, or changed, on another device). The bytes of a
 //! file still uploading, and the pieces of a voice message being recorded, wait in IndexedDB (`public/ui/keep.js`):
 //! after a reload the upload starts again, and the recording becomes a voice message in its place's draft, with the
-//! words and files it was being sent with, if it was.
+//! words and files it was being sent with, if it was. A note's text not saved yet is kept the same way, with the
+//! version it was written on (`UnsavedNote`), until a save takes it: what a session ending (or a reload) cut off comes
+//! back when the note opens again.
+//!
+//! Everything is kept under its owner (`owner`): the person signed in and the workspace shown, since the browser's
+//! storage is the server's, shared by its workspaces, while a channel's id is only its workspace's. What was kept before
+//! the workspace was in the keys is taken in once (`take_in_old`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
@@ -18,24 +24,120 @@ use crate::store::{Draft, DraftKey};
 const DRAFT_PREFIX: &str = "polybius-draft-";
 const RECORDING_PREFIX: &str = "polybius-recording-";
 const SENDING_PREFIX: &str = "polybius-sending-";
+const NOTE_PREFIX: &str = "polybius-note-";
 /// How long a recording's note may go unchanged before it counts as left behind (its page closed without saying so,
 /// a phone ending an app in the background). A recording goes on writing it every second.
 const STALE_MS: f64 = 5_000.0;
 
+/// Where this device notes, once, the workspace it showed last when what it kept had no workspace in its keys yet: the
+/// one those keys are taken into (`take_in_old`).
+const OLD_OWNER: &str = "polybius-keep-old-workspace";
+/// The kinds of things kept in the browser's storage, each under its prefix, then its owner.
+const PREFIXES: [&str; 4] = [DRAFT_PREFIX, RECORDING_PREFIX, SENDING_PREFIX, NOTE_PREFIX];
+
 thread_local! {
-    /// Whose drafts these are: the person signed in (none yet: 0).
-    static ME: Cell<Id> = const { Cell::new(0) };
+    /// Whose drafts these are: the person signed in and the workspace shown (`owner_of`; none yet: empty).
+    static OWNER: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What IndexedDB is still to move from the keys of before the workspace was in them (`take_in_old`): each prefix,
+    /// and the one it becomes. Asked before anything else is asked there once the helper loaded (`ready`).
+    static MOVES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// The places where this page records now.
     static RECORDING_HERE: RefCell<Vec<DraftKey>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The person signed in, whose drafts are kept.
-pub fn set_me(id: Id) {
-    ME.with(|me| me.set(id));
+/// The owner of what is kept for `person` in the workspace `workspace` (its id, which never changes): `5@2`.
+fn owner_of(person: Id, workspace: Id) -> String {
+    format!("{person}@{workspace}")
 }
 
-fn me() -> Id {
-    ME.with(Cell::get)
+/// The person signed in and the workspace shown, whose drafts are kept.
+pub fn set_owner(person: Id, workspace: Id) {
+    OWNER.with(|owner| *owner.borrow_mut() = owner_of(person, workspace));
+}
+
+/// Whose things are kept now (the person signed in, in the workspace shown), if anyone's: what a call that ends later
+/// compares, so that it never acts for someone else, or in another workspace.
+pub fn owner() -> Option<String> {
+    Some(me()).filter(|owner| !owner.is_empty())
+}
+
+fn me() -> String {
+    OWNER.with(|owner| owner.borrow().clone())
+}
+
+/// Whether no one is signed in yet.
+fn nobody() -> bool {
+    OWNER.with(|owner| owner.borrow().is_empty())
+}
+
+/// The key, in the browser's storage, that something kept before the workspace was in the keys (`key`) takes now, if
+/// it is `person`'s: the same, with the workspace after the person (`polybius-draft-5-4-0` → `polybius-draft-5@2-4-0`).
+fn renewed_key(key: &str, person: Id, owner: &str) -> Option<String> {
+    PREFIXES.iter().find_map(|prefix| {
+        let rest = key.strip_prefix(prefix)?.strip_prefix(&person.to_string())?.strip_prefix('-')?;
+        Some(format!("{prefix}{owner}-{rest}"))
+    })
+}
+
+/// Whether a key, in the browser's storage, is one kept before the workspace was in the keys (anyone's).
+fn old_key(key: &str) -> bool {
+    PREFIXES.iter().any(|prefix| {
+        key.strip_prefix(prefix)
+            .and_then(|rest| rest.split_once('-'))
+            .is_some_and(|(person, _)| !person.is_empty() && person.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn storage_keys() -> Vec<String> {
+    let Some(storage) = storage() else { return Vec::new() };
+    (0..storage.length().unwrap_or(0)).filter_map(|index| storage.key(index).ok().flatten()).collect()
+}
+
+/// As the page starts, before any workspace shows: if this device keeps things from before the workspace was in their
+/// keys, it notes once which workspace it showed last (`remembered`, its slug; none: empty), the one they were most
+/// likely written in, and so the one they are taken into.
+pub fn note_old_owner(remembered: Option<&str>) {
+    let Some(storage) = storage() else { return };
+    if storage.get_item(OLD_OWNER).ok().flatten().is_none() && storage_keys().iter().any(|key| old_key(key)) {
+        let _ = storage.set_item(OLD_OWNER, remembered.unwrap_or_default());
+    }
+}
+
+/// Whether the things kept before the workspace was in their keys go to the workspace `slug` (one of `slugs`, the
+/// person's): the one the device showed last then (`noted`), or any, when that one is not the person's (or none was
+/// noted), or the person is in only one.
+fn takes_old(noted: &str, slug: &str, slugs: &[&str]) -> bool {
+    noted == slug || slugs.len() <= 1 || !slugs.contains(&noted)
+}
+
+/// Takes in, once, what this device kept for `person` before the workspace was in the keys, as the workspace `slug`
+/// shows (one of the person's `slugs`), if it is theirs (`takes_old`): it is kept under the owner now, as if written
+/// here. Nothing kept is lost: what goes to no workspace now waits for the one it goes to.
+pub fn take_in_old(person: Id, slug: &str, slugs: &[&str]) {
+    let Some(storage) = storage() else { return };
+    let Some(noted) = storage.get_item(OLD_OWNER).ok().flatten() else { return };
+    if nobody() || !takes_old(&noted, slug, slugs) {
+        return;
+    }
+    let owner = me();
+    for key in storage_keys() {
+        if let Some(renewed) = renewed_key(&key, person, &owner)
+            && let Ok(Some(value)) = storage.get_item(&key)
+            && storage.set_item(&renewed, &value).is_ok()
+        {
+            let _ = storage.remove_item(&key);
+        }
+    }
+    // (The bytes of files uploading and the pieces of recordings, in IndexedDB: before anything else is asked there.)
+    MOVES.with(|moves| {
+        moves.borrow_mut().extend(["up", "rec"].map(|kind| (format!("{person}:{kind}:"), format!("{owner}:{kind}:"))));
+    });
+    if helper().is_some() {
+        ask_moves();
+    }
+    if !storage_keys().iter().any(|key| old_key(key)) {
+        let _ = storage.remove_item(OLD_OWNER);
+    }
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -123,23 +225,56 @@ fn next_backup(before: Option<Backup>, draft: &Draft, at: f64) -> Backup {
     Backup { draft: draft.clone(), at, told }
 }
 
+/// The key of `owner`'s draft of a place, in the browser's storage.
+fn draft_item_of(owner: &str, key: DraftKey) -> String {
+    format!("{DRAFT_PREFIX}{owner}-{}", place_name(key))
+}
+
 fn draft_item(key: DraftKey) -> String {
-    format!("{DRAFT_PREFIX}{}-{}", me(), place_name(key))
+    draft_item_of(&me(), key)
+}
+
+fn read_of(owner: &str, key: DraftKey) -> Option<Backup> {
+    storage()?.get_item(&draft_item_of(owner, key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
 }
 
 fn read(key: DraftKey) -> Option<Backup> {
-    storage()?.get_item(&draft_item(key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+    read_of(&me(), key)
+}
+
+fn write_of(owner: &str, key: DraftKey, backup: &Backup) {
+    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(backup)) {
+        let _ = storage.set_item(&draft_item_of(owner, key), &text);
+    }
 }
 
 fn write(key: DraftKey, backup: &Backup) {
-    if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(backup)) {
-        let _ = storage.set_item(&draft_item(key), &text);
+    write_of(&me(), key, backup);
+}
+
+/// What could not be sent (`sent`), put back before what was written in its place since (`later`): its words, then a
+/// line and theirs; its files, then theirs.
+pub fn put_before(sent: Draft, later: Draft) -> Draft {
+    let text = if later.text.is_empty() { sent.text } else { format!("{}\n{}", sent.text, later.text) };
+    let mut files = sent.files;
+    files.extend(later.files);
+    Draft { text, files }
+}
+
+/// Keeps what `owner` could not send in a place (`sent`) for them on this device, when whoever is signed in now is
+/// someone else, or the same person in another workspace: before their draft of the place as this device keeps it,
+/// and not told to the server, so it comes back into that draft when Polybius next opens for them there.
+pub fn keep_for(owner: &str, key: DraftKey, sent: &Draft) {
+    if owner.is_empty() || sent.is_empty() {
+        return;
     }
+    let later = read_of(owner, key).map(|backup| backup.draft).unwrap_or_default();
+    write_of(owner, key, &Backup { draft: put_before(sent.clone(), later), at: now(), told: false });
 }
 
 /// Keeps a place's draft as it is now (an empty one is forgotten).
 pub fn save(key: DraftKey, draft: &Draft) {
-    if me() == 0 {
+    if nobody() {
         return;
     }
     if draft.is_empty() {
@@ -151,7 +286,7 @@ pub fn save(key: DraftKey, draft: &Draft) {
 
 /// Keeps the server's copy of a place's draft, taken in: the server knows it.
 pub fn save_told(key: DraftKey, draft: &Draft) {
-    if me() == 0 {
+    if nobody() {
         return;
     }
     if draft.is_empty() {
@@ -180,7 +315,7 @@ pub fn told(key: DraftKey, body: &str, ids: &[Id]) {
 
 /// Every place's draft this device keeps for the person signed in.
 pub fn backups() -> Vec<(DraftKey, Backup)> {
-    if me() == 0 {
+    if nobody() {
         return Vec::new();
     }
     stored_under(&format!("{DRAFT_PREFIX}{}-", me()))
@@ -195,7 +330,7 @@ fn sending_item(id: &str) -> String {
 
 /// Keeps a message on its way (`sending.rs`) until the server has it: it left its place's draft as it went.
 pub fn keep_sending(id: &str, key: DraftKey, draft: &Draft) {
-    if me() == 0 {
+    if nobody() {
         return;
     }
     if let (Some(storage), Ok(text)) = (storage(), serde_json::to_string(&(key, draft))) {
@@ -213,7 +348,7 @@ pub fn forget_sending(id: &str) {
 /// The messages that were on their way when the page went (once, at the start), each forgotten here: they go back to
 /// their drafts.
 pub fn left_sending() -> Vec<(DraftKey, Draft)> {
-    if me() == 0 {
+    if nobody() {
         return Vec::new();
     }
     let mut found = Vec::new();
@@ -226,16 +361,86 @@ pub fn left_sending() -> Vec<(DraftKey, Draft)> {
     found
 }
 
+/// A note's text not saved yet, and the version of the note it was written on (none for a note not loaded yet).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsavedNote {
+    pub base: Option<String>,
+    pub text: String,
+}
+
+/// What becomes of a note's kept text when the note opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoteComesBack {
+    /// Nothing kept, or the note says the same now: nothing to do (and what was kept is forgotten).
+    Nothing,
+    /// Written on the version there now: it is shown and saved.
+    Resume(String),
+    /// The note changed since: it is shown, and waits for the person's choice, as when someone else saves meanwhile.
+    Conflict(String),
+}
+
+/// What becomes of a note's kept text (`kept`) when the note opens at `version`, saying `text`.
+pub fn coming_back(kept: Option<UnsavedNote>, version: &str, text: &str) -> NoteComesBack {
+    match kept {
+        Some(kept) if kept.text != text => {
+            if kept.base.as_deref() == Some(version) {
+                NoteComesBack::Resume(kept.text)
+            } else {
+                NoteComesBack::Conflict(kept.text)
+            }
+        }
+        _ => NoteComesBack::Nothing,
+    }
+}
+
+fn note_item(url: &str) -> String {
+    format!("{NOTE_PREFIX}{}-{url}", me())
+}
+
+/// Keeps a note's text not saved yet (`url` is the note's address), written on version `base`.
+pub fn keep_note(url: &str, base: Option<String>, text: &str) {
+    if nobody() {
+        return;
+    }
+    let note = UnsavedNote { base, text: text.to_owned() };
+    if let (Some(storage), Ok(json)) = (storage(), serde_json::to_string(&note)) {
+        let _ = storage.set_item(&note_item(url), &json);
+    }
+}
+
+/// The text kept for a note, not saved yet, if any.
+pub fn unsaved_note(url: &str) -> Option<UnsavedNote> {
+    if nobody() {
+        return None;
+    }
+    storage()?.get_item(&note_item(url)).ok().flatten().and_then(|json| serde_json::from_str(&json).ok())
+}
+
+/// Forgets a note's kept text: it was saved, or dropped.
+pub fn forget_note(url: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(&note_item(url));
+    }
+}
+
 // ---- IndexedDB, through `public/ui/keep.js` ----------------------------------------------------------------------
 
 fn helper() -> Option<JsValue> {
     web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("polybiusKeep")).ok()).filter(JsValue::is_object)
 }
 
-/// Waits for the helper to load (it loads beside the app), five seconds at most.
+/// Asks the helper the moves still to make (`MOVES`), in order: what is asked after them runs after them.
+fn ask_moves() {
+    for (from, to) in MOVES.with(|moves| std::mem::take(&mut *moves.borrow_mut())) {
+        let _ = ask("move", &[JsValue::from_str(&from), JsValue::from_str(&to)]);
+    }
+}
+
+/// Waits for the helper to load (it loads beside the app), five seconds at most; the moves still to make go first.
 async fn ready() -> bool {
     for _ in 0..100 {
         if helper().is_some() {
+            ask_moves();
             return true;
         }
         gloo_timers::future::TimeoutFuture::new(50).await;
@@ -258,13 +463,23 @@ async fn answer(promise: Option<js_sys::Promise>) -> JsValue {
     }
 }
 
+fn upload_item_of(owner: &str, key: &str) -> String {
+    format!("{owner}:up:{key}")
+}
+
 fn upload_item(key: &str) -> String {
-    format!("{}:up:{key}", me())
+    upload_item_of(&me(), key)
 }
 
 /// Keeps the bytes of a file being uploaded until it is in.
 pub fn keep_upload(key: &str, blob: &web_sys::Blob) {
     let _ = ask("put", &[JsValue::from_str(&upload_item(key)), blob.into()]);
+}
+
+/// Keeps the bytes of a file for `owner` (not the one signed in now), to upload when Polybius next opens for them, as
+/// their draft says (`keep_for`).
+pub fn keep_upload_for(owner: &str, key: &str, blob: &web_sys::Blob) {
+    let _ = ask("put", &[JsValue::from_str(&upload_item_of(owner, key)), blob.into()]);
 }
 
 /// The bytes kept of a file that was uploading, if any.
@@ -303,16 +518,28 @@ struct RecordingNote {
     with: Option<Draft>,
 }
 
+fn recording_item_of(owner: &str, key: DraftKey) -> String {
+    format!("{RECORDING_PREFIX}{owner}-{}", place_name(key))
+}
+
 fn recording_item(key: DraftKey) -> String {
-    format!("{RECORDING_PREFIX}{}-{}", me(), place_name(key))
+    recording_item_of(&me(), key)
+}
+
+fn pieces_prefix_of(owner: &str, key: DraftKey, id: u64) -> String {
+    format!("{owner}:rec:{}:{id}:", place_name(key))
 }
 
 fn pieces_prefix(key: DraftKey, id: u64) -> String {
-    format!("{}:rec:{}:{id}:", me(), place_name(key))
+    pieces_prefix_of(&me(), key, id)
+}
+
+fn read_note_of(owner: &str, key: DraftKey) -> Option<RecordingNote> {
+    storage()?.get_item(&recording_item_of(owner, key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
 }
 
 fn read_note(key: DraftKey) -> Option<RecordingNote> {
-    storage()?.get_item(&recording_item(key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+    read_note_of(&me(), key)
 }
 
 fn write_note(key: DraftKey, note: &RecordingNote) {
@@ -323,7 +550,7 @@ fn write_note(key: DraftKey, note: &RecordingNote) {
 
 /// Keeps the next piece of a recording under way (`seq`: its number), with its type and its length so far.
 pub fn keep_piece(key: DraftKey, id: u64, seq: u32, mime: &str, ms: i64, piece: &web_sys::Blob) {
-    if me() == 0 {
+    if nobody() {
         return;
     }
     let _ = ask("put", &[JsValue::from_str(&format!("{}{seq:06}", pieces_prefix(key, id))), piece.into()]);
@@ -344,7 +571,7 @@ fn recording_here(key: DraftKey) {
 /// A recording is being sent with words or files (`draft`, which left its place's draft as it went): they are kept
 /// with its pieces, so a reload before it is sent brings them back with it, into the draft.
 pub fn send_with_recording(key: DraftKey, id: u64, draft: &Draft) {
-    if me() == 0 || draft.is_empty() {
+    if nobody() || draft.is_empty() {
         return;
     }
     let mut note = read_note(key).filter(|n| n.id == id).unwrap_or(RecordingNote {
@@ -362,11 +589,17 @@ pub fn send_with_recording(key: DraftKey, id: u64, draft: &Draft) {
 
 /// Forgets a recording's pieces: it was sent, kept in its draft, or thrown away.
 pub fn forget_recording(key: DraftKey, id: u64) {
-    let _ = ask("clean", &[JsValue::from_str(&pieces_prefix(key, id)), js_sys::Array::new().into()]);
-    if read_note(key).is_some_and(|n| n.id == id)
+    forget_recording_of(&me(), key, id);
+}
+
+/// Forgets the pieces of `owner`'s recording (the one signed in as it was recorded): it was sent, or kept in their
+/// draft.
+pub fn forget_recording_of(owner: &str, key: DraftKey, id: u64) {
+    let _ = ask("clean", &[JsValue::from_str(&pieces_prefix_of(owner, key, id)), js_sys::Array::new().into()]);
+    if read_note_of(owner, key).is_some_and(|n| n.id == id)
         && let Some(storage) = storage()
     {
-        let _ = storage.remove_item(&recording_item(key));
+        let _ = storage.remove_item(&recording_item_of(owner, key));
     }
     RECORDING_HERE.with(|here| here.borrow_mut().retain(|k| *k != key));
 }
@@ -398,7 +631,7 @@ pub struct LeftRecording {
 
 /// The recordings left behind (once, at the start): those this page does not record, whose page went.
 pub async fn left_recordings() -> Vec<LeftRecording> {
-    if me() == 0 || !ready().await {
+    if nobody() || !ready().await {
         return Vec::new();
     }
     let mut found = Vec::new();
@@ -492,6 +725,55 @@ mod tests {
         assert!(!next_backup(None, &other, 2.0).told);
     }
 
+    /// What is kept is its owner's: the person and the workspace, since a channel's id is only its workspace's. What was
+    /// kept before the workspace was in the keys takes it once, in the workspace the device showed last.
+    #[test]
+    fn what_is_kept_is_the_persons_in_one_workspace() {
+        let owner = owner_of(5, 2);
+        assert_eq!(owner, "5@2");
+        assert_eq!(renewed_key("polybius-draft-5-4-0", 5, &owner).as_deref(), Some("polybius-draft-5@2-4-0"));
+        assert_eq!(renewed_key("polybius-recording-5-4-12", 5, &owner).as_deref(), Some("polybius-recording-5@2-4-12"));
+        assert_eq!(renewed_key("polybius-sending-5-abc", 5, &owner).as_deref(), Some("polybius-sending-5@2-abc"));
+        assert_eq!(
+            renewed_key("polybius-note-5-/api/channels/4/note?path=a.md", 5, &owner).as_deref(),
+            Some("polybius-note-5@2-/api/channels/4/note?path=a.md")
+        );
+        // Another person's, one taken in already, or something else: left as it is.
+        for key in ["polybius-draft-55-4-0", "polybius-draft-6-4-0", "polybius-draft-5@2-4-0", "polybius-workspace"] {
+            assert_eq!(renewed_key(key, 5, &owner), None, "{key}");
+        }
+        assert!(old_key("polybius-draft-5-4-0") && old_key("polybius-note-12-/api/channels/4/note?path=a.md"));
+        for key in ["polybius-draft-5@2-4-0", "polybius-workspace", "polybius-keep-old-workspace"] {
+            assert!(!old_key(key), "{key}");
+        }
+        // Taken into the workspace shown last, else into any, when that one is not the person's or they have one only.
+        assert!(takes_old("atlas", "atlas", &["atlas", "beta"]));
+        assert!(!takes_old("atlas", "beta", &["atlas", "beta"]));
+        assert!(takes_old("gone", "beta", &["atlas", "beta"]));
+        assert!(takes_old("", "beta", &["atlas", "beta"]));
+        assert!(takes_old("atlas", "beta", &["beta"]));
+    }
+
+    /// What one could not send goes back before what was written in its place since, and under its owner's keys,
+    /// never another's (another person's, or the same person's in another workspace).
+    #[test]
+    fn what_could_not_be_sent_goes_back_to_its_owner() {
+        let sent = Draft { text: "See \u{FFFC}".into(), files: vec![file(3)] };
+        assert_eq!(put_before(sent.clone(), Draft::default()), sent);
+        let later = Draft { text: "Also \u{FFFC}".into(), files: vec![file(4)] };
+        assert_eq!(
+            put_before(sent, later),
+            Draft { text: "See \u{FFFC}\nAlso \u{FFFC}".into(), files: vec![file(3), file(4)] }
+        );
+        let (ada_here, ada_there, bo_here) = (owner_of(5, 2), owner_of(5, 3), owner_of(6, 2));
+        assert_eq!(draft_item_of(&ada_here, (4, None)), "polybius-draft-5@2-4-0");
+        assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&ada_there, (4, None)));
+        assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&bo_here, (4, None)));
+        assert_eq!(upload_item_of(&ada_here, "u1"), "5@2:up:u1");
+        assert_eq!(recording_item_of(&ada_here, (4, Some(12))), "polybius-recording-5@2-4-12");
+        assert_eq!(pieces_prefix_of(&ada_here, (4, None), 9), "5@2:rec:4-0:9:");
+    }
+
     #[test]
     fn places_are_named_and_read_back() {
         assert_eq!(place_name((4, None)), "4-0");
@@ -520,5 +802,22 @@ mod tests {
         let note = RecordingNote { with: Some(with.clone()), ..old };
         let read: RecordingNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
         assert_eq!(read.with, Some(with));
+    }
+
+    #[test]
+    fn a_notes_unsaved_text_comes_back_on_the_version_it_was_written_on() {
+        let kept = |base: Option<&str>, text: &str| Some(UnsavedNote { base: base.map(str::to_owned), text: text.into() });
+        // Nothing kept, or saved after all: nothing comes back.
+        assert_eq!(coming_back(None, "v1", "# A"), NoteComesBack::Nothing);
+        assert_eq!(coming_back(kept(Some("v1"), "# A\nmore"), "v2", "# A\nmore"), NoteComesBack::Nothing);
+        // Written on the version there now: saved again.
+        assert_eq!(coming_back(kept(Some("v1"), "# A\nmore"), "v1", "# A"), NoteComesBack::Resume("# A\nmore".into()));
+        // The note changed since (or the base was never known): the person chooses.
+        assert_eq!(coming_back(kept(Some("v1"), "# A\nmore"), "v2", "# B"), NoteComesBack::Conflict("# A\nmore".into()));
+        assert_eq!(coming_back(kept(None, "# A\nmore"), "v1", "# A"), NoteComesBack::Conflict("# A\nmore".into()));
+        // It is kept as it was written.
+        let note = UnsavedNote { base: Some("v1".into()), text: "é\n".into() };
+        let read: UnsavedNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(read, note);
     }
 }
