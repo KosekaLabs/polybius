@@ -18,6 +18,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::{
     api,
     i18n::{plural, tr, trf},
+    keep,
     markdown::{self, NoteContext},
     menu::Choice,
     store::{CodeView, Store},
@@ -1236,6 +1237,9 @@ struct Saving {
     /// title as its name once one is done editing it: `follow_title`).
     text: RefCell<String>,
     edited: Cell<bool>,
+    /// Whether what is not saved yet is kept on this device until a save takes it (`keep::keep_note`): for a note or
+    /// a page, so that what a session ending or a reload cut off comes back when it opens again.
+    keep: bool,
 }
 
 impl Saving {
@@ -1296,7 +1300,15 @@ fn save_soon(store: Store, url: String, saving: Rc<Saving>, after: Rc<dyn Fn()>)
                     if unsaved.as_deref() == Some(content.as_str()) {
                         *unsaved = None;
                     }
+                    if saving.keep {
+                        match unsaved.as_deref() {
+                            Some(more) => keep::keep_note(&url, Some(note.version), more),
+                            None => keep::forget_note(&url),
+                        }
+                    }
                 }
+                // Refused for a session that has ended since, and was signed into again: it goes again.
+                Err(e) if e.status == 401 && !e.ends_session() => {}
                 Err(e) => {
                     if e.status == 409 {
                         saving.blocked.set(true);
@@ -1335,7 +1347,7 @@ impl TextFile {
         let loaded = create_signal(false);
         let dirty = create_signal(false);
         let conflict = create_signal(false);
-        let saving: Rc<Saving> = Rc::default();
+        let saving = Rc::new(Saving { keep: true, ..Saving::default() });
         let timer: Rc<RefCell<Option<Timeout>>> = Rc::default();
         let url = format!("/api/channels/{channel_id}/note?path={}", markdown::encode(path));
 
@@ -1353,9 +1365,9 @@ impl TextFile {
             })
         };
         let load: Rc<dyn Fn()> = {
-            let (url, saving) = (url.clone(), Rc::clone(&saving));
+            let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
             Rc::new(move || {
-                let (url, saving) = (url.clone(), Rc::clone(&saving));
+                let (url, saving, after) = (url.clone(), Rc::clone(&saving), Rc::clone(&after));
                 let saves_before = saving.started.get();
                 spawn_local(async move {
                     match api::get::<NoteContent>(&url).await {
@@ -1372,10 +1384,31 @@ impl TextFile {
                             }
                             saving.set_version(note.version.clone());
                             saving.blocked.set(false);
-                            saving.text.replace(note.content.clone());
-                            content.set(note.content);
-                            if !loaded.get_untracked() {
-                                loaded.set(true);
+                            if loaded.get_untracked() {
+                                saving.text.replace(note.content.clone());
+                                content.set(note.content);
+                                return;
+                            }
+                            // Opened: what this device kept of it, not saved yet, comes back.
+                            let kept = keep::unsaved_note(&url);
+                            let (text, conflicted) = match keep::coming_back(kept, &note.version, &note.content) {
+                                keep::NoteComesBack::Nothing => {
+                                    keep::forget_note(&url);
+                                    (note.content, None)
+                                }
+                                keep::NoteComesBack::Resume(text) => (text, Some(false)),
+                                keep::NoteComesBack::Conflict(text) => (text, Some(true)),
+                            };
+                            saving.text.replace(text.clone());
+                            content.set(text.clone());
+                            loaded.set(true);
+                            if let Some(conflicted) = conflicted {
+                                *saving.unsaved.borrow_mut() = Some(text);
+                                saving.blocked.set(conflicted);
+                                dirty.set(true);
+                                store.note_dirty.set(true);
+                                conflict.set(conflicted);
+                                save_soon(store, url, saving, after);
                             }
                         }
                         Err(e) => store.fail(e),
@@ -1424,6 +1457,7 @@ impl TextFile {
         let text = area.value();
         self.saving.text.replace(text.clone());
         self.saving.edited.set(true);
+        keep::keep_note(&self.url, self.saving.version(), &text);
         *self.saving.unsaved.borrow_mut() = Some(text);
         self.dirty.set(true);
         store.note_dirty.set(true);
@@ -1472,6 +1506,7 @@ impl TextFile {
     /// "Take theirs": our unsaved text is dropped and theirs loads.
     fn take_theirs(&self, store: Store) {
         *self.saving.unsaved.borrow_mut() = None;
+        keep::forget_note(&self.url);
         self.saving.blocked.set(false);
         self.conflict.set(false);
         self.dirty.set(false);

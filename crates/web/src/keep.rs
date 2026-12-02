@@ -4,7 +4,9 @@
 //! it is newer, or when the server was told this one (it was then sent, or changed, on another device). The bytes of a
 //! file still uploading, and the pieces of a voice message being recorded, wait in IndexedDB (`public/ui/keep.js`):
 //! after a reload the upload starts again, and the recording becomes a voice message in its place's draft, with the
-//! words and files it was being sent with, if it was.
+//! words and files it was being sent with, if it was. A note's text not saved yet is kept the same way, with the
+//! version it was written on (`UnsavedNote`), until a save takes it: what a session ending (or a reload) cut off comes
+//! back when the note opens again.
 
 use std::cell::{Cell, RefCell};
 
@@ -18,6 +20,7 @@ use crate::store::{Draft, DraftKey};
 const DRAFT_PREFIX: &str = "polybius-draft-";
 const RECORDING_PREFIX: &str = "polybius-recording-";
 const SENDING_PREFIX: &str = "polybius-sending-";
+const NOTE_PREFIX: &str = "polybius-note-";
 /// How long a recording's note may go unchanged before it counts as left behind (its page closed without saying so,
 /// a phone ending an app in the background). A recording goes on writing it every second.
 const STALE_MS: f64 = 5_000.0;
@@ -224,6 +227,68 @@ pub fn left_sending() -> Vec<(DraftKey, Draft)> {
         }
     }
     found
+}
+
+/// A note's text not saved yet, and the version of the note it was written on (none for a note not loaded yet).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsavedNote {
+    pub base: Option<String>,
+    pub text: String,
+}
+
+/// What becomes of a note's kept text when the note opens.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoteComesBack {
+    /// Nothing kept, or the note says the same now: nothing to do (and what was kept is forgotten).
+    Nothing,
+    /// Written on the version there now: it is shown and saved.
+    Resume(String),
+    /// The note changed since: it is shown, and waits for the person's choice, as when someone else saves meanwhile.
+    Conflict(String),
+}
+
+/// What becomes of a note's kept text (`kept`) when the note opens at `version`, saying `text`.
+pub fn coming_back(kept: Option<UnsavedNote>, version: &str, text: &str) -> NoteComesBack {
+    match kept {
+        Some(kept) if kept.text != text => {
+            if kept.base.as_deref() == Some(version) {
+                NoteComesBack::Resume(kept.text)
+            } else {
+                NoteComesBack::Conflict(kept.text)
+            }
+        }
+        _ => NoteComesBack::Nothing,
+    }
+}
+
+fn note_item(url: &str) -> String {
+    format!("{NOTE_PREFIX}{}-{url}", me())
+}
+
+/// Keeps a note's text not saved yet (`url` is the note's address), written on version `base`.
+pub fn keep_note(url: &str, base: Option<String>, text: &str) {
+    if me() == 0 {
+        return;
+    }
+    let note = UnsavedNote { base, text: text.to_owned() };
+    if let (Some(storage), Ok(json)) = (storage(), serde_json::to_string(&note)) {
+        let _ = storage.set_item(&note_item(url), &json);
+    }
+}
+
+/// The text kept for a note, not saved yet, if any.
+pub fn unsaved_note(url: &str) -> Option<UnsavedNote> {
+    if me() == 0 {
+        return None;
+    }
+    storage()?.get_item(&note_item(url)).ok().flatten().and_then(|json| serde_json::from_str(&json).ok())
+}
+
+/// Forgets a note's kept text: it was saved, or dropped.
+pub fn forget_note(url: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(&note_item(url));
+    }
 }
 
 // ---- IndexedDB, through `public/ui/keep.js` ----------------------------------------------------------------------
@@ -520,5 +585,22 @@ mod tests {
         let note = RecordingNote { with: Some(with.clone()), ..old };
         let read: RecordingNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
         assert_eq!(read.with, Some(with));
+    }
+
+    #[test]
+    fn a_notes_unsaved_text_comes_back_on_the_version_it_was_written_on() {
+        let kept = |base: Option<&str>, text: &str| Some(UnsavedNote { base: base.map(str::to_owned), text: text.into() });
+        // Nothing kept, or saved after all: nothing comes back.
+        assert_eq!(coming_back(None, "v1", "# A"), NoteComesBack::Nothing);
+        assert_eq!(coming_back(kept(Some("v1"), "# A\nmore"), "v2", "# A\nmore"), NoteComesBack::Nothing);
+        // Written on the version there now: saved again.
+        assert_eq!(coming_back(kept(Some("v1"), "# A\nmore"), "v1", "# A"), NoteComesBack::Resume("# A\nmore".into()));
+        // The note changed since (or the base was never known): the person chooses.
+        assert_eq!(coming_back(kept(Some("v1"), "# A\nmore"), "v2", "# B"), NoteComesBack::Conflict("# A\nmore".into()));
+        assert_eq!(coming_back(kept(None, "# A\nmore"), "v1", "# A"), NoteComesBack::Conflict("# A\nmore".into()));
+        // It is kept as it was written.
+        let note = UnsavedNote { base: Some("v1".into()), text: "é\n".into() };
+        let read: UnsavedNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(read, note);
     }
 }
