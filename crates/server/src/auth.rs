@@ -13,7 +13,6 @@ use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use polybius_protocol::{Event, Id, Invite, Role, Session, SignUp, User, access::Act};
 use sha2::{Digest, Sha256};
-use std::sync::{PoisonError, RwLock};
 
 use crate::{
     AppState,
@@ -21,20 +20,20 @@ use crate::{
     error::{ApiError, ApiResult, to_completion},
 };
 
-/// The session cookie's name where the address people open shows no port, or Polybius's default one (3500).
+/// The session cookie's plain name: where the address people open shows no port, or Polybius's default one (3500).
 const SESSION_COOKIE: &str = "polybius_session";
 /// Polybius's own handle, which no one may take, the name of its own entries in the logs and of its own commits (whose
 /// address no username can make, so that no account, even one named so before, is ever credited with them: see
 /// `repos::Identity::polybius`).
 pub const OWN_HANDLE: &str = "polybius";
-/// The session cookie's name, once the address is known: `polybius_session`, with the port after it when the address
-/// people open shows one other than the default (`polybius_session_8443`). Browsers send a host's cookies to every port, so two servers on one
-/// host (a test server beside the live one) sharing one name would sign each other's people out at each sign-in. Named
-/// as the server starts and when its port changes (`address::change`: people sign in again on the new port).
-static SESSION_COOKIE_NAME: RwLock<Option<String>> = RwLock::new(None);
 
-/// The session cookie's name for the address people open (see `SESSION_COOKIE_NAME`).
-fn session_cookie_for(url: &str) -> String {
+/// The session cookie's name for the address people open (`url`): `polybius_session`, with the port after it when the
+/// address shows one other than the default (`polybius_session_8443`). Browsers send a host's cookies to every port, so
+/// two servers on one host (a test server beside the live one) sharing one name would sign each other's people out at
+/// each sign-in. The plain name stays the one of an address with no port (or the default one), so the sessions opened
+/// before names followed the port live on. Each installation keeps its own (`Installation::session_cookie`), named as
+/// it opens and when its port changes (`address::change`).
+pub fn session_cookie_for(url: &str) -> String {
     let default = crate::address::own_default_port();
     match crate::address::shown_port(url).filter(|port| *port != default) {
         Some(port) => format!("{SESSION_COOKIE}_{port}"),
@@ -42,15 +41,6 @@ fn session_cookie_for(url: &str) -> String {
     }
 }
 
-/// Names the session cookie after the address people open (`url`).
-pub fn name_session_cookie(url: &str) {
-    *SESSION_COOKIE_NAME.write().unwrap_or_else(PoisonError::into_inner) = Some(session_cookie_for(url));
-}
-
-/// The session cookie's name now.
-pub fn session_cookie_name() -> String {
-    SESSION_COOKIE_NAME.read().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(|| SESSION_COOKIE.to_owned())
-}
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// A session lasts thirty days from sign-in.
 const SESSION_DAYS: i64 = 30;
@@ -67,9 +57,9 @@ pub fn new_token() -> ApiResult<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-/// The hash of the session token a request carries, if any.
-pub fn session_hash(headers: &axum::http::HeaderMap) -> Option<String> {
-    CookieJar::from_headers(headers).get(&session_cookie_name()).map(|c| token_hash(c.value()))
+/// The hash of the session token a request carries, if any (in the installation `install`'s cookie).
+pub fn session_hash(install: &crate::workspaces::Installation, headers: &axum::http::HeaderMap) -> Option<String> {
+    CookieJar::from_headers(headers).get(&install.session_cookie()).map(|c| token_hash(c.value()))
 }
 
 /// Whether a session (by its token's hash) is still open (in the installation's accounts).
@@ -105,8 +95,8 @@ pub fn clean_username(raw: &str) -> ApiResult<String> {
     Ok(username)
 }
 
-fn session_cookie(token: String, secure: bool) -> Cookie<'static> {
-    Cookie::build((session_cookie_name(), token))
+fn session_cookie(name: String, token: String, secure: bool) -> Cookie<'static> {
+    Cookie::build((name, token))
         .path("/")
         .http_only(true)
         .secure(secure)
@@ -115,11 +105,13 @@ fn session_cookie(token: String, secure: bool) -> Cookie<'static> {
         .build()
 }
 
-/// Opens a session for `user_id` (in the installation's accounts) and returns the cookie that carries it.
-pub(crate) async fn open_session(accounts: &Db, user_id: Id, secure: bool) -> ApiResult<Cookie<'static>> {
+/// Opens a session for `user_id` (in the installation's accounts) and returns the cookie that carries it (named as the
+/// installation names it, marked secure when people open Polybius over HTTPS).
+pub(crate) async fn open_session(state: &AppState, user_id: Id) -> ApiResult<Cookie<'static>> {
     let token = new_token()?;
     let created = now();
-    accounts
+    state
+        .accounts
         .conn()
         .await
         .execute(
@@ -127,7 +119,7 @@ pub(crate) async fn open_session(accounts: &Db, user_id: Id, secure: bool) -> Ap
             (token_hash(&token), user_id, created, created + SESSION_DAYS * DAY_MS),
         )
         .await?;
-    Ok(session_cookie(token, secure))
+    Ok(session_cookie(state.install().session_cookie(), token, state.secure_cookies))
 }
 
 /// The columns `user_from` reads, in order (from `users`, unaliased: whether they may update is their grants, admin or
@@ -201,7 +193,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let state = AppState::from_ref(state);
         let jar = CookieJar::from_headers(&parts.headers);
-        let token = jar.get(&session_cookie_name()).ok_or(ApiError::Unauthorized)?.value().to_owned();
+        let token = jar.get(&state.install().session_cookie()).ok_or(ApiError::Unauthorized)?.value().to_owned();
         // (The session is the installation's; the person, the workspace's: someone not in it gets `404`.)
         let id = crate::accounts::session_user(&state.accounts, &token_hash(&token)).await?.ok_or(ApiError::Unauthorized)?;
         let user = user_by_id(&state.db, id).await?.ok_or_else(crate::accounts::not_in_workspace)?;
@@ -217,10 +209,11 @@ pub async fn me(State(state): State<AppState>, access: crate::access::Access) ->
 
 /// `DELETE /api/session`: signs out.
 pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResult<CookieJar> {
-    if let Some(cookie) = jar.get(&session_cookie_name()) {
+    let name = state.install().session_cookie();
+    if let Some(cookie) = jar.get(&name) {
         state.accounts.conn().await.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(cookie.value())]).await?;
     }
-    Ok(jar.remove(Cookie::build(session_cookie_name()).path("/")))
+    Ok(jar.remove(Cookie::build(name).path("/")))
 }
 
 /// `DELETE /api/sessions`: signs the person out of every device, this one too. Every session of theirs ends (each page
@@ -235,7 +228,7 @@ pub async fn sign_out_everywhere(
     conn.execute("DELETE FROM sessions WHERE user_id = ?1", [me.id]).await?;
     conn.execute("DELETE FROM push_subscriptions WHERE user_id = ?1", [me.id]).await?;
     tracing::info!("{} signed out of every device", me.username);
-    Ok(jar.remove(Cookie::build(session_cookie_name()).path("/")))
+    Ok(jar.remove(Cookie::build(state.install().session_cookie()).path("/")))
 }
 
 /// `POST /api/users`: creates an account with an invite, and signs it in. It joins the invite's workspace (whichever
@@ -279,7 +272,7 @@ pub async fn sign_up(
             crate::db::set_setting(&state.accounts, &crate::profile::language_key(user.id), Some(&language)).await?;
         }
         crate::signing::signed_up(&state, &user, &form).await;
-        let cookie = open_session(&state.accounts, user.id, state.secure_cookies).await?;
+        let cookie = open_session(&state, user.id).await?;
         state.live.send_all(Event::UserJoined(user.clone()));
         crate::agents::open_direct_with(&state, user.id).await;
         // (The agent is told at their first connection, to welcome them.)
@@ -522,9 +515,9 @@ mod tests {
         let bo = create_account(&state, "bo", "Bo", None, &token_hash(&other.token)).await.unwrap();
         // Ada on two devices (one with notifications), Bo on one.
         let (phone, computer, bos) = (
-            open_session(&state.accounts, ada.id, false).await.unwrap(),
-            open_session(&state.accounts, ada.id, false).await.unwrap(),
-            open_session(&state.accounts, bo.id, false).await.unwrap(),
+            open_session(&state, ada.id).await.unwrap(),
+            open_session(&state, ada.id).await.unwrap(),
+            open_session(&state, bo.id).await.unwrap(),
         );
         state
             .accounts
@@ -538,7 +531,7 @@ mod tests {
             .unwrap();
         let jar = CookieJar::new().add(computer.clone());
         let jar = sign_out_everywhere(State(state.clone()), CurrentUser(ada.clone()), jar).await.unwrap();
-        assert!(jar.get(&session_cookie_name()).is_none_or(|c| c.value().is_empty()));
+        assert!(jar.get(&state.install().session_cookie()).is_none_or(|c| c.value().is_empty()));
         for (cookie, open) in [(&phone, false), (&computer, false), (&bos, true)] {
             assert_eq!(session_open(&state.accounts, &token_hash(cookie.value())).await, open);
         }

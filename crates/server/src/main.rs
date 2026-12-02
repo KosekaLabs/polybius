@@ -510,9 +510,12 @@ pub fn lock_workspace(layout: &Layout) -> Result<WorkspaceLock> {
 /// opened beside it (the workspace their first, at their first start: see `accounts`), git found. What the server
 /// and the command line share; the caller holds the workspace's lock.
 pub async fn open_workspace(layout: Layout) -> Result<AppState> {
+    address::check_configured_url()?;
     let (layout, db) = open_database(layout).await?;
     let (accounts, row) = accounts::open(&layout, &db).await?;
-    let install = workspaces::Installation::new(accounts);
+    // (The session cookie is named after the address people open, before any request: see `auth::session_cookie_for`.)
+    let url = address::url_in(&accounts).await.context("Could not read the address people open.")?;
+    let install = workspaces::Installation::new(accounts, &url);
     open_in(&install, layout, db, &row).await
 }
 
@@ -713,10 +716,14 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     call_relay::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
-    // (Before the first request: the session cookie's name follows the address people open, see `auth`.)
-    match address::url_in(&state.accounts).await {
-        Ok(url) => auth::name_session_cookie(&url),
-        Err(e) => tracing::error!("The session cookie keeps its plain name: the address could not be read ({e:?})."),
+    // (Named after the port of the address people open, see `auth::session_cookie_for`; a guessed address, behind a
+    // proxy, gives the port Polybius listens on, which another server on the host may give too.)
+    tracing::info!("Sessions are kept in the cookie {}.", install.session_cookie());
+    if address::guessed_url() {
+        tracing::info!(
+            "POLYBIUS_URL is not set: the session cookie is named after the port Polybius listens on. Behind a proxy, set \
+             it to the address people open, so that two servers on one host keep their sign-ins apart."
+        );
     }
 
     let app = workspaces::app(install.clone())

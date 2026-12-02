@@ -299,11 +299,6 @@ export class EnginePage {
 			}
 			case "Network.getCookies":
 				return {cookies: await this.context.cookies(params.urls)}
-			case "Network.setCookie": {
-				const {name, value, domain, path, expires, httpOnly, secure, sameSite} = params
-				await this.context.addCookies([{name, value, domain, path, expires, httpOnly, secure, sameSite}])
-				return {success: true}
-			}
 			case "Fetch.disable":
 				for (const [pattern, handler] of this.routes.splice(0)) await tab.unroute(pattern, handler)
 				for (const go of this.waiting?.values() || []) await go().catch(() => {})

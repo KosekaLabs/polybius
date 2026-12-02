@@ -332,7 +332,7 @@ impl Monitor {
         spawn_local(async move {
             // A refused live connection says nothing of why; the same question asked once does.
             match api::get::<MonitorFrame>("/api/monitor").await {
-                Err(e) if e.status == 401 || e.status == 403 => {
+                Err(e) if e.ends_session() || e.status == 403 => {
                     if self.status.is_alive() {
                         self.status.set(Status::Refused(e.message));
                     }
