@@ -14,11 +14,9 @@
 //! kept), and in developer mode `dev` (for those who develop Polybius) or any other branch of the source. Unless someone
 //! chooses, it follows the version the running build came from, else `v1`.
 //!
-//! Polybius installs what it follows by itself (`install_by_itself`), in either mode: in developer mode every new commit
-//! of the branch followed, from its releases every new release of the version followed (a version never breaks what
-//! follows it, and an update is tried whole before it goes in, with a rollback); following a tag holds one version.
-//! Never by itself does it go back to an older version, move to a newer version than the one followed, or try again a
-//! commit it tried already (whose update failed, say) or that a rollback left, until what is followed has another.
+//! Polybius never installs an update by itself, in either mode: it checks what it follows and shows what is new, and an
+//! update starts only when asked (see "Who updates"). Otherwise whatever reached what is followed would go live with no
+//! one having looked at it: in developer mode, an agent's work brought into the branch followed as its turn ends.
 //!
 //! A check is cheap: in developer mode `git ls-remote` of the source, every minute for a folder on the server and every
 //! 2 minutes for a remote host (see `LOCAL_EVERY`); from releases, one request for the list of releases, every hour.
@@ -32,9 +30,10 @@
 //! shows in the Updates section, never in a conversation (no message speaks for whoever started it). When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
-//! Who updates: people only from a terminal on the server (`polybius update apply`, `polybius rollback`: no button in
-//! the app, 2026-11-22); an agent an admin lets (`may_update`), only when someone with a terminal on the server
-//! asks it (`agent_tools::update`). Only an admin changes the source, and decides which agents may (see `access`).
+//! Who updates, the only way an update starts: people only from a terminal on the server (`polybius update apply`,
+//! `polybius rollback`: no button in the app, 2026-11-22); an agent an admin lets (`may_update`), only when someone
+//! with a terminal on the server asks it (`agent_tools::update`). Only an admin changes the source, and decides which
+//! agents may (see `access`).
 
 use polybius_protocol::words::words;
 use std::{
@@ -73,14 +72,13 @@ pub const DEFAULT_SOURCE: &str = "https://github.com/KosekaLabs/polybius";
 pub const DEFAULT_RELEASES: &str = "https://github.com/KosekaLabs/polybius";
 /// The version branch followed when nothing says which.
 const FIRST_VERSION: u32 = 1;
-/// How often what is followed is checked, by where it comes from. Polybius installs what it finds by itself, and in
-/// developer mode each new commit is an update, so a check must come soon after a commit for "every new commit" to hold;
-/// a check is one `git ls-remote`, which only lists the source's branches and tags. A folder on the server (or a
-/// `file://` address) is read on its disk: every minute costs nothing. A remote host is asked over the network: every
-/// 2 minutes (720 small requests a day, as often as continuous integration commonly polls a repository, and never more
-/// often), so no host is hammered and a commit is installed within minutes. Releases come from GitHub's API, which lets
-/// an address without a token ask 60 times an hour, shared with whatever else on the machine asks: every hour. A check
-/// when the Updates section opens comes at most once a minute (`FRESH`).
+/// How often what is followed is checked, by where it comes from, so that what is new shows soon after it is out (in
+/// developer mode each new commit is an update); a check is one `git ls-remote`, which only lists the source's branches
+/// and tags. A folder on the server (or a `file://` address) is read on its disk: every minute costs nothing. A remote
+/// host is asked over the network: every 2 minutes (720 small requests a day, as often as continuous integration
+/// commonly polls a repository, and never more often), so no host is hammered and a commit shows within minutes.
+/// Releases come from GitHub's API, which lets an address without a token ask 60 times an hour, shared with whatever
+/// else on the machine asks: every hour. A check when the Updates section opens comes at most once a minute (`FRESH`).
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const REMOTE_EVERY: Duration = Duration::from_secs(2 * 60);
 const RELEASES_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -104,7 +102,7 @@ const MODE: &str = "update_mode";
 const RELEASES: &str = "update_releases";
 const SOURCE: &str = "update_source";
 const FOLLOWS: &str = "update_follows";
-/// The settings of before updates were installed by themselves in every case: whether they were (`on`, set from a
+/// The settings of before, when updates could be installed by themselves: whether they were (`on`, set from a
 /// terminal), and how often the source was checked. Read no more, and dropped as the server starts (see `establish`).
 const RETIRED: [&str; 2] = ["update_automatic", "update_every"];
 
@@ -470,11 +468,6 @@ struct Checked {
     /// followed is older than the running version: then no commits are listed.
     outside_history: bool,
     going_back: bool,
-    /// In developer mode, the history of what is followed was read against the running version's commit, and goes on
-    /// from it: what is followed is newer. Not when it goes back from it, nor when the running commit cannot be placed
-    /// in it (`outside_history`: a history rewritten, another source, or a commit the build folder never fetched), so
-    /// nothing that might be older is installed by itself.
-    examined: bool,
     /// From releases: the tag of the release to install (`target` is then its commit, when the release names it, its
     /// name and when it was published), and the tag of the release running, if it is one.
     release: Option<String>,
@@ -565,8 +558,13 @@ pub async fn tell_under_way(state: &AppState) {
 /// when there is an update, the new commits. Those who may update are told when there comes to be something for them,
 /// or no longer.
 pub async fn check(state: &AppState) {
+    check_of(state, deploy::COMMIT, deploy::FOLLOWED).await;
+}
+
+/// `check`, the version running built from `running` for `followed` (what it followed, if known).
+async fn check_of(state: &AppState, running: Option<&str>, followed: Option<&str>) {
     let turn = CHECKING.lock().await;
-    let checked = checked(state, deploy::COMMIT).await;
+    let checked = checked_with(state, running, followed).await;
     let before = last().is_some_and(|c| c.something());
     let now_something = checked.something();
     if let Some(problem) = &checked.problem {
@@ -608,7 +606,7 @@ pub fn check_soon(state: &AppState) {
 }
 
 /// At the start: sets the source the first time, then checks it a minute later, and then as often as where it comes
-/// from calls for (see `LOCAL_EVERY`), installing what it finds by itself (see `install_by_itself`).
+/// from calls for (see `LOCAL_EVERY`), each time a round of its own (see `round`).
 pub async fn start(state: &AppState) {
     if let Err(e) = establish(state).await {
         tracing::warn!("Could not set where Polybius updates from: {e}");
@@ -617,8 +615,7 @@ pub async fn start(state: &AppState) {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_CHECK).await;
         loop {
-            check(&state).await;
-            install_by_itself(&state).await;
+            round(&state, deploy::COMMIT, deploy::FOLLOWED).await;
             // (Where it comes from may change meanwhile: how long to wait counts from the last check, looked at again
             // every minute.)
             let since = std::time::Instant::now();
@@ -631,6 +628,13 @@ pub async fn start(state: &AppState) {
             }
         }
     });
+}
+
+/// One round of the checks Polybius makes as long as it runs (see `start`), the version running built from `running`
+/// for `followed`: it checks what is followed, and that is all. It never starts an update: one starts only when asked
+/// (see the module's docs).
+async fn round(state: &AppState, running: Option<&str>, followed: Option<&str>) {
+    check_of(state, running, followed).await;
 }
 
 /// How often what is followed at `place` is checked (see `LOCAL_EVERY`).
@@ -655,71 +659,12 @@ fn every_said(every: Duration) -> String {
     }
 }
 
-/// After a check: installs what it found, by itself, as the first admin, when it is due (see `due_by_itself`) and
-/// nothing stops an update here (Polybius does not replace its own files, or a tool an update needs is missing: the
-/// Updates section says so, and nothing is tried each round). Its restart waits for the calls under way to end, and for
-/// the agents, as every update's does (see `deploy`). Answers how the attempt went, if one was made.
-async fn install_by_itself(state: &AppState) -> Option<ApiResult<String>> {
-    let (place, _) = due(state).await?;
-    if deploy::cannot_start(state, place.mode).await.is_some() {
-        return None;
-    }
-    let Some(admin) = crate::access::admins(&state.db).await.ok().and_then(|a| a.into_iter().next()) else {
-        tracing::warn!("Polybius cannot install its update by itself: the server has no admin");
-        return None;
-    };
-    let started = start_update(state, &admin, None, None, true).await;
-    match &started {
-        Ok(commit) => tracing::info!("Polybius installs the update to {commit} by itself"),
-        Err(e) => tracing::warn!("Polybius could not install its update by itself: {e}"),
-    }
-    Some(started)
-}
-
-/// What the last check of where updates come from now has Polybius install by itself, if anything (see
-/// `due_by_itself`), unless it does not replace its own files here.
-async fn due(state: &AppState) -> Option<(Place, String)> {
-    if managed(&state.layout).is_some() {
-        return None;
-    }
-    let place = place(state).await.ok()?;
-    let checked = last_of(&place)?;
-    let named = due_by_itself(&checked, &deploy::phase(), deploy::held(&state.layout).as_deref())?;
-    Some((place, named))
-}
-
-/// What a check (`checked`) has Polybius install by itself, named as an update names it (its commit; a release's tag
-/// when the release names none), if anything: an update, newer than the version running as far as can be told (in
-/// developer mode, the history of what is followed read against the running commit, and not going back from it; from
-/// releases, a release after the release running, never one over a version built otherwise), unless an update runs
-/// (`phase`), or it is the commit held (`held`: tried already, or left by a rollback).
-fn due_by_itself(checked: &Checked, phase: &UpdateState, held: Option<&str>) -> Option<String> {
-    if matches!(phase, UpdateState::Running { .. }) || !checked.update() || checked.going_back {
-        return None;
-    }
-    let target = checked.target.as_ref()?;
-    let newer = match checked.mode {
-        UpdateMode::Developer => checked.examined,
-        UpdateMode::Releases => checked.running_tag.is_some(),
-    };
-    let named = match &checked.release {
-        Some(tag) if target.id.is_empty() => tag.clone(),
-        _ => target.id.clone(),
-    };
-    (newer && !named.is_empty() && held.is_none_or(|held| !held.eq_ignore_ascii_case(&named))).then_some(named)
-}
-
-/// Makes a check (see `check`), the version running built from `running` (if known).
-async fn checked(state: &AppState, running: Option<&str>) -> Checked {
-    checked_with(state, running, deploy::FOLLOWED).await
-}
-
 /// The tag of the release running (what the build followed, when it is a tag), if it is one.
 fn release_running(followed: Option<&str>) -> Option<Follow> {
     followed.and_then(Follow::parse).filter(|f| matches!(f, Follow::Tag { .. }))
 }
 
-/// `checked`, the version running built from `running` for `followed` (what it followed, if known).
+/// Makes a check (see `check`), the version running built from `running` for `followed` (what it followed, if known).
 async fn checked_with(state: &AppState, running: Option<&str>, followed: Option<&str>) -> Checked {
     let at = now();
     let running = running.map(str::to_owned);
@@ -905,7 +850,6 @@ async fn list(state: &AppState, source: &str, follow: &Follow, checked: &mut Che
         }
         return;
     }
-    checked.examined = true;
     let range = format!("{running}..{target}");
     let listed = format!("-{LISTED}");
     if let Some(text) = read(vec!["log".into(), listed, format.into(), "--end-of-options".into(), range.clone()]).await {
@@ -1040,23 +984,12 @@ pub async fn apply(
     asker: Option<&User>,
     from: Option<crate::jobs::Seat>,
 ) -> ApiResult<String> {
-    start_update(state, who, asker, from, false).await
-}
-
-/// `apply`, or the update Polybius installs by itself (`by_itself`, as `who`, the first admin).
-async fn start_update(
-    state: &AppState,
-    who: &User,
-    asker: Option<&User>,
-    from: Option<crate::jobs::Seat>,
-    by_itself: bool,
-) -> ApiResult<String> {
     if let Some(why) = managed(&state.layout) {
         return Err(ApiError::BadRequest(why.into()));
     }
     let Place { mode, source, follow } = place(state).await?;
     let target = match mode {
-        UpdateMode::Releases => release_target(&source, &follow, by_itself).await?,
+        UpdateMode::Releases => release_target(&source, &follow).await?,
         UpdateMode::Developer => {
             let refs = look(state, &source)
                 .await
@@ -1072,28 +1005,24 @@ async fn start_update(
                 ));
             }
             let origin = Origin::Source { source, reference: follow.reference() };
-            Target { origin, followed: follow.name(), commit, by_itself }
+            Target { origin, followed: follow.name(), commit }
         }
     };
     let text = format!(
         "Started an update to {}{}.",
         named(Some(&target.followed), &target.commit),
-        if by_itself {
-            ", by itself (it installs updates by itself)".to_owned()
-        } else {
-            asker.map(|a| format!(", for {}", a.display_name)).unwrap_or_default()
-        }
+        asker.map(|a| format!(", for {}", a.display_name)).unwrap_or_default()
     );
-    let author = if by_itself { "Polybius" } else { who.display_name.as_str() };
     // (Written once it started: one refused, an update under way already say, started nothing.)
     let started = deploy::start(state, who, asker, target, from).await?;
-    crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::SERVER, author, text)).await;
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::SERVER, &who.display_name, text);
+    crate::logbook::write_workspace(state, entry).await;
     Ok(started)
 }
 
 /// What an update from the releases of `repository` installs, for what is followed: its newest release (asked now),
 /// named by its commit when the release names one, else by its tag. Unless it runs already.
-async fn release_target(repository: &str, follow: &Follow, by_itself: bool) -> ApiResult<Target> {
+async fn release_target(repository: &str, follow: &Follow) -> ApiResult<Target> {
     let api = crate::releases::api_of(repository).map_err(|e| ApiError::BadRequest(e.into()))?;
     let releases = crate::releases::list(&api)
         .await
@@ -1111,7 +1040,7 @@ async fn release_target(repository: &str, follow: &Follow, by_itself: bool) -> A
         ));
     }
     let commit = release.commit.clone().unwrap_or_else(|| release.tag.clone());
-    Ok(Target { followed: release.tag.clone(), commit, by_itself, origin: Origin::Release(release) })
+    Ok(Target { followed: release.tag.clone(), commit, origin: Origin::Release(release) })
 }
 
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
@@ -1249,20 +1178,14 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
     }
     if u.managed.is_none() {
         let every = every_said(Duration::from_secs(u64::from(u.every_minutes) * 60));
-        lines.push(match u.mode {
-            UpdateMode::Developer => format!(
-                "It checks its source {every} and installs each new commit of {} by itself: never going back to an \
-                 older one, nor trying again a commit it tried or that a rollback left. Its restart waits for the calls \
-                 under way to end, and for the agents.",
-                u.follows
-            ),
-            UpdateMode::Releases => format!(
-                "It checks the releases {every} and installs each new release of {} by itself: never going back to an \
-                 older one, nor trying again a release it tried or that a rollback left (following a tag holds one \
-                 release). Its restart waits for the calls under way to end, and for the agents.",
-                u.follows
-            ),
-        });
+        let checked = match u.mode {
+            UpdateMode::Developer => "its source",
+            UpdateMode::Releases => "the releases",
+        };
+        lines.push(format!(
+            "It checks {checked} {every} and shows what is new: an update starts only when asked (`polybius update \
+             apply`), never by itself. Its restart waits for the calls under way to end, and for the agents."
+        ));
     }
     match &u.state {
         UpdateState::Idle => {
@@ -1520,7 +1443,7 @@ mod tests {
         git(&source, &["branch", "v2"]);
         set(&state, Some(&source.to_string_lossy()), None).await;
         // Following v1 (the default), from its first commit: an update, its new commits listed, and v2 is out.
-        let found = checked(&state, Some(&one)).await;
+        let found = checked_with(&state, Some(&one), None).await;
         assert_eq!(found.problem, None);
         let target = found.target.clone().unwrap();
         assert_eq!(
@@ -1534,26 +1457,26 @@ mod tests {
         assert_eq!(found.newer, ["v2"]);
         assert_eq!(found.choices, ["dev", "v2", "v1", "v1-bravo.1", "v1-alameda.0"]);
         // Running v1's newest: no update, but still something (v2), never moved to by itself.
-        let found = checked(&state, Some(&three)).await;
+        let found = checked_with(&state, Some(&three), None).await;
         assert!(!found.update() && found.something() && found.commits.is_empty());
         assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
         // Following a tag: its commit (peeled), and the newer tags.
         set(&state, None, Some("v1-alameda.0")).await;
-        let found = checked(&state, Some(&one)).await;
+        let found = checked_with(&state, Some(&one), None).await;
         assert_eq!(found.target.as_ref().map(|t| t.id.as_str()), Some(one.as_str()));
         assert!(!found.update());
         assert_eq!(found.newer, ["v1-bravo.1"]);
         // Following dev: every new commit is an update.
         set(&state, None, Some("dev")).await;
-        let found = checked(&state, Some(&three)).await;
+        let found = checked_with(&state, Some(&three), None).await;
         assert_eq!(found.target.as_ref().map(|t| t.id.as_str()), Some(four.as_str()));
         assert!(found.update() && found.newer.is_empty());
         assert_eq!(found.count, Some(1));
         // What the source does not have, and a source that cannot be reached: why, quietly.
         set(&state, None, Some("v3")).await;
-        assert_eq!(checked(&state, Some(&three)).await.problem.as_deref(), Some("The source has no branch v3"));
+        assert_eq!(checked_with(&state, Some(&three), None).await.problem.as_deref(), Some("The source has no branch v3"));
         set(&state, Some(&data.join("nowhere.git").to_string_lossy()), None).await;
-        let unreached = checked(&state, Some(&three)).await;
+        let unreached = checked_with(&state, Some(&three), None).await;
         assert!(
             unreached.problem.as_deref().is_some_and(|p| p.starts_with("The source could not be reached: ")),
             "{:?}",
@@ -1590,18 +1513,18 @@ mod tests {
         git(&source, &["branch", "v1", &one]);
         set(&state, Some(&source.to_string_lossy()), Some("dev")).await;
         // Before: running the first commit, the second is listed (and both are now in the build folder).
-        let found = checked(&state, Some(&one)).await;
+        let found = checked_with(&state, Some(&one), None).await;
         assert_eq!((found.count, found.outside_history, found.going_back), (Some(1), false, false));
         // Following what is older than the running version: an update goes back to it, nothing listed.
         set(&state, None, Some("v1")).await;
-        let found = checked(&state, Some(&two)).await;
+        let found = checked_with(&state, Some(&two), None).await;
         assert!(found.update() && found.going_back && !found.outside_history && found.commits.is_empty());
         // The source's history is rewritten (every commit is another): the running commit is in it no longer.
         git(&source, &["checkout", "--quiet", "--orphan", "rewritten"]);
         let again = commit("feat: one and two, again");
         git(&source, &["branch", "--force", "dev", &again]);
         set(&state, None, Some("dev")).await;
-        let found = checked(&state, Some(&two)).await;
+        let found = checked_with(&state, Some(&two), None).await;
         assert_eq!(found.problem, None);
         assert_eq!(found.target.as_ref().map(|t| t.summary.as_str()), Some("feat: one and two, again"));
         assert!(found.update() && found.outside_history && !found.going_back);
@@ -1609,11 +1532,11 @@ mod tests {
         // A running commit the source never had: the same, and checking again fetches nothing more (no loop).
         let unknown = "0123456789abcdef0123456789abcdef01234567";
         for _ in 0..2 {
-            let found = checked(&state, Some(unknown)).await;
+            let found = checked_with(&state, Some(unknown), None).await;
             assert!(found.update() && found.outside_history && found.commits.is_empty());
         }
         // The section says it, and the update stays offered.
-        *LAST.lock().unwrap() = Some(checked(&state, Some(&two)).await);
+        *LAST.lock().unwrap() = Some(checked_with(&state, Some(&two), None).await);
         let shown = overview(&state).await.unwrap();
         assert!(shown.available && shown.outside_history && shown.commits.is_empty());
         assert_eq!(shown.target.map(|t| t.id), Some(again));
@@ -1721,9 +1644,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_developer_mode_each_new_commit_is_installed_by_itself() {
+    async fn a_new_commit_a_check_finds_is_shown_and_never_installed() {
         let _one = one_update_at_a_time().await;
-        let (state, data, _) = people("updates-by-itself").await;
+        let (state, data, users) = people("updates-never-by-itself").await;
         let source = data.join("source");
         std::fs::create_dir_all(&source).unwrap();
         git(&source, &["init", "--quiet", "--initial-branch=dev"]);
@@ -1740,122 +1663,34 @@ mod tests {
         assert_eq!(every(&Place { source: "https://example.com/ada/polybius".into(), ..place.clone() }), REMOTE_EVERY);
         assert_eq!(every(&Place { mode: UpdateMode::Releases, ..place.clone() }), RELEASES_EVERY);
         assert_eq!(overview(&state).await.unwrap().every_minutes, 1);
-        // Running the first commit: the second is installed by itself, with nothing turned on.
-        let checked_now = |running: String| {
-            let state = state.clone();
-            async move {
-                let found = checked_with(&state, Some(&running), Some("dev")).await;
-                *LAST.lock().unwrap() = Some(found.clone());
-                found
-            }
-        };
-        let found = checked_now(one.clone()).await;
-        assert!(found.update() && found.examined && !found.going_back);
-        assert_eq!(due(&state).await.map(|(_, named)| named), Some(two.clone()));
-        // Not while an update runs.
-        let running = UpdateState::Running { commit: Some(two.clone()), step: "Building".into(), started_at: 0, said: None };
-        assert_eq!(due_by_itself(&found, &running, None), None);
-        // Once an update to it started (and failed, say), never again by itself, after a restart too: it is held.
-        deploy::keep_held(&state.layout, &two);
-        assert!(due(&state).await.is_none());
-        let failed = UpdateState::Failed { commit: Some(two.clone()), problem: "it did not build".into(), log: String::new(), at: 0 };
-        assert_eq!(due_by_itself(&found, &failed, deploy::held(&state.layout).as_deref()), None);
-        // Until another commit comes: that one is installed by itself.
-        let three = commit("fix: three");
-        checked_now(one.clone()).await;
-        assert_eq!(due(&state).await.map(|(_, named)| named), Some(three.clone()));
-        // Up to date: nothing.
-        checked_now(three.clone()).await;
-        assert!(due(&state).await.is_none());
-        // A rollback left the newest: held, so it is not installed again by itself.
-        deploy::keep_held(&state.layout, &three);
-        checked_now(two.clone()).await;
-        assert!(due(&state).await.is_none());
-        // The last check of another place than the one followed now installs nothing.
-        checked_now(one.clone()).await;
-        set(&state, None, Some("v1")).await;
-        assert!(due(&state).await.is_none());
+        // Everything an update needs is here (cargo and trunk among the server's tools: stand-ins that build nothing),
+        // so only someone asking for one is missing.
+        for (tool, program) in [("rust", "cargo/bin/cargo"), ("trunk", "bin/trunk")] {
+            let at = crate::tools::version_folder(&state.layout, tool, "0.0.0");
+            let program = at.join(program);
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            std::fs::write(at.join(crate::tools::MARKER), b"{}").unwrap();
+            crate::tools::make_current(&state.layout, tool, "0.0.0").unwrap();
+        }
+        assert_eq!(deploy::cannot_start(&state, UpdateMode::Developer).await, None);
+        let (phase, record) = (deploy::phase(), std::fs::read(state.layout.update_record()).ok());
+        // Running the first commit, a round of the checks finds the second: an update, shown with its commit to those
+        // who may update, who see the mark. And nothing more: no update starts, the update record stays as it was.
+        round(&state, Some(&one), Some("dev")).await;
+        let shown = overview(&state).await.unwrap();
+        assert!(shown.available && shown.target.as_ref().is_some_and(|t| t.id == two), "{shown:?}");
+        assert_eq!(shown.commits.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["feat: two"]);
+        assert!(mark_for(&users[0]) && !mark_for(&users[1]));
+        assert_eq!(deploy::phase(), phase);
+        assert_eq!(std::fs::read(state.layout.update_record()).ok(), record);
+        let said = described(&state).await.unwrap();
+        assert!(said.contains("It checks its source every minute and shows what is new: an update starts only when asked"), "{said}");
         *LAST.lock().unwrap() = None;
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::within("/nonexistent")).unwrap_or_default());
-    }
-
-    #[tokio::test]
-    async fn going_back_is_never_done_by_itself() {
-        let _one = one_update_at_a_time().await;
-        let (state, data, _) = people("updates-never-back").await;
-        let source = data.join("source");
-        std::fs::create_dir_all(&source).unwrap();
-        git(&source, &["init", "--quiet", "--initial-branch=dev"]);
-        let commit = |message: &str| {
-            git(&source, &["commit", "--quiet", "--allow-empty", "-m", message]);
-            git(&source, &["rev-parse", "HEAD"])
-        };
-        let one = commit("feat: one");
-        let two = commit("feat: two");
-        git(&source, &["branch", "v1", &one]);
-        // Running dev's newest, following v1, older: before the build folder has the running commit, it cannot be
-        // placed in v1's history (it might be older): never by itself.
-        set(&state, Some(&source.to_string_lossy()), Some("v1")).await;
-        let found = checked_with(&state, Some(&two), Some("dev")).await;
-        assert!(found.update() && found.outside_history && !found.examined);
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        // Once it has (dev was looked at): an update goes back, never by itself.
-        set(&state, None, Some("dev")).await;
-        checked_with(&state, Some(&one), Some("dev")).await;
-        set(&state, None, Some("v1")).await;
-        let found = checked_with(&state, Some(&two), Some("dev")).await;
-        assert!(found.update() && found.going_back && !found.examined);
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        // dev moved back to its first commit (pushed with force): the same.
-        set(&state, None, Some("dev")).await;
-        git(&source, &["update-ref", "refs/heads/dev", &one]);
-        let found = checked_with(&state, Some(&two), Some("dev")).await;
-        assert!(found.update() && found.going_back);
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        // A history rewritten, where the running commit is no more: nothing by itself either.
-        git(&source, &["checkout", "--quiet", "--orphan", "rewritten"]);
-        git(&source, &["commit", "--quiet", "--allow-empty", "-m", "feat: one and two, again"]);
-        git(&source, &["branch", "--force", "dev", "rewritten"]);
-        let found = checked_with(&state, Some(&two), Some("dev")).await;
-        assert!(found.update() && found.outside_history);
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        // What could not be read against the running commit (a source that cannot be reached): nothing either.
-        set(&state, Some(&data.join("nowhere.git").to_string_lossy()), None).await;
-        let found = checked_with(&state, Some(&two), Some("dev")).await;
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
-        let _ = std::fs::remove_dir_all(deploy::usable_build_folder(&Layout::within("/nonexistent")).unwrap_or_default());
-    }
-
-    #[tokio::test]
-    async fn from_releases_each_new_release_of_the_version_followed_is_installed_by_itself() {
-        use crate::releases::tests::{listed, stand_in};
-        let _one = one_update_at_a_time().await;
-        let (state, data, _) = people("updates-releases-by-itself").await;
-        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-        let releases =
-            serde_json::json!([listed("v1-alameda.0", &a, &[]), listed("v2-alameda.0", &c, &[]), listed("v1-bravo.2", &b, &[])]);
-        let repository = stand_in(releases, Vec::new()).await;
-        let form = EditUpdates { mode: Some(UpdateMode::Releases), releases: Some(repository), ..EditUpdates::default() };
-        choose(&state, None, &form).await.unwrap();
-        // Running v1-alameda.0: v1-bravo.2 by itself (never v2, a newer version).
-        let found = checked_with(&state, Some(&a), Some("v1-alameda.0")).await;
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), Some(b.clone()));
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, Some(&b)), None, "tried already");
-        // Never over a version built otherwise (developer mode before): a person installs the first release.
-        let found = checked_with(&state, Some(&a), Some("dev")).await;
-        assert!(found.update());
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        // Following an older tag: going back, never by itself.
-        choose(&state, None, &EditUpdates { follows: Some("v1-alameda.0".into()), ..EditUpdates::default() }).await.unwrap();
-        let found = checked_with(&state, Some(&b), Some("v1-bravo.2")).await;
-        assert!(found.update() && found.going_back);
-        assert_eq!(due_by_itself(&found, &UpdateState::Idle, None), None);
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
