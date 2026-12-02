@@ -225,9 +225,9 @@ pub struct Listed {
 
 /// The models a provider of the kind `kind` lists at `url` (its `GET <url>/models`, with its key), sorted, each with
 /// what its answer says of it: OpenCode Zen's the API each speaks and where (see `ZEN_APIS`), their window, the most
-/// they write, whether they read pictures, their efforts and how they think (only its chat models: those whose APIs
-/// Polybius's harness speaks none of are listed as such, `Listed::unspoken`); Anthropic's their window and the most
-/// they write; OpenRouter's their window and whether they read pictures.
+/// they read when it is less, the most they write, whether they read pictures, their efforts and how they think (only
+/// its chat models: those whose APIs Polybius's harness speaks none of are listed as such, `Listed::unspoken`);
+/// Anthropic's their window and the most they write; OpenRouter's their window and whether they read pictures.
 pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
     let client = client().timeout(LISTING).build().map_err(|e| e.to_string())?;
     // (Anthropic's list comes by pages, of 20 unless asked for more.)
@@ -296,6 +296,8 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
             facts.api = spoken(api).map(str::to_owned);
             facts.endpoint = apis[api]["base_url"].as_str().map(|u| u.trim_end_matches('/').to_owned());
             facts.window = count(&m["limit"]["context"]);
+            // (What it reads, when less than its window: OpenAI's models', whose window holds what they write too.)
+            facts.input = count(&m["limit"]["input"]).filter(|input| facts.window.is_none_or(|window| *input < window));
             facts.output = count(&m["limit"]["output"]);
             facts.images = words(&m["modalities"]["input"]).iter().any(|i| i.starts_with("image"));
             let reasoning = &m["capabilities"]["reasoning"];
@@ -632,6 +634,7 @@ pub async fn record(accounts: &Db, agent: Id, provider: Id, input: u64, output: 
 #[cfg(test)]
 pub(crate) mod tests {
     use axum::{Json, Router, routing};
+    use serde_json::json;
 
     use super::*;
 
@@ -673,6 +676,22 @@ pub(crate) mod tests {
         });
         tokio::spawn(async move { axum::serve(listener, app).await });
         (format!("http://{at}/v1"), reached)
+    }
+
+    #[test]
+    fn what_a_zen_model_reads_is_kept_apart_from_its_window() {
+        // (OpenCode Zen's catalog, 2 December 2026: GPT-5.5's window holds what it writes too, Big Pickle's the same;
+        // Gemini's says nothing apart, nor one whose input is its whole window.)
+        let listed = |limit: Value| {
+            let m = json!({ "id": "m", "type": "chat", "limit": limit, "api": { "responses": { "base_url": "https://z/v1" } } });
+            let facts = listed_model(ZEN, Style::OpenAi, &m).unwrap().facts;
+            (facts.window, facts.input, facts.output)
+        };
+        let gpt = listed(json!({ "context": 1_050_000, "input": 922_000, "output": 128_000 }));
+        assert_eq!(gpt, (Some(1_050_000), Some(922_000), Some(128_000)));
+        assert_eq!(listed(json!({ "context": 200_000, "input": 160_000, "output": 32_000 })).1, Some(160_000));
+        assert_eq!(listed(json!({ "context": 1_048_576, "output": 65_536 })), (Some(1_048_576), None, Some(65_536)));
+        assert_eq!(listed(json!({ "context": 1_048_576, "input": 1_048_576, "output": 131_072 })).1, None);
     }
 
     #[tokio::test]

@@ -7,14 +7,15 @@
 //! - **When** (`Marks`): before each request, the harness measures the conversation (the context its provider reported
 //!   for the last request, with what was added since estimated; else all of it estimated, see `model::estimate`).
 //!   Past the mark, the window less the least room an answer is sure to have (`ANSWER_ROOM`) and a margin for the
-//!   estimate (`RESERVE_MARGIN`), or past the lower mark Polybius may set (`Config::compact_at`, its head's idle mark),
-//!   it compacts before it asks; then not again before the conversation has grown by `REGROWTH` since (so a
-//!   conversation that stays large compacted, its newest messages large, is not compacted at every step). Each request
-//!   asks the model to write no more than the room left (`Marks::room`), so the mark sits that near the window. When
-//!   the provider says the conversation no longer fits all the same (an estimate is only an estimate), it compacts once
-//!   more, with the smallest tail (`Tail::Small`), and tries again. A compaction that fails at the mark ends nothing:
-//!   it is told, the request is sent as it is, and the next step tries again; only one that fails when the provider
-//!   says the conversation does not fit ends the turn.
+//!   estimate (`RESERVE_MARGIN`), nor more than the most the model reads less that margin (OpenAI's models read less
+//!   than their window, which holds what they write too), or past the lower mark Polybius may set
+//!   (`Config::compact_at`, its head's idle mark), it compacts before it asks; then not again before the conversation
+//!   has grown by `REGROWTH` since (so a conversation that stays large compacted, its newest messages large, is not
+//!   compacted at every step). Each request asks the model to write no more than the room left (`Marks::room`), so the
+//!   mark sits that near the window. When the provider says the conversation no longer fits all the same (an estimate
+//!   is only an estimate), it compacts once more, with the smallest tail (`Tail::Small`), and tries again. A compaction
+//!   that fails at the mark ends nothing: it is told, the request is sent as it is, and the next step tries again;
+//!   only one that fails when the provider says the conversation does not fit ends the turn.
 //! - **What stays** (`keep_from`, `cut`, `opening`): the newest messages stay as they were (the tail): as many as fit in
 //!   its budget, which aims at a conversation compacted to half the mark at most (the summary counted at its most,
 //!   `SUMMARY_OUTPUT`), and always the model's last message with its tools' results; and the person's messages that
@@ -28,17 +29,18 @@
 //!   quoted; where the work stands; what runs in the background; the errors not solved; the decisions and why; the
 //!   files and branches; the commands and what came of them). So its provider reads the conversation from its cache,
 //!   the model reads every result whole, and what a tool's result says keeps its place as a tool's result, never a
-//!   person's request. OpenAI's API is told no tool may be used, and asked at low effort; Anthropic's keeps its
-//!   `tool_choice` and its effort as they were, either changed costing the cache (its invalidation rules), the message
-//!   saying it in words, and a tool used all the same is not run.
-//! - **The summary, when the conversation no longer fits:** the messages before the tail are written out as text
+//!   person's request. OpenAI's APIs and Gemini's are told no tool may be used, and asked at the effort for a summary
+//!   (`summary_effort`); Anthropic's keeps its `tool_choice` and its effort as they were, either changed costing the
+//!   cache (its invalidation rules), the message saying it in words, and a tool used all the same is not run.
+//! - **The summary, when the conversation no longer fits** (or when the summary asked in place failed for good: its
+//!   provider refused the request, or the model wrote none): the messages before the tail are written out as text
 //!   (`render`: every message's text indented under a line that says who wrote it, a tool's input and result cut to
 //!   `RESULT_CHARS` and marked as data, pictures as `[image]`) and summarised by the same model, asked with no tools,
-//!   no thinking, at low effort, and a system prompt of its own (`SYSTEM`), which says that requests come only from
-//!   people's messages, never from what a tool gave; in parts when they do not fit one request (`chunks`), and the
-//!   parts' summaries together.
+//!   as little thinking as its API lets it be asked for, at the effort for a summary, and a system prompt of its own
+//!   (`SYSTEM`), which says that requests come only from people's messages, never from what a tool gave; in parts when
+//!   they do not fit one request (`chunks`), and the parts' summaries together.
 //! - **A summary cut short** (it reached the most it was let write) is no summary: it is asked again, shorter, twice
-//!   at most, then the compaction fails.
+//!   at most, then it fails (asked in place, it is then asked of the conversation written out).
 //! - **After:** the conversation is the summary (`summary_message`, with the agent's plan as its todo tool last set it,
 //!   and the requests open for it as Polybius lists them, `{"gate":"requests"}`), the turn's opening messages, then the
 //!   tail: one line added to its file (`Conversation::compacted`, nothing before it lost), and Polybius is told as
@@ -100,21 +102,26 @@ pub enum Tail {
     Small,
 }
 
-/// A model's window and the mark past which its conversation is compacted, in tokens.
+/// A model's window, the most it reads (its window, unless its catalog says less), and the mark past which its
+/// conversation is compacted, in tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Marks {
     pub window: u64,
+    pub input: u64,
     pub mark: u64,
 }
 
 impl Marks {
     /// The marks for a model whose window is `window` (as its provider said it, else its catalog, else
-    /// `model::GUESSED_WINDOW`: see `run`): its mark, the window less `ANSWER_ROOM` and `RESERVE_MARGIN` (never less
-    /// than half the window, for a small one), or `lower`, the mark Polybius set, when it is lower.
-    pub fn new(window: u64, lower: Option<u64>) -> Marks {
+    /// `model::GUESSED_WINDOW`: see `run`) and that reads `input` at most (as its catalog says, when it says it apart
+    /// from its window, `model::Endpoint::input`): its mark, the window less `ANSWER_ROOM` and `RESERVE_MARGIN`, nor
+    /// more than what it reads less `RESERVE_MARGIN` (each never less than half, for a small one), or `lower`, the mark
+    /// Polybius set, when it is lower.
+    pub fn new(window: u64, input: Option<u64>, lower: Option<u64>) -> Marks {
+        let input = input.map_or(window, |input| input.min(window));
         let reserve = (ANSWER_ROOM + RESERVE_MARGIN).min(window / 2);
-        let mark = window - reserve;
-        Marks { window, mark: lower.map_or(mark, |lower| lower.min(mark)) }
+        let mark = (window - reserve).min(input - RESERVE_MARGIN.min(input / 2));
+        Marks { window, input, mark: lower.map_or(mark, |lower| lower.min(mark)) }
     }
 
     /// How many tokens the tail may hold, when what is sent with every request (the system prompt, the tools) holds
@@ -141,9 +148,10 @@ impl Marks {
         self.window.saturating_sub(context + RESERVE_MARGIN).clamp(LEAST_OUTPUT.min(most), most)
     }
 
-    /// Whether a request of `context` tokens leaves `least` for the model to write, beside `RESERVE_MARGIN`.
+    /// Whether a request of `context` tokens leaves `least` for the model to write, beside `RESERVE_MARGIN`, and is
+    /// read whole (within what the model reads, beside `RESERVE_MARGIN`).
     pub fn fits(&self, context: u64, least: u64) -> bool {
-        context + least + RESERVE_MARGIN <= self.window
+        context + least + RESERVE_MARGIN <= self.window && context + RESERVE_MARGIN <= self.input
     }
 }
 
@@ -339,27 +347,46 @@ pub fn overhead() -> u64 {
     model::estimate(SYSTEM, &[], &[Message::user(MERGE)]) + 500
 }
 
-/// The effort a summary is asked at, where the model was asked one: the lowest (a summary needs no long thought).
-const SUMMARY_EFFORT: &str = "low";
+/// The efforts the providers name, from the least.
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The effort a summary is asked at, the nearest to `low` the model offers: the least from `low` up (a summary needs no
+/// long thought, but some: at `none` or `minimal` a model thinks not, or hardly), else the most below it; the first it
+/// offers when it names none of `EFFORTS` (its catalog lists them from the least); when its catalog lists none, the
+/// effort it was asked at (none, unless one was).
+pub fn summary_effort(endpoint: &Endpoint) -> Option<String> {
+    let ranked: Vec<(usize, &String)> =
+        endpoint.efforts.iter().filter_map(|e| EFFORTS.iter().position(|known| known == e).map(|rank| (rank, e))).collect();
+    let low = EFFORTS.iter().position(|e| *e == "low").unwrap_or_default();
+    let above = ranked.iter().filter(|(rank, _)| *rank >= low).min_by_key(|(rank, _)| *rank);
+    above
+        .or_else(|| ranked.iter().max_by_key(|(rank, _)| *rank))
+        .map(|(_, effort)| (*effort).clone())
+        .or_else(|| endpoint.efforts.first().cloned())
+        .or_else(|| endpoint.effort.clone())
+}
 
 /// The endpoint a summary is asked at with the conversation as it is (`IN_PLACE`): the model's own, no tool to be used,
-/// and the most it may write `SUMMARY_OUTPUT`, or less, `room`. OpenAI's APIs and Gemini's are asked at low effort
-/// (where an effort is asked at all); Anthropic's keeps its thinking and its effort as they are, as changing either
-/// loses the cached conversation, which is what this request is for.
+/// and the most it may write `SUMMARY_OUTPUT`, or less, `room`. OpenAI's APIs and Gemini's are asked at the effort for
+/// a summary (`summary_effort`); Anthropic's keeps its thinking and its effort as they are, as changing either loses
+/// the cached conversation, which is what this request is for.
 pub fn in_place(endpoint: &Endpoint, room: u64) -> Endpoint {
     let effort = match endpoint.api {
         Api::Anthropic => endpoint.effort.clone(),
-        Api::OpenAi | Api::Responses | Api::Gemini => endpoint.effort.as_ref().map(|_| SUMMARY_EFFORT.to_owned()),
+        Api::OpenAi | Api::Responses | Api::Gemini => summary_effort(endpoint),
     };
     Endpoint { effort, limit: Some(SUMMARY_OUTPUT.min(room)), tools_barred: true, ..endpoint.clone() }
 }
 
 /// The endpoint a summary of the conversation written out is asked at (no cache to keep there): the model's own, asked
-/// to think not (where its API lets it be asked: an Anthropic model's thinking, a Gemini model's, are asked for; no
-/// summary of its thoughts is asked for either), at low effort (where an effort is asked at all), and to write
-/// `SUMMARY_OUTPUT` at most, or less, `room`.
+/// to think not (where its API lets it be asked: an Anthropic model's thinking is not asked for; a Gemini model of
+/// thinking levels, which cannot be asked not to think, thinks at its effort's level, its thoughts not shown, see
+/// `model::gemini_body`), at the effort for a summary (`summary_effort`), and to write `SUMMARY_OUTPUT` at most, or
+/// less, `room`.
 pub fn summarising(endpoint: &Endpoint, room: u64) -> Endpoint {
-    let effort = endpoint.effort.as_ref().map(|_| SUMMARY_EFFORT.to_owned());
+    // (A Gemini model that does not think is asked no level.)
+    let thinks = endpoint.api != Api::Gemini || endpoint.thinking.is_some();
+    let effort = summary_effort(endpoint).filter(|_| thinks);
     Endpoint { thinking: None, effort, limit: Some(SUMMARY_OUTPUT.min(room)), tools_barred: false, ..endpoint.clone() }
 }
 
@@ -509,7 +536,7 @@ mod tests {
         if let Some(thought) = thought {
             content.push(Block::Thinking { text: thought.into(), signature: Some(format!("sig-{id}")), seal: None });
         }
-        content.push(Block::ToolUse { id: id.into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None });
+        content.push(Block::ToolUse { id: id.into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None, named_by: None });
         Message { role: Role::Assistant, content }
     }
 
@@ -535,20 +562,28 @@ mod tests {
 
     #[test]
     fn the_marks_leave_room_for_an_answer() {
-        assert_eq!(Marks::new(1_000_000, None), Marks { window: 1_000_000, mark: 964_000 });
-        assert_eq!(Marks::new(200_000, None).mark, 164_000);
+        assert_eq!(Marks::new(1_000_000, None, None), Marks { window: 1_000_000, input: 1_000_000, mark: 964_000 });
+        assert_eq!(Marks::new(200_000, None, None).mark, 164_000);
         // A small window keeps half of itself at most.
-        assert_eq!(Marks::new(50_000, None), Marks { window: 50_000, mark: 25_000 });
+        assert_eq!(Marks::new(50_000, None, None), Marks { window: 50_000, input: 50_000, mark: 25_000 });
         // A lower mark set holds; a higher one does not.
-        assert_eq!(Marks::new(1_000_000, Some(250_000)).mark, 250_000);
-        assert_eq!(Marks::new(200_000, Some(400_000)).mark, 164_000);
+        assert_eq!(Marks::new(1_000_000, None, Some(250_000)).mark, 250_000);
+        assert_eq!(Marks::new(200_000, None, Some(400_000)).mark, 164_000);
+        // A model that reads less than its window (OpenAI's GPT-5.5 through OpenCode Zen: a window of 1 050 000, of
+        // which it reads 922 000): its conversation is kept within what it reads, the window left for what it writes.
+        let reading = Marks::new(1_050_000, Some(922_000), None);
+        assert_eq!(reading, Marks { window: 1_050_000, input: 922_000, mark: 906_000 });
+        assert!(reading.fits(900_000, SUMMARY_ROOM) && !reading.fits(910_000, SUMMARY_ROOM));
+        assert_eq!(reading.room(906_000, 128_000), 128_000);
+        // (What it reads is never more than its window, as its provider said it.)
+        assert_eq!(Marks::new(500_000, Some(922_000), None), Marks::new(500_000, None, None));
         // The tail: what leaves the compacted conversation at half the mark at most, the summary counted at its most;
         // a quarter of the window at most.
-        let marks = Marks::new(1_000_000, None);
+        let marks = Marks::new(1_000_000, None, None);
         assert_eq!(marks.tail(20_000, 900_000, Tail::Normal), 250_000);
         assert_eq!(marks.tail(20_000, 900_000, Tail::Small), 62_500);
         assert_eq!(marks.tail(20_000, 100_000, Tail::Small), 25_000);
-        let low = Marks::new(1_000_000, Some(250_000));
+        let low = Marks::new(1_000_000, None, Some(250_000));
         assert_eq!(low.tail(20_000, 900_000, Tail::Normal), 125_000 - 36_000);
         assert!(low.crowded(201_000) && !low.crowded(199_000));
         // What a request may write: the room left, never less than the least, nor more than the model's most.
@@ -741,13 +776,37 @@ mod tests {
         assert_eq!((asked.thinking.as_deref(), asked.effort.as_deref()), (Some("adaptive"), Some("xhigh")));
         assert_eq!((asked.limit, asked.tools_barred), (Some(SUMMARY_OUTPUT), true));
         assert_eq!(in_place(&anthropic, 9_000).limit, Some(9_000));
-        // OpenAI's at low effort, where an effort is asked.
-        let openai = Endpoint { effort: Some("high".into()), ..Endpoint::default() };
-        assert_eq!(in_place(&openai, 100_000).effort.as_deref(), Some("low"));
+        // OpenAI's at the effort for a summary: the least it offers from low up, else the most below; with none listed,
+        // the effort it was asked at.
+        let offering = |efforts: &[&str]| Endpoint {
+            effort: Some("high".into()),
+            efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+            ..Endpoint::default()
+        };
+        let summarised = |efforts: &[&str]| in_place(&offering(efforts), 100_000).effort;
+        assert_eq!(summarised(&["none", "low", "medium", "high", "xhigh"]).as_deref(), Some("low"));
+        assert_eq!(summarised(&["medium", "high", "xhigh"]).as_deref(), Some("medium"), "GPT-5.5 Pro's");
+        assert_eq!(summarised(&["none", "high"]).as_deref(), Some("high"), "Mistral Large 4's");
+        assert_eq!(summarised(&["none", "minimal"]).as_deref(), Some("minimal"));
+        assert_eq!(summarised(&["none"]).as_deref(), Some("none"));
+        assert_eq!(summarised(&["fast", "deep"]).as_deref(), Some("fast"), "words it does not know: the first");
+        assert_eq!(summarised(&[]).as_deref(), Some("high"));
         assert_eq!(in_place(&Endpoint::default(), 100_000).effort, None);
-        // Written out: no thinking, low effort.
-        let asked = summarising(&anthropic, 100_000);
+        // Written out: no thinking, the effort for a summary (Anthropic's too).
+        let asked = summarising(&Endpoint { efforts: vec!["low".into(), "xhigh".into()], ..anthropic }, 100_000);
         assert_eq!((asked.thinking, asked.effort.as_deref(), asked.limit), (None, Some("low"), Some(SUMMARY_OUTPUT)));
         assert!(!asked.tools_barred);
+        // A Gemini model of thinking levels at the summary's (its thoughts not shown, see `model::gemini_body`); one
+        // that does not think, at none.
+        let gemini = Endpoint {
+            api: Api::Gemini,
+            thinking: Some("level".into()),
+            efforts: vec!["minimal".into(), "low".into(), "high".into()],
+            ..Endpoint::default()
+        };
+        let asked = summarising(&gemini, 100_000);
+        assert_eq!((asked.thinking, asked.effort.as_deref()), (None, Some("low")));
+        assert_eq!(in_place(&gemini, 100_000).effort.as_deref(), Some("low"));
+        assert_eq!(summarising(&Endpoint { thinking: None, ..gemini }, 100_000).effort, None);
     }
 }

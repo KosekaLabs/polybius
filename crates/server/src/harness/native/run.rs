@@ -477,6 +477,8 @@ impl Agent {
                 Err(Failure::Final { why, .. }) => return Err(why),
                 Err(Failure::Token(why)) if fresh => return Err(why),
                 Err(Failure::Token(_)) => fresh = true,
+                Err(Failure::Slip(_)) if retries.slip() => {}
+                Err(Failure::Slip(why)) => return Err(why),
                 Err(Failure::Passing { why, after }) => {
                     if !retries.wait(after).await {
                         break why;
@@ -513,7 +515,7 @@ impl Agent {
 
     /// The marks of the model at `endpoint` (see `compact::Marks`), with the lower mark Polybius set, if any.
     fn marks(&self, endpoint: &Endpoint) -> Marks {
-        Marks::new(self.window(endpoint), self.config.compact_at)
+        Marks::new(self.window(endpoint), endpoint.input, self.config.compact_at)
     }
 
     /// The most the next request to `endpoint` may ask its model to write, when the conversation holds `context`
@@ -653,8 +655,11 @@ impl Agent {
     }
 
     /// The summary of the conversation for its compaction, by the model at `endpoint`: asked with the conversation as
-    /// it is when it leaves room for one (`summary_in_place`, its cache reused); else, or when its provider says it does
-    /// not fit after all, of `older` (the messages before the tail) written out (`summary_written`).
+    /// it is when it leaves room for one (`summary_in_place`, its cache reused); else, when its provider says it does
+    /// not fit after all, or when it failed for good otherwise (its provider refused the request as it was asked, or
+    /// the model wrote no summary, or called a tool all the same), of `older` (the messages before the tail) written
+    /// out (`summary_written`). One that failed for a reason that passes, tried enough, is not asked the other way: its
+    /// provider would fail it as well.
     async fn summarise(&mut self, endpoint: &Endpoint, specs: &[model::ToolSpec], older: &[Message]) -> Result<String, String> {
         let asking = model::estimate("", &[], &[Message::user(compact::IN_PLACE)]);
         let context = self.context(specs) + asking;
@@ -662,7 +667,10 @@ impl Agent {
             match self.summary_in_place(endpoint, specs, context).await {
                 Ok(summary) => return Ok(summary),
                 Err(Failure::Overflow(why)) => self.learn_window(endpoint, &why),
-                Err(Failure::Passing { why, .. } | Failure::Token(why) | Failure::Final { why, .. }) => return Err(why),
+                Err(Failure::Final { why, .. } | Failure::Slip(why)) => {
+                    eprintln!("The summary asked in place failed ({why}): it is asked of the conversation written out.");
+                }
+                Err(Failure::Passing { why, .. } | Failure::Token(why)) => return Err(why),
             }
         }
         self.summary_written(endpoint, older).await
@@ -710,7 +718,11 @@ impl Agent {
                     budget /= 2;
                 }
                 Err(
-                    Failure::Passing { why, .. } | Failure::Token(why) | Failure::Overflow(why) | Failure::Final { why, .. },
+                    Failure::Passing { why, .. }
+                    | Failure::Token(why)
+                    | Failure::Overflow(why)
+                    | Failure::Final { why, .. }
+                    | Failure::Slip(why),
                 ) => {
                     return Err(why);
                 }
@@ -770,10 +782,11 @@ impl Agent {
     }
 
     /// One request for a summary, at `endpoint` as it is asked (`compact::in_place`, `compact::summarising`): tried
-    /// again while it fails for a reason that passes, with a token asked anew once when the gateway refuses it (the
-    /// same model asked, whatever the server says meanwhile). Its text, or none when it was cut short (it reached the
-    /// most it was let write: no summary). What it took counts with the turn (`compacting_spent`), and is told to
-    /// Polybius at once (`compact_usage`), for the agent's usage.
+    /// again while it fails for a reason that passes (and failed so once tried enough), once more when the model
+    /// slipped, with a token asked anew once when the gateway refuses it (the same model asked, whatever the server says
+    /// meanwhile). Its text, or none when it was cut short (it reached the most it was let write: no summary). What it
+    /// took counts with the turn (`compacting_spent`), and is told to Polybius at once (`compact_usage`), for the
+    /// agent's usage.
     async fn summary_request(
         &mut self,
         endpoint: &Endpoint,
@@ -826,9 +839,11 @@ impl Agent {
                 }
                 Err(Failure::Passing { why, after }) => {
                     if !retries.wait(after).await {
-                        return Err(Failure::Final { why: retries.told(&why), status: None });
+                        return Err(Failure::Passing { why: retries.told(&why), after: None });
                     }
                 }
+                Err(Failure::Slip(_)) if retries.slip() => {}
+                Err(Failure::Slip(why)) => return Err(Failure::Final { why, status: None }),
                 Err(failure) => return Err(failure),
             }
         }
@@ -1000,12 +1015,15 @@ impl Agent {
             match model::ask(&self.client, &endpoint, system, specs, messages).await {
                 Ok(answer) => return Ok((answer, endpoint)),
                 Err(Failure::Token(_)) if !fresh => fresh = true,
+                Err(Failure::Slip(_)) if retries.slip() => {}
                 Err(Failure::Passing { why, after }) => {
                     if !retries.wait(after).await {
                         return Err(retries.told(&why));
                     }
                 }
-                Err(Failure::Token(why) | Failure::Overflow(why) | Failure::Final { why, .. }) => return Err(why),
+                Err(Failure::Token(why) | Failure::Overflow(why) | Failure::Final { why, .. } | Failure::Slip(why)) => {
+                    return Err(why);
+                }
             }
         }
     }
@@ -1060,14 +1078,21 @@ fn cut_short() -> Failure {
 }
 
 /// How a request is tried again while it fails for a reason that passes: `model::ATTEMPTS` times at most, waiting
-/// between them as `model::backoff` says, `model::MOST_WAIT` in all at most.
+/// between them as `model::backoff` says, `model::MOST_WAIT` in all at most; and once, at once, after the model slipped
+/// (`Failure::Slip`).
 #[derive(Default)]
 struct Retries {
     tried: u32,
     waited: std::time::Duration,
+    slipped: bool,
 }
 
 impl Retries {
+    /// The model slipped: whether it is asked again (only the first time).
+    fn slip(&mut self) -> bool {
+        !std::mem::replace(&mut self.slipped, true)
+    }
+
     /// It is tried (once more).
     fn attempt(&mut self) {
         self.tried += 1;
