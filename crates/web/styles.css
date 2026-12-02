@@ -2877,8 +2877,8 @@
 		padding-bottom: var(--msg-inset);
 	}
 
-	/* The message a link led to, lit up a moment as it comes into view. */
-	.msg.msg-lit {
+	/* What a link led to (a message, a task: `ui::light_up`), lit up a moment as it comes into view. */
+	.lit {
 		animation: flash 2.4s ease;
 	}
 
