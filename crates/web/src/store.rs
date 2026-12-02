@@ -805,7 +805,11 @@ impl Store {
         crate::i18n::adopt(workspace.language.as_deref(), initial);
         crate::clock::adopt(workspace.clock.as_deref());
         let me = workspace.me.id;
-        crate::keep::set_me(me);
+        // What this device keeps is the person's in this workspace (its id: a channel's id is only its workspace's).
+        let slugs: Vec<&str> = workspace.workspaces.iter().map(|w| w.slug.as_str()).collect();
+        let here = workspace.workspaces.iter().find(|w| w.slug == workspace.slug).map_or(0, |w| w.id);
+        crate::keep::set_owner(me, here);
+        crate::keep::take_in_old(me, &workspace.slug, &slugs);
         self.me.set(Some(workspace.me));
         self.users.set(workspace.users);
         let mut channels = workspace.channels;

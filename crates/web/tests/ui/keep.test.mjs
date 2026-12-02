@@ -1,6 +1,7 @@
 // What a page keeps through a reload, in IndexedDB (public/ui/keep.js): a file's bytes come back as the blob they were,
-// kept as a blob where the browser takes one, else as its bytes and type (WebKit's private sessions keep no blob); and
-// the operations run in the order asked. node crates/web/tests/ui/keep.test.mjs
+// kept as a blob where the browser takes one, else as its bytes and type (WebKit's private sessions keep no blob); what
+// was kept under the keys of before moves to the keys of now; and the operations run in the order asked.
+// node crates/web/tests/ui/keep.test.mjs
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import vm from "node:vm"
@@ -72,6 +73,18 @@ function indexedDb(blobs) {
 				step()
 				return r
 			},
+			openCursor(range) {
+				const keys = sorted(range)
+				const r = {}
+				const step = () =>
+					request(() => {
+						const key = keys.shift()
+						const result = key === undefined ? null : {key, primaryKey: key, value: kept.get(key), continue: step}
+						r.onsuccess?.({target: {result}})
+					})
+				step()
+				return r
+			},
 		})
 		return t
 	}
@@ -127,6 +140,21 @@ for (const blobs of ["kept", "thrown", "failed"]) {
 		assert.equal(await api.get("1:rec:a"), null, "the piece removed was kept again after")
 	})
 }
+
+// What was kept before the keys named the workspace takes the key it has now; another person's stays as it was.
+await test("what was kept under the keys of before moves to the keys of now", async () => {
+	const {api, kept} = keep("thrown")
+	await api.put("5:up:a", picture())
+	await api.put("5:rec:4-0:9:000001", new Blob(["piece"]))
+	await api.put("6:up:c", new Blob(["another's"]))
+	await api.move("5:up:", "5@2:up:")
+	await api.move("5:rec:", "5@2:rec:")
+	assert.deepEqual([...kept.keys()].sort(), ["5@2:rec:4-0:9:000001", "5@2:up:a", "6:up:c"])
+	const back = await api.get("5@2:up:a")
+	assert.equal(back.type, "image/png")
+	assert.equal(await back.text(), "not really a picture")
+	assert.deepEqual(await Promise.all((await api.list("5@2:rec:4-0:9:")).map((b) => b.text())), ["piece"])
+})
 
 console.log(`keep.test.mjs: ${checks} passed, ${failures} failed`)
 if (failures) process.exitCode = 1
