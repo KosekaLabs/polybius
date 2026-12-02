@@ -3332,6 +3332,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// The branch Polybius committed the notes on is gone before its channel is told: nothing is said of the commit,
+    /// the step is done all the same, and the batch leaves the journal.
+    #[tokio::test]
+    async fn a_branch_gone_before_its_channel_is_told_holds_up_nothing() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-gone-branch").await;
+        let ada = &users[0];
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-alpha/a]]\n")]).await;
+        let round = state.slugs.gate.lock().await;
+        {
+            let _writes = state.writes.lock().await;
+            follow(&state, &alpha, "Fixture beta", Why::Renamed, "Ada", None).await.unwrap();
+        }
+        let moves = journaled(&*state.db.conn().await).await.unwrap();
+        let batch = moves[0].batch;
+        let pairs = moves.iter().map(|m| m.pair.clone()).collect();
+        let rewrite = Rewrite::new(pairs, &state.workspace.slug(), &state.public_origin);
+        notes(&state, &moves, &rewrite, &shelf).await.unwrap();
+        assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-beta/a]]\n");
+        let repo = state.git.path_of(shelf.id);
+        let deleted = state.git.run(&repo, &["update-ref", "-d", "refs/heads/dev"], None, 4096).await.unwrap();
+        assert!(deleted.ok, "{}", deleted.stderr);
+        told(&state, batch, &shelf).await.unwrap();
+        assert!(batch_of(&state, batch).await.unwrap()[0].done(&format!("told {}", shelf.id)));
+        let said = notices(&state, shelf.id).await;
+        assert!(said.iter().all(|s| !s.starts_with("Polybius brought")), "{said:?}");
+        drop(round);
+        idle(&state).await;
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// Addresses follow as the app reads them: relative, or at the server's own origin; their fields split by `&` or
     /// `&amp;`; their values decoded whatever the case of their escapes; the channel's whatever its case.
     #[test]
@@ -3489,12 +3523,12 @@ mod tests {
         assert!(old_lines(&state, &repo, &at, path, 4, &since, true).await.is_err(), "a line left out");
         assert!(old_lines(&state, &repo, &at, path, 2, &since, true).await.is_err(), "a line too many");
         assert!(old_lines(&state, &repo, &at, ".polybius/Gone.md", 1, &since, true).await.is_err(), "no such file");
-        // Whether the tip has the mark: not if the repository no longer has it, and an error when git cannot say.
+        // Whether the tip has the mark: not if the repository no longer has either, and an error when git cannot say.
         let mark = since.commit.as_deref().unwrap();
         assert!(!state.git.is_ancestor(&repo, &"0".repeat(40), &at).await.unwrap());
         assert!(state.git.is_ancestor(&repo, mark, &at).await.unwrap());
         assert!(!state.git.is_ancestor(&repo, &at, mark).await.unwrap());
-        assert!(state.git.is_ancestor(&repo, mark, "refs/heads/no-such-branch").await.is_err());
+        assert!(!state.git.is_ancestor(&repo, mark, "refs/heads/no-such-branch").await.unwrap());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
