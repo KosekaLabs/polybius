@@ -1,7 +1,8 @@
 //! A message's edits, kept as git keeps a file's history: its text before its first edit, then each edit as what it
 //! changed (a delta, see `delta`) and when. The current text stays the message's body, so nothing that reads messages
-//! changes, and every version is rebuilt from the first, exactly. Only its author edits a message, so every edit is
-//! theirs. An edit that changes nothing is none.
+//! changes, and every version is rebuilt from the first, exactly. Only its author edits a message, and Polybius, as
+//! its links follow a renamed channel (`slugs`): every edit is the author's but Polybius's, which say so. An edit that
+//! changes nothing is none.
 //!
 //! A message edited before Polybius kept edits begins its history with its text as it was then: the first version kept
 //! is dated by that older edit, and what came before it is unknown.
@@ -29,6 +30,8 @@ pub struct Version {
     /// first; when the edit was made, for the others.
     pub at: i64,
     pub text: String,
+    /// Polybius made the edit that gave it, not the message's author.
+    pub by_polybius: bool,
 }
 
 /// One edit as kept: its number, when it was made, and what it changed from the version before.
@@ -37,6 +40,8 @@ pub struct Edit {
     pub n: i64,
     pub at: i64,
     pub delta: delta::Delta,
+    /// Polybius made it, not the message's author.
+    pub by_polybius: bool,
 }
 
 /// A message's history as kept: its first version, then its edits, in order.
@@ -56,7 +61,7 @@ impl History {
         for edit in &self.edits {
             let before = &versions[versions.len() - 1].text;
             let text = delta::apply(before, &edit.delta).map_err(|e| format!("Edit {} cannot be read back: {e}", edit.n))?;
-            versions.push(Version { n: edit.n, at: edit.at, text });
+            versions.push(Version { n: edit.n, at: edit.at, text, by_polybius: edit.by_polybius });
         }
         Ok(versions)
     }
@@ -76,11 +81,38 @@ pub(crate) async fn record(
     after: &str,
     at: i64,
 ) -> turso::Result<()> {
-    let n = first_kept(conn, message, before).await? + 1;
+    keep(conn, message.id, message.edited_at.unwrap_or(message.created_at), before, after, at, false).await
+}
+
+/// Keeps the edit Polybius made of the message `id` (as its links followed a renamed channel, see `slugs`) from
+/// `before` to `after`, at `at`, on `conn`, which the caller holds (in its transaction): `since` is when its text took
+/// its place (its last edit, else its posting), for its first version if its history begins here.
+pub(crate) async fn record_by_polybius(
+    conn: &turso::Connection,
+    id: Id,
+    since: i64,
+    before: &str,
+    after: &str,
+    at: i64,
+) -> turso::Result<()> {
+    keep(conn, id, since, before, after, at, true).await
+}
+
+/// Keeps an edit of the message `id` (see `record`).
+async fn keep(
+    conn: &turso::Connection,
+    id: Id,
+    since: i64,
+    before: &str,
+    after: &str,
+    at: i64,
+    by_polybius: bool,
+) -> turso::Result<()> {
+    let n = first_kept(conn, id, since, before).await? + 1;
     let change = delta::to_json(&delta::between(before, after));
     conn.execute(
-        "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)",
-        (message.id, n, at, change.as_str()),
+        "INSERT INTO message_edits (message_id, n, at, change, by_polybius) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (id, n, at, change.as_str(), i64::from(by_polybius)),
     )
     .await?;
     Ok(())
@@ -89,14 +121,14 @@ pub(crate) async fn record(
 /// Keeps the text of `message` as it is now as its first version, if its history has not begun (files are added to
 /// it, its text unchanged, and it is dated anew: its history still says it was posted with that text).
 pub(crate) async fn keep_first(conn: &turso::Connection, message: &Message) -> turso::Result<()> {
-    first_kept(conn, message, &message.body).await.map(drop)
+    first_kept(conn, message.id, message.edited_at.unwrap_or(message.created_at), &message.body).await.map(drop)
 }
 
-/// The number of the last version kept of `message`, after keeping `before` (its text before an edit) as its first
-/// if its history has not begun.
-async fn first_kept(conn: &turso::Connection, message: &Message, before: &str) -> turso::Result<i64> {
+/// The number of the last version kept of the message `id`, after keeping `before` (its text before an edit, which
+/// took its place at `since`) as its first if its history has not begun.
+async fn first_kept(conn: &turso::Connection, id: Id, since: i64, before: &str) -> turso::Result<i64> {
     let last: Option<i64> = {
-        let mut rows = conn.query("SELECT MAX(n) FROM message_edits WHERE message_id = ?1", [message.id]).await?;
+        let mut rows = conn.query("SELECT MAX(n) FROM message_edits WHERE message_id = ?1", [id]).await?;
         match rows.next().await? {
             Some(row) => row.get(0)?,
             None => None,
@@ -105,34 +137,37 @@ async fn first_kept(conn: &turso::Connection, message: &Message, before: &str) -
     if let Some(last) = last {
         return Ok(last);
     }
-    let since = message.edited_at.unwrap_or(message.created_at);
-    conn.execute("INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, 0, ?2, ?3)", (message.id, since, before))
-        .await?;
+    conn.execute("INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, 0, ?2, ?3)", (id, since, before)).await?;
     Ok(0)
 }
 
 /// The history of `message`: as kept, or, for one never edited since Polybius kept edits, its text as it is (dated by
 /// its last edit, if it was edited before).
 pub async fn history(db: &Db, message: &Message) -> ApiResult<History> {
-    let rows: Vec<(i64, i64, String)> = {
+    let rows: Vec<(i64, i64, String, bool)> = {
         let conn = db.conn().await;
-        let mut rows =
-            conn.query("SELECT n, at, change FROM message_edits WHERE message_id = ?1 ORDER BY n", [message.id]).await?;
+        let sql = "SELECT n, at, change, by_polybius FROM message_edits WHERE message_id = ?1 ORDER BY n";
+        let mut rows = conn.query(sql, [message.id]).await?;
         let mut found = Vec::new();
         while let Some(row) = rows.next().await? {
-            found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            found.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<i64>(3)? != 0));
         }
         found
     };
     let mut rows = rows.into_iter();
     let first = match rows.next() {
-        Some((0, at, text)) => Version { n: 0, at, text },
-        _ => Version { n: 0, at: message.edited_at.unwrap_or(message.created_at), text: message.body.clone() },
+        Some((0, at, text, _)) => Version { n: 0, at, text, by_polybius: false },
+        _ => Version {
+            n: 0,
+            at: message.edited_at.unwrap_or(message.created_at),
+            text: message.body.clone(),
+            by_polybius: false,
+        },
     };
     let mut edits = Vec::new();
-    for (n, at, change) in rows {
+    for (n, at, change, by_polybius) in rows {
         match delta::from_json(&change) {
-            Ok(delta) => edits.push(Edit { n, at, delta }),
+            Ok(delta) => edits.push(Edit { n, at, delta, by_polybius }),
             Err(problem) => {
                 tracing::error!("Edit {n} of message {} cannot be read: {problem}", message.id);
                 return Err(crate::error::ApiError::Internal);
@@ -204,7 +239,7 @@ pub async fn versions(
         message_id: id,
         posted_at: message.created_at,
         from_posting: history.as_posted(),
-        versions: versions.into_iter().map(|v| MessageVersion { at: v.at, body: v.text }).collect(),
+        versions: versions.into_iter().map(|v| MessageVersion { at: v.at, body: v.text, by_polybius: v.by_polybius }).collect(),
     }))
 }
 

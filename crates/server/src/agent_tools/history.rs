@@ -35,12 +35,16 @@ pub(super) async fn edits(state: &AppState, caller: &Caller, arguments: &Value) 
         .iter()
         .zip(versions.windows(2))
         .map(|(edit, pair)| {
-            json!({
+            let mut shown = json!({
                 "edit": edit.n,
                 "at": time(edit.at, true),
                 "after_posting": message_edits::after_posting(edit.at - message.created_at),
                 "changed": named(&message_edits::delta::shown(&pair[0].text, &edit.delta)),
-            })
+            });
+            if edit.by_polybius {
+                shown["by"] = json!("Polybius");
+            }
+            shown
         })
         .collect();
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;

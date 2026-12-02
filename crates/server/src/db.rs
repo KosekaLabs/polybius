@@ -886,7 +886,8 @@ Retired: agents no longer ask for this, so nothing was done.'
     // it, and how far a step that goes in parts has gone. In every workspace, the batches whose links its messages
     // follow, by the workspace they came from (`slug_links_done`): the newest message they stop at, how far they went,
     // how many messages followed each move (a comma between), and whether they are done, so that no part is ever taken
-    // twice and what it did is never lost.
+    // twice and what it did is never lost. The edits Polybius makes as a message's or a memory's links follow, told
+    // apart in their histories (`by_polybius`: a memory's text as it is now, and each earlier one), as Polybius's.
     "
     CREATE TABLE slug_moves (
         batch INTEGER NOT NULL,
@@ -922,6 +923,9 @@ Retired: agents no longer ask for this, so nothing was done.'
         done INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (origin, batch)
     );
+    ALTER TABLE message_edits ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE memories ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE memory_revisions ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
     ",
 ];
 

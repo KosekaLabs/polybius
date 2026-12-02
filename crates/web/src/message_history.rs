@@ -24,10 +24,17 @@ pub fn edited_tip(message: &Message) -> String {
     }
 }
 
-/// What a version is labelled with: when it was posted (the first, when it is the text as posted), or edited.
+/// What a version is labelled with: when it was posted (the first, when it is the text as posted), or edited, and by
+/// Polybius when it made the edit (as the message's links followed a renamed channel).
 fn label(index: usize, version: &MessageVersion, as_posted: bool) -> String {
     let when = crate::reads::when(version.at);
-    if index == 0 && as_posted { trf("Posted {when}", &[("when", &when)]) } else { trf("Edited {when}", &[("when", &when)]) }
+    if index == 0 && as_posted {
+        trf("Posted {when}", &[("when", &when)])
+    } else if version.by_polybius {
+        trf("Edited by Polybius {when}", &[("when", &when)])
+    } else {
+        trf("Edited {when}", &[("when", &when)])
+    }
 }
 
 /// The versions of the message `id`, newest first, each with when it took the message's place: what the dialog opened

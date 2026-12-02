@@ -537,10 +537,18 @@ pub async fn edit_channel(
         let name = form.display_name.as_deref().map(clean_channel_name).transpose()?;
         let topic = form.topic.as_deref().map(clean_topic);
         let icon = form.icon.as_deref().map(clean_icon).transpose()?;
+        // (What the move's notes stop at, read before the writes, so that no one posting waits for it: see `slugs::Tips`.)
+        let tips = match &name {
+            Some(name) => {
+                let channel = channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
+                crate::slugs::tips_for(&state, &channel, name, crate::slugs::Why::Renamed).await?
+            }
+            None => None,
+        };
         let _gate = state.writes.lock().await;
         let before = channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
         if let Some(name) = &name {
-            crate::slugs::follow(&state, &before, name, crate::slugs::Why::Renamed, &me.display_name).await?;
+            crate::slugs::follow(&state, &before, name, crate::slugs::Why::Renamed, &me.display_name, tips).await?;
         }
         {
             let conn = state.db.conn().await;

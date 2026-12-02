@@ -1695,6 +1695,9 @@ pub struct MessageHistory {
 pub struct MessageVersion {
     pub at: Timestamp,
     pub body: String,
+    /// Polybius made the edit that gave it (as its links followed a renamed channel), not the message's author.
+    #[serde(default)]
+    pub by_polybius: bool,
 }
 
 /// What an agent asks people for, on a card (`POST /api/agent/requests/{id}` decides it): a new version of an
