@@ -44,7 +44,7 @@ mod redux;
 mod worker;
 pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
-pub use worker::{Part, WORKER, worker};
+pub use worker::{Part, Reached, WORKER, worker};
 #[cfg(test)]
 pub(crate) use worker::{pass, receive, socket_pair};
 #[cfg(test)]
@@ -557,45 +557,51 @@ const SETTLE: f64 = 1.0;
 /// The part of a recording from `from` seconds to `to` (its end if none), decoded, mono at the model's 16 kHz. (Only that
 /// part is kept and resampled: a part of a long recording, or of an hour of video, costs the memory the part does, not
 /// the whole; and a part far into it is sought, not decoded from the start, where the recording allows it.) With
-/// whether it was decoded from the recording's start to reach the part all the same (see `decode_opened`).
-fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<(Vec<f32>, bool), String> {
-    decode_opened(|| std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}")), from, to)
-}
-
-/// The same, of a recording open (handed to the worker: see `worker::pass`), read from its start each time.
-fn decode_file(file: &std::fs::File, from: f64, to: Option<f64>) -> Result<(Vec<f32>, bool), String> {
-    use std::io::{Seek, SeekFrom};
+/// how the part was reached (see `decode_opened`).
+fn decode(path: &Path, from: f64, to: Option<f64>) -> Result<(Vec<f32>, Reached), String> {
     let open = || {
-        let mut file = file.try_clone().map_err(|e| format!("Could not read the recording: {e}"))?;
-        file.seek(SeekFrom::Start(0)).map_err(|e| format!("Could not read the recording: {e}"))?;
-        Ok(file)
+        let file = std::fs::File::open(path).map_err(|e| format!("Could not open the recording: {e}"))?;
+        Ok(Box::new(file) as Box<dyn symphonia::core::io::MediaSource>)
     };
     decode_opened(open, from, to)
 }
 
-/// The same, of the recording `open` opens, at its start (once, or twice when the seek fails); with whether a part far
-/// into it was decoded from its start, the seek having failed (the recording cannot be sought in, there at least).
+/// The same, of a recording open (handed to the worker: see `worker::pass`), read from its start each time.
+fn decode_file(file: &std::fs::File, from: f64, to: Option<f64>) -> Result<(Vec<f32>, Reached), String> {
+    use std::io::{Seek, SeekFrom};
+    let open = || {
+        let mut file = file.try_clone().map_err(|e| format!("Could not read the recording: {e}"))?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| format!("Could not read the recording: {e}"))?;
+        Ok(Box::new(file) as Box<dyn symphonia::core::io::MediaSource>)
+    };
+    decode_opened(open, from, to)
+}
+
+/// The same, of the recording `open` opens, at its start (once, or twice when the seek fails); with how the part was
+/// reached: near the start, decoded from it; sought; or decoded from the start, the seek having failed (the recording
+/// cannot be sought in, there at least).
 fn decode_opened(
-    open: impl Fn() -> Result<std::fs::File, String>,
+    open: impl Fn() -> Result<Box<dyn symphonia::core::io::MediaSource>, String>,
     from: f64,
     to: Option<f64>,
-) -> Result<(Vec<f32>, bool), String> {
+) -> Result<(Vec<f32>, Reached), String> {
     // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
     let margin = 0.05;
     let start = (from - margin).max(0.0);
     let end = to.map(|to| to + margin);
-    let (decoded, fell_back) = match decode_part(Box::new(open()?), start, end, true) {
+    let tried = if start > SEEK_PAST { Reached::Sought } else { Reached::Near };
+    let (decoded, reached) = match decode_part(open()?, start, end, true) {
         // (One that cannot be sought in, or not to before the part, or that fails once sought in: decoded from its
         // start, as any short one is.)
-        Err(_) if start > SEEK_PAST => (decode_part(Box::new(open()?), start, end, false), true),
-        decoded => (decoded, false),
+        Err(_) if start > SEEK_PAST => (decode_part(open()?, start, end, false), Reached::FellBack),
+        decoded => (decoded, tried),
     };
     let (wider, rate) = decoded.map_err(|e| format!("Could not decode the recording: {e}"))?;
     let target = redux::RATE as u32;
     let before = from.max(0.0) - start;
     let resampled = resample(&wider, rate, target);
     let length = to.map(|to| (to - from).max(0.0));
-    Ok((between(&resampled, target, before, length.map(|length| before + length)).to_vec(), fell_back))
+    Ok((between(&resampled, target, before, length.map(|length| before + length)).to_vec(), reached))
 }
 
 /// The part of `audio` (mono, at `rate` Hz) from `from` seconds to `to` (its end if none).
@@ -653,6 +659,32 @@ pub fn measure(path: &Path) -> Result<i64, String> {
 /// The same, of an open file, stopped (an error) as soon as `stop` is set: what asked for it went away.
 pub fn measure_file(file: std::fs::File, stop: &AtomicBool) -> Result<i64, String> {
     measure_from(Box::new(file), stop).map_err(|e| format!("Could not decode the recording: {e}"))
+}
+
+/// How long an open recording says it lasts, in seconds, by what its container declares (its header, its index): read
+/// in a moment, never decoded, and taken at its word (a recording made in pieces may declare none, or a wrong one: its
+/// true length is `measure_file`'s). None when it declares nothing, or cannot be read.
+pub fn declared(file: std::fs::File) -> Option<f64> {
+    use symphonia::core::{
+        formats::{FormatOptions, TrackType, probe::Hint},
+        io::MediaSourceStream,
+        meta::MetadataOptions,
+    };
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let format = symphonia::default::get_probe()
+        .probe(&Hint::new(), stream, FormatOptions::default(), MetadataOptions::default())
+        .ok()?;
+    let track = format.default_track(TrackType::Audio)?;
+    let by_duration = track.time_base.zip(track.duration).and_then(|(base, length)| base.calc_duration(length));
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = match by_duration {
+        Some(time) => time.as_secs_f64(),
+        None => {
+            let rate = track.codec_params.as_ref()?.audio()?.sample_rate?;
+            track.num_frames? as f64 / f64::from(rate)
+        }
+    };
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
 /// Whether an open recording of `seconds` can be sought in (to its middle) and decoded there, so that a part far into
@@ -1138,6 +1170,46 @@ mod tests {
         assert!(began.is_some_and(|at| at > 15 * 16_000 && at <= 19 * 16_000), "{began:?}");
         // Near the start, nothing is sought.
         assert_eq!(decode_part(recording(), 5.0, Some(6.0), true).unwrap().0.len(), 16_000);
+    }
+
+    #[test]
+    fn a_part_far_into_a_recording_that_cannot_be_sought_in_is_decoded_from_its_start_and_said_so() {
+        use symphonia::core::io::MediaSource;
+        /// A recording read from a source whose length is unknown (as a pipe's is): an Ogg cannot be sought in there.
+        struct Unsized(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for Unsized {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::io::Read::read(&mut self.0, buf)
+            }
+        }
+        impl std::io::Seek for Unsized {
+            fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+                std::io::Seek::seek(&mut self.0, to)
+            }
+        }
+        impl MediaSource for Unsized {
+            fn is_seekable(&self) -> bool {
+                true
+            }
+            fn byte_len(&self) -> Option<u64> {
+                None
+            }
+        }
+        // Thirty seconds of Opus in Ogg, from a file, and from a source of unknown length.
+        let bytes = ogg_opus(1500);
+        let file = || Ok(Box::new(std::io::Cursor::new(bytes.clone())) as Box<dyn MediaSource>);
+        let unsized_ = || Ok(Box::new(Unsized(std::io::Cursor::new(bytes.clone()))) as Box<dyn MediaSource>);
+        let (sought, reached) = decode_opened(file, 20.0, Some(21.0)).unwrap();
+        assert_eq!((sought.len(), reached), (16_000, Reached::Sought));
+        let (decoded, reached) = decode_opened(unsized_, 20.0, Some(21.0)).unwrap();
+        assert_eq!((decoded.len(), reached), (16_000, Reached::FellBack));
+        // The same sound either way, within what the decoder started again a moment before may change.
+        let energy = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+        let sound = energy(&decoded, &vec![0.0; decoded.len()]);
+        assert!(sound > 0.0 && energy(&sought, &decoded) < sound * 1e-3, "{} against {sound}", energy(&sought, &decoded));
+        // Near the start, nothing is sought, in either.
+        assert_eq!(decode_opened(file, 5.0, Some(6.0)).unwrap().1, Reached::Near);
+        assert_eq!(decode_opened(unsized_, 5.0, Some(6.0)).unwrap().1, Reached::Near);
     }
 
     #[test]
