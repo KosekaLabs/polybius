@@ -190,7 +190,8 @@ pub fn TasksView() -> View {
     });
     let page = create_node_ref();
     let missing = Some(tr("That task could not be shown here."));
-    crate::ui::light_up(store.task_target, page, "data-task", |t| t.task.id.clone(), |t| t.read, missing);
+    let (key, read, scroll) = (|t: &Target| t.task.id.clone(), |t: &Target| t.read, web_sys::ScrollBehavior::Smooth);
+    crate::ui::light_up(store.task_target, page, "data-task", key, read, missing, scroll);
     view! {
         section(class="tasks-page relative h-full") {
             header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {

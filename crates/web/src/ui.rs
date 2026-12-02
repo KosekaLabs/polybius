@@ -502,43 +502,98 @@ pub fn before_reorder() {
     }
 }
 
-/// How many times `light_up` looks again for what a link led to once what it is in has loaded, every 50 ms: 3 s, as it
-/// is laid out (a view fading in, a page of messages put in place).
-const LOOKS: u32 = 60;
+/// How often `light_up` looks for what a link led to, in milliseconds.
+const LOOK_EVERY_MS: u32 = 50;
 
-/// Brings what a link led to (`target`: a message, a task, a comment on a line) into view in `list`, and lights it up a
-/// moment (the shared `.lit`), once it shows there: the element whose `attribute` is its `key`. It is looked for every
-/// 50 ms until what it is in has loaded (`loaded`), then for 3 s at most (`LOOKS`). `target` is cleared once it is
-/// found, or given up on: then `missing`, if given, is said (the store's notice), never nothing where a person asked.
-pub fn light_up<T: Clone + PartialEq + 'static>(
+/// How long `light_up` looks for what a link led to once what it is in has loaded: 3 s, as it is laid out (a view
+/// fading in, a page of messages put in place).
+const LOOK_MS: f64 = 3_000.0;
+
+/// How long `light_up` waits for what a link led to to be read (a slow answer, a page opening): 15 s, then it is given
+/// up.
+const WAIT_MS: f64 = 15_000.0;
+
+/// Brings what a link led to (`target`: a message, a task, a comment on a line) into view in `list` (`scroll`: smoothly,
+/// or at once where a list loads more as it moves), and lights it up a moment (the shared `.lit`), once it shows there:
+/// the element whose `attribute` is its `key`. It is looked for every 50 ms while it is being read (until `loaded`
+/// says it is in what the list shows), for 15 s at most (`WAIT_MS`), then for 3 s at most (`LOOK_MS`). `target` is
+/// cleared once it is found, or given up on: then `missing`, if given, is said (the store's notice), never nothing
+/// where a person asked. Set again, it is looked for again from the start; the looking ends with what called it.
+pub fn light_up<T, L>(
     target: Signal<Option<T>>,
     list: NodeRef,
     attribute: &'static str,
     key: fn(&T) -> String,
-    loaded: fn(&T) -> bool,
+    loaded: L,
     missing: Option<&'static str>,
-) {
+    scroll: web_sys::ScrollBehavior,
+) where
+    T: Clone + PartialEq + 'static,
+    L: Fn(&T) -> bool + Copy + 'static,
+{
     let store = try_use_context::<Store>();
+    // (Counts each time it is set: one looking at a time, the latest. Gone with what called it, as its node is.)
+    let round = create_signal(0u64);
     create_effect(move || {
         let Some(sought) = target.get_clone() else { return };
-        let selector = format!("[{attribute}=\"{}\"]", key(&sought));
-        look_for(Looking { target, list, selector, loaded, missing: missing.zip(store) }, sought, 0);
+        let this = round.get_untracked() + 1;
+        round.set_silent(this);
+        let looking = Looking {
+            target,
+            list,
+            round: (round, this),
+            selector: format!("[{attribute}=\"{}\"]", key(&sought)),
+            loaded,
+            missing: missing.zip(store),
+            scroll,
+            since: js_sys::Date::now(),
+            loaded_since: None,
+        };
+        look_for(looking, sought, 0);
     });
 }
 
-/// What `light_up` looks for, and where.
-struct Looking<T: 'static> {
+/// What `light_up` looks for, where, and since when.
+struct Looking<T: 'static, L> {
     target: Signal<Option<T>>,
     list: NodeRef,
+    /// The looking's counter, and its own count: a later one, or its owner gone, ends it.
+    round: (Signal<u64>, u64),
     selector: String,
-    loaded: fn(&T) -> bool,
+    loaded: L,
     missing: Option<(&'static str, Store)>,
+    scroll: web_sys::ScrollBehavior,
+    /// When it started, and when what it is in was first seen loaded.
+    since: f64,
+    loaded_since: Option<f64>,
 }
 
-fn look_for<T: Clone + PartialEq + 'static>(looking: Looking<T>, sought: T, tries: u32) {
-    gloo_timers::callback::Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
-        let target = looking.target;
-        if !target.is_alive() || target.with_untracked(|t| t.as_ref() != Some(&sought)) {
+impl<T: PartialEq, L> Looking<T, L> {
+    /// Whether this looking is still the one wanted: its owner is there, and its target is what it looks for.
+    fn wanted(&self, sought: &T) -> bool {
+        let (round, this) = self.round;
+        round.is_alive()
+            && round.get_untracked() == this
+            && self.target.is_alive()
+            && self.target.with_untracked(|t| t.as_ref() == Some(sought))
+    }
+
+    /// Lets the target go, unfound, and says so.
+    fn give_up(&self) {
+        self.target.set(None);
+        if let Some((words, store)) = self.missing {
+            store.notice.set(Some(words.to_owned()));
+        }
+    }
+}
+
+fn look_for<T, L>(mut looking: Looking<T, L>, sought: T, delay: u32)
+where
+    T: Clone + PartialEq + 'static,
+    L: Fn(&T) -> bool + Copy + 'static,
+{
+    gloo_timers::callback::Timeout::new(delay, move || {
+        if !looking.wanted(&sought) {
             return;
         }
         let found = looking
@@ -546,29 +601,33 @@ fn look_for<T: Clone + PartialEq + 'static>(looking: Looking<T>, sought: T, trie
             .try_get()
             .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
             .and_then(|l| l.query_selector(&looking.selector).ok().flatten());
-        let Some(element) = found else {
-            // (Counted only once what it is in has loaded: until then, it is waited for.)
-            let tries = if (looking.loaded)(&sought) { tries + 1 } else { tries.min(1) };
-            if tries <= LOOKS {
-                look_for(looking, sought, tries);
-            } else {
-                target.set(None);
-                if let Some((words, store)) = looking.missing {
-                    store.notice.set(Some(words.to_owned()));
-                }
-            }
+        if let Some(element) = found {
+            light(&element, looking.scroll);
+            looking.target.set(None);
             return;
+        }
+        // (The 3 s count once what it is in has loaded; until then, it is waited for, 15 s at most.)
+        let now = js_sys::Date::now();
+        let over = if (looking.loaded)(&sought) {
+            now - *looking.loaded_since.get_or_insert(now) > LOOK_MS
+        } else {
+            now - looking.since > WAIT_MS
         };
-        light(&element);
-        target.set(None);
+        if over {
+            looking.give_up();
+        } else {
+            look_for(looking, sought, LOOK_EVERY_MS);
+        }
     })
     .forget();
 }
 
-/// Brings `element` into view and lights it up a moment (`.lit`), again if it was lit already.
-fn light(element: &web_sys::Element) {
+/// Brings `element` into view (`scroll`, at once where the person asks for less motion) and lights it up a moment
+/// (`.lit`), again if it was lit already.
+fn light(element: &web_sys::Element, scroll: web_sys::ScrollBehavior) {
     let options = web_sys::ScrollIntoViewOptions::new();
     options.set_block(web_sys::ScrollLogicalPosition::Center);
+    options.set_behavior(if reduced_motion() { web_sys::ScrollBehavior::Auto } else { scroll });
     element.scroll_into_view_with_scroll_into_view_options(&options);
     let classes = element.class_list();
     let _ = classes.remove_1("lit");
@@ -580,6 +639,13 @@ fn light(element: &web_sys::Element) {
         let _ = element.class_list().remove_1("lit");
     })
     .forget();
+}
+
+/// Whether the person asks for less motion (`prefers-reduced-motion`): what would glide or play moves at once, or not.
+pub fn reduced_motion() -> bool {
+    web_sys::window()
+        .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
+        .is_some_and(|q| q.matches())
 }
 
 /// Whether an element shows: in sight (`in_sight`), and not in a view kept hidden under another (`layer_class`).

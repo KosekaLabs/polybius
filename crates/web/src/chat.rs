@@ -1107,9 +1107,7 @@ fn glide_to_end(node: NodeRef) {
     let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else {
         return;
     };
-    let reduce = web_sys::window()
-        .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
-        .is_some_and(|m| m.matches());
+    let reduce = crate::ui::reduced_motion();
     let glide = GLIDES.with(|g| {
         g.set(g.get().wrapping_add(1));
         g.get().to_string()
@@ -1244,7 +1242,7 @@ fn glide(list: &web_sys::HtmlElement, moved: f64) {
     if moved.abs() < 1.0 || !root.class_list().contains("own-keyboard-moving") {
         return;
     }
-    if window.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches()) {
+    if crate::ui::reduced_motion() {
         return;
     }
     let style = window.get_computed_style(&root).ok().flatten();
@@ -1783,7 +1781,9 @@ fn conversation_body(
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
     let newer_ahead = load_newer_ahead(store, list);
-    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string, |_| true, None);
+    // (At once: a conversation loads more as it moves, which a glide through it would set off.)
+    let scroll = web_sys::ScrollBehavior::Auto;
+    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string, |_| true, None, scroll);
     let away = create_signal(false);
     // (Set only when it changes: a scroll otherwise changes nothing of the page.)
     let note_away = move || {
@@ -1912,7 +1912,8 @@ pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
-    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string, |_| true, None);
+    let scroll = web_sys::ScrollBehavior::Smooth;
+    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string, |_| true, None, scroll);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());

@@ -457,9 +457,7 @@ fn look_for_heading(store: Store, path: String, wanted: String, tries: u32) {
         };
         let options = web_sys::ScrollIntoViewOptions::new();
         options.set_block(web_sys::ScrollLogicalPosition::Start);
-        let reduced = web_sys::window()
-            .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
-            .is_some_and(|q| q.matches());
+        let reduced = crate::ui::reduced_motion();
         options.set_behavior(if reduced { web_sys::ScrollBehavior::Auto } else { web_sys::ScrollBehavior::Smooth });
         element.scroll_into_view_with_scroll_into_view_options(&options);
     })
