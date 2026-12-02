@@ -203,13 +203,23 @@ pub async fn me(State(state): State<AppState>, access: crate::access::Access) ->
     Ok(Json(Session { me: access.me, powers: access.standing.powers, workspaces }))
 }
 
-/// `DELETE /api/session`: signs out.
+/// Whether a cookie's name is one a session of Polybius goes by: `polybius_session`, or it with a port after it.
+fn names_a_session(name: &str) -> bool {
+    name.strip_prefix(SESSION_COOKIE).is_some_and(|rest| {
+        rest.is_empty() || rest.strip_prefix('_').is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
+    })
+}
+
+/// `DELETE /api/session`: signs out. Every session the request carries ends, under any of the names a session goes by:
+/// one opened before the port changed (`address::change`) is under the name of then, and stays in the browser. (A
+/// session of another server on the same host is unknown here, and stays open.) The cookie under the current name is
+/// cleared; the others are left, since they may be another server's.
 pub async fn sign_out(State(state): State<AppState>, jar: CookieJar) -> ApiResult<CookieJar> {
-    let name = state.install().session_cookie();
-    if let Some(cookie) = jar.get(&name) {
-        state.accounts.conn().await.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(cookie.value())]).await?;
+    let conn = state.accounts.conn().await;
+    for cookie in jar.iter().filter(|cookie| names_a_session(cookie.name())) {
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash(cookie.value())]).await?;
     }
-    Ok(jar.remove(Cookie::build(name).path("/")))
+    Ok(jar.remove(Cookie::build(state.install().session_cookie()).path("/")))
 }
 
 /// `DELETE /api/sessions`: signs the person out of every device, this one too. Every session of theirs ends (each page
@@ -411,6 +421,17 @@ pub async fn is_empty(accounts: &Db) -> ApiResult<bool> {
 mod tests {
     use super::*;
 
+    /// Signing out knows a session's cookie under any of its names, and no other cookie.
+    #[test]
+    fn the_names_a_session_goes_by() {
+        for name in ["polybius_session", "polybius_session_3501", "polybius_session_8443"] {
+            assert!(names_a_session(name), "{name}");
+        }
+        for name in ["polybius_sessions", "polybius_session_", "polybius_session_0", "polybius_session_x", "other", "theme"] {
+            assert!(!names_a_session(name), "{name}");
+        }
+    }
+
     /// Two servers on one host, the live one and a test server beside it, keep their sign-ins apart: the cookie is
     /// named after the port the address shows, and an address without one (or with the default one) keeps the plain
     /// name.
@@ -532,6 +553,39 @@ mod tests {
             assert_eq!(session_open(&state.accounts, &token_hash(cookie.value())).await, open);
         }
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM push_subscriptions").await, 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Signing out ends the session under the current name, and the one kept under the name of before the port
+    /// changed; another person's stays open.
+    #[tokio::test]
+    async fn signing_out_ends_the_sessions_under_every_name() {
+        use axum::extract::State;
+        let folder = std::env::temp_dir().join(format!("polybius-sign-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let state = crate::open_workspace(crate::layout::Layout::within(&folder)).await.unwrap();
+        let first = create_invite(&state, None).await.unwrap();
+        let ada = create_account(&state, "ada", "Ada", None, &token_hash(&first.token)).await.unwrap();
+        let other = create_invite(&state, Some(ada.id)).await.unwrap();
+        let bo = create_account(&state, "bo", "Bo", None, &token_hash(&other.token)).await.unwrap();
+        let (now, before, bos) = (
+            open_session(&state, ada.id).await.unwrap(),
+            open_session(&state, ada.id).await.unwrap(),
+            open_session(&state, bo.id).await.unwrap(),
+        );
+        let old_name = format!("{SESSION_COOKIE}_9999");
+        assert_ne!(old_name, state.install().session_cookie());
+        let jar = CookieJar::new()
+            .add(now.clone())
+            .add(Cookie::new(old_name.clone(), before.value().to_owned()))
+            .add(Cookie::new("theme", "dark"));
+        let jar = sign_out(State(state.clone()), jar).await.unwrap();
+        assert!(jar.get(&state.install().session_cookie()).is_none_or(|c| c.value().is_empty()));
+        for (cookie, open) in [(&now, false), (&before, false), (&bos, true)] {
+            assert_eq!(session_open(&state.accounts, &token_hash(cookie.value())).await, open);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&folder);
     }
