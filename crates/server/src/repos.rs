@@ -117,9 +117,10 @@ pub fn host_of(public_origin: &str) -> &str {
 
 impl Identity {
     /// Polybius itself, for what it commits on its own, for no one (a channel's notes following other channels' new
-    /// slugs, see `slugs`): `Polybius <polybius@host>`, the name its own entries in the logs go by.
+    /// slugs, see `slugs`): `Polybius <polybius+notes@host>`, the name its own entries in the logs go by, at an address
+    /// no username can make (none has a `+`), so that no account is ever credited with what it commits.
     pub fn polybius(public_origin: &str) -> Self {
-        Self { name: "Polybius".to_owned(), address: format!("polybius@{}", host_of(public_origin)) }
+        Self { name: "Polybius".to_owned(), address: format!("{}+notes@{}", crate::auth::OWN_HANDLE, host_of(public_origin)) }
     }
 
     pub fn of(user: &User, public_origin: &str) -> Self {

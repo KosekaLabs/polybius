@@ -882,7 +882,8 @@ Retired: agents no longer ask for this, so nothing was done.'
     // repository's name before and after, why it moved and for whom, the steps done and what each moved, written in the
     // same transaction as its new slug and removed once every step is done, so a move a stop cut short is finished at
     // the next start. In every workspace, the batches whose links its messages followed already, by the workspace they
-    // came from (`slug_links_done`), so that step is never taken twice.
+    // came from (`slug_links_done`), with how many messages followed each move (a comma between), so that step is never
+    // taken twice and what it did is never lost.
     "
     CREATE TABLE slug_moves (
         batch INTEGER NOT NULL,
@@ -904,6 +905,7 @@ Retired: agents no longer ask for this, so nothing was done.'
     CREATE TABLE slug_links_done (
         origin INTEGER NOT NULL,
         batch INTEGER NOT NULL,
+        messages TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (origin, batch)
     );
     ",

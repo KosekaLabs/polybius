@@ -1291,11 +1291,13 @@ pub async fn post_notice(
 /// Says something of Polybius's own in a channel about a change no agent's work is behind (its notes following other
 /// channels' new slugs, see `slugs`): a notice shown as Polybius's, as `post_notice`'s are, its words kept for each
 /// reader's language, standing as from `about` (who the change is for, else the channel's creator: someone always).
-/// Called with the workspace's writes held. Nobody is notified of it, and no agent answers it.
+/// Takes the workspace's writes while it writes it (so never call it with them held). Nobody is notified of it, and no
+/// agent answers it.
 pub async fn post_own_notice(state: &AppState, channel: &Channel, about: Id, notice: &Notice) -> ApiResult<Message> {
     let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
     let record = notice_record(true, notice);
     let message_id = {
+        let _gate = state.writes.lock().await;
         let conn = state.db.conn().await;
         conn.execute(
             "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push)
@@ -1704,6 +1706,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(old_folder.join("data/run.log")).unwrap(), "kept");
         assert_eq!(state.git.path_of(first.id), old_folder.join("repository.git"));
         assert!(state.git.refs(&state.git.path_of(first.id)).await.is_ok());
+        // (What follows the slug follows it in a round of its own, posting never waiting for it.)
+        crate::slugs::idle(&state).await;
         let linked = message_by_id(&state.db, linking.id).await.unwrap().unwrap();
         assert_eq!(
             linked.body,
