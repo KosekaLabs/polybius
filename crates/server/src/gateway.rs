@@ -19,8 +19,10 @@
 //!   Polybius's harness sends, and standard ones that change only how the model writes), so nothing is kept at the
 //!   provider's or read from what it keeps (Responses' `store` only false, no `previous_response_id`, `conversation`,
 //!   `prompt` or `background`; no Gemini `cachedContent`); its tools functions alone, which the harness runs, never one
-//!   the provider runs itself (a search, files, code, a computer, an MCP server: `hosted`); and no file the provider
-//!   keeps, named by its id or its address there (`kept_file`). What is refused never reaches the provider.
+//!   the provider runs itself (a search, files, code, a computer, an MCP server: `hosted`); and its content held in it
+//!   alone, never named elsewhere (`elsewhere`): no file the provider keeps, named by its id or its address there, and
+//!   nothing it would fetch from an address, a picture or a file given only as a `data:` URL, as inline base64 or as
+//!   text. What is refused never reaches the provider.
 //! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, Anthropic's `x-api-key`
 //!   or Gemini's `x-goog-api-key`) goes to the provider's address, the token replaced by the provider's key in its
 //!   API's way (see `providers::authorization`); the path after the gateway's `/v1` follows the provider's address
@@ -318,7 +320,8 @@ fn refusal(style: Style, asked: &Value) -> Option<String> {
     let own = FIELDS.iter().find(|(api, _)| *api == style).map_or(&[][..], |(_, own)| own);
     if let Some(field) = fields.keys().find(|field| !own.contains(&field.as_str())) {
         return Some(format!(
-            "The gateway passes no `{field}`: only what a model's request needs, nothing kept, fetched or run at the provider's."
+            "The gateway passes no `{field}`: only what a model's request needs, nothing kept, fetched or run at the \
+             provider's."
         ));
     }
     if style == Style::Responses && asked.get("store").is_some_and(|store| store != false) {
@@ -353,8 +356,9 @@ fn refusal(style: Style, asked: &Value) -> Option<String> {
             .flat_map(|content| list(&content["parts"]))
             .collect(),
     };
-    let why = "No file kept at the provider's goes through the gateway: only what the request holds itself.";
-    parts.into_iter().any(kept_file).then(|| why.to_owned())
+    let why = "Only what the request holds itself goes through the gateway: no file kept at the provider's, and nothing \
+               it would fetch from an address (a picture or a file only as a `data:` URL, inline base64 or text).";
+    parts.into_iter().any(elsewhere).then(|| why.to_owned())
 }
 
 /// The values of a list (none when it is not one).
@@ -374,17 +378,38 @@ fn hosted(style: Style, tool: &Value) -> bool {
     }
 }
 
-/// Whether a part of a request's content names a file its provider keeps, rather than holding what it is: by its id
-/// (OpenAI's `file_id`, a chat's `file.file_id`, Anthropic's source of the type `file`), by its address there
-/// (Gemini's `fileData`), or as an item kept (Responses' `item_reference`, Anthropic's `container_upload`).
-fn kept_file(part: &Value) -> bool {
+/// Whether a part of a request's content is not held in it, but named elsewhere:
+///
+/// - a file its provider keeps, by its id (OpenAI's `file_id`, a chat's `file.file_id`, Anthropic's source of the type
+///   `file`), by its address there (Gemini's `fileData`), or as an item kept (Responses' `item_reference`,
+///   Anthropic's `container_upload`);
+/// - or what the provider would fetch from an address: a picture's `image_url` (a chat's `image_url.url`, Responses'
+///   `input_image`) that is no `data:` URL, Responses' `input_file` without its `file_data` (by its `file_url`), an
+///   Anthropic source that is no `base64`, `text` or `content` of its own (a `url`).
+fn elsewhere(part: &Value) -> bool {
+    let image_url = match &part["image_url"] {
+        Value::Object(image) => image.get("url"),
+        Value::Null => None,
+        url => Some(url),
+    };
+    let source = part["source"].as_object().map(|source| source.get("type").and_then(Value::as_str).unwrap_or_default());
     part.get("file_id").is_some()
         || part["file"].get("file_id").is_some()
-        || part["source"]["type"] == "file"
+        || part["file"].get("file_url").is_some()
         || part["source"].get("file_id").is_some()
         || part.get("fileData").is_some()
         || part["type"] == "item_reference"
         || part["type"] == "container_upload"
+        || image_url.is_some_and(|url| !data_url(url))
+        || ((part["type"] == "image_url" || part["type"] == "input_image") && image_url.is_none())
+        || part.get("file_url").is_some()
+        || (part["type"] == "input_file" && part.get("file_data").is_none())
+        || source.is_some_and(|kind| !matches!(kind, "base64" | "text" | "content"))
+}
+
+/// Whether a value is a `data:` URL (the scheme in any case), which holds what it names.
+fn data_url(url: &Value) -> bool {
+    url.as_str().and_then(|url| url.get(..5)).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
 /// One request through the gateway.
@@ -763,13 +788,35 @@ pub(crate) mod tests {
                 if headers.get(header).and_then(|v| v.to_str().ok()) != Some(key) {
                     return (StatusCode::UNAUTHORIZED, "no").into_response();
                 }
-                let events = if gemini {
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1200}}\n\n\
-                     data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\".\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":1000,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":10}}\n\n"
+                let events: Vec<(&str, Value)> = if gemini {
+                    let usage = json!({
+                        "promptTokenCount": 1200,
+                        "cachedContentTokenCount": 1000,
+                        "candidatesTokenCount": 20,
+                        "thoughtsTokenCount": 10,
+                    });
+                    let first = json!({ "content": { "parts": [{ "text": "Hi" }] } });
+                    let last = json!({ "content": { "parts": [{ "text": "." }] }, "finishReason": "STOP" });
+                    vec![
+                        ("", json!({ "candidates": [first], "usageMetadata": { "promptTokenCount": 1200 } })),
+                        ("", json!({ "candidates": [last], "usageMetadata": usage })),
+                    ]
                 } else {
-                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi.\"}\n\n\
-                     event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":900,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens\":40}}}\n\n"
+                    let usage =
+                        json!({ "input_tokens": 900, "input_tokens_details": { "cached_tokens": 800 }, "output_tokens": 40 });
+                    vec![
+                        ("response.output_text.delta", json!({ "type": "response.output_text.delta", "delta": "Hi." })),
+                        ("response.completed", json!({ "type": "response.completed", "response": { "usage": usage } })),
+                    ]
                 };
+                // (Server-sent events: Gemini's data alone, Responses' each with its name.)
+                let events: String = events
+                    .into_iter()
+                    .map(|(name, data)| match name {
+                        "" => format!("data: {data}\n\n"),
+                        name => format!("event: {name}\ndata: {data}\n\n"),
+                    })
+                    .collect();
                 ([("content-type", "text/event-stream")], events).into_response()
             }
         };
@@ -800,8 +847,8 @@ pub(crate) mod tests {
         let at = started();
         let agent = users[3].id;
         let key = |key: &str| Some(key.to_owned());
-        let gemini =
-            issue(&state.accounts, agent, 4, Style::Gemini, &url, key("goog-real-0000a1b2"), vec!["gemini-4-neon".into()]).unwrap();
+        let neon = vec!["gemini-4-neon".into()];
+        let gemini = issue(&state.accounts, agent, 4, Style::Gemini, &url, key("goog-real-0000a1b2"), neon).unwrap();
         let responses =
             issue(&state.accounts, agent, 5, Style::Responses, &url, key("sk-real-0000a1b2"), vec!["gpt-5.5".into()]).unwrap();
         let client = reqwest::Client::new();
@@ -827,7 +874,9 @@ pub(crate) mod tests {
         assert_eq!(ask_gemini("/chat/completions").await.unwrap().status(), 404);
         // A body of what Gemini keeps or runs itself: refused too.
         let searching = json!({ "contents": body["contents"], "tools": [{ "googleSearch": {} }] });
-        let asked = client.post(format!("http://{at}/v1/models/gemini-4-neon:generateContent")).header("x-goog-api-key", gemini.token());
+        let asked = client
+            .post(format!("http://{at}/v1/models/gemini-4-neon:generateContent"))
+            .header("x-goog-api-key", gemini.token());
         let refused = asked.json(&searching).send().await.unwrap();
         assert_eq!(refused.status(), 400);
         assert!(refused.text().await.unwrap().contains("Only functions"));
@@ -878,12 +927,23 @@ pub(crate) mod tests {
                     content: vec![
                         Block::Thinking { text: "Hm.".into(), signature: Some("sig".into()), seal: seal.clone() },
                         Block::Text { text: "I look.".into(), seal: None },
-                        Block::ToolUse { id: "c1".into(), name: "Read".into(), input: json!({ "file_id": 7 }), seal, named_by: Some("m".into()) },
+                        Block::ToolUse {
+                            id: "c1".into(),
+                            name: "Read".into(),
+                            input: json!({ "file_id": 7 }),
+                            seal,
+                            named_by: Some("m".into()),
+                        },
                     ],
                 },
                 Message {
                     role: Role::User,
-                    content: vec![Block::ToolResult { id: "c1".into(), text: "a".into(), is_error: true, images: vec![picture.clone()] }],
+                    content: vec![Block::ToolResult {
+                        id: "c1".into(),
+                        text: "a".into(),
+                        is_error: true,
+                        images: vec![picture.clone()],
+                    }],
                 },
             ]
         };
@@ -951,7 +1011,8 @@ pub(crate) mod tests {
             refusal(Style::Gemini, &body)
         };
         assert_eq!(gemini(json!({ "safetySettings": [] })), None);
-        let file = json!({ "fileData": { "mimeType": "application/pdf", "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/f" } });
+        let kept_there = "https://generativelanguage.googleapis.com/v1beta/files/f";
+        let file = json!({ "fileData": { "mimeType": "application/pdf", "fileUri": kept_there } });
         for kept in [
             json!({ "cachedContent": "cachedContents/c1" }),
             json!({ "model": "gemini-ultra" }),
@@ -972,7 +1033,8 @@ pub(crate) mod tests {
             refusal(style, &body)
         };
         assert_eq!(with_tools(Style::OpenAi, json!([function])), None);
-        assert_eq!(with_tools(Style::Anthropic, json!([{ "name": "f", "input_schema": {} }, { "type": "custom", "name": "g", "input_schema": {} }])), None);
+        let custom = json!({ "type": "custom", "name": "g", "input_schema": {} });
+        assert_eq!(with_tools(Style::Anthropic, json!([{ "name": "f", "input_schema": {} }, custom])), None);
         assert_eq!(with_tools(Style::Responses, json!([{ "type": "function", "name": "f", "parameters": {} }])), None);
         assert_eq!(with_tools(Style::Gemini, json!([{ "functionDeclarations": [{ "name": "f" }] }])), None);
         let hosted = [
@@ -993,7 +1055,8 @@ pub(crate) mod tests {
             assert!(with_tools(style, tools.clone()).is_some(), "{style:?}: {tools}");
         }
         // Fields of no model's request, and files kept, in the other APIs; a body that is no object.
-        let chat = json!({ "model": "m", "messages": [{ "role": "user", "content": [{ "type": "file", "file": { "file_id": "file-1" } }] }] });
+        let kept = json!({ "type": "file", "file": { "file_id": "file-1" } });
+        let chat = json!({ "model": "m", "messages": [{ "role": "user", "content": [kept] }] });
         assert!(refusal(Style::OpenAi, &chat).is_some());
         assert!(refusal(Style::OpenAi, &json!({ "model": "m", "messages": [], "web_search_options": {} })).is_some());
         assert!(refusal(Style::OpenAi, &json!({ "model": "m", "messages": [], "store": true })).is_some());
@@ -1002,6 +1065,54 @@ pub(crate) mod tests {
         for block in [document, nested, json!({ "type": "container_upload", "file_id": "file_1" })] {
             let body = json!({ "model": "m", "max_tokens": 1, "messages": [{ "role": "user", "content": [block.clone()] }] });
             assert!(refusal(Style::Anthropic, &body).is_some(), "{block}");
+        }
+        // What the provider would fetch from an address, in every API; the same held in the request goes through.
+        let (picture, pdf) = ("data:image/png;base64,AAAA", "data:application/pdf;base64,AAAA");
+        let base64 = json!({ "type": "base64", "media_type": "image/png", "data": "AAAA" });
+        let text = json!({ "type": "text", "media_type": "text/plain", "data": "Hi" });
+        let said = json!({ "type": "text", "text": "Hi" });
+        let inline = json!({ "mimeType": "image/png", "data": "AAAA" });
+        let in_chat = |part: Value| json!({ "model": "m", "messages": [{ "role": "user", "content": [part] }] });
+        let in_responses = |part: Value| {
+            let output = json!({ "type": "function_call_output", "call_id": "c", "output": [part.clone()] });
+            json!({ "model": "m", "input": [{ "role": "user", "content": [part] }, output] })
+        };
+        let in_anthropic = |block: Value| {
+            let nested = json!({ "type": "tool_result", "tool_use_id": "t", "content": [block.clone()] });
+            json!({ "model": "m", "max_tokens": 1, "messages": [{ "role": "user", "content": [block, nested] }] })
+        };
+        let held = [
+            (Style::OpenAi, in_chat(json!({ "type": "image_url", "image_url": { "url": picture } }))),
+            (Style::OpenAi, in_chat(json!({ "type": "image_url", "image_url": { "url": "DATA:image/png;base64,AAAA" } }))),
+            (Style::OpenAi, in_chat(json!({ "type": "file", "file": { "filename": "a.pdf", "file_data": pdf } }))),
+            (Style::OpenAi, in_chat(json!({ "type": "input_audio", "input_audio": { "data": "AAAA", "format": "wav" } }))),
+            (Style::Responses, in_responses(json!({ "type": "input_image", "image_url": picture }))),
+            (Style::Responses, in_responses(json!({ "type": "input_file", "filename": "a.pdf", "file_data": pdf }))),
+            (Style::Anthropic, in_anthropic(json!({ "type": "image", "source": base64 }))),
+            (Style::Anthropic, in_anthropic(json!({ "type": "document", "source": text }))),
+            (Style::Anthropic, in_anthropic(json!({ "type": "document", "source": { "type": "content", "content": [said] } }))),
+            (Style::Gemini, json!({ "contents": [{ "role": "user", "parts": [{ "inlineData": inline }] }] })),
+        ];
+        for (style, body) in held {
+            assert_eq!(refusal(style, &body), None, "{style:?}: {body}");
+        }
+        let address = "https://example.com/a.png";
+        let fetched = [
+            (Style::OpenAi, in_chat(json!({ "type": "image_url", "image_url": { "url": address } }))),
+            (Style::OpenAi, in_chat(json!({ "type": "image_url", "image_url": address }))),
+            (Style::OpenAi, in_chat(json!({ "type": "image_url", "image_url": {} }))),
+            (Style::OpenAi, in_chat(json!({ "type": "file", "file": { "file_url": address } }))),
+            (Style::Responses, in_responses(json!({ "type": "input_image", "image_url": address }))),
+            (Style::Responses, in_responses(json!({ "type": "input_image", "detail": "auto" }))),
+            (Style::Responses, in_responses(json!({ "type": "input_file", "file_url": address }))),
+            (Style::Responses, in_responses(json!({ "type": "input_file", "filename": "a.pdf" }))),
+            (Style::Anthropic, in_anthropic(json!({ "type": "image", "source": { "type": "url", "url": address } }))),
+            (Style::Anthropic, in_anthropic(json!({ "type": "document", "source": { "type": "url", "url": address } }))),
+            (Style::Anthropic, in_anthropic(json!({ "type": "image", "source": { "url": address } }))),
+            (Style::Gemini, json!({ "contents": [{ "role": "user", "parts": [{ "fileData": { "fileUri": address } }] }] })),
+        ];
+        for (style, body) in fetched {
+            assert!(refusal(style, &body).is_some_and(|why| why.contains("fetch")), "{style:?}: {body}");
         }
         assert!(refusal(Style::Anthropic, &json!({ "model": "m", "messages": [], "mcp_servers": [] })).is_some());
         assert!(refusal(Style::Anthropic, &json!({ "model": "m", "messages": [], "container": "c" })).is_some());
@@ -1027,7 +1138,8 @@ pub(crate) mod tests {
         usage.finish();
         assert_eq!((usage.input, usage.output), (70, 8));
         let mut usage = Usage::new(false);
-        usage.feed(br#"[{"usageMetadata":{"promptTokenCount":12}},{"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":4}}]"#);
+        let last = r#"{"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":4}}"#;
+        usage.feed(format!(r#"[{{"usageMetadata":{{"promptTokenCount":12}}}},{last}]"#).as_bytes());
         usage.finish();
         assert_eq!((usage.input, usage.output), (12, 7));
     }
