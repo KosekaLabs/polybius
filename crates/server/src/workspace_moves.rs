@@ -5,14 +5,18 @@
 //!
 //! **The journal.** The move is written in the accounts' `workspace_moves` in the same transaction as the workspace's
 //! new slug, with when, so that only what was written before it follows it, and removed once its addresses followed in
-//! every workspace served; a move a stop or a failure cut short is finished later. In each workspace, how far it went
-//! (`workspace_links_done`, by the move): its messages, up to the newest there was as they began, by parts of
-//! `slugs::PART`, each in a transaction of its own that says how far they went and how many followed; then its message
-//! boxes, in the transaction that ends the messages; then its agents' memories, up to the newest as they began, by parts
-//! too. So every part is safe to take again: none is ever taken twice, and what it did is never lost. A message's edit
-//! and a memory's are Polybius's, kept in their histories (`message_edits::rewrite`, `memory::rewrite_by_polybius`),
-//! and leave them as old as their authors' texts: a message or memory its author changed since the move is left as it
-//! is.
+//! every workspace that has data, served or not: a workspace that is not served (archived, or one that could not be
+//! opened) keeps the move in the journal until it is served again and its addresses followed there too (the move waits
+//! for it without failing, and the others go on). A move a stop or a failure cut short is finished later. In each
+//! workspace, how far it went (`workspace_links_done`, by the move): its messages, up to the newest there was as they
+//! began, by parts of `slugs::PART`, each in a transaction of its own that says how far they went and how many
+//! followed; then its message boxes, in the transaction that ends the messages (the drafts the server keeps follow then
+//! too, and their writers' pages are told, see `drafts::rewritten`); then its agents' memories, up to the newest as
+//! they began, by parts too. So every part is safe to take again: none is ever taken twice, and what it did is never
+//! lost. A message's edit and a memory's are Polybius's, kept in their histories (`message_edits::rewrite`,
+//! `memory::rewrite_by_polybius`), and leave them as old as their authors' texts: a message or memory its author
+//! changed since the move is left as it is. The addresses at the installation's public address follow as it is when
+//! the round runs (its port may have changed since the workspaces opened).
 //!
 //! The moves are taken in order, one round at a time (`Moves`), outside every workspace's writes: in each workspace,
 //! a move waits for those before it, so that addresses follow the moves in order (a workspace renamed twice, or two
@@ -165,9 +169,11 @@ pub async fn idle(install: &Installation) {
 }
 
 /// Takes every move in the journal through every workspace served, oldest first, each workspace's part once (see
-/// `follow_in`). One that fails in a workspace is said in its error log, and the moves after it leave that workspace
-/// alone in this round, so that addresses follow the moves in order; a move that followed everywhere leaves the
-/// journal, and its workspace's log says so. Answers whether the round went through.
+/// `follow_in`), with the installation's public address as it is now (its port may have changed since the workspaces
+/// opened). One that fails in a workspace is said in its error log, and the moves after it leave that workspace alone
+/// in this round, so that addresses follow the moves in order; a move that followed in every workspace that has data
+/// leaves the journal, and its workspace's log says so, while one that waits for a workspace not served stays (see the
+/// module's notes). Answers whether the round went through.
 async fn round(install: &Arc<Installation>) -> bool {
     let moves = match journaled(&install.accounts).await {
         Ok(moves) => moves,
@@ -177,10 +183,27 @@ async fn round(install: &Arc<Installation>) -> bool {
         }
     };
     let served = install.all();
+    let Some(first) = served.first() else { return true };
+    if moves.is_empty() {
+        return true;
+    }
+    let origin = match crate::address::url_in(&install.accounts).await {
+        Ok(url) => crate::origin_of(&url),
+        Err(e) => {
+            tracing::error!("Could not read the installation's address, for the workspaces' moves under way: {e:?}");
+            return false;
+        }
+    };
+    let waiting = match unserved(install, &first.layout, &served).await {
+        Ok(waiting) => waiting,
+        Err(e) => {
+            tracing::error!("Could not list the installation's workspaces, for the workspaces' moves under way: {e:?}");
+            return false;
+        }
+    };
     let mut blocked: HashSet<Id> = HashSet::new();
     for m in &moves {
-        let Some(origin) = served.first() else { break };
-        let readdress = Readdress::new(&m.from, &m.to, &origin.public_origin);
+        let readdress = Readdress::new(&m.from, &m.to, &origin);
         let mut followed = (0, 0);
         for other in &served {
             if blocked.contains(&other.workspace.id) {
@@ -205,6 +228,16 @@ async fn round(install: &Arc<Installation>) -> bool {
         if served.iter().any(|other| blocked.contains(&other.workspace.id)) {
             continue;
         }
+        if !waiting.is_empty() {
+            tracing::info!(
+                "The addresses written out to the workspace now called {} (formerly {}) followed in every workspace served: \
+                 the move waits for {} to be served to follow there too",
+                m.to,
+                m.from,
+                waiting.join(", ")
+            );
+            continue;
+        }
         if let Err(e) = done(install, &served, m).await {
             tracing::error!("Could not clear the move of the workspace {} done: {e:?}", m.to);
             return false;
@@ -220,6 +253,18 @@ async fn round(install: &Arc<Installation>) -> bool {
         }
     }
     blocked.is_empty()
+}
+
+/// The workspaces of the installation that have data (a folder of their own with a database) but are not among those
+/// served (`served`, laid out beside `first`): archived ones, and those that could not be opened. Each by its slug.
+async fn unserved(install: &Installation, first: &crate::layout::Layout, served: &[AppState]) -> ApiResult<Vec<String>> {
+    let rows = crate::accounts::workspaces(&install.accounts).await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !served.iter().any(|s| s.workspace.id == row.id))
+        .filter(|row| crate::workspaces::layout_for(first, row).is_some_and(|layout| layout.database().is_file()))
+        .map(|row| row.slug)
+        .collect())
 }
 
 /// A move that followed everywhere leaves the journal, then each workspace's record of how far it went (one a stop left
@@ -270,7 +315,7 @@ struct Progress {
 async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResult<(i64, i64)> {
     let needles: Vec<turso::Value> = readdress.needles().into_iter().map(turso::Value::from).collect();
     loop {
-        let mut told = Vec::new();
+        let (mut told, mut drafted) = (Vec::new(), Vec::new());
         let conn = other.db.conn().await;
         conn.execute("BEGIN", ()).await?;
         let step = async {
@@ -353,6 +398,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                             )
                             .await?;
                             p.messages += 1;
+                            drafted.push((user, channel, (thread != 0).then_some(thread)));
                         }
                         p.stage = 1;
                     }
@@ -407,6 +453,9 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
         for id in told {
             let _ = crate::chat::retell(other, id).await;
         }
+        // (The drafts the server keeps take the same rewrite, and their pages are told: else the server's copy, or a
+        // page's, would put the address of before back.)
+        crate::drafts::rewritten(other, &drafted, m.created_at, |body| readdress.apply(body));
         if p.stage >= 2 {
             return Ok((p.messages, p.memories));
         }
@@ -566,6 +615,102 @@ pub(crate) mod tests {
             ["Renamed the workspace's short name from second to atlas: the addresses written out to it followed in 4 \
               messages and 1 agents' memories."]
         );
+    }
+
+    /// A workspace that has data but is not served (archived here) keeps the move in the journal, without failing it,
+    /// while the others follow; once it is served, its addresses follow too, and the move leaves the journal. The
+    /// addresses at the installation's public address as it is now follow (its port changed since the workspaces
+    /// opened).
+    #[tokio::test]
+    async fn a_move_waits_for_every_workspace_that_has_data() {
+        use std::sync::atomic::Ordering;
+        let two = crate::workspaces::tests::two("moves-unserved").await;
+        let (first, second) = (&two.first, &two.second);
+        // The third: its row, archived, and its database, with a message naming the second by its slug.
+        let row = {
+            let conn = two.install.accounts.conn().await;
+            conn.execute(
+                "INSERT INTO workspaces (slug, name, folder, id_base, created_at, archived_at)
+                 VALUES ('third', 'Third', 'third', 0, 0, 0)",
+                (),
+            )
+            .await
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            let id_base = (id - 1) * crate::accounts::ID_SPAN;
+            conn.execute("UPDATE workspaces SET id_base = ?1 WHERE id = ?2", (id_base, id)).await.unwrap();
+            drop(conn);
+            crate::accounts::workspaces(&two.install.accounts).await.unwrap().into_iter().find(|r| r.id == id).unwrap()
+        };
+        let layout = crate::workspaces::layout_for(&first.layout, &row).unwrap();
+        drop(crate::open_database(layout).await.unwrap());
+        crate::db::set_setting(&two.install.accounts, crate::address::port_setting(), Some("4711")).await.unwrap();
+        let now = crate::origin_of(&crate::address::url_in(&two.install.accounts).await.unwrap());
+        assert_ne!(now, first.public_origin);
+        let posted = post(first, two.ada.id, &format!("/?w=second and {now}/?w=second"), 0).await;
+        crate::workspaces::follow_name(second, "Atlas").await.unwrap();
+        idle(&two.install).await;
+        assert_eq!(body(first, posted).await, format!("/?w=atlas and {now}/?w=atlas"));
+        assert_eq!(under_way(&two.install, second.workspace.id).await.len(), 1, "it waits for the third");
+        assert_eq!(two.install.moves.failures.load(Ordering::Relaxed), 0, "and has not failed");
+        // The third served again: its addresses follow, and the move is done.
+        let back = "UPDATE workspaces SET archived_at = NULL WHERE id = ?1";
+        two.install.accounts.conn().await.execute(back, [row.id]).await.unwrap();
+        crate::workspaces::open_others(&two.install, &first.layout).await;
+        let third = two.install.by_id(row.id).unwrap();
+        let theirs = {
+            let conn = third.db.conn().await;
+            let sql = "INSERT INTO channels (kind, name, display_name, created_by, created_at)
+                       VALUES ('channel', 'general', 'General', ?1, 0)";
+            conn.execute(sql, [two.ada.id]).await.unwrap();
+            let channel = conn.last_insert_rowid();
+            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (?1, ?2, 'Read /?w=second', 0)";
+            conn.execute(sql, (channel, two.ada.id)).await.unwrap();
+            conn.last_insert_rowid()
+        };
+        spawn(&two.install);
+        idle(&two.install).await;
+        assert_eq!(body(&third, theirs).await, "Read /?w=atlas");
+        assert!(under_way(&two.install, second.workspace.id).await.is_empty());
+    }
+
+    /// The drafts the server keeps follow with the database's, and their writers' pages are told: none puts the
+    /// address of before back.
+    #[tokio::test]
+    async fn drafts_the_server_keeps_follow_and_their_pages_are_told() {
+        let two = crate::workspaces::tests::two("moves-drafts").await;
+        let (first, second, ada) = (&two.first, &two.second, two.ada.id);
+        first
+            .db
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
+                 VALUES (?1, 1, 0, 'See /?w=second', 0, 0)",
+                [ada],
+            )
+            .await
+            .unwrap();
+        let kept = vec![((ada, 1, None), "See /?w=second".to_owned(), Vec::new(), 0, 0, vec![ada])];
+        first.live.drafts(|d| d.restore(kept, Vec::new()));
+        let mut page = first.live.connect_as(ada);
+        crate::workspaces::follow_name(second, "Atlas").await.unwrap();
+        idle(&two.install).await;
+        let told: Vec<String> = page
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                polybius_protocol::Event::Draft(draft) if draft.user_id == ada => Some(draft.body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["See /?w=atlas"]);
+        assert_eq!(first.live.drafts(|d| d.body((ada, 1, None))).as_deref(), Some("See /?w=atlas"));
+        // (Written so in its turn: the server's copy never puts the address of before back.)
+        crate::drafts::flush(first).await;
+        let conn = first.db.conn().await;
+        let mut rows = conn.query("SELECT body FROM drafts", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<String>(0).unwrap(), "See /?w=atlas");
     }
 
     /// Two renames before a round follow in order: an address follows the first, then the second.
