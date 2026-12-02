@@ -33,7 +33,7 @@ const ICON_STYLES: &[&str] = &["linear", "bold", "bold-duotone", "line-duotone",
 const MESSAGE_COLUMNS: &str = "m.id, m.channel_id, m.author_id, m.thread_root, m.body, m.created_at, m.edited_at,
      (SELECT COUNT(*) FROM messages r WHERE r.thread_root = m.id), m.push,
      (SELECT COUNT(*) FROM message_edits e WHERE e.message_id = m.id AND e.n > 0), m.sent_from, m.via_agent,
-     m.via_asked_in, m.via_asked_thread";
+     m.via_asked_in, m.via_asked_thread, m.rewritten_at";
 
 /// What the `push` column of a notice of Polybius's own holds (see `post_notice`) when it keeps no words, instead of a
 /// push.
@@ -79,6 +79,7 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         body: row.get(4)?,
         created_at: row.get(5)?,
         edited_at: row.get(6)?,
+        rewritten_at: row.get(14)?,
         edits: row.get(9)?,
         reply_count: row.get(7)?,
         attachments: Vec::new(),
@@ -1438,14 +1439,9 @@ pub async fn edit_message(
             let conn = state.db.conn().await;
             conn.execute("BEGIN", ()).await?;
             let done = async {
-                if current.body == body {
-                    // Only files added or taken off: the text's history begins, if it had not, so it still says it was
-                    // posted so.
-                    crate::message_edits::keep_first(&conn, &current).await?;
-                } else {
-                    crate::message_edits::record(&conn, &current, &current.body, &body, at).await?;
-                }
-                conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (kept.as_str(), at, id)).await?;
+                // (Only files added or taken off: the text's history begins all the same, if it had not, so it still says
+                // it was posted so.)
+                crate::message_edits::edit(&conn, id, &kept, at).await?;
                 for file in &added {
                     let taken = conn
                         .execute(

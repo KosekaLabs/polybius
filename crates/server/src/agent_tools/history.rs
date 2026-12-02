@@ -23,7 +23,7 @@ pub(super) async fn edits(state: &AppState, caller: &Caller, arguments: &Value) 
     };
     let (message, _, said) = lookups::message_for(state, caller, id).await?;
     let history = message_edits::history(&state.db, &message).await.map_err(failed)?;
-    let versions = history.versions()?;
+    let versions = history.shown(&crate::mentions::handles(&state.db).await)?;
     // (A file placed in the text is named where it sits.)
     let named = |text: &str| {
         marks::replace(text, |file| {
@@ -39,7 +39,10 @@ pub(super) async fn edits(state: &AppState, caller: &Caller, arguments: &Value) 
                 "edit": edit.n,
                 "at": time(edit.at, true),
                 "after_posting": message_edits::after_posting(edit.at - message.created_at),
-                "changed": named(&message_edits::delta::shown(&pair[0].text, &edit.delta)),
+                "changed": named(&message_edits::delta::shown(
+                    &pair[0].text,
+                    &message_edits::delta::between(&pair[0].text, &pair[1].text)
+                )),
             });
             if edit.by_polybius {
                 shown["by"] = json!("Polybius");
@@ -118,6 +121,19 @@ mod tests {
         assert!(got["edits"][0]["at"].as_str().unwrap().ends_with(" UTC"));
         assert_eq!((got["in"].as_str(), got["author"].as_str()), (Some("#team"), Some("Bo")));
         assert!(got["how"].as_str().unwrap().contains("[-") && got.get("text").is_none() && got.get("earlier").is_none());
+        // Polybius's edit is said as its own, its mentions with their handles.
+        let say = NewMessage { body: "@cy, see [[#alpha/a]]".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (linking, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        {
+            let conn = state.db.conn().await;
+            let at = crate::db::now();
+            let after = format!("<@{}>, see [[#beta/a]]", users[2].id);
+            crate::message_edits::rewrite(&conn, linking.id, &after, at).await.unwrap();
+        }
+        let got = ask(1, json!({ "message": linking.id })).await.unwrap();
+        let changed = got["edits"][0]["changed"].as_str().unwrap();
+        assert!(changed.starts_with("@cy, see ") && changed.contains("beta") && !changed.contains("<@"), "{changed}");
+        assert_eq!(got["edits"][0]["by"], "Polybius");
         // Its text now, when asked.
         let with_text = ask(1, json!({ "message": posted.id, "text": true })).await.unwrap();
         assert_eq!(with_text["text"], "Can you fix the build on dev?");

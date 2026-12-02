@@ -1786,6 +1786,7 @@ mod tests {
             body: format!("Look at this {} and tell me.", mark(1)),
             created_at: 0,
             edited_at: None,
+            rewritten_at: None,
             edits: 0,
             reply_count: 0,
             attachments: vec![
@@ -1936,6 +1937,7 @@ mod tests {
             body: "Hello".into(),
             created_at: 1_000,
             edited_at,
+            rewritten_at: None,
             edits: 0,
             reply_count: 0,
             attachments: Vec::new(),

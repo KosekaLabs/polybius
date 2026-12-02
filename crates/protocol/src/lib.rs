@@ -1602,7 +1602,12 @@ pub struct Message {
     /// Its text, Markdown, with a mark where each file placed in it sits (`marks`).
     pub body: String,
     pub created_at: Timestamp,
+    /// When its author last edited it.
     pub edited_at: Option<Timestamp>,
+    /// When Polybius last edited it (its links following a renamed channel), apart from its author's edits: it was not
+    /// edited since anyone read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewritten_at: Option<Timestamp>,
     /// How many times it was edited, as Polybius keeps its edits (`MessageHistory`). One edited before Polybius kept
     /// them counts only those made since, none perhaps, though `edited_at` says it was edited.
     #[serde(default)]
@@ -1675,6 +1680,14 @@ impl Message {
     /// they wrote.
     pub fn is_update(&self) -> bool {
         self.notice.is_some() && !self.by_polybius && self.push.is_none()
+    }
+
+    /// When it was last edited, and whether Polybius made that edit (see `rewritten_at`), if it was ever edited.
+    pub fn last_edit(&self) -> Option<(Timestamp, bool)> {
+        match (self.edited_at, self.rewritten_at) {
+            (edited, Some(rewritten)) if edited.is_none_or(|at| rewritten > at) => Some((rewritten, true)),
+            (edited, _) => edited.map(|at| (at, false)),
+        }
     }
 }
 

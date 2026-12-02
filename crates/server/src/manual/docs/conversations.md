@@ -36,7 +36,7 @@ Any message can start a thread: replies hang off it, shown beside the conversati
 
 ## Editing and deleting
 
-A message is edited in a box of its own, its files where they sit. Polybius keeps every edit, as git keeps a file's history: "(edited)" says when it was last edited and how many times, and opens its versions. One deletes one's own messages; a channel's leads (and the heads) delete what anyone wrote there.
+A message is edited in a box of its own, its files where they sit. Polybius keeps every edit, as git keeps a file's history: "(edited)" says when it was last edited (by Polybius, when its links followed a renamed channel or workspace) and how many times, and opens its versions, each mention with the handle its person has now. One deletes one's own messages; a channel's leads (and the heads) delete what anyone wrote there.
 
 ## Voice messages
 
