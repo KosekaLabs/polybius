@@ -287,8 +287,10 @@ pub async fn renumbered(db: &Db, number: i64) -> ApiResult<Option<String>> {
 /// Writes in each list's log, once, which identifier replaced each of its tasks' numbers from before tasks had
 /// identifiers (kept by that migration in `task_numbers`, see `db::TASK_IDS`): one entry per list, each number with
 /// the task's identifier as a link and its title, so that a number past messages, logs or memories cite can be traced.
-/// Then it is marked written, so no later start writes it again; the numbers stay, for the agents' `task` tool to say
-/// which identifier replaced one it is given (see `renumbered`). A list that is gone has no log: its tasks are left out.
+/// A list's numbers are marked written once its entry is, so no later start writes them again, and one whose log could
+/// not be written is tried again at the next start. An archived channel's wait for it to be live again; a channel that
+/// is gone has no log, and its numbers are marked written without one. The numbers stay, for the agents' `task` tool
+/// to say which identifier replaced one it is given (see `renumbered`).
 pub async fn cite_old_numbers(state: &AppState) {
     if let Err(e) = cite_old_numbers_in(state).await {
         tracing::warn!("Could not write the tasks' old numbers in their lists' logs: {e}");
@@ -296,7 +298,8 @@ pub async fn cite_old_numbers(state: &AppState) {
 }
 
 async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
-    let mut by_list: std::collections::BTreeMap<Id, Vec<String>> = std::collections::BTreeMap::new();
+    // Each list's numbers not written yet, and the line each is said in, by the list's key.
+    let mut by_list: std::collections::BTreeMap<Id, Vec<(i64, String)>> = std::collections::BTreeMap::new();
     {
         let conn = state.db.conn().await;
         let mut rows = conn
@@ -308,26 +311,46 @@ async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
             .await?;
         while let Some(row) = rows.next().await? {
             let (number, id, title): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(3)?);
-            by_list.entry(row.get(2)?).or_default().push(format!("- task {number} is now {}: {title}", link(&id)));
+            let line = format!("- task {number} is now {}: {title}", link(&id));
+            by_list.entry(row.get(2)?).or_default().push((number, line));
         }
     }
-    if by_list.is_empty() {
-        return Ok(());
-    }
-    for (key, lines) in by_list {
-        let list = match list_of(&state.db, key).await {
-            Ok(list) => list,
-            Err(ApiError::NotFound(_)) => continue,
-            Err(e) => return Err(e),
+    for (key, cited) in by_list {
+        let list = if key == 0 {
+            List::Workspace
+        } else {
+            match crate::chat::channel_by_id(&state.db, key).await? {
+                Some(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => {
+                    List::Channel(Box::new(channel))
+                }
+                // Archived: written once it is live again.
+                Some(channel) if channel.kind == ChannelKind::Channel => continue,
+                // Gone (or no channel's): there is no log to write them in.
+                _ => {
+                    mark_cited(&state.db, &cited).await?;
+                    continue;
+                }
+            }
         };
+        let lines = cited.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>();
         let said = format!(
             "Tasks are named by an ID now, never by a number. The numbers this list's tasks had, which earlier messages, \
              logs and memories cite, and the ID of each:\n{}",
             lines.join("\n")
         );
-        logbook::write(state, &list.book(), Entry::new(logbook::kind::TASK, "Polybius", said)).await;
+        let entry = Entry::new(logbook::kind::TASK, "Polybius", said);
+        match logbook::try_write(state, &list.book(), entry).await {
+            Ok(()) => mark_cited(&state.db, &cited).await?,
+            Err(e) => tracing::warn!("Could not write the tasks' old numbers in {}'s log: {e}", list.book().title()),
+        }
     }
-    state.db.conn().await.execute("UPDATE task_numbers SET logged = 1 WHERE logged = 0", ()).await?;
+    Ok(())
+}
+
+/// Marks the old numbers `cited` (`cite_old_numbers`) written in their list's log.
+async fn mark_cited(db: &Db, cited: &[(i64, String)]) -> ApiResult<()> {
+    let numbers = cited.iter().map(|(number, _)| number.to_string()).collect::<Vec<_>>().join(", ");
+    db.conn().await.execute(&format!("UPDATE task_numbers SET logged = 1 WHERE number IN ({numbers})"), ()).await?;
     Ok(())
 }
 
@@ -1447,6 +1470,52 @@ mod tests {
         // Bo does not see #design: its old number says nothing of it.
         let refused = call(&state, &for_bo, &calls, "tasks", &json!({ "task": 40 })).await.unwrap_err();
         assert!(refused.contains("never its rank") && !refused.contains(&colours.id), "{refused}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_numbers_a_log_could_not_take_are_written_at_a_later_start() {
+        let (state, data, users, team) = team("tasks-numbers-later").await;
+        let lunch = add(&state, &users[0], None, adding(&List::Workspace, "A team lunch", None)).await.unwrap();
+        let search = add(&state, &users[1], None, adding(&team, "The search", None)).await.unwrap();
+        let design = list_of(&state.db, 2).await.unwrap();
+        let colours = add(&state, &users[2], None, adding(&design, "Colours", None)).await.unwrap();
+        let fonts = add(&state, &users[2], None, adding(&design, "Fonts", None)).await.unwrap();
+        let numbers = format!(
+            "INSERT INTO task_numbers (number, id) VALUES (12, '{}'), (31, '{}'), (40, '{}'), (41, '{}');
+             UPDATE tasks SET channel_id = 77 WHERE id = '{}';
+             UPDATE channels SET archived_at = 1 WHERE id = 2;",
+            lunch.id, search.id, colours.id, fonts.id, fonts.id
+        );
+        state.db.conn().await.execute_batch(&numbers).await.unwrap();
+        // #team's log cannot be written: a file stands where its folder would.
+        let folder = team.book().folder(&state).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::write(&folder, "").unwrap();
+        let logged = async || {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT number, logged FROM task_numbers ORDER BY number", ()).await.unwrap();
+            let mut found = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                found.push((row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap() == 1));
+            }
+            found
+        };
+        cite_old_numbers(&state).await;
+        // The workspace's is written; #team's waits for its log, archived #design's for it to be live again; the task
+        // of a channel that is gone has no log to wait for.
+        assert_eq!(logged().await, [(12, true), (31, false), (40, false), (41, true)]);
+        std::fs::remove_file(&folder).unwrap();
+        state.db.conn().await.execute("UPDATE channels SET archived_at = NULL WHERE id = 2", ()).await.unwrap();
+        cite_old_numbers(&state).await;
+        assert_eq!(logged().await, [(12, true), (31, true), (40, true), (41, true)]);
+        let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };
+        for (book, number) in [(team.book(), 31), (design.book(), 40)] {
+            let read = crate::logbook::read(&state, &book, &span, |_| true).await;
+            let cited = read.iter().filter(|e| e.who == "Polybius").map(|e| e.text.as_str()).collect::<Vec<_>>();
+            assert!(cited.len() == 1 && cited[0].contains(&format!("- task {number} is now")), "{cited:?}");
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
