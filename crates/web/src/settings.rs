@@ -1388,7 +1388,8 @@ fn address_card(store: Store) -> View {
         moving.set(true);
         spawn_local(async move {
             match api::put::<Address>("/api/address", &EditAddress { port: number }).await {
-                // Polybius is elsewhere now: the page follows (the sign-in goes with it: cookies ignore ports).
+                // Polybius is elsewhere now: the page follows, still signed in (the answer gave this session's cookie
+                // under the name the new address gives it, `address::edit`).
                 Ok(address) => {
                     if let Some(window) = web_sys::window() {
                         let _ = window.location().replace(&address.url);
