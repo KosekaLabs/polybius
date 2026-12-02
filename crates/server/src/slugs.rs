@@ -210,6 +210,9 @@ pub struct Rewrite {
     encoded: Vec<(String, String)>,
     /// The moves' workspace's slug (`w=<workspace>` in addresses), in lower case.
     workspace: String,
+    /// The slugs it gave up, in lower case, whose addresses have not all followed its new one yet (see
+    /// `workspace_moves`): an address naming it so is its too.
+    formerly: Vec<String>,
     /// The server's origin (`https://host`), with which its addresses written out in full start.
     origin: String,
 }
@@ -222,7 +225,12 @@ impl Rewrite {
     pub fn new(pairs: Vec<Pair>, workspace: &str, origin: &str) -> Self {
         let addressed = pairs.iter().map(|p| (encoded(&p.from), encoded(&p.to))).collect();
         let origin = origin.trim_end_matches('/').to_owned();
-        Rewrite { pairs, encoded: addressed, workspace: workspace.to_lowercase(), origin }
+        Rewrite { pairs, encoded: addressed, workspace: workspace.to_lowercase(), formerly: Vec::new(), origin }
+    }
+
+    /// The same, the moves' workspace having gone by the slugs `formerly` too (see `formerly`).
+    pub fn formerly(self, formerly: Vec<String>) -> Self {
+        Rewrite { formerly: formerly.iter().map(|w| w.to_lowercase()).collect(), ..self }
     }
 
     /// The pairs whose repository's name changes: those whose paths follow.
@@ -310,43 +318,21 @@ impl Rewrite {
     }
 
     /// A document's address written out, its query starting at the start of `rest` (`?…&c=slug…`, `before` it what
-    /// comes before), read as the app reads one (`doc_links::parse_address`): relative (`/?…`, `?…`) or at the
-    /// server's own origin, its fields parted by `&` (or `&amp;`, as HTML writes it), their values percent-encoded,
-    /// its channel the last `c` field, in any case. Its channel follows when the address names the moves' workspace
-    /// (its `w` field), or names none and the text is in it (`here`). Found up to the channel's slug, the fields
-    /// before it kept and those after it left as they are.
+    /// comes before), one of Polybius's own (see `own_query`), its channel the last `c` field, in any case. Its channel
+    /// follows when the address names the moves' workspace (its last `w` field: its slug now, or one it gave up whose
+    /// addresses have not all followed yet, see `formerly`), or names none and the text is in it (`here`). Found up to
+    /// the channel's slug, the fields before it kept and those after it left as they are.
     fn address(&self, before: &str, rest: &str, here: bool) -> Found {
-        // (Where an address starts: not in the middle of a word, nor of another address.)
-        let starts =
-            |before: &str| before.chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || "-._~:/@!$&+,;=%".contains(c)));
-        let after = |prefix: &str| before.strip_suffix(prefix).is_some_and(starts);
-        let own = !self.origin.is_empty() && (after(&format!("{}/", self.origin)) || after(&self.origin));
-        if !(own || after("/") || starts(before)) {
+        let (_, fields) = own_query(before, rest, &self.origin)?;
+        let named = fields.iter().rfind(|f| f.name == "w");
+        let workspace = named.map(|f| decode(f.value).to_lowercase()).filter(|w| !w.is_empty());
+        if !workspace.map_or(here, |w| w == self.workspace || self.formerly.contains(&w)) {
             return None;
         }
-        let end = rest[1..].find(|c: char| c.is_whitespace() || "#)]>\"'`<|".contains(c)).map_or(rest.len(), |e| e + 1);
-        // (A field's value as a slug writes it: what follows, a sentence's full stop say, is not of it.)
-        let value_of = |value: &str| {
-            let end = value.find(|c: char| !(c.is_alphanumeric() || "-_.~%+".contains(c))).unwrap_or(value.len());
-            value[..end].trim_end_matches('.').len()
-        };
-        let (mut workspace, mut channel, mut at) = (None, None, 1);
-        for field in rest[1..end].split('&') {
-            let (skip, named) = field.strip_prefix("amp;").map_or((0, field), |named| (4, named));
-            if let Some(value) = named.strip_prefix("w=") {
-                workspace = Some(decode(&value[..value_of(value)]).to_lowercase());
-            } else if let Some(value) = named.strip_prefix("c=") {
-                channel = Some((at + skip + 2, &value[..value_of(value)]));
-            }
-            at += field.len() + 1;
-        }
-        if !workspace.map_or(here, |w| w == self.workspace) {
-            return None;
-        }
-        let (start, value) = channel?;
-        let slug = decode(value).to_lowercase();
+        let channel = fields.iter().rfind(|f| f.name == "c")?;
+        let slug = decode(channel.value).to_lowercase();
         let k = self.pairs.iter().position(|p| p.from.to_lowercase() == slug)?;
-        Some((start + value.len(), format!("{}{}", &rest[..start], self.encoded[k].1), k))
+        Some((channel.start + channel.value.len(), format!("{}{}", &rest[..channel.start], self.encoded[k].1), k))
     }
 
     /// A channel named as the agents address it, `#slug`, at the start of `rest` (`before` it, what comes before): its
@@ -379,6 +365,105 @@ impl Rewrite {
                 })
             })
         })
+    }
+}
+
+/// A field of an address's query (see `own_query`): its name, where its value starts (in bytes, from the query's
+/// `?`), and its value as a slug writes it (what follows, a sentence's full stop say, is not of it).
+struct Field<'a> {
+    name: &'a str,
+    start: usize,
+    value: &'a str,
+}
+
+/// The query of one of Polybius's own addresses written out, at the start of `rest` (`?…`, `before` it what comes
+/// before), read as the app reads one (`doc_links::parse_address`): relative (`/?…`, `?…`) or at the server's own
+/// origin (`origin`; none if empty), its fields parted by `&` (or `&amp;`, as HTML writes it), their values
+/// percent-encoded. Where it ends (in bytes, from its `?`), and its fields; none for another site's address, or another
+/// page's, or one in the middle of a word or of another address.
+fn own_query<'a>(before: &str, rest: &'a str, origin: &str) -> Option<(usize, Vec<Field<'a>>)> {
+    // (Where an address starts: not in the middle of a word, nor of another address.)
+    let starts =
+        |before: &str| before.chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || "-._~:/@!$&+,;=%".contains(c)));
+    let after = |prefix: &str| before.strip_suffix(prefix).is_some_and(starts);
+    let own = !origin.is_empty() && (after(&format!("{origin}/")) || after(origin));
+    if !(own || after("/") || starts(before)) {
+        return None;
+    }
+    let end = rest[1..].find(|c: char| c.is_whitespace() || "#)]>\"'`<|".contains(c)).map_or(rest.len(), |e| e + 1);
+    let value_of = |value: &'a str| {
+        let end = value.find(|c: char| !(c.is_alphanumeric() || "-_.~%+".contains(c))).unwrap_or(value.len());
+        &value[..value[..end].trim_end_matches('.').len()]
+    };
+    let (mut fields, mut at) = (Vec::new(), 1);
+    for field in rest[1..end].split('&') {
+        let (skip, named) = field.strip_prefix("amp;").map_or((0, field), |named| (4, named));
+        if let Some((name, value)) = named.split_once('=') {
+            fields.push(Field { name, start: at + skip + name.len() + 1, value: value_of(value) });
+        }
+        at += field.len() + 1;
+    }
+    Some((end, fields))
+}
+
+/// A workspace's move as texts follow it (see `workspace_moves`): its addresses written out, in Polybius's own links
+/// (see `own_query`), whatever their query's other fields and wherever their `w` field is (`?w=old&c=…`,
+/// `?c=…&w=old`, `&amp;w=old`, a trailing `?w=old`), name its new slug, outside code (a Markdown text's: fenced blocks,
+/// indented blocks and code spans, which show them as written, see `code_ranges`).
+pub struct Readdress {
+    /// Its slug before, in lower case.
+    from: String,
+    /// Its slug now, as addresses write it.
+    to: String,
+    /// The server's origin (`https://host`), with which its addresses written out in full start.
+    origin: String,
+}
+
+impl Readdress {
+    /// The workspace that went by `from` going by `to`, on the server at `origin`.
+    pub fn new(from: &str, to: &str, origin: &str) -> Self {
+        Readdress { from: from.to_lowercase(), to: encoded(to), origin: origin.trim_end_matches('/').to_owned() }
+    }
+
+    /// The strings a text that may follow it has, to find such texts before reading them whole, as `Rewrite::needles`
+    /// finds them.
+    pub fn needles(&self) -> Vec<String> {
+        let mut needles = vec![findable(&format!("w={}", encoded(&self.from))), findable(&format!("w={}", self.from))];
+        needles.sort();
+        needles.dedup();
+        needles
+    }
+
+    /// `text` (Markdown) with every address naming the workspace by its slug before naming it by its slug now; none if
+    /// it has none.
+    pub fn apply(&self, text: &str) -> Option<String> {
+        let code = code_ranges(text);
+        let (mut out, mut copied, mut at, mut next_code) = (String::new(), 0, 0, 0);
+        while let Some(found) = text[at..].find('?') {
+            at += found;
+            while code.get(next_code).is_some_and(|r| r.end <= at) {
+                next_code += 1;
+            }
+            if code.get(next_code).is_some_and(|r| r.start <= at) {
+                at += 1;
+                continue;
+            }
+            let Some((end, fields)) = own_query(&text[..at], &text[at..], &self.origin) else {
+                at += 1;
+                continue;
+            };
+            for field in fields.iter().filter(|f| f.name == "w" && decode(f.value).to_lowercase() == self.from) {
+                out.push_str(&text[copied..at + field.start]);
+                out.push_str(&self.to);
+                copied = at + field.start + field.value.len();
+            }
+            at += end;
+        }
+        if copied == 0 {
+            return None;
+        }
+        out.push_str(&text[copied..]);
+        Some(out)
     }
 }
 
@@ -1067,7 +1152,7 @@ async fn tally(state: &AppState, moves: &[Journaled], column: &str, counts: &[i6
 }
 
 /// Ends the transaction under way on `conn`: committed if what it did (`done`) went well, else rolled back.
-async fn finish<T>(conn: &turso::Connection, done: turso::Result<T>) -> ApiResult<T> {
+pub(crate) async fn finish<T>(conn: &turso::Connection, done: turso::Result<T>) -> ApiResult<T> {
     match done {
         Ok(value) => {
             conn.execute("COMMIT", ()).await?;
@@ -1119,11 +1204,11 @@ const ATTEMPTS: usize = 3;
 /// How many messages or memories, in the order of their ids, a part of their step reads, each part in a transaction of
 /// its own: what waits for the database meanwhile (posting) waits for a part at most. (Two in tests, which so go through
 /// several.)
-const PART: i64 = if cfg!(test) { 2 } else { 2000 };
+pub(crate) const PART: i64 = if cfg!(test) { 2 } else { 2000 };
 
 /// Where the part of the rows of `table` (`messages` or `memories`) after the id `cursor` ends (see `PART`): at its
 /// `PART`th row, or at the id `upto` before it.
-async fn part_end(conn: &turso::Connection, table: &str, cursor: i64, upto: i64) -> turso::Result<i64> {
+pub(crate) async fn part_end(conn: &turso::Connection, table: &str, cursor: i64, upto: i64) -> turso::Result<i64> {
     let sql = format!("SELECT id FROM {table} WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT 1 OFFSET {}", PART - 1);
     let mut rows = conn.query(&sql, (cursor, upto)).await?;
     Ok(match rows.next().await? {
@@ -1213,7 +1298,9 @@ async fn work(state: &AppState, start: bool) -> bool {
 async fn take(state: &AppState, moves: &[Journaled], round: &mut Round, start: bool) -> bool {
     let batch = moves[0].batch;
     let first = &moves[0];
-    let rewrite = Rewrite::new(moves.iter().map(|m| m.pair.clone()).collect(), &state.workspace.slug(), &state.public_origin);
+    let formerly = crate::workspace_moves::formerly(&state.install().accounts, state.workspace.id).await;
+    let pairs = moves.iter().map(|m| m.pair.clone()).collect();
+    let rewrite = Rewrite::new(pairs, &state.workspace.slug(), &state.public_origin).formerly(formerly);
     let channels = match every_channel(state).await {
         Ok(channels) => channels,
         Err(e) => {
@@ -2915,6 +3002,13 @@ mod tests {
             applied(&rewrite, text, message(false)).as_deref(),
             Some("/?c=fixture-web /?file=a&c=fixture-doc&w=fixture-ws [[#fixture-web/a.md]] /?w=other&c=fixture-web")
         );
+        // The workspace renamed, its addresses not all following yet: those naming it by its slug before are its too.
+        let renamed = swap().formerly(vec!["Fixture-Old".to_owned()]);
+        let text = "/?w=fixture-old&c=fixture-web /?w=fixture-older&c=fixture-web";
+        assert_eq!(
+            applied(&renamed, text, message(false)).as_deref(),
+            Some("/?w=fixture-old&c=fixture-doc /?w=fixture-older&c=fixture-web")
+        );
     }
 
     #[test]
@@ -3332,6 +3426,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// The branch Polybius committed the notes on is gone before its channel is told: nothing is said of the commit,
+    /// the step is done all the same, and the batch leaves the journal.
+    #[tokio::test]
+    async fn a_branch_gone_before_its_channel_is_told_holds_up_nothing() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-gone-branch").await;
+        let ada = &users[0];
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-alpha/a]]\n")]).await;
+        let round = state.slugs.gate.lock().await;
+        {
+            let _writes = state.writes.lock().await;
+            follow(&state, &alpha, "Fixture beta", Why::Renamed, "Ada", None).await.unwrap();
+        }
+        let moves = journaled(&*state.db.conn().await).await.unwrap();
+        let batch = moves[0].batch;
+        let pairs = moves.iter().map(|m| m.pair.clone()).collect();
+        let rewrite = Rewrite::new(pairs, &state.workspace.slug(), &state.public_origin);
+        notes(&state, &moves, &rewrite, &shelf).await.unwrap();
+        assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-beta/a]]\n");
+        let repo = state.git.path_of(shelf.id);
+        let deleted = state.git.run(&repo, &["update-ref", "-d", "refs/heads/dev"], None, 4096).await.unwrap();
+        assert!(deleted.ok, "{}", deleted.stderr);
+        told(&state, batch, &shelf).await.unwrap();
+        assert!(batch_of(&state, batch).await.unwrap()[0].done(&format!("told {}", shelf.id)));
+        let said = notices(&state, shelf.id).await;
+        assert!(said.iter().all(|s| !s.starts_with("Polybius brought")), "{said:?}");
+        drop(round);
+        idle(&state).await;
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// Addresses follow as the app reads them: relative, or at the server's own origin; their fields split by `&` or
     /// `&amp;`; their values decoded whatever the case of their escapes; the channel's whatever its case.
     #[test]
@@ -3489,12 +3617,12 @@ mod tests {
         assert!(old_lines(&state, &repo, &at, path, 4, &since, true).await.is_err(), "a line left out");
         assert!(old_lines(&state, &repo, &at, path, 2, &since, true).await.is_err(), "a line too many");
         assert!(old_lines(&state, &repo, &at, ".polybius/Gone.md", 1, &since, true).await.is_err(), "no such file");
-        // Whether the tip has the mark: not if the repository no longer has it, and an error when git cannot say.
+        // Whether the tip has the mark: not if the repository no longer has either, and an error when git cannot say.
         let mark = since.commit.as_deref().unwrap();
         assert!(!state.git.is_ancestor(&repo, &"0".repeat(40), &at).await.unwrap());
         assert!(state.git.is_ancestor(&repo, mark, &at).await.unwrap());
         assert!(!state.git.is_ancestor(&repo, &at, mark).await.unwrap());
-        assert!(state.git.is_ancestor(&repo, mark, "refs/heads/no-such-branch").await.is_err());
+        assert!(!state.git.is_ancestor(&repo, mark, "refs/heads/no-such-branch").await.unwrap());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3503,21 +3631,21 @@ mod tests {
     /// its notes' lines are as old as their commits say.
     #[tokio::test]
     async fn a_tip_that_cannot_be_read_holds_up_no_move() {
-        use std::os::unix::fs::PermissionsExt;
         let (state, data, users) = crate::deploy::tests::people("slugs-unknown-tip").await;
         let ada = &users[0];
         let design = make(&state, ada, "Fixture design").await;
         let shelf = make(&state, ada, "Fixture shelf").await;
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-design/a]]\n")]).await;
-        let repo = state.git.path_of(shelf.id);
-        let readable = std::fs::metadata(&repo).unwrap().permissions();
+        // (A HEAD git cannot read makes the repository unreadable to anyone, root too, whatever its permissions.)
+        let head = state.git.path_of(shelf.id).join("HEAD");
+        let readable = std::fs::read(&head).unwrap();
         let round = state.slugs.gate.lock().await;
-        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(&head, "not a reference\n").unwrap();
         let renamed = {
             let _writes = state.writes.lock().await;
             follow(&state, &design, "Fixture design old", Why::Renamed, "Ada", None).await
         };
-        std::fs::set_permissions(&repo, readable).unwrap();
+        std::fs::write(&head, readable).unwrap();
         assert_eq!(renamed.unwrap().as_deref(), Some("fixture-design-old"));
         let batch = journaled(&*state.db.conn().await).await.unwrap()[0].batch;
         assert_eq!(mark_of(&state, batch, &format!("notes {}", shelf.id)).await.unwrap().as_deref(), Some(UNKNOWN));

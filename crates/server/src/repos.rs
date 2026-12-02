@@ -571,21 +571,23 @@ impl Git {
         (commits, total)
     }
 
-    /// Whether `ancestor` is in the history of `descendant` (not if the repository no longer has it at all). An error if
-    /// git cannot say: it failed or took too long, the commits both there.
+    /// Whether `ancestor` is in the history of `descendant`: not if the repository no longer has either (a commit gone,
+    /// a branch deleted). An error if git cannot say: it failed or took too long, both there.
     pub async fn is_ancestor(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> ApiResult<bool> {
         let ran = self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 4096).await?;
         match ran.code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => {
-                let object = format!("{ancestor}^{{commit}}");
-                let found = self.run(repo, &["rev-parse", "--verify", "-q", &object], None, 4096).await?;
-                if found.ok {
-                    tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
-                    return Err(ApiError::Internal);
+                // (Git's answer 1 is no such commit; any other failure, that it cannot say.)
+                for name in [ancestor, descendant] {
+                    let object = format!("{name}^{{commit}}");
+                    if self.run(repo, &["rev-parse", "--verify", "-q", &object], None, 4096).await?.code == Some(1) {
+                        return Ok(false);
+                    }
                 }
-                Ok(false)
+                tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
+                Err(ApiError::Internal)
             }
         }
     }
