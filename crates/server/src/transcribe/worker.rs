@@ -182,6 +182,9 @@ struct Answer {
     /// How the part was reached (see `super::decode_opened`).
     #[serde(default, skip_serializing_if = "Reached::is_near")]
     reached: Reached,
+    /// What it says of the part before its answer, on a line of its own (see `Progress`): this line is not the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<Progress>,
     #[serde(default)]
     problem: Option<String>,
 }
@@ -199,6 +202,21 @@ pub struct Part {
     pub decoding: Duration,
     pub reached: Reached,
 }
+
+/// What the worker says of a part far into a recording before it answers, so that who asked learns it even if the
+/// part is given up before the answer: how it reached the part, as soon as it fell back to decoding from the start
+/// (`decoding` none: under way), then, once decoded, how long decoding took, in seconds (all before the part too,
+/// when it fell back).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub reached: Reached,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoding: Option<f64>,
+}
+
+/// Where what the worker says of a part before its answer is kept, the latest said (see `Held::ask`): read by who
+/// asked, even once the part was given up.
+pub type Told = std::sync::Arc<Mutex<Option<Progress>>>;
 
 /// How a part of a recording was reached (see `super::decode_opened`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,7 +376,7 @@ pub fn deadline() -> tokio::time::Instant {
 /// (what waits for it went away), the worker is ended at once and loaded again (see `Asking`).
 pub async fn transcribe(state: &AppState, ask: &Ask, until: tokio::time::Instant) -> Result<Heard, String> {
     loop {
-        if let Ok(heard) = hold(state, until, false).await?.ask(ask).await {
+        if let Ok(heard) = hold(state, until, false).await?.ask(ask, &Told::default()).await {
             return heard.map(|part| part.heard);
         }
     }
@@ -412,15 +430,16 @@ impl Held {
     /// Asks the worker held for what `ask` names: what it heard, with how long it took (from asking to its answer,
     /// never the wait for it before: a voice message heard first, the model loading), or the problem it had with the
     /// recording; or, as the outer error, what went wrong with the worker itself (it is ended, and loaded again).
-    /// Dropped while the worker is at it, the worker is ended at once (see `Asking`).
-    pub async fn ask(mut self, ask: &Ask) -> Result<Result<Part, String>, String> {
+    /// Dropped while the worker is at it, the worker is ended at once (see `Asking`); what it said of the part before
+    /// its answer is in `told` all the same (see `Progress`).
+    pub async fn ask(mut self, ask: &Ask, told: &Told) -> Result<Result<Part, String>, String> {
         self.0.settled = false;
         let Some(worker) = self.0.worker() else {
             self.0.settled = true;
             return Err("it is not loaded".into());
         };
         let hearing = tokio::time::Instant::now();
-        let answered = ask_worker(worker, ask).await;
+        let answered = ask_worker(worker, ask, told).await;
         self.0.settled = true;
         match answered {
             Ok(Ok(part)) => Ok(Ok(Part { took: hearing.elapsed(), ..part })),
@@ -568,7 +587,7 @@ fn worker_command(dir: &Path) -> Result<tokio::process::Command, String> {
 
 /// Asks the worker, and reads its answer: the transcript, or the problem it had with the recording; or what went wrong
 /// with the worker itself (it stopped, or did not answer).
-async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Part, String>, String> {
+async fn ask_worker(worker: &mut Resident, ask: &Ask, told: &Told) -> Result<Result<Part, String>, String> {
     use tokio::io::AsyncWriteExt;
     // (The recording first, numbered, then the line that says it was sent, with its number.)
     let passed = match &ask.file {
@@ -583,12 +602,24 @@ async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Part, Str
     line.push('\n');
     worker.input.write_all(line.as_bytes()).await.map_err(|e| format!("it stopped ({e})"))?;
     worker.input.flush().await.map_err(|e| format!("it stopped ({e})"))?;
-    let answer = tokio::time::timeout(LONGEST, worker.output.next_line())
-        .await
-        .map_err(|_| format!("no answer after {} minutes", LONGEST.as_secs() / 60))?
-        .map_err(|e| e.to_string())?
-        .ok_or("it stopped")?;
-    part_of(&answer)
+    // (What it says of the part before its answer kept in `told`, as it comes; then its answer.)
+    let deadline = tokio::time::Instant::now() + LONGEST;
+    loop {
+        let line = tokio::time::timeout_at(deadline, worker.output.next_line())
+            .await
+            .map_err(|_| format!("no answer after {} minutes", LONGEST.as_secs() / 60))?
+            .map_err(|e| e.to_string())?
+            .ok_or("it stopped")?;
+        match progress_of(&line) {
+            Some(progress) => *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(progress),
+            None => return part_of(&line),
+        }
+    }
+}
+
+/// What the worker's `line` says of a part before its answer, if that is what it says.
+fn progress_of(line: &str) -> Option<Progress> {
+    serde_json::from_str::<Answer>(line).ok()?.progress
 }
 
 /// What the worker's answer `line` says of a part (its time from asking left to the caller to set): what it heard and
@@ -657,7 +688,9 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
                 (Some(number), Some(files)) => Some(received(files, number)?),
                 (Some(_), None) => return Err("The recording did not come (no socket).".into()),
             };
-            heard(&engine, &ask, file.as_ref(), &hints.1)
+            heard(&engine, &ask, file.as_ref(), &hints.1, &mut |progress| {
+                say(&Answer { progress: Some(progress), ..Answer::default() });
+            })
         }) {
                 Ok((heard, decoding, reached)) => Answer { heard, decoding, reached, ..Answer::default() },
                 Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
@@ -669,14 +702,27 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
 /// its hints made ready (`boost`): its words' times, and the stretch heard, from the recording's start; with how long
-/// decoding it took, in seconds, and how the part was reached (see `Answer`).
-fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost) -> Result<(Heard, f64, Reached), String> {
+/// decoding it took, in seconds, and how the part was reached (see `Answer`). Before it is transcribed, a part far
+/// into the recording is told of to `tell` (see `Progress`): as soon as it falls back to decoding from the start, and
+/// once decoded.
+fn heard(
+    engine: &Engine,
+    ask: &Ask,
+    file: Option<&std::fs::File>,
+    boost: &Boost,
+    tell: &mut dyn FnMut(Progress),
+) -> Result<(Heard, f64, Reached), String> {
     let decoding = std::time::Instant::now();
     let (mut audio, reached) = match file {
-        Some(file) => super::decode_file(file, ask.from, ask.to)?,
+        Some(file) => {
+            super::decode_file(file, ask.from, ask.to, &mut || tell(Progress { reached: Reached::FellBack, decoding: None }))?
+        }
         None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
     };
     let decoding = decoding.elapsed().as_secs_f64();
+    if reached != Reached::Near {
+        tell(Progress { reached, decoding: Some(decoding) });
+    }
     super::level::level(&mut audio);
     let mut heard = engine.transcribe(&audio, boost).map_err(|e| e.to_string())?;
     for Word { from, to, .. } in &mut heard.words {
@@ -932,6 +978,12 @@ pub(super) mod tests {
         // A problem with the recording is its own; a line that is no answer, the worker's.
         assert_eq!(part_of(r#"{"problem":"it broke"}"#).unwrap().unwrap_err(), "it broke");
         assert!(part_of("not an answer").is_err());
+        // What it says of a part before its answer is told apart from the answer.
+        let told = Progress { reached: Reached::FellBack, decoding: Some(1.5) };
+        let line = serde_json::to_string(&Answer { progress: Some(told), ..Answer::default() }).unwrap();
+        assert_eq!(progress_of(&line), Some(told));
+        assert_eq!(progress_of(r#"{"progress":{"reached":"fell_back"}}"#), Some(Progress { reached: Reached::FellBack, decoding: None }));
+        assert_eq!(progress_of(r#"{"heard":{"words":[],"speech":0.0},"reached":"sought"}"#), None);
     }
 
     /// One test at a time runs a stand-in: the worker is the server's one.
@@ -939,8 +991,9 @@ pub(super) mod tests {
 
     /// A stand-in for the model's process, run as the worker: a script that says it is ready, then answers each
     /// recording it is asked with `heard` (a `Heard`, as JSON), after `slow` seconds when what it is asked matches
-    /// `when` (a shell pattern: `*slow*`, a recording whose path says so; `*`, all). Loaded again as `start` would (at
-    /// once, when its work is given up); ended when dropped. It serves only the workspace of `state`.
+    /// `when` (a shell pattern: `*slow*`, a recording whose path says so; `*`, all); with `run_saying`, it first says
+    /// a line of its own at once (what the worker says of a part before its answer: see `Progress`). Loaded again as
+    /// `start` would (at once, when its work is given up); ended when dropped. It serves only the workspace of `state`.
     pub(crate) struct StandIn {
         _turn: tokio::sync::MutexGuard<'static, ()>,
         looking: tokio::task::JoinHandle<()>,
@@ -948,10 +1001,15 @@ pub(super) mod tests {
 
     impl StandIn {
         pub(crate) async fn run(state: &AppState, heard: &str, slow: u32, when: &str) -> StandIn {
+            StandIn::run_saying(state, None, heard, slow, when).await
+        }
+
+        pub(crate) async fn run_saying(state: &AppState, first: Option<&str>, heard: &str, slow: u32, when: &str) -> StandIn {
             let turn = TURN.lock().await;
             *SERVED.lock().unwrap_or_else(PoisonError::into_inner) = Some(state.layout.files());
+            let first = first.map(|line| format!("echo '{line}'; ")).unwrap_or_default();
             let script = format!(
-                "echo '{{\"ready\":true}}'; while read -r line; do case \"$line\" in {when}) sleep {slow};; esac; \
+                "echo '{{\"ready\":true}}'; while read -r line; do {first}case \"$line\" in {when}) sleep {slow};; esac; \
                  echo '{{\"heard\":{heard}}}'; done"
             );
             *STAND_IN.lock().unwrap_or_else(PoisonError::into_inner) = Some(script);
@@ -1045,6 +1103,28 @@ pub(super) mod tests {
         // (Far sooner than the 30 seconds the work given up would have taken, however loaded the machine.)
         assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
         assert_ne!(StandIn::pid(), Some(first));
+        drop(state);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn what_the_worker_says_before_its_answer_is_kept_even_once_its_part_is_given_up() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("worker-told").await;
+        let fell_back = r#"{"progress":{"reached":"fell_back"}}"#;
+        let _stand_in = StandIn::run_saying(&state, Some(fell_back), HEARD, 30, "*slow*").await;
+        let first = StandIn::pid().unwrap();
+        let said = Some(Progress { reached: Reached::FellBack, decoding: None });
+        // Answered: what it said first is kept, and the answer is the line after it.
+        let told = Told::default();
+        let part = hold(&state, deadline(), true).await.unwrap().ask(&ask("next.wav"), &told).await.unwrap().unwrap();
+        assert_eq!((part.heard.text(), *told.lock().unwrap()), ("Heard.".to_owned(), said));
+        // Given up while the worker is at it: what it said first is kept all the same.
+        let told = Told::default();
+        let held = hold(&state, deadline(), true).await.unwrap();
+        let cut = tokio::time::timeout(Duration::from_secs(3), held.ask(&ask("slow.wav"), &told)).await;
+        assert!(cut.is_err(), "cut while at work");
+        assert_eq!(*told.lock().unwrap(), said);
+        assert!(StandIn::ended(first).await, "the work given up still runs");
         drop(state);
         let _ = std::fs::remove_dir_all(data);
     }

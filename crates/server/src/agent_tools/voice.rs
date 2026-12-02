@@ -38,7 +38,7 @@ use tokio::time::Instant;
 use super::{Caller, LONGEST_CALL, id_in, lookups};
 use crate::{
     AppState,
-    transcribe::{Heard, Reached, Word},
+    transcribe::{Heard, Progress, Reached, Word},
 };
 
 /// The most of a file transcribed in one call, in seconds.
@@ -82,9 +82,10 @@ static LENGTHS: Mutex<Vec<(Identity, Length)>> = Mutex::new(Vec::new());
 /// How many files are measured at once at most (see `length_of`): the others wait for their turn, so that calls for
 /// many files never take all the server's processors.
 const MEASURINGS_AT_ONCE: usize = 2;
-/// Up to this length, in seconds, by what its container declares (see `transcribe::declared`), a file is measured at
-/// once, without waiting for a turn: a short recording, measured in a moment, never waits behind long files (nor does
-/// a voice message, whatever its length: see `takes_a_turn`).
+/// Up to this length, in seconds, a file is measured at once, without waiting for a turn: a short recording, measured
+/// in a moment, never waits behind long files. Its length as Polybius measured it when it was sent (a message's file or
+/// voice recording), or as its container declares it (see `takes_a_turn`); either may be wrong, so a measuring begun
+/// at once that counts more sound than this waits for a turn there, before it goes on (see `length_by`).
 const UNCAPPED_UP_TO: f64 = 10.0 * 60.0;
 /// Below this size, in bytes, a file whose container declares no length is measured at once all the same: a few
 /// minutes of compressed sound at most (a voice note sent as a file, say).
@@ -92,9 +93,20 @@ const UNCAPPED_BELOW: u64 = 2 * 1024 * 1024;
 /// How much sooner than `GIVEN_UP` a call of its own must be able to hear a recording's first part for it to be
 /// taken as one a call can hear (see `listen`): what holding the model and handing it the part take besides.
 const UNREACHABLE_MARGIN: Duration = Duration::from_secs(5);
-/// How many files are measured now, and the turn freed (see `Turn`).
-static MEASURED_NOW: Mutex<usize> = Mutex::new(0);
-static TURN_FREED: Condvar = Condvar::new();
+/// The measurings' turns (see `Turns`).
+static TURNS: Turns = Turns::new(MEASURINGS_AT_ONCE);
+/// How long a file's place in the turns' queue is kept for the next call, once every call waiting for its measuring
+/// gave up while it waited its turn (see `turn_for`).
+const PLACE_KEPT: Duration = Duration::from_secs(10 * 60);
+/// The places in the turns' queue kept so (see `PLACE_KEPT`), by what each file is: its ticket, and when it was kept.
+static PLACES: Mutex<Vec<(Identity, u64, std::time::Instant)>> = Mutex::new(Vec::new());
+/// How long a part must have been under way before it was given up for that to say something of the recording rather
+/// than of the call (one begun late, say): a fair try (see `listen`).
+const FAIR_TRY: Duration = Duration::from_secs(120);
+/// Where a call's part was given up after a fair try, in recordings that cannot be sought in, by what each file is (see
+/// `listen`): a second fair try given up there, as a call's first part, says no call can hear it. Cleared once a part
+/// of it is heard.
+static STRUCK: Mutex<Vec<(Identity, f64)>> = Mutex::new(Vec::new());
 
 /// `transcribe`: a message's voice recordings, or an audio or video file (a message's, or of the agent's own folders),
 /// transcribed by the server's model.
@@ -159,8 +171,9 @@ struct Recording {
     file: Arc<std::fs::File>,
     /// What it is called, in the server's log.
     name: String,
-    /// Whether it is a voice message's: recorded in Polybius, short, measured at once (see `takes_a_turn`).
-    voice: bool,
+    /// Whether it is known to be short: a message's, whose length Polybius measured when it was sent, `UNCAPPED_UP_TO`
+    /// at most; measured at once (see `takes_a_turn`).
+    short: bool,
 }
 
 impl Recording {
@@ -168,13 +181,14 @@ impl Recording {
     fn kept(state: &AppState, attachment: &polybius_protocol::Attachment) -> Result<Recording, String> {
         let path = crate::files::file_path(&state.layout.files(), attachment.id);
         let file = std::fs::File::open(&path).map_err(|e| format!("The file could not be read ({e})."))?;
-        let voice = attachment.kind == AttachmentKind::Voice;
-        Ok(Recording { file: Arc::new(file), name: attachment.name.clone(), voice })
+        #[allow(clippy::cast_precision_loss)]
+        let short = attachment.duration_ms.is_some_and(|ms| ms as f64 <= UNCAPPED_UP_TO * 1000.0);
+        Ok(Recording { file: Arc::new(file), name: attachment.name.clone(), short })
     }
 
     /// A file Polybius opened (one of the agent's folders), at `path` in them.
     fn opened(file: std::fs::File, path: &str) -> Recording {
-        Recording { file: Arc::new(file), name: path.to_owned(), voice: false }
+        Recording { file: Arc::new(file), name: path.to_owned(), short: false }
     }
 }
 
@@ -225,9 +239,11 @@ fn measuring() -> std::sync::MutexGuard<'static, Vec<(Identity, Arc<Measuring>)>
 /// ran out first, the measuring left to go on to its end meanwhile (at the lowest priority), for the next call, which
 /// waits for it, within its own time, rather than measure again. A call given up stops it at once, unless another
 /// waits for it or one left it to go on. `MEASURINGS_AT_ONCE` long files are measured at once at most (see
-/// `takes_a_turn`), the others waiting their turn: one whose call's time runs out while it waits stops waiting
-/// (`Stopped::WaitingTurn`), never left to go on, unless another call waits for it. The call's time run out, the answer is why
-/// (`Stopped::Measuring`, or `Stopped::WaitingTurn`) rather than a length.
+/// `takes_a_turn`), the others waiting their turn, first come first served (see `Turns`): one whose call's time runs
+/// out while it waits stops waiting (`Stopped::WaitingTurn`), never left to go on, unless another call waits for it,
+/// and keeps its place for the next call (see `turn_for`). One measured at once that counts more than `UNCAPPED_UP_TO`
+/// of sound waits for a turn there before it goes on. The call's time run out, the answer is why (`Stopped::Measuring`,
+/// or `Stopped::WaitingTurn`) rather than a length.
 async fn length_of(recording: &Recording, started: Instant) -> Result<Result<Length, Stopped>, String> {
     length_by(recording, started, measured).await
 }
@@ -236,11 +252,11 @@ async fn length_of(recording: &Recording, started: Instant) -> Result<Result<Len
 async fn length_by(
     recording: &Recording,
     started: Instant,
-    measure: impl FnOnce(std::fs::File, &AtomicBool) -> Result<Length, String> + Send + 'static,
+    measure: impl FnOnce(std::fs::File, &AtomicBool, &mut dyn FnMut(f64)) -> Result<Length, String> + Send + 'static,
 ) -> Result<Result<Length, Stopped>, String> {
     let unread = |e: &dyn std::fmt::Display| format!("The file could not be read ({e}).");
     let identity = identity(recording).map_err(|e| unread(&e))?;
-    let voice = recording.voice;
+    let short = recording.short;
     let (under_way, mut found) = {
         // (The lengths looked at with the measurings held: one ending is either still here, or its length kept.)
         let mut measurings = measuring();
@@ -271,8 +287,9 @@ async fn length_by(
                         // (However it ends, a panic of the decoder's too, it is no longer under way, and says so.)
                         let mut ending = Ending { measuring: thread, found: None };
                         // (A short one is measured in a moment: never behind long ones.)
-                        let _turn = if !voice && takes_a_turn(&file, identity.2) {
-                            let Some(turn) = Turn::wait(&ending.measuring.stop) else {
+                        let capped = !short && takes_a_turn(&file, identity.2);
+                        let mut turn = if capped {
+                            let Some(turn) = turn_for(identity, &ending.measuring.stop) else {
                                 ending.found = Some(Err("given up".into()));
                                 return;
                             };
@@ -287,7 +304,17 @@ async fn length_by(
                         unsafe {
                             libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 19);
                         }
-                        let found = measure(file, &ending.measuring.stop);
+                        // (One taken for short that turns out long waits for a turn once it counts more than a short
+                        // one holds. Given up meanwhile, `stop` is set: the count stops there.)
+                        let stop = &ending.measuring.stop;
+                        let mut asked = capped;
+                        let found = measure(file, stop, &mut |counted| {
+                            if !asked && counted > UNCAPPED_UP_TO {
+                                asked = true;
+                                turn = turn_for(identity, stop);
+                            }
+                        });
+                        drop(turn);
                         if let Ok(length) = &found {
                             let mut lengths = lengths();
                             lengths.retain(|(kept, _)| *kept != identity);
@@ -330,9 +357,9 @@ fn identity(recording: &Recording) -> std::io::Result<Identity> {
     Ok((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))
 }
 
-/// Whether a recording's open `file`, of `size` bytes, not a voice message's, is a long one, measured in its turn (see
-/// `MEASURINGS_AT_ONCE`): longer than `UNCAPPED_UP_TO` by what its container declares, or, declaring nothing, of
-/// `UNCAPPED_BELOW` bytes or more.
+/// Whether a recording's open `file`, of `size` bytes, not known to be short (see `Recording::short`), is a long one,
+/// measured in its turn (see `MEASURINGS_AT_ONCE`): longer than `UNCAPPED_UP_TO` by what its container declares, or,
+/// declaring nothing, of `UNCAPPED_BELOW` bytes or more.
 fn takes_a_turn(file: &std::fs::File, size: u64) -> bool {
     use std::io::{Seek, SeekFrom};
     let declared = file.try_clone().ok().and_then(|mut file| {
@@ -356,16 +383,23 @@ fn keep_length(recording: &Recording, length: Length) {
 }
 
 /// A recording's length, whether it can be sought in, and how fast it was decoded, measured from its open `file`
-/// (stopped as soon as `stop` is set).
+/// (stopped as soon as `stop` is set), the seconds of sound counted so far told to `counted` as it goes.
 #[allow(clippy::cast_precision_loss)]
-fn measured(file: std::fs::File, stop: &AtomicBool) -> Result<Length, String> {
+fn measured(file: std::fs::File, stop: &AtomicBool, counted: &mut dyn FnMut(f64)) -> Result<Length, String> {
     use std::io::{Seek, SeekFrom};
     let unread = |e: std::io::Error| format!("Could not read the recording: {e}");
     let mut again = file.try_clone().map_err(unread)?;
     again.seek(SeekFrom::Start(0)).map_err(unread)?;
+    // (Its decoding timed without what `counted` held it up for: a turn waited for, say.)
     let decoding = std::time::Instant::now();
-    let seconds = crate::transcribe::measure_file(again, stop)? as f64 / 1000.0;
-    let decoded = seconds / decoding.elapsed().as_secs_f64().max(1e-3);
+    let mut held_up = Duration::ZERO;
+    let seconds = crate::transcribe::measure_file(again, stop, &mut |seconds| {
+        let told = std::time::Instant::now();
+        counted(seconds);
+        held_up += told.elapsed();
+    })? as f64
+        / 1000.0;
+    let decoded = seconds / decoding.elapsed().saturating_sub(held_up).as_secs_f64().max(1e-3);
     let mut again = file;
     again.seek(SeekFrom::Start(0)).map_err(unread)?;
     let seekable = crate::transcribe::seekable(again, seconds, stop);
@@ -390,33 +424,107 @@ impl Drop for Ending {
     }
 }
 
-/// A measuring's turn (see `MEASURINGS_AT_ONCE`): freed when dropped.
-struct Turn;
+/// Turns to do something, `at_once` at most at a time, first come first served: each waiter has a ticket, numbered
+/// as it was taken, and the smallest waiting goes first. A waiter that gives up leaves the queue; back with the same
+/// ticket, it has its place again, before all who came after it.
+struct Turns {
+    at_once: usize,
+    queue: Mutex<Queue>,
+    /// Woken when a turn is freed, a waiter leaves, or one is given up (see `wake`).
+    changed: Condvar,
+}
 
-impl Turn {
-    /// Waits for a turn, as long as `stop` is not set (none, then).
-    fn wait(stop: &AtomicBool) -> Option<Turn> {
-        let mut now = MEASURED_NOW.lock().unwrap_or_else(PoisonError::into_inner);
+/// Who waits for a turn (their tickets), how many have one, and the next ticket's number.
+struct Queue {
+    waiting: std::collections::BTreeSet<u64>,
+    running: usize,
+    next: u64,
+}
+
+impl Turns {
+    const fn new(at_once: usize) -> Turns {
+        Turns {
+            at_once,
+            queue: Mutex::new(Queue { waiting: std::collections::BTreeSet::new(), running: 0, next: 0 }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new ticket: after all taken before it.
+    fn ticket(&self) -> u64 {
+        let mut queue = self.queue();
+        queue.next += 1;
+        queue.next
+    }
+
+    /// Waits with `ticket` for a turn, as long as `stop` is not set (none, then: it leaves the queue). Whoever sets
+    /// `stop` calls `wake`.
+    fn wait(&self, ticket: u64, stop: &AtomicBool) -> Option<Turn<'_>> {
+        let mut queue = self.queue();
+        queue.waiting.insert(ticket);
         loop {
             if stop.load(Ordering::Relaxed) {
+                queue.waiting.remove(&ticket);
+                drop(queue);
+                self.changed.notify_all();
                 return None;
             }
-            if *now < MEASURINGS_AT_ONCE {
-                *now += 1;
-                return Some(Turn);
+            if queue.running < self.at_once && queue.waiting.first() == Some(&ticket) {
+                queue.waiting.remove(&ticket);
+                queue.running += 1;
+                return Some(Turn(self));
             }
-            // (Woken when a turn is freed, and now and then to see whether it was given up.)
-            now = TURN_FREED.wait_timeout(now, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
+            queue = self.changed.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Wakes the waiters, to see whether they were given up (see `wait`).
+    fn wake(&self) {
+        // (Held a moment: a waiter is either before its look at `stop`, or waiting, never between.)
+        drop(self.queue());
+        self.changed.notify_all();
     }
 }
 
-impl Drop for Turn {
+/// A turn (see `Turns`): freed when dropped.
+struct Turn<'t>(&'t Turns);
+
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut now = MEASURED_NOW.lock().unwrap_or_else(PoisonError::into_inner);
-        *now = now.saturating_sub(1);
-        TURN_FREED.notify_one();
+        let mut queue = self.0.queue();
+        queue.running = queue.running.saturating_sub(1);
+        drop(queue);
+        self.0.changed.notify_all();
     }
+}
+
+/// A turn to measure the file that is `identity` (see `TURNS`), as long as `stop` is not set: with the place it was
+/// kept for it, if a call before gave up while it waited (see `PLACE_KEPT`), else at the queue's end. Given up while
+/// waiting, it keeps its place for the next call.
+fn turn_for(identity: Identity, stop: &AtomicBool) -> Option<Turn<'static>> {
+    let kept = {
+        let mut places = places();
+        places.retain(|(_, _, when)| when.elapsed() < PLACE_KEPT);
+        let kept = places.iter().position(|(kept, _, _)| *kept == identity);
+        kept.map(|at| places.remove(at).1)
+    };
+    let ticket = kept.unwrap_or_else(|| TURNS.ticket());
+    let turn = TURNS.wait(ticket, stop);
+    if turn.is_none() {
+        let mut places = places();
+        places.push((identity, ticket, std::time::Instant::now()));
+        let over = places.len().saturating_sub(LENGTHS_KEPT);
+        places.drain(..over);
+    }
+    turn
+}
+
+fn places() -> std::sync::MutexGuard<'static, Vec<(Identity, u64, std::time::Instant)>> {
+    PLACES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn lengths() -> std::sync::MutexGuard<'static, Vec<(Identity, Length)>> {
@@ -437,6 +545,8 @@ impl Drop for Waits {
         waiting.kept_on |= self.kept_on;
         if waiting.calls == 0 && !waiting.kept_on {
             self.measuring.stop.store(true, Ordering::Relaxed);
+            // (One waiting its turn sees it at once.)
+            TURNS.wake();
         }
     }
 }
@@ -664,21 +774,27 @@ async fn listened_in(
     let (hints, corrections) = crate::transcribe::hints_and_corrections(state).await;
     let (file, name, hints) = (&recording.file, recording.name.as_str(), hints.as_slice());
     let hold = || crate::transcribe::hold(state, crate::transcribe::deadline());
-    let hear = move |held, at, until| crate::transcribe::heard_of_part(held, file, name, at, Some(until), hints);
-    // (Reaching a part of one that cannot be sought in decodes all before it: at the speed it was measured at.)
-    let reach = if length.seekable { 0.0 } else { 1.0 / length.decoded.max(1e-3) };
-    let mut listened =
-        listen(from, wanted.min(from + AT_ONCE), wanted, started, first_speed(), reach, first, hold, hear).await;
+    let hear = move |held, at, until, told| crate::transcribe::heard_of_part(held, file, name, at, Some(until), hints, told);
+    let identity = identity(recording).ok();
+    let struck = identity.and_then(struck_at);
+    let end = wanted.min(from + AT_ONCE);
+    let mut listened = listen(from, end, wanted, started, first_speed(), length, struck, first, hold, hear).await;
     // (Corrected once, joined: a correction may span two parts.)
     crate::transcribe::correct(&corrections, &mut listened.words);
     remember_speed(&listened);
-    // (What the parts found of seeking in it, whatever its measuring found: the latest part far into it sought, it can
-    // be sought in; decoded from its start, it cannot, and is decoded as fast as the worker said. Kept so, for the next
-    // call.)
+    // (What the parts found of seeking in it, whatever its measuring found, a part given up included: the latest part
+    // far into it sought, it can be sought in; decoded from its start, it cannot, and is decoded as fast as the worker
+    // said. Kept so, for the next call.)
     let found = as_found(length, listened.seeking);
     if found != length {
         length = found;
         keep_length(recording, length);
+    }
+    // (A fair try given up in one that cannot be sought in is kept, for the next call's verdict; anything heard clears
+    // it.)
+    if let Some(identity) = identity {
+        let strike = listened.given_up.filter(|given_up| given_up.fair && !length.seekable).map(|given_up| given_up.at);
+        strike_at(identity, strike, listened.reached > from);
     }
     match &listened.stopped {
         Some(Stopped::Failed(problem)) if listened.reached <= from => Err(problem.clone()),
@@ -694,6 +810,29 @@ fn as_found(length: Length, seeking: Option<Seeking>) -> Length {
         Some(Seeking::FromStart(decoded)) => Length { seekable: false, decoded, ..length },
         None => length,
     }
+}
+
+/// Where a part of the file that is `identity` was given up after a fair try (see `STRUCK`), if one was.
+fn struck_at(identity: Identity) -> Option<f64> {
+    struck().iter().find(|(kept, _)| *kept == identity).map(|(_, at)| *at)
+}
+
+/// Keeps where a part of the file that is `identity` was given up after a fair try (`strike`), or forgets it once
+/// some of it was `heard`.
+fn strike_at(identity: Identity, strike: Option<f64>, heard: bool) {
+    let mut struck = struck();
+    if strike.is_some() || heard {
+        struck.retain(|(kept, _)| *kept != identity);
+    }
+    if let Some(at) = strike {
+        struck.push((identity, at));
+        let over = struck.len().saturating_sub(LENGTHS_KEPT);
+        struck.drain(..over);
+    }
+}
+
+fn struck() -> std::sync::MutexGuard<'static, Vec<(Identity, f64)>> {
+    STRUCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How fast the model is taken to hear before a call has measured it (see `first_speed_after`).
@@ -728,13 +867,20 @@ struct Listened {
     /// How fast the model heard speech, in seconds of it a second of its own work (not the wait for it), once it heard
     /// enough of it (`MEASURED_SPEECH`) in parts heard to their end.
     speed: Option<f64>,
-    /// Whether a part asked was given up, its time run out before the model answered.
-    gave_up: bool,
+    /// The part given up, its time run out before the model answered, if one was.
+    given_up: Option<GivenUp>,
     /// Whether its first part was given up where even a call of its own could not hear it in time: too far into a
     /// recording that cannot be sought in (see `listen`).
     unreachable: bool,
     /// What its parts far into the recording found of seeking in it, the latest that said (see `listen`).
     seeking: Option<Seeking>,
+}
+
+/// A part given up (see `listen`): where it started, and whether it was a fair try (`FAIR_TRY`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GivenUp {
+    at: f64,
+    fair: bool,
 }
 
 /// What a part far into a recording found of seeking in it (see `listen`).
@@ -769,15 +915,21 @@ enum Stopped {
 /// by `PLANNED`: as long as `PART` at most and `SHORTEST` at least (or what is left of the stretch), at the speed the
 /// model heard speech at so far in the call (`first`, before it heard `MEASURED_SPEECH` of it), as if all the part
 /// were speech (quiet is heard far faster, and a quiet start says nothing of the speech after it), after reaching it:
-/// `reach` seconds a second of the recording before it (0 for one sought in; for one that cannot be, the decoding of
-/// all before it). Each part far into it says how it was reached, and the next ones are planned so (`Listened::seeking`):
-/// sought, with nothing to reach; decoded from its start, the seek having failed, with the reaching the worker timed.
-/// When none fits, the model is let go of unasked. The first part is asked however little time seems left if
-/// `guaranteed` (a call's first: one that never asks never measures), while `GUARANTEED_LEFT` is left at least. One
-/// still under way at `GIVEN_UP` is given up (dropped, which stops its work), nothing of it kept, nor how fast it went;
-/// a first part given up where even the guaranteed part of a call of its own could not be heard in time (reaching it,
-/// then hearing `SHORTEST` at `first`, would end past `GIVEN_UP`, less `UNREACHABLE_MARGIN`) is
-/// `Listened::unreachable`, however late this call began.
+/// a cost a second of the recording before it, by the recording's `length` (nothing for one sought in; for one that
+/// cannot be, the decoding of all before it, at the speed it was measured at). Each part far into it says how it was
+/// reached (`hear` is given where the worker tells it, as it goes: see `transcribe::Progress`), and the next ones are
+/// planned so (`Listened::seeking`): sought, with nothing to reach; decoded from its start, the seek having failed,
+/// with the reaching the worker timed. When none fits, the model is let go of unasked. The first part is asked however
+/// little time seems left if `guaranteed` (a call's first: one that never asks never measures), while
+/// `GUARANTEED_LEFT` is left at least.
+///
+/// One still under way at `GIVEN_UP` is given up (dropped, which stops its work), nothing of it kept, nor how fast it
+/// went, but what the worker told of its reaching all the same (`Listened::seeking`): decoded from the start, timed or
+/// at least as long as it was under way. A first part given up far into a recording that cannot be sought in is
+/// `Listened::unreachable`, however late this call began, when no call could hear it: when reaching it, then hearing
+/// `SHORTEST` at `FIRST_SPEED` (whatever this call's speed: only the reaching condemns a file) would end past
+/// `GIVEN_UP`, less `UNREACHABLE_MARGIN`; or when it was a fair try (`FAIR_TRY`) and a fair try before was given up
+/// there too (`struck`, where: see `STRUCK`), the reaching costing more than its estimate.
 #[allow(clippy::too_many_arguments)]
 async fn listen<W, HF, H, AF, A>(
     from: f64,
@@ -785,7 +937,8 @@ async fn listen<W, HF, H, AF, A>(
     wanted: f64,
     started: Instant,
     first: f64,
-    mut reach: f64,
+    length: Length,
+    struck: Option<f64>,
     guaranteed: bool,
     mut hold: H,
     mut hear: A,
@@ -793,10 +946,14 @@ async fn listen<W, HF, H, AF, A>(
 where
     H: FnMut() -> HF,
     HF: Future<Output = Result<W, String>>,
-    A: FnMut(W, f64, f64) -> AF,
+    A: FnMut(W, f64, f64, crate::transcribe::Told) -> AF,
     AF: Future<Output = Result<crate::transcribe::Part, String>>,
 {
     let mut listened = Listened { reached: from, ..Listened::default() };
+    // (Reaching a part of one that cannot be sought in decodes all before it, at the speed it was measured at: what a
+    // part falling back costs, too, until the worker times it.)
+    let decoding_reach = 1.0 / length.decoded.max(1e-3);
+    let mut reach = if length.seekable { 0.0 } else { decoding_reach };
     // (The parts asked, the seconds of speech heard in them, and the seconds the model took to hear them.)
     let (mut parts, mut spoken, mut took) = (0_u32, 0.0, 0.0);
     while listened.reached < end {
@@ -835,20 +992,46 @@ where
             break;
         };
         parts += 1;
-        let part = match tokio::time::timeout_at(started + GIVEN_UP, hear(held, at, until)).await {
+        let told = crate::transcribe::Told::default();
+        let asked = Instant::now();
+        let part = match tokio::time::timeout_at(started + GIVEN_UP, hear(held, at, until, told.clone())).await {
             Ok(Ok(part)) => part,
             Ok(Err(problem)) => {
                 listened.stopped = Some(Stopped::Failed(problem));
                 break;
             }
             Err(_) => {
-                (listened.stopped, listened.gave_up) = (Some(Stopped::Time), true);
-                // (Its first part, which even the guaranteed part of a call of its own could not hear in time: no call
-                // can. Judged by the recording alone, never by how late this call began.)
-                let fresh = at * reach + SHORTEST / first;
+                let spent = asked.elapsed();
+                let fair = spent >= FAIR_TRY;
+                listened.stopped = Some(Stopped::Time);
+                listened.given_up = Some(GivenUp { at, fair });
+                // (What the worker told of reaching it, kept all the same: decoded from the start, as long as it timed
+                // that, or at least as long as the part was under way, and no faster than the measuring decoded it;
+                // sought, nothing to reach.)
+                let told = *told.lock().unwrap_or_else(PoisonError::into_inner);
+                match told {
+                    Some(Progress { reached: Reached::FellBack, decoding }) if until > 0.0 => {
+                        reach = match decoding {
+                            Some(decoding) if decoding > 0.0 => decoding / until,
+                            _ => reach.max(decoding_reach).max(spent.as_secs_f64() / until),
+                        };
+                        listened.seeking = Some(Seeking::FromStart(1.0 / reach.max(1e-6)));
+                    }
+                    Some(Progress { reached: Reached::Sought, .. }) => {
+                        reach = 0.0;
+                        listened.seeking = Some(Seeking::Sought);
+                    }
+                    _ => {}
+                }
+                // (Its first part, which even the guaranteed part of a call of its own could not hear in time, or which
+                // two fair tries could not: no call can. Judged by the recording alone, never by how late this call
+                // began, nor by how fast the model went lately.)
+                let fresh = at * reach + SHORTEST / FIRST_SPEED;
+                let struck_here = fair && struck.is_some_and(|struck| (struck - at).abs() < 0.01);
                 listened.unreachable = parts == 1
                     && at > crate::transcribe::SEEK_PAST
-                    && fresh > GIVEN_UP.saturating_sub(UNREACHABLE_MARGIN).as_secs_f64();
+                    && reach > 0.0
+                    && (fresh > GIVEN_UP.saturating_sub(UNREACHABLE_MARGIN).as_secs_f64() || struck_here);
                 break;
             }
         };
@@ -1039,7 +1222,11 @@ mod tests {
     /// A part being heard by the stand-in for the model.
     type Hearing = std::pin::Pin<Box<dyn Future<Output = Result<crate::transcribe::Part, String>>>>;
     /// The stand-in for the model: how it is held, how it hears, and how many parts it was asked.
-    type StandIn = (Box<dyn FnMut() -> Holding>, Box<dyn FnMut((), f64, f64) -> Hearing>, std::rc::Rc<std::cell::Cell<usize>>);
+    type StandIn = (
+        Box<dyn FnMut() -> Holding>,
+        Box<dyn FnMut((), f64, f64, crate::transcribe::Told) -> Hearing>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+    );
 
     /// The stand-in for the model: it hears each part of `talk` at `speed` seconds of sound a second (`speeds`, a part
     /// after another; the last one for all after), on the test's own clock; and counts the parts.
@@ -1068,12 +1255,22 @@ mod tests {
     /// The same, of which `hears` says all the worker would (how long decoding took, whether it decoded the
     /// recording from its start).
     fn parts_by(held: Duration, hears: impl Fn(usize, f64, f64) -> crate::transcribe::Part + 'static) -> StandIn {
+        told_by(held, move |part, from, until| (hears(part, from, until), None))
+    }
+
+    /// The same, which also tells what `hears` says it tells of each part as soon as it is asked (see
+    /// `transcribe::Progress`).
+    fn told_by(
+        held: Duration,
+        hears: impl Fn(usize, f64, f64) -> (crate::transcribe::Part, Option<crate::transcribe::Progress>) + 'static,
+    ) -> StandIn {
         let parts = std::rc::Rc::new(std::cell::Cell::new(0));
         let counted = parts.clone();
         let hold = move || Box::pin(async move { tokio::time::sleep(held).await; Ok(()) }) as Holding;
-        let hear = move |(), from: f64, until: f64| {
-            let part = hears(counted.get(), from, until);
+        let hear = move |(), from: f64, until: f64, told: crate::transcribe::Told| {
+            let (part, progress) = hears(counted.get(), from, until);
             counted.set(counted.get() + 1);
+            *told.lock().unwrap() = progress;
             Box::pin(async move {
                 tokio::time::sleep(part.took).await;
                 Ok(part)
@@ -1091,7 +1288,7 @@ mod tests {
         // An hour, by a model twice as fast as real time: far more than a call's time.
         let started = Instant::now();
         let (hold, hear, parts) = model(&[2.0]);
-        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!(heard.stopped, Some(Stopped::Time));
         assert!(started.elapsed() <= PLANNED, "{:?}", started.elapsed());
         // What it heard in that time, in parts (the first planned at real time, the next at the speed measured), each
@@ -1107,7 +1304,7 @@ mod tests {
         // at the last moment, nothing of it kept, and it answers what it heard before.
         let started = Instant::now();
         let (hold, hear, parts) = model(&[2.0, 0.2]);
-        let heard = listen(60.0, 3600.0, 3600.0, started, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(60.0, 3600.0, 3600.0, started, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!((heard.stopped, parts.get()), (Some(Stopped::Time), 2));
         assert!(started.elapsed() >= GIVEN_UP && started.elapsed() < GIVEN_UP + Duration::from_secs(1));
         assert_eq!(texts(&heard.words), texts(&talk(60.0, heard.reached)));
@@ -1119,36 +1316,36 @@ mod tests {
         // shortest, and heard if the model is fast enough...
         let late = Instant::now() - (GIVEN_UP - GUARANTEED_LEFT);
         let (hold, hear, parts) = model(&[4.0]);
-        let heard = listen(30.0, 3600.0, 3600.0, late, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(30.0, 3600.0, 3600.0, late, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!(heard.stopped, Some(Stopped::Time));
         assert!(parts.get() >= 1 && heard.reached > 30.0 + SHORTEST / 2.0, "{} parts, to {}", parts.get(), heard.reached);
         assert!(late.elapsed() < GIVEN_UP, "{:?}", late.elapsed());
         // ...or given up when it is not: nothing kept, and where to go on from is where it was asked from.
         let (hold, hear, parts) = model(&[0.5]);
         let started = Instant::now() - (GIVEN_UP - GUARANTEED_LEFT);
-        let heard = listen(30.0, 3600.0, 3600.0, started, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(30.0, 3600.0, 3600.0, started, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!((heard.stopped, parts.get(), heard.reached, heard.speed), (Some(Stopped::Time), 1, 30.0, None));
         assert!(started.elapsed() < GIVEN_UP + Duration::from_secs(1));
         let said = more_follows(&Stopped::Time, 30.0, 30.0, false, "");
         assert!(said.contains("before the model could hear any of it") && said.contains("`from` \"0:30\""), "{said}");
         // Too little time left for even the shortest part to be heard (the file measured all along, say): none asked.
         let (hold, hear, parts) = model(&[4.0]);
-        let heard = listen(0.0, 3600.0, 3600.0, Instant::now() - PLANNED, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, Instant::now() - PLANNED, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!((heard.stopped, parts.get()), (Some(Stopped::Time), 0));
         // Not a call's first part (a second voice message of a message, after the first): none asked.
         let (hold, hear, parts) = model(&[4.0]);
-        let heard = listen(0.0, 3600.0, 3600.0, Instant::now() - PLANNED, FIRST_SPEED, 0.0, false, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, Instant::now() - PLANNED, FIRST_SPEED, sought(), None, false, hold, hear).await;
         assert_eq!((heard.stopped, parts.get()), (Some(Stopped::Time), 0));
 
         // A short stretch is heard to its end in one part, its last word kept even with no sentence ending there.
         let (hold, hear, parts) = model(&[1.0]);
-        let heard = listen(0.0, 40.0, 40.0, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 40.0, 40.0, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!((heard.stopped, parts.get(), heard.reached), (None, 1, 40.0));
         assert_eq!(texts(&heard.words), texts(&talk(0.0, 40.0)));
 
         // At the hour a call hears at most (here before the end asked), it stops at a sentence too, to go on from.
         let (hold, hear, _) = model(&[4.0]);
-        let heard = listen(0.0, 100.0, 200.0, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 100.0, 200.0, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!(heard.stopped, None);
         assert!(heard.reached > 90.0 && heard.reached < 100.0, "{}", heard.reached);
         assert!(heard.words.last().unwrap().text.ends_with('.'));
@@ -1165,7 +1362,7 @@ mod tests {
         loop {
             calls += 1;
             let (hold, hear, _) = model(&[1.0]);
-            let mut heard = listen(from, total, total, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
+            let mut heard = listen(from, total, total, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
             words.append(&mut heard.words);
             match heard.stopped {
                 None => break,
@@ -1190,7 +1387,7 @@ mod tests {
         for _ in 0..4 {
             let started = Instant::now();
             let (hold, hear, parts) = held_model(&[2.0], GIVEN_UP * 2);
-            let heard = listen(0.0, 3600.0, 3600.0, started, first_speed(), 0.0, true, hold, hear).await;
+            let heard = listen(0.0, 3600.0, 3600.0, started, first_speed(), sought(), None, true, hold, hear).await;
             assert_eq!((&heard.stopped, heard.reached, heard.speed, parts.get()), (&Some(Stopped::Time), 0.0, None, 0));
             assert!(started.elapsed() < GIVEN_UP + Duration::from_secs(1), "{:?}", started.elapsed());
             remember_speed(&heard);
@@ -1199,7 +1396,7 @@ mod tests {
         // The model free again: the next call hears, even planned as slow as a call may be, and late.
         let started = Instant::now() - Duration::from_secs(60);
         let (hold, hear, parts) = held_model(&[1.0], Duration::from_secs(2));
-        let heard = listen(0.0, 3600.0, 3600.0, started, SLOWEST_FIRST, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, started, SLOWEST_FIRST, sought(), None, true, hold, hear).await;
         assert!(parts.get() >= 1 && heard.reached > SHORTEST / 2.0, "{} parts, to {}", parts.get(), heard.reached);
         assert_eq!(texts(&heard.words), texts(&talk(0.0, heard.reached)));
         // (Its speed is of the model's own work, not of the wait for it.)
@@ -1224,7 +1421,7 @@ mod tests {
         // time left once it is held, and heard to its end, never given up.
         let started = Instant::now();
         let (hold, hear, parts) = held_model(&[1.0], Duration::from_secs(60));
-        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!((&heard.stopped, parts.get()), (&Some(Stopped::Time), 1));
         assert!(started.elapsed() < GIVEN_UP, "{:?}", started.elapsed());
         assert!(heard.reached > 60.0, "{}", heard.reached);
@@ -1232,7 +1429,7 @@ mod tests {
         // Held only when too little is left for any part: let go of unasked, even a call's first.
         let started = Instant::now();
         let (hold, hear, parts) = held_model(&[1.0], PLANNED);
-        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert_eq!((&heard.stopped, parts.get(), heard.reached), (&Some(Stopped::Time), 0, 0.0));
         assert!(started.elapsed() < GIVEN_UP, "{:?}", started.elapsed());
     }
@@ -1247,7 +1444,7 @@ mod tests {
             (hearing, Heard { words: talk(from.max(quiet), until), speech, from, to: until })
         });
         let started = Instant::now();
-        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(0.0, 3600.0, 3600.0, started, FIRST_SPEED, sought(), None, true, hold, hear).await;
         // Planned as if each part were all speech: none overruns the call (none given up), and the speech is heard.
         assert_eq!(heard.stopped, Some(Stopped::Time));
         assert!(parts.get() >= 3, "{} parts", parts.get());
@@ -1266,6 +1463,16 @@ mod tests {
     /// The length of a recording of `seconds`, which can be sought in.
     fn len(seconds: f64) -> Length {
         Length { seconds, seekable: true, decoded: 100.0 }
+    }
+
+    /// An hour's recording, which can be sought in.
+    fn sought() -> Length {
+        len(3600.0)
+    }
+
+    /// An hour's recording which cannot be sought in, decoded at 20 seconds of sound a second.
+    fn unsought() -> Length {
+        Length { seconds: 3600.0, seekable: false, decoded: 20.0 }
     }
 
     #[test]
@@ -1313,12 +1520,12 @@ mod tests {
         assert!(!next(&answer).contains("cannot be sought in"), "{}", next(&answer));
         // One whose first part was given up where no call could plan it: no call goes further in it as it is, and none
         // is invited.
-        let unreachable = Listened { gave_up: true, unreachable: true, ..listened(1800.0, 1800.0, Some(Stopped::Time)) };
+        let unreachable = Listened { given_up: Some(GivenUp { at: 1800.0, fair: true }), unreachable: true, ..listened(1800.0, 1800.0, Some(Stopped::Time)) };
         let said = next(&file_answer(Some(stuck), 1800.0, None, unreachable));
         assert!(said.contains("cannot be heard past 30:00") && said.contains("converted"), "{said}");
         assert!(!said.contains("Ask again") && !said.contains("`from`"), "{said}");
         // Given up only for this call's time (it began late), where a call of its own could plan it: asked again.
-        let late = Listened { gave_up: true, ..listened(1800.0, 1800.0, Some(Stopped::Time)) };
+        let late = Listened { given_up: Some(GivenUp { at: 1800.0, fair: true }), ..listened(1800.0, 1800.0, Some(Stopped::Time)) };
         let said = next(&file_answer(Some(stuck), 1800.0, None, late));
         assert!(said.contains("Ask again with `from` \"30:00\"") && said.contains("cannot be sought in"), "{said}");
         assert!(!said.contains("cannot be heard past"), "{said}");
@@ -1327,7 +1534,7 @@ mod tests {
         let said = next(&file_answer(None, 30.0, None, waiting));
         assert!(said.contains("waited its turn") && said.contains("`from` \"0:30\""), "{said}");
         // Sought in, a part given up is the call's time only: asked again, it goes on.
-        let given_up = Listened { gave_up: true, ..listened(1800.0, 1800.0, Some(Stopped::Time)) };
+        let given_up = Listened { given_up: Some(GivenUp { at: 1800.0, fair: true }), ..listened(1800.0, 1800.0, Some(Stopped::Time)) };
         assert!(next(&file_answer(Some(len(3600.0)), 1800.0, None, given_up)).contains("Ask again"));
     }
 
@@ -1397,7 +1604,7 @@ mod tests {
         let measured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let slow = |measured: Arc<std::sync::atomic::AtomicUsize>, stopped: Arc<AtomicBool>| {
-            move |_: std::fs::File, stop: &AtomicBool| {
+            move |_: std::fs::File, stop: &AtomicBool, _: &mut dyn FnMut(f64)| {
                 measured.fetch_add(1, Ordering::Relaxed);
                 for _ in 0..150 {
                     if stop.load(Ordering::Relaxed) {
@@ -1491,27 +1698,27 @@ mod tests {
         // Its part planned with what is left once it is reached: heard to its end, within the call.
         let started = Instant::now();
         let (hold, hear, parts) = model();
-        let heard = listen(1800.0, 3600.0, 3600.0, started, FIRST_SPEED, reach, true, hold, hear).await;
-        assert!(!heard.gave_up && heard.reached > 1800.0 + SHORTEST, "{heard:?}");
+        let heard = listen(1800.0, 3600.0, 3600.0, started, FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert!(heard.given_up.is_none() && heard.reached > 1800.0 + SHORTEST, "{heard:?}");
         assert_eq!((parts.get(), &heard.stopped), (1, &Some(Stopped::Time)));
         assert!(started.elapsed() < GIVEN_UP, "{:?}", started.elapsed());
         // (Its speed is the model's own, without the reaching.)
         assert!((heard.speed.unwrap() - 1.0).abs() < 0.01, "{:?}", heard.speed);
         // Planned as if it could be sought in, the same part would overrun the call, and be given up.
         let (hold, hear, _) = model();
-        let blind = listen(1800.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
-        assert!(blind.gave_up && !blind.unreachable && blind.reached == 1800.0, "{blind:?}");
+        let blind = listen(1800.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
+        assert!(blind.given_up.is_some() && !blind.unreachable && blind.reached == 1800.0, "{blind:?}");
         // Too far into it to be reached in a call at all: the first part is asked all the same, given up, and no call
         // could hear it.
         let (hold, hear, parts) = model();
-        let far = listen(3500.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, reach, true, hold, hear).await;
-        assert!(far.gave_up && far.unreachable && far.reached == 3500.0 && parts.get() == 1, "{far:?}");
+        let far = listen(3500.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert!(far.given_up.is_some() && far.unreachable && far.reached == 3500.0 && parts.get() == 1, "{far:?}");
         // Asked late in a call (a voice message heard first, say), the guaranteed part is given up too; but a call of
         // its own could plan it, so the answer invites one.
         let (hold, hear, parts) = model();
         let late = Instant::now() - GIVEN_UP + GUARANTEED_LEFT + Duration::from_secs(5);
-        let heard = listen(1800.0, 3600.0, 3600.0, late, FIRST_SPEED, reach, true, hold, hear).await;
-        assert!(heard.gave_up && !heard.unreachable && parts.get() == 1, "{heard:?}");
+        let heard = listen(1800.0, 3600.0, 3600.0, late, FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert!(heard.given_up.is_some() && !heard.unreachable && parts.get() == 1, "{heard:?}");
         let stuck = Length { seconds: 3600.0, seekable: false, decoded: 20.0 };
         let said = file_answer(Some(stuck), 1800.0, None, heard)["next"].as_str().unwrap_or_default().to_owned();
         assert!(said.contains("Ask again with `from` \"30:00\"") && !said.contains("cannot be heard past"), "{said}");
@@ -1519,14 +1726,14 @@ mod tests {
         // for a call's guaranteed part to be heard by its end: a call of its own hears it ...
         let (hold, hear, parts) = model();
         let started = Instant::now();
-        let heard = listen(2500.0, 3600.0, 3600.0, started, FIRST_SPEED, reach, true, hold, hear).await;
-        assert!(!heard.gave_up && heard.reached > 2500.0 && parts.get() == 1, "{heard:?}");
+        let heard = listen(2500.0, 3600.0, 3600.0, started, FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert!(heard.given_up.is_none() && heard.reached > 2500.0 && parts.get() == 1, "{heard:?}");
         assert!(started.elapsed() < GIVEN_UP, "{:?}", started.elapsed());
         // ... so one that began late, its guaranteed part given up, never blames the file: it invites another call.
         let (hold, hear, parts) = model();
         let late = Instant::now() - Duration::from_secs(40);
-        let heard = listen(2500.0, 3600.0, 3600.0, late, FIRST_SPEED, reach, true, hold, hear).await;
-        assert!(heard.gave_up && !heard.unreachable && parts.get() == 1, "{heard:?}");
+        let heard = listen(2500.0, 3600.0, 3600.0, late, FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert!(heard.given_up.is_some() && !heard.unreachable && parts.get() == 1, "{heard:?}");
         let said = file_answer(Some(stuck), 2500.0, None, heard)["next"].as_str().unwrap_or_default().to_owned();
         assert!(said.contains("Ask again with `from` \"41:40\"") && !said.contains("cannot be heard past"), "{said}");
     }
@@ -1547,41 +1754,203 @@ mod tests {
             })
         };
         let (hold, hear, _) = model();
-        let heard = listen(200.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
+        let heard = listen(200.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
         // The decoding speed the worker timed, kept for the next call; the model's own speed without the reaching.
         assert!(matches!(heard.seeking, Some(Seeking::FromStart(d)) if (d - 20.0).abs() < 0.01), "{heard:?}");
         assert!(heard.speed.is_some_and(|s| s > 0.9 && s <= 1.0), "{heard:?}");
         // Near the start, nothing to reach: nothing said of it.
         let (hold, hear, _) = model();
-        let near = listen(0.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
+        let near = listen(0.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
         assert!(near.seeking.is_none(), "{near:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_part_sought_after_one_decoded_from_the_start_makes_the_file_one_that_can_be_sought_in_again() {
-        // Its first part far into it decoded from its start (the seek failed there, at 20 seconds of sound a second),
-        // the next ones sought; heard at four times real time.
-        let (hold, hear, parts) = parts_by(Duration::ZERO, move |part, from: f64, until: f64| {
-            let fell_back = part == 0;
-            let decoding = if fell_back { until / 20.0 } else { 0.1 };
-            crate::transcribe::Part {
-                heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
-                took: Duration::from_secs_f64(decoding + (until - from) / 4.0),
-                decoding: Duration::from_secs_f64(decoding),
-                reached: if fell_back { Reached::FellBack } else { Reached::Sought },
+        // Its first part far into it decoded from its start (the seek failed there, at 100 seconds of sound a second),
+        // the next ones sought; heard at twice real time.
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (hold, hear, parts) = parts_by(Duration::ZERO, {
+            let asked = asked.clone();
+            move |part, from: f64, until: f64| {
+                asked.borrow_mut().push((from, until));
+                let fell_back = part == 0;
+                let decoding = if fell_back { until / 100.0 } else { 0.1 };
+                crate::transcribe::Part {
+                    heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                    took: Duration::from_secs_f64(decoding + (until - from) / 2.0),
+                    decoding: Duration::from_secs_f64(decoding),
+                    reached: if fell_back { Reached::FellBack } else { Reached::Sought },
+                }
             }
         });
-        let heard = listen(200.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, 0.0, true, hold, hear).await;
-        assert!(parts.get() >= 3 && !heard.gave_up, "{heard:?}");
+        let heard = listen(2000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), None, true, hold, hear).await;
+        assert!(parts.get() == 3 && heard.given_up.is_none(), "{heard:?}");
         // The latest part said it: the file is planned and kept as one that can be sought in.
         assert_eq!(heard.seeking, Some(Seeking::Sought), "{heard:?}");
+        // The part after the sought one planned with nothing to reach: with what the first part's reaching (about 22
+        // seconds there, at twice real time) would have left, it would not have been asked at all.
+        let (from, until) = asked.borrow()[2];
+        assert!(until - from > 40.0, "{:?}", asked.borrow());
         // (The model's own speed, each part's reaching left out as that part said.)
-        assert!(heard.speed.is_some_and(|s| s > 3.5 && s <= 4.0), "{heard:?}");
+        assert!(heard.speed.is_some_and(|s| s > 1.8 && s <= 2.0), "{heard:?}");
         let measured = Length { seconds: 3600.0, seekable: true, decoded: 100.0 };
         let fell_back = as_found(measured, Some(Seeking::FromStart(20.0)));
         assert_eq!(fell_back, Length { seekable: false, decoded: 20.0, ..measured });
         assert_eq!(as_found(fell_back, Some(Seeking::Sought)), Length { decoded: 20.0, ..measured });
         assert_eq!(as_found(fell_back, None), fell_back);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_part_whose_reaching_costs_more_than_its_estimate_is_judged_after_two_fair_tries() {
+        // Just near enough by its estimate (reaching 46:30 at 20 seconds of sound a second: 139.5 seconds, then the
+        // shortest part at real time, by 160 seconds), but reaching it costs a fifth more than that: never heard.
+        let at = 2790.0;
+        let model = || {
+            parts_by(Duration::ZERO, |_, from: f64, until: f64| crate::transcribe::Part {
+                heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                took: Duration::from_secs_f64(until / 20.0 * 1.2 + (until - from)),
+                ..crate::transcribe::Part::default()
+            })
+        };
+        // A call of its own: its first part given up after a fair try, but the estimate says a call could hear it.
+        let (hold, hear, parts) = model();
+        let heard = listen(at, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert_eq!((heard.given_up, heard.unreachable, parts.get()), (Some(GivenUp { at, fair: true }), false, 1));
+        // Kept for the next call, by what the file is; anything heard of it clears it.
+        let identity = (u64::MAX, 1, 2, 3, 4, 5, 6);
+        strike_at(identity, Some(at), false);
+        assert_eq!(struck_at(identity), Some(at));
+        // The next call of its own, given up there again after a fair try: no call can hear it.
+        let (hold, hear, _) = model();
+        let again = listen(at, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, unsought(), struck_at(identity), true, hold, hear).await;
+        assert!(again.given_up.is_some() && again.unreachable, "{again:?}");
+        // Not when the try was not a fair one (a call begun late), nor when it was struck elsewhere.
+        let (hold, hear, _) = model();
+        let late = Instant::now() - Duration::from_secs(60);
+        let heard = listen(at, 3600.0, 3600.0, late, FIRST_SPEED, unsought(), Some(at), true, hold, hear).await;
+        assert_eq!((heard.given_up, heard.unreachable), (Some(GivenUp { at, fair: false }), false));
+        let (hold, hear, _) = model();
+        let heard = listen(at, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, unsought(), Some(2700.0), true, hold, hear).await;
+        assert!(heard.given_up.is_some() && !heard.unreachable, "{heard:?}");
+        // Nor when it can be sought in: a part given up there is the model's slowness, never the file's.
+        let (hold, hear, _) = model();
+        let heard = listen(at, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), Some(at), true, hold, hear).await;
+        assert!(heard.given_up.is_some() && !heard.unreachable, "{heard:?}");
+        strike_at(identity, None, true);
+        assert_eq!(struck_at(identity), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_worker_told_of_a_part_given_up_is_kept() {
+        // Measured as one that can be sought in, but the seek fails at the part: the worker says it fell back at once,
+        // then decodes on, past the call's time.
+        let fell_back = |decoding: Option<f64>, reached: Reached| {
+            told_by(Duration::ZERO, move |_, from: f64, until: f64| {
+                let part = crate::transcribe::Part {
+                    heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                    took: Duration::from_secs(1000),
+                    ..crate::transcribe::Part::default()
+                };
+                (part, Some(Progress { reached, decoding }))
+            })
+        };
+        let measured = Length { seconds: 3600.0, seekable: true, decoded: 20.0 };
+        // Still decoding when given up, 165 seconds after it was asked: reaching the part costs at least that, so no
+        // call can hear it, and the file is kept as one that cannot be sought in.
+        let (hold, hear, _) = fell_back(None, Reached::FellBack);
+        let heard = listen(1000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, measured, None, true, hold, hear).await;
+        assert!(heard.given_up.is_some_and(|g| g.fair) && heard.unreachable, "{heard:?}");
+        let Some(Seeking::FromStart(decoded)) = heard.seeking else { panic!("{heard:?}") };
+        assert!(decoded < 20.0 && decoded > 1.0, "{decoded}");
+        assert!(!as_found(measured, heard.seeking).seekable);
+        // Decoded, as the worker timed it (60 seconds), then given up as it was heard: the reaching it timed, which a
+        // call of its own can afford.
+        let (hold, hear, _) = fell_back(Some(60.0), Reached::FellBack);
+        let heard = listen(1000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, measured, None, true, hold, hear).await;
+        let until = 1000.0 + PLANNED.as_secs_f64() * PLANNED_SHARE;
+        assert!(heard.given_up.is_some() && !heard.unreachable, "{heard:?}");
+        assert!(matches!(heard.seeking, Some(Seeking::FromStart(d)) if (d - until / 60.0).abs() < 0.01), "{heard:?}");
+        // Sought, then given up: it can be sought in, whatever was kept, and the model is to blame, never the file.
+        let (hold, hear, _) = fell_back(Some(0.1), Reached::Sought);
+        let heard = listen(1000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, unsought(), None, true, hold, hear).await;
+        assert!(heard.given_up.is_some() && !heard.unreachable && heard.seeking == Some(Seeking::Sought), "{heard:?}");
+    }
+
+    #[test]
+    fn turns_go_first_come_first_served_and_a_waiter_back_keeps_its_place() {
+        let turns: &'static Turns = Box::leak(Box::new(Turns::new(1)));
+        let waiting = || turns.queue().waiting.len();
+        let first = turns.wait(turns.ticket(), &AtomicBool::new(false)).unwrap();
+        // One gives up waiting before the others come; back after them with its ticket, it goes first all the same.
+        let early = turns.ticket();
+        assert!(turns.wait(early, &AtomicBool::new(true)).is_none());
+        assert_eq!(waiting(), 0);
+        let (two, three) = (turns.ticket(), turns.ticket());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let waiter = |ticket: u64| {
+            let order = order.clone();
+            std::thread::spawn(move || {
+                let _turn = turns.wait(ticket, &AtomicBool::new(false)).unwrap();
+                order.lock().unwrap().push(ticket);
+                std::thread::sleep(Duration::from_millis(10));
+            })
+        };
+        // (Come in the reverse of their tickets' order, each in the queue before the next comes.)
+        let mut threads = Vec::new();
+        for (k, ticket) in [three, two, early].into_iter().enumerate() {
+            threads.push(waiter(ticket));
+            while waiting() <= k {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(first);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![early, two, three]);
+        assert_eq!(turns.queue().running, 0);
+    }
+
+    #[test]
+    fn a_file_given_up_while_it_waited_its_turn_keeps_its_place_for_the_next_call() {
+        let identity = (u64::MAX, 7, 0, 0, 0, 0, 0);
+        let kept = || places().iter().find(|(kept, _, _)| *kept == identity).map(|(_, ticket, _)| *ticket);
+        assert!(turn_for(identity, &AtomicBool::new(true)).is_none());
+        let place = kept().expect("its place kept");
+        // The next call has the same place again (before all who came since), and keeps it if given up again.
+        assert!(turn_for(identity, &AtomicBool::new(true)).is_none());
+        assert_eq!(kept(), Some(place));
+        // Its turn had, its place is no longer kept.
+        drop(turn_for(identity, &AtomicBool::new(false)).expect("its turn"));
+        assert_eq!(kept(), None);
+    }
+
+    #[tokio::test]
+    async fn what_a_file_s_parts_found_of_seeking_in_it_is_kept_for_the_next_call() {
+        let (state, data, _) = workspace("transcribe-found").await;
+        let dir = std::env::temp_dir().join(format!("polybius-found-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("talk.wav");
+        std::fs::write(&path, wav(30.0)).unwrap();
+        let recording = Recording::opened(std::fs::File::open(&path).unwrap(), "talk.wav");
+        let found = || lengths().iter().find(|(kept, _)| *kept == identity(&recording).unwrap()).map(|(_, l)| *l);
+        // The worker says it decoded the part from the start, in two seconds: kept as one that cannot be sought in,
+        // decoded as fast as that.
+        let fell_back = r#"{"words":[],"speech":0.0},"reached":"fell_back","decoding":2.0"#;
+        let stand_in = crate::transcribe::StandIn::run(&state, fell_back, 0, "*nothing*").await;
+        let (length, _) = listened_in(&state, &recording, 15.0, None, Instant::now(), true).await.unwrap();
+        let length = length.unwrap();
+        assert_eq!(found(), Some(length));
+        assert!(!length.seekable && (length.decoded - 15.0).abs() < 0.01, "{length:?}");
+        drop(stand_in);
+        // Then sought: it can be sought in again.
+        let sought = r#"{"words":[],"speech":0.0},"reached":"sought""#;
+        let _stand_in = crate::transcribe::StandIn::run(&state, sought, 0, "*nothing*").await;
+        let (length, _) = listened_in(&state, &recording, 15.0, None, Instant::now(), true).await.unwrap();
+        assert!(length.unwrap().seekable && found().unwrap().seekable, "{length:?}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1618,7 +1987,7 @@ mod tests {
         std::fs::write(dir.join("broken.wav"), b"broken").unwrap();
         let recording = Recording::opened(std::fs::File::open(dir.join("broken.wav")).unwrap(), "broken.wav");
         // The decoder panics on it: the call is told it failed, at once, never left waiting.
-        let panics = |_: std::fs::File, _: &AtomicBool| -> Result<Length, String> { panic!("the decoder broke") };
+        let panics = |_: std::fs::File, _: &AtomicBool, _: &mut dyn FnMut(f64)| -> Result<Length, String> { panic!("the decoder broke") };
         let failed = tokio::time::timeout(Duration::from_secs(10), length_by(&recording, Instant::now(), panics)).await;
         let problem = failed.expect("answered at once").unwrap_err();
         assert!(problem.contains("the decoder failed"), "{problem}");
@@ -1626,7 +1995,7 @@ mod tests {
         let meta = recording.file.metadata().unwrap();
         assert!(!measuring().iter().any(|(kept, _)| kept.1 == meta.ino() && kept.0 == meta.dev()));
         let length = Length { seconds: 3.0, seekable: true, decoded: 100.0 };
-        let again = length_by(&recording, Instant::now(), move |_: std::fs::File, _: &AtomicBool| Ok(length)).await;
+        let again = length_by(&recording, Instant::now(), move |_: std::fs::File, _: &AtomicBool, _: &mut dyn FnMut(f64)| Ok(length)).await;
         assert_eq!(again.unwrap(), Ok(length));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1650,7 +2019,7 @@ mod tests {
             (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let held = || {
             let (going, running, most) = (going.clone(), running.clone(), most.clone());
-            move |_: std::fs::File, _: &AtomicBool| {
+            move |_: std::fs::File, _: &AtomicBool, _: &mut dyn FnMut(f64)| {
                 let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                 most.fetch_max(now, Ordering::SeqCst);
                 while !going.load(Ordering::SeqCst) {
@@ -1663,7 +2032,7 @@ mod tests {
         // A measuring that only says it ran.
         let noted = |ran: &Arc<AtomicBool>| {
             let ran = ran.clone();
-            move |_: std::fs::File, _: &AtomicBool| {
+            move |_: std::fs::File, _: &AtomicBool, _: &mut dyn FnMut(f64)| {
                 ran.store(true, Ordering::SeqCst);
                 Ok(Length { seconds: 1.0, seekable: true, decoded: 100.0 })
             }
@@ -1715,12 +2084,28 @@ mod tests {
         let measured = tokio::time::timeout(Duration::from_secs(10), length_by(&small, Instant::now(), noted(&small_ran)));
         assert_eq!(measured.await.expect("measured at once").unwrap().map(|l| l.seconds), Ok(1.0));
         let voice_ran = Arc::new(AtomicBool::new(false));
-        let voice = Recording { voice: true, ..opened("voice.webm", UNCAPPED_BELOW) };
+        let voice = Recording { short: true, ..opened("voice.webm", UNCAPPED_BELOW) };
         let measured = tokio::time::timeout(Duration::from_secs(10), length_by(&voice, Instant::now(), noted(&voice_ran)));
         assert_eq!(measured.await.expect("measured at once").unwrap().map(|l| l.seconds), Ok(1.0));
+        // One taken for short that counts more than a short one holds waits for a turn there, before it goes on.
+        let (long_ran, long) = (Arc::new(AtomicBool::new(false)), Recording { short: true, ..opened("long.webm", 4096) });
+        let counting = tokio::spawn({
+            let ran = long_ran.clone();
+            let measure = move |_: std::fs::File, _: &AtomicBool, counted: &mut dyn FnMut(f64)| {
+                counted(UNCAPPED_UP_TO / 2.0);
+                counted(UNCAPPED_UP_TO + 1.0);
+                ran.store(true, Ordering::SeqCst);
+                Ok(Length { seconds: 1.0, seekable: true, decoded: 100.0 })
+            };
+            async move { length_by(&long, Instant::now(), measure).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!long_ran.load(Ordering::SeqCst) && !counting.is_finished(), "it counted on without a turn");
         // As many at once as allowed, never more; the one past them measured once a turn was freed.
         assert_eq!(running.load(Ordering::SeqCst), MEASURINGS_AT_ONCE);
         going.store(true, Ordering::SeqCst);
+        assert_eq!(counting.await.unwrap().unwrap().map(|l| l.seconds), Ok(1.0));
+        assert!(long_ran.load(Ordering::SeqCst));
         for call in calls {
             assert_eq!(call.await.unwrap().unwrap().map(|l| l.seconds), Ok(1.0));
         }
