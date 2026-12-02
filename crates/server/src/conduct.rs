@@ -183,6 +183,14 @@ pub fn own_of<'a>(proposed: &'a str, default: Option<&str>) -> &'a str {
     }
 }
 
+/// Whether `proposed`, a whole file proposed (or written) for one whose default part is `default` (none: it follows
+/// none), changes that part: it holds the line, and its text above the line is not that default part. (`own_of` takes
+/// such a proposal's own part alone: what it changed above the line is not taken.)
+pub fn edits_default(proposed: &str, default: Option<&str>) -> bool {
+    let Some(default) = default else { return false };
+    matches!(parts(proposed), Parts { default: Some(above), .. } if above.trim() != default.trim())
+}
+
 /// `own` as the whole of a file that follows no default: without the line, which would make it follow one.
 pub fn without_mark(own: &str) -> String {
     own.split_inclusive('\n').filter(|line| line.trim() != MARK).collect()
