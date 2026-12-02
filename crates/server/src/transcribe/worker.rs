@@ -179,10 +179,9 @@ struct Answer {
     /// How long decoding the recording took, in seconds (all before the part too, when it was decoded from its start).
     #[serde(default, skip_serializing_if = "is_zero")]
     decoding: f64,
-    /// Whether the part, far into the recording, was decoded from its start: the recording could not be sought in
-    /// (see `super::decode_opened`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    fell_back: bool,
+    /// How the part was reached (see `super::decode_opened`).
+    #[serde(default, skip_serializing_if = "Reached::is_near")]
+    reached: Reached,
     #[serde(default)]
     problem: Option<String>,
 }
@@ -192,14 +191,32 @@ fn is_zero(seconds: &f64) -> bool {
 }
 
 /// What the worker heard of a part (see `Held::ask`), and how: how long it took from asking to its answer (never the
-/// wait for it before), how much of that was decoding the recording, and whether the part was reached by decoding all
-/// before it (the recording could not be sought in).
+/// wait for it before), how much of that was decoding the recording, and how the part was reached.
 #[derive(Debug, Default)]
 pub struct Part {
     pub heard: Heard,
     pub took: Duration,
     pub decoding: Duration,
-    pub fell_back: bool,
+    pub reached: Reached,
+}
+
+/// How a part of a recording was reached (see `super::decode_opened`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    /// Decoded from the recording's start, the part being near it (within `super::SEEK_PAST`): no seek tried.
+    #[default]
+    Near,
+    /// Sought: the recording can be sought in, there at least.
+    Sought,
+    /// Decoded from the recording's start, the seek having failed: it cannot be sought in, there at least.
+    FellBack,
+}
+
+impl Reached {
+    fn is_near(&self) -> bool {
+        *self == Reached::Near
+    }
 }
 
 /// Starts looking after the worker: the model is loaded, and stays so while it may.
@@ -571,14 +588,20 @@ async fn ask_worker(worker: &mut Resident, ask: &Ask) -> Result<Result<Part, Str
         .map_err(|_| format!("no answer after {} minutes", LONGEST.as_secs() / 60))?
         .map_err(|e| e.to_string())?
         .ok_or("it stopped")?;
-    let answer: Answer = serde_json::from_str(&answer).map_err(|e| format!("its answer: {e}"))?;
+    part_of(&answer)
+}
+
+/// What the worker's answer `line` says of a part (its time from asking left to the caller to set): what it heard and
+/// how, or the problem it had with the recording; or that the line is no answer.
+fn part_of(line: &str) -> Result<Result<Part, String>, String> {
+    let answer: Answer = serde_json::from_str(line).map_err(|e| format!("its answer: {e}"))?;
     Ok(match answer.problem {
         Some(problem) => Err(problem),
         None => Ok(Part {
             heard: answer.heard,
             took: Duration::ZERO,
             decoding: Duration::try_from_secs_f64(answer.decoding).unwrap_or_default(),
-            fell_back: answer.fell_back,
+            reached: answer.reached,
         }),
     })
 }
@@ -636,7 +659,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
             };
             heard(&engine, &ask, file.as_ref(), &hints.1)
         }) {
-                Ok((heard, decoding, fell_back)) => Answer { heard, decoding, fell_back, ..Answer::default() },
+                Ok((heard, decoding, reached)) => Answer { heard, decoding, reached, ..Answer::default() },
                 Err(problem) => Answer { problem: Some(problem), ..Answer::default() },
             };
         say(&answer);
@@ -646,10 +669,10 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
 /// its hints made ready (`boost`): its words' times, and the stretch heard, from the recording's start; with how long
-/// decoding it took, in seconds, and whether it was decoded from its start to reach the part (see `Answer`).
-fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost) -> Result<(Heard, f64, bool), String> {
+/// decoding it took, in seconds, and how the part was reached (see `Answer`).
+fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost) -> Result<(Heard, f64, Reached), String> {
     let decoding = std::time::Instant::now();
-    let (mut audio, fell_back) = match file {
+    let (mut audio, reached) = match file {
         Some(file) => super::decode_file(file, ask.from, ask.to)?,
         None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
     };
@@ -662,7 +685,7 @@ fn heard(engine: &Engine, ask: &Ask, file: Option<&std::fs::File>, boost: &Boost
     }
     heard.from += ask.from;
     heard.to += ask.from;
-    Ok((heard, decoding, fell_back))
+    Ok((heard, decoding, reached))
 }
 
 /// The environment variable naming the worker's end of the socket recordings are handed over by (see `pass`).
@@ -672,16 +695,22 @@ const FILES: &str = "POLYBIUS_WORKER_FILES";
 const WORKER_FILES: std::os::fd::RawFd = 3;
 
 /// `fd` itself, or, when it is one of the standard input and outputs' numbers (0 to 2, one of them closed in this
-/// process), a copy of it past them (closed across a program's start, as `fd` was), `fd` closed.
+/// process), a copy of it past them (see `at_least`).
 fn past_stdio(fd: std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    at_least(fd, libc::STDERR_FILENO + 1)
+}
+
+/// `fd` itself when its number is `least` or more; else a copy of it numbered `least` or more (closed across a
+/// program's start, as `fd` was), `fd` closed.
+fn at_least(fd: std::os::fd::OwnedFd, least: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    if fd.as_raw_fd() > libc::STDERR_FILENO {
+    if fd.as_raw_fd() >= least {
         return Ok(fd);
     }
     // SAFETY: a plain `fcntl` on a descriptor this process owns, which takes no pointer; the copy it answers is owned
     // once.
     unsafe {
-        let copy = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, WORKER_FILES);
+        let copy = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, least);
         if copy == -1 {
             return Err(std::io::Error::last_os_error());
         }
@@ -862,14 +891,47 @@ pub(super) mod tests {
         assert!(receive(&theirs).unwrap_err().to_string().contains("no file came"));
         pass(&ours, &file("seventh"), 7).unwrap();
         assert_eq!(read(received(&theirs, 7).unwrap()), "seventh");
-        // A socket's end at one of the standard numbers is moved past them; one past them is kept as it is.
+        // A socket's end past the standard numbers is kept as it is; one below the least number asked is moved to a
+        // copy at that number or past it, closed across a program's start, that still holds the socket.
         let (_, end) = socket_pair().unwrap();
         let number = end.as_raw_fd();
         assert_eq!(past_stdio(end).unwrap().as_raw_fd(), number);
+        let (here, there) = socket_pair().unwrap();
+        let least = there.as_raw_fd() + 64;
+        let moved = at_least(there, least).unwrap();
+        assert!(moved.as_raw_fd() >= least, "{} < {least}", moved.as_raw_fd());
+        // SAFETY: a plain `fcntl` on a descriptor this test owns, which takes no pointer.
+        let flags = unsafe { libc::fcntl(moved.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags != -1 && flags & libc::FD_CLOEXEC != 0, "{flags}");
+        pass(&here, &file("eighth"), 8).unwrap();
+        assert_eq!(read(received(&moved, 8).unwrap()), "eighth");
         // The server gone, it says so rather than wait.
         drop(ours);
         assert!(received(&theirs, 5).unwrap_err().contains("did not come"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_worker_s_answer_says_how_its_part_was_reached() {
+        // What the worker says of a part decoded from the start of a recording that could not be sought in, read back
+        // as the server reads it.
+        let heard = Heard { words: Vec::new(), speech: 1.5, from: 60.0, to: 80.0 };
+        let line = serde_json::to_string(&Answer { heard, decoding: 2.5, reached: Reached::FellBack, ..Answer::default() })
+            .unwrap();
+        assert!(line.contains(r#""reached":"fell_back""#) && line.contains(r#""decoding":2.5"#), "{line}");
+        let part = part_of(&line).unwrap().unwrap();
+        assert_eq!((part.decoding, part.reached, part.heard.to), (Duration::from_millis(2500), Reached::FellBack, 80.0));
+        // Sought: said so.
+        let line = serde_json::to_string(&Answer { reached: Reached::Sought, ..Answer::default() }).unwrap();
+        assert_eq!(part_of(&line).unwrap().unwrap().reached, Reached::Sought);
+        // Near the start, or a worker that says nothing of it: near, nothing decoded to count.
+        let line = serde_json::to_string(&Answer::default()).unwrap();
+        assert!(!line.contains("reached") && !line.contains("decoding"), "{line}");
+        let part = part_of(r#"{"heard":{"words":[],"speech":0.0}}"#).unwrap().unwrap();
+        assert_eq!((part.decoding, part.reached), (Duration::ZERO, Reached::Near));
+        // A problem with the recording is its own; a line that is no answer, the worker's.
+        assert_eq!(part_of(r#"{"problem":"it broke"}"#).unwrap().unwrap_err(), "it broke");
+        assert!(part_of("not an answer").is_err());
     }
 
     /// One test at a time runs a stand-in: the worker is the server's one.
