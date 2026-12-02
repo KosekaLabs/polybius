@@ -203,10 +203,11 @@ pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<
 }
 
 /// A task's address, as a link or the page's own address has it (`/?t=<id>`, `w` if it names the workspace), on this
-/// server (`origin`, when written out in full) or relative: the workspace it names, and the task's identifier (lowercase
-/// letters and digits).
+/// server (`origin`, when written out in full) or relative: the workspace it names, and the task's identifier (letters
+/// and digits, in any case, as the server takes it: answered in lowercase).
 pub fn parse_task_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, String)> {
     let (workspace, task) = named_in(url, origin, "t")?;
+    let task = task.to_ascii_lowercase();
     let fine = (1..=32).contains(&task.len()) && task.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     fine.then_some((workspace, task))
 }
@@ -538,7 +539,10 @@ mod tests {
         assert_eq!(parse_task_address("?w=team&t=k3j9x0aq2m7b", None), in_team);
         assert_eq!(parse_task_address("https://polybius.example/?t=k3j9x0aq2m7b#x", origin), here);
         assert_eq!(parse_task_address("https://elsewhere.example/?t=k3j9x0aq2m7b", origin), None);
-        for not_one in ["/?t=", "/?t=K3J9", "/?t=a%20b", "/?t=a-b", "/?m=4942", "/?c=hq&file=Base.md", "t=k3j9x0aq2m7b"] {
+        // In any case, as the server takes it.
+        assert_eq!(parse_task_address("/?t=K3J9x0AQ2M7B", None), here);
+        assert_eq!(parse_task_address("https://polybius.example/?w=team&t=K3J9X0AQ2M7B", origin), in_team);
+        for not_one in ["/?t=", "/?t=É3J9", "/?t=a%20b", "/?t=a-b", "/?m=4942", "/?c=hq&file=Base.md", "t=k3j9x0aq2m7b"] {
             assert_eq!(parse_task_address(not_one, None), None, "{not_one}");
         }
     }
