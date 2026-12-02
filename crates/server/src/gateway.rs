@@ -15,6 +15,12 @@
 //!   `POST /models/{model}:generateContent`; the path read as it is written (`path_of`: no `..`, no character written in
 //!   `%` form, no doubled slash; a `:` only in Gemini's form), so no other endpoint of the provider is reached with its
 //!   key.
+//! - **Only what a model's request holds:** its body a JSON object of its API's own fields alone (`FIELDS`: those
+//!   Polybius's harness sends, and standard ones that change only how the model writes), so nothing is kept at the
+//!   provider's or read from what it keeps (Responses' `store` only false, no `previous_response_id`, `conversation`,
+//!   `prompt` or `background`; no Gemini `cachedContent`); its tools functions alone, which the harness runs, never one
+//!   the provider runs itself (a search, files, code, a computer, an MCP server: `hosted`); and no file the provider
+//!   keeps, named by its id or its address there (`kept_file`). What is refused never reaches the provider.
 //! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, Anthropic's `x-api-key`
 //!   or Gemini's `x-goog-api-key`) goes to the provider's address, the token replaced by the provider's key in its
 //!   API's way (see `providers::authorization`); the path after the gateway's `/v1` follows the provider's address
@@ -224,6 +230,163 @@ fn rest_of(path: &str) -> &str {
     rest
 }
 
+/// The top-level fields a model's request may hold, by its API: those Polybius's harness sends (see
+/// `harness::native::model`), and standard ones that change only how the model writes (sampling, stop words, the
+/// answer's format, a cache's key); none that keeps anything at the provider's, reads what it keeps, or has it fetch or
+/// run anything.
+const FIELDS: [(Style, &[&str]); 4] = [
+    (
+        Style::OpenAi,
+        &[
+            "model",
+            "messages",
+            "stream",
+            "stream_options",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning_effort",
+            "max_tokens",
+            "max_completion_tokens",
+            "temperature",
+            "top_p",
+            "stop",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+            "response_format",
+            "logprobs",
+            "top_logprobs",
+            "user",
+        ],
+    ),
+    (
+        Style::Anthropic,
+        &[
+            "model",
+            "messages",
+            "system",
+            "max_tokens",
+            "stream",
+            "tools",
+            "tool_choice",
+            "thinking",
+            "output_config",
+            "cache_control",
+            "metadata",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+        ],
+    ),
+    (
+        Style::Responses,
+        &[
+            "model",
+            "input",
+            "instructions",
+            "stream",
+            "store",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning",
+            "include",
+            "max_output_tokens",
+            "temperature",
+            "top_p",
+            "text",
+            "truncation",
+            "user",
+            "safety_identifier",
+            "prompt_cache_key",
+        ],
+    ),
+    (Style::Gemini, &["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "safetySettings"]),
+];
+
+/// What a request of OpenAI's Responses may ask to be given back besides the answer: its reasoning sealed (as the
+/// harness asks, nothing being kept at the provider's), and the likelihoods of what it wrote.
+const INCLUDED: [&str; 2] = ["reasoning.encrypted_content", "message.output_text.logprobs"];
+
+/// Why a model's request may not go to its provider with the body `asked` (none: it may): see the module.
+fn refusal(style: Style, asked: &Value) -> Option<String> {
+    let Some(fields) = asked.as_object() else {
+        return Some("The request's body is not a JSON object.".to_owned());
+    };
+    let own = FIELDS.iter().find(|(api, _)| *api == style).map_or(&[][..], |(_, own)| own);
+    if let Some(field) = fields.keys().find(|field| !own.contains(&field.as_str())) {
+        return Some(format!(
+            "The gateway passes no `{field}`: only what a model's request needs, nothing kept, fetched or run at the provider's."
+        ));
+    }
+    if style == Style::Responses && asked.get("store").is_some_and(|store| store != false) {
+        return Some("Nothing is kept at the provider's: `store` is false, or not said.".to_owned());
+    }
+    if list(&asked["tools"]).iter().any(|tool| hosted(style, tool)) {
+        return Some(
+            "Only functions go through the gateway as tools, which the harness runs: none the provider runs itself."
+                .to_owned(),
+        );
+    }
+    if style == Style::Responses
+        && let Some(other) = list(&asked["include"]).iter().find(|i| !i.as_str().is_some_and(|i| INCLUDED.contains(&i)))
+    {
+        return Some(format!("The gateway passes no `include` of {other}."));
+    }
+    // (The parts a request's content is made of, where a file the provider keeps could be named.)
+    let parts: Vec<&Value> = match style {
+        Style::OpenAi => list(&asked["messages"]).iter().flat_map(|m| list(&m["content"])).collect(),
+        Style::Anthropic => list(&asked["messages"])
+            .iter()
+            .flat_map(|m| list(&m["content"]))
+            .flat_map(|block| std::iter::once(block).chain(list(&block["content"])))
+            .collect(),
+        Style::Responses => list(&asked["input"])
+            .iter()
+            .flat_map(|item| std::iter::once(item).chain(list(&item["content"])).chain(list(&item["output"])))
+            .collect(),
+        Style::Gemini => list(&asked["contents"])
+            .iter()
+            .chain(std::iter::once(&asked["systemInstruction"]))
+            .flat_map(|content| list(&content["parts"]))
+            .collect(),
+    };
+    let why = "No file kept at the provider's goes through the gateway: only what the request holds itself.";
+    parts.into_iter().any(kept_file).then(|| why.to_owned())
+}
+
+/// The values of a list (none when it is not one).
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Whether a request's tool is one its provider would run itself, not a function the harness runs: OpenAI's own
+/// (`web_search`, `file_search`, `code_interpreter`, `mcp`, `computer_use_preview`…), Anthropic's (whose types name
+/// their version, `web_search_20250305`…; a function has none, or `custom`), Gemini's (`googleSearch`,
+/// `codeExecution`, `urlContext`…, beside its `functionDeclarations`).
+fn hosted(style: Style, tool: &Value) -> bool {
+    match style {
+        Style::OpenAi | Style::Responses => tool["type"] != "function",
+        Style::Anthropic => tool.get("type").is_some_and(|kind| kind != "custom"),
+        Style::Gemini => !tool.as_object().is_some_and(|tool| tool.keys().all(|key| key == "functionDeclarations")),
+    }
+}
+
+/// Whether a part of a request's content names a file its provider keeps, rather than holding what it is: by its id
+/// (OpenAI's `file_id`, a chat's `file.file_id`, Anthropic's source of the type `file`), by its address there
+/// (Gemini's `fileData`), or as an item kept (Responses' `item_reference`, Anthropic's `container_upload`).
+fn kept_file(part: &Value) -> bool {
+    part.get("file_id").is_some()
+        || part["file"].get("file_id").is_some()
+        || part["source"]["type"] == "file"
+        || part["source"].get("file_id").is_some()
+        || part.get("fileData").is_some()
+        || part["type"] == "item_reference"
+        || part["type"] == "container_upload"
+}
+
 /// One request through the gateway.
 async fn forward(client: reqwest::Client, request: Request) -> Response {
     let (parts, body) = request.into_parts();
@@ -240,12 +403,13 @@ async fn forward(client: reqwest::Client, request: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return refused(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
     };
-    // Only the agent's models, named at the top of the request (in Gemini's path).
+    // Only the agent's models, named at the top of the request (in Gemini's path), and only what a model's request
+    // holds.
     if parts.method == Method::POST {
-        let asked = serde_json::from_slice::<Value>(&body).ok();
+        let asked = serde_json::from_slice::<Value>(&body).unwrap_or_default();
         let model = match grant.style {
             Style::Gemini => gemini_call(rest).map(|(model, _)| model),
-            _ => asked.as_ref().and_then(|asked| asked["model"].as_str()),
+            _ => asked["model"].as_str(),
         };
         match model {
             Some(model) if grant.models.iter().any(|m| m == model) => {}
@@ -256,6 +420,9 @@ async fn forward(client: reqwest::Client, request: Request) -> Response {
                 );
             }
             None => return refused(StatusCode::BAD_REQUEST, "The request names no model."),
+        }
+        if let Some(why) = refusal(grant.style, &asked) {
+            return refused(StatusCode::BAD_REQUEST, &why);
         }
     }
     // (A query only for the list of models, of plain words, and Gemini's stream's `alt=sse`.)
@@ -658,6 +825,12 @@ pub(crate) mod tests {
         assert_eq!(ask_gemini("/models/gemini-4-neon:generateContent?alt=sse").await.unwrap().status(), 400);
         assert_eq!(ask_gemini("/models:x/gemini-4-neon:generateContent").await.unwrap().status(), 404);
         assert_eq!(ask_gemini("/chat/completions").await.unwrap().status(), 404);
+        // A body of what Gemini keeps or runs itself: refused too.
+        let searching = json!({ "contents": body["contents"], "tools": [{ "googleSearch": {} }] });
+        let asked = client.post(format!("http://{at}/v1/models/gemini-4-neon:generateContent")).header("x-goog-api-key", gemini.token());
+        let refused = asked.json(&searching).send().await.unwrap();
+        assert_eq!(refused.status(), 400);
+        assert!(refused.text().await.unwrap().contains("Only functions"));
         assert_eq!(seen.lock().unwrap().len(), 1);
         // OpenAI's Responses: its one endpoint, the agent's model named in the body, the key as a bearer's.
         let ask_responses = |path: &str, model: &str| {
@@ -675,6 +848,9 @@ pub(crate) mod tests {
         assert_eq!(ask_responses("/responses", "gpt-6").await.unwrap().status(), 403);
         assert_eq!(ask_responses("/chat/completions", "gpt-5.5").await.unwrap().status(), 404);
         assert_eq!(ask_responses("/responses/resp_1", "gpt-5.5").await.unwrap().status(), 404);
+        let kept = json!({ "model": "gpt-5.5", "input": "Hi", "previous_response_id": "resp_1" });
+        let refused = client.post(format!("http://{at}/v1/responses")).bearer_auth(responses.token()).json(&kept).send().await;
+        assert_eq!(refused.unwrap().status(), 400);
         assert_eq!(seen.lock().unwrap().len(), 2);
         // Each counted from its own API's usage.
         let used = counted(&state.accounts, 2).await;
@@ -682,6 +858,154 @@ pub(crate) mod tests {
         drop((gemini, responses));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_harnesss_own_requests_pass_and_no_other_kind() {
+        use crate::harness::native::{
+            conversation::{Block, Image, Message, Role, Seal},
+            model::{self, Api, Endpoint, ToolSpec},
+        };
+        // Every API's request as Polybius's harness writes it, with all it may hold: thinking given back sealed, tool
+        // calls and their results with a picture, the tools (barred, as for a summary), an effort, the most to write.
+        let picture = Image { media_type: "image/png".into(), data: "AAAA".into() };
+        let conversation = |api: Api| {
+            let seal = Some(Seal { api, model: "m".into(), data: "sealed".into() });
+            vec![
+                Message::user("Look."),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        Block::Thinking { text: "Hm.".into(), signature: Some("sig".into()), seal: seal.clone() },
+                        Block::Text { text: "I look.".into(), seal: None },
+                        Block::ToolUse { id: "c1".into(), name: "Read".into(), input: json!({ "file_id": 7 }), seal, named_by: Some("m".into()) },
+                    ],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult { id: "c1".into(), text: "a".into(), is_error: true, images: vec![picture.clone()] }],
+                },
+            ]
+        };
+        let schema = json!({ "type": "object", "properties": { "file_id": { "type": "string" } } });
+        let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema }];
+        for (api, style, thinking) in [
+            (Api::OpenAi, Style::OpenAi, None),
+            (Api::Anthropic, Style::Anthropic, Some("adaptive")),
+            (Api::Responses, Style::Responses, Some("summarized")),
+            (Api::Gemini, Style::Gemini, Some("level")),
+        ] {
+            let at = Endpoint {
+                api,
+                model: "m".into(),
+                effort: Some("high".into()),
+                output: Some(64_000),
+                images: true,
+                thinking: thinking.map(str::to_owned),
+                reasoning_field: (api == Api::OpenAi).then(|| "reasoning_content".into()),
+                completion_tokens: true,
+                tools_barred: true,
+                ..Endpoint::default()
+            };
+            let messages = conversation(api);
+            let body = match api {
+                Api::OpenAi => model::openai_body(&at, "S", &tools, &messages),
+                Api::Anthropic => model::anthropic_body(&at, "S", &tools, &messages),
+                Api::Responses => model::responses_body(&at, "S", &tools, &messages),
+                Api::Gemini => model::gemini_body(&at, "S", &tools, &messages),
+            };
+            assert_eq!(refusal(style, &body), None, "{api:?}: {body}");
+            // (And as it asks for a summary written out.)
+            let summarising = Endpoint { thinking: None, tools_barred: false, efforts: vec!["low".into()], ..at };
+            let body = match api {
+                Api::OpenAi => model::openai_body(&summarising, "S", &[], &messages),
+                Api::Anthropic => model::anthropic_body(&summarising, "S", &[], &messages),
+                Api::Responses => model::responses_body(&summarising, "S", &[], &messages),
+                Api::Gemini => model::gemini_body(&summarising, "S", &[], &messages),
+            };
+            assert_eq!(refusal(style, &body), None, "{api:?}: {body}");
+        }
+        // What keeps anything at the provider's, or reads what it keeps.
+        let responses = |more: Value| {
+            let mut body = json!({ "model": "m", "input": "Hi", "stream": true, "store": false });
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            refusal(Style::Responses, &body)
+        };
+        assert_eq!(responses(json!({})), None);
+        for kept in [
+            json!({ "store": true }),
+            json!({ "previous_response_id": "resp_1" }),
+            json!({ "conversation": "conv_1" }),
+            json!({ "prompt": { "id": "pmpt_1" } }),
+            json!({ "background": true }),
+            json!({ "include": ["file_search_call.results"] }),
+            json!({ "input": [{ "type": "item_reference", "id": "msg_1" }] }),
+            json!({ "input": [{ "role": "user", "content": [{ "type": "input_file", "file_id": "file-1" }] }] }),
+            json!({ "input": [{ "role": "user", "content": [{ "type": "input_image", "file_id": "file-1" }] }] }),
+        ] {
+            assert!(responses(kept.clone()).is_some(), "{kept}");
+        }
+        let gemini = |more: Value| {
+            let mut body = json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hi" }] }] });
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            refusal(Style::Gemini, &body)
+        };
+        assert_eq!(gemini(json!({ "safetySettings": [] })), None);
+        let file = json!({ "fileData": { "mimeType": "application/pdf", "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/f" } });
+        for kept in [
+            json!({ "cachedContent": "cachedContents/c1" }),
+            json!({ "model": "gemini-ultra" }),
+            json!({ "contents": [{ "role": "user", "parts": [file.clone()] }] }),
+            json!({ "systemInstruction": { "parts": [file] } }),
+        ] {
+            assert!(gemini(kept.clone()).is_some(), "{kept}");
+        }
+        // Tools the provider runs itself.
+        let function = json!({ "type": "function", "function": { "name": "f", "parameters": {} } });
+        let with_tools = |style: Style, tools: Value| {
+            let mut body = match style {
+                Style::Gemini => json!({ "contents": [] }),
+                Style::Responses => json!({ "model": "m", "input": [] }),
+                _ => json!({ "model": "m", "messages": [] }),
+            };
+            body["tools"] = tools;
+            refusal(style, &body)
+        };
+        assert_eq!(with_tools(Style::OpenAi, json!([function])), None);
+        assert_eq!(with_tools(Style::Anthropic, json!([{ "name": "f", "input_schema": {} }, { "type": "custom", "name": "g", "input_schema": {} }])), None);
+        assert_eq!(with_tools(Style::Responses, json!([{ "type": "function", "name": "f", "parameters": {} }])), None);
+        assert_eq!(with_tools(Style::Gemini, json!([{ "functionDeclarations": [{ "name": "f" }] }])), None);
+        let hosted = [
+            (Style::Responses, json!([{ "type": "web_search" }])),
+            (Style::Responses, json!([{ "type": "file_search", "vector_store_ids": ["vs_1"] }])),
+            (Style::Responses, json!([{ "type": "code_interpreter", "container": { "type": "auto" } }])),
+            (Style::Responses, json!([{ "type": "mcp", "server_label": "x", "server_url": "https://x" }])),
+            (Style::Responses, json!([{ "type": "computer_use_preview" }])),
+            (Style::OpenAi, json!([function, { "type": "web_search" }])),
+            (Style::Anthropic, json!([{ "type": "web_search_20250305", "name": "web_search" }])),
+            (Style::Anthropic, json!([{ "type": "code_execution_20250825", "name": "code_execution" }])),
+            (Style::Gemini, json!([{ "googleSearch": {} }])),
+            (Style::Gemini, json!([{ "codeExecution": {} }])),
+            (Style::Gemini, json!([{ "urlContext": {} }])),
+            (Style::Gemini, json!([{ "functionDeclarations": [], "googleSearch": {} }])),
+        ];
+        for (style, tools) in hosted {
+            assert!(with_tools(style, tools.clone()).is_some(), "{style:?}: {tools}");
+        }
+        // Fields of no model's request, and files kept, in the other APIs; a body that is no object.
+        let chat = json!({ "model": "m", "messages": [{ "role": "user", "content": [{ "type": "file", "file": { "file_id": "file-1" } }] }] });
+        assert!(refusal(Style::OpenAi, &chat).is_some());
+        assert!(refusal(Style::OpenAi, &json!({ "model": "m", "messages": [], "web_search_options": {} })).is_some());
+        assert!(refusal(Style::OpenAi, &json!({ "model": "m", "messages": [], "store": true })).is_some());
+        let document = json!({ "type": "document", "source": { "type": "file", "file_id": "file_1" } });
+        let nested = json!({ "type": "tool_result", "tool_use_id": "t", "content": [document.clone()] });
+        for block in [document, nested, json!({ "type": "container_upload", "file_id": "file_1" })] {
+            let body = json!({ "model": "m", "max_tokens": 1, "messages": [{ "role": "user", "content": [block.clone()] }] });
+            assert!(refusal(Style::Anthropic, &body).is_some(), "{block}");
+        }
+        assert!(refusal(Style::Anthropic, &json!({ "model": "m", "messages": [], "mcp_servers": [] })).is_some());
+        assert!(refusal(Style::Anthropic, &json!({ "model": "m", "messages": [], "container": "c" })).is_some());
+        assert!(refusal(Style::OpenAi, &json!(["model"])).is_some());
     }
 
     #[test]
