@@ -1068,10 +1068,11 @@ pub async fn update_now(
 
 /// Brings every tool installed and on to its latest version (Playwright to the version pinned in Polybius), and installs
 /// those Polybius always needs (see `wanted`) where they are missing (an installation from before the tools came with
-/// Polybius, say), one after the other: each new version put in place beside the one in use, tried in a container as the agents run it, and only
-/// then made current (Playwright's only once the system has the libraries its browsers need); then the versions no
-/// longer kept go. It holds the build slot meanwhile, as a clean does, so nothing builds with a tool while it changes:
-/// it does not run while a build holds it, nor while an update of the tools is under way. Answers whether it ran.
+/// Polybius, say), one after the other: each new version put in place beside the one in use, tried in a container as
+/// the agents run it, and only then made current (Playwright's only once the system has the libraries its browsers
+/// need); then the versions no longer kept go. It holds the build slot meanwhile, as a clean does, so nothing builds
+/// with a tool while it changes: it does not run while a build holds it, nor while an update of the tools is under
+/// way. Answers whether it ran.
 pub async fn update_all(state: &crate::AppState) -> bool {
     let Ok(_one) = UPDATING.try_lock() else { return false };
     let _slot = match crate::builds::take_slot(&state.layout) {
