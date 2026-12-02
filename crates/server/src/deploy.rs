@@ -1171,9 +1171,9 @@ async fn run_new(binary: &Path, args: &[&std::ffi::OsStr], limit: Duration, what
 }
 
 /// Rehearses the migration on the new binary (`polybius rehearse-migration`, see `migration_rehearsal`), with copies
-/// of the installation's databases (and each workspace's instructions for agents) made here, each one moment of it (held, its log written into it, while it is
-/// copied), in a private folder beside the database's copies, removed after (and those a stopped server left, before):
-/// what it said, or why it failed.
+/// of the installation's databases (and each workspace's instructions for agents) made here, each one moment of it
+/// (held, its log written into it, while it is copied), in a private folder beside the database's copies, removed
+/// after (and those a stopped server left, before): what it said, or why it failed.
 async fn rehearse_migration(state: &AppState, binary: &Path) -> Result<String, String> {
     use crate::migration_rehearsal::{
         ACCOUNTS, PREFIX, WORKSPACES, copy_database, copy_instructions, instructions_copied, new_folder, remove_old,

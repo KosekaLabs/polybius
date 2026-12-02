@@ -178,6 +178,12 @@ pub async fn url_in(db: &Db) -> ApiResult<String> {
     Ok(if proxied(own) { url.to_owned() } else { with_port(url, port) })
 }
 
+/// The origin people open (`url_in` as scheme, host and port): the installation's address as it is now, its port
+/// perhaps changed since a workspace opened.
+pub async fn origin_in(db: &Db) -> ApiResult<String> {
+    Ok(crate::origin_of(&url_in(db).await?))
+}
+
 /// Where the server listens: Polybius's own address behind Tailscale; its host and the port otherwise.
 pub async fn listen_address(db: &Db) -> ApiResult<SocketAddr> {
     let own = own_address().map_err(|_| ApiError::Internal)?;

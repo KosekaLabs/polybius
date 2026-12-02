@@ -2815,9 +2815,8 @@ mod tests {
         let ws = format!("/api/terminal/sessions/{}/ws", opened.id);
         let own = format!("http://{address}");
         assert!(handshake(&app_on, address, &ws, "ada", "https://evil.example").await.0.starts_with("HTTP/1.1 403"));
-        assert!(
-            handshake(&app_on, address, &ws, "ada", &format!("http://localhost:{}", address.port())).await.0.starts_with("HTTP/1.1 403")
-        );
+        let localhost = format!("http://localhost:{}", address.port());
+        assert!(handshake(&app_on, address, &ws, "ada", &localhost).await.0.starts_with("HTTP/1.1 403"));
         assert!(handshake(&app_on, address, &ws, "bo", &own).await.0.starts_with("HTTP/1.1 403"));
         let (head, mut stream) = handshake(&app_on, address, &ws, "ada", &own).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
@@ -2837,7 +2836,13 @@ mod tests {
     }
 
     /// Opens a WebSocket by hand: the answer's head, and the connection.
-    async fn handshake(app: &Routes, address: std::net::SocketAddr, path: &str, who: &str, origin: &str) -> (String, tokio::net::TcpStream) {
+    async fn handshake(
+        app: &Routes,
+        address: std::net::SocketAddr,
+        path: &str,
+        who: &str,
+        origin: &str,
+    ) -> (String, tokio::net::TcpStream) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let request = format!(
