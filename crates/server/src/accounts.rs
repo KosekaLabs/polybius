@@ -305,6 +305,18 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
     ",
+    // 13: the workspaces' slugs under way to their new ones (see `workspace_moves`): each workspace renamed, its slug
+    // before and after, and when, written in the same transaction as its new slug and removed once its addresses
+    // followed in every workspace, so that a move a stop or a failure cut short is finished later.
+    "
+    CREATE TABLE workspace_moves (
+        id INTEGER PRIMARY KEY,
+        workspace_id INTEGER NOT NULL,
+        from_slug TEXT NOT NULL,
+        to_slug TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    ",
 ];
 
 /// The powers over the server, kept here.

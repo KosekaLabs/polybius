@@ -122,6 +122,7 @@ mod wakeups;
 mod whereabouts;
 mod withdraw;
 mod work;
+mod workspace_moves;
 mod workspaces;
 mod writing;
 
@@ -694,6 +695,9 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
         // (The agents' key brokers, on the ports the sessions that lived through the restart know.)
         broker::restart_kept(&workspace).await;
     }
+    // (The addresses of a workspace renamed before the stop that have not all followed yet follow, in a round of their
+    // own.)
+    workspace_moves::spawn(&install);
     // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
     // line, the address.
     backups::schedule(state.clone());
