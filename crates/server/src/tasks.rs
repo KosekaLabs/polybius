@@ -339,7 +339,8 @@ pub async fn open(db: &Db, list: &List) -> ApiResult<Vec<Task>> {
 /// `list`'s latest closed tasks (at most `limit`), the latest first.
 pub async fn closed(db: &Db, list: &List, limit: usize) -> ApiResult<Vec<Task>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    select(db, "channel_id = ?1 AND outcome IS NOT NULL ORDER BY closed_at DESC, created_at DESC LIMIT ?2", (list.key(), limit)).await
+    let condition = "channel_id = ?1 AND outcome IS NOT NULL ORDER BY closed_at DESC, created_at DESC LIMIT ?2";
+    select(db, condition, (list.key(), limit)).await
 }
 
 /// Every list `user` sees: the workspace's, then each channel's they may see, in the channels' order.
@@ -1439,7 +1440,8 @@ mod tests {
         let calls = Calls::default();
         let for_bo = crate::agent_tools::Caller { place: Some((3, None)), ..caller(&users, 1) };
         for given in [json!(31), json!("31"), json!("#31")] {
-            let refused = call(&state, &for_bo, &calls, "task", &json!({ "action": "start", "task": given })).await.unwrap_err();
+            let starting = json!({ "action": "start", "task": given });
+            let refused = call(&state, &for_bo, &calls, "task", &starting).await.unwrap_err();
             assert!(refused.contains(&format!("Task 31 is now [{0}](/?t={0})", search.id)), "{refused}");
         }
         // Bo does not see #design: its old number says nothing of it.

@@ -791,7 +791,9 @@ Expired: nobody answered in time.'
     "),
     // SVG pictures are shown as pictures (their scripts never run, see `files::SANDBOX`): those sent as files to
     // download until now become pictures too.
-    Step::Sql("UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';"),
+    Step::Sql(
+        "UPDATE attachments SET kind = 'image', mime = 'image/svg+xml' WHERE kind = 'file' AND lower(name) LIKE '%.svg';",
+    ),
     // How each channel's repository is versioned: Phased Versioning unless chosen.
     Step::Sql("ALTER TABLE channels ADD COLUMN versioning TEXT NOT NULL DEFAULT 'phased';"),
     // An agent writing a message in its author's name, at their request (see `Via`): the agent, and the conversation

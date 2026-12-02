@@ -1454,7 +1454,11 @@ mod tests {
             .await
             .unwrap();
         // The migration that retired them, run on what was there before it.
-        let retiring = crate::db::MIGRATIONS.iter().map(crate::db::Step::sql).find(|m| m.contains("Retired: agents no longer ask")).unwrap();
+        let retiring = crate::db::MIGRATIONS
+            .iter()
+            .map(crate::db::Step::sql)
+            .find(|m| m.contains("Retired: agents no longer ask"))
+            .unwrap();
         state.db.conn().await.execute_batch(retiring).await.unwrap();
         for (key, value) in [
             // (The settings stay this round, for the live version a rollback without a backup puts back.)

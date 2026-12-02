@@ -535,9 +535,10 @@ mod tests {
     #[test]
     fn a_task_s_address_names_it_by_its_identifier_on_this_server_only() {
         let origin = Some("https://polybius.example");
-        assert_eq!(parse_task_address("/?t=k3j9x0aq2m7b", None), Some((None, "k3j9x0aq2m7b".into())));
-        assert_eq!(parse_task_address("?w=team&t=k3j9x0aq2m7b", None), Some((Some("team".into()), "k3j9x0aq2m7b".into())));
-        assert_eq!(parse_task_address("https://polybius.example/?t=k3j9x0aq2m7b#x", origin), Some((None, "k3j9x0aq2m7b".into())));
+        let (here, in_team) = (Some((None, "k3j9x0aq2m7b".into())), Some((Some("team".into()), "k3j9x0aq2m7b".into())));
+        assert_eq!(parse_task_address("/?t=k3j9x0aq2m7b", None), here);
+        assert_eq!(parse_task_address("?w=team&t=k3j9x0aq2m7b", None), in_team);
+        assert_eq!(parse_task_address("https://polybius.example/?t=k3j9x0aq2m7b#x", origin), here);
         assert_eq!(parse_task_address("https://elsewhere.example/?t=k3j9x0aq2m7b", origin), None);
         for not_one in ["/?t=", "/?t=K3J9", "/?t=a%20b", "/?t=a-b", "/?m=4942", "/?c=hq&file=Base.md", "t=k3j9x0aq2m7b"] {
             assert_eq!(parse_task_address(not_one, None), None, "{not_one}");
