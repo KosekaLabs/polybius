@@ -207,10 +207,10 @@ pub struct Part {
     pub reached: Reached,
 }
 
-/// What the worker says of a part far into a recording before it answers, so that who asked learns it even if the
-/// part is given up before the answer: how it reached the part, as soon as it fell back to decoding from the start
-/// (`decoding` none: under way), then, once decoded, how long decoding took, in seconds (all before the part too,
-/// when it fell back).
+/// What the worker says of a part before it answers, so that who asked learns it even if the part is given up before
+/// the answer: how it reached the part, as soon as it fell back to decoding from the start (`decoding` none: under
+/// way), then, once decoded (near the recording's start too), how long decoding took, in seconds (all before the part
+/// too, when it fell back). Nothing said yet: the part is still being reached.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
     pub reached: Reached,
@@ -707,8 +707,8 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
 /// its hints made ready (`boost`): its words' times, and the stretch heard, from the recording's start; with how long
 /// decoding it took, in seconds, and how the part was reached (see `Answer`). Before it is transcribed, a part far
-/// into the recording is told of to `tell` (see `Progress`): as soon as it falls back to decoding from the start, and
-/// once decoded.
+/// into the recording is told of to `tell` (see `Progress`) as soon as it falls back to decoding from the start, and any
+/// part once decoded, near the start too: a part of which nothing was told is still being reached.
 fn heard(
     engine: &Engine,
     ask: &Ask,
@@ -725,9 +725,7 @@ fn heard(
         None => super::decode(Path::new(&ask.audio), ask.from, ask.to)?,
     };
     let decoding = decoding.elapsed().as_secs_f64();
-    if reached != Reached::Near {
-        tell(Progress { reached, decoding: Some(decoding) });
-    }
+    tell(Progress { reached, decoding: Some(decoding) });
     super::level::level(&mut audio);
     let mut heard = engine.transcribe(&audio, boost).map_err(|e| e.to_string())?;
     for Word { from, to, .. } in &mut heard.words {
