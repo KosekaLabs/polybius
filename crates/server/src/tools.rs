@@ -34,7 +34,7 @@ pub const FOLDER: &str = "tools";
 /// The link in a tool's folder to the version in use.
 pub const CURRENT: &str = "current";
 /// What a version's folder holds once it is whole: what was installed, from where, checked how.
-const MARKER: &str = ".polybius-tool.json";
+pub(crate) const MARKER: &str = ".polybius-tool.json";
 /// Playwright's version: pinned in the source, so an update of Polybius moves it (its browsers go with it).
 pub const PLAYWRIGHT: &str = "1.65.1";
 /// The browsers Playwright installs: the agents' (Chromium's headless shell), and those the tests run in.
@@ -1066,11 +1066,13 @@ pub async fn update_now(
     Ok(axum::Json(overview(&state).await))
 }
 
-/// Brings every tool installed and on to its latest version (Playwright to the version pinned in Polybius), one after
-/// the other: each new version put in place beside the one in use, tried in a container as the agents run it, and only
-/// then made current (Playwright's only once the system has the libraries its browsers need); then the versions no
-/// longer kept go. It holds the build slot meanwhile, as a clean does, so nothing builds with a tool while it changes:
-/// it does not run while a build holds it, nor while an update of the tools is under way. Answers whether it ran.
+/// Brings every tool installed and on to its latest version (Playwright to the version pinned in Polybius), and installs
+/// those Polybius always needs (see `wanted`) where they are missing (an installation from before the tools came with
+/// Polybius, say), one after the other: each new version put in place beside the one in use, tried in a container as
+/// the agents run it, and only then made current (Playwright's only once the system has the libraries its browsers
+/// need); then the versions no longer kept go. It holds the build slot meanwhile, as a clean does, so nothing builds
+/// with a tool while it changes: it does not run while a build holds it, nor while an update of the tools is under
+/// way. Answers whether it ran.
 pub async fn update_all(state: &crate::AppState) -> bool {
     let Ok(_one) = UPDATING.try_lock() else { return false };
     let _slot = match crate::builds::take_slot(&state.layout) {
@@ -1085,7 +1087,7 @@ pub async fn update_all(state: &crate::AppState) -> bool {
     let sources = Sources::default();
     let mut failed = Vec::new();
     for tool in TOOLS.iter().filter(|t| !matches!(t.how, How::System(_))) {
-        if current(&state.layout, tool.name).is_none() || off.iter().any(|name| name == tool.name) {
+        if off.iter().any(|name| name == tool.name) || current(&state.layout, tool.name).is_none() && !wanted(tool) {
             continue;
         }
         match refresh(&state.layout, &sources, tool).await {
@@ -1107,7 +1109,13 @@ pub async fn update_all(state: &crate::AppState) -> bool {
     true
 }
 
-/// Brings one tool to its latest version (see `update_all`).
+/// Whether Polybius installs a tool by itself where it is missing: one it always needs (Playwright for the agents' browser
+/// and the update's browser test, Claude Code), or one such a tool needs (Node).
+fn wanted(tool: &Tool) -> bool {
+    tool.always || TOOLS.iter().any(|t| t.always && t.needs.contains(&tool.name))
+}
+
+/// Brings one tool to its latest version, or installs it (see `update_all`).
 async fn refresh(layout: &Layout, sources: &Sources, tool: &Tool) -> Result<Outcome, String> {
     let version = latest(layout, sources, tool).await?;
     if current(layout, tool.name).is_some_and(|(v, _)| v == version) {
@@ -1308,6 +1316,12 @@ fn read_all(path: &Path) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_polybius_always_needs_is_installed_where_it_is_missing() {
+        let wanted: Vec<_> = TOOLS.iter().filter(|t| wanted(t)).map(|t| t.name).collect();
+        assert_eq!(wanted, ["node", "playwright", "claude"]);
+    }
 
     #[test]
     fn checksums_and_versions_are_read_as_their_sources_write_them() {

@@ -1,12 +1,12 @@
 //! The agent's work left on branches of their own, not on their channel's main branch: commits that clashed with what
 //! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request, commits
 //! held for their authorship (see `authorship`). Each such branch is kept in the database until its commits reach the
-//! main branch, or a design branch (`design/…`, see `designs`) for a design's work, or the branch is gone; the agent is told of the
-//! ones it may merge as each of its turns begins, so none is forgotten; those held for their authorship it is told to
-//! leave, for a head decides them. Each branch is its agent's, by its name (`<username>/…`, see `work::branch_off`): an
-//! agent is told only of its own. When someone else's change to a channel's repository (a person's push, a pull request
-//! merged, another agent's work) takes one of them onto the main branch or a design branch, or deletes it, its agent is told
-//! so where that work was asked (see `after_change`).
+//! main branch, or a design branch (`design/…`, see `designs`) for a design's work, or the branch is gone; the agent is
+//! told of the ones it may merge as each of its turns begins, so none is forgotten; those held for their authorship it
+//! is told to leave, for a head decides them. Each branch is its agent's, by its name (`<username>/…`, see
+//! `work::branch_off`): an agent is told only of its own. When someone else's change to a channel's repository (a
+//! person's push, a pull request merged, another agent's work) takes one of them onto the main branch or a design
+//! branch, or deletes it, its agent is told so where that work was asked (see `after_change`).
 
 use std::collections::{HashMap, hash_map::Entry};
 

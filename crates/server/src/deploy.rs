@@ -178,11 +178,6 @@ struct Record {
     /// The record this one replaced, while `placed` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     was: Option<Box<Record>>,
-    /// The commit Polybius never installs by itself (see `updates::install_by_itself`), until what it follows has
-    /// another: the last one an update went to, so one whose update failed, or that did not start, is not tried again;
-    /// and the one a rollback left.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    held: Option<String>,
     /// What an update set aside (see `Staged::set_aside`), removed once the version it installs serves (see `started`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     set_aside: Vec<PathBuf>,
@@ -226,9 +221,6 @@ struct Restart {
     /// For whom the agent updated, when it did.
     #[serde(default)]
     asked_by: Option<Id>,
-    /// An update Polybius installed by itself (see `updates::install_by_itself`): `by` is then the admin it ran as.
-    #[serde(default)]
-    by_itself: bool,
     /// For an update, the program it put in place (see `rollback::Identity`), kept while its restart is under way: a
     /// start of another program (the version before, put back by hand, or by a start of an earlier version that wrote
     /// its record after the exchange and stopped in between) is not one of the version it installed failing.
@@ -259,20 +251,6 @@ fn write_record(layout: &Layout, record: &Record) -> std::io::Result<()> {
 /// The last thing said about an update or a rollback, if anything was.
 pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
     read_record(layout).last
-}
-
-/// The commit Polybius never installs by itself, if one is held (see `Record::held`).
-pub(crate) fn held(layout: &Layout) -> Option<String> {
-    read_record(layout).held
-}
-
-/// Holds `commit` (see `Record::held`).
-pub(crate) fn keep_held(layout: &Layout, commit: &str) {
-    let mut record = read_record(layout);
-    record.held = Some(commit.to_owned());
-    if let Err(e) = write_record(layout, &record) {
-        tracing::warn!("Could not keep which commit is not installed by itself again: {e}");
-    }
 }
 
 /// Keeps what was last said about an update or a rollback, for the Updates section.
@@ -472,6 +450,39 @@ pub(crate) fn update_target(layout: &Layout) -> Option<PathBuf> {
     (build.join(".git").join(MARK).is_file() && target.starts_with(&build) && target != build).then_some(target)
 }
 
+/// Removes what the previews of the interface (removed since) left in the program's folder: each built client in
+/// `previews/` (a folder holding an `index.html`), then `previews/` itself once empty, their log, and the folder they
+/// built in beside the updates' (`<build>-previews`, only if Polybius made it, marked so). Run once as the server
+/// starts, apart from it: the build folder alone may hold a Cargo target of several hundred megabytes.
+pub(crate) fn tidy_previews(layout: &Layout) {
+    let log = layout.update_log().with_file_name("preview.log");
+    let build = layout.build().map(|build| beside(&build, "-previews"));
+    tidy_previews_in(&layout.home().join("previews"), &log, build.as_deref());
+}
+
+fn tidy_previews_in(previews: &Path, log: &Path, build: Option<&Path>) {
+    let gone = |path: &Path, what: &str| match std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path)) {
+        Ok(()) => tracing::info!("Removed {what} the previews left, no longer used: {}", path.display()),
+        Err(e) => tracing::warn!("Could not remove {}: {e}", path.display()),
+    };
+    if let Ok(entries) = std::fs::read_dir(previews) {
+        for entry in entries.flatten() {
+            if entry.path().join("index.html").is_file() {
+                gone(&entry.path(), "a built client");
+            }
+        }
+        if std::fs::read_dir(previews).is_ok_and(|mut left| left.next().is_none()) {
+            gone(previews, "the folder");
+        }
+    }
+    if log.is_file() {
+        gone(log, "the log");
+    }
+    if let Some(build) = build.filter(|build| build.join(".git").join(MARK).is_file()) {
+        gone(build, "the build folder");
+    }
+}
+
 /// Whether an update (or a rollback) is under way.
 pub(crate) fn under_way() -> bool {
     RUNNING.try_lock().is_err()
@@ -540,8 +551,6 @@ pub struct Target {
     pub origin: Origin,
     pub followed: String,
     pub commit: String,
-    /// Polybius installs it by itself, no one having asked (see `updates::install_by_itself`).
-    pub by_itself: bool,
 }
 
 impl Target {
@@ -602,7 +611,7 @@ pub(crate) async fn cannot_start(state: &AppState, mode: polybius_protocol::Upda
         polybius_protocol::UpdateMode::Releases => Origin::Release(crate::releases::Release::default()),
         polybius_protocol::UpdateMode::Developer => Origin::Source { source: String::new(), reference: String::new() },
     };
-    let target = Target { origin, followed: String::new(), commit: String::new(), by_itself: false };
+    let target = Target { origin, followed: String::new(), commit: String::new() };
     match ready(state, target).await {
         Ok(_) => None,
         Err(ApiError::BadRequest(problem)) => Some(problem.english()),
@@ -617,9 +626,6 @@ async fn tell_agents(text: &str) {
     let reached = crate::work::tell_every_session(text).await;
     tracing::info!("The agents' sessions are told of the update ({reached})");
 }
-
-/// Who started an update Polybius installs by itself, in words for the agents.
-const BY_ITSELF: &str = "Polybius itself (it installs updates by itself)";
 
 /// Who did something, in words for the agents: `Ada`, or `Claude, for Ada` when an agent did it for someone.
 fn by_whom(who: &User, asker: Option<&User>) -> String {
@@ -655,7 +661,7 @@ pub async fn start(
     let Ok(running) = RUNNING.clone().try_lock_owned() else {
         return Err(ApiError::Conflict("An update is under way already.".into()));
     };
-    let by = if target.by_itself { BY_ITSELF.to_owned() } else { by_whom(who, asker) };
+    let by = by_whom(who, asker);
     let ready = ready(state, target).await?;
     let started_at = now();
     let commit = ready.target.commit.clone();
@@ -665,15 +671,6 @@ pub async fn start(
         Origin::Release(_) => words("Downloading the release"),
     };
     step(&commit, first, started_at);
-    // (Whatever comes of it, Polybius never starts an update to this commit by itself again: to this release, when it
-    // names no commit.)
-    let held = match &ready.target.origin {
-        Origin::Release(release) if commit.is_empty() => &release.tag,
-        _ => &commit,
-    };
-    if !held.is_empty() {
-        keep_held(&state.layout, held);
-    }
     tracing::info!("{} updates Polybius to {version}, from {}", who.username, ready.target.whence());
     let doing = asked_by(words("Updating to {version}").with("version", &version), asker);
     remember(&state.layout, &words("{doing}…").with("doing", doing.clone()));
@@ -906,13 +903,11 @@ async fn install(
             by: who.id,
             starts: 0,
             asked_by: asker,
-            by_itself: target.by_itself,
             program: None,
         }),
         last: read_record(&state.layout).last,
         placed: None,
         was: None,
-        held: before.held.clone(),
         set_aside: staged.set_aside(),
         held_at: Some(moment_of(&staged.held[0])),
     };
@@ -2536,14 +2531,11 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
                 by: who.id,
                 starts: 0,
                 asked_by: None,
-                by_itself: false,
                 program: None,
             }),
             last: read_record(&state.layout).last,
             placed: None,
             was: None,
-            // (The version it leaves is never installed again by itself, until what is followed has another commit.)
-            held: COMMIT.map(str::to_owned).or_else(|| read_record(&state.layout).held),
             set_aside: Vec::new(),
             held_at: None,
         };
@@ -2753,13 +2745,11 @@ fn recovered(record: &Record, restart: &Restart) -> Record {
             by: restart.by,
             starts: 0,
             asked_by: None,
-            by_itself: false,
             program: None,
         }),
         last: record.last.clone(),
         placed: None,
         was: None,
-        held: restart.commit.clone().or_else(|| record.held.clone()),
         // (What the update set aside stays, as after any update that did not go through: see `displaced`; and what it
         // held, which no start puts back beside a version it does not go with: see `Record::held_at`.)
         set_aside: Vec::new(),
@@ -3369,9 +3359,6 @@ pub async fn restart_said(state: &AppState) -> String {
         Some(id) => user(id).await,
         None => None,
     };
-    if restart.by_itself {
-        return format!("{what} by {BY_ITSELF}");
-    }
     match user(restart.by).await {
         Some(who) => format!("{what} by {}", by_whom(&who, asker.as_ref())),
         None => what,
@@ -3452,7 +3439,6 @@ pub fn started(state: &AppState) {
         let who = crate::auth::user_by_id(&state.db, restart.by).await.ok().flatten();
         let what = body.english();
         let what = match &who {
-            _ if restart.by_itself => format!("{} by {BY_ITSELF}", lowered(&what)),
             Some(who) => format!("{} by {}", lowered(&what), by_whom(who, asker.as_ref())),
             None => lowered(&what),
         };
@@ -3478,6 +3464,36 @@ pub(crate) mod tests {
         assert_eq!(by_whom(&claude, Some(&ada)), "Claude, for Ada");
         assert_eq!(by_whom(&ada, Some(&ada)), "Ada");
         assert!(time_now().ends_with(" UTC") && time_now().len() == 9);
+    }
+
+    #[test]
+    fn what_the_previews_left_is_removed_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("polybius-previews-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (previews, logs) = (root.join("previews"), root.join("logs"));
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(previews.join(folder)).unwrap();
+            std::fs::write(previews.join(folder).join("index.html"), "<html>").unwrap();
+        }
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("preview.log"), "built").unwrap();
+        std::fs::write(logs.join("update.log"), "kept").unwrap();
+        let ours = root.join("build-previews");
+        std::fs::create_dir_all(ours.join(".git")).unwrap();
+        std::fs::create_dir_all(ours.join("target/release")).unwrap();
+        std::fs::write(ours.join(".git").join(MARK), "").unwrap();
+        tidy_previews_in(&previews, &logs.join("preview.log"), Some(&ours));
+        assert!(!previews.exists() && !logs.join("preview.log").exists() && !ours.exists());
+        assert!(logs.join("update.log").is_file());
+
+        // A folder Polybius did not make, and what is not a built client, stay.
+        std::fs::create_dir_all(previews.join("notes")).unwrap();
+        std::fs::write(previews.join("notes").join("plan.md"), "mine").unwrap();
+        let theirs = root.join("theirs-previews");
+        std::fs::create_dir_all(theirs.join("target")).unwrap();
+        tidy_previews_in(&previews, &logs.join("preview.log"), Some(&theirs));
+        assert!(previews.join("notes/plan.md").is_file() && theirs.join("target").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The tests that start an update take turns: there is one update at a time.
@@ -3728,7 +3744,6 @@ pub(crate) mod tests {
         let target = |release: crate::releases::Release| Target {
             followed: release.tag.clone(),
             commit: release.commit.clone().unwrap_or_else(|| release.tag.clone()),
-            by_itself: false,
             origin: Origin::Release(release),
         };
         let keys = |given: Vec<crate::releases::Key>| *TEST_KEYS.lock().unwrap() = given;
@@ -3867,7 +3882,6 @@ pub(crate) mod tests {
             by: users[0].id,
             starts: 1,
             asked_by: None,
-            by_itself: false,
             program: None,
         };
         for why in [Why::Rollback, Why::Update] {
@@ -3896,7 +3910,6 @@ pub(crate) mod tests {
             by: users[0].id,
             starts: 1,
             asked_by: None,
-            by_itself: false,
             program: None,
         };
         write_record(&state.layout, &Record { previous: Some(gone.to_owned()), backup: None, restart: Some(restart), last: None, ..Record::default() })
@@ -4180,13 +4193,11 @@ pub(crate) mod tests {
                 by: 1,
                 starts: 1,
                 asked_by: None,
-                by_itself: false,
                 program: crate::rollback::Identity::of(&exe),
             }),
             last: None,
             placed: None,
             was: None,
-            held: None,
             set_aside: Vec::new(),
             held_at: None,
         };
@@ -4438,7 +4449,6 @@ pub(crate) mod tests {
             by: 1,
             starts: 0,
             asked_by: None,
-            by_itself: false,
             program,
         };
         let went_back = |layout: &crate::layout::Layout| {
@@ -5699,6 +5709,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_record_of_a_version_that_installed_updates_by_itself_still_reads() {
+        // (Such a version kept the commit it would not install by itself again, and marked an update it installed so.)
+        let root = std::env::temp_dir().join(format!("polybius-record-by-itself-{}", std::process::id()));
+        let layout = crate::layout::Layout::within(root.join("data"));
+        std::fs::create_dir_all(layout.update_record().parent().unwrap()).unwrap();
+        let before = r#"{"previous": "aaa", "held": "bbb", "restart": {"why": "deploy", "commit": "bbb", "by": 1, "by_itself": true}}"#;
+        std::fs::write(layout.update_record(), before).unwrap();
+        let record = read_record(&layout);
+        assert_eq!(record.previous.as_deref(), Some("aaa"));
+        assert!(record.restart.is_some_and(|r| r.why == Why::Update && r.commit.as_deref() == Some("bbb") && r.by == 1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_program_put_back_comes_with_its_record_and_without_it_the_record_stays() {
         let (root, layout, exe) = just_installed("put-back", true);
         let kept = |layout: &crate::layout::Layout| read_record(layout).restart.map(|r| r.why);
@@ -5763,7 +5787,6 @@ pub(crate) mod tests {
             by: 1,
             starts: 0,
             asked_by: None,
-            by_itself: false,
             program: None,
         };
         let outcome = |restart: &Restart| outcome(restart).english();
