@@ -800,8 +800,7 @@ impl Layout {
 
     /// The agent's session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace
     /// tools', its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where
-    /// the session reaches them. Named after its agent, `session-<agent>` (see `keeper::agent_named`; a place's session
-    /// before an agent had one was `session-<agent>-<channel>-<thread, or 0>`).
+    /// the session reaches them. Named after its agent, `session-<agent>` (see `keeper::agent_named`).
     pub fn session_sockets(&self, agent: Id) -> PathBuf {
         self.request_sockets().join(format!("session-{agent}"))
     }

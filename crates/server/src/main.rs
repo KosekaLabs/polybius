@@ -38,7 +38,6 @@ mod devices;
 mod due;
 mod downloads;
 mod drafts;
-mod drain;
 mod edits;
 mod ended;
 mod error;
@@ -106,6 +105,7 @@ mod tasks;
 mod speaking;
 mod static_files;
 mod subagents;
+mod supervisor;
 mod terminal;
 mod told;
 mod tools;
@@ -864,8 +864,8 @@ fn main() -> Result<()> {
         Some("session-context") => return context::session_context(args.get(1)),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
-        // What runs a resident session's harness in its container (see `drain`).
-        Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
+        // What runs a resident session's harness in its container (see `supervisor`).
+        Some("session-run") => return supervisor::main(args.get(1..).unwrap_or_default()),
         // Polybius's own harness, in the agent's container (see `harness::native`).
         Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),
         // The speech-to-text model in a process of its own, one voice message at a time (see `transcribe`).
