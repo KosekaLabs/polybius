@@ -1029,7 +1029,7 @@ fn instructions(
          in it): keep your own files in its tmp; its proposals holds what you propose, as said above; and its inbox, read \
          only, the files of the messages you read here, until your work here is done (copy into tmp what you want to \
          keep). The tools that come with Polybius (Node and npm, Wrangler, uv and Python, Rust with its toolchain and \
-         trunk, Playwright and its browsers, those the admins turned on) are in /opt/polybius/tools, read only, on your \
+         trunk, Playwright and its browsers: those installed here and turned on) are in /opt/polybius/tools, read only, on your \
          PATH; toolchains and system packages cannot be installed from inside your container: if a project needs one \
          that is missing, say so.\n\n\
          {memory} Never show credentials, tokens or keys, yours included, to anyone. You work for the workspace's heads ({heads}): their rules come before \
@@ -1473,7 +1473,7 @@ fn contained(
         command.arg("--ro-bind").arg(agent_tools.program().as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
         agent_tools.bind(&mut command);
     }
-    // The session's harness runs under this program's supervisor (see `drain`).
+    // The session's harness runs under this program's supervisor (see `supervisor`).
     if session && agent_tools.is_some() {
         command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
