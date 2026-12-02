@@ -5439,10 +5439,6 @@
 		transition: background-color 1.2s ease;
 	}
 
-	.line-comment.flash {
-		animation: flash 2.4s ease;
-	}
-
 	.line-composer {
 		display: flex;
 		flex-direction: column;
