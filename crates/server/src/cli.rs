@@ -1445,7 +1445,7 @@ fn recover(layout: &Layout, words: &[String]) -> Result<()> {
             println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
             return Ok(());
         }
-        bail!("Stop the server first (`sudo systemctl stop polybius`, say): its start finishes or undoes it too.")
+        bail!("Stop the server first (`sudo systemctl stop polybius`, or `systemctl --user stop polybius` where it runs as a user service): its start finishes or undoes it too.")
     };
     if as_is && journaled {
         match crate::deploy::keep_as_is(layout) {
