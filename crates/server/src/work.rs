@@ -116,6 +116,12 @@ pub async fn tell_every_session(text: &str) -> usize {
     session::tell_all(text).await
 }
 
+/// Tells every live session of the workspace `workspace`'s agents something of Polybius's own that concerns that
+/// workspace alone (its instructions changed), as `tell_every_session` does. Answers how many sessions it reaches.
+pub async fn tell_workspace_sessions(workspace: Id, text: &str) -> usize {
+    session::tell_workspace(workspace, text).await
+}
+
 /// Tells the agent `agent`'s live session something of Polybius's own for it alone that needs no turn of its own (its
 /// local system prompt changed): into its turn under way, or with its next input (see `session::tell_one`). Answers
 /// how many sessions it reaches (none or one).

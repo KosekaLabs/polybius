@@ -595,15 +595,30 @@ pub(super) async fn tell_all(text: &str) -> usize {
     tell_among(|_| !cfg!(test), text).await
 }
 
-/// `tell_all`, for the agent `agent`'s session alone (none in the tests, as `tell_all`).
-pub(super) async fn tell_one(agent: Id, text: &str) -> usize {
-    tell_among(|at| at == agent && !cfg!(test), text).await
+/// `tell_all`, for the sessions of the workspace `workspace`'s agents alone (see `workspace_of`; none in the tests, as
+/// `tell_all`): what changed in one workspace (its instructions) is not for the others'.
+pub(super) async fn tell_workspace(workspace: Id, text: &str) -> usize {
+    tell_among(|at| workspace_of(at) == Some(workspace) && !cfg!(test), text).await
 }
 
-/// `tell_all`, among the places `among` takes.
-async fn tell_among(among: impl Fn(Id) -> bool, text: &str) -> usize {
+/// `tell_all`, for the agent `agent`'s session alone (none in the tests, as `tell_all`).
+pub(super) async fn tell_one(agent: Id, text: &str) -> usize {
+    tell_among(|at| at.agent == agent && !cfg!(test), text).await
+}
+
+/// The workspace a session works in: its handle's (an agent belongs to one workspace), else its place's, by the number
+/// of its conversation (see `accounts::workspace_of_id`). None for a session with neither.
+fn workspace_of(at: Seat) -> Option<Id> {
+    match handle(at) {
+        Some(handle) => Some(handle.state.workspace.id),
+        None => (at.place.0 > 0).then(|| crate::accounts::workspace_of_id(at.place.0)),
+    }
+}
+
+/// `tell_all`, among the sessions `among` takes, by their seats.
+async fn tell_among(among: impl Fn(Seat) -> bool, text: &str) -> usize {
     let mut reached = 0;
-    for at in live_seats().into_iter().filter(|at| among(at.agent)) {
+    for at in live_seats().into_iter().filter(|at| among(*at)) {
         // (Only into a turn under way: a session waiting only on its background tasks begins none for it, which would
         // read its whole context again for a note that needs no answer.)
         if resident::at_work(at.agent) && slip(at, text).await {
@@ -3607,11 +3622,21 @@ pub(crate) mod tests {
         );
     }
 
+    /// A session's workspace is its handle's, else its place's by the number of its conversation: what concerns one
+    /// workspace is told to its sessions alone (see `tell_workspace`).
+    #[test]
+    fn a_session_s_workspace_is_known_by_its_place() {
+        let there = Seat::new((crate::accounts::ID_SPAN + 5, None), 93_202_901);
+        assert_eq!(workspace_of(there), Some(2));
+        assert_eq!(workspace_of(Seat::new((5, Some(6)), 93_202_902)), Some(1));
+        assert_eq!(workspace_of(Seat::new((0, None), 93_202_903)), None);
+    }
+
     #[tokio::test]
     async fn every_session_is_told_at_once_when_at_work_and_else_with_its_next_input() {
         use crate::resident::tests::{QUICK, fake_claude, folder, next};
         let place = Seat::new((93_202, Some(4)), 93_202_047);
-        let ours = move |agent: Id| agent == place.agent;
+        let ours = move |at: Seat| at.agent == place.agent;
         let input = folder("tell-all").join("input.jsonl");
         let said = || -> Vec<String> {
             let lines = std::fs::read_to_string(&input).unwrap_or_default();
