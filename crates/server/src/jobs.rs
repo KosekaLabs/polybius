@@ -48,7 +48,7 @@ impl Seat {
 
 /// What one request to an agent is about: where it was asked, by whom (whose rights its work has), and its message
 /// (none for Polybius's own words: a scheduled wake-up, a job's end). An agent's one session works on many requests,
-/// each with its own context; its tools, its desk and its commits follow the context of the request concerned.
+/// each with its own context; its tools and its commits follow the context of the request concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Context {
     pub place: Place,
