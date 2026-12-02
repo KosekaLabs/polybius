@@ -6,20 +6,26 @@
 //!
 //! - **A token per session:** each session of a harness gets a random token (`issue`), valid only while its `Pass`
 //!   lives (the session's workspace tools hold it: it goes when the session ends), only for that agent and that
-//!   provider (at the address of the model's API), and only for the agent's models (a request naming another `model`,
-//!   or none, is refused). The agent can read its token; it is worth nothing once the session ends, and never was a key.
-//! - **Only a model's requests:** by its API (`allowed`), OpenAI's `POST /chat/completions` and `GET /models`,
-//!   Anthropic's `POST /messages`, `POST /messages/count_tokens` and `GET /models`; the path read as it is written
-//!   (`path_of`: no `..`, no character written in `%` form, no doubled slash), so no other endpoint of the provider is
-//!   reached with its key.
-//! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, or Anthropic's
-//!   `x-api-key`) goes to the provider's address, the token replaced by the provider's key in its API's way (see
-//!   `providers::authorization`); the path after the gateway's `/v1` follows the provider's address (which holds its
-//!   API's version). Only what a model's request needs is passed on: its body, and the headers that say what it is.
+//!   provider (at the address of the model's API), and only for the agent's models (a request naming another model, or
+//!   none, is refused: by its body's `model`, or, in Gemini's API, which names it in the path, by its path's).
+//!   The agent can read its token; it is worth nothing once the session ends, and never was a key.
+//! - **Only a model's requests:** by its API (`allowed`), OpenAI's chat completions' `POST /chat/completions` and
+//!   `GET /models`, Anthropic's `POST /messages`, `POST /messages/count_tokens` and `GET /models`, OpenAI's Responses'
+//!   `POST /responses`, Gemini's `POST /models/{model}:streamGenerateContent` (with `alt=sse`, its only query) and
+//!   `POST /models/{model}:generateContent`; the path read as it is written (`path_of`: no `..`, no character written in
+//!   `%` form, no doubled slash; a `:` only in Gemini's form), so no other endpoint of the provider is reached with its
+//!   key.
+//! - **The key added:** a request with a token the gateway knows (as `Authorization: Bearer`, Anthropic's `x-api-key`
+//!   or Gemini's `x-goog-api-key`) goes to the provider's address, the token replaced by the provider's key in its
+//!   API's way (see `providers::authorization`); the path after the gateway's `/v1` follows the provider's address
+//!   (which holds its API's version). Only what a model's request needs is passed on: its body, and the headers that
+//!   say what it is.
 //! - **Streaming:** the answer comes back as it comes, chunk by chunk (server-sent events included).
 //! - **Counted:** the tokens each answer reports (Anthropic's `usage.input_tokens` with its cache's, and
-//!   `output_tokens`; OpenAI's `usage.prompt_tokens` and `completion_tokens`; in a stream, the largest each event
-//!   reports) are added to what the agent used of the provider that day (see `providers::record`).
+//!   `output_tokens`; OpenAI's chat completions' `usage.prompt_tokens` and `completion_tokens`; its Responses'
+//!   `response.usage.input_tokens` and `output_tokens`; Gemini's `usageMetadata.promptTokenCount`, and
+//!   `candidatesTokenCount` with `thoughtsTokenCount`; in a stream, the largest each event reports) are added to what
+//!   the agent used of the provider that day (see `providers::record`).
 
 use std::{
     collections::HashMap,
@@ -155,7 +161,7 @@ fn client() -> reqwest::Result<reqwest::Client> {
     crate::providers::client().connect_timeout(Duration::from_secs(15)).build()
 }
 
-/// An error, as both APIs' clients read one.
+/// An error, as every API's clients read one.
 fn refused(status: StatusCode, message: &str) -> Response {
     let body = json!({ "type": "error", "error": { "type": "polybius_gateway", "message": message } });
     (status, axum::Json(body)).into_response()
@@ -164,7 +170,7 @@ fn refused(status: StatusCode, message: &str) -> Response {
 /// The token a request carries, if any.
 fn token_of(headers: &HeaderMap) -> Option<String> {
     let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    let key = ["x-api-key", "x-goog-api-key"].iter().find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()));
     bearer.or(key).map(|t| t.trim().to_owned())
 }
 
@@ -180,7 +186,8 @@ fn path_of(path: &str) -> Option<&str> {
     plain.then(|| rest_of(path))
 }
 
-/// Whether a request may go to the provider: the API's own endpoints for a model (see the module).
+/// Whether a request may go to the provider: the API's own endpoints for a model (see the module), and a `:` only in
+/// Gemini's.
 fn allowed(style: Style, method: &Method, rest: &str) -> bool {
     match style {
         Style::OpenAi => matches!((method, rest), (&Method::POST, "/chat/completions") | (&Method::GET, "/models")),
@@ -188,7 +195,21 @@ fn allowed(style: Style, method: &Method, rest: &str) -> bool {
             (method, rest),
             (&Method::POST, "/messages") | (&Method::POST, "/messages/count_tokens") | (&Method::GET, "/models")
         ),
+        Style::Responses => matches!((method, rest), (&Method::POST, "/responses")),
+        Style::Gemini => method == Method::POST && gemini_call(rest).is_some(),
     }
+}
+
+/// The model a Gemini request names in its path, and whether it asks for a stream: `/models/{model}:generateContent`
+/// or `:streamGenerateContent`, the model one segment with no `:` (none for any other path).
+fn gemini_call(rest: &str) -> Option<(&str, bool)> {
+    let (model, call) = rest.strip_prefix("/models/")?.split_once(':')?;
+    let stream = match call {
+        "streamGenerateContent" => true,
+        "generateContent" => false,
+        _ => return None,
+    };
+    (!model.is_empty() && !model.contains(['/', ':'])).then_some((model, stream))
 }
 
 /// The path without the gateway's `/v1` (see `path_of`).
@@ -219,10 +240,13 @@ async fn forward(client: reqwest::Client, request: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return refused(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
     };
-    // Only the agent's models, named at the top of the request.
+    // Only the agent's models, named at the top of the request (in Gemini's path).
     if parts.method == Method::POST {
         let asked = serde_json::from_slice::<Value>(&body).ok();
-        let model = asked.as_ref().and_then(|asked| asked["model"].as_str());
+        let model = match grant.style {
+            Style::Gemini => gemini_call(rest).map(|(model, _)| model),
+            _ => asked.as_ref().and_then(|asked| asked["model"].as_str()),
+        };
         match model {
             Some(model) if grant.models.iter().any(|m| m == model) => {}
             Some(model) => {
@@ -234,10 +258,13 @@ async fn forward(client: reqwest::Client, request: Request) -> Response {
             None => return refused(StatusCode::BAD_REQUEST, "The request names no model."),
         }
     }
-    // (A query only for the list of models, of plain words.)
+    // (A query only for the list of models, of plain words, and Gemini's stream's `alt=sse`.)
     let query = match parts.uri.query() {
         Some(q) if parts.method == Method::GET && q.chars().all(|c| c.is_ascii_alphanumeric() || "=&_-".contains(c)) => {
             format!("?{q}")
+        }
+        Some("alt=sse") if grant.style == Style::Gemini && gemini_call(rest).is_some_and(|(_, stream)| stream) => {
+            "?alt=sse".to_owned()
         }
         Some(_) => return refused(StatusCode::BAD_REQUEST, "This query is not one the gateway takes."),
         None => String::new(),
@@ -340,17 +367,25 @@ impl Usage {
         if !self.stream
             && let Ok(answer) = serde_json::from_slice::<Value>(&self.kept)
         {
-            self.read(&answer);
+            // (Gemini's stream asked without `alt=sse` comes as one list of its chunks.)
+            match answer.as_array() {
+                Some(chunks) => chunks.iter().for_each(|chunk| self.read(chunk)),
+                None => self.read(&answer),
+            }
         }
     }
 
-    /// What one answer or event reports (Anthropic's stream reports its input in `message_start`'s message).
+    /// What one answer or event reports (Anthropic's stream reports its input in `message_start`'s message, OpenAI's
+    /// Responses' in its `response`'s, Gemini's in each chunk's `usageMetadata`).
     fn read(&mut self, event: &Value) {
-        for usage in [&event["usage"], &event["message"]["usage"]] {
+        for usage in [&event["usage"], &event["message"]["usage"], &event["response"]["usage"], &event["usageMetadata"]] {
             let n = |key: &str| usage[key].as_u64().unwrap_or(0);
-            let input =
-                n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("prompt_tokens");
-            let output = n("output_tokens") + n("completion_tokens");
+            let input = n("input_tokens")
+                + n("cache_read_input_tokens")
+                + n("cache_creation_input_tokens")
+                + n("prompt_tokens")
+                + n("promptTokenCount");
+            let output = n("output_tokens") + n("completion_tokens") + n("candidatesTokenCount") + n("thoughtsTokenCount");
             self.input = self.input.max(input);
             self.output = self.output.max(output);
         }
@@ -443,6 +478,28 @@ pub(crate) mod tests {
         assert!(allowed(Style::Anthropic, &Method::POST, "/messages/count_tokens"));
         assert!(!allowed(Style::Anthropic, &Method::POST, "/messages/batches"));
         assert!(!allowed(Style::Anthropic, &Method::DELETE, "/models"));
+        assert!(allowed(Style::Responses, &Method::POST, "/responses"));
+        assert!(!allowed(Style::Responses, &Method::GET, "/responses"));
+        assert!(!allowed(Style::Responses, &Method::POST, "/responses/resp_1/cancel"));
+        assert!(!allowed(Style::Responses, &Method::POST, "/chat/completions"));
+        assert!(allowed(Style::Gemini, &Method::POST, "/models/gemini-4-neon:streamGenerateContent"));
+        assert!(allowed(Style::Gemini, &Method::POST, "/models/gemini-4-neon:generateContent"));
+        assert!(!allowed(Style::Gemini, &Method::GET, "/models/gemini-4-neon:generateContent"));
+        let refused = [
+            "/models/gemini-4-neon:countTokens",
+            "/models/:generateContent",
+            "/models/a/b:generateContent",
+            "/models/a:b:generateContent",
+            "/files",
+            "/models",
+        ];
+        for refused in refused {
+            assert!(!allowed(Style::Gemini, &Method::POST, refused), "{refused}");
+        }
+        assert_eq!(gemini_call("/models/gemini-3.5-flash:streamGenerateContent"), Some(("gemini-3.5-flash", true)));
+        assert_eq!(gemini_call("/models/gemini-3.5-flash:generateContent"), Some(("gemini-3.5-flash", false)));
+        // (No `:` reaches another API's provider.)
+        assert!(!allowed(Style::OpenAi, &Method::POST, "/chat/completions:x"));
     }
 
     #[test]
@@ -519,8 +576,116 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// A stand-in for a provider of OpenAI's Responses and Gemini's API on the loopback: each answers in a stream with
+    /// its usage if the real key came in its API's way, else 401; what it was asked is kept (its path and query, its
+    /// headers).
+    async fn fake_responses_and_gemini() -> (String, Arc<Mutex<Vec<(String, HeaderMap)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        let answer = move |uri: axum::http::Uri, headers: HeaderMap| {
+            let kept = kept.clone();
+            async move {
+                let asked = uri.path_and_query().map(ToString::to_string).unwrap_or_default();
+                kept.lock().unwrap().push((asked.clone(), headers.clone()));
+                let gemini = asked.starts_with("/v1/models/");
+                let (header, key) = if gemini {
+                    ("x-goog-api-key", "goog-real-0000a1b2")
+                } else {
+                    ("authorization", "Bearer sk-real-0000a1b2")
+                };
+                if headers.get(header).and_then(|v| v.to_str().ok()) != Some(key) {
+                    return (StatusCode::UNAUTHORIZED, "no").into_response();
+                }
+                let events = if gemini {
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1200}}\n\n\
+                     data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\".\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":1000,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":10}}\n\n"
+                } else {
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi.\"}\n\n\
+                     event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":900,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens\":40}}}\n\n"
+                };
+                ([("content-type", "text/event-stream")], events).into_response()
+            }
+        };
+        let app = Router::new().route("/v1/responses", post(answer.clone())).route("/v1/models/{call}", post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{at}/v1"), seen)
+    }
+
+    /// The counts of what the agent used, once they are written (they are written after the answer has gone).
+    async fn counted(accounts: &Db, rows: usize) -> Vec<(Id, Id, i64, i64, i64)> {
+        let mut used = Vec::new();
+        for _ in 0..50 {
+            used = crate::providers::tests::used(accounts).await;
+            if used.len() >= rows {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        used
+    }
+
+    #[tokio::test]
+    async fn responses_and_gemini_requests_go_through_with_the_key_in_their_apis_way() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("gateway-apis").await;
+        let (url, seen) = fake_responses_and_gemini().await;
+        let at = started();
+        let agent = users[3].id;
+        let key = |key: &str| Some(key.to_owned());
+        let gemini =
+            issue(&state.accounts, agent, 4, Style::Gemini, &url, key("goog-real-0000a1b2"), vec!["gemini-4-neon".into()]).unwrap();
+        let responses =
+            issue(&state.accounts, agent, 5, Style::Responses, &url, key("sk-real-0000a1b2"), vec!["gpt-5.5".into()]).unwrap();
+        let client = reqwest::Client::new();
+        let body = json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hi" }] }] });
+        let ask_gemini = |path: &str| {
+            client.post(format!("http://{at}/v1{path}")).header("x-goog-api-key", gemini.token()).json(&body).send()
+        };
+        // Gemini's stream, its model named in the path, its token as its key's header: the key put in its place.
+        let answer = ask_gemini("/models/gemini-4-neon:streamGenerateContent?alt=sse").await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert!(answer.text().await.unwrap().contains("\"finishReason\":\"STOP\""));
+        let (asked, headers) = seen.lock().unwrap()[0].clone();
+        assert_eq!(asked, "/v1/models/gemini-4-neon:streamGenerateContent?alt=sse");
+        assert_eq!(headers["x-goog-api-key"], "goog-real-0000a1b2");
+        assert!(!format!("{headers:?}").contains(gemini.token()));
+        // Another model in the path, another of its calls, another query, a path with its `:` elsewhere: refused,
+        // nothing reaching the provider.
+        assert_eq!(ask_gemini("/models/gemini-ultra:streamGenerateContent?alt=sse").await.unwrap().status(), 403);
+        assert_eq!(ask_gemini("/models/gemini-4-neon:countTokens").await.unwrap().status(), 404);
+        assert_eq!(ask_gemini("/models/gemini-4-neon:streamGenerateContent?alt=sse&key=x").await.unwrap().status(), 400);
+        assert_eq!(ask_gemini("/models/gemini-4-neon:generateContent?alt=sse").await.unwrap().status(), 400);
+        assert_eq!(ask_gemini("/models:x/gemini-4-neon:generateContent").await.unwrap().status(), 404);
+        assert_eq!(ask_gemini("/chat/completions").await.unwrap().status(), 404);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // OpenAI's Responses: its one endpoint, the agent's model named in the body, the key as a bearer's.
+        let ask_responses = |path: &str, model: &str| {
+            client
+                .post(format!("http://{at}/v1{path}"))
+                .bearer_auth(responses.token())
+                .json(&json!({ "model": model, "input": "Hi", "stream": true }))
+                .send()
+        };
+        let answer = ask_responses("/responses", "gpt-5.5").await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert!(answer.text().await.unwrap().contains("response.completed"));
+        let (asked, headers) = seen.lock().unwrap()[1].clone();
+        assert_eq!((asked.as_str(), headers["authorization"].to_str().unwrap()), ("/v1/responses", "Bearer sk-real-0000a1b2"));
+        assert_eq!(ask_responses("/responses", "gpt-6").await.unwrap().status(), 403);
+        assert_eq!(ask_responses("/chat/completions", "gpt-5.5").await.unwrap().status(), 404);
+        assert_eq!(ask_responses("/responses/resp_1", "gpt-5.5").await.unwrap().status(), 404);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Each counted from its own API's usage.
+        let used = counted(&state.accounts, 2).await;
+        assert_eq!(used, vec![(agent, 4, 1, 1200, 30), (agent, 5, 1, 900, 40)]);
+        drop((gemini, responses));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
-    fn usage_is_read_from_either_api() {
+    fn usage_is_read_from_every_api() {
         let mut usage = Usage::new(true);
         usage.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":90,\"output_tokens\":1}}}\n\n");
         usage.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tok");
@@ -532,5 +697,14 @@ pub(crate) mod tests {
         usage.feed(br#""completion_tokens":2}}"#);
         usage.finish();
         assert_eq!((usage.input, usage.output), (5, 2));
+        // OpenAI's Responses, whole; Gemini's chunks given as one list (asked without `alt=sse`).
+        let mut usage = Usage::new(false);
+        usage.feed(br#"{"id":"resp_1","usage":{"input_tokens":70,"output_tokens":8}}"#);
+        usage.finish();
+        assert_eq!((usage.input, usage.output), (70, 8));
+        let mut usage = Usage::new(false);
+        usage.feed(br#"[{"usageMetadata":{"promptTokenCount":12}},{"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":4}}]"#);
+        usage.finish();
+        assert_eq!((usage.input, usage.output), (12, 7));
     }
 }

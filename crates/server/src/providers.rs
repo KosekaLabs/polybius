@@ -24,11 +24,14 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// How a provider's API is spoken: Anthropic's own, or OpenAI's (which the others are compatible with).
+/// How a provider's API is spoken: Anthropic's own, OpenAI's chat completions (which the others are compatible with),
+/// OpenAI's Responses, or Google's Gemini (the last two only as OpenCode Zen's catalog says a model speaks them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Anthropic,
     OpenAi,
+    Responses,
+    Gemini,
 }
 
 /// A kind of provider: its id, its name, its address unless another is given, whether it needs a key, and its API.
@@ -202,26 +205,29 @@ pub fn same_origin(one: &str, other: &str) -> bool {
 pub fn authorization(style: Style, key: &str) -> [(&'static str, String); 1] {
     match style {
         Style::Anthropic => [("x-api-key", key.to_owned())],
-        Style::OpenAi => [("authorization", format!("Bearer {key}"))],
+        Style::OpenAi | Style::Responses => [("authorization", format!("Bearer {key}"))],
+        Style::Gemini => [("x-goog-api-key", key.to_owned())],
     }
 }
 
 /// The version of Anthropic's API its requests name, unless the harness names one.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// A model a provider lists, with what it says of it.
+/// A model a provider lists, with what it says of it, and, for one Polybius's harness cannot speak with yet, the APIs it
+/// speaks (none of them the harness's): listed so the setup shows it and why, never chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub id: String,
     pub label: String,
     pub facts: crate::harness::setting::ModelFacts,
+    pub unspoken: Vec<String>,
 }
 
 /// The models a provider of the kind `kind` lists at `url` (its `GET <url>/models`, with its key), sorted, each with
-/// what its answer says of it: OpenCode Zen's the API each speaks and where (only those Polybius's harness speaks:
-/// OpenAI's chat completions, Anthropic's messages), their window, the most they write, whether they read pictures and
-/// their efforts; Anthropic's their window and the most they write; OpenRouter's their window and whether they read
-/// pictures.
+/// what its answer says of it: OpenCode Zen's the API each speaks and where (see `ZEN_APIS`), their window, the most
+/// they write, whether they read pictures, their efforts and how they think (only its chat models: those whose APIs
+/// Polybius's harness speaks none of are listed as such, `Listed::unspoken`); Anthropic's their window and the most
+/// they write; OpenRouter's their window and whether they read pictures.
 pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
     let client = client().timeout(LISTING).build().map_err(|e| e.to_string())?;
     // (Anthropic's list comes by pages, of 20 unless asked for more.)
@@ -253,7 +259,12 @@ pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> 
     Ok(models)
 }
 
-/// One model of a provider's list, with what it says of it (none for one Polybius's harness cannot speak with).
+/// OpenCode Zen's names of the APIs Polybius's harness speaks, in the order one is preferred when Zen recommends none of
+/// them, each with the name its facts keep (`ModelFacts::api`, see `harness::native::Target::style`).
+const ZEN_APIS: [(&str, &str); 4] =
+    [("chat-completions", "openai"), ("messages", "anthropic"), ("responses", "responses"), ("generate-content", "gemini")];
+
+/// One model of a provider's list, with what it says of it (none for one that is no chat model).
 fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
     let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim().to_owned();
     if id.is_empty() {
@@ -265,15 +276,23 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
     let mut facts = crate::harness::setting::ModelFacts { read: crate::harness::setting::FACTS, ..Default::default() };
     match (kind, style) {
         (ZEN, _) => {
-            // (Its own API, where it is: the one it recommends if Polybius speaks it, else either it speaks.)
+            // (Its chat models alone: not those of pictures, videos, speech, embeddings or decisions.)
+            if m["type"].as_str().is_some_and(|t| t != "chat") {
+                return None;
+            }
+            // (Its own API, where it is: the one it recommends if Polybius speaks it, else the first of `ZEN_APIS` it
+            // speaks; a chat model that speaks none of them is listed with the APIs it speaks.)
             let apis = &m["api"];
-            let spoken = |api: &str| match api {
-                "chat-completions" => Some("openai"),
-                "messages" => Some("anthropic"),
-                _ => None,
-            };
+            let spoken = |api: &str| ZEN_APIS.iter().find(|(name, _)| *name == api).map(|(_, kept)| *kept);
             let recommended = m["recommended_api"].as_str().filter(|a| spoken(a).is_some() && apis[*a].is_object());
-            let api = recommended.or_else(|| ["chat-completions", "messages"].into_iter().find(|a| apis[*a].is_object()))?;
+            let found = recommended.or_else(|| ZEN_APIS.iter().map(|(name, _)| *name).find(|a| apis[*a].is_object()));
+            let Some(api) = found else {
+                if m["type"] != "chat" {
+                    return None;
+                }
+                let unspoken = apis.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect();
+                return Some(Listed { id, label, facts, unspoken });
+            };
             facts.api = spoken(api).map(str::to_owned);
             facts.endpoint = apis[api]["base_url"].as_str().map(|u| u.trim_end_matches('/').to_owned());
             facts.window = count(&m["limit"]["context"]);
@@ -282,14 +301,22 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
             let reasoning = &m["capabilities"]["reasoning"];
             facts.efforts = words(&reasoning["effort"]);
             // (Through Anthropic's API: adaptively for a model that sets its effort itself (Claude 4.6 on, whose list
-            // of efforts goes to `max`, or that takes no budget), with a budget for one before; through OpenAI's, its
-            // thoughts given back in the field its catalog names.)
+            // of efforts goes to `max`, or that takes no budget), with a budget for one before; through OpenAI's chat
+            // completions, its thoughts given back in the field its catalog names; through its Responses, its
+            // reasoning summarized; through Gemini's, at the level its effort names, or with a budget for a model that
+            // takes one and no levels.)
             if reasoning["supported"] == true {
-                if api == "messages" {
-                    let budget = reasoning["budget"].is_object();
-                    let adaptive = !facts.efforts.is_empty() && (!budget || facts.efforts.iter().any(|e| e == "max"));
-                    facts.thinking = Some(if adaptive { "adaptive" } else { "budget" }.to_owned());
+                let budget = reasoning["budget"].is_object();
+                facts.thinking = match api {
+                    "messages" => {
+                        let adaptive = !facts.efforts.is_empty() && (!budget || facts.efforts.iter().any(|e| e == "max"));
+                        Some(if adaptive { "adaptive" } else { "budget" })
+                    }
+                    "responses" => Some("summarized"),
+                    "generate-content" => Some(if budget && facts.efforts.is_empty() { "budget" } else { "level" }),
+                    _ => None,
                 }
+                .map(str::to_owned);
                 facts.reasoning_field = apis[api]["compatibility"]["reasoning_field"].as_str().map(str::to_owned);
             }
         }
@@ -313,7 +340,7 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
             facts.images = words(&m["architecture"]["input_modalities"]).iter().any(|i| i == "image");
         }
     }
-    Some(Listed { id, label, facts })
+    Some(Listed { id, label, facts, unspoken: Vec::new() })
 }
 
 /// Sets the agent `agent`'s own provider up, as a head `me` gives it in the agent's setup (`own`: the one it has, if
