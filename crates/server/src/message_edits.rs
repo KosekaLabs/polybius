@@ -32,6 +32,11 @@ pub mod notice;
 /// The setting that says a workspace's histories keep their texts as the messages are, with mentions by id.
 pub(crate) const CONVERTED: &str = "message_edits_by_id";
 
+/// The setting that says how far a conversion of the histories went (see `convert_in`): the last message whose history
+/// it wrote, every history up to it being converted. Written in the transaction that writes that history, and removed
+/// once they all are (`CONVERTED`).
+const THROUGH: &str = "message_edits_by_id_through";
+
 /// A row of a message's history as kept: its number, when, its change (the text, for the first) and whether Polybius
 /// made it.
 type Row = (i64, i64, String, bool);
@@ -262,6 +267,11 @@ pub async fn convert(state: &AppState) {
     if crate::db::setting(&state.db, CONVERTED).await.ok().flatten().is_some() {
         return;
     }
+    // (After the messages' own mentions only: a history is converted toward its message's text as kept by id.)
+    if crate::db::setting(&state.db, crate::mentions::CONVERTED).await.ok().flatten().is_none() {
+        tracing::warn!("The messages' histories wait for their mentions to be kept by id (the next start tries again)");
+        return;
+    }
     let holders = match crate::mentions::holders(&state.accounts, &state.db).await {
         Ok(holders) => holders,
         Err(e) => {
@@ -273,6 +283,8 @@ pub async fn convert(state: &AppState) {
         Ok(done) => {
             if let Err(e) = crate::db::set_setting(&state.db, CONVERTED, Some("1")).await {
                 tracing::error!("Could not note that the histories are kept with mentions by id: {e:?}");
+            } else if let Err(e) = crate::db::set_setting(&state.db, THROUGH, None).await {
+                tracing::warn!("Could not forget how far the histories' conversion went: {e:?}");
             }
             tracing::info!(
                 "{} messages' histories keep their mentions by id now ({} end with a version of Polybius's, {} were cut short)",
@@ -301,14 +313,23 @@ struct Stored {
 /// id now), else Polybius's version follows it, as `keep` would have kept it. A history that cannot be read back keeps
 /// what it can: the edit that does not fit brings the text to the message's, as of the last edit, and the later ones,
 /// whose texts are lost, go.
+///
+/// Each history is written in a transaction of its own, which also says how far the conversion went (`THROUGH`): a
+/// conversion cut short (a failure, a stop) takes up after the last history it wrote, and never converts one twice
+/// (a history converted already would be read again as if its mentions were handles).
 pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<Converted, String> {
+    let through: Id = match crate::db::setting(db, THROUGH).await {
+        Ok(through) => through.and_then(|t| t.parse().ok()).unwrap_or(0),
+        Err(e) => return Err(format!("how far the histories' conversion went could not be read ({e:?})")),
+    };
     let mut found: Vec<(Id, Stored, Vec<Row>)> = Vec::new();
     {
         let conn = db.conn().await;
         let sql = "SELECT e.message_id, m.body, m.edited_at, e.n, e.at, e.change, e.by_polybius
-                   FROM message_edits e JOIN messages m ON m.id = e.message_id ORDER BY e.message_id, e.n";
+                   FROM message_edits e JOIN messages m ON m.id = e.message_id WHERE e.message_id > ?1
+                   ORDER BY e.message_id, e.n";
         let read = async {
-            let mut rows = conn.query(sql, ()).await?;
+            let mut rows = conn.query(sql, [through]).await?;
             while let Some(row) = rows.next().await? {
                 let id: Id = row.get(0)?;
                 let edit = (row.get(3)?, row.get(4)?, row.get(5)?, row.get::<i64>(6)? != 0);
@@ -341,6 +362,10 @@ pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<Conve
                 let sql = "INSERT INTO message_edits (message_id, n, at, change, by_polybius) VALUES (?1, ?2, ?3, ?4, ?5)";
                 conn.execute(sql, (id, *n, *at, change.as_str(), i64::from(*by_polybius))).await?;
             }
+            let sql = "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)";
+            conn.execute(sql, (THROUGH, id.to_string())).await?;
+            #[cfg(test)]
+            tests::fail_at(id)?;
             Ok::<_, turso::Error>(())
         }
         .await;
@@ -541,6 +566,74 @@ mod tests {
     use polybius_protocol::{EditMessage, NewMessage};
 
     use super::*;
+
+    /// The messages whose history's conversion fails as it is written, as a stop would leave it (taken back whole),
+    /// once each time listed. (Ids of the tests' own, which no other test's messages have.)
+    static FAIL: std::sync::Mutex<Vec<Id>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn fail_at(id: Id) -> turso::Result<()> {
+        let mut listed = FAIL.lock().unwrap();
+        match listed.iter().position(|m| *m == id) {
+            Some(k) => {
+                listed.remove(k);
+                Err(turso::Error::Error("A stop, as a test asks.".into()))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// A conversion cut short takes up after the last history it wrote: those written already are not read again, the
+    /// others are converted, and it is done once they all are. It waits for the messages' mentions to be kept by id.
+    #[tokio::test]
+    async fn a_conversion_cut_short_takes_up_where_it_stopped() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-resume").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let b = format!("<@{}>", bo.id);
+        let ids = [9_310_001, 9_310_002, 9_310_003];
+        {
+            let conn = state.db.conn().await;
+            for id in ids {
+                let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, 1, ?2, ?3, 0)";
+                conn.execute(sql, (id, ada.id, format!("{b}, fixed it."))).await.unwrap();
+                let fix = delta::to_json(&delta::between("@bo, fix it?", "@bo, fixed it."));
+                let sql = "INSERT INTO message_edits (message_id, n, at, change)
+                           VALUES (?1, 0, 0, '@bo, fix it?'), (?1, 1, 1000, ?2)";
+                conn.execute(sql, (id, fix)).await.unwrap();
+            }
+        }
+        let kept = async |id: Id| {
+            let message = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
+            history(&state.db, &message).await.unwrap().versions().unwrap().into_iter().map(|v| v.text).collect::<Vec<_>>()
+        };
+        let converted = [format!("{b}, fix it?"), format!("{b}, fixed it.")];
+        let setting = async |key: &str| crate::db::setting(&state.db, key).await.unwrap();
+        // (Not before the messages' own mentions.)
+        crate::db::set_setting(&state.db, crate::mentions::CONVERTED, None).await.unwrap();
+        convert(&state).await;
+        assert_eq!(setting(CONVERTED).await, None);
+        assert_eq!(setting(THROUGH).await, None);
+        crate::db::set_setting(&state.db, crate::mentions::CONVERTED, Some("1")).await.unwrap();
+        // Stopped as it writes the second: the first is converted, and says so.
+        FAIL.lock().unwrap().push(ids[1]);
+        convert(&state).await;
+        assert_eq!(setting(CONVERTED).await, None);
+        assert_eq!(setting(THROUGH).await, Some(ids[0].to_string()));
+        assert_eq!(kept(ids[0]).await, converted);
+        assert_eq!(kept(ids[1]).await, ["@bo, fix it?", "@bo, fixed it."]);
+        // The next takes up after it: the other two are read, the first never again.
+        let holders = crate::mentions::holders(&state.accounts, &state.db).await.unwrap();
+        let counted = convert_in(&state.db, &holders, false).await.unwrap();
+        assert_eq!(counted, Converted { read: 2, changed: 2, by_polybius: 0, cut: 0 });
+        convert(&state).await;
+        for id in ids {
+            assert_eq!(kept(id).await, converted, "{id}");
+        }
+        assert!(unreadable(&state.db).await.unwrap().is_empty());
+        assert_eq!(setting(CONVERTED).await.as_deref(), Some("1"));
+        assert_eq!(setting(THROUGH).await, None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn times_after_posting_in_words() {
@@ -903,6 +996,7 @@ mod tests {
             id
         };
         crate::db::set_setting(&state.db, CONVERTED, None).await.unwrap();
+        crate::db::set_setting(&state.db, crate::mentions::CONVERTED, Some("1")).await.unwrap();
         // Counted first (as the migration's rehearsal does), nothing written.
         let holders = crate::mentions::holders(&state.accounts, &state.db).await.unwrap();
         let counted = convert_in(&state.db, &holders, false).await.unwrap();

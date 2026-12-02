@@ -330,12 +330,34 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
     crate::open_in(install, layout, db, row).await
 }
 
-/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
-/// their names, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
-/// wait on, through restarts.)
-pub async fn start(state: &AppState) {
+/// What a workspace's data is brought to once, before anything of any workspace starts (see `start_all`): its messages
+/// kept with their mentions by id, then their histories (which wait for the messages, see `message_edits::convert`).
+/// Each only if no start did it already.
+pub async fn convert(state: &AppState) {
     crate::mentions::convert(state).await;
     crate::message_edits::convert(state).await;
+}
+
+/// As the server starts: every workspace's data converted first (`convert`), then each workspace's own started
+/// (`start`). A workspace's start brings its channels' slugs in line with their names in a round that rewrites the
+/// links in every workspace's messages, so none starts before every workspace's messages and histories are as this
+/// version keeps them.
+pub async fn start_all(install: &Installation) {
+    let all = install.all();
+    for state in &all {
+        convert(state).await;
+    }
+    for state in &all {
+        start(state).await;
+    }
+}
+
+/// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
+/// their names, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
+/// wait on, through restarts.) Its data is converted already (see `start_all`, and `create` for a new one).
+pub async fn start(state: &AppState) {
+    #[cfg(test)]
+    tests::starting(state).await;
     crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
     // (Before any session starts anew, so that it has the channels' copies and data folders under their repositories'
@@ -418,6 +440,8 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
     if let Err(e) = crate::conduct::seed(&state.db, &state.layout).await {
         tracing::warn!("The workspace {slug} has no instructions for agents yet: {e}");
     }
+    // (Nothing to convert in a new workspace: it is marked done, before it starts.)
+    convert(&state).await;
     start(&state).await;
     tracing::info!("The workspace {slug} ({name}) was made");
     if let Some(by) = by {
@@ -674,6 +698,72 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// What each workspace's start found as it began, by its folder: whether every workspace of its installation had
+    /// its messages and their histories converted then (see `start_all`).
+    static STARTED: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) async fn starting(state: &AppState) {
+        let mut converted = true;
+        for other in state.install().all() {
+            for key in [crate::mentions::CONVERTED, crate::message_edits::CONVERTED] {
+                converted &= crate::db::setting(&other.db, key).await.ok().flatten().is_some();
+            }
+        }
+        STARTED.lock().unwrap().push((state.layout.root().to_owned(), converted));
+    }
+
+    /// As the server starts, every workspace's messages and histories are converted before any workspace starts: the
+    /// round that brings the first one's slugs in line with their names finds the second's as this version keeps them,
+    /// and its rewrite of a link there is Polybius's version after its author's, mentions by id.
+    #[tokio::test]
+    async fn every_workspace_is_converted_before_any_starts() {
+        let two = two("start-order").await;
+        let (first, second) = (&two.first, &two.second);
+        let alpha = crate::chat::make_channel(first, &two.ada, "Fixture new", "", None, Vec::new()).await.unwrap();
+        first.db.conn().await.execute("UPDATE channels SET name = 'fixture-old' WHERE id = ?1", [alpha.id]).await.unwrap();
+        let fix = crate::message_edits::delta::to_json(&crate::message_edits::delta::between(
+            "@cy, see it?",
+            "@cy, see /?w=first&c=fixture-old",
+        ));
+        let id = {
+            let conn = second.db.conn().await;
+            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at, edited_at)
+                       VALUES (?1, ?2, '@cy, see /?w=first&c=fixture-old', 0, 1000)";
+            conn.execute(sql, (two.lab, two.ada.id)).await.unwrap();
+            let id = conn.last_insert_rowid();
+            let sql = "INSERT INTO message_edits (message_id, n, at, change)
+                       VALUES (?1, 0, 0, '@cy, see it?'), (?1, 1, 1000, ?2)";
+            conn.execute(sql, (id, fix)).await.unwrap();
+            id
+        };
+        for state in [first, second] {
+            for key in [crate::mentions::CONVERTED, crate::message_edits::CONVERTED] {
+                crate::db::set_setting(&state.db, key, None).await.unwrap();
+            }
+        }
+        start_all(&two.install).await;
+        crate::slugs::idle(first).await;
+        let started = STARTED.lock().unwrap().clone();
+        for state in [first, second] {
+            let found = started.iter().rfind(|(root, _)| root == state.layout.root()).map(|(_, converted)| *converted);
+            assert_eq!(found, Some(true), "{}", state.layout.root().display());
+        }
+        let c = format!("<@{}>", two.cy.id);
+        let message = crate::chat::message_by_id(&second.db, id).await.unwrap().unwrap();
+        let history = crate::message_edits::history(&second.db, &message).await.unwrap();
+        let versions: Vec<(String, bool)> =
+            history.versions().unwrap().into_iter().map(|v| (v.text, v.by_polybius)).collect();
+        assert_eq!(
+            versions,
+            [
+                (format!("{c}, see it?"), false),
+                (format!("{c}, see /?w=first&c=fixture-old"), false),
+                (format!("{c}, see /?w=first&c=fixture-new"), true),
+            ]
+        );
+        assert!(crate::message_edits::unreadable(&second.db).await.unwrap().is_empty());
     }
 
     pub(crate) async fn two(name: &str) -> Two {
