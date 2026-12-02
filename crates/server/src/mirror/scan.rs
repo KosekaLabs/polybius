@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn a_text_is_searched_line_by_line() {
         let rewriter = Rewriter::new(
-            vec![AddressRewrite { from: "*@intranet.example".into(), to: "github".into() }],
+            vec![AddressRewrite { from: "*@intranet.example".into(), to: "github".into(), party: None }],
             "x@users.noreply.invalid".into(),
             Default::default(),
         );

@@ -667,6 +667,9 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     }
     // (Which handle each party held when: what this version did not write itself, before anything changes a handle.)
     handle_history::settle(&install).await;
+    // (Each publication rule naming someone by a username, kept before rules named them by their id: whoever has it
+    // now, before anyone is renamed.)
+    mirror::settle(&install).await;
     // (The signers' list as the history and every workspace's parties are now: what a version before wrote, or the
     // history just brought up to date, would leave it behind.)
     signing::write_allowed_signers(&state).await;

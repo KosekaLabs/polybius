@@ -1067,14 +1067,12 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     let copied = || {
         for (from, to) in &parts {
             let Some(from) = from else { continue };
-            let Ok(kind) = std::fs::symlink_metadata(from) else { continue };
+            if std::fs::symlink_metadata(from).is_err() {
+                continue;
+            }
             let to = staged(to);
             std::fs::create_dir_all(to.parent().unwrap_or(FsPath::new("/")))?;
-            if kind.is_dir() {
-                copy_plain(from, &to)?;
-            } else if kind.is_file() {
-                std::fs::copy(from, &to)?;
-            }
+            copy_restored(from, &to)?;
         }
         // What is swapped: each part (one in another comes with it), and each channel's repository and data folder
         // there now (one the backup does not have goes aside).
@@ -1163,6 +1161,35 @@ pub fn copy_plain(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Puts back what a backup kept at `from` (a file, a folder, or a symbolic link) at `to`, as it was: each file with its
+/// time (`copy_timed`), each symbolic link as a link to what it named. What cannot be read fails the whole copy, never
+/// left out unsaid; anything else (a socket, say) is no part of a backup.
+fn copy_restored(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(from)?;
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+    } else if kind.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_restored(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if kind.is_file() {
+        copy_timed(from, to)
+    } else {
+        Ok(())
+    }
+}
+
+/// Copies a file with its time (when it was last written), as a backup keeps it: what reads that time reads the same
+/// once restored (a signing key's tells when it was made, see `handle_history::Sign`).
+fn copy_timed(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let modified = std::fs::metadata(from)?.modified()?;
+    std::fs::File::open(to)?.set_modified(modified)
+}
+
 /// How long ago a moment was, for the command line.
 pub fn age(made_at: i64) -> String {
     let minutes = (now() - made_at).max(0) / 60_000;
@@ -1197,6 +1224,36 @@ mod tests {
         for not in ["2026-11-13-030000.partial", "archive", "2026-11-13", "2026_11_13-030000"] {
             assert!(!is_backup_name(not), "{not}");
         }
+    }
+
+    #[test]
+    fn a_restore_puts_back_links_as_links_and_fails_on_what_it_cannot_read() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let folder = std::env::temp_dir().join(format!("polybius-restored-{}", std::process::id()));
+        let (kept, put_back) = (folder.join("kept"), folder.join("put-back"));
+        std::fs::create_dir_all(kept.join("inner")).unwrap();
+        std::fs::write(kept.join("inner/key"), "key").unwrap();
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(kept.join("inner/key")).unwrap().set_modified(made).unwrap();
+        // A link to a file beside it, and one to nothing there: each comes back naming what it named.
+        symlink("inner/key", kept.join("current")).unwrap();
+        symlink("/nowhere/at/all", kept.join("gone")).unwrap();
+        copy_restored(&kept, &put_back).unwrap();
+        assert_eq!(std::fs::read_to_string(put_back.join("inner/key")).unwrap(), "key");
+        assert_eq!(std::fs::metadata(put_back.join("inner/key")).unwrap().modified().unwrap(), made);
+        assert_eq!(std::fs::read_link(put_back.join("current")).unwrap(), FsPath::new("inner/key"));
+        assert_eq!(std::fs::read_to_string(put_back.join("current")).unwrap(), "key");
+        assert_eq!(std::fs::read_link(put_back.join("gone")).unwrap(), FsPath::new("/nowhere/at/all"));
+        // A folder it cannot read fails the copy, rather than coming back empty.
+        let locked = kept.join("inner");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let again = copy_restored(&kept, &folder.join("again"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert!(again.is_err());
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]
@@ -1505,6 +1562,9 @@ mod tests {
         std::fs::write(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1))), b"weights").unwrap();
         std::fs::create_dir_all(from.layout.signing_keys()).unwrap();
         std::fs::write(from.layout.signing_keys().join("1"), b"key").unwrap();
+        // (Made long ago: its time tells when, and comes back with it.)
+        let made_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(from.layout.signing_keys().join("1")).unwrap().set_modified(made_at).unwrap();
         let place = from_root.join("backups/polybius");
         std::fs::create_dir_all(&place).unwrap();
         let backup = made(&from, &place).await;
@@ -1526,6 +1586,7 @@ mod tests {
         assert_eq!(std::fs::read(w.join(format!("channels/{}/data/model.bin", crate::layout::channel_folder(1)))).unwrap(), b"weights");
         assert_eq!(std::fs::read(layout.push_key()).unwrap(), push);
         assert_eq!(std::fs::read(layout.signing_keys().join("1")).unwrap(), b"key");
+        assert_eq!(std::fs::metadata(layout.signing_keys().join("1")).unwrap().modified().unwrap(), made_at);
         assert_eq!(std::fs::read(w.join(format!("channels/{}/copies/claude/work.rs", crate::layout::channel_folder(1)))).unwrap(), b"wip", "the copies stay");
         assert!(layout.database().is_file() && layout.accounts().is_file());
         // The workspace opens again on what came back.
