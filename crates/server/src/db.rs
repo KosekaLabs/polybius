@@ -974,7 +974,7 @@ Retired: agents no longer ask for this, so nothing was done.'
 /// in Rust (`task_ids`, kept by the task's old number in `task_numbers`), and the table made again keyed by it, the
 /// number and its counter gone. The reviews the agents' kept sessions counted for a task (see `subagents::snapshot`)
 /// name it by its identifier from then on too. `task_numbers` stays, for the numbers past messages, logs and memories
-/// cite: the first start after it writes in each list's log which number each task's identifier replaces (its `logged`,
+/// cite: the starts after it write in each list's log, once, which number each task's identifier replaces (its `logged`,
 /// see `tasks::cite_old_numbers`), and the agents' `task` tool, given an old number, says the task's identifier.
 const TASK_IDS: &str = "
     CREATE TABLE tasks_next (
