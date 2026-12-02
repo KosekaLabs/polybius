@@ -97,12 +97,15 @@ impl History {
 
 /// The message `id`'s author edits its text to `after` (as kept, see `mentions::keep`) at `at`, on `conn`, which the
 /// caller holds (in its transaction): the edit is kept, its history begun with the text before if it had not, and the
-/// text replaced. The same text keeps no edit: its history begins all the same (files were added to it or taken off),
-/// so it still says it was posted with that text, and it is dated anew.
-pub(crate) async fn edit(conn: &turso::Connection, id: Id, after: &str, at: i64) -> turso::Result<()> {
-    keep(conn, id, after, at, false).await?;
-    conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (after, at, id)).await?;
-    Ok(())
+/// text replaced. Answers whether it changed the text: the same text as kept (a mention typed in another case, say)
+/// keeps no edit and leaves the message as it was, unless files were added to it or taken off (`files`), which date it
+/// anew; its history begins all the same, so it still says it was posted with that text.
+pub(crate) async fn edit(conn: &turso::Connection, id: Id, after: &str, at: i64, files: bool) -> turso::Result<bool> {
+    let changed = keep(conn, id, after, at, false).await?;
+    if changed || files {
+        conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (after, at, id)).await?;
+    }
+    Ok(changed)
 }
 
 /// Polybius edits the message `id`'s text to `after` (as kept) at `at`, as its links follow a renamed channel or
@@ -581,6 +584,30 @@ mod tests {
         );
         assert_eq!(last.last_edit(), Some((last.edited_at.unwrap(), false)));
         assert!(!crate::chat::edited_after(&state.db, 1, None, posted.id, since).await.unwrap().is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A text typed otherwise that is kept the same (a mention in another case) is no edit: the message is not dated
+    /// anew, and no version is kept.
+    #[tokio::test]
+    async fn a_text_kept_the_same_is_no_edit() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-same").await;
+        let ada = &users[0];
+        let say = NewMessage { body: "@bo, look.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
+        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let same = edit_as(&state, ada, posted.id, "@Bo, look.").await;
+        assert_eq!((same.body.as_str(), same.edited_at, same.edits), ("@bo, look.", None, 0));
+        let kept: i64 = {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT COUNT(*) FROM message_edits WHERE message_id = ?1", [posted.id]).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(kept, 0);
+        // A real edit after it is one.
+        let edited = edit_as(&state, ada, posted.id, "@Bo, look again.").await;
+        assert_eq!((edited.body.as_str(), edited.edits), ("@bo, look again.", 1));
+        assert!(edited.edited_at.is_some());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

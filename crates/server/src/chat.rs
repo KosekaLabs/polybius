@@ -1424,7 +1424,7 @@ pub async fn edit_message(
         // taken off, as one change, read and written under the gate so no other edit comes between. An edit that
         // changes nothing is none.
         let kept = crate::mentions::keep(&state, &body).await;
-        let before = {
+        let (before, changed) = {
             let _gate = state.writes.lock().await;
             let gone = || ApiError::NotFound("This message does not exist.".into());
             let current = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
@@ -1438,10 +1438,11 @@ pub async fn edit_message(
             let at = now();
             let conn = state.db.conn().await;
             conn.execute("BEGIN", ()).await?;
+            let files = !added.is_empty() || !removed.is_empty();
             let done = async {
                 // (Only files added or taken off: the text's history begins all the same, if it had not, so it still says
                 // it was posted so.)
-                crate::message_edits::edit(&conn, id, &kept, at).await?;
+                let changed = crate::message_edits::edit(&conn, id, &kept, at, files).await?;
                 for file in &added {
                     let taken = conn
                         .execute(
@@ -1450,19 +1451,27 @@ pub async fn edit_message(
                         )
                         .await?;
                     if taken == 0 {
-                        return Ok(Some(ApiError::BadRequest("An attachment was already sent, or is not yours.".into())));
+                        return Ok(Err(ApiError::BadRequest("An attachment was already sent, or is not yours.".into())));
                     }
                 }
                 if !crate::files::take_off(&conn, id, &removed).await? {
-                    return Ok(Some(not_its_own()));
+                    return Ok(Err(not_its_own()));
                 }
-                Ok::<Option<ApiError>, turso::Error>(None)
+                Ok::<Result<bool, ApiError>, turso::Error>(Ok(changed))
             }
             .await;
             match done {
-                Ok(None) => conn.execute("COMMIT", ()).await.map(drop)?,
+                // (The text as kept is the same, typed otherwise, and no file changed: nothing did.)
+                Ok(Ok(false)) if !files => {
+                    let _ = conn.execute("ROLLBACK", ()).await;
+                    return Ok(Json(current));
+                }
+                Ok(Ok(changed)) => {
+                    conn.execute("COMMIT", ()).await?;
+                    (current.body, changed)
+                }
                 // (A file sent with another message meanwhile, or taken off.)
-                Ok(Some(refused)) => {
+                Ok(Err(refused)) => {
                     let _ = conn.execute("ROLLBACK", ()).await;
                     return Err(refused);
                 }
@@ -1471,7 +1480,6 @@ pub async fn edit_message(
                     return Err(e.into());
                 }
             }
-            current.body
         };
         // The files taken off go from the disk once the change is in.
         crate::files::remove_stored(&state.layout.files(), &removed).await;
@@ -1479,8 +1487,8 @@ pub async fn edit_message(
         state.live.send(audience(&channel), Event::MessageEdited(message.clone()));
         // An edit that newly mentions the agent asks it, as a new message would; an edit of a message addressed to it
         // that it had read is told to it (once for edits close together). Files added or taken off alone change
-        // neither.
-        if before != message.body {
+        // neither, nor does a text typed otherwise that is kept the same.
+        if changed {
             crate::agents::consider_edit(&state, &channel, &before, &message, &me);
             crate::message_edits::notice::edited(&state, &channel, &message, &before, &me);
         }
