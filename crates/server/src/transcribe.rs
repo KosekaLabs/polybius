@@ -556,6 +556,15 @@ fn in_words(standing: &Standing) -> String {
 /// Past this moment of a recording, in seconds, a part is reached by seeking in it (by the container's index, or its
 /// frames' headers), not by decoding all that comes before it: a part late in an hour of sound costs what the part does.
 pub(crate) const SEEK_PAST: f64 = 10.0;
+/// What is decoded on each side of a part, in seconds, so the filter has what it weighs at its edges (cut off once
+/// resampled).
+const PART_MARGIN: f64 = 0.05;
+
+/// Whether a part from `from` seconds is far into a recording, as `decode_opened` takes it: sought to (or decoded from
+/// the recording's start, as one that cannot be sought in), never decoded as near its start.
+pub(crate) fn far_into(from: f64) -> bool {
+    (from - PART_MARGIN).max(0.0) > SEEK_PAST
+}
 /// How long before a part a seek lands, in seconds, so the decoder has settled when the part begins (an MP3's bit
 /// reservoir, Opus's pre-roll): decoded, not kept.
 const SETTLE: f64 = 1.0;
@@ -602,22 +611,21 @@ fn decode_opened(
     from_start: bool,
     falling_back: &mut dyn FnMut(),
 ) -> Result<(Vec<f32>, Reached), String> {
-    // (A little more on each side, so the filter has what it weighs at the part's edges; cut off once resampled.)
-    let margin = 0.05;
-    let start = (from - margin).max(0.0);
-    let end = to.map(|to| to + margin);
-    let tried = if start > SEEK_PAST { Reached::Sought } else { Reached::Near };
+    let start = (from - PART_MARGIN).max(0.0);
+    let end = to.map(|to| to + PART_MARGIN);
+    let far = far_into(from);
+    let tried = if far { Reached::Sought } else { Reached::Near };
     let mut from_its_start = || {
         falling_back();
         Ok::<_, String>((decode_part(open()?, start, end, false), Reached::FellBack))
     };
-    let (decoded, reached) = if from_start && start > SEEK_PAST {
+    let (decoded, reached) = if from_start && far {
         from_its_start()?
     } else {
         match decode_part(open()?, start, end, true) {
             // (One that cannot be sought in, or not to before the part, or that fails once sought in: decoded from its
             // start, as any short one is.)
-            Err(_) if start > SEEK_PAST => from_its_start()?,
+            Err(_) if far => from_its_start()?,
             decoded => (decoded, tried),
         }
     };

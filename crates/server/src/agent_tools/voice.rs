@@ -48,6 +48,10 @@ const PART: f64 = 5.0 * 60.0;
 /// The shortest part worth asking, in seconds: when no longer one fits in the call's time, it answers what it heard and
 /// where to go on from (but for a call's first part, asked however little time seems left: see `listen`).
 const SHORTEST: f64 = 20.0;
+/// The shortest a call's first part is ever asked, in seconds: it is `SHORTEST`, or shorter when the model's speed and
+/// the reaching it needs would not let that be heard by `GIVEN_UP` (see `guaranteed_length`); when even this little
+/// could not be heard there, the server is too busy for now (`Listened::busy`).
+const SHORTEST_GUARANTEED: f64 = 5.0;
 /// How long a call plans to hear for: a part is asked only while it is likely to end by then, so that the answer comes
 /// before the longest a workspace tool's call may take (`LONGEST_CALL`; Claude Code is told to wait a minute more).
 const PLANNED: Duration = LONGEST_CALL.saturating_sub(Duration::from_secs(30));
@@ -647,7 +651,7 @@ fn voice_entry(
             entry["next"] = json!(format!("Not heard: this call's time ran out before it. Ask again with `file` \"{name}\"."));
         }
         Some(Err(problem)) => entry["problem"] = json!(problem),
-        Some(Ok((total, Listened { words, speech, reached, stopped, unreachable, .. }))) => {
+        Some(Ok((total, Listened { words, speech, reached, stopped, unreachable, busy, .. }))) => {
             // (Heard from its start to where it got: its quiet at either end shown as pauses.)
             let heard = Heard { words, speech, from: 0.0, to: reached };
             entry["heard"] = json!(crate::transcribe::written(&heard));
@@ -655,7 +659,8 @@ fn voice_entry(
                 entry["warning"] = json!(warning);
             }
             if let Some(stopped) = &stopped {
-                entry["next"] = json!(next(stopped, total, 0.0, reached, !heard.words.is_empty(), unreachable, &again));
+                let verdict = Verdict { unreachable, busy };
+                entry["next"] = json!(next(stopped, total, 0.0, reached, !heard.words.is_empty(), verdict, &again));
             } else if total.is_some_and(|total| reached < total.seconds) {
                 entry["next"] = json!(beyond_the_hour(reached, &again));
             }
@@ -692,7 +697,7 @@ async fn heard_in(
 /// call's time ran out before it was measured), and what was `listened` of it: its blocks of speech and pauses with
 /// their times, the file's length, and where to go on from if there is more.
 fn file_answer(length: Option<Length>, from: f64, to: Option<f64>, listened: Listened) -> Value {
-    let Listened { words, speech, reached, stopped, unreachable, .. } = listened;
+    let Listened { words, speech, reached, stopped, unreachable, busy, .. } = listened;
     // (The stretch heard, from where it was asked to where it got: its quiet at either end shown as pauses.)
     let heard = Heard { words, speech, from, to: reached };
     let mut answer = json!({
@@ -712,7 +717,8 @@ fn file_answer(length: Option<Length>, from: f64, to: Option<f64>, listened: Lis
     }
     let again = to.map(|to| format!(" and the same `to` (\"{}\")", moment(to))).unwrap_or_default();
     if let Some(stopped) = &stopped {
-        answer["next"] = json!(next(stopped, length, from, reached, !heard.words.is_empty(), unreachable, &again));
+        let verdict = Verdict { unreachable, busy };
+        answer["next"] = json!(next(stopped, length, from, reached, !heard.words.is_empty(), verdict, &again));
     } else if let Some(total) = length.map(|length| length.seconds)
         && reached < to.unwrap_or(total).min(total)
     {
@@ -721,11 +727,34 @@ fn file_answer(length: Option<Length>, from: f64, to: Option<f64>, listened: Lis
     answer
 }
 
+/// What a call found of hearing past where it stopped, its first part given up (see `Listened`): that no call can, as
+/// the recording is (`unreachable`), or that the server is too busy to, for now (`busy`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Verdict {
+    unreachable: bool,
+    busy: bool,
+}
+
 /// What an answer says when it stopped (`stopped`) before the end of what was asked from `from` seconds, of a recording
-/// of `length`: see `more_follows`, and `unseekable`. When its first part was given up where no call could hear it
-/// (`unreachable`: see `listen`), it says so, rather than to ask again.
-fn next(stopped: &Stopped, length: Option<Length>, from: f64, reached: f64, heard: bool, unreachable: bool, again: &str) -> String {
-    if unreachable && reached <= from && *stopped == Stopped::Time {
+/// of `length`: see `more_follows`, and `unseekable`. When its first part was given up where no call could hear it, or
+/// where the server is too busy for now to hear even the shortest part (`verdict`: see `listen`), it says so, rather
+/// than invite another try at once.
+fn next(stopped: &Stopped, length: Option<Length>, from: f64, reached: f64, heard: bool, verdict: Verdict, again: &str) -> String {
+    let given_up_at_once = reached <= from && *stopped == Stopped::Time;
+    if verdict.busy && given_up_at_once {
+        let at = moment(reached);
+        let reaching = if length.is_some_and(|length| !length.seekable) {
+            " (this file cannot be sought in: each part far into it is decoded from its start first)"
+        } else {
+            ""
+        };
+        return format!(
+            "Nothing heard: the server is too busy right now to hear past {at}{reaching}: even the shortest part a call \
+             asks there could not be heard in a call's time, so asking again at once would do the same. This is the \
+             server's load, not the file: ask again later with `from` \"{at}\"{again}."
+        );
+    }
+    if verdict.unreachable && given_up_at_once {
         let at = moment(reached);
         return format!(
             "This file cannot be sought in: each part is decoded from its start, and reaching {at} so, with a part to \
@@ -863,12 +892,16 @@ struct Listened {
     /// Whether its first part was given up where even a call of its own could not hear it in time: too far into a
     /// recording that cannot be sought in (see `listen`).
     unreachable: bool,
+    /// Whether its first part was given up where the server is too busy, for now, to hear even the shortest part a
+    /// call asks (see `listen`): asking again at once would only do the same.
+    busy: bool,
     /// What its parts far into the recording found of seeking in it, the latest that said (see `listen`).
     seeking: Option<Seeking>,
 }
 
-/// A part given up (see `listen`): where it started, and, given up as it was heard (reached), the fastest the model can
-/// have been hearing it, in seconds of sound a second: it heard less than the part in the time it had.
+/// A part given up (see `listen`): where it started, and, given up as it was heard (reached), a bound on how fast the
+/// model heard it, in seconds of sound a second: it heard less than the part in the time it had once reached (which
+/// counts handing the part over and levelling it too, so the model may be slower still, never faster).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GivenUp {
     at: f64,
@@ -880,8 +913,10 @@ struct GivenUp {
 enum Seeking {
     /// It was sought: the recording can be sought in.
     Sought,
-    /// It was decoded from the recording's start, the seek having failed: the recording cannot be sought in, and is
-    /// decoded at this speed, in seconds of it a second, as the worker timed it.
+    /// It was decoded from the recording's start (the seek failed, or was never ended): the recording is planned as one
+    /// that cannot be sought in, decoded at this speed, in seconds of it a second, as the worker timed it, or at most
+    /// as fast as a part given up while it was still reached allows (or, a seek never ended, as the measuring
+    /// decoded).
     FromStart(f64),
 }
 
@@ -914,19 +949,25 @@ enum Stopped {
 /// planned so (`Listened::seeking`): sought, with nothing to reach; decoded from its start, the seek having failed,
 /// with the reaching the worker timed. When none fits, the model is let go of unasked. The first part is asked however
 /// little time seems left if `guaranteed` (a call's first: one that never asks never measures), while
-/// `GUARANTEED_LEFT` is left at least.
+/// `GUARANTEED_LEFT` is left at least: `SHORTEST`, or as little as the speed and the reaching let be heard by
+/// `GIVEN_UP`, `SHORTEST_GUARANTEED` at least (see `guaranteed_length`).
 ///
 /// One still under way at `GIVEN_UP` is given up (dropped, which stops its work), nothing of its words kept, but what
-/// it says of the recording or of the model, so that the next call never plans the same part again. Given up as it
-/// was still reached (decoded from the recording's start, the worker said, with no time yet; or far into it, with
-/// nothing said: a seek that never ended), reaching costs more than it ran: the least reaching can cost is raised to
-/// that (`Listened::seeking`, kept with the recording's length), and never lowered by a give-up. Given up as it was
-/// heard (reached, sought or as the worker timed its decoding from the start), the model hears slower than the part in
-/// the time it heard it (`GivenUp::slower`): the next call plans at that speed at most (see `remember_speed`). A first
-/// part given up far into a recording that cannot be sought in is `Listened::unreachable`, however late this call
-/// began, when no call could hear it: when reaching the guaranteed part's end at the least it costs, then hearing
-/// `SHORTEST` at `FIRST_SPEED` (whatever this call's speed: only the reaching condemns a file), would end past
-/// `GIVEN_UP`, less `UNREACHABLE_MARGIN`.
+/// it says of the recording or of the model (the worker says how it reached a part once decoded, and at once when it
+/// falls back to decoding from the start: nothing said, it is still reached), so that the next call does not plan the
+/// same part again. Given up as it was still reached, decoding from the recording's start, reaching costs more than it
+/// ran: the least reaching can cost is raised to that (`Listened::seeking`, kept with the recording's length), and
+/// never lowered by a give-up. Given up far into one held seekable with nothing said (a seek slow to end, or a worker
+/// too busy to begin), it is planned from then on as one that cannot be sought in, at the speed it was measured
+/// decoding, and judged by the next call. Given up as it was heard (sought, near the start, or as the worker timed its
+/// decoding from the start), the model hears slower than the part in the time it heard it (`GivenUp::slower`): the
+/// next call plans at that speed at most (see `remember_speed`), its first part shorter. A first part given up far into
+/// a recording that cannot be sought in is `Listened::unreachable`, however late this call began, when no call could
+/// hear it: when reaching the end of the shortest first part (`SHORTEST_GUARANTEED`, within the stretch) at the least
+/// it costs, then hearing that part at `FIRST_SPEED` (whatever this call's speed: only the reaching condemns a file),
+/// would end past `GIVEN_UP`, less `UNREACHABLE_MARGIN`. A first part given up otherwise, as it was heard, where the
+/// next call would plan it no shorter, or before the worker began anything, is `Listened::busy`: the server is too
+/// busy for now, which no other try at once would change.
 #[allow(clippy::too_many_arguments)]
 async fn listen<W, HF, H, AF, A>(
     from: f64,
@@ -957,13 +998,9 @@ where
         // (Where a part from `at` would end, planned with the time left now; none if no part fits.)
         let plan = |elapsed: Duration| {
             let speed = if spoken >= MEASURED_SPEECH && took > 0.0 { spoken / took } else { first };
-            let left = PLANNED.saturating_sub(elapsed).as_secs_f64();
-            let mut length = PART.min(speed * (left * PLANNED_SHARE - at * reach));
-            if guaranteed && parts == 0 && GIVEN_UP.saturating_sub(elapsed) >= GUARANTEED_LEFT {
-                length = length.max(SHORTEST);
-            }
+            let (length, least) = planned_length(speed, elapsed, at * reach, guaranteed && parts == 0);
             let until = (at + length).min(end);
-            (elapsed < GIVEN_UP && until > at && (until >= end || until - at >= SHORTEST)).then_some(until)
+            (elapsed < GIVEN_UP && until > at && (until >= end || until - at >= least - 1e-6)).then_some(until)
         };
         // (Not waited for at all when none would fit even now.)
         if plan(started.elapsed()).is_none() {
@@ -1001,9 +1038,13 @@ where
             Err(_) => {
                 let spent = asked.elapsed().as_secs_f64();
                 let told = *told.lock().unwrap_or_else(PoisonError::into_inner);
-                // (The fastest the model can have heard the part: less than all of it in the time it had once reached.)
+                let far = crate::transcribe::far_into(at);
+                // (As fast as the model can have heard the part at most: it heard less than all of it in the time it
+                // had once reached, which counts the handing over and levelling too: a bound to be safe with.)
                 let slower = |hearing: f64| (hearing > 0.0).then(|| (until - at) / hearing);
                 let mut given_up = GivenUp { at, slower: None };
+                // (Whether the worker had begun nothing at all that it says: see below.)
+                let mut nothing_begun = false;
                 match told {
                     Some(Progress { reached: Reached::Sought, decoding }) => {
                         reach = 0.0;
@@ -1017,27 +1058,47 @@ where
                         listened.seeking = Some(Seeking::FromStart(until / decoding));
                         given_up.slower = slower(spent - decoding);
                     }
-                    // (Near its start: nothing to reach, it was heard.)
-                    Some(Progress { reached: Reached::Near, .. }) => given_up.slower = slower(spent),
-                    None if at <= crate::transcribe::SEEK_PAST => given_up.slower = slower(spent),
-                    // (Still reached: decoded from its start, with no time said yet; or far into it, with nothing said,
-                    // a seek that never ended. Reaching costs more than that: decoding all to its end took longer.)
-                    _ if until > 0.0 => {
+                    Some(Progress { reached: Reached::Near, decoding }) => {
+                        given_up.slower = slower(spent - decoding.unwrap_or(0.0));
+                    }
+                    // (Decoded from its start, with no time said yet: still reached. Reaching costs more than that:
+                    // decoding all to the part's end took longer than the part ran.)
+                    Some(Progress { reached: Reached::FellBack, .. }) if far && until > 0.0 => {
                         reach = reach.max(decoding_reach).max(spent / until);
                         listened.seeking = Some(Seeking::FromStart(1.0 / reach));
                     }
+                    // (Far into one held seekable, nothing said: a seek slow to end, or a worker too busy to begin. No
+                    // verdict on that: from now on it is planned as one that cannot be sought in, at the speed it was
+                    // measured decoding, which happens once; the next call's part, decoded from the start at once, says
+                    // what reaching costs.)
+                    None if far && !from_start => listened.seeking = Some(Seeking::FromStart(length.decoded)),
+                    // (Nothing said otherwise: the worker had not even begun (it says at once that it decodes from the
+                    // start), or not yet decoded a part near the start. Nothing learnt of the recording: the server is
+                    // too busy.)
+                    None => nothing_begun = true,
                     _ => {}
                 }
                 listened.stopped = Some(Stopped::Time);
                 listened.given_up = Some(given_up);
-                // (Its first part, which even the guaranteed part of a call of its own could not hear in time: no call
-                // can. Judged by the recording alone, never by how late this call began, nor by how fast the model went
-                // lately: decoding to the guaranteed part's end at the least it costs, then hearing it at real time.)
-                let fresh = (at + SHORTEST) * reach + SHORTEST / FIRST_SPEED;
+                // (Its first part, which even the shortest guaranteed part of a call of its own could not hear in time:
+                // no call can. Judged by the recording alone, never by how late this call began, nor by how fast the
+                // model went lately: decoding to that part's end at the least it costs, then hearing it at real time.)
+                let guaranteed_end = (at + SHORTEST_GUARANTEED).min(end);
+                let fresh = guaranteed_end * reach + (guaranteed_end - at) / FIRST_SPEED;
                 listened.unreachable = parts == 1
-                    && at > crate::transcribe::SEEK_PAST
+                    && far
                     && reach > 0.0
                     && fresh > GIVEN_UP.saturating_sub(UNREACHABLE_MARGIN).as_secs_f64();
+                // (Its first part given up as it was heard, where the next call, slower by what this one learnt, would
+                // plan it no shorter (it is as short as a first part gets, or that speed is as slow as one is taken):
+                // asking again would only do the same; or the worker began nothing. The server's load, never the
+                // recording's.)
+                let no_shorter = |slower: f64| {
+                    let (next, _) = planned_length(slowed(first, slower), Duration::ZERO, at * reach, guaranteed);
+                    (at + next).min(end) >= until - 1e-6
+                };
+                listened.busy =
+                    parts == 1 && !listened.unreachable && (nothing_begun || given_up.slower.is_some_and(no_shorter));
                 break;
             }
         };
@@ -1082,6 +1143,29 @@ where
         }
     }
     listened
+}
+
+/// How long a part is planned at `speed` (seconds of sound a second), with `elapsed` of the call's time gone and
+/// `reaching` seconds to reach it (see `listen`), and how long it must be at least to be asked: within `PLANNED`, but a
+/// call's first (`guaranteed`) asked however little time seems left while `GUARANTEED_LEFT` is (see
+/// `guaranteed_length`).
+fn planned_length(speed: f64, elapsed: Duration, reaching: f64, guaranteed: bool) -> (f64, f64) {
+    let left = PLANNED.saturating_sub(elapsed).as_secs_f64();
+    let length = PART.min(speed * (left * PLANNED_SHARE - reaching));
+    let before_given_up = GIVEN_UP.saturating_sub(elapsed);
+    if guaranteed && before_given_up >= GUARANTEED_LEFT {
+        let least = guaranteed_length(speed, before_given_up.as_secs_f64() - reaching);
+        (length.max(least), least)
+    } else {
+        (length, SHORTEST)
+    }
+}
+
+/// How long a call's first part is at least, at `speed`, with `room` seconds left before `GIVEN_UP` once it is
+/// reached: as much as that speed hears in `PLANNED_SHARE` of that room, `SHORTEST` at most, and `SHORTEST_GUARANTEED`
+/// at least.
+fn guaranteed_length(speed: f64, room: f64) -> f64 {
+    (speed * room * PLANNED_SHARE).clamp(SHORTEST_GUARANTEED, SHORTEST)
 }
 
 /// A moment to go on from, as `from` takes it: as a clock reads it, with its hundredths when it falls between two
@@ -1259,9 +1343,13 @@ mod tests {
     }
 
     /// The same, of which `hears` says all the worker would (how long decoding took, whether it decoded the
-    /// recording from its start).
+    /// recording from its start), told of as the worker tells it (see `told_by`).
     fn parts_by(held: Duration, hears: impl Fn(usize, f64, f64) -> crate::transcribe::Part + 'static) -> StandIn {
-        told_by(held, move |part, from, until| (hears(part, from, until), None))
+        told_by(held, move |part, from, until| {
+            let part = hears(part, from, until);
+            let told = crate::transcribe::Progress { reached: part.reached, decoding: Some(part.decoding.as_secs_f64()) };
+            (part, Some(told))
+        })
     }
 
     /// The same, which also tells what `hears` says it tells of each part (see `transcribe::Progress`), when the worker
@@ -1859,8 +1947,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_part_given_up_as_it_was_still_reached_raises_the_least_reaching_costs() {
-        // Measured as one that can be sought in, but nothing comes of the seek at 16:40 (it never ends): reaching costs
-        // more than the part ran, a fall-back the next call plans for, decoding from the start at once.
+        // Measured as one that cannot be sought in, decoded at 100 seconds of sound a second; but at 33:20 the worker
+        // falls back to decoding from the start (it says so at once), and never ends: reaching costs more than the
+        // part ran, a fall-back the next call plans for.
         let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let model = |asked: std::rc::Rc<std::cell::RefCell<Vec<bool>>>| {
             let (hold, mut hear, parts) = told_by(Duration::ZERO, |_, from: f64, until: f64| {
@@ -1869,7 +1958,7 @@ mod tests {
                     took: Duration::from_secs(1000),
                     ..crate::transcribe::Part::default()
                 };
-                (part, None)
+                (part, Some(Progress { reached: Reached::FellBack, decoding: None }))
             });
             let hear = move |held, from, until, from_start, told| {
                 asked.borrow_mut().push(from_start);
@@ -1877,24 +1966,153 @@ mod tests {
             };
             (hold, hear, parts)
         };
+        let measured = Length { seconds: 3600.0, seekable: false, decoded: 100.0 };
         // Begun late (a voice message heard first, say): it ran 65 seconds, so reaching costs that at least.
         let (hold, hear, _) = model(asked.clone());
         let late = Instant::now() - Duration::from_secs(100);
-        let heard = listen(1000.0, 3600.0, 3600.0, late, FIRST_SPEED, sought(), true, hold, hear).await;
-        assert!(heard.given_up.is_some_and(|g| g.slower.is_none()) && !heard.unreachable, "{heard:?}");
+        let heard = listen(2000.0, 3600.0, 3600.0, late, FIRST_SPEED, measured, true, hold, hear).await;
+        assert!(heard.given_up.is_some_and(|g| g.slower.is_none()) && !heard.unreachable && !heard.busy, "{heard:?}");
         let Some(Seeking::FromStart(decoded)) = heard.seeking else { panic!("{heard:?}") };
-        assert!((decoded - 1042.5 / 65.0).abs() < 0.1, "{decoded}");
-        let kept = as_found(sought(), heard.seeking);
-        assert!(!kept.seekable, "{kept:?}");
-        // A call of its own: decoded from the start at once, given up as it is still reached after 165 seconds, so no
-        // call can hear it.
+        assert!(decoded < 100.0 && decoded > 20.0, "{decoded}");
+        let kept = as_found(measured, heard.seeking);
+        // A call of its own, planned with that: given up as it is still reached after 165 seconds, so no call can hear
+        // it.
         let (hold, hear, _) = model(asked.clone());
-        let heard = listen(1000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, kept, true, hold, hear).await;
-        assert!(heard.unreachable, "{heard:?}");
-        assert_eq!(*asked.borrow(), vec![false, true]);
+        let heard = listen(2000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, kept, true, hold, hear).await;
+        assert!(heard.unreachable && !heard.busy, "{heard:?}");
+        // (Decoded from its start at once, both times: no seek tried in one known not to be sought in.)
+        assert_eq!(*asked.borrow(), vec![true, true]);
         // Its least reaching cost only ever raised by a part given up as it was reached.
         let Some(Seeking::FromStart(slower)) = heard.seeking else { panic!("{heard:?}") };
         assert!(slower < decoded, "{slower} against {decoded}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_that_never_ends_plans_the_file_as_one_that_cannot_be_sought_in_once_and_the_next_call_judges() {
+        // Measured as one that can be sought in (decoded at 100 seconds of sound a second), but the worker says
+        // nothing of the part at 50:00 before the call's time runs out: a seek slow to end, or a worker too busy.
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        // (Decoded from the start at `speed` seconds of sound a second, then heard at real time; never, at none. What the
+        // worker `says`: nothing, or that it falls back, and what it timed.)
+        let model = |asked: std::rc::Rc<std::cell::RefCell<Vec<bool>>>, speed: Option<f64>, says: bool| {
+            let (hold, mut hear, parts) = told_by(Duration::ZERO, move |_, from: f64, until: f64| {
+                let decoding = speed.map_or(1000.0, |speed| until / speed);
+                let part = crate::transcribe::Part {
+                    heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                    took: Duration::from_secs_f64(decoding + (until - from)),
+                    decoding: Duration::from_secs_f64(decoding),
+                    reached: Reached::FellBack,
+                };
+                let said = Progress { reached: Reached::FellBack, decoding: speed.map(|_| decoding) };
+                (part, says.then_some(said))
+            });
+            let hear = move |held, from, until, from_start, told| {
+                asked.borrow_mut().push(from_start);
+                hear(held, from, until, from_start, told)
+            };
+            (hold, hear, parts)
+        };
+        let (hold, hear, _) = model(asked.clone(), None, false);
+        let heard = listen(3000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, sought(), true, hold, hear).await;
+        // No verdict on it: planned from now on as one that cannot be sought in, at the speed it was measured decoding.
+        assert!(heard.given_up.is_some() && !heard.unreachable && !heard.busy, "{heard:?}");
+        assert_eq!(heard.seeking, Some(Seeking::FromStart(100.0)));
+        let kept = as_found(sought(), heard.seeking);
+        assert_eq!(kept, Length { seekable: false, ..sought() });
+        // The next call decodes it from its start at once, and judges by what that costs: heard, at that speed ...
+        let (hold, hear, _) = model(asked.clone(), Some(100.0), true);
+        let heard = listen(3000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, kept, true, hold, hear).await;
+        assert!(heard.given_up.is_none() && heard.reached > 3000.0 + SHORTEST, "{heard:?}");
+        // ... or given up as it is still reached after a whole call: no call can hear it.
+        let (hold, hear, _) = model(asked.clone(), None, true);
+        let heard = listen(3000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, kept, true, hold, hear).await;
+        assert!(heard.unreachable, "{heard:?}");
+        // (The switch is once: only the part planned as one that could be sought in tried a seek.)
+        assert_eq!(*asked.borrow(), vec![false, true, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_too_slow_far_into_a_file_hears_a_shorter_first_part_or_says_the_server_is_busy() {
+        // Decoded from its start at 22 seconds of sound a second (135 seconds to 50:00, the worker timing it), then
+        // heard at `speed` times real time.
+        let at = 3000.0;
+        let measured = Length { seconds: 3600.0, seekable: false, decoded: 1.0 / 0.045 };
+        let calls = async |speed: f64| {
+            let mut last = 0.0;
+            let mut lengths: Vec<f64> = Vec::new();
+            for _ in 1..=20 {
+                let (hold, hear, _) = told_by(Duration::ZERO, move |_, from: f64, until: f64| {
+                    let decoding = until * 0.045;
+                    let part = crate::transcribe::Part {
+                        heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                        took: Duration::from_secs_f64(decoding + (until - from) / speed),
+                        decoding: Duration::from_secs_f64(decoding),
+                        reached: Reached::FellBack,
+                    };
+                    (part, Some(Progress { reached: Reached::FellBack, decoding: Some(decoding) }))
+                });
+                let asked = std::rc::Rc::new(std::cell::Cell::new(0.0));
+                let length = asked.clone();
+                let mut hear = hear;
+                let hear = move |held, from: f64, until: f64, from_start, told| {
+                    length.set(until - from);
+                    hear(held, from, until, from_start, told)
+                };
+                let first = first_speed_after(last);
+                let heard = listen(at, 3600.0, 3600.0, Instant::now(), first, measured, true, hold, hear).await;
+                assert!(!heard.unreachable, "{heard:?}");
+                // Never the same plan twice: each call's first part shorter than the last's, until heard or busy.
+                if let Some(&before) = lengths.last() {
+                    assert!(asked.get() < before - 0.01, "{} after {lengths:?}", asked.get());
+                }
+                lengths.push(asked.get());
+                let Some(given_up) = heard.given_up else {
+                    assert!(heard.reached > at && !heard.busy, "{heard:?}");
+                    return (lengths, false);
+                };
+                assert_eq!(heard.reached, at);
+                if heard.busy {
+                    return (lengths, true);
+                }
+                last = slowed(last, given_up.slower.expect("given up as it was heard"));
+            }
+            panic!("neither heard nor busy: {lengths:?}");
+        };
+        // At 0.6 times real time, 20 seconds cannot be heard after reaching it; a shorter first part is.
+        let (lengths, busy) = calls(0.6).await;
+        assert!(!busy && lengths.len() > 1 && *lengths.last().unwrap() < SHORTEST, "{lengths:?}");
+        assert!(lengths.iter().all(|length| *length >= SHORTEST_GUARANTEED), "{lengths:?}");
+        // At 0.2 times, not even the shortest part a call asks there: the server is too busy, it says, and no more.
+        let (lengths, busy) = calls(0.2).await;
+        assert!(busy, "{lengths:?}");
+        let said = next(&Stopped::Time, Some(measured), at, at, false, Verdict { busy, unreachable: false }, "");
+        assert!(said.contains("too busy right now to hear past 50:00") && !said.contains("heard up to"), "{said}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_verdict_counts_only_what_is_asked_of_the_stretch() {
+        // Decoded from its start at about 19 seconds of sound a second (156 seconds to 50:00), still reached when a
+        // call begun late gives up.
+        let measured = Length { seconds: 3600.0, seekable: false, decoded: 1.0 / 0.052 };
+        let model = || {
+            told_by(Duration::ZERO, |_, from: f64, until: f64| {
+                let part = crate::transcribe::Part {
+                    heard: Heard { words: talk(from, until), speech: until - from, from, to: until },
+                    took: Duration::from_secs(1000),
+                    ..crate::transcribe::Part::default()
+                };
+                (part, Some(Progress { reached: Reached::FellBack, decoding: None }))
+            })
+        };
+        let late = || Instant::now() - Duration::from_secs(100);
+        // Reaching the end of the shortest first part, then hearing it, takes longer than a call: none can hear there.
+        let (hold, hear, _) = model();
+        let heard = listen(3000.0, 3600.0, 3600.0, late(), FIRST_SPEED, measured, true, hold, hear).await;
+        assert!(heard.unreachable, "{heard:?}");
+        // But a stretch asked to end two seconds after: reaching and hearing those two seconds fits in a call.
+        let (hold, hear, _) = model();
+        let heard = listen(3000.0, 3002.0, 3002.0, late(), FIRST_SPEED, measured, true, hold, hear).await;
+        assert!(heard.given_up.is_some() && !heard.unreachable, "{heard:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1912,10 +2130,10 @@ mod tests {
             })
         };
         let measured = Length { seconds: 3600.0, seekable: true, decoded: 20.0 };
-        // Still decoding when given up, 165 seconds after it was asked: reaching the part costs at least that, so no
-        // call can hear it, and the file is kept as one that cannot be sought in.
+        // Still decoding when given up at 50:00, 165 seconds after it was asked: reaching the part costs at least that,
+        // so no call can hear it, and the file is kept as one that cannot be sought in.
         let (hold, hear, _) = fell_back(None, Reached::FellBack);
-        let heard = listen(1000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, measured, true, hold, hear).await;
+        let heard = listen(3000.0, 3600.0, 3600.0, Instant::now(), FIRST_SPEED, measured, true, hold, hear).await;
         assert!(heard.given_up.is_some_and(|g| g.slower.is_none()) && heard.unreachable, "{heard:?}");
         let Some(Seeking::FromStart(decoded)) = heard.seeking else { panic!("{heard:?}") };
         assert!(decoded < 20.0 && decoded > 1.0, "{decoded}");
@@ -2013,18 +2231,24 @@ mod tests {
             let (one, two) = (taken(), taken());
             let (sent, got) = std::sync::mpsc::channel();
             let both = Arc::new(std::sync::Barrier::new(2));
-            let waiters: Vec<_> = (0..2)
-                .map(|_| {
-                    let (ticket, sent, both) = (turns.ticket(), sent.clone(), both.clone());
-                    std::thread::spawn(move || {
-                        let turn = turns.wait(ticket, &AtomicBool::new(false)).unwrap();
-                        sent.send(()).unwrap();
-                        // (Held until both have one.)
-                        both.wait();
-                        drop(turn);
-                    })
+            let waiter = |ticket: u64| {
+                let (sent, both) = (sent.clone(), both.clone());
+                std::thread::spawn(move || {
+                    let turn = turns.wait(ticket, &AtomicBool::new(false)).unwrap();
+                    sent.send(()).unwrap();
+                    // (Held until both have one.)
+                    both.wait();
+                    drop(turn);
                 })
-                .collect();
+            };
+            // The later ticket waits first, so it is the first woken: not first in the queue, it sleeps again, and only
+            // the one that takes its turn before it can wake it.
+            let (early, later) = (turns.ticket(), turns.ticket());
+            let mut waiters = vec![waiter(later)];
+            while waiting() < 1 {
+                std::thread::yield_now();
+            }
+            waiters.push(waiter(early));
             while waiting() < 2 {
                 std::thread::yield_now();
             }
