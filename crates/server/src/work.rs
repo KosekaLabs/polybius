@@ -968,8 +968,8 @@ fn instructions(
          (Polybius reads it); leave nothing uncommitted that should not go in, stay on its main branch, and build on \
          what is there (never rewrite its history). {authored}You never push: when you finish, Polybius brings your \
          commits into the channels' repositories and tells each channel. To keep work beside the main branch, for \
-         the team to try or review before it is merged, make a local branch `design/<name>` from the main branch, \
-         commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
+         the team to try or review before it is merged, make a local branch `design/<name>` from the main branch \
+         (`<name>`: letters, digits, `-`, `_` or `.`, 48 at most), commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
          same name, never onto its main branch."
     );
     // It works unrestricted in its container; what it cannot run there, people run.
