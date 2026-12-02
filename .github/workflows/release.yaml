@@ -134,17 +134,27 @@ jobs:
           path: dist-release
           merge-multiple: true
 
-      # (The release names its commit, which an installation reads before it downloads anything.)
+      # (The release names its commit, which an installation reads before it downloads anything. Its notes are the
+      # section of CHANGELOG.md for its tag, the one whose heading begins with it, "## v1-alameda.0" or
+      # "## [v1-alameda.0] - 2026-12-01": a release without one is never published.)
       - name: Create the release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTES=$(awk '/^## /{i++}i==1{print; while(getline && !/^## /) print; exit}' CHANGELOG.md | tail -n +2)
+          NOTES=$(awk -v tag="$GITHUB_REF_NAME" '
+            /^## / { if (found) exit; name = $2; gsub(/\[|\]/, "", name); found = (name == tag); next }
+            found { print }
+          ' CHANGELOG.md)
+          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+            echo "::error::CHANGELOG.md has no section for $GITHUB_REF_NAME (a heading \"## $GITHUB_REF_NAME\" with its notes)."
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" dist-release/* --verify-tag --target "$GITHUB_SHA" \
-            --title "Polybius $GITHUB_REF_NAME" --notes "${NOTES:-Polybius $GITHUB_REF_NAME.}"
+            --title "Polybius $GITHUB_REF_NAME" --notes "$NOTES"
 
+  # (Only once the release is made: an image is never pushed for a release that failed.)
   image:
-    needs: archive
+    needs: [archive, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read

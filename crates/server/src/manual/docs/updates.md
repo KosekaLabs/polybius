@@ -6,10 +6,10 @@ How Polybius updates itself, from its releases or in developer mode from a git r
 
 Polybius updates from one of two places, as an admin chooses (Updates card, or `polybius update source`):
 
-- **Its releases** (the default for a new installation): the signed releases of the project's repository on GitHub, or of another repository an admin names (`polybius update source releases --repository URL`). It downloads the release built for its machine and checks its signature: nothing is built on the server.
+- **Its releases** (the default for a new installation whose build carries the project's release key; one that carries none begins in developer mode, on the project's own repository, as it could install no release): the signed releases of the project's repository on GitHub, or of another repository an admin names (`polybius update source releases --repository URL`). It downloads the release built for its machine and checks its signature: nothing is built on the server.
 - **Developer mode**, for those who develop Polybius: a git repository, a folder on the server or any address (`https://…`, `ssh://…`, `git@host:path`), whose branch or tag it builds on the server (`polybius update source local PATH|URL [BRANCH]`).
 
-An installation from before this choice whose source was a repository of its own (a folder on the server, say) stays in developer mode, as it was; one that followed the project's own repository installs its releases.
+An installation from before this choice whose source was a repository of its own (a folder on the server, say) stays in developer mode, as it was; one that followed the project's own repository installs its releases, when its build carries the release key (else it stays in developer mode).
 
 What it follows is chosen by those who may update (Updates card, or `polybius update follow NAME`):
 
@@ -18,6 +18,8 @@ What it follows is chosen by those who may update (Updates card, or `polybius up
 - in developer mode, **`dev`**, each new commit an update, or any other branch.
 
 Unless someone chooses, it follows the version the running build came from, else `v1`. When a newer version is out than the one followed, it says so, with a move to it that is never made on its own: a new version may need care.
+
+From releases, a build that is no release (a developer build) is never offered a release older than itself: one whose commit comes before the one running (or, when that cannot be told, one published before the build was made) is going back, not an update, and `polybius update apply` refuses it. To go back to it all the same, follow its tag (`polybius update follow v1-alameda.0`): a tag followed is installed as chosen.
 
 ## Checks
 
