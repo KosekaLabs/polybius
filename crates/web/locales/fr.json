@@ -453,7 +453,7 @@
 	"A port is a number from 1 to 65535.": "Un port est un nombre de 1 à 65535.",
 	"A pull request into {branch} opens next, for the channel to review.": "Une pull request vers {branch} s’ouvre ensuite, pour que le canal la relise.",
 	"A token for a private repository": "Un jeton pour un dépôt privé",
-	"A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is installed. A tag stays on one version.": "Une branche de version apporte des corrections et des fonctions, jamais de changement incompatible. dev est pour les personnes qui développent Polybius : chaque nouveau commit est installé. Un tag reste sur une seule version.",
+	"A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: it shows each new commit, installed when someone asks. A tag stays on one version.": "Une branche de version apporte des corrections et des fonctions, jamais de changement incompatible. dev est pour les personnes qui développent Polybius : chaque nouveau commit y est montré, et installé quand quelqu’un le demande. Un tag reste sur une seule version.",
 	"A version built by hand": "Une version compilée à la main",
 	"About you": "À votre sujet",
 	"About {name}": "Au sujet de {name}",
