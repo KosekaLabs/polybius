@@ -733,6 +733,11 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
             tracing::info!("{} of the agents' sessions were taken back after the restart", adopted.len());
         }
     }
+    // (Those sessions are told when the workspace's instructions changed as the server started: see `conduct::settle`.)
+    let told = conduct::tell_sessions(&install).await;
+    if told > 0 {
+        tracing::info!("{told} of the agents' sessions were told that the workspace's instructions changed");
+    }
     // (The keepers holding none of the sessions taken back end, with what they hold: no one would ever reach them.)
     for workspace in install.all() {
         let ended = work::sweep_keepers(&workspace).await;
