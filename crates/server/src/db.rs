@@ -966,7 +966,7 @@ Retired: agents no longer ask for this, so nothing was done.'
     ALTER TABLE memory_revisions ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE messages ADD COLUMN rewritten_at INTEGER;
     "),
-    // 57: each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
+    // 56: each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
     Step::Prepared(task_ids, TASK_IDS),
 ];
 
@@ -976,7 +976,7 @@ Retired: agents no longer ask for this, so nothing was done.'
 /// name it by its identifier from then on too. `task_numbers` stays, for the numbers past messages, logs and memories
 /// cite: the starts after it write in each list's log, once, which number each task's identifier replaces (its `logged`,
 /// see `tasks::cite_old_numbers`), and the agents' `task` tool, given an old number, says the task's identifier.
-const TASK_IDS: &str = "
+pub(crate) const TASK_IDS: &str = "
     CREATE TABLE tasks_next (
         id TEXT PRIMARY KEY NOT NULL,
         channel_id INTEGER NOT NULL,

@@ -298,38 +298,13 @@ pub async fn cite_old_numbers(state: &AppState) {
 }
 
 async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
-    // Each list's numbers not written yet, and the line each is said in, by the list's key.
-    let mut by_list: std::collections::BTreeMap<Id, Vec<(i64, String)>> = std::collections::BTreeMap::new();
-    {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT n.number, n.id, t.channel_id, t.title FROM task_numbers n JOIN tasks t ON t.id = n.id
-                 WHERE n.logged = 0 ORDER BY n.number",
-                (),
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            let (number, id, title): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(3)?);
-            let line = format!("- task {number} is now {}: {title}", link(&id));
-            by_list.entry(row.get(2)?).or_default().push((number, line));
-        }
-    }
-    for (key, cited) in by_list {
-        let list = if key == 0 {
-            List::Workspace
-        } else {
-            match crate::chat::channel_by_id(&state.db, key).await? {
-                Some(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => {
-                    List::Channel(Box::new(channel))
-                }
-                // Archived: written once it is live again.
-                Some(channel) if channel.kind == ChannelKind::Channel => continue,
-                // Gone (or no channel's): there is no log to write them in.
-                _ => {
-                    mark_cited(&state.db, &cited).await?;
-                    continue;
-                }
+    for (citing, cited) in uncited(&state.db).await? {
+        let list = match citing {
+            Citing::Log(list) => list,
+            Citing::Archived(_) => continue,
+            Citing::Gone => {
+                mark_cited(&state.db, &cited).await?;
+                continue;
             }
         };
         let lines = cited.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>();
@@ -345,6 +320,88 @@ async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
         }
     }
     Ok(())
+}
+
+/// What a start does with a list's old numbers not written yet (see `cite_old_numbers`).
+enum Citing {
+    /// Writes them in its log.
+    Log(List),
+    /// Waits for it to be live again: an archived channel's (named).
+    Archived(String),
+    /// Marks them written without a log: a channel that is gone, or no channel's.
+    Gone,
+}
+
+/// Each list's old numbers not written yet in its log, by the list's key, each with the line it is said in, and what a
+/// start does with them.
+async fn uncited(db: &Db) -> ApiResult<Vec<(Citing, Vec<(i64, String)>)>> {
+    let mut by_list: std::collections::BTreeMap<Id, Vec<(i64, String)>> = std::collections::BTreeMap::new();
+    {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT n.number, n.id, t.channel_id, t.title FROM task_numbers n JOIN tasks t ON t.id = n.id
+                 WHERE n.logged = 0 ORDER BY n.number",
+                (),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let (number, id, title): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(3)?);
+            let line = format!("- task {number} is now {}: {title}", link(&id));
+            by_list.entry(row.get(2)?).or_default().push((number, line));
+        }
+    }
+    let mut found = Vec::new();
+    for (key, cited) in by_list {
+        let citing = if key == 0 {
+            Citing::Log(List::Workspace)
+        } else {
+            match crate::chat::channel_by_id(db, key).await? {
+                Some(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => {
+                    Citing::Log(List::Channel(Box::new(channel)))
+                }
+                Some(channel) if channel.kind == ChannelKind::Channel => Citing::Archived(format!("#{}", channel.name)),
+                _ => Citing::Gone,
+            }
+        };
+        found.push((citing, cited));
+    }
+    Ok(found)
+}
+
+/// What the next start would do with the tasks' old numbers (see `cite_old_numbers`), changing nothing, for the
+/// migration's rehearsal: how many it would write in each list's log, and in all; how many wait for an archived
+/// channel; how many it would mark written without a log.
+pub async fn old_numbers_planned(db: &Db) -> ApiResult<String> {
+    let (mut written, mut waiting, mut gone, mut total) = (Vec::new(), Vec::new(), 0, 0);
+    for (citing, cited) in uncited(db).await? {
+        match citing {
+            Citing::Log(list) => {
+                total += cited.len();
+                let place = match list {
+                    List::Workspace => "the workspace's".to_owned(),
+                    List::Channel(_) => list.name(),
+                };
+                written.push(format!("{} in {place}", cited.len()));
+            }
+            Citing::Archived(name) => waiting.push(format!("{} of archived {name}", cited.len())),
+            Citing::Gone => gone += cited.len(),
+        }
+    }
+    let mut said = match total {
+        0 => "its start would write no task's old number in a list's log".to_owned(),
+        _ => format!(
+            "its start would write in its lists' logs which ID replaced each task's old number: {} ({total} in all)",
+            written.join(", ")
+        ),
+    };
+    if !waiting.is_empty() {
+        said.push_str(&format!("; {} wait for their channel to be live again", waiting.join(", ")));
+    }
+    if gone > 0 {
+        said.push_str(&format!("; {gone} of channels gone are marked written, with no log to write them in"));
+    }
+    Ok(said)
 }
 
 /// Marks the old numbers `cited` (`cite_old_numbers`) written in their list's log.
@@ -1395,7 +1452,8 @@ mod tests {
         assert_eq!(tasks(json!({ "task": id })).await.unwrap()["task"]["text"], "In the header.");
         let design =
             add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
-        assert!(tasks(json!({ "task": design.id })).await.unwrap_err().contains("cannot see"));
+        // (As one there is not: nothing says it exists.)
+        assert_eq!(tasks(json!({ "task": design.id })).await.unwrap_err(), format!("There is no task {}.", design.id));
         assert!(task(json!({ "action": "fly", "task": id })).await.unwrap_err().contains("There is no action fly"));
         // A task is never named by a number: not even its rank. Its ID, though, is taken in any case, or as its link.
         assert!(tasks(json!({ "task": 1 })).await.unwrap_err().contains("never its rank"));
@@ -1465,7 +1523,9 @@ mod tests {
         for given in [json!(31), json!("31"), json!("#31")] {
             let starting = json!({ "action": "start", "task": given });
             let refused = call(&state, &for_bo, &calls, "task", &starting).await.unwrap_err();
-            assert!(refused.contains(&format!("Task 31 is now [{0}](/?t={0})", search.id)), "{refused}");
+            // Cited whole (its rank, list and title), and plainly not a rank: an agent told "take task 2" sees it is not.
+            let cited = format!("Task 31 is now [{0}](/?t={0}), rank 1 in #team: The search.", search.id);
+            assert!(refused.starts_with(&cited) && refused.contains("a number is never a rank"), "{refused}");
         }
         // Bo does not see #design: its old number says nothing of it.
         let refused = call(&state, &for_bo, &calls, "tasks", &json!({ "task": 40 })).await.unwrap_err();

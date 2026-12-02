@@ -181,8 +181,9 @@ async fn migrated(
 /// is brought up to date (`handle_history::reconcile`), then in each workspace what it would do to its instructions
 /// for agents is said (`conduct::planned`, changing nothing; if they were copied, `instructions`), its messages'
 /// mentions and their histories are kept by id (`mentions::convert_in`, `message_edits::convert_in`), and the slugs it
-/// would move are said (`slugs::planned`, changing nothing). A line for each that would change something, saying how
-/// much, and one for each workspace's instructions; an error if a step fails, or a message's history cannot be read
+/// would move are said (`slugs::planned`, changing nothing), and how many of the tasks' old numbers it would write in
+/// its lists' logs (`tasks::old_numbers_planned`). A line for each that would change something, saying how much, and
+/// one for each workspace's instructions and old numbers; an error if a step fails, or a message's history cannot be read
 /// back after them.
 async fn started(
     databases: &[Copied],
@@ -261,6 +262,9 @@ async fn started(
         if !moves.is_empty() {
             said.push(format!("{name}: its start would move these channels' slugs: {}", moves.join(", ")));
         }
+        // What its start would write of the tasks' old numbers in its lists' logs (see `tasks::cite_old_numbers`).
+        let cited = crate::tasks::old_numbers_planned(db).await;
+        said.push(format!("{name}: {}", cited.map_err(|e| format!("{name}: the tasks' old numbers ({e:?})"))?));
     }
     Ok(said)
 }
@@ -425,8 +429,9 @@ mod tests {
         new_folder(&copies).unwrap();
         assert_eq!(copy_installation(&data, &copies).await.unwrap(), 2);
         let said = check(&copies, &[]).await.unwrap();
-        assert_eq!(said.len(), 5, "{said:?}");
+        assert_eq!(said.len(), 6, "{said:?}");
         assert!(said[0].starts_with("the accounts: at version"), "{said:?}");
+        assert_eq!(said[5], "the workspace ada: its start would write no task's old number in a list's log");
         // (Its conduct never moved, and no file: a start would write it, the default followed and no own part.)
         assert_eq!(
             said[2],
@@ -458,7 +463,7 @@ mod tests {
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
         let said = check(&copies, &[]).await.unwrap();
-        assert_eq!(said.len(), 6, "{said:?}");
+        assert_eq!(said.len(), 7, "{said:?}");
         assert_eq!(said[3], "the workspace ada: its start would keep 0 messages' mentions by id");
         assert_eq!(said[5], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
         let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
@@ -507,7 +512,8 @@ mod tests {
             [
                 "the workspace ada: its start would keep 1 messages' mentions by id",
                 "the workspace ada: its start would keep 2 of 2 messages' histories with mentions by id: 1 would end with \
-                 a version of Polybius's, 1 would be cut short"
+                 a version of Polybius's, 1 would be cut short",
+                "the workspace ada: its start would write no task's old number in a list's log",
             ],
             "{said:?}"
         );
@@ -526,6 +532,54 @@ mod tests {
         drop(rows);
         drop(conn);
         drop(db);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The rehearsal says how many of the tasks' old numbers a workspace's first start would write in each list's log
+    /// (the migration that names the tasks by an identifier keeps them), how many wait for an archived channel, and how
+    /// many have no log to go in; and writes none.
+    #[tokio::test]
+    async fn the_tasks_old_numbers_a_start_would_write_are_said() {
+        let data = folder("old-numbers");
+        let workspace = data.join("workspaces/ada");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let live = workspace.join("workspace.db");
+        // (As it was before the migration that names the tasks by an identifier.)
+        let before = MIGRATIONS.iter().position(|step| step.sql() == crate::db::TASK_IDS).unwrap() + 1;
+        let db = Db::open_before(&live.to_string_lossy(), before).await.unwrap();
+        db.conn()
+            .await
+            .execute_batch(
+                "INSERT INTO channels (id, kind, name, display_name, created_by, created_at, archived_at) VALUES
+                     (50, 'channel', 'team', 'Team', 1, 0, NULL), (51, 'channel', 'design', 'Design', 1, 0, 5);
+                 INSERT INTO tasks (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at) VALUES
+                     (1, 0, 1, 'Lunch', 1, 1, 10, 10), (2, 50, 1, 'Search', 1, 1, 20, 20), (3, 50, 2, 'Fonts', 1, 1, 30, 30),
+                     (4, 51, 1, 'Colours', 1, 1, 40, 40), (5, 99, 1, 'Lost', 1, 1, 50, 50);",
+            )
+            .await
+            .unwrap();
+        drop(db);
+        let copies = data.join(format!("{PREFIX}test"));
+        new_folder(&copies).unwrap();
+        copy_installation(&data, &copies).await.unwrap();
+        let said = check(&copies, &[]).await.unwrap();
+        assert_eq!(
+            said.last().map(String::as_str),
+            Some(
+                "the workspace ada: its start would write in its lists' logs which ID replaced each task's old number: 1 \
+                 in the workspace's, 2 in #team (3 in all); 1 of archived #design wait for their channel to be live \
+                 again; 1 of channels gone are marked written, with no log to write them in"
+            ),
+            "{said:?}"
+        );
+        // Nothing was written: the copy's numbers wait for its start still.
+        let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
+        let conn = copy.conn().await;
+        let mut rows = conn.query("SELECT COUNT(*) FROM task_numbers WHERE logged = 0", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 5);
+        drop(rows);
+        drop(conn);
+        drop(copy);
         let _ = std::fs::remove_dir_all(&data);
     }
 
