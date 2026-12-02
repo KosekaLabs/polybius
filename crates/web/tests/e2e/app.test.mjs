@@ -1724,6 +1724,11 @@ async function steps(page) {
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 	})
 
+	// (The conversation shows: its message box, in the view in front, not the Tasks.)
+	const conversationShown = `(() => { const editor = document.querySelector(".pbx-editor"); return !!editor && !editor.closest(".view-layer.away, [inert]") && !document.querySelector(".tasks-page")?.closest(".view-layer:not(.away)") })()`
+	// (A notice saying `words`, among those shown, and its close button.)
+	const toastSaying = (words) => `[...document.querySelectorAll(".toast")].find((t) => t.textContent.includes(${JSON.stringify(words)}))`
+
 	// A task's link (`/?t=<id>`), in a message: the workspace's Tasks open on the task, lit up a moment; one done since
 	// shows among what was done, unfolded. Each row shows its task's ID, discreetly.
 	await test(page, "a link to a task opens the Tasks on it, lit up, even once it is done", async () => {
@@ -1751,7 +1756,7 @@ async function steps(page) {
 			assert.equal(shownId, task.id, "the row does not show its task's ID")
 			await mark("aside button, nav button, aside li, nav li", channel, "back")
 			await page.click('[data-e2e="back"]')
-			await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+			await page.until(conversationShown, "the conversation again")
 		}
 	})
 
@@ -1775,11 +1780,47 @@ async function steps(page) {
 		assert.equal(await page.eval(`new URLSearchParams(location.search).has("t")`), false, "the task's link stays in the address")
 		// (Twelve letters, as an ID may be, of no task.)
 		await opened("zzzzzzzzzzzz")
-		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation, the page opened at a link to no task", LOAD_MS)
-		const told = `document.querySelector(".toast")?.textContent.includes("That task is gone")`
-		await page.until(told, "the person told the task is gone")
-		await page.click(".toast-close")
-		await page.until(`!document.querySelector(".toast")`, "the notice closed")
+		const told = toastSaying("That task is gone")
+		await page.until(`!!${told}`, "the person told the task is gone", LOAD_MS)
+		await page.until(conversationShown, "the conversation, the page opened at a link to no task")
+		await page.eval(`${told}.querySelector(".toast-close").click()`)
+		await page.until(`!${told}`, "the notice closed")
+	})
+
+	// A link to a task done long ago, before the latest a list shows as done (50): the Tasks unfold what was done with
+	// it among them, in its place by when it was done, lit up.
+	await test(page, "a link to a task done before the latest shown opens the Tasks on it, among them", async () => {
+		const {said: closed} = await api(page, "GET", `/api/tasks?channel=${channelId}&closed=true`)
+		const links = closed.find((t) => t.title === "Check the links")
+		assert.ok(links, "the task done in the steps before is not there")
+		// (Fifty-one done after it, made and closed here: it is no longer among the latest fifty.)
+		const made = await page.eval(`(async () => {
+			const send = (method, path, body) => fetch(path, {method, headers: {"content-type": "application/json", "x-polybius": "1"}, body: JSON.stringify(body)}).then((r) => r.ok ? r.json() : Promise.reject(new Error(method + " " + path + ": " + r.status)))
+			for (let i = 1; i <= 51; i++) {
+				const task = await send("POST", "/api/tasks", {channel_id: ${channelId}, title: "Done later " + i})
+				await send("PATCH", "/api/tasks/" + task.id, {close: "done"})
+			}
+			return true
+		})()`)
+		assert.equal(made, true, "the tasks done after it were not made")
+		const {said: latest} = await api(page, "GET", `/api/tasks?channel=${channelId}&closed=true`)
+		assert.ok(latest.length === 50 && !latest.some((t) => t.id === links.id), "the task is still among the latest done")
+		const body = `Done long ago: [the old links](/?t=${links.id}).`
+		const posted = await api(page, "POST", `/api/channels/${channelId}/messages`, {body, thread_root: null})
+		assert.ok(posted.status < 300, `the message with the link was not posted (${posted.status})`)
+		const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === "the old links")`
+		await page.until(`!!${link}`, "the link to the task done long ago, shown as a link")
+		await page.eval(`${link}.scrollIntoView({block: "center"})`)
+		await page.eval(`${link}.click()`)
+		const card = `[...document.querySelectorAll(".tasks-page .tasks-pane")].find((p) => p.querySelector(".tasks-heading")?.textContent.trim() === ${JSON.stringify(channel)})`
+		const row = `${card}?.querySelector('.tasks-closed .tasks-list [data-task="${links.id}"]')`
+		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the task done long ago, lit up among what was done")
+		const rows = await page.eval(`[...${card}.querySelectorAll(".tasks-closed .tasks-list [data-task]")].map((r) => r.dataset.task)`)
+		assert.equal(rows.length, 51, "what was done does not show the latest fifty and the task linked to")
+		assert.equal(rows.at(-1), links.id, "the task done long ago is not last, in its place by when it was done")
+		await mark("aside button, nav button, aside li, nav li", channel, "back")
+		await page.click('[data-e2e="back"]')
+		await page.until(conversationShown, "the conversation again")
 	})
 
 	await test(page, "a document's page stays inside its miniature", async () => {
