@@ -24,7 +24,7 @@ use crate::{
 
 /// The setting that holds the port once one was chosen: one for each way Polybius is reached, so a port chosen for
 /// Tailscale is never one Polybius tries to listen on itself.
-fn port_setting() -> &'static str {
+pub(crate) fn port_setting() -> &'static str {
     if through_tailscale() { "tailscale_port" } else { "port" }
 }
 

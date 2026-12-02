@@ -181,7 +181,7 @@ impl AppState {
 }
 
 /// The origin (`scheme://host[:port]`) of a URL.
-fn origin_of(url: &str) -> String {
+pub(crate) fn origin_of(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
