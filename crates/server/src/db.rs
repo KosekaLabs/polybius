@@ -886,7 +886,10 @@ Retired: agents no longer ask for this, so nothing was done.'
     // it, and how far a step that goes in parts has gone. In every workspace, the batches whose links its messages
     // follow, by the workspace they came from (`slug_links_done`): the newest message they stop at, how far they went,
     // how many messages followed each move (a comma between), and whether they are done, so that no part is ever taken
-    // twice and what it did is never lost. The edits Polybius makes as a message's or a memory's links follow, told
+    // twice and what it did is never lost; the same for each workspace renamed (`workspace_links_done`, by its move in
+    // the accounts' `workspace_moves`, see `workspace_moves`): the newest message and memory it stops at, how far its
+    // messages and its memories went, how many followed, and its stage (0 the messages, 1 the memories, 2 done). The
+    // edits Polybius makes as a message's or a memory's links follow, told
     // apart in their histories (`by_polybius`: a memory's text as it is now, and each earlier one), as Polybius's, and
     // a message's last one apart from its author's (`rewritten_at`), so that it is not read as edited since.
     "
@@ -923,6 +926,16 @@ Retired: agents no longer ask for this, so nothing was done.'
         messages TEXT NOT NULL DEFAULT '',
         done INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (origin, batch)
+    );
+    CREATE TABLE workspace_links_done (
+        move_id INTEGER PRIMARY KEY,
+        upto INTEGER NOT NULL DEFAULT 0,
+        cursor INTEGER NOT NULL DEFAULT 0,
+        memories_upto INTEGER NOT NULL DEFAULT 0,
+        memories_cursor INTEGER NOT NULL DEFAULT 0,
+        messages INTEGER NOT NULL DEFAULT 0,
+        memories INTEGER NOT NULL DEFAULT 0,
+        stage INTEGER NOT NULL DEFAULT 0
     );
     ALTER TABLE message_edits ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE memories ADD COLUMN by_polybius INTEGER NOT NULL DEFAULT 0;
