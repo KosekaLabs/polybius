@@ -760,7 +760,7 @@ fn clean_name(raw: &str) -> ApiResult<String> {
 
 /// An agent's handle, as given: 2 to 32 lowercase letters, digits, dots, hyphens and underscores, not starting with a
 /// dot, and free: no one on the server, and no agent of any workspace, has it (one given up is free at once), nor is it
-/// the configured agent's (but to the first agent, `except`).
+/// the configured agent's (but to the first agent, `except`) or Polybius's own.
 async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResult<String> {
     let handle = raw.trim().trim_start_matches('@').to_lowercase();
     let valid = handle.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
@@ -775,6 +775,8 @@ async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResu
         None => false,
     };
     let configured = !first && (handle == USERNAME || configured().is_some_and(|a| a.username == handle));
+    // (Polybius's own is no one else's, see `auth::OWN_HANDLE`.)
+    let configured = configured || handle == crate::auth::OWN_HANDLE;
     let taken = crate::accounts::username_taken(&state.accounts, &handle, except).await?
         || user_where(&state.db, "username = ?1", handle.as_str()).await?.is_some_and(|u| Some(u.id) != except);
     if configured || taken {
@@ -1784,6 +1786,7 @@ mod tests {
             body: format!("Look at this {} and tell me.", mark(1)),
             created_at: 0,
             edited_at: None,
+            rewritten_at: None,
             edits: 0,
             reply_count: 0,
             attachments: vec![
@@ -1934,6 +1937,7 @@ mod tests {
             body: "Hello".into(),
             created_at: 1_000,
             edited_at,
+            rewritten_at: None,
             edits: 0,
             reply_count: 0,
             attachments: Vec::new(),
@@ -1993,10 +1997,10 @@ mod tests {
             username: handle.into(),
             harness: None,
         };
-        // Only a head makes one, only when an agent can answer, with a free handle.
+        // Only a head makes one, only when an agent can answer, with a free handle (never Polybius's own).
         assert!(matches!(make(&state, bo, &form("Aria", "aria"), backend()).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(make(&state, ada, &form("Aria", "aria"), None).await, Err(ApiError::BadRequest(_))));
-        for taken in ["claude", "bo", "Ada"] {
+        for taken in ["claude", "bo", "Ada", "polybius"] {
             assert!(matches!(make(&state, ada, &form("X", taken), backend()).await, Err(ApiError::Conflict(_))), "{taken}");
         }
         assert!(matches!(make(&state, ada, &form("X", "a"), backend()).await, Err(ApiError::BadRequest(_))));

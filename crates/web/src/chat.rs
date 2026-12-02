@@ -452,7 +452,8 @@ fn message_view(
     let channel_id = initial.channel_id;
     let current = create_selector(move || find_message(store, id, in_thread));
     // (A notice of Polybius's says it in the language shown.)
-    let text = create_selector(move || current.with(|m| m.as_ref().map(|m| (crate::i18n::body_of(m), m.edited_at.is_some()))));
+    let text =
+        create_selector(move || current.with(|m| m.as_ref().map(|m| (crate::i18n::body_of(m), m.last_edit().is_some()))));
     // When it was last edited and how many times, said by its "(edited)", which opens its versions.
     let edited_tip =
         create_selector(move || current.with(|m| m.as_ref().map(crate::message_history::edited_tip).unwrap_or_default()));
