@@ -655,7 +655,7 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
         instructions::recover(&workspace.layout);
     }
     // (Each workspace's instructions that follow Polybius's default rules get this version's: see `conduct`.)
-    conduct::settle(&install).await.context("Could not settle the workspaces' instructions for agents.")?;
+    conduct::settle(&install).await;
     // (Each model provider is one agent's own: those of before are given to the agents that named them, once, and those
     // of agents removed go.)
     let providers::Settled { given, removed, failed } = providers::settle(&install).await;
