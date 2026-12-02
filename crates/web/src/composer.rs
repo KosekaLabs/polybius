@@ -520,11 +520,19 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
     spawn_local(async move {
         let result = upload_retrying(store, key, &upload, &blob).await;
         crate::activity::end_attaching(key);
+        // Refused because the session ended: the file stays in its message box and its bytes on this device, and it
+        // goes once the person signs in again (at once, if they did meanwhile). A voice message included: a recording
+        // is never lost to the session's end.
+        if let Some(Err(e)) = &result
+            && e.status == 401
+        {
+            after_sign_in(store, key, upload, blob, e.ends_session());
+            return;
+        }
         // A voice message the server refused stays: in its message box, and its bytes on this device, so that it is
         // tried again when Polybius opens next. A recording is never lost to an upload that failed.
         if upload.voice_ms.is_some()
             && let Some(Err(e)) = &result
-            && e.status != 401
         {
             store.notice.set(Some(trf(
                 "The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.",
@@ -558,6 +566,52 @@ pub fn upload_into(store: Store, key: DraftKey, upload: Upload, blob: web_sys::B
             None => {}
         }
     });
+}
+
+/// An upload the session's end refused, waiting for the person to sign in again on this page: its place, its file
+/// and bytes, and whose it is.
+struct AfterSignIn {
+    key: DraftKey,
+    upload: Upload,
+    blob: web_sys::Blob,
+    me: Option<Id>,
+}
+
+thread_local! {
+    /// The uploads the session's end refused, to go once the person signs in again (`signed_in_again`).
+    static AFTER_SIGN_IN: RefCell<Vec<AfterSignIn>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Holds an upload the session's end refused until the person signs in again (`ended`: the session it was sent under
+/// is the current one), or sends it again at once if they signed in again meanwhile.
+fn after_sign_in(store: Store, key: DraftKey, upload: Upload, blob: web_sys::Blob, ended: bool) {
+    if !ended {
+        upload_into(store, key, upload, blob, false);
+        return;
+    }
+    let me = store.me.with_untracked(|me| me.as_ref().map(|me| me.id));
+    AFTER_SIGN_IN.with(|waiting| waiting.borrow_mut().push(AfterSignIn { key, upload, blob, me }));
+}
+
+/// Someone signed in again on this page: the uploads the session's end refused go again, those still wanted (their
+/// file still in its message box, or in a message on its way), if it is the same person. Another's stay on this
+/// device, with their drafts, for when they sign in again.
+pub fn signed_in_again(store: Store) {
+    let waiting = AFTER_SIGN_IN.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
+    let me = store.me.with_untracked(|me| me.as_ref().map(|me| me.id));
+    for AfterSignIn { key, upload, blob, me: whose } in waiting {
+        if whose != me {
+            continue;
+        }
+        if wanted(store, key, &upload.key) {
+            upload_into(store, key, upload, blob, false);
+        } else {
+            crate::keep::forget_upload(&upload.key);
+            if let Some(url) = PREVIEWS.with(|p| p.borrow_mut().remove(&upload.key)) {
+                let _ = web_sys::Url::revoke_object_url(&url);
+            }
+        }
+    }
 }
 
 /// How long a voice message in a message box waits for its transcript at most (the server makes it as it is uploaded:
@@ -1109,13 +1163,13 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         {
                             restore(store, key, written);
                             add_file(store, key, voice);
-                            if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
+                            if e.ends_session() { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                         }
                     }
                     Err(e) => {
                         restore(store, key, written);
                         keep_clip(store, key, blob, ms, Some(pieces.live_key()));
-                        if e.status == 401 { store.fail(e) } else { store.notice.set(Some(waits.into())) }
+                        if e.ends_session() { store.fail(e) } else { store.notice.set(Some(waits.into())) }
                     }
                 }
                 crate::sending::end(store, &leaving);
