@@ -769,7 +769,7 @@ impl Terminals {
                 // restart of the server, replayed again, then said ended).
                 match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
                     Ok(kept) if !kept.iter().any(|s| s.id == id) => self.remove(id, false),
-                    Err(e) if e.status == 401 || e.status == 403 || e.status == 404 => {
+                    Err(e) if e.ends_session() || e.status == 403 || e.status == 404 => {
                         self.ended(id);
                         self.store.fail(e);
                     }

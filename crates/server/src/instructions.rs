@@ -16,7 +16,8 @@
 //! A workspace's file may follow Polybius's default rules (see `conduct`): the default part first, kept by Polybius,
 //! then the workspace's own. Everything here changes only the own part: a proposal holding the default part has it
 //! taken off (`conduct::own_of`), its card shows the change to the own part, and the file is written with the default
-//! part as it is.
+//! part as it is. What a proposal changed in the default part is not taken, and the agent is told so (see
+//! `default_edits_told`), so its edits there never disappear unsaid.
 
 use std::{fmt::Write as _, io::Write as _, path::Path};
 
@@ -114,7 +115,8 @@ pub async fn put(
         }
     };
     tracing::info!("{} wrote the workspace's {INSTRUCTIONS} from its settings", me.username);
-    let reached = crate::work::tell_every_session(&changed(&me.display_name, applied == Applied::Made)).await;
+    let reached =
+        crate::work::tell_workspace_sessions(state.workspace.id, &changed(&me.display_name, applied == Applied::Made)).await;
     tracing::info!("{reached} session(s) of the agent told that {INSTRUCTIONS} changed");
     let layout = state.layout.clone();
     let now = tokio::task::spawn_blocking(move || current(&layout)).await.map_err(|_| ApiError::Internal)?;
@@ -486,22 +488,7 @@ pub fn diff(old: &str, new: &str) -> Diff {
 pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>, asker: &User, agent: &User) {
     let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
     if let Some(content) = taken(state, &place, crate::work::take_proposal(state, MAX_PROPOSAL).await, INSTRUCTIONS).await {
-        let now = match current(&state.layout) {
-            Ok(now) => now,
-            Err(e) => {
-                tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
-                return;
-            }
-        };
-        let (default, base) = parts_of(now.as_deref());
-        let content = crate::conduct::own_of(&content, default);
-        if base != Some(content) {
-            let diff = diff(base.unwrap_or_default(), content);
-            match crate::approvals::propose(state, &place, &diff, base, content).await {
-                Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
-                Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
-            }
-        }
+        offer_workspaces(state, &place, &content).await;
     }
     for name in crate::work::channel_proposals(&state.layout) {
         let file = format!("{name}/{INSTRUCTIONS}");
@@ -535,6 +522,59 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
             Err(e) => tracing::error!("The agent's proposal for #{}'s {INSTRUCTIONS} could not be posted: {e}", target.name),
         }
     }
+}
+
+/// The agent's proposal for the workspace's `AGENTS.md` (`content`, made in `place`), taken: its own part (see
+/// `conduct::own_of`) goes on a card to every head, if it differs from the file's. When it changed the default part too,
+/// which is Polybius's and never taken, the agent is told so (see `default_edits_told`), whether anything was put to the
+/// heads or not: else its edits there would only disappear.
+async fn offer_workspaces(state: &AppState, place: &crate::approvals::Place, content: &str) {
+    let now = match current(&state.layout) {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
+            return;
+        }
+    };
+    let (default, base) = parts_of(now.as_deref());
+    let own = crate::conduct::own_of(content, default);
+    let put = base != Some(own);
+    if put {
+        let diff = diff(base.unwrap_or_default(), own);
+        match crate::approvals::propose(state, place, &diff, base, own).await {
+            Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
+            Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
+        }
+    }
+    if let Some(told) = default_edits_told(content, default, put) {
+        let at = (place.channel.id, place.thread_root);
+        crate::work::note_for(state, at, place.agent.id, place.asker.id, &told).await;
+    }
+}
+
+/// What the agent is told of its proposal `proposed` for the workspace's `AGENTS.md`, whose default part is `default`
+/// (none: it follows no default), when the proposal changed that part, which Polybius keeps and never takes from a
+/// proposal; `put`: whether its own part went to the heads all the same. None when it left the default part as it is.
+pub fn default_edits_told(proposed: &str, default: Option<&str>, put: bool) -> Option<String> {
+    if !crate::conduct::edits_default(proposed, default) {
+        return None;
+    }
+    let shown = Path::new(crate::work::view::WORKSPACE).join(INSTRUCTIONS);
+    let own = "Only the workspace's own part, below the line, is yours to propose: a rule of the default the workspace \
+               wants otherwise is changed by a rule of its own that says so.";
+    Some(if put {
+        format!(
+            "Your proposal for the workspace's {INSTRUCTIONS} changed Polybius's default rules too (above the line in {}): \
+             edits to them are not taken, so only your changes to the workspace's own part were put to the heads. {own}",
+            shown.display()
+        )
+    } else {
+        format!(
+            "Your proposal for the workspace's {INSTRUCTIONS} changed only Polybius's default rules (above the line in \
+             {}): edits to them are not taken, so nothing was put to the heads. {own}",
+            shown.display()
+        )
+    })
 }
 
 /// A proposal taken (`taken`, from the agent's file `file`), as text: none if there was none, or it could not be read
@@ -752,6 +792,53 @@ mod tests {
         assert_eq!(apply(&layout, None, "Ours.\n", None, 8_000), Ok(Applied::Written));
         assert_eq!(read().as_deref(), Some(compose("Ours.\n").as_str()));
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn edits_to_the_default_part_are_not_taken_and_the_agent_is_told() {
+        use crate::conduct::{DEFAULT, MARK, compose};
+        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
+        let (state, data, users) = crate::agent_tools::tests::workspace("instructions-default-edits").await;
+        let (ada, agent) = (users[0].clone(), users[3].clone());
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let place = crate::approvals::Place { channel: general, thread_root: None, asker: ada, agent: agent.clone() };
+        std::fs::write(state.layout.instructions(), compose("# Ours\n")).unwrap();
+        let cards = || async {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query("SELECT COUNT(*) FROM agent_requests", ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        let told = || async {
+            let logged = crate::told::logged(&state, agent.id, None, None, 10).await;
+            logged.into_iter().map(|notice| notice.words).collect::<Vec<_>>()
+        };
+        let edited = DEFAULT.replacen("Short sentences", "Long sentences", 1);
+        assert_ne!(edited, DEFAULT);
+        // The default part alone edited: nothing is put to the heads, and the agent is told why.
+        offer_workspaces(&state, &place, &format!("{edited}\n{MARK}\n\n# Ours\n")).await;
+        assert_eq!(cards().await, 0);
+        let said = told().await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("changed only Polybius's default rules") && said[0].contains("nothing was put to the heads"));
+        assert!(said[0].contains("edits to them are not taken"), "{}", said[0]);
+        // The own part changed too: that goes to the heads, and the agent is told the rest was not taken.
+        offer_workspaces(&state, &place, &format!("{edited}\n{MARK}\n\n# Ours\n\nBe brief.\n")).await;
+        assert_eq!(cards().await, 1);
+        let said = told().await;
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].contains("changed Polybius's default rules too") && said[1].contains("were put to the heads"));
+        // The default part as it is (or none at all): a card if the own part changed, and nothing said.
+        let before = cards().await;
+        offer_workspaces(&state, &place, &compose("# Ours\n\nBe kind.\n")).await;
+        offer_workspaces(&state, &place, "# Ours\n\nBe calm.\n").await;
+        assert!(cards().await > before);
+        assert_eq!(told().await.len(), 2);
+        // A file that follows no default: a line in it is its own business, never an edit of a default part.
+        assert_eq!(default_edits_told(&format!("{edited}\n{MARK}\n"), None, true), None);
+        assert!(default_edits_told(&format!("{edited}\n{MARK}\n"), Some(DEFAULT), false).is_some());
+        assert_eq!(default_edits_told(&format!("{}\n\n{MARK}\n# Ours\n", DEFAULT.trim()), Some(DEFAULT), true), None);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

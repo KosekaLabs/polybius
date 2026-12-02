@@ -121,11 +121,29 @@ impl InstallLink {
 pub struct Installation {
     pub accounts: Db,
     served: RwLock<Vec<Served>>,
+    /// The session cookie's name, after the address people open (see `auth::session_cookie_for`): the installation's
+    /// own, so that one moved to another port (a test's, say) renames no other.
+    session_cookie: RwLock<String>,
+    /// What follows the workspaces' moves (see `workspace_moves`).
+    pub moves: crate::workspace_moves::Moves,
 }
 
 impl Installation {
-    pub fn new(accounts: Db) -> Arc<Self> {
-        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()) })
+    /// The installation of `accounts`, people opening it at `url`.
+    pub fn new(accounts: Db, url: &str) -> Arc<Self> {
+        let session_cookie = RwLock::new(crate::auth::session_cookie_for(url));
+        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()), session_cookie, moves: Default::default() })
+    }
+
+    /// The session cookie's name now.
+    pub fn session_cookie(&self) -> String {
+        self.session_cookie.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Names the session cookie after the address people open now (`url`: its port moved). Whoever was signed in under
+    /// the old name signs in again, unless both addresses give it the same.
+    pub fn name_session_cookie(&self, url: &str) {
+        *self.session_cookie.write().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::auth::session_cookie_for(url);
     }
 
     /// Serves a workspace (its router made from the API), or serves it anew.
@@ -254,7 +272,7 @@ async fn named(install: &Installation, mut request: Request) -> Response {
 /// cookie carries), else to the installation's first.
 async fn default(install: &Installation, request: Request) -> Response {
     let mut chosen = None;
-    if let Some(hash) = crate::auth::session_hash(request.headers())
+    if let Some(hash) = crate::auth::session_hash(install, request.headers())
         && let Ok(Some(user)) = accounts::session_user(&install.accounts, &hash).await
         && let Ok(memberships) = accounts::memberships(&install.accounts, user).await
     {
@@ -312,14 +330,39 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
     crate::open_in(install, layout, db, row).await
 }
 
+/// What a workspace's data is brought to once, before anything of any workspace starts (see `start_all`): its messages
+/// kept with their mentions by id, then their histories (which wait for the messages, see `message_edits::convert`).
+/// Each only if no start did it already.
+pub async fn convert(state: &AppState) {
+    crate::mentions::convert(state).await;
+    crate::message_edits::convert(state).await;
+}
+
+/// As the server starts: every workspace's data converted first (`convert`), then each workspace's own started
+/// (`start`). A workspace's start brings its channels' slugs in line with their names in a round that rewrites the
+/// links in every workspace's messages, so none starts before every workspace's messages and histories are as this
+/// version keeps them.
+pub async fn start_all(install: &Installation) {
+    let all = install.all();
+    for state in &all {
+        convert(state).await;
+    }
+    for state in &all {
+        start(state).await;
+    }
+}
+
 /// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
 /// their names, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
-/// wait on, through restarts.)
+/// wait on, through restarts.) Its data is converted already (see `start_all`, and `create` for a new one).
 pub async fn start(state: &AppState) {
-    crate::mentions::convert(state).await;
+    #[cfg(test)]
+    tests::starting(state).await;
     crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
-    // (Before any agent's session starts, so that each has the channels under the slugs their names make.)
+    // (Before any session starts anew, so that it has the channels' copies and data folders under their repositories'
+    // names as they follow the slugs. A session its keeper held through the restart keeps its container, and them under
+    // the names they had, until it ends.)
     let settled = crate::slugs::settle(state).await;
     if settled > 0 {
         tracing::info!("{settled} channels' slugs were brought in line with their names");
@@ -397,6 +440,8 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
     if let Err(e) = crate::conduct::seed(&state.db, &state.layout).await {
         tracing::warn!("The workspace {slug} has no instructions for agents yet: {e}");
     }
+    // (Nothing to convert in a new workspace: it is marked done, before it starts.)
+    convert(&state).await;
     start(&state).await;
     tracing::info!("The workspace {slug} ({name}) was made");
     if let Some(by) = by {
@@ -464,58 +509,39 @@ fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>) -> ApiResult
 }
 
 /// The workspace `state` was given the name `name`: its slug follows (its addresses, `/api/w/<slug>/` and `?w=<slug>`;
-/// its folder, named by an identifier, never moves), and so do the addresses of its documents written out in every workspace's messages,
-/// message boxes and agents' memories (`?w=<slug>&…`); its people's apps are told, and go by the new one. Answers its
-/// new slug, if it changed.
+/// its folder, named by an identifier, never moves), and so do the addresses of its documents and messages written out
+/// in every workspace's messages, message boxes and agents' memories, after what the journal holds unfinished, in a
+/// round of their own (see `workspace_moves`); its people's apps are told, and go by the new one. Answers its new slug,
+/// if it changed.
 pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<String>> {
     let install = &state.install();
     let rows = accounts::workspaces(&install.accounts).await?;
     let from = state.workspace.slug();
     let to = free_slug(&rows, name, Some(state.workspace.id))?;
-    install
-        .accounts
-        .conn()
-        .await
-        .execute("UPDATE workspaces SET slug = ?1, name = ?2 WHERE id = ?3", (to.as_str(), name, state.workspace.id))
-        .await?;
+    {
+        let conn = install.accounts.conn().await;
+        conn.execute("BEGIN", ()).await?;
+        let done = async {
+            let sql = "UPDATE workspaces SET slug = ?1, name = ?2 WHERE id = ?3";
+            conn.execute(sql, (to.as_str(), name, state.workspace.id)).await?;
+            if to != from {
+                crate::workspace_moves::journal(&conn, state.workspace.id, &from, &to).await?;
+            }
+            Ok(())
+        }
+        .await;
+        crate::slugs::finish(&conn, done).await?;
+    }
     if to == from {
         return Ok(None);
     }
     state.workspace.set_slug(&to);
     tracing::info!("The workspace {from} is {to} now");
-    let (old, new) = (format!("?w={from}&"), format!("?w={to}&"));
-    for other in install.all() {
-        if let Err(e) = readdress(&other, &old, &new).await {
-            tracing::error!("Could not readdress the links of workspace {}: {e:?}", other.workspace.id);
-        }
-    }
+    crate::workspace_moves::spawn(install);
     for user in crate::auth::all_users(&state.db).await? {
         tell_workspaces(install, user.id).await;
     }
     Ok(Some(to))
-}
-
-/// In a workspace, the messages, message boxes and agents' memories holding `old` (a workspace's addresses) hold `new`.
-async fn readdress(state: &AppState, old: &str, new: &str) -> ApiResult<()> {
-    let mut messages: Vec<Id> = Vec::new();
-    {
-        let conn = state.db.conn().await;
-        let mut rows = conn.query("SELECT id FROM messages WHERE instr(body, ?1) > 0", [old]).await?;
-        while let Some(row) = rows.next().await? {
-            messages.push(row.get(0)?);
-        }
-        conn.execute("UPDATE messages SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
-        conn.execute("UPDATE drafts SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
-        conn.execute(
-            "UPDATE memories SET text = replace(text, ?1, ?2) WHERE status != 'forgotten' AND instr(text, ?1) > 0",
-            (old, new),
-        )
-        .await?;
-    }
-    for id in messages {
-        let _ = crate::chat::retell(state, id).await;
-    }
-    Ok(())
 }
 
 /// Puts a person with an account in the workspace `state` with `role` (a member, unless they make it): the workspace's
@@ -674,6 +700,72 @@ pub(crate) mod tests {
         }
     }
 
+    /// What each workspace's start found as it began, by its folder: whether every workspace of its installation had
+    /// its messages and their histories converted then (see `start_all`).
+    static STARTED: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) async fn starting(state: &AppState) {
+        let mut converted = true;
+        for other in state.install().all() {
+            for key in [crate::mentions::CONVERTED, crate::message_edits::CONVERTED] {
+                converted &= crate::db::setting(&other.db, key).await.ok().flatten().is_some();
+            }
+        }
+        STARTED.lock().unwrap().push((state.layout.root().to_owned(), converted));
+    }
+
+    /// As the server starts, every workspace's messages and histories are converted before any workspace starts: the
+    /// round that brings the first one's slugs in line with their names finds the second's as this version keeps them,
+    /// and its rewrite of a link there is Polybius's version after its author's, mentions by id.
+    #[tokio::test]
+    async fn every_workspace_is_converted_before_any_starts() {
+        let two = two("start-order").await;
+        let (first, second) = (&two.first, &two.second);
+        let alpha = crate::chat::make_channel(first, &two.ada, "Fixture new", "", None, Vec::new()).await.unwrap();
+        first.db.conn().await.execute("UPDATE channels SET name = 'fixture-old' WHERE id = ?1", [alpha.id]).await.unwrap();
+        let fix = crate::message_edits::delta::to_json(&crate::message_edits::delta::between(
+            "@cy, see it?",
+            "@cy, see /?w=first&c=fixture-old",
+        ));
+        let id = {
+            let conn = second.db.conn().await;
+            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at, edited_at)
+                       VALUES (?1, ?2, '@cy, see /?w=first&c=fixture-old', 0, 1000)";
+            conn.execute(sql, (two.lab, two.ada.id)).await.unwrap();
+            let id = conn.last_insert_rowid();
+            let sql = "INSERT INTO message_edits (message_id, n, at, change)
+                       VALUES (?1, 0, 0, '@cy, see it?'), (?1, 1, 1000, ?2)";
+            conn.execute(sql, (id, fix)).await.unwrap();
+            id
+        };
+        for state in [first, second] {
+            for key in [crate::mentions::CONVERTED, crate::message_edits::CONVERTED] {
+                crate::db::set_setting(&state.db, key, None).await.unwrap();
+            }
+        }
+        start_all(&two.install).await;
+        crate::slugs::idle(first).await;
+        let started = STARTED.lock().unwrap().clone();
+        for state in [first, second] {
+            let found = started.iter().rfind(|(root, _)| root == state.layout.root()).map(|(_, converted)| *converted);
+            assert_eq!(found, Some(true), "{}", state.layout.root().display());
+        }
+        let c = format!("<@{}>", two.cy.id);
+        let message = crate::chat::message_by_id(&second.db, id).await.unwrap().unwrap();
+        let history = crate::message_edits::history(&second.db, &message).await.unwrap();
+        let versions: Vec<(String, bool)> =
+            history.versions().unwrap().into_iter().map(|v| (v.text, v.by_polybius)).collect();
+        assert_eq!(
+            versions,
+            [
+                (format!("{c}, see it?"), false),
+                (format!("{c}, see /?w=first&c=fixture-old"), false),
+                (format!("{c}, see /?w=first&c=fixture-new"), true),
+            ]
+        );
+        assert!(crate::message_edits::unreadable(&second.db).await.unwrap().is_empty());
+    }
+
     pub(crate) async fn two(name: &str) -> Two {
         let root = std::env::temp_dir().join(format!("polybius-two-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -765,7 +857,7 @@ pub(crate) mod tests {
             let mut request = axum::http::Request::builder()
                 .method(method)
                 .uri(path)
-                .header("cookie", format!("polybius_session=token-{person}"))
+                .header("cookie", format!("{}=token-{person}", self.install.session_cookie()))
                 .header("x-polybius", "1");
             if body.is_some() {
                 request = request.header("content-type", "application/json");
@@ -879,7 +971,8 @@ pub(crate) mod tests {
         let two = two("renamed").await;
         let lab = two.lab;
         // A link to a document of the second workspace, written out in a message of the first.
-        let body = "See https://chat.example.com/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y".to_owned();
+        let origin = two.first.public_origin.clone();
+        let body = format!("See {origin}/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
         let posted = {
             let conn = two.first.db.conn().await;
             conn.execute(
@@ -890,14 +983,45 @@ pub(crate) mod tests {
             .unwrap();
             conn.last_insert_rowid()
         };
+        {
+            let conn = two.first.db.conn().await;
+            conn.execute(
+                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?1, 'fact', 'lab', 'The lab: ?w=second&c=lab', 'agent', 'active', 5, 5)",
+                [two.ada.id],
+            )
+            .await
+            .unwrap();
+        }
         // Renamed, it goes by its new slug: its router, its people's switchers, the links to it.
         assert_eq!(follow_name(&two.second, "Atlas").await.unwrap().as_deref(), Some("atlas"));
+        crate::workspace_moves::idle(&two.install).await;
         assert_eq!(two.second.workspace.slug(), "atlas");
         assert!(two.install.by_slug("second").is_none() && two.install.by_slug("atlas").is_some());
         let entries = entries_for(&two.install, two.ada.id).await.unwrap();
         assert!(entries.iter().any(|e| e.slug == "atlas" && e.id == two.second.workspace.id));
         let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
-        assert_eq!(message.body, "See https://chat.example.com/?w=atlas&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
+        assert_eq!(message.body, format!("See {origin}/?w=atlas&c=lab&file=Base.md and ?w=secondary&c=x&file=y"));
+        // Polybius's edits, kept in the histories: the message's next edit keeps it whole, and the memory stays as old
+        // as it was.
+        assert_eq!((message.edited_at, message.rewritten_at.is_some(), message.edits), (None, true, 1));
+        let edit = "See ?w=atlas&c=lab&file=Base.md";
+        let form = polybius_protocol::EditMessage { body: edit.into(), attachments: Vec::new(), remove: Vec::new() };
+        let (first, ada) = (axum::extract::State(two.first.clone()), crate::auth::CurrentUser(two.ada.clone()));
+        let _ = crate::chat::edit_message(first, ada, axum::extract::Path(posted), axum::Json(form)).await.unwrap();
+        let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
+        let versions = crate::message_edits::history(&two.first.db, &message).await.unwrap().versions().unwrap();
+        let kept: Vec<(&str, bool)> = versions.iter().map(|v| (v.text.as_str(), v.by_polybius)).collect();
+        let readdressed = body.replace("?w=second&", "?w=atlas&");
+        assert_eq!(kept, [(body.as_str(), false), (readdressed.as_str(), true), (edit, false)]);
+        let memory: (String, i64, i64, i64) = {
+            let conn = two.first.db.conn().await;
+            let sql = "SELECT text, updated_at, revision, by_polybius FROM memories WHERE key = 'lab'";
+            let mut rows = conn.query(sql, ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap(), row.get(3).unwrap())
+        };
+        assert_eq!(memory, ("The lab: ?w=atlas&c=lab".to_owned(), 5, 2, 1));
         let (status, _) = two.ask("ada", "GET", &format!("/api/w/atlas/channels/{lab}/messages"), None).await;
         assert_eq!(status, 200);
         assert_eq!(two.ask("ada", "GET", &format!("/api/w/second/channels/{lab}/messages"), None).await.0, 404);

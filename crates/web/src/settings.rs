@@ -1382,13 +1382,14 @@ fn address_card(store: Store) -> View {
     let save = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         let Ok(number) = port.with(|p| p.trim().parse::<u16>()) else {
-            store.fail(api::ApiError { status: 400, message: tr("A port is a number from 1 to 65535.").into() });
+            store.fail(api::ApiError::new(400, tr("A port is a number from 1 to 65535.")));
             return;
         };
         moving.set(true);
         spawn_local(async move {
             match api::put::<Address>("/api/address", &EditAddress { port: number }).await {
-                // Polybius is elsewhere now: the page follows (the sign-in goes with it: cookies ignore ports).
+                // Polybius is elsewhere now: the page follows, still signed in (the answer gave this session's cookie
+                // under the name the new address gives it, `address::edit`).
                 Ok(address) => {
                     if let Some(window) = web_sys::window() {
                         let _ = window.location().replace(&address.url);

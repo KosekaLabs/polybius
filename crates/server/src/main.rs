@@ -122,6 +122,7 @@ mod wakeups;
 mod whereabouts;
 mod withdraw;
 mod work;
+mod workspace_moves;
 mod workspaces;
 mod writing;
 
@@ -161,6 +162,8 @@ pub struct AppState {
     /// Held while a change checks something and then writes (a channel's name is free, a thread still exists, a note
     /// was not changed meanwhile), so two such changes never interleave. Reads never take it.
     pub writes: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// What follows the channels' slugs as they move, taken one batch after another outside `writes` (see `slugs`).
+    pub slugs: std::sync::Arc<slugs::Work>,
     /// The installation's accounts (see `accounts`): the people and agents, sessions, invites, devices, the powers
     /// over the server and its settings.
     pub accounts: Db,
@@ -178,7 +181,7 @@ impl AppState {
 }
 
 /// The origin (`scheme://host[:port]`) of a URL.
-fn origin_of(url: &str) -> String {
+pub(crate) fn origin_of(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
@@ -508,9 +511,12 @@ pub fn lock_workspace(layout: &Layout) -> Result<WorkspaceLock> {
 /// opened beside it (the workspace their first, at their first start: see `accounts`), git found. What the server
 /// and the command line share; the caller holds the workspace's lock.
 pub async fn open_workspace(layout: Layout) -> Result<AppState> {
+    address::check_configured_url()?;
     let (layout, db) = open_database(layout).await?;
     let (accounts, row) = accounts::open(&layout, &db).await?;
-    let install = workspaces::Installation::new(accounts);
+    // (The session cookie is named after the address people open, before any request: see `auth::session_cookie_for`.)
+    let url = address::url_in(&accounts).await.context("Could not read the address people open.")?;
+    let install = workspaces::Installation::new(accounts, &url);
     open_in(&install, layout, db, &row).await
 }
 
@@ -591,6 +597,7 @@ pub async fn open_in(
         secure_cookies: url.starts_with("https://"),
         public_origin: origin_of(&url),
         writes: std::sync::Arc::default(),
+        slugs: std::sync::Arc::default(),
         accounts,
         workspace: std::sync::Arc::new(workspaces::Here::of(row)),
         link: workspaces::InstallLink::new(install),
@@ -655,7 +662,7 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
         instructions::recover(&workspace.layout);
     }
     // (Each workspace's instructions that follow Polybius's default rules get this version's: see `conduct`.)
-    conduct::settle(&install).await.context("Could not settle the workspaces' instructions for agents.")?;
+    conduct::settle(&install).await;
     // (Each model provider is one agent's own: those of before are given to the agents that named them, once, and those
     // of agents removed go.)
     let providers::Settled { given, removed, failed } = providers::settle(&install).await;
@@ -685,12 +692,16 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     let web = state.layout.web();
     // (The web client's files are compressed once, from now, rather than for each browser: see `static_files`.)
     static_files::warm(web.clone());
-    // Each workspace's own: its agent, its looks, who is here, the time spent, the drafts.
+    // Each workspace's own: its data converted once, every workspace's before any starts; then its agent, its looks,
+    // who is here, the time spent, the drafts.
+    workspaces::start_all(&install).await;
     for workspace in install.all() {
-        workspaces::start(&workspace).await;
         // (The agents' key brokers, on the ports the sessions that lived through the restart know.)
         broker::restart_kept(&workspace).await;
     }
+    // (The addresses of a workspace renamed before the stop that have not all followed yet follow, in a round of their
+    // own.)
+    workspace_moves::spawn(&install);
     // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
     // line, the address.
     backups::schedule(state.clone());
@@ -710,10 +721,14 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     call_relay::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
-    // (Before the first request: the session cookie's name follows the address people open, see `auth`.)
-    match address::url_in(&state.accounts).await {
-        Ok(url) => auth::name_session_cookie(&url),
-        Err(e) => tracing::error!("The session cookie keeps its plain name: the address could not be read ({e:?})."),
+    // (Named after the port of the address people open, see `auth::session_cookie_for`; a guessed address, behind a
+    // proxy, gives the port Polybius listens on, which another server on the host may give too.)
+    tracing::info!("Sessions are kept in the cookie {}.", install.session_cookie());
+    if address::guessed_url() {
+        tracing::info!(
+            "POLYBIUS_URL is not set: the session cookie is named after the port Polybius listens on. Behind a proxy, set \
+             it to the address people open, so that two servers on one host keep their sign-ins apart."
+        );
     }
 
     let app = workspaces::app(install.clone())
@@ -732,6 +747,11 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
         if !adopted.is_empty() {
             tracing::info!("{} of the agents' sessions were taken back after the restart", adopted.len());
         }
+    }
+    // (Those sessions are told when the workspace's instructions changed as the server started: see `conduct::settle`.)
+    let told = conduct::tell_sessions(&install).await;
+    if told > 0 {
+        tracing::info!("{told} of the agents' sessions were told that the workspace's instructions changed");
     }
     // (The keepers holding none of the sessions taken back end, with what they hold: no one would ever reach them.)
     for workspace in install.all() {

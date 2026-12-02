@@ -514,7 +514,7 @@ pub async fn sign_in_finish(
     if user.removed {
         return Err(refused());
     }
-    let cookie = crate::auth::open_session(&state.accounts, user.id, state.secure_cookies).await?;
+    let cookie = crate::auth::open_session(&state, user.id).await?;
     Ok((jar.add(cookie), Json(user)))
 }
 
@@ -723,7 +723,7 @@ pub async fn recover_finish(
         None => crate::accounts::user(&state.accounts, None, *user).await?.ok_or(ApiError::Internal)?,
     };
     tracing::info!("{} made a new passkey with a recovery link", me.username);
-    let cookie = crate::auth::open_session(&state.accounts, me.id, state.secure_cookies).await?;
+    let cookie = crate::auth::open_session(&state, me.id).await?;
     Ok((jar.add(cookie), Json(me)))
 }
 
@@ -1025,7 +1025,7 @@ mod tests {
         let (state, data) = workspace("recover").await;
         let ada = signed_up(&state, "ada", &Device::new(4)).await;
         let bo = signed_up(&state, "bo", &Device::new(5)).await;
-        let bo_session = crate::auth::open_session(&state.accounts, bo.id, false).await.unwrap();
+        let bo_session = crate::auth::open_session(&state, bo.id).await.unwrap();
         // Only a head makes one.
         assert!(make_recovery(State(state.clone()), CurrentUser(bo.clone()), Path(ada.id)).await.is_err());
         let link = make_recovery(State(state.clone()), CurrentUser(ada.clone()), Path(bo.id)).await.unwrap().0;

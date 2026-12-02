@@ -1,7 +1,7 @@
 //! A message's edits, as those who may read it see them. Polybius keeps every edit (the server's `message_edits`):
-//! beside an edited message's text, "(edited)" says in its tooltip when it was last edited and how many times, and a
-//! click or a tap on it opens its versions, newest first, each with when it took the message's place
-//! (`GET /api/messages/{id}/edits`), in a glass dialog over the app.
+//! beside an edited message's text, "(edited)" says in its tooltip when it was last edited (by Polybius, if it made
+//! that edit) and how many times, and a click or a tap on it opens its versions, newest first, each with when it took
+//! the message's place (`GET /api/messages/{id}/edits`), in a glass dialog over the app.
 
 use polybius_protocol::{Attachment, Id, Message, MessageHistory, MessageVersion};
 use sycamore::prelude::*;
@@ -13,21 +13,31 @@ use crate::{
     store::Store,
 };
 
-/// What the tooltip of a message's "(edited)" says: when it was last edited, and how many times (a message edited
-/// before Polybius kept edits counts only those kept since, none perhaps). Nothing for a message never edited.
+/// What the tooltip of a message's "(edited)" says: when it was last edited, by Polybius if it made that edit, and how
+/// many times (a message edited before Polybius kept edits counts only those kept since, none perhaps). Nothing for a
+/// message never edited.
 pub fn edited_tip(message: &Message) -> String {
-    let Some(at) = message.edited_at else { return String::new() };
+    let Some((at, by_polybius)) = message.last_edit() else { return String::new() };
     let when = crate::reads::when(at);
-    match message.edits {
-        0 => trf("Edited {when}", &[("when", &when)]),
-        n => pluralf(n, "Edited once, {when}", "Edited {n} times, the last {when}", &[("when", &when)]),
+    let values: &[(&str, &dyn std::fmt::Display)] = &[("when", &when)];
+    match (message.edits, by_polybius) {
+        (0, _) => trf("Edited {when}", values),
+        (n, false) => pluralf(n, "Edited once, {when}", "Edited {n} times, the last {when}", values),
+        (n, true) => pluralf(n, "Edited once, by Polybius, {when}", "Edited {n} times, the last by Polybius {when}", values),
     }
 }
 
-/// What a version is labelled with: when it was posted (the first, when it is the text as posted), or edited.
+/// What a version is labelled with: when it was posted (the first, when it is the text as posted), or edited, and by
+/// Polybius when it made the edit (as the message's links followed a renamed channel).
 fn label(index: usize, version: &MessageVersion, as_posted: bool) -> String {
     let when = crate::reads::when(version.at);
-    if index == 0 && as_posted { trf("Posted {when}", &[("when", &when)]) } else { trf("Edited {when}", &[("when", &when)]) }
+    if index == 0 && as_posted {
+        trf("Posted {when}", &[("when", &when)])
+    } else if version.by_polybius {
+        trf("Edited by Polybius {when}", &[("when", &when)])
+    } else {
+        trf("Edited {when}", &[("when", &when)])
+    }
 }
 
 /// The versions of the message `id`, newest first, each with when it took the message's place: what the dialog opened

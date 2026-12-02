@@ -381,7 +381,8 @@ pub async fn edit(
             (None, _) => None,
         };
         if text != memory.text || summary.as_ref().is_some_and(|s| Some(s) != memory.summary.as_ref()) {
-            memory = super::rewrite(&state.db, &memory, &text, summary.as_deref(), Some(me.id), Some("corrected")).await?;
+            let seen = Some(memory.revision);
+            memory = super::rewrite(&state.db, &memory, &text, summary.as_deref(), Some(me.id), Some("corrected"), seen).await?;
             tracing::info!("{} corrected memory {}", me.username, memory.id);
         }
     }
