@@ -425,19 +425,15 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // How often it checks (as often as the source calls for), and that it installs what it follows by itself: the
-    // nature of each mode, nothing to turn on (2026-12-01). Where a package manager updates it, `actions` says so.
-    let auto_said = move || {
+    // How often it checks (as often as the source calls for), and that it only shows what is new: in either mode, an
+    // update starts only when asked (2026-12-02). Where a package manager updates it, `actions` says so.
+    let checks_said = move || {
         let Some(u) = info.get_clone() else { return view! {} };
         if u.managed.is_some() {
             return view! {};
         }
         let every = trf("Checks every {minutes} min.", &[("minutes", &u.every_minutes)]);
-        let auto = match u.mode {
-            UpdateMode::Developer => tr("Installs each new commit by itself, never an older one, restarting once no call is under way."),
-            UpdateMode::Releases => tr("Installs each new release of what it follows by itself, restarting once no call is under way."),
-        };
-        let said = format!("{every} {auto}");
+        let said = format!("{every} {}", tr("It never installs an update by itself: one starts only when asked."));
         view! { p(class="hint mt-0") { (said) } }
     };
 
@@ -458,7 +454,7 @@ pub fn updates_card(store: Store) -> View {
                     (tr("Check now"))
                 }
             }
-            (auto_said())
+            (checks_said())
         }
     };
 

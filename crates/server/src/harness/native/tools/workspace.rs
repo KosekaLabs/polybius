@@ -5,13 +5,10 @@
 //! agent's ceiling for a command (`bash_gate`), and where Polybius's harness reaches its model
 //! (`harness::native::gate`).
 
-use std::{
-    io::{BufRead, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use super::Outcome;
 use crate::harness::native::conversation::Image;
@@ -35,24 +32,24 @@ impl Workspace {
         listed["tools"].as_array().cloned().unwrap_or_default()
     }
 
-    /// Asks the server one line over the socket, and reads its answer (in a thread of its own: a call may wait long,
-    /// for a person).
+    /// Asks the server one line over the socket, and reads its answer (`wait` at most, if given: a call may wait long,
+    /// for a person). Dropped before its answer (the turn interrupted), its connection closes, which gives the call up
+    /// on the server (see `agent_tools::serve`).
     pub async fn ask(&self, request: Value, wait: Option<Duration>) -> Result<Value, String> {
-        let socket = self.socket.clone();
-        let asked = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
-            let mut stream = std::os::unix::net::UnixStream::connect(&socket)?;
-            stream.set_read_timeout(wait)?;
-            writeln!(stream, "{request}")?;
+        let asked = async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream.write_all(format!("{request}\n").as_bytes()).await?;
             let mut line = String::new();
-            std::io::BufReader::new(stream).read_line(&mut line)?;
-            serde_json::from_str(&line).map_err(std::io::Error::other)
-        })
-        .await;
-        match asked {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(e)) => Err(format!("Polybius could not be reached ({e}).")),
-            Err(e) => Err(format!("Polybius could not be reached ({e}).")),
-        }
+            tokio::io::BufReader::new(stream).read_line(&mut line).await?;
+            serde_json::from_str::<Value>(&line).map_err(std::io::Error::other)
+        };
+        let answered = match wait {
+            Some(wait) => tokio::time::timeout(wait, asked)
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time"))),
+            None => asked.await,
+        };
+        answered.map_err(|e| format!("Polybius could not be reached ({e})."))
     }
 
     /// Calls the workspace tool `tool` (its own name, without the prefix): what it answered (a picture as a picture).

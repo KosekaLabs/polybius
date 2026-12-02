@@ -3136,9 +3136,8 @@ pub struct Updates {
     pub can_roll_back: bool,
     pub problem: Option<String>,
     /// How often Polybius checks what it follows, in minutes, as where it comes from calls for: a folder on the server
-    /// every minute, a remote source every 2, the releases every 60. Unless updates are managed outside Polybius here
-    /// (`managed`), it installs what it finds by itself (restarting once no call is under way): in developer mode each
-    /// new commit, from releases each new release of the version followed; never going back to an older version.
+    /// every minute, a remote source every 2, the releases every 60. It only shows what it finds: an update starts only
+    /// when asked.
     #[serde(default)]
     pub every_minutes: u32,
 }
