@@ -296,11 +296,12 @@ pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(Id, &str)]) -> boo
 
 /// Address rewrites as kept: each pattern an address's (`*@host.example`), each target `github`, `github:username` or
 /// an address. A `github:username` names a party by their id (`AddressRewrite::party`), so that it follows them through
-/// renames and never names whoever takes their old username. A line given with its party is taken at its word only
-/// when it is what the server shows for them: as it was kept (`before`: from a page shown before their rename), or by
-/// their username now (`parties`: each one's id and username); it stays as it was kept, whatever that username is (a
-/// removed agent's, `name~id`, is none anyone could give anew). Any other line (typed, or changed) names whoever has
-/// that username now, if anyone.
+/// renames and never names whoever takes their old username. A line given with its party (left as a page showed it) is
+/// taken at its word when the rule was kept so, the same pattern naming that party (`before`): it stays as it was kept,
+/// however many renames since the page was shown, whatever that party's username is now (a removed agent's, `name~id`,
+/// is none anyone could give anew). A rule not kept so is taken at its word only by that party's username now
+/// (`parties`: each one's id and username), and only if it is one anyone could give. Any other line (typed, or
+/// changed) names whoever has that username now, if anyone.
 pub fn clean_rewrites(
     given: &[AddressRewrite],
     before: &[AddressRewrite],
@@ -318,12 +319,12 @@ pub fn clean_rewrites(
         }
         let named = to.get(..GITHUB_OF.len()).filter(|p| p.eq_ignore_ascii_case(GITHUB_OF)).map(|_| &to[GITHUB_OF.len()..]);
         let shown = named.zip(rewrite.party).and_then(|(name, party)| {
+            if let Some(as_kept) = before.iter().find(|b| b.from == from && b.party == Some(party)) {
+                return Some(as_kept.clone());
+            }
             let now = parties.iter().any(|(id, username)| *id == party && username.eq_ignore_ascii_case(name));
-            let as_kept = before.iter().find(|b| b.from == from && b.party == Some(party));
-            (now || as_kept.is_some_and(|b| b.to.eq_ignore_ascii_case(&to))).then(|| {
-                let to = format!("{GITHUB_OF}{}", name.to_lowercase());
-                as_kept.cloned().unwrap_or(AddressRewrite { from: from.clone(), to, party: Some(party) })
-            })
+            let to = format!("{GITHUB_OF}{}", name.to_lowercase());
+            (now && username_like(name)).then(|| AddressRewrite { from: from.clone(), to, party: Some(party) })
         });
         if let Some(shown) = shown {
             if !kept.iter().any(|k| k.from == from) {
@@ -942,8 +943,11 @@ mod tests {
         let now = [(3, "aria~3")];
         let shown = AddressRewrite { party: Some(3), ..rule("github:aria~3") };
         assert_eq!(clean_rewrites(&[shown], &kept, &now).unwrap(), kept);
-        // Given anew (typed), such a name is no username.
+        // Given anew (typed), such a name is no username; nor with its party, where no rule was kept so.
         assert!(clean_rewrites(&[rule("github:aria~3")], &kept, &now).is_err());
+        assert!(clean_rewrites(&[AddressRewrite { party: Some(3), ..rule("github:aria~3") }], &[], &now).is_err());
+        let elsewhere = AddressRewrite { from: "aria@new.example".into(), to: "github:aria~3".into(), party: Some(3) };
+        assert!(clean_rewrites(&[elsewhere], &kept, &now).is_err());
     }
 
     #[test]
@@ -971,9 +975,12 @@ mod tests {
         let now = [(1, "adele"), (2, "ada")];
         let named = |given: AddressRewrite, before: &[AddressRewrite]| clean_rewrites(&[given], before, &now).unwrap()[0].party;
         let of = |to: &str, party: Id| AddressRewrite { party: Some(party), ..rule(to) };
-        // Given back as a page showed it, before her rename or after, it names her still.
+        // Given back as a page showed it, before her rename or after, it names her still: even from a page left open
+        // across a second rename (to @adeline) and Bo taking @adele.
         assert_eq!(named(of("github:ada", 1), &kept), Some(1));
         assert_eq!(named(of("github:adele", 1), &kept), Some(1));
+        let later = [(1, "adeline"), (2, "adele")];
+        assert_eq!(clean_rewrites(&[of("github:adele", 1)], &kept, &later).unwrap(), kept);
         // A line typed or changed names whoever has the username now: a head typing @ada after Bo took it names Bo, and
         // a username no one has names no one.
         assert_eq!(named(rule("github:ada"), &kept), Some(2));
@@ -981,7 +988,7 @@ mod tests {
         assert_eq!(named(rule("github:cy"), &kept), None);
         // A party given with a line the server never showed for them is not taken at its word.
         assert_eq!(named(of("github:ada", 1), &[]), Some(2));
-        assert_eq!(named(of("github:cy", 1), &kept), None);
+        assert_eq!(named(of("github:cy", 1), &[]), None);
         let fallback = "{user}@users.noreply.invalid".to_owned();
         let rewriter = Rewriter::new(kept, fallback.clone(), owners.clone());
         for at in [500_000, 1_500_000, 2_500_000] {
