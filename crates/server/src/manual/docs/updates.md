@@ -1,6 +1,6 @@
 # Updates
 
-How Polybius updates itself, from its releases or in developer mode from a git repository: what it follows, checks, updates by themselves, who may update, what an update does step by step, rolling back, and what people and agents see meanwhile.
+How Polybius updates itself, from its releases or in developer mode from a git repository: what it follows, checks, that an update starts only when asked, who may update, what an update does step by step, rolling back, and what people and agents see meanwhile.
 
 ## Where it updates from, and what is followed
 
@@ -15,7 +15,7 @@ What it follows is chosen by those who may update (Updates card, or `polybius up
 
 - a **version** (`v1`, `v2`…): fixes and features, never a breaking change. From releases, the newest release of that version (`v1-…`); in developer mode, its version branch;
 - a **tag** (`v1-alameda.0`): one version, kept;
-- in developer mode, **`dev`**, each new commit installed, or any other branch.
+- in developer mode, **`dev`**, each new commit an update, or any other branch.
 
 Unless someone chooses, it follows the version the running build came from, else `v1`. When a newer version is out than the one followed, it says so, with a move to it that is never made on its own: a new version may need care.
 
@@ -29,7 +29,7 @@ Each release holds, for each machine (Linux on x86-64 or ARM64, built static), a
 
 ## Who updates
 
-The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back), install an update now, rather than at the next check, or one Polybius does not install by itself. People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server.
+The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back), install an update. People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server.
 
 ## What an update does
 
@@ -41,14 +41,9 @@ The admins, and the members and agents an admin lets (May update, in the setting
 
 The Updates card says how it goes, as it goes ("Updating to v1 · abc1234…", then "Updated to v1 · abc1234", or why it failed); its log is `update.log` in the program folder's `logs/`, and `polybius update` shows its end. After the restart, the agents' sessions resume, and each agent cut short is woken to carry on.
 
-## Updates by themselves
+## Only when asked
 
-Polybius installs what it follows by itself, once a check finds it, in either mode: there is nothing to turn on.
-
-- In **developer mode**, each new commit of the branch followed is installed: following `dev`, every commit pushed to it (or committed in the folder) comes in at the next check.
-- From **releases**, each new release of the version followed is installed (fixes and features, never a breaking change), but only over a release: a version built in developer mode before waits for someone to install the first release. Following a tag holds one version.
-
-Never by itself: an update that goes back to an older commit or release (following an older tag, a branch pushed back with force), a move to a newer version (it says it is out), an update to a commit already tried (one whose update failed, or whose version did not start) or to the one a rollback left, until what is followed has another; nor while an update runs. Those are installed only when someone asks (`polybius update apply`). Every update's restart, by itself or asked, waits for the calls under way to end (2 hours at most), then for the agents.
+Polybius never installs an update by itself, in either mode: it checks, and shows what is new (the Updates card, the mark, `polybius update`, the `version` tool). An update starts only when someone asks for it: `polybius update apply` on the server, or an agent's `update` tool. So nothing goes live unreviewed: what reaches what is followed (an agent's work, brought in as its turn ends) waits for someone to install it. Every update's restart waits for the calls under way to end (2 hours at most), then for the agents.
 
 ## Rolling back
 
