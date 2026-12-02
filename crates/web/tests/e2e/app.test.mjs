@@ -2124,10 +2124,12 @@ async function steps(page) {
 
 	await test(page, "a note's words the session's end kept from saving come back and are saved once the person signs in again", async () => {
 		const words = "Kept through the session's end."
+		// (In sight: a view kept but hidden says nothing.)
+		const planShown = `[...document.querySelectorAll(".note-body h1, textarea.font-mono")].some((e) => (e.tagName === "TEXTAREA" || e.textContent.trim() === "Plan") && e.getClientRects().length > 0)`
 		const openPlan = async () => {
 			await inChannel("channel-note")
 			await page.eval(`window.dispatchEvent(new CustomEvent("polybius-open-note", {detail: ".polybius/Plan.md"}))`)
-			await page.until(`[...document.querySelectorAll(".note-body h1")].some((h) => h.textContent.trim() === "Plan")`, "the note Plan, open")
+			await page.until(planShown, "the note Plan, open")
 		}
 		await openPlan()
 		await mark("button", "Edit", "edit-plan")
@@ -2140,13 +2142,12 @@ async function steps(page) {
 			await signInAgain()
 			// (Signed in again on the page, the note shows again as it was; loaded again, the conversation may show
 			// instead: the note is opened then.)
-			const noteShown = `!!document.querySelector(".note-body, textarea.font-mono")`
 			await page.until(
-				`${noteShown} || (!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0)`,
+				`${planShown} || (!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0)`,
 				"the note or the conversation, signed in again",
 				LOAD_MS
 			)
-			if (!(await page.eval(noteShown))) await openPlan()
+			if (!(await page.eval(planShown))) await openPlan()
 			await page.until(
 				`(async () => { const note = await fetch("/api/channels/${channelId}/note?path=.polybius/Plan.md"); return note.ok && (await note.json()).content.includes(${JSON.stringify(words)}) })()`,
 				"the words saved on the server",
