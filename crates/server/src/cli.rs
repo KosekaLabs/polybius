@@ -453,7 +453,7 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
     crate::workspaces::open_others(&state.install(), &state.layout).await;
     // (As the server does as it starts: each workspace's instructions that follow Polybius's default rules get this
     // version's, see `conduct`.)
-    crate::conduct::settle(&state.install()).await.context("Could not settle the workspaces' instructions for agents.")?;
+    crate::conduct::settle(&state.install()).await;
     Ok(match execute_as(&state, words, false, root).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
