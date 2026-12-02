@@ -115,7 +115,8 @@ pub async fn put(
         }
     };
     tracing::info!("{} wrote the workspace's {INSTRUCTIONS} from its settings", me.username);
-    let reached = crate::work::tell_every_session(&changed(&me.display_name, applied == Applied::Made)).await;
+    let reached =
+        crate::work::tell_workspace_sessions(state.workspace.id, &changed(&me.display_name, applied == Applied::Made)).await;
     tracing::info!("{reached} session(s) of the agent told that {INSTRUCTIONS} changed");
     let layout = state.layout.clone();
     let now = tokio::task::spawn_blocking(move || current(&layout)).await.map_err(|_| ApiError::Internal)?;

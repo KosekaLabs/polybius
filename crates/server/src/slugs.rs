@@ -1300,7 +1300,15 @@ async fn take(state: &AppState, moves: &[Journaled], round: &mut Round, start: b
     let first = &moves[0];
     let formerly = crate::workspace_moves::formerly(&state.install().accounts, state.workspace.id).await;
     let pairs = moves.iter().map(|m| m.pair.clone()).collect();
-    let rewrite = Rewrite::new(pairs, &state.workspace.slug(), &state.public_origin).formerly(formerly);
+    // (The installation's public address as it is now: its port may have changed since the workspace opened.)
+    let origin = match crate::address::url_in(&state.accounts).await {
+        Ok(url) => crate::origin_of(&url),
+        Err(e) => {
+            tracing::error!("Could not read the installation's address, for the links that follow the new slugs: {e:?}");
+            return false;
+        }
+    };
+    let rewrite = Rewrite::new(pairs, &state.workspace.slug(), &origin).formerly(formerly);
     let channels = match every_channel(state).await {
         Ok(channels) => channels,
         Err(e) => {
@@ -1508,13 +1516,14 @@ async fn links(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, other: 
 /// already: the messages up to the newest there was then (in the moves' own workspace, as the batch says it, see
 /// `journal`; in another, the newest as they begin), by parts of `PART`, each in a transaction of its own that says how
 /// far they went and how many changed (`slug_links_done`), then the message boxes, which are few, in the one that says
-/// they are done. A message's edit is Polybius's, in its history (`message_edits`), which leaves it as old as its
+/// they are done (those the server keeps follow then too, their writers' pages told, see `drafts::rewritten`). A
+/// message's edit is Polybius's, in its history (`message_edits`), which leaves it as old as its
 /// author's text for the batches after this one. Answers how many changed, by pair, then or before.
 async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, here: bool, before: i64) -> ApiResult<Vec<i64>> {
     let reach = message(here);
     let needles: Vec<turso::Value> = rewrite.needles(reach).into_iter().map(turso::Value::from).collect();
     loop {
-        let mut told = Vec::new();
+        let (mut told, mut drafted) = (Vec::new(), Vec::new());
         let conn = other.db.conn().await;
         conn.execute("BEGIN", ()).await?;
         let done = async {
@@ -1594,6 +1603,7 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
                     )
                     .await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
+                    drafted.push((user, channel, (thread != 0).then_some(thread)));
                 }
             }
             let kept = counts.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
@@ -1610,6 +1620,9 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
         for id in told {
             let _ = crate::chat::retell(other, id).await;
         }
+        // (The drafts the server keeps take the same rewrite, and their pages are told: else the server's copy, or a
+        // page's, would put the link of before back.)
+        crate::drafts::rewritten(other, &drafted, before, |body| rewrite.apply(body, reach).map(|(body, _)| body));
         if finished {
             return Ok(counts);
         }
