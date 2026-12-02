@@ -60,7 +60,8 @@ pub async fn show(db: &Db, messages: &mut [Message]) {
 }
 
 /// Keeps the workspace's messages with their mentions by id, once: those kept before held `@handle` as written. Each
-/// handle a party has now is turned into its reference (the old texts' edits stay as written).
+/// handle a party has now is turned into its reference (their histories after, see
+/// `message_edits::convert`).
 pub async fn convert(state: &AppState) {
     if crate::db::setting(&state.db, CONVERTED).await.ok().flatten().is_some() {
         return;

@@ -23,6 +23,10 @@ use crate::{
 
 /// The session cookie's name where the address people open shows no port, or Polybius's default one (3500).
 const SESSION_COOKIE: &str = "polybius_session";
+/// Polybius's own handle, which no one may take, the name of its own entries in the logs and of its own commits (whose
+/// address no username can make, so that no account, even one named so before, is ever credited with them: see
+/// `repos::Identity::polybius`).
+pub const OWN_HANDLE: &str = "polybius";
 /// The session cookie's name, once the address is known: `polybius_session`, with the port after it when the address
 /// people open shows one other than the default (`polybius_session_8443`). Browsers send a host's cookies to every port, so two servers on one
 /// host (a test server beside the live one) sharing one name would sign each other's people out at each sign-in. Named
@@ -94,8 +98,8 @@ pub fn clean_username(raw: &str) -> ApiResult<String> {
             "A username is 2 to 32 characters: lowercase letters, digits, dots, hyphens and underscores.".into(),
         ));
     }
-    // The agents' handles are theirs, so a mention of @claude always reaches Claude.
-    if crate::agents::reserved(&username) {
+    // The agents' handles are theirs, so a mention of @claude always reaches Claude; and Polybius's own is its own.
+    if crate::agents::reserved(&username) || username == OWN_HANDLE {
         return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
     }
     Ok(username)

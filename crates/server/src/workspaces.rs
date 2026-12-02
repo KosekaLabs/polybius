@@ -317,9 +317,12 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
 /// wait on, through restarts.)
 pub async fn start(state: &AppState) {
     crate::mentions::convert(state).await;
+    crate::message_edits::convert(state).await;
     crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
-    // (Before any agent's session starts, so that each has the channels under the slugs their names make.)
+    // (Before any session starts anew, so that it has the channels' copies and data folders under their repositories'
+    // names as they follow the slugs. A session its keeper held through the restart keeps its container, and them under
+    // the names they had, until it ends.)
     let settled = crate::slugs::settle(state).await;
     if settled > 0 {
         tracing::info!("{settled} channels' slugs were brought in line with their names");
@@ -495,24 +498,50 @@ pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<Strin
     Ok(Some(to))
 }
 
-/// In a workspace, the messages, message boxes and agents' memories holding `old` (a workspace's addresses) hold `new`.
+/// In a workspace, the messages, message boxes and agents' memories holding `old` (a workspace's addresses) hold `new`,
+/// in one transaction: a message's edit and a memory's are Polybius's, kept in their histories (`message_edits`,
+/// `memory::rewrite_by_polybius`), as when a channel is renamed (`slugs`).
 async fn readdress(state: &AppState, old: &str, new: &str) -> ApiResult<()> {
-    let mut messages: Vec<Id> = Vec::new();
+    let mut messages: Vec<(Id, String)> = Vec::new();
     {
         let conn = state.db.conn().await;
-        let mut rows = conn.query("SELECT id FROM messages WHERE instr(body, ?1) > 0", [old]).await?;
-        while let Some(row) = rows.next().await? {
-            messages.push(row.get(0)?);
+        conn.execute("BEGIN", ()).await?;
+        let done = async {
+            let mut rows = conn.query("SELECT id, body FROM messages WHERE instr(body, ?1) > 0", [old]).await?;
+            while let Some(row) = rows.next().await? {
+                messages.push((row.get(0)?, row.get(1)?));
+            }
+            drop(rows);
+            let sql = "SELECT id, text, COALESCE(summary, '') FROM memories
+                       WHERE status != 'forgotten' AND (instr(text, ?1) > 0 OR instr(COALESCE(summary, ''), ?1) > 0)";
+            let mut rows = conn.query(sql, [old]).await?;
+            let mut memories: Vec<(Id, String, String)> = Vec::new();
+            while let Some(row) = rows.next().await? {
+                memories.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            drop(rows);
+            let at = crate::db::now();
+            for (id, body) in &messages {
+                crate::message_edits::rewrite(&conn, *id, &body.replace(old, new), at).await?;
+            }
+            conn.execute("UPDATE drafts SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
+            let why = "Its links followed a renamed workspace.";
+            for (id, text, summary) in &memories {
+                crate::memory::rewrite_by_polybius(&conn, *id, &text.replace(old, new), &summary.replace(old, new), at, why)
+                    .await?;
+            }
+            Ok::<_, turso::Error>(())
         }
-        conn.execute("UPDATE messages SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
-        conn.execute("UPDATE drafts SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
-        conn.execute(
-            "UPDATE memories SET text = replace(text, ?1, ?2) WHERE status != 'forgotten' AND instr(text, ?1) > 0",
-            (old, new),
-        )
-        .await?;
+        .await;
+        match done {
+            Ok(()) => conn.execute("COMMIT", ()).await.map(drop)?,
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e.into());
+            }
+        }
     }
-    for id in messages {
+    for (id, _) in messages {
         let _ = crate::chat::retell(state, id).await;
     }
     Ok(())
@@ -890,6 +919,16 @@ pub(crate) mod tests {
             .unwrap();
             conn.last_insert_rowid()
         };
+        {
+            let conn = two.first.db.conn().await;
+            conn.execute(
+                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?1, 'fact', 'lab', 'The lab: ?w=second&c=lab', 'agent', 'active', 5, 5)",
+                [two.ada.id],
+            )
+            .await
+            .unwrap();
+        }
         // Renamed, it goes by its new slug: its router, its people's switchers, the links to it.
         assert_eq!(follow_name(&two.second, "Atlas").await.unwrap().as_deref(), Some("atlas"));
         assert_eq!(two.second.workspace.slug(), "atlas");
@@ -898,6 +937,26 @@ pub(crate) mod tests {
         assert!(entries.iter().any(|e| e.slug == "atlas" && e.id == two.second.workspace.id));
         let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
         assert_eq!(message.body, "See https://chat.example.com/?w=atlas&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
+        // Polybius's edits, kept in the histories: the message's next edit keeps it whole, and the memory stays as old
+        // as it was.
+        assert_eq!((message.edited_at, message.rewritten_at.is_some(), message.edits), (None, true, 1));
+        let edit = "See ?w=atlas&c=lab&file=Base.md";
+        let form = polybius_protocol::EditMessage { body: edit.into(), attachments: Vec::new(), remove: Vec::new() };
+        let (first, ada) = (axum::extract::State(two.first.clone()), crate::auth::CurrentUser(two.ada.clone()));
+        let _ = crate::chat::edit_message(first, ada, axum::extract::Path(posted), axum::Json(form)).await.unwrap();
+        let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
+        let versions = crate::message_edits::history(&two.first.db, &message).await.unwrap().versions().unwrap();
+        let kept: Vec<(&str, bool)> = versions.iter().map(|v| (v.text.as_str(), v.by_polybius)).collect();
+        let readdressed = body.replace("?w=second&", "?w=atlas&");
+        assert_eq!(kept, [(body.as_str(), false), (readdressed.as_str(), true), (edit, false)]);
+        let memory: (String, i64, i64, i64) = {
+            let conn = two.first.db.conn().await;
+            let sql = "SELECT text, updated_at, revision, by_polybius FROM memories WHERE key = 'lab'";
+            let mut rows = conn.query(sql, ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap(), row.get(3).unwrap())
+        };
+        assert_eq!(memory, ("The lab: ?w=atlas&c=lab".to_owned(), 5, 2, 1));
         let (status, _) = two.ask("ada", "GET", &format!("/api/w/atlas/channels/{lab}/messages"), None).await;
         assert_eq!(status, 200);
         assert_eq!(two.ask("ada", "GET", &format!("/api/w/second/channels/{lab}/messages"), None).await.0, 404);

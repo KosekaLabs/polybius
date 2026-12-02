@@ -947,6 +947,24 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
 // ---------------------------------------------------------------------------------------------------------------------
 // By itself.
 
+/// Whether a file of the channel's repository, by its path, is one its publication publishes, as the commit `tip` has
+/// it: the publication is on, and neither its rules nor what `.internal` names at `tip` leave the file out, whichever
+/// branches it publishes (a commit on one it leaves out may reach one it takes, by a merge). Rules that cannot be read
+/// leave nothing out, so a file is never taken for unpublished when it might be published.
+pub async fn publishes(state: &AppState, channel: Id, tip: &str) -> impl Fn(&str) -> bool + use<> {
+    let settings = read::<MirrorSettings>(state, &settings_key(channel)).await;
+    let exclude = match settings.filter(|s| s.on) {
+        None => None,
+        Some(settings) => {
+            let at = format!("{tip}:{INTERNAL_FILE}");
+            let shown = state.git.run(&state.git.path_of(channel), &["cat-file", "blob", &at], None, 1024 * 1024).await;
+            let internal = shown.ok().filter(|shown| shown.ok).map(|shown| shown.text()).unwrap_or_default();
+            Some(Patterns::parse(&settings.exclude).map(|p| p.with(&Patterns::from_file(&internal))).unwrap_or_default())
+        }
+    };
+    move |path: &str| exclude.as_ref().is_some_and(|ex| ![INTERNAL_FILE, EXEMPT_FILE].contains(&path) && !ex.file(path))
+}
+
 /// The channels whose publication waits for changes to settle.
 static WAITING: LazyLock<std::sync::Mutex<HashSet<Id>>> = LazyLock::new(Default::default);
 

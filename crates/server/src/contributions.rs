@@ -650,4 +650,24 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
+
+    /// An account named as Polybius is (one made before the name was kept for Polybius) is credited with its own commits,
+    /// never with Polybius's: their address is one no username makes.
+    #[test]
+    fn no_account_is_credited_with_polybius_s_own_commits() {
+        let named = someone(crate::auth::OWN_HANDLE, "Polybius", false, None);
+        let history = [Held {
+            user: named.id,
+            handle: named.username.clone(),
+            since: 0,
+            until: None,
+            at_creation: true,
+            workspace: None,
+        }];
+        let authors = Authors::of(std::slice::from_ref(&named), &history, "https://host.example");
+        let own = crate::repos::Identity::polybius("https://host.example");
+        assert_eq!(own.address, "polybius+notes@host.example");
+        assert_eq!(authors.party(&own.address, 1_000), None);
+        assert_eq!(authors.party("polybius@host.example", 1_000), Some(named.id));
+    }
 }

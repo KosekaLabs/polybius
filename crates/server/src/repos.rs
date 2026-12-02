@@ -9,7 +9,7 @@
 
 use polybius_protocol::words::words;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::IpAddr,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
@@ -116,6 +116,13 @@ pub fn host_of(public_origin: &str) -> &str {
 }
 
 impl Identity {
+    /// Polybius itself, for what it commits on its own, for no one (a channel's notes following other channels' new
+    /// slugs, see `slugs`): `Polybius <polybius+notes@host>`, the name its own entries in the logs go by, at an address
+    /// no username can make (none has a `+`), so that no account is ever credited with what it commits.
+    pub fn polybius(public_origin: &str) -> Self {
+        Self { name: "Polybius".to_owned(), address: format!("{}+notes@{}", crate::auth::OWN_HANDLE, host_of(public_origin)) }
+    }
+
     pub fn of(user: &User, public_origin: &str) -> Self {
         let host = host_of(public_origin);
         // Git refuses a name with no letter or digit in it (or with control characters): the username stands in.
@@ -564,11 +571,22 @@ impl Git {
         (commits, total)
     }
 
-    /// Whether `ancestor` is in the history of `descendant`.
-    pub async fn is_ancestor(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> bool {
-        match self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 1024).await {
-            Ok(ran) => ran.ok,
-            Err(_) => true,
+    /// Whether `ancestor` is in the history of `descendant` (not if the repository no longer has it at all). An error if
+    /// git cannot say: it failed or took too long, the commits both there.
+    pub async fn is_ancestor(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> ApiResult<bool> {
+        let ran = self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 4096).await?;
+        match ran.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => {
+                let object = format!("{ancestor}^{{commit}}");
+                let found = self.run(repo, &["rev-parse", "--verify", "-q", &object], None, 4096).await?;
+                if found.ok {
+                    tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
+                    return Err(ApiError::Internal);
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -1068,45 +1086,36 @@ async fn forget_import(git: &Git, repo: &FsPath) {
 /// A repository's name, from its conversation's: lowercase letters, digits and hyphens (`direct` for a direct
 /// conversation), unique in the workspace (the conversation's number added if another has it).
 async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<String> {
-    let mut slug = String::new();
-    for c in channel.name.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c);
-        } else if !slug.ends_with('-') && !slug.is_empty() {
-            slug.push('-');
+    let mut taken = HashSet::new();
+    {
+        let conn = state.db.conn().await;
+        let sql = "SELECT name FROM repositories WHERE name IS NOT NULL AND channel_id != ?1";
+        let mut rows = conn.query(sql, [channel.id]).await?;
+        while let Some(row) = rows.next().await? {
+            taken.insert(row.get::<String>(0)?);
         }
     }
-    let slug = slug.trim_end_matches('-').chars().take(48).collect::<String>();
-    let slug = if channel.kind == ChannelKind::Direct || slug.is_empty() { "direct".to_owned() } else { slug };
-    // The slug, else with the conversation's number, else with a counter after it, until one is free.
-    let mut candidates = vec![slug.clone(), format!("{slug}-{}", channel.id)];
-    candidates.extend((2..1000).map(|n| format!("{slug}-{}-{n}", channel.id)));
-    for name in candidates {
-        let taken = {
-            let conn = state.db.conn().await;
-            let mut rows = conn
-                .query("SELECT 1 FROM repositories WHERE name = ?1 AND channel_id != ?2", (name.as_str(), channel.id))
-                .await?;
-            rows.next().await?.is_some()
-        };
-        if !taken {
-            return Ok(name);
-        }
-    }
-    Err(ApiError::Internal)
+    repository_name_among(&channel.name, channel.kind, channel.id, &taken).ok_or(ApiError::Internal)
 }
 
-/// A channel renamed: its repository's name follows (see `slugs`).
-pub async fn rename_repository(state: &AppState, channel: &Channel) {
-    let renamed = async {
-        let name = repository_name(state, channel).await?;
-        state.db.conn().await.execute("UPDATE repositories SET name = ?1 WHERE channel_id = ?2", (name.as_str(), channel.id)).await?;
-        Ok::<_, ApiError>(())
+/// The name a repository takes from its conversation's slug `slug` (its kind `kind`, its number `id`), when the other
+/// repositories have the names `taken`: the slug as letters, digits and hyphens, else with the conversation's number,
+/// else with a counter after that, the first that is free. None when none is.
+pub(crate) fn repository_name_among(slug: &str, kind: ChannelKind, id: Id, taken: &HashSet<String>) -> Option<String> {
+    let mut name = String::new();
+    for c in slug.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else if !name.ends_with('-') && !name.is_empty() {
+            name.push('-');
+        }
     }
-    .await;
-    if let Err(e) = renamed {
-        tracing::error!("Could not rename #{}'s repository: {e:?}", channel.name);
-    }
+    let name = name.trim_end_matches('-').chars().take(48).collect::<String>();
+    let name = if kind == ChannelKind::Direct || name.is_empty() { "direct".to_owned() } else { name };
+    std::iter::once(name.clone())
+        .chain(std::iter::once(format!("{name}-{id}")))
+        .chain((2..1000).map(|n| format!("{name}-{id}-{n}")))
+        .find(|candidate| !taken.contains(candidate))
 }
 
 /// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on the
