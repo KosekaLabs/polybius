@@ -937,50 +937,55 @@ pub async fn choose(state: &AppState, who: Option<&User>, form: &EditUpdates) ->
     }
     // (Where it updates from is settled first, from the settings as they were: a source given alone changes no mode.)
     establish(state).await?;
-    if let Some(repository) = &form.releases {
-        let repository = if repository.trim().is_empty() {
-            DEFAULT_RELEASES.to_owned()
-        } else {
-            checked_repository(repository).map_err(|e| ApiError::BadRequest(e.into()))?
-        };
-        set_setting(&state.accounts, RELEASES, Some(&repository)).await?;
+    // Everything given is checked first, and only then written: a change refused changes nothing, not even the rest.
+    let repository = match form.releases.as_deref().map(str::trim) {
+        Some("") => Some(DEFAULT_RELEASES.to_owned()),
+        Some(given) => Some(checked_repository(given).map_err(|e| ApiError::BadRequest(e.into()))?),
+        None => None,
+    };
+    let source = match form.source.as_deref().map(str::trim) {
+        Some("") => Some(DEFAULT_SOURCE.to_owned()),
+        Some(given) => Some(checked_source(given).map_err(|e| ApiError::BadRequest(e.into()))?),
+        None => None,
+    };
+    // (Some(None): the default followed.)
+    let follows = match form.follows.as_deref().map(str::trim) {
+        Some("") => Some(None),
+        Some(given) => Some(Some(Follow::parse(given).ok_or_else(|| {
+            ApiError::BadRequest(
+                format!("{given} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).").into(),
+            )
+        })?)),
+        None => None,
+    };
+    // (What may be followed is the mode's as it will be: the one given, else the one there is.)
+    let mode_then = match form.mode {
+        Some(mode) => mode,
+        None => mode(state).await?,
+    };
+    if let Some(Some(follow @ Follow::Branch(_))) = &follows
+        && mode_then == UpdateMode::Releases
+    {
+        return Err(ApiError::BadRequest(
+            format!(
+                "Polybius installs releases: it follows a version (v1) or a tag (v1-alameda.0), not {}. A branch is \
+                 followed in developer mode.",
+                follow.name()
+            )
+            .into(),
+        ));
     }
-    if let Some(source) = &form.source {
-        let source = if source.trim().is_empty() {
-            DEFAULT_SOURCE.to_owned()
-        } else {
-            checked_source(source).map_err(|e| ApiError::BadRequest(e.into()))?
-        };
-        set_setting(&state.accounts, SOURCE, Some(&source)).await?;
+    if let Some(repository) = &repository {
+        set_setting(&state.accounts, RELEASES, Some(repository)).await?;
+    }
+    if let Some(source) = &source {
+        set_setting(&state.accounts, SOURCE, Some(source)).await?;
     }
     if let Some(mode) = form.mode {
         set_setting(&state.accounts, MODE, Some(mode_name(mode))).await?;
     }
-    if let Some(follows) = &form.follows {
-        if follows.trim().is_empty() {
-            set_setting(&state.accounts, FOLLOWS, None).await?;
-        } else {
-            let follow = Follow::parse(follows).ok_or_else(|| {
-                ApiError::BadRequest(
-                    format!(
-                        "{} is neither a version branch (v1), dev, another branch, nor a tag (v1-alameda.0).",
-                        follows.trim()
-                    )
-                    .into(),
-                )
-            })?;
-            if matches!(follow, Follow::Branch(_)) && mode(state).await? == UpdateMode::Releases {
-                return Err(ApiError::BadRequest(
-                    format!(
-                        "Polybius installs releases: it follows a version (v1) or a tag (v1-alameda.0), not {}. A \
-                         branch is followed in developer mode.",
-                        follow.name()
-                    )
-                    .into(),
-                ));
-            }
-            set_setting(&state.accounts, FOLLOWS, Some(&follow.name())).await?;
-        }
+    if let Some(follows) = &follows {
+        set_setting(&state.accounts, FOLLOWS, follows.as_ref().map(Follow::name).as_deref()).await?;
     }
     Ok(())
 }
@@ -1632,6 +1637,49 @@ mod tests {
         assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
         assert_eq!(source(&state).await.unwrap(), "https://github.com/KosekaLabs/polybius.git");
         assert_eq!(follows(&state).await.unwrap(), Follow::Branch("dev".into()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_change_refused_changes_nothing() {
+        let (state, data, _) = people("updates-refused").await;
+        let local = "/srv/ada/polybius.git";
+        set(&state, Some(local), Some("dev")).await;
+        let settings = || async {
+            let mut all = Vec::new();
+            for key in [MODE, RELEASES, SOURCE, FOLLOWS] {
+                all.push(setting(&state.accounts, key).await.unwrap());
+            }
+            all
+        };
+        let before = settings().await;
+        // To the releases, still following a branch: refused, and the mode stays developer mode.
+        let to_releases = EditUpdates {
+            mode: Some(UpdateMode::Releases),
+            releases: Some("https://github.com/ada/polybius".into()),
+            follows: Some("dev".into()),
+            ..EditUpdates::default()
+        };
+        assert!(matches!(choose(&state, None, &to_releases).await, Err(ApiError::BadRequest(_))));
+        assert_eq!(settings().await, before);
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Developer);
+        // A follow that names nothing, or a repository or a source that is not one: nothing written either.
+        for wrong in [
+            EditUpdates { source: Some("/srv/bo/polybius.git".into()), follows: Some("a..b".into()), ..EditUpdates::default() },
+            EditUpdates { mode: Some(UpdateMode::Releases), releases: Some("ftp://x/y/z".into()), ..EditUpdates::default() },
+            EditUpdates { follows: Some("v2".into()), source: Some("ext::sh".into()), ..EditUpdates::default() },
+        ] {
+            assert!(matches!(choose(&state, None, &wrong).await, Err(ApiError::BadRequest(_))), "{wrong:?}");
+            assert_eq!(settings().await, before, "{wrong:?}");
+        }
+        // The same move, following a version: all of it is written.
+        let to_releases = EditUpdates { follows: Some("v1".into()), ..to_releases };
+        choose(&state, None, &to_releases).await.unwrap();
+        assert_eq!(mode(&state).await.unwrap(), UpdateMode::Releases);
+        assert_eq!(releases(&state).await.unwrap(), "https://github.com/ada/polybius");
+        assert_eq!(follows(&state).await.unwrap(), Follow::Version(1));
+        assert_eq!(source(&state).await.unwrap(), local);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
