@@ -1035,14 +1035,12 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
     let copied = || {
         for (from, to) in &parts {
             let Some(from) = from else { continue };
-            let Ok(kind) = std::fs::symlink_metadata(from) else { continue };
+            if std::fs::symlink_metadata(from).is_err() {
+                continue;
+            }
             let to = staged(to);
             std::fs::create_dir_all(to.parent().unwrap_or(FsPath::new("/")))?;
-            if kind.is_dir() {
-                copy_folder(from, &to, copy_timed)?;
-            } else if kind.is_file() {
-                copy_timed(from, &to)?;
-            }
+            copy_restored(from, &to)?;
         }
         // What is swapped: each part (one in another comes with it), and each channel's repository and data folder
         // there now (one the backup does not have goes aside).
@@ -1095,23 +1093,38 @@ pub async fn restore(layout: &Layout, backup: &FsPath) -> std::io::Result<PathBu
 
 /// Copies a folder as it is (no links), for a restore.
 pub fn copy_plain(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
-    copy_folder(from, to, |from, to| std::fs::copy(from, to).map(drop))
-}
-
-/// Copies a folder as it is (no links), each file by `file`: plainly (`copy_plain`), or with its time (`copy_timed`,
-/// for what a restore puts back).
-fn copy_folder(from: &FsPath, to: &FsPath, file: fn(&FsPath, &FsPath) -> std::io::Result<()>) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)?.flatten() {
         let (source, target) = (entry.path(), to.join(entry.file_name()));
         let kind = std::fs::symlink_metadata(&source)?;
         if kind.is_dir() {
-            copy_folder(&source, &target, file)?;
+            copy_plain(&source, &target)?;
         } else if kind.is_file() {
-            file(&source, &target)?;
+            std::fs::copy(&source, &target)?;
         }
     }
     Ok(())
+}
+
+/// Puts back what a backup kept at `from` (a file, a folder, or a symbolic link) at `to`, as it was: each file with its
+/// time (`copy_timed`), each symbolic link as a link to what it named. What cannot be read fails the whole copy, never
+/// left out unsaid; anything else (a socket, say) is no part of a backup.
+fn copy_restored(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(from)?;
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+    } else if kind.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_restored(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if kind.is_file() {
+        copy_timed(from, to)
+    } else {
+        Ok(())
+    }
 }
 
 /// Copies a file with its time (when it was last written), as a backup keeps it: what reads that time reads the same
@@ -1156,6 +1169,36 @@ mod tests {
         for not in ["2026-11-13-030000.partial", "archive", "2026-11-13", "2026_11_13-030000"] {
             assert!(!is_backup_name(not), "{not}");
         }
+    }
+
+    #[test]
+    fn a_restore_puts_back_links_as_links_and_fails_on_what_it_cannot_read() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let folder = std::env::temp_dir().join(format!("polybius-restored-{}", std::process::id()));
+        let (kept, put_back) = (folder.join("kept"), folder.join("put-back"));
+        std::fs::create_dir_all(kept.join("inner")).unwrap();
+        std::fs::write(kept.join("inner/key"), "key").unwrap();
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(kept.join("inner/key")).unwrap().set_modified(made).unwrap();
+        // A link to a file beside it, and one to nothing there: each comes back naming what it named.
+        symlink("inner/key", kept.join("current")).unwrap();
+        symlink("/nowhere/at/all", kept.join("gone")).unwrap();
+        copy_restored(&kept, &put_back).unwrap();
+        assert_eq!(std::fs::read_to_string(put_back.join("inner/key")).unwrap(), "key");
+        assert_eq!(std::fs::metadata(put_back.join("inner/key")).unwrap().modified().unwrap(), made);
+        assert_eq!(std::fs::read_link(put_back.join("current")).unwrap(), FsPath::new("inner/key"));
+        assert_eq!(std::fs::read_to_string(put_back.join("current")).unwrap(), "key");
+        assert_eq!(std::fs::read_link(put_back.join("gone")).unwrap(), FsPath::new("/nowhere/at/all"));
+        // A folder it cannot read fails the copy, rather than coming back empty.
+        let locked = kept.join("inner");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let again = copy_restored(&kept, &folder.join("again"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert!(again.is_err());
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]
