@@ -499,15 +499,26 @@ async fn settle_one(state: &AppState) -> ApiResult<()> {
 /// stopped is told at its next start too.
 const UNTOLD: &str = "instructions_default_untold";
 
-/// Once the sessions kept through a restart are taken back: when `settle` wrote any workspace's instructions (at this
-/// start, or as a command ran while the server was stopped), every session under way is told to read the file again,
-/// as when the heads change it (each process that starts later reads it anew). Answers how many sessions it reached.
+/// Once the sessions kept through a restart are taken back: for each workspace whose instructions `settle` wrote (at
+/// this start, or as a command ran while the server was stopped), every session of its agents under way is told to read
+/// the file again, as when the heads change it (each process that starts later reads it anew); the other workspaces'
+/// sessions are told nothing. Answers how many sessions it reached.
 pub async fn tell_sessions(install: &crate::workspaces::Installation) -> usize {
-    let mut untold = false;
+    let mut reached = 0;
+    for workspace in untold(install).await {
+        reached += crate::work::tell_workspace_sessions(workspace, &renewed()).await;
+    }
+    reached
+}
+
+/// The workspaces whose instructions `settle` wrote and whose sessions were not told yet (see `UNTOLD`), each marked as
+/// told now.
+async fn untold(install: &crate::workspaces::Installation) -> Vec<polybius_protocol::Id> {
+    let mut untold = Vec::new();
     for state in install.all() {
         match crate::db::setting(&state.db, UNTOLD).await {
             Ok(Some(_)) => match crate::db::set_setting(&state.db, UNTOLD, None).await {
-                Ok(()) => untold = true,
+                Ok(()) => untold.push(state.workspace.id),
                 Err(e) => tracing::warn!("Workspace {}'s instructions could not be marked as told: {e:?}", state.workspace.id),
             },
             Ok(None) => {}
@@ -516,10 +527,7 @@ pub async fn tell_sessions(install: &crate::workspaces::Installation) -> usize {
             }
         }
     }
-    if !untold {
-        return 0;
-    }
-    crate::work::tell_every_session(&renewed()).await
+    untold
 }
 
 /// What the sessions are told once `settle` wrote the workspace's instructions: to read them again.
@@ -655,6 +663,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// Only the workspaces whose file a start wrote have their sessions told.
+    #[tokio::test]
+    async fn only_the_workspaces_whose_file_changed_are_told() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("conduct-told").await;
+        let second = crate::workspaces::create(&state.install(), Some(&users[0]), "Second").await.unwrap();
+        settle(&state.install()).await;
+        untold(&state.install()).await;
+        std::fs::write(second.layout.instructions(), format!("# Old rules\n\n{MARK}\n\n# Ours\n")).unwrap();
+        settle(&state.install()).await;
+        assert_eq!(untold(&state.install()).await, [second.workspace.id]);
+        assert!(untold(&state.install()).await.is_empty(), "told once");
+        drop((state, second));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[tokio::test]
     async fn files_that_follow_the_default_get_its_new_version_and_others_are_never_touched() {
         let (state, data, _) = crate::agent_tools::tests::workspace("conduct-follows").await;
@@ -672,6 +695,7 @@ mod tests {
         assert!(crate::db::setting(&state.db, UNTOLD).await.unwrap().is_some());
         tell_sessions(&state.install()).await;
         assert_eq!(crate::db::setting(&state.db, UNTOLD).await.unwrap(), None);
+        assert!(untold(&state.install()).await.is_empty());
         assert!(renewed().ends_with("read /workspace/AGENTS.md again."));
         // Current already: nothing is written, nothing to tell.
         settle(&state.install()).await;
