@@ -297,7 +297,7 @@ async fn move_one(db: &Db, layout: &Layout, fallback: Option<Option<String>>) ->
 }
 
 /// That a workspace's conduct was moved into its instructions (so a later start does not move the default in again).
-const MOVED: &str = "agent_conduct_moved";
+pub(crate) const MOVED: &str = "agent_conduct_moved";
 
 /// That a workspace's instructions were looked at once for a version of the default they begin with (see `adopt`), so
 /// a file its heads made their own later is never taken for the default.
@@ -345,10 +345,9 @@ async fn adopt(state: &AppState) -> ApiResult<()> {
     }
     let now = read(layout, "to see whether they begin with the default")?;
     if let Some(now) = now.as_deref()
-        && parts(now).default.is_none()
-        && let Some(split) = split(now)
+        && let Some((new, split)) = adopted(now)
     {
-        rewrite(layout, Some(now), &compose(split.own), "The workspace's instructions could not follow the default")?;
+        rewrite(layout, Some(now), &new, "The workspace's instructions could not follow the default")?;
         tracing::info!(
             "The workspace's {} began with Polybius's default: it follows the default now, the rest its own part",
             crate::work::INSTRUCTIONS
@@ -358,6 +357,16 @@ async fn adopt(state: &AppState) -> ApiResult<()> {
         crate::db::set_setting(db, UNTOLD, Some("1")).await?;
     }
     crate::db::set_setting(db, ADOPTED, Some("1")).await
+}
+
+/// `now`, a workspace's file, as `adopt` would write it: when it follows no default and begins with a version of the
+/// default Polybius shipped (see `split`), the default followed and the rest its own part, with the split.
+fn adopted(now: &str) -> Option<(String, Split<'_>)> {
+    if parts(now).default.is_some() {
+        return None;
+    }
+    let split = split(now)?;
+    Some((compose(split.own), split))
 }
 
 /// What the workspace's log says of its file split after a version of the default (see `adopt`), `taken` the lines of
@@ -385,13 +394,74 @@ fn split_said(taken: &[&str]) -> String {
 /// its own part kept. One that follows none, or no file, is never touched. Answers whether it was written.
 fn follow(layout: &Layout) -> ApiResult<bool> {
     let Some(now) = read(layout, "to bring in the default's new version")? else { return Ok(false) };
-    let Parts { default: Some(default), own } = parts(&now) else { return Ok(false) };
-    if default == DEFAULT.trim_end() {
-        return Ok(false);
-    }
-    rewrite(layout, Some(&now), &compose(own), "The default's new version could not be written into the workspace's instructions")?;
+    let Some(new) = followed(&now) else { return Ok(false) };
+    rewrite(layout, Some(&now), &new, "The default's new version could not be written into the workspace's instructions")?;
     tracing::info!("The workspace's {} has the default's new version", crate::work::INSTRUCTIONS);
     Ok(true)
+}
+
+/// `now`, a workspace's file, with the default as it is now, when it follows an older version of it (see `follow`).
+fn followed(now: &str) -> Option<String> {
+    let Parts { default: Some(default), own } = parts(now) else { return None };
+    (default != DEFAULT.trim_end()).then(|| compose(own))
+}
+
+/// What a start of this version would do to a workspace's `AGENTS.md` (see `settle`), as the migration's rehearsal
+/// says it of a copy of the real data, changing nothing.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Planned {
+    /// The agents' conduct of before would be put at its head (see `into_instructions`).
+    pub moved: bool,
+    /// It would be split after the version of the default it begins with, and follow the default (see `adopt`): the
+    /// lines of that version taken as rules of today's default, in the default's words, as the workspace's log would
+    /// name them.
+    pub split: Option<Vec<String>>,
+    /// Its default part would be brought to this version's (see `follow`).
+    pub followed: bool,
+    /// Its own part after, in bytes and lines (none: there would be no file).
+    pub own: Option<(usize, usize)>,
+}
+
+/// What `settle` would do to the file `now` (none: there is none) of the workspace whose database is `db`, the
+/// installation's accounts being `accounts` (none: not known; the conduct of before is then the workspace's own, or the
+/// default), in its order, changing nothing (see `Planned`).
+pub async fn planned(db: &Db, accounts: Option<&Db>, now: Option<&str>) -> ApiResult<Planned> {
+    let mut planned = Planned::default();
+    let mut text = now.map(str::to_owned);
+    let mut adopted_already = crate::db::setting(db, ADOPTED).await?.is_some();
+    let own = given(db).await?;
+    if own.is_some() || crate::db::setting(db, MOVED).await?.is_none() {
+        let fallback = match accounts {
+            Some(accounts) => given(accounts).await?,
+            None => None,
+        };
+        if let Some(conduct) = own.or(fallback).unwrap_or_else(|| Some(DEFAULT.to_owned()))
+            && let Some(new) = with_conduct(text.as_deref(), &conduct)
+        {
+            planned.moved = true;
+            text = Some(new);
+        }
+        // (Moved, the default given is the default followed: nothing to adopt, see `move_one`.)
+        adopted_already = true;
+    }
+    if !adopted_already {
+        let split = text.as_deref().and_then(adopted).map(|(new, split)| {
+            (new, split.taken.iter().map(|line| (*line).to_owned()).collect::<Vec<String>>())
+        });
+        if let Some((new, taken)) = split {
+            planned.split = Some(taken);
+            text = Some(new);
+        }
+    }
+    if let Some(new) = text.as_deref().and_then(followed) {
+        planned.followed = true;
+        text = Some(new);
+    }
+    planned.own = text.as_deref().map(|text| {
+        let own = parts(text).own;
+        (own.len(), own.lines().count())
+    });
+    Ok(planned)
 }
 
 /// As the server starts (and before a command run on the workspaces themselves): the agents' conduct of before taken
@@ -759,6 +829,14 @@ mod tests {
         let own = "# Our workspace\n\n- **Ada** is its admin.\n";
         let before = format!("{}\n{own}", amended_by_hand());
         std::fs::write(state.layout.instructions(), &before).unwrap();
+        // What the migration's rehearsal says a start would do, changing nothing: the split, with the lines taken as the
+        // log names them, and the own part's size.
+        let taken: Vec<String> = split(&before).unwrap().taken.iter().map(|line| (*line).to_owned()).collect();
+        assert!(!taken.is_empty());
+        let plan = planned(&state.db, Some(&state.install().accounts), Some(&before)).await.unwrap();
+        let expected = Planned { moved: false, split: Some(taken), followed: false, own: Some((own.len(), 3)) };
+        assert_eq!(plan, expected);
+        assert_eq!(read().as_deref(), Some(before.as_str()));
         settle(&state.install()).await;
         assert_eq!(read().as_deref(), Some(compose(own).as_str()));
         let history = std::fs::read_dir(state.layout.instructions_history()).map_or(0, Iterator::count);
@@ -776,8 +854,20 @@ mod tests {
         // Once: turned off since (the own part alone, though it began with a version), it stays so.
         let off = format!("{}\n\n{own}", DEFAULT.trim_end());
         std::fs::write(state.layout.instructions(), &off).unwrap();
+        let plan = planned(&state.db, None, Some(&off)).await.unwrap();
+        assert_eq!(plan, Planned { own: Some((off.len(), off.lines().count())), ..Planned::default() });
         settle(&state.install()).await;
         assert_eq!(read().as_deref(), Some(off.as_str()));
+        // A file that follows an older default would get this version's; one with no conduct moved yet, the default at
+        // its head; with no file and the conduct moved, none is made.
+        let older = format!("# Old rules\n\n{MARK}\n\n{own}");
+        let plan = planned(&state.db, None, Some(&older)).await.unwrap();
+        assert_eq!(plan, Planned { followed: true, own: Some((own.len(), 3)), ..Planned::default() });
+        assert_eq!(planned(&state.db, None, None).await.unwrap(), Planned::default());
+        crate::db::set_setting(&state.db, MOVED, None).await.unwrap();
+        let plan = planned(&state.db, None, Some("# Ours\n")).await.unwrap();
+        assert_eq!(plan, Planned { moved: true, own: Some((7, 1)), ..Planned::default() });
+        crate::db::set_setting(&state.db, MOVED, Some("1")).await.unwrap();
         // The conduct of before moved in, the default given: a version the file began with is not given twice.
         assert_eq!(with_conduct(Some(&before), DEFAULT), Some(compose(own)));
         drop(state);

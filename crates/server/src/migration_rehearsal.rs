@@ -2,7 +2,9 @@
 //! of the real data, never on the data itself, to see that it reads and migrates it. Each database of the installation
 //! (its accounts, and every workspace's) is copied into a folder of its own, marked as a rehearsal's (`MARK`: a folder
 //! without it is refused, so the live data folder is never taken for one), opened by the new version's code, brought
-//! to its schema and read through, every row of every table (`Db::rehearse`); then the copies go. An update runs it on
+//! to its schema and read through, every row of every table (`Db::rehearse`); what a start does with the data before
+//! it serves is run on the copies, or said (`started`): what it would do to each workspace's instructions for agents
+//! (its `AGENTS.md`, copied beside its database) is said, changing nothing; then the copies go. An update runs it on
 //! the new binary with copies it made itself, each taken whole while its database is held (see `deploy`); run by hand,
 //! it copies the data folder's files itself, into the data folder, and tries once more before failing, as the server
 //! may have been writing one while it was copied (a copy torn that way could also pass: the update's own is the sure
@@ -15,9 +17,13 @@ use std::{
 
 use crate::db::{Db, MIGRATIONS};
 
-/// The accounts' copy in a rehearsal's folder; each workspace's is `workspaces/<its folder>.db`.
+/// The accounts' copy in a rehearsal's folder; each workspace's is `workspaces/<its folder>.db`, and the copy of its
+/// instructions for agents, if it has any, `workspaces/<its folder>.AGENTS.md` (see `instructions_copy`).
 pub const ACCOUNTS: &str = "accounts.db";
 pub const WORKSPACES: &str = "workspaces";
+/// The file that says the workspaces' instructions for agents were copied with their databases (copies an older
+/// version made have none: what a start would do to them is then not said).
+pub const INSTRUCTIONS: &str = ".instructions";
 /// The file that marks a folder as a rehearsal's copies.
 pub const MARK: &str = ".rehearsal";
 /// The start of a rehearsal folder's name, in the data folder or beside the database's copies.
@@ -35,6 +41,29 @@ pub async fn copy_database(from: &Path, to: &Path) -> io::Result<()> {
         tokio::fs::copy(&log, &log_to).await?;
     }
     Ok(())
+}
+
+/// Where the copy of a workspace's instructions for agents goes, beside its database's copy `database`
+/// (`workspaces/<its folder>.db`).
+pub fn instructions_copy(database: &Path) -> PathBuf {
+    let stem = database.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    database.with_file_name(format!("{stem}.{}", crate::work::INSTRUCTIONS))
+}
+
+/// Copies a workspace's instructions for agents (`from`: its `AGENTS.md`, followed if it is a link) beside its
+/// database's copy `database`, if it has any.
+pub async fn copy_instructions(from: &Path, database: &Path) -> io::Result<()> {
+    match tokio::fs::read(from).await {
+        Ok(text) => tokio::fs::write(instructions_copy(database), text).await,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Marks the rehearsal folder `folder` as holding the workspaces' instructions with their databases (see
+/// `INSTRUCTIONS`), once they are all copied.
+pub fn instructions_copied(folder: &Path) -> io::Result<()> {
+    std::fs::write(folder.join(INSTRUCTIONS), "The workspaces' instructions for agents are copied beside their databases.\n")
 }
 
 fn with_end(path: &Path, end: &str) -> PathBuf {
@@ -61,7 +90,7 @@ pub fn remove_old(parent: &Path) {
 }
 
 /// Copies the databases of the installation in the data folder `data` (its `accounts.db`, and every
-/// `workspaces/<folder>/workspace.db`) into `into`: how many.
+/// `workspaces/<folder>/workspace.db`, with the workspace's `AGENTS.md`) into `into`: how many databases.
 async fn copy_installation(data: &Path, into: &Path) -> io::Result<usize> {
     let mut copied = 0;
     let accounts = data.join(crate::accounts::FILE);
@@ -80,10 +109,13 @@ async fn copy_installation(data: &Path, into: &Path) -> io::Result<usize> {
     for folder in folders {
         let database = folder.join("workspace.db");
         if let (true, Some(name)) = (database.is_file(), folder.file_name()) {
-            copy_database(&database, &into.join(WORKSPACES).join(format!("{}.db", name.to_string_lossy()))).await?;
+            let to = into.join(WORKSPACES).join(format!("{}.db", name.to_string_lossy()));
+            copy_database(&database, &to).await?;
+            copy_instructions(&folder.join(crate::work::INSTRUCTIONS), &to).await?;
             copied += 1;
         }
     }
+    instructions_copied(into)?;
     Ok(copied)
 }
 
@@ -130,7 +162,8 @@ async fn check(
         said.push(format!("{name}: {migrated}, {} tables and {} rows read", done.tables, done.rows));
     }
     if accounts == crate::accounts::ACCOUNT_MIGRATIONS && workspaces == MIGRATIONS {
-        said.extend(started(&databases, signs).await?);
+        let instructions = folder.join(INSTRUCTIONS).is_file();
+        said.extend(started(&databases, signs, instructions).await?);
     }
     Ok(said)
 }
@@ -138,13 +171,16 @@ async fn check(
 /// Runs on the copies `databases` (the accounts' first, if copied, then each workspace's: what it is, where), migrated,
 /// what a start of this version does with the data before it serves, in its order, each step that a start does once
 /// only if no start did it already, the installation's signing keys being `signs`: which handle each party held when
-/// is brought up to date (`handle_history::reconcile`), then in each workspace its messages' mentions and their
-/// histories are kept by id (`mentions::convert_in`, `message_edits::convert_in`), and the slugs it would move are said
-/// (`slugs::planned`, changing nothing). A line for each that would change something, saying how much; an error if a
-/// step fails, or a message's history cannot be read back after them.
+/// is brought up to date (`handle_history::reconcile`), then in each workspace what it would do to its instructions
+/// for agents is said (`conduct::planned`, changing nothing; if they were copied, `instructions`), its messages'
+/// mentions and their histories are kept by id (`mentions::convert_in`, `message_edits::convert_in`), and the slugs it
+/// would move are said (`slugs::planned`, changing nothing). A line for each that would change something, saying how
+/// much, and one for each workspace's instructions; an error if a step fails, or a message's history cannot be read
+/// back after them.
 async fn started(
     databases: &[(String, PathBuf, &[&str])],
     signs: &[crate::handle_history::Sign],
+    instructions: bool,
 ) -> Result<Vec<String>, String> {
     let mut said = Vec::new();
     let open =
@@ -183,7 +219,25 @@ async fn started(
             )),
         }
     }
-    for (name, _, db) in &opened {
+    if !instructions && !opened.is_empty() {
+        said.push(
+            "the workspaces' instructions for agents were not copied (an older version made the copies): what their \
+             start would do to them is not said"
+                .to_owned(),
+        );
+    }
+    for (name, path, db) in &opened {
+        if instructions {
+            let copy = instructions_copy(path);
+            let text = match std::fs::read_to_string(&copy) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{name}: its instructions for agents could not be read ({e})")),
+            };
+            let planned = crate::conduct::planned(db, accounts.as_ref(), text.as_deref()).await;
+            let planned = planned.map_err(|e| format!("{name}: what its start would do to its instructions ({e:?})"))?;
+            said.push(instructions_said(name, &planned, text.is_some()));
+        }
         match &accounts {
             Some(accounts) => said.extend(kept_by_id(name, accounts, db).await?),
             None => said.push(format!("{name}: its mentions and histories are not checked, without the accounts' copy")),
@@ -202,6 +256,52 @@ async fn started(
         }
     }
     Ok(said)
+}
+
+/// What the workspace `name`'s start would do to its instructions for agents (`planned`, see `conduct::planned`): whether
+/// the agents' conduct of before would go at their head, whether the file would be split after a version of Polybius's
+/// default rules and follow the default (with each line of it taken as a rule of today's default, as the workspace's
+/// log would name it), whether its default part would be brought to this version's, and its own part's size after
+/// (`had`: whether it has the file now).
+fn instructions_said(name: &str, planned: &crate::conduct::Planned, had: bool) -> String {
+    let file = crate::work::INSTRUCTIONS;
+    let Some((bytes, lines)) = planned.own else {
+        return format!("{name}: it has no {file}, and its start would write none");
+    };
+    let mut done = Vec::new();
+    match (planned.moved, had) {
+        (true, true) => done.push(format!("put the agents' conduct of before at the head of its {file}")),
+        (true, false) => done.push(format!("write its {file}, with the agents' conduct of before")),
+        (false, _) => {}
+    }
+    if planned.split.is_some() {
+        done.push(format!(
+            "split its {file} after the version of Polybius's default rules it begins with, the file following the \
+             default from then on and what came after that version its own part"
+        ));
+    }
+    if planned.followed {
+        done.push(format!("bring the default part of its {file} to this version's"));
+    }
+    let size = format!("its own part: {lines} lines, {bytes} bytes");
+    if done.is_empty() {
+        return format!("{name}: its start would leave its {file} as it is ({size})");
+    }
+    let mut said = format!("{name}: its start would {} ({size} after)", done.join(", then "));
+    match planned.split.as_deref() {
+        Some([]) => said.push_str("; no line of it would be taken in other words than its own"),
+        Some(taken) => {
+            said.push_str(&format!(
+                "; these {} lines of it would be taken as rules of today's default, in the default's words:",
+                taken.len()
+            ));
+            for line in taken {
+                said.push_str(&format!("\n    {line}"));
+            }
+        }
+        None => {}
+    }
+    said
 }
 
 /// Keeps the messages and their histories of the workspace `name`'s copy `db` with mentions by id, as its start would
@@ -318,8 +418,14 @@ mod tests {
         new_folder(&copies).unwrap();
         assert_eq!(copy_installation(&data, &copies).await.unwrap(), 2);
         let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
-        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said.len(), 5, "{said:?}");
         assert!(said[0].starts_with("the accounts: at version"), "{said:?}");
+        // (Its conduct never moved, and no file: a start would write it, the default followed and no own part.)
+        assert_eq!(
+            said[2],
+            "the workspace ada: its start would write its AGENTS.md, with the agents' conduct of before (its own part: \
+             0 lines, 0 bytes after)"
+        );
         let last = MIGRATIONS.len();
         assert!(said[1].starts_with(&format!("the workspace ada: migrated from version {} to {last}", last - 1)), "{said:?}");
 
@@ -345,9 +451,9 @@ mod tests {
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
         let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
-        assert_eq!(said.len(), 5, "{said:?}");
-        assert_eq!(said[2], "the workspace ada: its start would keep 0 messages' mentions by id");
-        assert_eq!(said[4], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
+        assert_eq!(said.len(), 6, "{said:?}");
+        assert_eq!(said[3], "the workspace ada: its start would keep 0 messages' mentions by id");
+        assert_eq!(said[5], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
         let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
         let conn = copy.conn().await;
         let mut rows = conn.query("SELECT name FROM channels ORDER BY id", ()).await.unwrap();
@@ -390,7 +496,7 @@ mod tests {
         };
         let said = rehearse("sound").await.unwrap();
         assert_eq!(
-            said[2..],
+            said[3..],
             [
                 "the workspace ada: its start would keep 1 messages' mentions by id",
                 "the workspace ada: its start would keep 2 of 2 messages' histories with mentions by id: 1 would end with \
@@ -413,6 +519,52 @@ mod tests {
         drop(rows);
         drop(conn);
         drop(db);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The rehearsal says what a workspace's start would do to its instructions for agents, from their copy: here
+    /// split after the default they begin with, with the own part's size, the file itself left as it was. Copies made
+    /// without them (by an older version) say so.
+    #[tokio::test]
+    async fn what_a_start_would_do_to_the_instructions_is_said() {
+        let data = older_installation("instructions").await;
+        let file = data.join("workspaces/ada").join(crate::work::INSTRUCTIONS);
+        let text = format!("{}\n\n# Ours\n\nBe brief.\n", crate::conduct::DEFAULT.trim_end());
+        std::fs::write(&file, &text).unwrap();
+        let live = data.join("workspaces/ada/workspace.db");
+        let db = Db::open_as_is(&live.to_string_lossy()).await.unwrap();
+        crate::db::set_setting(&db, crate::conduct::MOVED, Some("1")).await.unwrap();
+        drop(db);
+        let copies = data.join(format!("{PREFIX}test"));
+        new_folder(&copies).unwrap();
+        copy_installation(&data, &copies).await.unwrap();
+        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        assert_eq!(
+            said[2],
+            "the workspace ada: its start would split its AGENTS.md after the version of Polybius's default rules it \
+             begins with, the file following the default from then on and what came after that version its own part \
+             (its own part: 3 lines, 18 bytes after); no line of it would be taken in other words than its own",
+            "{said:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // Lines taken in the default's words are each named, as the log would.
+        let planned = crate::conduct::Planned {
+            split: Some(vec!["- **Answer at once.** Ask Ada.".to_owned()]),
+            own: Some((18, 3)),
+            ..crate::conduct::Planned::default()
+        };
+        let line = instructions_said("the workspace ada", &planned, true);
+        let named = "; these 1 lines of it would be taken as rules of today's default, in the default's words:\n    \
+                     - **Answer at once.** Ask Ada.";
+        assert!(line.ends_with(named), "{line}");
+        // Copies an older version made, without the instructions.
+        let older = data.join(format!("{PREFIX}older"));
+        new_folder(&older).unwrap();
+        copy_installation(&data, &older).await.unwrap();
+        std::fs::remove_file(older.join(INSTRUCTIONS)).unwrap();
+        let said = check(&older, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        assert!(said[2].starts_with("the workspaces' instructions for agents were not copied"), "{said:?}");
+        assert!(!said.iter().any(|line| line.contains(crate::work::INSTRUCTIONS)), "{said:?}");
         let _ = std::fs::remove_dir_all(&data);
     }
 
