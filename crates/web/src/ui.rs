@@ -502,6 +502,55 @@ pub fn before_reorder() {
     }
 }
 
+/// Brings what a link led to (`target`: a message, a task) into view in `list`, and lights it up a moment, once it
+/// shows there: the element whose `attribute` is its `key`, looked for every 50 ms, for 3 s at most, as it loads.
+/// `target` is cleared once it is found (or given up on).
+pub fn light_up<T: Clone + PartialEq + 'static>(
+    target: Signal<Option<T>>,
+    list: NodeRef,
+    attribute: &'static str,
+    key: fn(&T) -> String,
+) {
+    create_effect(move || {
+        let Some(found) = target.get_clone() else { return };
+        look_for(target, list, format!("[{attribute}=\"{}\"]", key(&found)), found, 0);
+    });
+}
+
+fn look_for<T: Clone + PartialEq + 'static>(target: Signal<Option<T>>, list: NodeRef, selector: String, sought: T, tries: u32) {
+    gloo_timers::callback::Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
+        if !target.is_alive() || target.with_untracked(|t| t.as_ref() != Some(&sought)) {
+            return;
+        }
+        let found = list
+            .try_get()
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            .and_then(|l| l.query_selector(&selector).ok().flatten());
+        let Some(row) = found else {
+            if tries < 60 {
+                look_for(target, list, selector, sought, tries + 1);
+            } else {
+                target.set(None);
+            }
+            return;
+        };
+        let options = web_sys::ScrollIntoViewOptions::new();
+        options.set_block(web_sys::ScrollLogicalPosition::Center);
+        row.scroll_into_view_with_scroll_into_view_options(&options);
+        let classes = row.class_list();
+        let _ = classes.remove_1("lit");
+        // (Read again, so the light starts over for a link followed twice.)
+        let _ = row.client_width();
+        let _ = classes.add_1("lit");
+        gloo_timers::callback::Timeout::new(2_400, move || {
+            let _ = row.class_list().remove_1("lit");
+        })
+        .forget();
+        target.set(None);
+    })
+    .forget();
+}
+
 /// Whether an element shows: in sight (`in_sight`), and not in a view kept hidden under another (`layer_class`).
 pub fn shown(node: NodeRef) -> bool {
     in_sight(node)

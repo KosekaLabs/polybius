@@ -1889,7 +1889,7 @@ async function steps(page) {
 		await page.eval(`${link}.scrollIntoView({block: "center"})`)
 		await page.eval(`${link}.click()`)
 		const row = `document.querySelector('.msg[data-message="${far.said.id}"]')`
-		await page.until(`!!${row} && ${row}.classList.contains("msg-lit")`, "the message far back, lit up")
+		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the message far back, lit up")
 		await page.until(
 			`(() => { const r = ${row}.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight })()`,
 			"the message far back in view"

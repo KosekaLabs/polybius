@@ -1781,7 +1781,7 @@ fn conversation_body(
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
     let newer_ahead = load_newer_ahead(store, list);
-    light_up(store.conversation.target, list);
+    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string);
     let away = create_signal(false);
     // (Set only when it changes: a scroll otherwise changes nothing of the page.)
     let note_away = move || {
@@ -1905,55 +1905,12 @@ fn load_newer_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
     }
 }
 
-/// Brings the message a link led to into view in a list, and lights it up a moment, once it shows there (looked for
-/// every 50 ms, for 3 s at most, as its page loads).
-fn light_up(target: Signal<Option<Id>>, list: NodeRef) {
-    create_effect(move || {
-        let Some(id) = target.get() else { return };
-        look_for_target(target, list, id, 0);
-    });
-}
-
-fn look_for_target(target: Signal<Option<Id>>, list: NodeRef, id: Id, tries: u32) {
-    Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
-        if !target.is_alive() || target.get_untracked() != Some(id) {
-            return;
-        }
-        let found = list
-            .try_get()
-            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
-            .and_then(|l| l.query_selector(&format!("[data-message=\"{id}\"]")).ok().flatten());
-        let Some(row) = found else {
-            if tries < 60 {
-                look_for_target(target, list, id, tries + 1);
-            } else {
-                target.set(None);
-            }
-            return;
-        };
-        let options = web_sys::ScrollIntoViewOptions::new();
-        options.set_block(web_sys::ScrollLogicalPosition::Center);
-        row.scroll_into_view_with_scroll_into_view_options(&options);
-        let classes = row.class_list();
-        let _ = classes.remove_1("msg-lit");
-        // (Read again, so the light starts over for a link followed twice.)
-        let _ = row.client_width();
-        let _ = classes.add_1("msg-lit");
-        Timeout::new(2_400, move || {
-            let _ = row.class_list().remove_1("msg-lit");
-        })
-        .forget();
-        target.set(None);
-    })
-    .forget();
-}
-
 #[component]
 pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
-    light_up(store.thread.target, list);
+    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());
