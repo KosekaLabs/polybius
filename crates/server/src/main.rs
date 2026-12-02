@@ -696,6 +696,9 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     backups::schedule(state.clone());
     tools::schedule(state.clone());
     builds::start(&state);
+    // What the previews of the interface, removed since, left in the program's folder (see `deploy::tidy_previews`).
+    let layout = state.layout.clone();
+    tokio::task::spawn_blocking(move || deploy::tidy_previews(&layout));
     monitor::start(&state);
     terminal::start(&state);
     transcribe::start(&state);
