@@ -1473,7 +1473,7 @@ fn contained(
         command.arg("--ro-bind").arg(agent_tools.program().as_os_str()).arg(crate::approvals::RELAY_IN_CONTAINER);
         agent_tools.bind(&mut command);
     }
-    // The session's harness runs under this program's supervisor (see `drain`).
+    // The session's harness runs under this program's supervisor (see `supervisor`).
     if session && agent_tools.is_some() {
         command.arg(crate::approvals::RELAY_IN_CONTAINER).args(["session-run", "--"]);
     }
