@@ -472,6 +472,39 @@ pub(crate) fn update_target(layout: &Layout) -> Option<PathBuf> {
     (build.join(".git").join(MARK).is_file() && target.starts_with(&build) && target != build).then_some(target)
 }
 
+/// Removes what the previews of the interface (removed since) left in the program's folder: each built client in
+/// `previews/` (a folder holding an `index.html`), then `previews/` itself once empty, their log, and the folder they
+/// built in beside the updates' (`<build>-previews`, only if Polybius made it, marked so). Run once as the server
+/// starts, apart from it: the build folder alone may hold a Cargo target of several hundred megabytes.
+pub(crate) fn tidy_previews(layout: &Layout) {
+    let log = layout.update_log().with_file_name("preview.log");
+    let build = layout.build().map(|build| beside(&build, "-previews"));
+    tidy_previews_in(&layout.home().join("previews"), &log, build.as_deref());
+}
+
+fn tidy_previews_in(previews: &Path, log: &Path, build: Option<&Path>) {
+    let gone = |path: &Path, what: &str| match std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path)) {
+        Ok(()) => tracing::info!("Removed {what} the previews left, no longer used: {}", path.display()),
+        Err(e) => tracing::warn!("Could not remove {}: {e}", path.display()),
+    };
+    if let Ok(entries) = std::fs::read_dir(previews) {
+        for entry in entries.flatten() {
+            if entry.path().join("index.html").is_file() {
+                gone(&entry.path(), "a built client");
+            }
+        }
+        if std::fs::read_dir(previews).is_ok_and(|mut left| left.next().is_none()) {
+            gone(previews, "the folder");
+        }
+    }
+    if log.is_file() {
+        gone(log, "the log");
+    }
+    if let Some(build) = build.filter(|build| build.join(".git").join(MARK).is_file()) {
+        gone(build, "the build folder");
+    }
+}
+
 /// Whether an update (or a rollback) is under way.
 pub(crate) fn under_way() -> bool {
     RUNNING.try_lock().is_err()
@@ -3478,6 +3511,36 @@ pub(crate) mod tests {
         assert_eq!(by_whom(&claude, Some(&ada)), "Claude, for Ada");
         assert_eq!(by_whom(&ada, Some(&ada)), "Ada");
         assert!(time_now().ends_with(" UTC") && time_now().len() == 9);
+    }
+
+    #[test]
+    fn what_the_previews_left_is_removed_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("polybius-previews-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (previews, logs) = (root.join("previews"), root.join("logs"));
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(previews.join(folder)).unwrap();
+            std::fs::write(previews.join(folder).join("index.html"), "<html>").unwrap();
+        }
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("preview.log"), "built").unwrap();
+        std::fs::write(logs.join("update.log"), "kept").unwrap();
+        let ours = root.join("build-previews");
+        std::fs::create_dir_all(ours.join(".git")).unwrap();
+        std::fs::create_dir_all(ours.join("target/release")).unwrap();
+        std::fs::write(ours.join(".git").join(MARK), "").unwrap();
+        tidy_previews_in(&previews, &logs.join("preview.log"), Some(&ours));
+        assert!(!previews.exists() && !logs.join("preview.log").exists() && !ours.exists());
+        assert!(logs.join("update.log").is_file());
+
+        // A folder Polybius did not make, and what is not a built client, stay.
+        std::fs::create_dir_all(previews.join("notes")).unwrap();
+        std::fs::write(previews.join("notes").join("plan.md"), "mine").unwrap();
+        let theirs = root.join("theirs-previews");
+        std::fs::create_dir_all(theirs.join("target")).unwrap();
+        tidy_previews_in(&previews, &logs.join("preview.log"), Some(&theirs));
+        assert!(previews.join("notes/plan.md").is_file() && theirs.join("target").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The tests that start an update take turns: there is one update at a time.
