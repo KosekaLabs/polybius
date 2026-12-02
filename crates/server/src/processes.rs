@@ -1,5 +1,5 @@
-//! What `/proc` says of the server's processes: each one's parent, read the one way every caller shares (the
-//! supervisor's `drain`, `running`'s background tasks, `withdraw`'s containers); and a process held by a pidfd
+//! What `/proc` says of the server's processes: each one's parent, read the one way every caller shares (`running`'s
+//! background tasks, `withdraw`'s containers); and a process held by a pidfd
 //! (`Held`), whose number is never taken for another's.
 
 use std::{
