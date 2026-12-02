@@ -1,6 +1,9 @@
 {
 	"Parakeet Redux, on the server's processor: no recording leaves the server.": "Parakeet Redux, sur le processeur du serveur : aucun enregistrement ne quitte le serveur.",
 	"Loading the model…": "Chargement du modèle…",
+	"Could not decode the recording: the decoder failed": "Impossible de décoder l’enregistrement : le décodeur a échoué",
+	"given up": "abandonné",
+	"it cannot be sought in": "on ne peut pas s’y déplacer",
 	"Ready, holding {held} MiB of memory.": "Prêt, avec {held} Mio de mémoire.",
 	"Waiting: while {path} is there, the model is not loaded, and voice messages wait for it.": "En attente : tant que {path} est là, le modèle n’est pas chargé, et les messages vocaux l’attendent.",
 	"The model failed ({problem}): tried again in a minute.": "Le modèle a échoué ({problem}) : nouvel essai dans une minute.",
