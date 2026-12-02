@@ -285,6 +285,7 @@ async fn move_one(db: &Db, layout: &Layout, fallback: Option<Option<String>>) ->
         if let Some(new) = with_conduct(now.as_deref(), &conduct) {
             rewrite(layout, now.as_deref(), &new, "The agents' conduct could not be put into the workspace's instructions")?;
             tracing::info!("The agents' conduct is now at the head of the workspace's {}", crate::work::INSTRUCTIONS);
+            crate::db::set_setting(db, UNTOLD, Some("1")).await?;
         }
     }
     crate::db::set_setting(db, MODE, None).await?;
@@ -354,6 +355,7 @@ async fn adopt(state: &AppState) -> ApiResult<()> {
         );
         let entry = crate::logbook::Entry::new(crate::logbook::kind::SETTINGS, "Polybius", split_said(&split.taken));
         crate::logbook::write_workspace(state, entry).await;
+        crate::db::set_setting(db, UNTOLD, Some("1")).await?;
     }
     crate::db::set_setting(db, ADOPTED, Some("1")).await
 }
@@ -395,7 +397,8 @@ fn follow(layout: &Layout) -> ApiResult<bool> {
 /// As the server starts (and before a command run on the workspaces themselves): the agents' conduct of before taken
 /// in, once; a file that is a version of the default adopted as the default, once; then every file that follows the
 /// default gets its version of now (the update's), each workspace's own part as it was. Its sessions read the file as
-/// their processes start, after this.
+/// their processes start, after this; those kept through the restart are told to read it again once they are taken
+/// back, when it was written (see `tell_sessions`).
 ///
 /// Nothing here stops the start: a workspace whose file cannot be read or written (its disk full, say) is said in the
 /// server's log, and the others are settled all the same. Its file stays as it was, the default part of before at worst
@@ -415,8 +418,49 @@ pub async fn settle(install: &crate::workspaces::Installation) {
 /// Settles one workspace's file (see `settle`): adopted as the default, once, then the default's version of now.
 async fn settle_one(state: &AppState) -> ApiResult<()> {
     adopt(state).await?;
-    follow(&state.layout)?;
+    if follow(&state.layout)? {
+        crate::db::set_setting(&state.db, UNTOLD, Some("1")).await?;
+    }
     Ok(())
+}
+
+/// That a workspace's instructions were written as the server started (see `settle`), and the sessions kept through the
+/// restart not told yet (see `tell_sessions`). Kept in its settings, so a file a command rewrote while the server was
+/// stopped is told at its next start too.
+const UNTOLD: &str = "instructions_default_untold";
+
+/// Once the sessions kept through a restart are taken back: when `settle` wrote any workspace's instructions (at this
+/// start, or as a command ran while the server was stopped), every session under way is told to read the file again,
+/// as when the heads change it (each process that starts later reads it anew). Answers how many sessions it reached.
+pub async fn tell_sessions(install: &crate::workspaces::Installation) -> usize {
+    let mut untold = false;
+    for state in install.all() {
+        match crate::db::setting(&state.db, UNTOLD).await {
+            Ok(Some(_)) => match crate::db::set_setting(&state.db, UNTOLD, None).await {
+                Ok(()) => untold = true,
+                Err(e) => tracing::warn!("Workspace {}'s instructions could not be marked as told: {e:?}", state.workspace.id),
+            },
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("Whether workspace {}'s instructions changed could not be read: {e:?}", state.workspace.id)
+            }
+        }
+    }
+    if !untold {
+        return 0;
+    }
+    crate::work::tell_every_session(&renewed()).await
+}
+
+/// What the sessions are told once `settle` wrote the workspace's instructions: to read them again.
+pub fn renewed() -> String {
+    let shown = std::path::Path::new(crate::work::view::WORKSPACE).join(crate::work::INSTRUCTIONS);
+    format!(
+        "The workspace's {} changed as Polybius started (Polybius's default rules in it brought up to date): read {} \
+         again.",
+        crate::work::INSTRUCTIONS,
+        shown.display()
+    )
 }
 
 /// A new workspace's `AGENTS.md`: Polybius's default rules, followed (with no own part yet), unless it has one already.
@@ -554,9 +598,15 @@ mod tests {
         settle(&state.install()).await;
         assert_eq!(read().as_deref(), Some(compose("# Ours\n").as_str()));
         assert_eq!(history(), 1, "the version before is kept");
-        // Current already: nothing is written.
+        // Its sessions kept through the restart are told, once they are taken back (and only once).
+        assert!(crate::db::setting(&state.db, UNTOLD).await.unwrap().is_some());
+        tell_sessions(&state.install()).await;
+        assert_eq!(crate::db::setting(&state.db, UNTOLD).await.unwrap(), None);
+        assert!(renewed().ends_with("read /workspace/AGENTS.md again."));
+        // Current already: nothing is written, nothing to tell.
         settle(&state.install()).await;
         assert_eq!(history(), 1);
+        assert_eq!(crate::db::setting(&state.db, UNTOLD).await.unwrap(), None);
         // A file of its own, without the line: never touched, even when it is the default as it is (adopted once only).
         std::fs::write(state.layout.instructions(), DEFAULT).unwrap();
         settle(&state.install()).await;
