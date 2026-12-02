@@ -83,7 +83,8 @@ use crate::{
 // ---------------------------------------------------------------------------------------------------------------------
 // The texts.
 
-/// Whether a character may stand in a slug, as a link names one (see the app's `doc_links::is_slug`).
+/// Whether a character may stand in a slug, as a `#slug` in a text names one: as the app's `doc_links::is_slug`, but
+/// without `.`, since a `#slug` in prose often ends a sentence.
 fn slug_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
@@ -1301,8 +1302,8 @@ async fn take(state: &AppState, moves: &[Journaled], round: &mut Round, start: b
     let formerly = crate::workspace_moves::formerly(&state.install().accounts, state.workspace.id).await;
     let pairs = moves.iter().map(|m| m.pair.clone()).collect();
     // (The installation's public address as it is now: its port may have changed since the workspace opened.)
-    let origin = match crate::address::url_in(&state.accounts).await {
-        Ok(url) => crate::origin_of(&url),
+    let origin = match crate::address::origin_in(&state.accounts).await {
+        Ok(origin) => origin,
         Err(e) => {
             tracing::error!("Could not read the installation's address, for the links that follow the new slugs: {e:?}");
             return false;

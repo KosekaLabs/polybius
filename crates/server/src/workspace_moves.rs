@@ -187,8 +187,8 @@ async fn round(install: &Arc<Installation>) -> bool {
     if moves.is_empty() {
         return true;
     }
-    let origin = match crate::address::url_in(&install.accounts).await {
-        Ok(url) => crate::origin_of(&url),
+    let origin = match crate::address::origin_in(&install.accounts).await {
+        Ok(origin) => origin,
         Err(e) => {
             tracing::error!("Could not read the installation's address, for the workspaces' moves under way: {e:?}");
             return false;
@@ -645,7 +645,7 @@ pub(crate) mod tests {
         let layout = crate::workspaces::layout_for(&first.layout, &row).unwrap();
         drop(crate::open_database(layout).await.unwrap());
         crate::db::set_setting(&two.install.accounts, crate::address::port_setting(), Some("4711")).await.unwrap();
-        let now = crate::origin_of(&crate::address::url_in(&two.install.accounts).await.unwrap());
+        let now = crate::address::origin_in(&two.install.accounts).await.unwrap();
         assert_ne!(now, first.public_origin);
         let posted = post(first, two.ada.id, &format!("/?w=second and {now}/?w=second"), 0).await;
         crate::workspaces::follow_name(second, "Atlas").await.unwrap();

@@ -834,8 +834,8 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         crate::ended::notice(state, &channel, &agent, thread_root, &body.into()).await;
     }
     if outcome == "allowed" {
-        // Each session under way is told: its container shows the new text already (written in place). (Whether
-        // there was no file before: no session under way shows one then.)
+        // Each session of this workspace's agents under way is told: its container shows the new text already (written
+        // in place). (Whether there was no file before: no session under way shows one then.)
         let new = applied == Some(Applied::Made);
         let changed = crate::instructions::changed(&me.display_name, new);
         let reached = crate::work::tell_workspace_sessions(state.workspace.id, &changed).await;
