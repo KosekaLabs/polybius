@@ -571,11 +571,22 @@ impl Git {
         (commits, total)
     }
 
-    /// Whether `ancestor` is in the history of `descendant`.
-    pub async fn is_ancestor(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> bool {
-        match self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 1024).await {
-            Ok(ran) => ran.ok,
-            Err(_) => true,
+    /// Whether `ancestor` is in the history of `descendant` (not if the repository no longer has it at all). An error if
+    /// git cannot say: it failed or took too long, the commits both there.
+    pub async fn is_ancestor(&self, repo: &FsPath, ancestor: &str, descendant: &str) -> ApiResult<bool> {
+        let ran = self.run(repo, &["merge-base", "--is-ancestor", ancestor, descendant], None, 4096).await?;
+        match ran.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => {
+                let object = format!("{ancestor}^{{commit}}");
+                let found = self.run(repo, &["rev-parse", "--verify", "-q", &object], None, 4096).await?;
+                if found.ok {
+                    tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
+                    return Err(ApiError::Internal);
+                }
+                Ok(false)
+            }
         }
     }
 

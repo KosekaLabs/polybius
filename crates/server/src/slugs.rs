@@ -28,9 +28,11 @@
 //! (a new channel that takes a slug given up included): with the batch, the journal keeps what each step stops at (the
 //! newest message and memory, the instructions' text, see `journal`, and each repository's main branch's tip, read just
 //! before, see `Tips`); a message or memory its author edited since is left as it is, and so is a note's line committed
-//! since (by `git blame`, a line moved or re-indented being as old as it was; a commit made before the move but merged
-//! after it counts as new, see `Since`). What Polybius rewrites is its own in the histories (a message's edits, a
-//! memory's earlier texts, a commit by Polybius), and stays as old as what it replaced for the moves after.
+//! since (by `git blame`: a line re-indented, or moved in its file with enough to it to be recognised, is as old as it
+//! was, while a shorter line moved counts as new; a commit made before the move but merged after it counts as new, see
+//! `Since`). What Polybius rewrites is its own in the histories (a message's edits, a memory's earlier texts, a commit
+//! by Polybius), and stays as old as what it replaced for the moves after: no one reads a message as edited since by
+//! it (`message_edits::rewrite`), and a memory keeps its place among the others (`memory::rewrite_by_polybius`).
 //!
 //! **The journal.** A batch of moves is written in `slug_moves` in the same transaction as the new slugs, with the
 //! workspace's writes held, each channel with its slug and repository's name before and after, why it moved and for
@@ -867,13 +869,17 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
 }
 
 /// What the notes of a batch stop at (see `journal`): each channel's repository's main branch's tip (`notes <channel>`:
-/// empty if it has no commit yet), read before the batch is written, outside the workspace's writes, so that no one
-/// posting waits for git meanwhile. A commit that lands between the two counts as made after the batch, and its lines
-/// stay as they are: nothing written after a move is ever taken for older than it.
+/// empty if it has no commit yet, `UNKNOWN` if it could not be read), read before the batch is written, outside the
+/// workspace's writes, so that no one posting waits for git meanwhile. A commit that lands between the two counts as
+/// made after the batch, and its lines stay as they are: nothing written after a move is ever taken for older than it.
 pub struct Tips(Vec<(String, String)>);
 
-/// Reads the tips a batch written next stops at (see `Tips`). An error if a repository's cannot be read: its notes
-/// would not know what is older than the batch.
+/// The mark of a repository whose tip could not be read as the batch was written: its notes' lines are as old as
+/// their commits say (see `Since`).
+const UNKNOWN: &str = "unknown";
+
+/// Reads the tips a batch written next stops at (see `Tips`). A repository's that cannot be read is marked unknown,
+/// so that no other channel's move waits on it.
 async fn tips(state: &AppState) -> ApiResult<Tips> {
     use futures_util::StreamExt;
     let tip = |channel: Channel| async move {
@@ -881,13 +887,19 @@ async fn tips(state: &AppState) -> ApiResult<Tips> {
         if !repo.is_dir() {
             return None;
         }
-        let tip = main_tip(state, &repo).await.map(|tip| tip.map(|(_, tip)| tip).unwrap_or_default());
-        Some(tip.map(|tip| (format!("notes {}", channel.id), tip)))
+        let tip = match main_tip(state, &repo).await {
+            Ok(tip) => tip.map(|(_, tip)| tip).unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!("The tip of {}'s repository could not be read as its slug moves: {e:?}", channel.name);
+                UNKNOWN.to_owned()
+            }
+        };
+        Some((format!("notes {}", channel.id), tip))
     };
     let channels = every_channel(state).await?;
-    let read: Vec<ApiResult<(String, String)>> =
+    let read: Vec<(String, String)> =
         futures_util::stream::iter(channels).map(tip).buffer_unordered(4).filter_map(std::future::ready).collect().await;
-    Ok(Tips(read.into_iter().collect::<ApiResult<_>>()?))
+    Ok(Tips(read))
 }
 
 /// The tips a move of the channel `channel` to go by the name `name` (`why`) stops at, read now, before the workspace's
@@ -1450,32 +1462,25 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
             let end = part_end(&conn, "messages", cursor, upto).await?;
             if cursor < end {
                 // (Written before the batch: in its own workspace, the messages up to its newest; in another, when. Last
-                // edited before it too, or by Polybius, its author's edits all before it.)
+                // edited by their authors before it too: Polybius's edits are apart, see `message_edits::rewrite`.)
                 let sql = format!(
-                    "SELECT id, body, COALESCE(edited_at, created_at) FROM messages
-                     WHERE id > ?1 AND id <= ?2 AND (?3 = 1 OR created_at <= ?4)
-                     AND (edited_at IS NULL OR edited_at < ?4
-                          OR EXISTS (SELECT 1 FROM message_edits e
-                                     WHERE e.message_id = messages.id AND e.by_polybius = 1 AND e.at = messages.edited_at)
-                             AND NOT EXISTS (SELECT 1 FROM message_edits e
-                                             WHERE e.message_id = messages.id AND e.n > 0 AND e.by_polybius = 0 AND e.at >= ?4))
+                    "SELECT id, body FROM messages
+                     WHERE id > ?1 AND id <= ?2 AND (?3 = 1 OR created_at <= ?4) AND (edited_at IS NULL OR edited_at < ?4)
                      AND ({})",
                     having(&["body"], 5, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), i64::from(here).into(), before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut found: Vec<(Id, String, i64)> = Vec::new();
+                let mut found: Vec<(Id, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                    found.push((row.get(0)?, row.get(1)?));
                 }
                 drop(rows);
                 let at = crate::db::now();
-                for (id, body, since) in found {
+                for (id, body) in found {
                     let Some((after, pairs)) = rewrite.apply(&body, reach) else { continue };
-                    crate::message_edits::record_by_polybius(&conn, id, since, &body, &after, at).await?;
-                    let sql = "UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3";
-                    conn.execute(sql, (after.as_str(), at, id)).await?;
+                    crate::message_edits::rewrite(&conn, id, &after, at).await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
                     told.push(id);
                 }
@@ -1548,7 +1553,7 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
             if cursor < end {
                 let sql = format!(
                     "SELECT id, text, COALESCE(summary, '') FROM memories
-                     WHERE id > ?1 AND id <= ?2 AND (updated_at < ?3 OR by_polybius = 1) AND status != 'forgotten' AND ({})",
+                     WHERE id > ?1 AND id <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
                     having(&["text", "COALESCE(summary, '')"], 4, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), before.into()];
@@ -1575,21 +1580,8 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
                         pairs.extend(p);
                         s
                     });
-                    conn.execute(
-                        "INSERT OR REPLACE INTO memory_revisions (memory_id, revision, text, summary, written_by, written_at,
-                             replaced_by, replaced_at, reason, by_polybius)
-                         SELECT id, revision, text, summary, written_by, updated_at, NULL, ?2, ?3, by_polybius
-                         FROM memories WHERE id = ?1",
-                        (id, at, "Its links and paths followed renamed channels."),
-                    )
-                    .await?;
-                    conn.execute(
-                        "UPDATE memories SET text = ?1, summary = NULLIF(?2, ''), written_by = NULL, by_polybius = 1,
-                             revision = revision + 1, updated_at = ?4
-                         WHERE id = ?3",
-                        (text.as_str(), summary.as_str(), id, at),
-                    )
-                    .await?;
+                    let why = "Its links and paths followed renamed channels.";
+                    crate::memory::rewrite_by_polybius(&conn, id, &text, &summary, at, why).await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
                 }
                 add_on(&conn, moves, "memories", &counts).await?;
@@ -1736,7 +1728,7 @@ impl Made {
 /// by Polybius. A file the channel publishes (its `AGENTS.md`, mostly: notes never are) is left as it is, for a person
 /// to decide, a commit's message being published along with it; its channel is told (`told`). Its branch moved
 /// meanwhile, it is tried again from where it is, a few times. The commit kept last is made again only if its branch
-/// moved since: on the same tip, the notes would be the same.
+/// moved since, or what the channel publishes changed (`same_split`): on the same tip, the notes would be the same.
 async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel: &Channel) -> ApiResult<()> {
     let (batch, unit) = (moves[0].batch, format!("notes {}", channel.id));
     let repo = state.git.path_of(channel.id);
@@ -1744,7 +1736,8 @@ async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel
     let mut made = Made::of(&moves[0], channel.id);
     // (A repository made since the batch, or with no commit then, has nothing older than it.)
     let since = match mark_of(state, batch, &unit).await? {
-        Some(commit) if !commit.is_empty() => Since { commit, at: moves[0].created_at },
+        Some(commit) if commit == UNKNOWN => Since { commit: None, at: moves[0].created_at },
+        Some(commit) if !commit.is_empty() => Since { commit: Some(commit), at: moves[0].created_at },
         _ => return mark(state, batch, None, &unit).await,
     };
     let identity = crate::repos::Identity::polybius(&state.public_origin);
@@ -1752,16 +1745,16 @@ async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel
         let Some((branch, tip)) = main_tip(state, &repo).await? else { return mark(state, batch, None, &unit).await };
         let kept = made.as_ref().and_then(|record| Some((record, record.commit.as_deref()?)));
         if let Some((record, commit)) = kept
-            && (commit == tip || git.is_ancestor(&repo, commit, &tip).await)
+            && (commit == tip || git.is_ancestor(&repo, commit, &tip).await?)
         {
             return tally(state, moves, "repositories", &record.counts(moves.len()), &unit).await;
         }
-        // (Made on this very tip, the commit kept is the one to make.)
+        // (Made on this very tip, the files it publishes the same, the commit kept is the one to make.)
         let on_tip = match kept {
             Some((record, commit)) if record.branch == branch => {
                 let parent = format!("{commit}^1");
                 let ran = git.run(&repo, &["rev-parse", "--verify", "-q", &parent], None, 4096).await?;
-                ran.ok && ran.text().trim() == tip
+                ran.ok && ran.text().trim() == tip && same_split(state, channel.id, &tip, record, commit).await?
             }
             _ => false,
         };
@@ -1808,6 +1801,22 @@ async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel
     Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", channel.name.as_str())))
 }
 
+/// Whether the commit `commit` kept for `record`, made on `tip`, still leaves the files the channel `channel` publishes
+/// as they are (see `notes`): it changes none of them, and those it held are all still published. Its publication
+/// changed since, the commit is made anew.
+async fn same_split(state: &AppState, channel: Id, tip: &str, record: &Made, commit: &str) -> ApiResult<bool> {
+    let repo = state.git.path_of(channel);
+    let args = ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", tip, commit];
+    let changed = state.git.run(&repo, &args, None, 16 * 1024 * 1024).await?;
+    if !changed.ok || changed.truncated {
+        tracing::error!("git diff-tree could not list what a commit of the notes changed: {}", changed.stderr.trim());
+        return Err(ApiError::Internal);
+    }
+    let publishes = crate::mirror::publishes(state, channel, tip).await;
+    let text = changed.text();
+    Ok(!text.split('\0').any(|path| !path.is_empty() && publishes(path)) && record.held.iter().all(|h| publishes(&h.path)))
+}
+
 /// What the channel `channel` is told of what its notes did with the batch `batch`, once they did it (see `notes`): the
 /// commit made, if it is on its branch, and the published files left naming the former slugs, by a notice of
 /// Polybius's (none in an archived channel); its publication is told its branch moved.
@@ -1821,7 +1830,7 @@ async fn told(state: &AppState, batch: i64, channel: &Channel) -> ApiResult<()> 
     let repo = state.git.path_of(channel.id);
     let full = format!("refs/heads/{}", record.branch);
     if let Some(commit) = &record.commit
-        && state.git.is_ancestor(&repo, commit, &full).await
+        && state.git.is_ancestor(&repo, commit, &full).await?
     {
         crate::mirror::moved(state, channel.id, std::slice::from_ref(&record.branch)).await;
         let short: String = commit.chars().take(7).collect();
@@ -1849,20 +1858,30 @@ async fn told(state: &AppState, batch: i64, channel: &Channel) -> ApiResult<()> 
     mark(state, batch, None, &step).await
 }
 
-/// The main branch of the repository at `repo` and its tip, if it has one.
+/// The main branch of the repository at `repo` and its tip, if it has one. An error if git cannot say.
 async fn main_tip(state: &AppState, repo: &std::path::Path) -> ApiResult<Option<(String, String)>> {
     if !repo.is_dir() {
         return Ok(None);
     }
     let git = &state.git;
-    let head = git.run(repo, &["symbolic-ref", "--short", "HEAD"], None, 4096).await?;
+    // (Git's answer 1 is no branch, or no commit on it; any other failure, that it cannot say.)
+    let unreadable = |ran: &crate::repos::Ran| {
+        tracing::error!("git could not read a repository's main branch: {}", ran.stderr.trim());
+        ApiError::Internal
+    };
+    let head = git.run(repo, &["symbolic-ref", "-q", "--short", "HEAD"], None, 4096).await?;
     let branch = head.text().trim().to_owned();
-    if !head.ok || branch.is_empty() {
-        return Ok(None);
+    match head.code {
+        Some(0) if !branch.is_empty() => {}
+        Some(0 | 1) => return Ok(None),
+        _ => return Err(unreadable(&head)),
     }
     let tip = git.run(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}^{{commit}}")], None, 4096).await?;
-    let tip = tip.text().trim().to_owned();
-    Ok((!tip.is_empty()).then_some((branch, tip)))
+    match tip.code {
+        Some(0) => Ok(Some((branch, tip.text().trim().to_owned())).filter(|(_, tip)| !tip.is_empty())),
+        Some(1) => Ok(None),
+        _ => Err(unreadable(&tip)),
+    }
 }
 
 /// Whether the path `path` of a repository is one whose links and paths follow the moves, and how: a note or a
@@ -1885,13 +1904,15 @@ fn reach_of(path: &str) -> Option<Reach> {
 }
 
 /// What of a repository's notes is older than a batch, and so follows it: the lines its main branch had at the batch's
-/// mark (`commit`, see `journal`), wherever `git blame` finds them now (moved or re-indented since included), and those
-/// Polybius wrote since (as the notes followed other batches: the lines it changed were older too). A commit made before
-/// the batch but merged after it is newer: it was not on the branch at the mark. Should the repository no longer have
-/// the mark among its tip's commits (its history rewritten), a line is as old as its commit says (`at`: when the batch
-/// was written).
+/// mark (`commit`, see `journal`), wherever `git blame` finds them now (re-indented since, or moved in the file with at
+/// least 20 letters and digits to them, `-M`'s least: a shorter line moved counts as new), and those Polybius wrote
+/// since (as the notes followed other batches: the lines it changed were older too). A commit made before the batch but
+/// merged after it is newer: it was not on the branch at the mark. Should the repository no longer have the mark among
+/// its tip's commits (its history rewritten), or its tip be unknown as the batch was written, a line is as old as its
+/// commit says (`at`: when the batch was written).
 struct Since {
-    commit: String,
+    /// None if it is unknown (the branch's tip could not be read as the batch was written, see `tips`).
+    commit: Option<String>,
     at: i64,
 }
 
@@ -1936,12 +1957,13 @@ async fn rewritten_notes(
         }
         let Ok(text) = String::from_utf8(shown.stdout) else { continue };
         let Some(whole) = rewrite.apply(&text, reach) else { continue };
-        let rewritten = if since.commit == tip {
+        let rewritten = if since.commit.as_deref() == Some(tip) {
             Some(whole)
         } else {
-            let has_mark = match marked {
-                Some(has_mark) => has_mark,
-                None => *marked.insert(has_commit(state, repo, &since.commit, tip).await?),
+            let has_mark = match (marked, &since.commit) {
+                (Some(has_mark), _) => has_mark,
+                (None, None) => false,
+                (None, Some(commit)) => *marked.insert(git.is_ancestor(repo, commit, tip).await?),
             };
             let starts = line_starts(&text);
             let old = old_lines(state, repo, tip, &path, starts.len(), since, has_mark).await?;
@@ -1954,29 +1976,11 @@ async fn rewritten_notes(
     Ok(files)
 }
 
-/// Whether the repository at `repo` has the commit `commit` among those of the commit `tip` (false if it no longer has
-/// it at all).
-async fn has_commit(state: &AppState, repo: &std::path::Path, commit: &str, tip: &str) -> ApiResult<bool> {
-    let ran = state.git.run(repo, &["merge-base", "--is-ancestor", commit, tip], None, 4096).await?;
-    match ran.code {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => {
-            let object = format!("{commit}^{{commit}}");
-            let found = state.git.run(repo, &["rev-parse", "--verify", "-q", &object], None, 4096).await?;
-            if found.ok {
-                tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
-                return Err(ApiError::Internal);
-            }
-            Ok(false)
-        }
-    }
-}
-
 /// Which lines of the file `path` at the commit `tip` (`lines` of them) are older than the batch (see `Since`), by `git
-/// blame`, a line moved in the file or re-indented taken back to where it came from (`-M`, `-w`): with the mark
-/// (`has_mark`), blamed from it on (`<mark>..<tip>`, which bounds the history it reads), those it finds there or before
-/// (its `boundary`); without it, those of a commit made before the batch; and those Polybius wrote. An error if blame
+/// blame`, a line re-indented, or moved in the file with 20 letters and digits at least, taken back to where it came
+/// from (`-w`, `-M`): with the mark (`has_mark`), blamed from it on (`<mark>..<tip>`, which bounds the history it
+/// reads), those it finds there or before (its `boundary`); without it, those of a commit made before the batch; and
+/// those Polybius wrote. An error if blame
 /// fails, or does not account for every line, so that the step is tried again. What blame says is read whole: it names
 /// each run of lines and each commit once (`--incremental`), never the text, so it is as long as the file at most.
 async fn old_lines(
@@ -1988,8 +1992,8 @@ async fn old_lines(
     since: &Since,
     has_mark: bool,
 ) -> ApiResult<Vec<bool>> {
-    let range = format!("{}..{tip}", since.commit);
-    let from = if has_mark { range.as_str() } else { tip };
+    let range = since.commit.as_ref().filter(|_| has_mark).map(|commit| format!("{commit}..{tip}"));
+    let from = range.as_deref().unwrap_or(tip);
     let args = ["blame", "--incremental", "-w", "-M", "--root", from, "--", path];
     let limit = lines.saturating_mul(512 + 8 * path.len()).saturating_add(64 << 20);
     let ran = state.git.run(repo, &args, None, limit).await?;
@@ -2466,6 +2470,14 @@ mod tests {
             .unwrap();
     }
 
+    /// When the memory `key` was written, and last changed.
+    async fn memory_times(state: &AppState, key: &str) -> (i64, i64) {
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT created_at, updated_at FROM memories WHERE key = ?1", [key]).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (row.get(0).unwrap(), row.get(1).unwrap())
+    }
+
     async fn memory(state: &AppState, key: &str) -> String {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT text FROM memories WHERE key = ?1", [key]).await.unwrap();
@@ -2771,8 +2783,8 @@ mod tests {
         crate::instructions::write(&state.layout, Some("Web is #fixture-doc.\n"), &after, 2).unwrap();
         let repo = state.git.path_of(shelf.id);
         let parent = tip(&state, shelf.id).await;
-        let since = Since { commit: mark_of(&state, batch, &format!("notes {}", shelf.id)).await.unwrap().unwrap(), at: 0 };
-        assert_eq!(since.commit, parent);
+        let since = Since { commit: mark_of(&state, batch, &format!("notes {}", shelf.id)).await.unwrap(), at: 0 };
+        assert_eq!(since.commit.as_deref(), Some(parent.as_str()));
         let rewritten = rewritten_notes(&state, &repo, &parent, &rewrite, &since).await.unwrap();
         let files: Vec<(String, String)> = rewritten.into_iter().map(|(p, t, _)| (p, t)).collect();
         let identity = crate::repos::Identity::polybius(&state.public_origin);
@@ -3143,6 +3155,7 @@ mod tests {
         remember(&state, claude.id, "first", "Alpha is #fixture-alpha.").await;
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-alpha/a]]\n")]).await;
         write_instructions(&state, "Alpha is #fixture-alpha.\n");
+        let written = memory_times(&state, "first").await;
         let rename = async |id: Id, name: &str| {
             let _writes = state.writes.lock().await;
             let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
@@ -3185,7 +3198,10 @@ mod tests {
                 ("[[#fixture-gamma/a]] [[#fixture-delta/a]]", true),
             ]
         );
-        assert_eq!(message.edited_at, Some(versions[4].at));
+        // (Its author's edits only are said as edits since: Polybius's are apart.)
+        assert_eq!((message.edited_at, message.rewritten_at), (None, Some(versions[4].at)));
+        assert_eq!(crate::message_edits::count_since(&state.db, first, 0).await.unwrap(), 0);
+        assert!(crate::chat::edited_after(&state.db, shelf.id, None, first, 0).await.unwrap().is_empty());
         let id: Id = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT id, revision, by_polybius FROM memories WHERE key = 'first'", ()).await.unwrap();
@@ -3195,8 +3211,11 @@ mod tests {
         };
         let revisions = crate::memory::history(&state.db, id).await.unwrap();
         let kept: Vec<(&str, bool)> = revisions.iter().map(|r| (r.text.as_str(), r.by_polybius)).collect();
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        assert!(kept.contains(&("Alpha is #fixture-alpha.", false)) && kept.contains(&("Alpha is #fixture-beta.", true)));
+        assert_eq!(kept, [("Alpha is #fixture-beta.", true), ("Alpha is #fixture-alpha.", false)]);
+        // The memory stays where it was among the others, as old as its author's text; Polybius's is dated by when it
+        // wrote it.
+        assert_eq!(memory_times(&state, "first").await, written);
+        assert_eq!((revisions[1].written_at, revisions[0].written_at), (written.1, revisions[1].replaced_at));
         assert_eq!(
             file(&state, shelf.id, ".polybius/Base.md").await,
             "[[#fixture-gamma/a]]\n[[#fixture-gamma/b]]\n[[#fixture-beta/c]]\n"
@@ -3454,7 +3473,7 @@ mod tests {
         let ada = &users[0];
         let shelf = make(&state, ada, "Fixture shelf").await;
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "a\nb\n")]).await;
-        let since = Since { commit: tip(&state, shelf.id).await, at: crate::db::now() };
+        let since = Since { commit: Some(tip(&state, shelf.id).await), at: crate::db::now() };
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "a\nb\nc\n")]).await;
         let (repo, at) = (state.git.path_of(shelf.id), tip(&state, shelf.id).await);
         let path = ".polybius/Base.md";
@@ -3464,18 +3483,55 @@ mod tests {
         let ever = Since { commit: since.commit.clone(), at: i64::MAX };
         assert_eq!(old_lines(&state, &repo, &at, path, 3, &never, false).await.unwrap(), [false; 3]);
         assert_eq!(old_lines(&state, &repo, &at, path, 3, &ever, false).await.unwrap(), [true; 3]);
+        // (A mark unknown, the same.)
+        let unknown = Since { commit: None, at: i64::MAX };
+        assert_eq!(old_lines(&state, &repo, &at, path, 3, &unknown, false).await.unwrap(), [true; 3]);
         assert!(old_lines(&state, &repo, &at, path, 4, &since, true).await.is_err(), "a line left out");
         assert!(old_lines(&state, &repo, &at, path, 2, &since, true).await.is_err(), "a line too many");
         assert!(old_lines(&state, &repo, &at, ".polybius/Gone.md", 1, &since, true).await.is_err(), "no such file");
-        let gone = Since { commit: "0".repeat(40), at: since.at };
-        assert!(!has_commit(&state, &repo, &gone.commit, &at).await.unwrap());
-        assert!(has_commit(&state, &repo, &since.commit, &at).await.unwrap());
+        // Whether the tip has the mark: not if the repository no longer has it, and an error when git cannot say.
+        let mark = since.commit.as_deref().unwrap();
+        assert!(!state.git.is_ancestor(&repo, &"0".repeat(40), &at).await.unwrap());
+        assert!(state.git.is_ancestor(&repo, mark, &at).await.unwrap());
+        assert!(!state.git.is_ancestor(&repo, &at, mark).await.unwrap());
+        assert!(state.git.is_ancestor(&repo, mark, "refs/heads/no-such-branch").await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// A note's line moved or re-indented since a move is as old as it was, and follows it; a commit made before the move
-    /// but merged after it is newer, and its lines stay as written.
+    /// A repository whose main branch cannot be read as a batch is written holds up no move: its mark is unknown, and
+    /// its notes' lines are as old as their commits say.
+    #[tokio::test]
+    async fn a_tip_that_cannot_be_read_holds_up_no_move() {
+        use std::os::unix::fs::PermissionsExt;
+        let (state, data, users) = crate::deploy::tests::people("slugs-unknown-tip").await;
+        let ada = &users[0];
+        let design = make(&state, ada, "Fixture design").await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-design/a]]\n")]).await;
+        let repo = state.git.path_of(shelf.id);
+        let readable = std::fs::metadata(&repo).unwrap().permissions();
+        let round = state.slugs.gate.lock().await;
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let renamed = {
+            let _writes = state.writes.lock().await;
+            follow(&state, &design, "Fixture design old", Why::Renamed, "Ada", None).await
+        };
+        std::fs::set_permissions(&repo, readable).unwrap();
+        assert_eq!(renamed.unwrap().as_deref(), Some("fixture-design-old"));
+        let batch = journaled(&*state.db.conn().await).await.unwrap()[0].batch;
+        assert_eq!(mark_of(&state, batch, &format!("notes {}", shelf.id)).await.unwrap().as_deref(), Some(UNKNOWN));
+        drop(round);
+        idle(&state).await;
+        assert!(journal_empty(&state).await);
+        assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-design-old/a]]\n");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A note's line re-indented since a move, or moved with enough to it for blame to find where it came from, is as
+    /// old as it was, and follows it (a short line moved is new); a commit made before the move but merged after it is
+    /// newer, and its lines stay as written.
     #[tokio::test]
     async fn moved_lines_follow_and_lines_merged_after_stay() {
         let (state, data, users) = crate::deploy::tests::people("slugs-blame").await;
@@ -3484,7 +3540,10 @@ mod tests {
         let shelf = make(&state, ada, "Fixture shelf").await;
         let moved = "See [[#fixture-design/Plan.md]] for the whole plan of the work.";
         let indented = "- Read [[#fixture-design/Base.md]] first.";
-        commit(&state, shelf.id, ada, &[(".polybius/Base.md", &format!("{moved}\nIntro.\nMiddle.\n{indented}\n"))]).await;
+        // (Too short for blame to find where it came from: fewer than 20 letters and digits.)
+        let short = "[[#fixture-design/x]]";
+        let before = format!("{short}\n{moved}\nIntro.\nMiddle.\n{indented}\n");
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", &before)]).await;
         let repo = state.git.path_of(shelf.id);
         let identity = crate::repos::Identity::of(ada, &state.public_origin);
         let side = vec![(".polybius/Side.md".to_owned(), "[[#fixture-design/s]]\n".to_owned())];
@@ -3496,7 +3555,8 @@ mod tests {
             let _writes = state.writes.lock().await;
             follow(&state, &design, "Fixture design old", Why::Renamed, "Ada", None).await.unwrap();
         }
-        commit(&state, shelf.id, ada, &[(".polybius/Base.md", &format!("Intro.\nMiddle.\n  {indented}\n{moved}\n"))]).await;
+        let after = format!("Intro.\n{short}\nMiddle.\n  {indented}\n{moved}\n");
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", &after)]).await;
         let dev = tip(&state, shelf.id).await;
         let tree = state.git.run(&repo, &["merge-tree", "--write-tree", &dev, &side], None, 4096).await.unwrap();
         assert!(tree.ok, "{}", tree.stderr);
@@ -3511,7 +3571,7 @@ mod tests {
         assert!(journal_empty(&state).await);
         assert_eq!(
             file(&state, shelf.id, ".polybius/Base.md").await,
-            "Intro.\nMiddle.\n  - Read [[#fixture-design-old/Base.md]] first.\n\
+            "Intro.\n[[#fixture-design/x]]\nMiddle.\n  - Read [[#fixture-design-old/Base.md]] first.\n\
              See [[#fixture-design-old/Plan.md]] for the whole plan of the work.\n"
         );
         assert_eq!(file(&state, shelf.id, ".polybius/Side.md").await, "[[#fixture-design/s]]\n");
