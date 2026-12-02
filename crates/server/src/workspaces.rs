@@ -124,13 +124,15 @@ pub struct Installation {
     /// The session cookie's name, after the address people open (see `auth::session_cookie_for`): the installation's
     /// own, so that one moved to another port (a test's, say) renames no other.
     session_cookie: RwLock<String>,
+    /// What follows the workspaces' moves (see `workspace_moves`).
+    pub moves: crate::workspace_moves::Moves,
 }
 
 impl Installation {
     /// The installation of `accounts`, people opening it at `url`.
     pub fn new(accounts: Db, url: &str) -> Arc<Self> {
         let session_cookie = RwLock::new(crate::auth::session_cookie_for(url));
-        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()), session_cookie })
+        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()), session_cookie, moves: Default::default() })
     }
 
     /// The session cookie's name now.
@@ -483,84 +485,39 @@ fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>) -> ApiResult
 }
 
 /// The workspace `state` was given the name `name`: its slug follows (its addresses, `/api/w/<slug>/` and `?w=<slug>`;
-/// its folder, named by an identifier, never moves), and so do the addresses of its documents written out in every workspace's messages,
-/// message boxes and agents' memories (`?w=<slug>&…`); its people's apps are told, and go by the new one. Answers its
-/// new slug, if it changed.
+/// its folder, named by an identifier, never moves), and so do the addresses of its documents and messages written out
+/// in every workspace's messages, message boxes and agents' memories, after what the journal holds unfinished, in a
+/// round of their own (see `workspace_moves`); its people's apps are told, and go by the new one. Answers its new slug,
+/// if it changed.
 pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<String>> {
     let install = &state.install();
     let rows = accounts::workspaces(&install.accounts).await?;
     let from = state.workspace.slug();
     let to = free_slug(&rows, name, Some(state.workspace.id))?;
-    install
-        .accounts
-        .conn()
-        .await
-        .execute("UPDATE workspaces SET slug = ?1, name = ?2 WHERE id = ?3", (to.as_str(), name, state.workspace.id))
-        .await?;
+    {
+        let conn = install.accounts.conn().await;
+        conn.execute("BEGIN", ()).await?;
+        let done = async {
+            let sql = "UPDATE workspaces SET slug = ?1, name = ?2 WHERE id = ?3";
+            conn.execute(sql, (to.as_str(), name, state.workspace.id)).await?;
+            if to != from {
+                crate::workspace_moves::journal(&conn, state.workspace.id, &from, &to).await?;
+            }
+            Ok(())
+        }
+        .await;
+        crate::slugs::finish(&conn, done).await?;
+    }
     if to == from {
         return Ok(None);
     }
     state.workspace.set_slug(&to);
     tracing::info!("The workspace {from} is {to} now");
-    let (old, new) = (format!("?w={from}&"), format!("?w={to}&"));
-    for other in install.all() {
-        if let Err(e) = readdress(&other, &old, &new).await {
-            tracing::error!("Could not readdress the links of workspace {}: {e:?}", other.workspace.id);
-        }
-    }
+    crate::workspace_moves::spawn(install);
     for user in crate::auth::all_users(&state.db).await? {
         tell_workspaces(install, user.id).await;
     }
     Ok(Some(to))
-}
-
-/// In a workspace, the messages, message boxes and agents' memories holding `old` (a workspace's addresses) hold `new`,
-/// in one transaction: a message's edit and a memory's are Polybius's, kept in their histories (`message_edits`,
-/// `memory::rewrite_by_polybius`), as when a channel is renamed (`slugs`).
-async fn readdress(state: &AppState, old: &str, new: &str) -> ApiResult<()> {
-    let mut messages: Vec<(Id, String)> = Vec::new();
-    {
-        let conn = state.db.conn().await;
-        conn.execute("BEGIN", ()).await?;
-        let done = async {
-            let mut rows = conn.query("SELECT id, body FROM messages WHERE instr(body, ?1) > 0", [old]).await?;
-            while let Some(row) = rows.next().await? {
-                messages.push((row.get(0)?, row.get(1)?));
-            }
-            drop(rows);
-            let sql = "SELECT id, text, COALESCE(summary, '') FROM memories
-                       WHERE status != 'forgotten' AND (instr(text, ?1) > 0 OR instr(COALESCE(summary, ''), ?1) > 0)";
-            let mut rows = conn.query(sql, [old]).await?;
-            let mut memories: Vec<(Id, String, String)> = Vec::new();
-            while let Some(row) = rows.next().await? {
-                memories.push((row.get(0)?, row.get(1)?, row.get(2)?));
-            }
-            drop(rows);
-            let at = crate::db::now();
-            for (id, body) in &messages {
-                crate::message_edits::rewrite(&conn, *id, &body.replace(old, new), at).await?;
-            }
-            conn.execute("UPDATE drafts SET body = replace(body, ?1, ?2) WHERE instr(body, ?1) > 0", (old, new)).await?;
-            let why = "Its links followed a renamed workspace.";
-            for (id, text, summary) in &memories {
-                crate::memory::rewrite_by_polybius(&conn, *id, &text.replace(old, new), &summary.replace(old, new), at, why)
-                    .await?;
-            }
-            Ok::<_, turso::Error>(())
-        }
-        .await;
-        match done {
-            Ok(()) => conn.execute("COMMIT", ()).await.map(drop)?,
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e.into());
-            }
-        }
-    }
-    for (id, _) in messages {
-        let _ = crate::chat::retell(state, id).await;
-    }
-    Ok(())
 }
 
 /// Puts a person with an account in the workspace `state` with `role` (a member, unless they make it): the workspace's
@@ -924,7 +881,8 @@ pub(crate) mod tests {
         let two = two("renamed").await;
         let lab = two.lab;
         // A link to a document of the second workspace, written out in a message of the first.
-        let body = "See https://chat.example.com/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y".to_owned();
+        let origin = two.first.public_origin.clone();
+        let body = format!("See {origin}/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
         let posted = {
             let conn = two.first.db.conn().await;
             conn.execute(
@@ -947,12 +905,13 @@ pub(crate) mod tests {
         }
         // Renamed, it goes by its new slug: its router, its people's switchers, the links to it.
         assert_eq!(follow_name(&two.second, "Atlas").await.unwrap().as_deref(), Some("atlas"));
+        crate::workspace_moves::idle(&two.install).await;
         assert_eq!(two.second.workspace.slug(), "atlas");
         assert!(two.install.by_slug("second").is_none() && two.install.by_slug("atlas").is_some());
         let entries = entries_for(&two.install, two.ada.id).await.unwrap();
         assert!(entries.iter().any(|e| e.slug == "atlas" && e.id == two.second.workspace.id));
         let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
-        assert_eq!(message.body, "See https://chat.example.com/?w=atlas&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
+        assert_eq!(message.body, format!("See {origin}/?w=atlas&c=lab&file=Base.md and ?w=secondary&c=x&file=y"));
         // Polybius's edits, kept in the histories: the message's next edit keeps it whole, and the memory stays as old
         // as it was.
         assert_eq!((message.edited_at, message.rewritten_at.is_some(), message.edits), (None, true, 1));
