@@ -683,7 +683,8 @@ pub(crate) mod tests {
         // (OpenCode Zen's catalog, 2 December 2026: GPT-5.5's window holds what it writes too, Big Pickle's the same;
         // Gemini's says nothing apart, nor one whose input is its whole window.)
         let listed = |limit: Value| {
-            let m = json!({ "id": "m", "type": "chat", "limit": limit, "api": { "responses": { "base_url": "https://z/v1" } } });
+            let api = json!({ "responses": { "base_url": "https://z/v1" } });
+            let m = json!({ "id": "m", "type": "chat", "limit": limit, "api": api });
             let facts = listed_model(ZEN, Style::OpenAi, &m).unwrap().facts;
             (facts.window, facts.input, facts.output)
         };

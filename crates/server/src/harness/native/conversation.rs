@@ -124,6 +124,13 @@ pub enum Block {
     },
 }
 
+impl Block {
+    /// A tool use as the harness or most APIs name it: no seal, and an id any model takes back (see `Block::ToolUse`).
+    pub fn tool_use(id: impl Into<String>, name: impl Into<String>, input: Value) -> Block {
+        Block::ToolUse { id: id.into(), name: name.into(), input, seal: None, named_by: None }
+    }
+}
+
 /// What a model sealed a part of its answer with, through its API, to be given back with it, to that model alone
 /// (another, even of the same API, could not check it): OpenAI's Responses' reasoning (`encrypted_content`, its
 /// thoughts sealed) and Gemini's `thoughtSignature` (on the part it came in), which models that think between tool
@@ -262,9 +269,9 @@ impl Conversation {
     /// from where it says), and made whole for a model to read it again. A last line cut short (the process killed as
     /// it wrote it) is cut off the file, so what is written next starts a line of its own; and every tool use left
     /// without its result, wherever it is (the session stopped mid-step, then went on), is answered as interrupted
-    /// right after it, as both APIs ask (a result with no use before it goes), the mending kept as a line of its own. A
-    /// whole line that cannot be read is left out, and noted (`unread`) for the session to say, never passed over in
-    /// silence.
+    /// right after it, as the four APIs ask (a result with no use before it goes), the mending kept as a line of its
+    /// own. A whole line that cannot be read is left out, and noted (`unread`) for the session to say, never passed over
+    /// in silence.
     pub fn load(path: PathBuf) -> Option<Conversation> {
         let bytes = std::fs::read(&path).ok()?;
         let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |end| end + 1);
@@ -510,7 +517,7 @@ mod tests {
             role: Role::Assistant,
             content: vec![
                 Block::Thinking { text: "Glob it.".into(), signature: Some("sig".into()), seal: None },
-                Block::ToolUse { id: "t1".into(), name: "Glob".into(), input: json!({ "pattern": "*" }), seal: None, named_by: None },
+                Block::tool_use("t1", "Glob", json!({ "pattern": "*" })),
             ],
         };
         conversation.push(asked.clone());
@@ -576,7 +583,8 @@ mod tests {
         let mut conversation = Conversation::new(path.clone());
         for n in 0..4 {
             conversation.push(Message::user(format!("Request {n}.")));
-            conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}."), seal: None }] });
+            let done = Block::Text { text: format!("Done {n}."), seal: None };
+            conversation.push(Message { role: Role::Assistant, content: vec![done] });
         }
         conversation.set_todos(json!([{ "content": "Ship", "status": "pending" }]));
         let before = conversation.messages.clone();

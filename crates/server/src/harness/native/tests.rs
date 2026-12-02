@@ -235,7 +235,10 @@ async fn a_gemini_turn_gives_back_its_calls_seal_and_its_result() {
         contents[1],
         json!({ "role": "model", "parts": [
             { "text": "I look." },
-            { "functionCall": { "id": "fc_9", "name": shell, "args": { "command": "echo hi" } }, "thoughtSignature": "sig-gemini==" },
+            {
+                "functionCall": { "id": "fc_9", "name": shell, "args": { "command": "echo hi" } },
+                "thoughtSignature": "sig-gemini==",
+            },
         ] })
     );
     let answered = &contents[2]["parts"][0]["functionResponse"];
@@ -510,10 +513,12 @@ fn earlier(folder: &Path, turns: usize, asked: usize, result: usize) -> PathBuf 
         conversation.push(Message::user(format!("Request {n}: {}", "r".repeat(asked))));
         let id = format!("call_{n}");
         let input = json!({ "command": "ls" });
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.clone(), name: own("shell"), input, seal: None, named_by: None }] });
+        let asked = Block::tool_use(id.clone(), own("shell"), input);
+        conversation.push(Message { role: Role::Assistant, content: vec![asked] });
         let text = "x".repeat(result);
         conversation.push(Message { role: Role::User, content: vec![Block::ToolResult { id, text, is_error: false, images: Vec::new() }] });
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}."), seal: None }] });
+        let done = Block::Text { text: format!("Done {n}."), seal: None };
+        conversation.push(Message { role: Role::Assistant, content: vec![done] });
     }
     path
 }

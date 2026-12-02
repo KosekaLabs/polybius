@@ -1028,7 +1028,7 @@ impl AnthropicStream {
                     seal: None,
                 }),
                 "redacted_thinking" => Some(Block::Redacted { data: b.data }),
-                "tool_use" => Some(Block::ToolUse { id: b.id, name: b.name, input: parsed_input(&b.json), seal: None, named_by: None }),
+                "tool_use" => Some(Block::tool_use(b.id, b.name, parsed_input(&b.json))),
                 _ => None,
             })
             .collect();
@@ -1115,7 +1115,13 @@ pub fn responses_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
         let functions: Vec<Value> = tools
             .iter()
             .map(|t| {
-                json!({ "type": "function", "name": t.name, "description": t.description, "parameters": t.schema, "strict": false })
+                json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.schema,
+                    "strict": false,
+                })
             })
             .collect();
         body["tools"] = Value::Array(functions);
@@ -1327,7 +1333,7 @@ impl ResponsesStream {
                 }
                 "function_call" => {
                     let id = if item.call_id.is_empty() { new_id("call") } else { item.call_id };
-                    content.push(Block::ToolUse { id, name: item.name, input: parsed_input(&item.arguments), seal: None, named_by: None });
+                    content.push(Block::tool_use(id, item.name, parsed_input(&item.arguments)));
                 }
                 _ => {}
             }
@@ -1671,8 +1677,8 @@ impl GeminiStream {
     /// text or a thought added to the one before it of its kind while that one has no seal yet (text after a sealed
     /// part begins a block of its own), a seal alone (an empty text, as a stream ends) put on the block before.
     fn part(&mut self, part: &Value) {
-        let seal =
-            part["thoughtSignature"].as_str().map(|data| Seal { api: Api::Gemini, model: self.model.clone(), data: data.to_owned() });
+        let sealed = |data: &str| Seal { api: Api::Gemini, model: self.model.clone(), data: data.to_owned() };
+        let seal = part["thoughtSignature"].as_str().map(sealed);
         if let Some(call) = part.get("functionCall") {
             let given = call["id"].as_str().filter(|id| !id.is_empty());
             let id = given.map_or_else(|| new_id("call"), str::to_owned);
@@ -1856,7 +1862,7 @@ pub(crate) mod tests {
             [
                 Block::Thinking { text: "Let me see.".into(), signature: None, seal: None },
                 Block::Text { text: "I look.".into(), seal: None },
-                Block::ToolUse { id: "call_1".into(), name: "Read".into(), input: json!({ "file_path": "/workspace/a.rs" }), seal: None, named_by: None },
+                Block::tool_use("call_1", "Read", json!({ "file_path": "/workspace/a.rs" })),
             ]
         );
         assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
@@ -1879,7 +1885,7 @@ pub(crate) mod tests {
                 role: Role::Assistant,
                 content: vec![
                     Block::Thinking { text: "Hm.".into(), signature: None, seal: None },
-                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None, named_by: None },
+                    Block::tool_use("c1", "Bash", json!({ "command": "ls" })),
                 ],
             },
             Message {
@@ -1938,7 +1944,7 @@ pub(crate) mod tests {
             answer.message.content,
             [
                 Block::Thinking { text: "Edit it.".into(), signature: Some("sig==".into()), seal: None },
-                Block::ToolUse { id: "toolu_1".into(), name: "Edit".into(), input: json!({ "file_path": "/a" }), seal: None, named_by: None },
+                Block::tool_use("toolu_1", "Edit", json!({ "file_path": "/a" })),
             ]
         );
         assert_eq!(answer.usage, Usage { input: 10, cache_read: 900, cache_write: 90, output: 42 });
@@ -1960,7 +1966,7 @@ pub(crate) mod tests {
                     // (Another API's thought is left out; Anthropic's is given back.)
                     Block::Thinking { text: "Hm.".into(), signature: None, seal: None },
                     Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
-                    Block::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None, named_by: None },
+                    Block::tool_use("t1", "Read", json!({ "file_path": "/a" })),
                 ],
             },
             Message::user("Wait."),
@@ -2083,7 +2089,7 @@ pub(crate) mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![Block::ToolUse { id: "toolu_01:x/y".into(), name: "Read".into(), input: json!({}), seal: None, named_by: None }],
+                content: vec![Block::tool_use("toolu_01:x/y", "Read", json!({}))],
             },
             Message {
                 role: Role::User,
@@ -2167,25 +2173,38 @@ pub(crate) mod tests {
     /// tool call with its arguments in two parts, then its end with the usage (`completed`, or `incomplete` for
     /// `why`).
     pub(crate) fn responses_events(text: &str, calls: &[(&str, &str, Value)], incomplete: Option<&str>) -> Vec<Value> {
+        let summary_delta = |part: u32, delta: &str| {
+            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": part, "delta": delta })
+        };
         let mut events = vec![
             json!({ "type": "response.created", "response": { "id": "resp_1", "status": "in_progress" } }),
-            json!({ "type": "response.output_item.added", "output_index": 0, "item": { "type": "reasoning", "id": "rs_1", "summary": [] } }),
-            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": "Let me" }),
-            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": " see." }),
-            json!({ "type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 1, "delta": "Then act." }),
-            json!({ "type": "response.output_item.done", "output_index": 0, "item": { "type": "reasoning", "id": "rs_1", "encrypted_content": "sealed==",
-                "summary": [{ "type": "summary_text", "text": "Let me see." }, { "type": "summary_text", "text": "Then act." }] } }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "type": "reasoning", "id": "rs_1", "summary": [] },
+            }),
+            summary_delta(0, "Let me"),
+            summary_delta(0, " see."),
+            summary_delta(1, "Then act."),
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": {
+                "type": "reasoning",
+                "id": "rs_1",
+                "encrypted_content": "sealed==",
+                "summary": [{ "type": "summary_text", "text": "Let me see." }, { "type": "summary_text", "text": "Then act." }],
+            } }),
         ];
         let mut at = 1;
         if !text.is_empty() {
-            events.push(json!({ "type": "response.output_item.added", "output_index": at, "item": { "type": "message", "id": "msg_1", "role": "assistant", "content": [] } }));
+            let message = json!({ "type": "message", "id": "msg_1", "role": "assistant", "content": [] });
+            events.push(json!({ "type": "response.output_item.added", "output_index": at, "item": message }));
             events.push(json!({ "type": "response.output_text.delta", "output_index": at, "content_index": 0, "delta": text }));
             at += 1;
         }
         for (id, name, input) in calls {
             let arguments = input.to_string();
             let (first, rest) = arguments.split_at(arguments.len() / 2);
-            events.push(json!({ "type": "response.output_item.added", "output_index": at, "item": { "type": "function_call", "id": "fc_x", "call_id": id, "name": name, "arguments": "" } }));
+            let call = json!({ "type": "function_call", "id": "fc_x", "call_id": id, "name": name, "arguments": "" });
+            events.push(json!({ "type": "response.output_item.added", "output_index": at, "item": call }));
             events.push(json!({ "type": "response.function_call_arguments.delta", "output_index": at, "delta": first }));
             events.push(json!({ "type": "response.function_call_arguments.delta", "output_index": at, "delta": rest }));
             events.push(json!({ "type": "response.function_call_arguments.done", "output_index": at, "arguments": arguments }));
@@ -2193,8 +2212,14 @@ pub(crate) mod tests {
         }
         let usage = json!({ "input_tokens": 1200, "input_tokens_details": { "cached_tokens": 1000 }, "output_tokens": 30 });
         events.push(match incomplete {
-            None => json!({ "type": "response.completed", "response": { "id": "resp_1", "status": "completed", "usage": usage } }),
-            Some(why) => json!({ "type": "response.incomplete", "response": { "id": "resp_1", "status": "incomplete", "incomplete_details": { "reason": why }, "usage": usage } }),
+            None => json!({
+                "type": "response.completed",
+                "response": { "id": "resp_1", "status": "completed", "usage": usage },
+            }),
+            Some(why) => json!({
+                "type": "response.incomplete",
+                "response": { "id": "resp_1", "status": "incomplete", "incomplete_details": { "reason": why }, "usage": usage },
+            }),
         });
         events
     }
@@ -2202,7 +2227,9 @@ pub(crate) mod tests {
     /// Gemini's chunks for an answer: its thought in two parts, its text, then each tool call (its id and its seal as
     /// Gemini 3 gives them), the last with why it finished (`finish`) and the usage.
     pub(crate) fn gemini_chunks(text: &str, calls: &[(&str, &str, Value)], finish: &str) -> Vec<Value> {
-        let parts = |parts: Value| json!({ "candidates": [{ "content": { "role": "model", "parts": parts }, "index": 0 }], "responseId": "gem_1" });
+        let parts = |parts: Value| {
+            json!({ "candidates": [{ "content": { "role": "model", "parts": parts }, "index": 0 }], "responseId": "gem_1" })
+        };
         let mut chunks = vec![
             parts(json!([{ "text": "Let me", "thought": true }])),
             parts(json!([{ "text": " see.", "thought": true }])),
@@ -2219,8 +2246,12 @@ pub(crate) mod tests {
         }
         let mut last = parts(json!([{ "text": "" }]));
         last["candidates"][0]["finishReason"] = json!(finish);
-        last["usageMetadata"] =
-            json!({ "promptTokenCount": 1200, "cachedContentTokenCount": 1000, "candidatesTokenCount": 20, "thoughtsTokenCount": 10 });
+        last["usageMetadata"] = json!({
+            "promptTokenCount": 1200,
+            "cachedContentTokenCount": 1000,
+            "candidatesTokenCount": 20,
+            "thoughtsTokenCount": 10,
+        });
         chunks.push(last);
         chunks
     }
@@ -2257,12 +2288,21 @@ pub(crate) mod tests {
         assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
         assert_eq!((answer.id.as_str(), answer.truncated), ("resp_1", false));
         let (headers, asked) = seen.lock().unwrap()[0].clone();
-        assert_eq!((headers["authorization"].to_str().unwrap(), headers["x-asked"].to_str().unwrap()), ("Bearer polybius-token", "/v1/responses"));
-        assert_eq!((asked["instructions"].as_str(), asked["store"].as_bool(), asked["stream"].as_bool()), (Some("Be good."), Some(false), Some(true)));
+        let header = |name: &str| headers[name].to_str().unwrap().to_owned();
+        assert_eq!((header("authorization"), header("x-asked")), ("Bearer polybius-token".into(), "/v1/responses".into()));
+        let (store, stream) = (asked["store"].as_bool(), asked["stream"].as_bool());
+        assert_eq!((asked["instructions"].as_str(), store, stream), (Some("Be good."), Some(false), Some(true)));
         assert_eq!(asked["input"], json!([{ "role": "user", "content": [{ "type": "input_text", "text": "Look." }] }]));
         assert_eq!(asked["reasoning"], json!({ "effort": "high", "summary": "auto" }));
         assert_eq!(asked["include"], json!(["reasoning.encrypted_content"]));
-        assert_eq!(asked["tools"][0], json!({ "type": "function", "name": "Read", "description": "Reads.", "parameters": { "type": "object" }, "strict": false }));
+        let read = json!({
+            "type": "function",
+            "name": "Read",
+            "description": "Reads.",
+            "parameters": { "type": "object" },
+            "strict": false,
+        });
+        assert_eq!(asked["tools"][0], read);
         assert_eq!(asked["max_output_tokens"], OPENAI_OUTPUT);
         assert!(asked.get("messages").is_none() && asked.get("tool_choice").is_none());
     }
@@ -2285,12 +2325,17 @@ pub(crate) mod tests {
                     Block::Thinking { text: "Grok's.".into(), signature: None, seal: sealed(Api::Responses, "grok-4.7", "x") },
                     Block::Thinking { text: "Old.".into(), signature: None, seal: sealed(Api::Responses, "", "o") },
                     Block::Text { text: "I list.".into(), seal: None },
-                    Block::ToolUse { id: "c1".into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None, named_by: None },
+                    Block::tool_use("c1", "Bash", json!({ "command": "ls" })),
                 ],
             },
             Message {
                 role: Role::User,
-                content: vec![Block::ToolResult { id: "c1".into(), text: "a.rs".into(), is_error: true, images: vec![picture] }],
+                content: vec![Block::ToolResult {
+                    id: "c1".into(),
+                    text: "a.rs".into(),
+                    is_error: true,
+                    images: vec![picture],
+                }],
             },
             Message::user("Also b."),
         ];
@@ -2302,7 +2347,11 @@ pub(crate) mod tests {
                 { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "Hm." }], "encrypted_content": "enc" },
                 { "role": "assistant", "content": [{ "type": "output_text", "text": "I list." }] },
                 { "type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{\"command\":\"ls\"}" },
-                { "type": "function_call_output", "call_id": "c1", "output": "Error: a.rs\n\n(This tool gave a picture too, which this model cannot see.)" },
+                {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "Error: a.rs\n\n(This tool gave a picture too, which this model cannot see.)",
+                },
                 { "role": "user", "content": [{ "type": "input_text", "text": "Also b." }] },
             ])
         );
@@ -2324,11 +2373,14 @@ pub(crate) mod tests {
     async fn a_responses_answer_cut_short_failed_or_too_long_is_told_as_such() {
         let failed = vec![
             json!({ "type": "response.created", "response": { "id": "resp_2" } }),
-            json!({ "type": "response.failed", "response": { "id": "resp_2", "status": "failed",
-                "error": { "code": "context_length_exceeded", "message": "Your input exceeds the context window of this model." } } }),
+            json!({ "type": "response.failed", "response": { "id": "resp_2", "status": "failed", "error": {
+                "code": "context_length_exceeded",
+                "message": "Your input exceeds the context window of this model.",
+            } } }),
         ];
         let limited = vec![json!({ "type": "error", "code": "rate_limit_exceeded", "message": "Rate limit reached." })];
-        let wrong = vec![json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "Unknown parameter." } })];
+        let wrong =
+            vec![json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "Unknown parameter." } })];
         let unfinished = responses_events("Half", &[], None)[..7].to_vec();
         let answers = vec![
             Ok(responses_events("A long", &[], Some("max_output_tokens"))),
@@ -2350,9 +2402,15 @@ pub(crate) mod tests {
         assert!(why.contains("declined"), "{why}");
         // An answer given whole reads as its stream would.
         let mut reader = Reader::Responses(ResponsesStream::default());
-        let whole = json!({ "id": "resp_9", "status": "completed", "usage": { "input_tokens": 9, "output_tokens": 2 }, "output": [
-            { "type": "message", "content": [{ "type": "output_text", "text": "Hi." }] },
-            { "type": "function_call", "call_id": "t1", "name": "Read", "arguments": "{\"file_path\":\"/a\"}" }] });
+        let whole = json!({
+            "id": "resp_9",
+            "status": "completed",
+            "usage": { "input_tokens": 9, "output_tokens": 2 },
+            "output": [
+                { "type": "message", "content": [{ "type": "output_text", "text": "Hi." }] },
+                { "type": "function_call", "call_id": "t1", "name": "Read", "arguments": "{\"file_path\":\"/a\"}" },
+            ],
+        });
         reader.whole(&whole).unwrap();
         let answer = reader.finish().unwrap();
         assert_eq!((answer.id.as_str(), answer.message.text(), answer.usage.input), ("resp_9", "Hi.".to_owned(), 9));
@@ -2374,11 +2432,20 @@ pub(crate) mod tests {
             output: Some(65_536),
             ..endpoint(&url, Api::Gemini)
         };
-        let schema = json!({ "$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "additionalProperties": false,
-            "properties": { "file_path": { "type": "string", "description": "The file." } }, "required": ["file_path"] });
+        let schema = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "file_path": { "type": "string", "description": "The file." } },
+            "required": ["file_path"],
+        });
         let tools = [
             ToolSpec { name: "Read".into(), description: "Reads.".into(), schema },
-            ToolSpec { name: "Now".into(), description: "Says when.".into(), schema: json!({ "type": "object", "properties": {} }) },
+            ToolSpec {
+                name: "Now".into(),
+                description: "Says when.".into(),
+                schema: json!({ "type": "object", "properties": {} }),
+            },
         ];
         let answer = ask(&client(), &at, "Be good.", &tools, &[Message::user("Look.")]).await.unwrap();
         assert_eq!(
@@ -2447,7 +2514,11 @@ pub(crate) mod tests {
                     Block::Thinking { text: "Hm.".into(), signature: None, seal: neon("t") },
                     Block::Thinking { text: "Ok.".into(), signature: Some("s".into()), seal: None },
                     Block::Thinking { text: "So.".into(), signature: None, seal: sealed(Api::Responses, "gemini-4-neon", "e") },
-                    Block::Thinking { text: "Flash's.".into(), signature: None, seal: sealed(Api::Gemini, "gemini-3.5-flash", "f") },
+                    Block::Thinking {
+                        text: "Flash's.".into(),
+                        signature: None,
+                        seal: sealed(Api::Gemini, "gemini-3.5-flash", "f"),
+                    },
                     Block::Text { text: "I list.".into(), seal: None },
                     // (Its own call, by the id it named.)
                     Block::ToolUse {
@@ -2459,7 +2530,7 @@ pub(crate) mod tests {
                     },
                     // (Calls it did not see made: another API's, another Gemini's, by no id, told so for a model
                     // that thinks to go on.)
-                    Block::ToolUse { id: "toolu_2".into(), name: "Read".into(), input: json!({ "file_path": "/a" }), seal: None, named_by: None },
+                    Block::tool_use("toolu_2", "Read", json!({ "file_path": "/a" })),
                     Block::ToolUse {
                         id: "fc_3".into(),
                         name: "Glob".into(),
@@ -2508,7 +2579,8 @@ pub(crate) mod tests {
         assert!(body.get("generationConfig").is_none());
         assert!(body["contents"][1]["parts"][3].get("thoughtSignature").is_none());
         // Asked to think not (a summary), a model of levels thinks at the one its effort names, its thoughts not shown.
-        let summary = super::super::compact::summarising(&Endpoint { efforts: vec!["low".into(), "high".into()], ..at.clone() }, 9000);
+        let levels = Endpoint { efforts: vec!["low".into(), "high".into()], ..at.clone() };
+        let summary = super::super::compact::summarising(&levels, 9000);
         let body = gemini_body(&summary, "S", &[], &messages);
         assert_eq!(
             body["generationConfig"],
@@ -2516,7 +2588,13 @@ pub(crate) mod tests {
         );
         // A model of thinking budgets: its budget from its effort; the tools barred are said so.
         let tools = [ToolSpec { name: "Read".into(), description: "Reads.".into(), schema: json!({ "type": "object" }) }];
-        let budget = Endpoint { thinking: Some("budget".into()), effort: Some("medium".into()), tools_barred: true, limit: Some(9000), ..at };
+        let budget = Endpoint {
+            thinking: Some("budget".into()),
+            effort: Some("medium".into()),
+            tools_barred: true,
+            limit: Some(9000),
+            ..at
+        };
         let body = gemini_body(&budget, "S", &tools, &[Message::user("Hi.")]);
         assert_eq!(
             body["generationConfig"],
@@ -2529,7 +2607,8 @@ pub(crate) mod tests {
     async fn a_gemini_answer_cut_short_failed_refused_or_too_long_is_told_as_such() {
         let too_long = "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).";
         let overflowed = vec![json!({ "error": { "code": 400, "message": too_long, "status": "INVALID_ARGUMENT" } })];
-        let exhausted = vec![json!({ "error": { "code": 429, "message": "Resource has been exhausted.", "status": "RESOURCE_EXHAUSTED" } })];
+        let exhausted = json!({ "code": 429, "message": "Resource has been exhausted.", "status": "RESOURCE_EXHAUSTED" });
+        let exhausted = vec![json!({ "error": exhausted })];
         let unfinished = gemini_chunks("Half", &[], "STOP")[..3].to_vec();
         let blocked = vec![json!({ "promptFeedback": { "blockReason": "PROHIBITED_CONTENT" } })];
         let answers = vec![
@@ -2570,12 +2649,16 @@ pub(crate) mod tests {
         // Gemini's), one with an id keeps Gemini's; text after a sealed part begins a block of its own; an answer
         // given whole (a list of its chunks) reads as its stream would.
         let mut reader = Reader::Gemini(GeminiStream { model: "gemini-4-neon".into(), ..GeminiStream::default() });
+        let chunk = |parts: Value| json!({ "candidates": [{ "content": { "parts": parts } }] });
+        let mut last = chunk(json!([{ "text": "", "thoughtSignature": "end" }]));
+        last["candidates"][0]["finishReason"] = json!("STOP");
+        last["usageMetadata"] = json!({ "promptTokenCount": 9 });
         let whole = json!([
-            { "candidates": [{ "content": { "parts": [{ "text": "Hi" }] } }] },
-            { "candidates": [{ "content": { "parts": [{ "text": " there.", "thoughtSignature": "said" }, { "text": " And" }] } }] },
-            { "candidates": [{ "content": { "parts": [{ "text": " more." }, { "functionCall": { "name": "Read", "args": { "file_path": "/a" } } }] } }] },
-            { "candidates": [{ "content": { "parts": [{ "functionCall": { "id": "fc_9", "name": "Glob", "args": {} } }] } }] },
-            { "candidates": [{ "content": { "parts": [{ "text": "", "thoughtSignature": "end" }] }, "finishReason": "STOP" }], "usageMetadata": { "promptTokenCount": 9 } },
+            chunk(json!([{ "text": "Hi" }])),
+            chunk(json!([{ "text": " there.", "thoughtSignature": "said" }, { "text": " And" }])),
+            chunk(json!([{ "text": " more." }, { "functionCall": { "name": "Read", "args": { "file_path": "/a" } } }])),
+            chunk(json!([{ "functionCall": { "id": "fc_9", "name": "Glob", "args": {} } }])),
+            last,
         ]);
         reader.whole(&whole).unwrap();
         let answer = reader.finish().unwrap();
@@ -2603,8 +2686,14 @@ pub(crate) mod tests {
                 "kind": { "const": "plain" },
                 "either": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
                 "loose": { "type": "object", "properties": {}, "additionalProperties": true },
-                "both": { "allOf": [{ "type": "object", "properties": { "a": { "type": "string" } } }, { "properties": { "b": { "type": "number" } }, "required": ["b"] }] },
-                "list": { "type": "array", "items": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1 } }, "examples": [] } },
+                "both": { "allOf": [
+                    { "type": "object", "properties": { "a": { "type": "string" } } },
+                    { "properties": { "b": { "type": "number" } }, "required": ["b"] },
+                ] },
+                "list": {
+                    "type": "array",
+                    "items": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1 } }, "examples": [] },
+                },
             },
             "required": ["file"],
         });
@@ -2620,8 +2709,15 @@ pub(crate) mod tests {
                     "kind": { "enum": ["plain"] },
                     "either": { "type": "string", "nullable": true },
                     "loose": { "type": "object" },
-                    "both": { "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": "number" } }, "required": ["b"] },
-                    "list": { "type": "array", "items": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1 } } } },
+                    "both": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" }, "b": { "type": "number" } },
+                        "required": ["b"],
+                    },
+                    "list": {
+                        "type": "array",
+                        "items": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1 } } },
+                    },
                 },
             })
         );
@@ -2649,14 +2745,16 @@ pub(crate) mod tests {
             ],
         }];
         assert!(mend(&mut messages, "API Error: 400 The encrypted content for item rs_1 could not be verified."));
-        assert!(messages[0].content.iter().all(|b| !matches!(b, Block::Thinking { seal: Some(_), .. } | Block::ToolUse { seal: Some(_), .. })));
+        let is_sealed = |b: &Block| matches!(b, Block::Thinking { seal: Some(_), .. } | Block::ToolUse { seal: Some(_), .. });
+        assert!(!messages[0].content.iter().any(is_sealed));
         assert!(!mend(&mut messages, "API Error: 400 Corrupted thought signature."), "nothing left to let go");
         // A call's id written anew is no longer the one its model named.
         assert!(mend(&mut messages, "API Error: 400 tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"));
         let Block::ToolUse { id, named_by, .. } = &messages[0].content[1] else { panic!() };
         assert!(id.len() == 9 && named_by.is_none(), "{id} {named_by:?}");
         // A seal kept before seals named their model is read, and given back to none.
-        let kept: Block = serde_json::from_value(json!({ "type": "thinking", "text": "Hm.", "seal": { "api": "responses", "data": "e" } })).unwrap();
+        let kept = json!({ "type": "thinking", "text": "Hm.", "seal": { "api": "responses", "data": "e" } });
+        let kept: Block = serde_json::from_value(kept).unwrap();
         let Block::Thinking { seal, .. } = &kept else { panic!() };
         assert_eq!(seal.as_ref().map(|s| s.model.as_str()), Some(""));
         assert_eq!(Seal::of(seal.as_ref(), Api::Responses, "gpt-5.5"), None);

@@ -536,7 +536,8 @@ mod tests {
         if let Some(thought) = thought {
             content.push(Block::Thinking { text: thought.into(), signature: Some(format!("sig-{id}")), seal: None });
         }
-        content.push(Block::ToolUse { id: id.into(), name: "Bash".into(), input: json!({ "command": "ls" }), seal: None, named_by: None });
+        let input = json!({ "command": "ls" });
+        content.push(Block::tool_use(id, "Bash", input));
         Message { role: Role::Assistant, content }
     }
 
@@ -710,7 +711,8 @@ mod tests {
         let parts = chunks(&big, 2_000);
         assert_eq!(parts.len(), 1);
         assert!(parts[0].len() < 8_100 && parts[0].starts_with("[user]\n  www"), "{}", &parts[0][..40]);
-        let many: Vec<Message> = vec![Message { role: Role::User, content: (0..400).map(|n| Block::Text { text: format!("Line {n}."), seal: None }).collect() }];
+        let lines = (0..400).map(|n| Block::Text { text: format!("Line {n}."), seal: None }).collect();
+        let many: Vec<Message> = vec![Message { role: Role::User, content: lines }];
         let parts = chunks(&many, 500);
         assert!(parts[0].lines().all(|l| l.starts_with("[user]") || l.starts_with("  ") || l.starts_with("[…") || l.is_empty()), "{}", parts[0]);
     }
