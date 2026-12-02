@@ -2,35 +2,42 @@
 //! a number after it when another channel has it), and everything that names it by its slug follows, so that no one is
 //! left with a name that no longer says what the channel is:
 //!
-//! - the links to its documents (`[[#slug/path]]`, and their addresses written out, `?c=slug`, `?w=<workspace>&c=slug`)
-//!   in every message and message box of the workspace (outside code, which shows them as written), and the addresses
-//!   naming this workspace in the others';
+//! - the links to its documents (`[[#slug/path]]`, and their addresses written out, `?c=slug`, `?w=<workspace>&c=slug`,
+//!   their fields in any order) in every message and message box of the workspace (outside code, which shows them as
+//!   written), and the addresses naming this workspace in the others';
 //! - the agents' memories and the workspace's instructions for agents, which name it as the agents address it
 //!   (`#slug`), link to its documents and name its copy and data folder in their containers (`/workspace/<name>`,
 //!   `/workspace/<name>.data`, `/workspace/<name>.git`, whole paths only);
 //! - every channel's notes (the Markdown and the whiteboards of its repository's `.polybius/` folder) and its
 //!   repository's `AGENTS.md`: their links, outside code, and those paths; never its code, nor a Markdown file outside
 //!   its notes. A commit on the repository's main branch, by Polybius itself (`repos::Identity::polybius`), its message
-//!   naming no channel (a published repository publishes its messages), and a notice of Polybius's in its channel;
+//!   naming no channel (a published repository publishes its messages), and a notice of Polybius's in its channel (none
+//!   in an archived one). A file the channel publishes (`mirror::publishes`: its `AGENTS.md`, mostly) is left out of
+//!   the commit, for a person to decide, and the notice names it;
 //! - its repository's name, and so its copy's and data folder's names in the agents' containers.
 //!
 //! A channel already in line with its name keeps its slug (`in_line`): the slug its name makes, or that slug with a
-//! number after it (`site-3`, given when another had `site`, stays `site-3` once `site` is free). Moves are planned
+//! number after it (`site-3`, given when another had `site`, stays `site-3` once `site` is free); renamed, it keeps such
+//! a number only while the slug without it is another's (`kept_on_rename`). Moves are planned
 //! together (`plan`), each channel's final slug at once, then every text is rewritten once, all the moves' pairs
 //! together. Archived channels hold their slugs (none takes them), their notes follow other channels' moves as any
 //! channel's do, and a channel brought back from the archive is brought in line with its name (`archive::unarchive`).
 //! A direct conversation has no slug.
 //!
-//! **The journal.** A batch of moves is written in `slug_moves` in the same transaction as the new slugs, each channel
-//! with its slug and repository's name before and after, why it moved and for whom, then taken through its steps: the
-//! links in messages (`links`), the memories, the instructions, each repository's notes, and the channel's log, each
+//! **The journal.** A batch of moves is written in `slug_moves` in the same transaction as the new slugs, with the
+//! workspace's writes held, each channel with its slug and repository's name before and after, why it moved and for
+//! whom. The rest follows outside the writes, in a round of its own (`Work`), so that a move never holds up anyone
+//! posting: the batch is taken through its steps, the links in each workspace's messages (`links`), the memories, the
+//! instructions, each repository's notes, what each channel is told of them (`told`), and the channel's log, each
 //! marked done in the journal as it is done, and the batch removed once all are. Every step is safe to take again: the
-//! messages and the memories change in the transaction that marks them done (in another workspace, guarded by its
-//! `slug_links_done`); the instructions and a repository's commit are marked as about to be written before they are,
-//! with what they will be, and found written if they are; a log entry already written is not written again. A step
-//! that fails stays in the journal, and is taken again at the next start or move, the batches after it leaving what it
-//! covers alone meanwhile so texts always follow the moves in order. As the server starts, the batches left unfinished
-//! are finished first, then every channel whose slug is not in line with its name is brought in line (`settle`).
+//! messages and the memories change in the transaction that marks them done (in each workspace, guarded by its
+//! `slug_links_done`, which keeps how many followed); the instructions and a repository's commit are marked as about to
+//! be written before they are, with what they will be, and found written if they are; a log entry already written is
+//! not written again. A step that fails is said in the workspace's error log and stays in the journal, tried again
+//! once a round, at the next start or move; after `TRIES` tries it is given up and said by Polybius (`failed`). The
+//! batches after it leave what it covers alone meanwhile, so texts always follow the moves in order, and go on with the
+//! rest. As the server starts, the batches left unfinished are finished first, then every channel whose slug is not in
+//! line with its name is brought in line (`settle`).
 //!
 //! Nothing on disk moves: its folder is named by an identifier that never changes (`layout::channel_folder`). A session
 //! started after a move has the channel's copy and data folder under the new names; a session under way, one its
@@ -44,7 +51,11 @@ use std::{
     ops::Range,
 };
 
-use polybius_protocol::{Channel, ChannelKind, Event, Id, words::words};
+use polybius_protocol::{
+    Channel, ChannelKind, Event, Id,
+    words::{Notice, words},
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -77,11 +88,6 @@ fn encoded(slug: &str) -> String {
 
 /// Where the agents' containers show the channels' copies and data folders (`work::view`).
 const ROOT: &str = "/workspace/";
-
-/// Whether an address's slug ends where `rest` starts: nothing more of it follows (`&`, `#`, a space, the end).
-fn address_end(rest: &str) -> bool {
-    !rest.chars().next().is_some_and(|c| c.is_alphanumeric() || "-_%".contains(c))
-}
 
 /// Whether a path's name ends where `rest` starts: no letter, digit, `-` or `_` follows, nor a dot before one (a
 /// sentence's full stop ends it; `.txt` does not).
@@ -141,8 +147,8 @@ pub struct Rewrite {
     pairs: Vec<Pair>,
     /// Each pair's slugs, as addresses write them.
     encoded: Vec<(String, String)>,
-    /// How an address names the moves' workspace, up to the channel: `?w=<workspace>&c=`.
-    in_workspace: String,
+    /// The moves' workspace's slug, as addresses write it (`w=<workspace>`).
+    workspace: String,
 }
 
 /// A rewrite found at a place in a text: how long what it replaces is, what replaces it, and the pair it is of.
@@ -152,7 +158,7 @@ impl Rewrite {
     /// The moves `pairs`, of the workspace whose slug is `workspace`.
     pub fn new(pairs: Vec<Pair>, workspace: &str) -> Self {
         let addressed = pairs.iter().map(|p| (encoded(&p.from), encoded(&p.to))).collect();
-        Rewrite { pairs, encoded: addressed, in_workspace: format!("?w={}&c=", encoded(workspace)) }
+        Rewrite { pairs, encoded: addressed, workspace: encoded(workspace) }
     }
 
     /// The pairs whose repository's name changes: those whose paths follow.
@@ -227,16 +233,30 @@ impl Rewrite {
         })
     }
 
-    /// A document's address written out, `?w=<workspace>&c=slug` (or `?c=slug` when `here`), at the start of `rest`.
+    /// A document's address written out, its query starting at the start of `rest` (`?…&c=slug…`): its channel, the
+    /// `c` field, when it names the moves' workspace (its `w` field), or names none and the text is in it (`here`).
+    /// Found up to the channel's slug, the fields before it kept and those after it left as they are.
     fn address(&self, rest: &str, here: bool) -> Found {
-        let (prefix, tail) = match rest.strip_prefix(self.in_workspace.as_str()) {
-            Some(tail) => (self.in_workspace.as_str(), tail),
-            None if here => ("?c=", rest.strip_prefix("?c=")?),
-            None => return None,
-        };
-        self.encoded.iter().enumerate().find_map(|(k, (from, to))| {
-            address_end(tail.strip_prefix(from.as_str())?).then(|| (prefix.len() + from.len(), format!("{prefix}{to}"), k))
-        })
+        let end = rest[1..].find(|c: char| c.is_whitespace() || "#)]>\"'`<|".contains(c)).map_or(rest.len(), |e| e + 1);
+        // (A field's value as a slug writes it: what follows, a sentence's full stop say, is not of it.)
+        let slug = |value: &str| value.find(|c: char| !(c.is_alphanumeric() || "-_%".contains(c))).unwrap_or(value.len());
+        let (mut workspace, mut channel, mut at) = (None, None, 1);
+        for field in rest[1..end].split('&') {
+            if let Some(value) = field.strip_prefix("w=") {
+                workspace = Some(&value[..slug(value)]);
+            } else if let Some(value) = field.strip_prefix("c=")
+                && channel.is_none()
+            {
+                channel = Some((at + 2, &value[..slug(value)]));
+            }
+            at += field.len() + 1;
+        }
+        if !workspace.map_or(here, |w| w == self.workspace) {
+            return None;
+        }
+        let (start, value) = channel?;
+        let k = self.encoded.iter().position(|(from, _)| from == value)?;
+        Some((start + value.len(), format!("{}{}", &rest[..start], self.encoded[k].1), k))
     }
 
     /// A channel named as the agents address it, `#slug`, at the start of `rest` (`before` it, what comes before): a
@@ -272,58 +292,132 @@ impl Rewrite {
 }
 
 /// Where a Markdown text has code, which shows what it holds as written: its fenced blocks (from a fence of three
-/// backticks or tildes or more to the one that closes it, or the end) and its code spans (from a run of backticks to
-/// the next run of as many, within a paragraph). Byte ranges, in order.
+/// backticks or tildes or more to the one that closes it, or the end; a list item's too, its fence after its marker or
+/// indented under it), its indented blocks (lines indented four columns past where the text or the list item they are in
+/// starts, after a blank line) and its code spans (from a run of backticks to the next run of as many, within a
+/// paragraph). Byte ranges, in order.
 fn code_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
-    // (The fence open: its character, its length, where it starts.)
-    let mut fence: Option<(u8, usize, usize)> = None;
+    // (The fence open: its character, its length, its indent, where it starts.)
+    let mut fence: Option<(u8, usize, usize, usize)> = None;
+    // (The indented block open: where it starts, where its last line that is not blank ends.)
+    let mut indented: Option<(usize, usize)> = None;
     let mut paragraph: Option<usize> = None;
+    // (The column the list item last begun holds its content at, while the list goes on.)
+    let mut list: Option<usize> = None;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
         let content = line.trim_end_matches(['\n', '\r']);
-        let unindented = content.trim_start_matches(' ');
-        let indent = content.len() - unindented.len();
-        let run_of = |mark: u8| unindented.bytes().take_while(|b| *b == mark).count();
-        if let Some((mark, length, from)) = fence {
-            let run = run_of(mark);
-            if indent <= 3 && run >= length && unindented[run..].trim().is_empty() {
+        let (indent, skipped) = indent_of(content);
+        let rest = &content[skipped..];
+        let blank = rest.trim().is_empty();
+        if let Some((mark, length, opened_at, from)) = fence {
+            let run = rest.bytes().take_while(|b| *b == mark).count();
+            if indent <= opened_at + 3 && run >= length && rest[run..].trim().is_empty() {
                 ranges.push(from..offset);
                 fence = None;
             }
             continue;
         }
-        if indent <= 3
-            && let Some(mark @ (b'`' | b'~')) = unindented.bytes().next()
-        {
-            let run = run_of(mark);
-            // (A backtick fence's words after it hold no backtick: a line that does opens a code span.)
-            if run >= 3 && !(mark == b'`' && unindented[run..].contains('`')) {
-                if let Some(from) = paragraph.take() {
-                    spans(text, from..start, &mut ranges);
-                }
-                fence = Some((mark, run, start));
+        // (Where what this line holds starts: in the list item it is under, or the text's own start.)
+        let base = list.filter(|column| indent >= *column).unwrap_or(0);
+        if let Some((from, last)) = indented {
+            if blank || indent >= base + 4 {
+                indented = Some((from, if blank { last } else { offset }));
                 continue;
             }
+            ranges.push(from..last);
+            indented = None;
         }
-        if content.trim().is_empty() {
+        if blank {
             if let Some(from) = paragraph.take() {
                 spans(text, from..start, &mut ranges);
             }
-        } else if paragraph.is_none() {
+            continue;
+        }
+        if paragraph.is_none() && indent >= base + 4 {
+            indented = Some((start, offset));
+            continue;
+        }
+        // A list item: what it holds starts after its marker (and a fence may stand there).
+        let (column, body) = match list_marker(rest) {
+            Some(width) => {
+                if let Some(from) = paragraph.take() {
+                    spans(text, from..start, &mut ranges);
+                }
+                list = Some(indent + width);
+                (indent + width, &rest[width..])
+            }
+            None => {
+                if paragraph.is_none() && list.is_some_and(|column| indent < column) {
+                    list = None;
+                }
+                (indent, rest)
+            }
+        };
+        let fenced_at = list.filter(|c| column >= *c).unwrap_or(0);
+        if column <= fenced_at + 3
+            && let Some(mark @ (b'`' | b'~')) = body.bytes().next()
+        {
+            let run = body.bytes().take_while(|b| *b == mark).count();
+            // (A backtick fence's words after it hold no backtick: a line that does opens a code span.)
+            if run >= 3 && !(mark == b'`' && body[run..].contains('`')) {
+                if let Some(from) = paragraph.take() {
+                    spans(text, from..start, &mut ranges);
+                }
+                fence = Some((mark, run, column, start));
+                continue;
+            }
+        }
+        if paragraph.is_none() {
             paragraph = Some(start);
         }
     }
-    if let Some((_, _, from)) = fence {
+    if let Some((_, _, _, from)) = fence {
         ranges.push(from..text.len());
+    }
+    if let Some((from, last)) = indented {
+        ranges.push(from..last);
     }
     if let Some(from) = paragraph {
         spans(text, from..text.len(), &mut ranges);
     }
     ranges.sort_by_key(|r| r.start);
     ranges
+}
+
+/// How far a line is indented, in columns (a tab to the next multiple of four), and the bytes that indent it.
+fn indent_of(line: &str) -> (usize, usize) {
+    let (mut columns, mut bytes) = (0, 0);
+    for b in line.bytes() {
+        match b {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+        bytes += 1;
+    }
+    (columns, bytes)
+}
+
+/// The width of the list item's marker at the start of `rest` (`-`, `*`, `+`, `1.`, `1)`) with the spaces after it, if
+/// it begins one.
+fn list_marker(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let digits = bytes.iter().take(9).take_while(|b| b.is_ascii_digit()).count();
+    let marker = match bytes.first()? {
+        b'-' | b'*' | b'+' => 1,
+        _ if digits > 0 && matches!(bytes.get(digits), Some(b'.' | b')')) => digits + 1,
+        _ => return None,
+    };
+    let spaces = bytes[marker..].iter().take_while(|b| **b == b' ').count();
+    match bytes.get(marker) {
+        None => Some(marker),
+        Some(b' ' | b'\t') => Some(marker + if spaces > 4 { 1 } else { spaces.max(1) }),
+        _ => None,
+    }
 }
 
 /// The code spans of the paragraph of `text` at `within`, added to `ranges`. A backtick after a backslash is not one.
@@ -408,18 +502,27 @@ pub struct Move {
     pub pair: Pair,
 }
 
-/// Which channels a plan looks at: every one (archived ones aside), by its display name, or one, by the name given.
+/// Which channels a plan looks at: every one (archived ones aside), by its display name, or one, by the name given and
+/// why it is given.
 #[derive(Clone, Copy, Debug)]
 pub enum Asked<'a> {
     Every,
-    One(Id, &'a str),
+    One { channel: Id, name: &'a str, why: Why },
 }
 
-/// The moves that bring the slugs `asked` names in line with their names (see `in_line`), planned together: each one's
-/// final slug, never one between. Every channel holds its slug, archived ones too (a direct conversation has none);
-/// those that move give theirs up together, so two may take each other's. A move takes the slug its name makes when it
-/// is free, the oldest channel first, else that slug with the lowest number after it that is free (`site-2`), and its
-/// repository's name follows (`repos::repository_name_among`). A channel with no display name goes by its slug.
+/// Whether a channel renamed `name` keeps its slug `slug`: the slug the name makes, or that slug with a number after it
+/// while another channel holds the slug itself (`held`), so a rename never keeps a number it no longer needs, nor takes
+/// another it does not.
+fn kept_on_rename(slug: &str, name: &str, held: bool) -> bool {
+    slug.eq_ignore_ascii_case(&crate::chat::slug_of(name)) || (held && in_line(slug, name))
+}
+
+/// The moves that bring the slugs `asked` names in line with their names (see `in_line`; a channel renamed, see
+/// `kept_on_rename`), planned together: each one's final slug, never one between. Every channel holds its slug,
+/// archived ones too (a direct conversation has none); those that move give theirs up together, so two may take each
+/// other's. A move takes the slug its name makes when it is free, the oldest channel first, else that slug with the
+/// lowest number after it that is free (`site-2`), and its repository's name follows (`repos::repository_name_among`),
+/// among the names every other repository holds. A channel with no display name goes by its slug.
 pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<Move>> {
     struct Row {
         id: Id,
@@ -449,14 +552,22 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
     drop(found);
     let mut movers: Vec<(usize, String)> = Vec::new();
     for (at, row) in rows.iter().enumerate() {
-        let wanted = match asked {
-            Asked::Every => (!row.archived && !row.display.is_empty()).then_some(row.display.as_str()),
-            Asked::One(id, name) => (row.id == id).then_some(name),
+        let (name, kept) = match asked {
+            Asked::Every if !row.archived && !row.display.is_empty() => (row.display.clone(), in_line(&row.slug, &row.display)),
+            Asked::One { channel, name, why } if row.id == channel => {
+                let kept = if why == Why::Renamed && name != row.display {
+                    let plain = crate::chat::slug_of(name);
+                    let held = rows.iter().any(|other| other.id != row.id && other.slug.eq_ignore_ascii_case(&plain));
+                    kept_on_rename(&row.slug, name, held)
+                } else {
+                    in_line(&row.slug, name)
+                };
+                (name.to_owned(), kept)
+            }
+            _ => continue,
         };
-        if let Some(name) = wanted
-            && !in_line(&row.slug, name)
-        {
-            movers.push((at, name.to_owned()));
+        if !kept {
+            movers.push((at, name));
         }
     }
     if movers.is_empty() {
@@ -482,7 +593,7 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
                 held.insert(slug.clone());
                 slugs[k] = Some(slug);
             }
-            None if matches!(asked, Asked::One(..)) => {
+            None if matches!(asked, Asked::One { .. }) => {
                 return Err(ApiError::Conflict(
                     words("Too many channels are called {display_name}.").with("display_name", name.as_str()),
                 ));
@@ -490,13 +601,21 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
             None => tracing::error!("No slug is free for #{}, called {name}: it keeps its own", rows[*at].slug),
         }
     }
-    // (The repositories that keep their names, those of the channels that stay where they are among them, hold them.)
-    let mut taken: HashSet<String> = rows
-        .iter()
-        .enumerate()
-        .filter(|(at, _)| movers.iter().zip(&slugs).all(|((mover, _), slug)| mover != at || slug.is_none()))
-        .filter_map(|(_, r)| r.repository.clone())
-        .collect();
+    // (Every repository's name is held, a direct conversation's or one no channel has included, but those of the
+    // channels that move, given up together.)
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut names = conn.query("SELECT name FROM repositories WHERE name IS NOT NULL", ()).await?;
+    while let Some(row) = names.next().await? {
+        taken.insert(row.get(0)?);
+    }
+    drop(names);
+    for ((at, _), slug) in movers.iter().zip(&slugs) {
+        if slug.is_some()
+            && let Some(name) = &rows[*at].repository
+        {
+            taken.remove(name);
+        }
+    }
     let mut moves = Vec::new();
     for ((at, name), slug) in movers.into_iter().zip(slugs) {
         let Some(to) = slug else { continue };
@@ -539,18 +658,34 @@ impl Journaled {
         self.steps.iter().any(|s| s == step)
     }
 
+    /// Whether the step `unit` is done, or was given up (see `failed`).
+    fn settled(&self, unit: &str) -> bool {
+        self.done(unit) || self.done(&format!("given-up {unit}"))
+    }
+
+    /// How many times the step `unit` failed.
+    fn failures(&self, unit: &str) -> usize {
+        let failed = format!("failed {unit}");
+        self.steps.iter().filter(|s| **s == failed).count()
+    }
+
     /// What its channel's log says of it.
     fn said(&self) -> String {
         let followed = format!(
             "the links to its documents followed in {} messages, {} repositories' notes and {} agents' memories",
             self.messages, self.repositories, self.memories
         );
-        match self.why {
+        let said = match self.why {
             Why::Renamed => format!("Renamed #{} to #{} ({}): {followed}.", self.pair.from, self.pair.to, self.name),
             Why::Aligned => format!(
                 "Brought #{} in line with its name, {}: it is #{} now, and {followed}.",
                 self.pair.from, self.name, self.pair.to
             ),
+        };
+        if self.steps.iter().any(|s| s.starts_with("given-up ")) {
+            format!("{said} Some texts could not follow and still name it #{} (see the error log).", self.pair.from)
+        } else {
+            said
         }
     }
 }
@@ -701,10 +836,50 @@ fn fingerprint(text: &str) -> String {
 // ---------------------------------------------------------------------------------------------------------------------
 // The steps.
 
+/// How many times a step is tried, once each time the journal is taken through (at a start or a move), before it is
+/// given up (see `failed`).
+const TRIES: usize = 3;
+
+/// A step of a batch: what it brings in line with the moves.
+enum Unit {
+    /// The messages and message boxes of a workspace (this one, or another).
+    Links(Box<AppState>),
+    Memories,
+    Instructions,
+    /// A channel's notes and its repository's `AGENTS.md`.
+    Notes(Channel),
+    /// What its channel is told of its notes' commit (after `Notes`).
+    Told(Channel),
+}
+
+impl Unit {
+    /// How the journal names it.
+    fn key(&self) -> String {
+        match self {
+            Unit::Links(other) => format!("links {}", other.workspace.id),
+            Unit::Memories => "memories".to_owned(),
+            Unit::Instructions => "instructions".to_owned(),
+            Unit::Notes(channel) => format!("notes {}", channel.id),
+            Unit::Told(channel) => format!("told {}", channel.id),
+        }
+    }
+
+    /// What it is, as the error log says it.
+    fn what(&self) -> String {
+        match self {
+            Unit::Links(other) => format!("the messages of the workspace {}", other.workspace.slug()),
+            Unit::Memories => "the agents' memories".to_owned(),
+            Unit::Instructions => "the workspace's instructions for agents".to_owned(),
+            Unit::Notes(channel) => format!("the notes of #{}", channel.name),
+            Unit::Told(channel) => format!("what #{} is told of its notes", channel.name),
+        }
+    }
+}
+
 /// Takes every batch in the journal through the steps it has left, oldest first. A step that fails stays in the
-/// journal, to be taken again at the next start or move; what it covers (`blocked`: the messages, the memories, the
-/// instructions, a repository's notes) is left alone by the batches after it meanwhile, so texts follow the moves in
-/// their order.
+/// journal, to be taken again at the next start or move (see `failed`); what it covers (`blocked`: a workspace's
+/// messages, the memories, the instructions, a repository's notes) is left alone by the batches after it meanwhile, so
+/// texts follow the moves in their order, while they go on with the rest.
 async fn work(state: &AppState, blocked: &mut HashSet<String>) {
     let all = match journaled(&*state.db.conn().await).await {
         Ok(all) => all,
@@ -725,37 +900,12 @@ async fn work(state: &AppState, blocked: &mut HashSet<String>) {
     }
 }
 
-/// Takes the batch `moves` through the steps it has left (see `work`).
+/// Takes the batch `moves` through the steps it has left (see `work`), each at most once: those of the workspaces and
+/// channels there are now (one gone has nothing left to follow).
 async fn take(state: &AppState, moves: &[Journaled], blocked: &mut HashSet<String>) {
     let batch = moves[0].batch;
     let first = &moves[0];
     let rewrite = Rewrite::new(moves.iter().map(|m| m.pair.clone()).collect(), &state.workspace.slug());
-    let mut complete = true;
-    let failed = |unit: &str, outcome: ApiResult<()>, blocked: &mut HashSet<String>| match outcome {
-        Ok(()) => false,
-        Err(e) => {
-            tracing::error!("Could not bring {unit} in line with the channels' new slugs (it is tried again later): {e:?}");
-            blocked.insert(unit.to_owned());
-            true
-        }
-    };
-    for unit in ["links", "memories", "instructions"] {
-        if first.done(unit) {
-            continue;
-        }
-        if blocked.contains(unit) {
-            complete = false;
-            continue;
-        }
-        let outcome = match unit {
-            "links" => links(state, moves, &rewrite).await,
-            "memories" => memories(state, moves, &rewrite).await,
-            _ => instructions(state, first, &rewrite).await,
-        };
-        if failed(unit, outcome, blocked) {
-            complete = false;
-        }
-    }
     let channels = match every_channel(state).await {
         Ok(channels) => channels,
         Err(e) => {
@@ -763,17 +913,37 @@ async fn take(state: &AppState, moves: &[Journaled], blocked: &mut HashSet<Strin
             return;
         }
     };
+    let mut units: Vec<Unit> = workspaces(state).into_iter().map(|other| Unit::Links(Box::new(other))).collect();
+    units.extend([Unit::Memories, Unit::Instructions]);
     for channel in channels {
-        let unit = format!("notes {}", channel.id);
-        if first.done(&unit) {
+        units.extend([Unit::Notes(channel.clone()), Unit::Told(channel)]);
+    }
+    let mut complete = true;
+    for unit in &units {
+        let key = unit.key();
+        if first.settled(&key) {
             continue;
         }
-        if blocked.contains(&unit) {
+        // (What a channel is told waits for its notes.)
+        let waits = match unit {
+            Unit::Told(channel) => blocked.contains(&Unit::Notes(channel.clone()).key()),
+            _ => false,
+        };
+        if waits || blocked.contains(&key) {
             complete = false;
             continue;
         }
-        let outcome = notes(state, moves, &rewrite, &channel).await;
-        if failed(&unit, outcome, blocked) {
+        let outcome = match unit {
+            Unit::Links(other) => links(state, moves, &rewrite, other).await,
+            Unit::Memories => memories(state, moves, &rewrite).await,
+            Unit::Instructions => instructions(state, first, &rewrite).await,
+            Unit::Notes(channel) => notes(state, moves, &rewrite, channel).await,
+            Unit::Told(channel) => told(state, batch, channel).await,
+        };
+        if let Err(e) = outcome
+            && !failed(state, moves, unit, &e).await
+        {
+            blocked.insert(key);
             complete = false;
         }
     }
@@ -781,8 +951,8 @@ async fn take(state: &AppState, moves: &[Journaled], blocked: &mut HashSet<Strin
         return;
     }
     // Each channel's log says it, once every step is done; then the batch goes.
-    let fresh = match journaled(&*state.db.conn().await).await {
-        Ok(all) => all.into_iter().filter(|m| m.batch == batch).collect::<Vec<_>>(),
+    let fresh = match batch_of(state, batch).await {
+        Ok(fresh) => fresh,
         Err(e) => {
             tracing::error!("Could not read the slugs' moves under way: {e:?}");
             return;
@@ -802,6 +972,79 @@ async fn take(state: &AppState, moves: &[Journaled], blocked: &mut HashSet<Strin
     }
 }
 
+/// The moves of the batch `batch`, as the journal holds them now.
+async fn batch_of(state: &AppState, batch: i64) -> ApiResult<Vec<Journaled>> {
+    Ok(journaled(&*state.db.conn().await).await?.into_iter().filter(|m| m.batch == batch).collect())
+}
+
+/// The step `unit` of the batch `moves` failed (`e`): said in the workspace's error log, as Polybius, and marked. Tried
+/// `TRIES` times, it is given up, which is said too: in the channel whose notes it was, else in the channels that
+/// moved (none archived), by a notice of Polybius's; the batch then goes on without it, and later batches with what it
+/// covers. Answers whether it was given up.
+async fn failed(state: &AppState, moves: &[Journaled], unit: &Unit, e: &ApiError) -> bool {
+    let (key, what) = (unit.key(), unit.what());
+    let tries = moves[0].failures(&key) + 1;
+    let given_up = tries >= TRIES;
+    let former: Vec<String> = moves.iter().map(|m| format!("#{}", m.pair.from)).collect();
+    let text = if given_up {
+        format!(
+            "Could not bring {what} in line with the channels' new slugs ({e}), tried {tries} times: given up, it may still \
+             name {} by their former slugs.",
+            former.join(", ")
+        )
+    } else {
+        format!("Could not bring {what} in line with the channels' new slugs ({e}); tried again at the next start or move.")
+    };
+    tracing::error!("{text}");
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::ERROR, "Polybius", text);
+    let entry = match unit {
+        Unit::Notes(channel) | Unit::Told(channel) => entry.in_place(channel, None),
+        _ => entry,
+    };
+    crate::logbook::write_workspace(state, entry).await;
+    let batch = moves[0].batch;
+    if let Err(e) = mark(state, batch, None, &format!("failed {key}")).await {
+        tracing::error!("Could not keep that a step of the slugs' moves failed: {e:?}");
+        return false;
+    }
+    if !given_up {
+        return false;
+    }
+    if let Err(e) = mark(state, batch, None, &format!("given-up {key}")).await {
+        tracing::error!("Could not keep that a step of the slugs' moves was given up: {e:?}");
+        return false;
+    }
+    let (told, notice): (Vec<Id>, Notice) = match unit {
+        Unit::Notes(channel) => (
+            vec![channel.id],
+            words(
+                "Polybius could not bring this channel's notes in line with renamed channels and gave up: they may still name \
+                 {channels} by their former slugs (the error log says why).",
+            )
+            .with("channels", former.join(", "))
+            .into(),
+        ),
+        Unit::Told(_) => (Vec::new(), Notice::default()),
+        _ => (
+            moves.iter().map(|m| m.channel).collect(),
+            words(
+                "Polybius could not bring everything that named this channel by its former slug in line with its new one and \
+                 gave up: some texts may still name it so (the error log says which).",
+            )
+            .into(),
+        ),
+    };
+    for id in told {
+        if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, id).await
+            && channel.archived_at.is_none()
+            && let Err(e) = crate::chat::post_own_notice(state, &channel, channel.created_by, &notice).await
+        {
+            tracing::warn!("Could not say in #{} that its slug's texts could not all follow: {e}", channel.name);
+        }
+    }
+    true
+}
+
 /// Every channel of the workspace, archived ones too (their notes follow as any channel's do).
 async fn every_channel(state: &AppState) -> ApiResult<Vec<Channel>> {
     let mut channels = crate::chat::all_channels(&state.db).await?;
@@ -818,22 +1061,18 @@ fn workspaces(state: &AppState) -> Vec<AppState> {
     all
 }
 
-/// The links in every workspace's messages and message boxes follow the moves (see `links_in`).
-async fn links(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> ApiResult<()> {
-    let mut counts = vec![0; moves.len()];
-    for other in workspaces(state) {
-        let here = other.workspace.id == state.workspace.id;
-        let found = links_in(&other, state.workspace.id, moves[0].batch, rewrite, here).await?;
-        for (count, n) in counts.iter_mut().zip(found) {
-            *count += n;
-        }
-    }
-    tally(state, moves, "messages", &counts, "links").await
+/// The links in the messages and message boxes of the workspace `other` follow the moves (see `links_in`), and what
+/// followed is counted.
+async fn links(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, other: &AppState) -> ApiResult<()> {
+    let here = other.workspace.id == state.workspace.id;
+    let counts = links_in(other, state.workspace.id, moves[0].batch, rewrite, here).await?;
+    tally(state, moves, "messages", &counts, &Unit::Links(Box::new(other.clone())).key()).await
 }
 
 /// In the workspace `other` (`here`: the moves' own), the messages and message boxes linking to the moved channels'
 /// documents follow (each message's people told of it), unless they did already for this batch of the workspace
-/// `origin`: they change in the transaction that says so. Answers how many changed, by pair.
+/// `origin`: they change in the transaction that says so (`slug_links_done`), with how many changed. Answers how many
+/// changed, by pair, then or before.
 async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, here: bool) -> ApiResult<Vec<i64>> {
     let reach = message(here);
     let needles: Vec<turso::Value> = rewrite.needles(reach).into_iter().map(turso::Value::from).collect();
@@ -843,8 +1082,13 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
         let conn = other.db.conn().await;
         conn.execute("BEGIN", ()).await?;
         let done = async {
-            let mut rows = conn.query("SELECT 1 FROM slug_links_done WHERE origin = ?1 AND batch = ?2", (origin, batch)).await?;
-            if rows.next().await?.is_some() {
+            let sql = "SELECT messages FROM slug_links_done WHERE origin = ?1 AND batch = ?2";
+            let mut rows = conn.query(sql, (origin, batch)).await?;
+            if let Some(row) = rows.next().await? {
+                let kept: String = row.get(0)?;
+                for (count, n) in counts.iter_mut().zip(kept.split(',')) {
+                    *count = n.parse().unwrap_or(0);
+                }
                 return Ok(());
             }
             drop(rows);
@@ -878,7 +1122,12 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
                 .await?;
                 pairs.iter().for_each(|k| counts[*k] += 1);
             }
-            conn.execute("INSERT INTO slug_links_done (origin, batch) VALUES (?1, ?2)", (origin, batch)).await?;
+            let kept = counts.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            conn.execute(
+                "INSERT INTO slug_links_done (origin, batch, messages) VALUES (?1, ?2, ?3)",
+                (origin, batch, kept.as_str()),
+            )
+            .await?;
             Ok(())
         }
         .await;
@@ -944,9 +1193,10 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
 }
 
 /// The workspace's instructions for agents follow the moves (the version before kept in their history, as an approved
-/// proposal's is). What they will be is marked first (`instructions <fingerprint>`): found so, they were written
-/// already.
+/// proposal's is), with the workspace's writes held (so they never change meanwhile). What they will be is marked first
+/// (`instructions <fingerprint>`): found so, they were written already.
 async fn instructions(state: &AppState, first: &Journaled, rewrite: &Rewrite) -> ApiResult<()> {
+    let _gate = state.writes.lock().await;
     let batch = first.batch;
     let failed = |what: String| {
         tracing::error!("The workspace's instructions for agents {what}");
@@ -965,72 +1215,138 @@ async fn instructions(state: &AppState, first: &Journaled, rewrite: &Rewrite) ->
     mark(state, batch, None, "instructions").await
 }
 
+/// What a channel's notes did with a batch, as the journal keeps it (`notes-made <channel> <JSON>`), marked before its
+/// commit is on the branch: found there, the commit was made already. What its channel is told comes from it (`told`).
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct Made {
+    /// The branch, and the commit made on it, if any.
+    branch: String,
+    commit: Option<String>,
+    /// The moves (by their order in the batch) the commit follows.
+    pairs: Vec<usize>,
+    /// The files the commit leaves as they were, since the channel publishes them (see `notes`).
+    held: Vec<Held>,
+}
+
+/// A file a channel publishes that still names moved channels by their former slugs.
+#[derive(Debug, Deserialize, Serialize)]
+struct Held {
+    path: String,
+    /// The moves it names (by their order in the batch).
+    pairs: Vec<usize>,
+}
+
+impl Made {
+    fn step(&self, channel: Id) -> String {
+        format!("notes-made {channel} {}", serde_json::to_string(self).unwrap_or_default())
+    }
+
+    /// What the journal keeps of the channel's notes for this batch, oldest first.
+    fn of(first: &Journaled, channel: Id) -> Vec<Made> {
+        let prefix = format!("notes-made {channel} ");
+        first.steps.iter().filter_map(|s| serde_json::from_str(s.strip_prefix(&prefix)?).ok()).collect()
+    }
+
+    /// One repository for each move it follows, by their order in the batch (`n` moves).
+    fn counts(&self, n: usize) -> Vec<i64> {
+        let mut counts = vec![0_i64; n];
+        for k in &self.pairs {
+            if let Some(count) = counts.get_mut(*k) {
+                *count = 1;
+            }
+        }
+        counts
+    }
+}
+
 /// In the repository of `channel`, the notes (the Markdown and the whiteboards of its `.polybius/` folder) and its
-/// `AGENTS.md` follow the moves: one commit on its main branch, by Polybius, said in the channel by a notice of
-/// Polybius's (unless it is archived). The commit is marked first (`notes-pending <channel> <commit> <moves>`): found
-/// on the branch, it was made already.
+/// `AGENTS.md` follow the moves: one commit on its main branch, by Polybius. A file the channel publishes (its
+/// `AGENTS.md`, mostly: notes never are) is left as it is, for a person to decide, a commit's message being published
+/// along with it; its channel is told (`told`). Its branch moved meanwhile, it is tried again from where it is, a few
+/// times.
 async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel: &Channel) -> ApiResult<()> {
     let (batch, unit) = (moves[0].batch, format!("notes {}", channel.id));
     let repo = state.git.path_of(channel.id);
     let git = &state.git;
-    let pending = format!("notes-pending {} ", channel.id);
-    // (Each commit marked, with the moves it follows: `<commit> <k>,<k>…`, by their order in the batch.)
-    let made: Vec<(&str, Vec<usize>)> = moves[0]
-        .steps
-        .iter()
-        .filter_map(|s| s.strip_prefix(pending.as_str()))
-        .filter_map(|s| s.split_once(' '))
-        .map(|(commit, pairs)| (commit, pairs.split(',').filter_map(|k| k.parse().ok()).collect()))
-        .collect();
-    let mut counts = vec![0_i64; moves.len()];
-    for _attempt in 0..3 {
+    let made = Made::of(&moves[0], channel.id);
+    for _attempt in 0..TRIES {
         let Some((branch, tip)) = main_tip(state, &repo).await? else { return mark(state, batch, None, &unit).await };
-        for (commit, pairs) in &made {
-            if *commit == tip || git.is_ancestor(&repo, commit, &tip).await {
-                once_each(&mut counts, pairs);
-                return tally(state, moves, "repositories", &counts, &unit).await;
+        for record in &made {
+            if let Some(commit) = &record.commit
+                && (*commit == tip || git.is_ancestor(&repo, commit, &tip).await)
+            {
+                return tally(state, moves, "repositories", &record.counts(moves.len()), &unit).await;
             }
         }
-        let (files, pairs) = rewritten_notes(state, &repo, &tip, rewrite).await?;
-        if files.is_empty() {
+        let rewritten = rewritten_notes(state, &repo, &tip, rewrite).await?;
+        if rewritten.is_empty() {
             return mark(state, batch, None, &unit).await;
         }
+        let publishes = crate::mirror::publishes(state, channel.id, &branch, &tip).await;
+        let (held, files): (Vec<_>, Vec<_>) = rewritten.into_iter().partition(|(path, _, _)| publishes(path));
+        let mut record = Made {
+            branch: branch.clone(),
+            commit: None,
+            pairs: files.iter().flat_map(|(_, _, pairs)| pairs.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect(),
+            held: held.into_iter().map(|(path, _, pairs)| Held { path, pairs: pairs.into_iter().collect() }).collect(),
+        };
+        if files.is_empty() {
+            mark(state, batch, None, &record.step(channel.id)).await?;
+            return mark(state, batch, None, &unit).await;
+        }
+        let texts: Vec<(String, String)> = files.into_iter().map(|(path, text, _)| (path, text)).collect();
         let identity = crate::repos::Identity::polybius(&state.public_origin);
         let message = "docs: links and paths follow the channels' new slugs";
-        let commit = crate::edits::texts_commit(git, &repo, &tip, &files, message, &identity).await?;
-        let followed = pairs.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
-        mark(state, batch, None, &format!("{pending}{commit} {followed}")).await?;
+        let commit = crate::edits::texts_commit(git, &repo, &tip, &texts, message, &identity).await?;
+        record.commit = Some(commit.clone());
+        mark(state, batch, None, &record.step(channel.id)).await?;
+        #[cfg(test)]
+        tests::meanwhile(state, &repo, &branch, &tip).await;
         let full = format!("refs/heads/{branch}");
         let args = ["update-ref", "-m", "commit", &full, &commit, &tip];
-        let moved = git.run_as(&repo, &args, None, 1024, Some(&identity)).await?;
-        if !moved.ok {
-            // (Its branch moved meanwhile: again, from where it is now.)
-            continue;
+        if git.run_as(&repo, &args, None, 1024, Some(&identity)).await?.ok {
+            return tally(state, moves, "repositories", &record.counts(moves.len()), &unit).await;
         }
-        once_each(&mut counts, &pairs);
-        tally(state, moves, "repositories", &counts, &unit).await?;
-        if channel.archived_at.is_none() {
-            let short: String = commit.chars().take(7).collect();
-            let notice =
-                words("Polybius brought this channel's notes in line with renamed channels (commit {commit}).")
-                    .with("commit", short);
-            if let Err(e) = crate::chat::post_own_notice(state, channel, channel.created_by, &notice.into()).await {
-                tracing::warn!("Could not say in #{} that its notes followed the new slugs: {e}", channel.name);
-            }
-        }
-        crate::mirror::moved(state, channel.id, &[branch]).await;
-        return Ok(());
+        // (Its branch moved meanwhile: again, from where it is now.)
     }
     Err(ApiError::Conflict(words("{target} moved meanwhile: try again.").with("target", channel.name.as_str())))
 }
 
-/// Counts one repository for each move of `pairs` (by its order in the batch).
-fn once_each<'a>(counts: &mut [i64], pairs: impl IntoIterator<Item = &'a usize>) {
-    for k in pairs {
-        if let Some(n) = counts.get_mut(*k) {
-            *n = 1;
-        }
+/// What the channel `channel` is told of what its notes did with the batch `batch`, once they did it (see `notes`): the
+/// commit made, and the published files left naming the former slugs, by a notice of Polybius's (none in an archived
+/// channel); its publication is told its branch moved.
+async fn told(state: &AppState, batch: i64, channel: &Channel) -> ApiResult<()> {
+    let step = format!("told {}", channel.id);
+    let moves = batch_of(state, batch).await?;
+    let Some(first) = moves.first() else { return Ok(()) };
+    let record = if first.done(&format!("notes {}", channel.id)) { Made::of(first, channel.id).pop() } else { None };
+    let Some(record) = record else { return mark(state, batch, None, &step).await };
+    let mut notice = Notice::default();
+    if let Some(commit) = &record.commit {
+        crate::mirror::moved(state, channel.id, std::slice::from_ref(&record.branch)).await;
+        let short: String = commit.chars().take(7).collect();
+        notice = notice.then(
+            words("Polybius brought this channel's notes in line with renamed channels (commit {commit}).")
+                .with("commit", short),
+        );
     }
+    if !record.held.is_empty() {
+        let files: Vec<&str> = record.held.iter().map(|h| h.path.as_str()).collect();
+        let pairs: BTreeSet<usize> = record.held.iter().flat_map(|h| h.pairs.iter().copied()).collect();
+        let slugs: Vec<String> = pairs.iter().filter_map(|k| moves.get(*k)).map(|m| format!("#{}", m.pair.from)).collect();
+        notice = notice.then(
+            words(
+                "{files} still name renamed channels by their former slugs ({slugs}): this channel publishes them, so \
+                 Polybius left them for you to change.",
+            )
+            .with("files", files.join(", "))
+            .with("slugs", slugs.join(", ")),
+        );
+    }
+    if !notice.is_empty() && channel.archived_at.is_none() {
+        crate::chat::post_own_notice(state, channel, channel.created_by, &notice).await?;
+    }
+    mark(state, batch, None, &step).await
 }
 
 /// The main branch of the repository at `repo` and its tip, if it has one.
@@ -1068,14 +1384,14 @@ fn reach_of(path: &str) -> Option<Reach> {
     }
 }
 
-/// The notes of the repository at `repo`, at the commit `tip`, that follow the moves (see `reach_of`), as they become,
-/// and the pairs that changed them.
+/// The notes of the repository at `repo`, at the commit `tip`, that follow the moves (see `reach_of`): each one's path,
+/// its text as it becomes, and the moves that changed it.
 async fn rewritten_notes(
     state: &AppState,
     repo: &std::path::Path,
     tip: &str,
     rewrite: &Rewrite,
-) -> ApiResult<(Vec<(String, String)>, BTreeSet<usize>)> {
+) -> ApiResult<Vec<(String, String, BTreeSet<usize>)>> {
     let git = &state.git;
     let needles = rewrite.needles(NOTE);
     let mut args = vec!["grep", "-I", "-l", "-z", "-F"];
@@ -1092,7 +1408,7 @@ async fn rewritten_notes(
         .filter(|p| reach_of(p).is_some())
         .map(str::to_owned)
         .collect();
-    let (mut files, mut pairs) = (Vec::new(), BTreeSet::new());
+    let mut files = Vec::new();
     for path in paths {
         let Some(reach) = reach_of(&path) else { continue };
         let shown = git.run(repo, &["cat-file", "blob", &format!("{tip}:{path}")], None, crate::repos::MAX_BLOB).await?;
@@ -1101,11 +1417,10 @@ async fn rewritten_notes(
         }
         let Ok(text) = String::from_utf8(shown.stdout) else { continue };
         if let Some((text, changed)) = rewrite.apply(&text, reach) {
-            files.push((path, text));
-            pairs.extend(changed);
+            files.push((path, text, changed.into_iter().collect()));
         }
     }
-    Ok((files, pairs))
+    Ok(files)
 }
 
 /// Writes in the channel's log that its slug moved, as the journal says (unless it is written there already: a stop
@@ -1143,50 +1458,93 @@ async fn done(state: &AppState, batch: i64) -> ApiResult<()> {
 // ---------------------------------------------------------------------------------------------------------------------
 // Moving.
 
+/// What follows the moves, taken outside the workspace's writes, so that a move never holds up anyone posting: one
+/// round at a time (`gate`), each through every batch the journal holds (see `work`); `pending` counts the rounds asked
+/// for and not over.
+pub struct Work {
+    gate: tokio::sync::Mutex<()>,
+    pending: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Work { gate: tokio::sync::Mutex::default(), pending: tokio::sync::watch::channel(0).0 }
+    }
+}
+
+/// Starts a round of what follows the moves (see `Work`), after the rounds under way.
+fn spawn_work(state: &AppState) {
+    /// A round asked for, counted until it is over (or dropped).
+    struct Pending(std::sync::Arc<Work>);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.0.pending.send_modify(|n| *n = n.saturating_sub(1));
+        }
+    }
+    state.slugs.pending.send_modify(|n| *n += 1);
+    let pending = Pending(state.slugs.clone());
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _pending = pending;
+        let _one = state.slugs.gate.lock().await;
+        work(&state, &mut HashSet::new()).await;
+    });
+}
+
+/// Waits until no round of what follows the moves is asked for or under way.
+#[cfg(test)]
+pub async fn idle(state: &AppState) {
+    let mut pending = state.slugs.pending.subscribe();
+    let _ = pending.wait_for(|n| *n == 0).await;
+}
+
 /// The channel `channel` is to go by the name `name` (`why`: renamed by `by`, or brought in line with its name by
-/// Polybius): it takes the slug that name makes, unless its slug is in line with it already (see `in_line`), the name
-/// kept with it, and everything that goes by its slug follows (see the module's notes), after what the journal holds
-/// unfinished. Called with the workspace's writes held. Answers its new slug, if it moved.
+/// Polybius): it takes the slug that name makes, unless its slug is in line with it already (see `plan`), the name kept
+/// with it, and everything that goes by its slug follows (see the module's notes), after what the journal holds
+/// unfinished, in a round of its own (see `Work`). Called with the workspace's writes held. Answers its new slug, if it
+/// moved.
 pub async fn follow(state: &AppState, channel: &Channel, name: &str, why: Why, by: &str) -> ApiResult<Option<String>> {
     if channel.kind != ChannelKind::Channel {
         return Ok(None);
     }
     let moves = {
         let conn = state.db.conn().await;
-        plan(&conn, Asked::One(channel.id, name)).await?
+        plan(&conn, Asked::One { channel: channel.id, name, why }).await?
     };
     let Some(to) = moves.first().map(|m| m.pair.to.clone()) else { return Ok(None) };
     journal(state, &moves, why, by).await?;
     tracing::info!("#{} is #{to} now", channel.name);
-    work(state, &mut HashSet::new()).await;
+    spawn_work(state);
     Ok(Some(to))
 }
 
 /// As the server starts: finishes the moves the journal holds unfinished, then brings every channel's slug in line with
 /// its name (see `plan`), all in one batch: everything that goes by their slugs follows, and each one's log says so, by
-/// Polybius. A channel in line already is left as it is, so running it again moves nothing. Answers how many moved.
+/// Polybius. A channel in line already is left as it is, so running it again moves nothing. The rounds of moves made
+/// meanwhile (see `follow`) wait for it. Answers how many moved.
 pub async fn settle(state: &AppState) -> usize {
-    let _gate = state.writes.lock().await;
+    let _one = state.slugs.gate.lock().await;
     let mut blocked = HashSet::new();
     work(state, &mut blocked).await;
-    let planned = {
-        let conn = state.db.conn().await;
-        plan(&conn, Asked::Every).await
+    let journaled = {
+        let _gate = state.writes.lock().await;
+        let planned = {
+            let conn = state.db.conn().await;
+            plan(&conn, Asked::Every).await
+        };
+        match planned {
+            Ok(moves) if moves.is_empty() => return 0,
+            Ok(moves) => journal(state, &moves, Why::Aligned, "Polybius").await.map(|_| moves),
+            Err(e) => Err(e),
+        }
     };
-    let moves = match planned {
+    let moves = match journaled {
         Ok(moves) => moves,
         Err(e) => {
-            tracing::error!("Could not plan the channels' slugs in line with their names: {e:?}");
+            tracing::error!("Could not bring the channels' slugs in line with their names: {e:?}");
             return 0;
         }
     };
-    if moves.is_empty() {
-        return 0;
-    }
-    if let Err(e) = journal(state, &moves, Why::Aligned, "Polybius").await {
-        tracing::error!("Could not bring the channels' slugs in line with their names: {e:?}");
-        return 0;
-    }
     for m in &moves {
         tracing::info!("#{} is #{} now, in line with its name", m.pair.from, m.pair.to);
         if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, m.channel).await {
@@ -1548,6 +1906,7 @@ mod tests {
         // Brought back from the archive, a channel is brought in line with its name: taken by another meanwhile, the
         // name it makes is the other's, and it keeps its own.
         crate::archive::unarchive(&state, ada, kept.id, &[]).await.unwrap();
+        idle(&state).await;
         assert_eq!(slug(&state, kept.id).await, "fixture-kept");
         state.db.conn().await.execute("UPDATE channels SET name = 'fixture-gone' WHERE id = ?1", [kept.id]).await.unwrap();
         crate::archive::archive(&state, ada, kept.id).await.unwrap();
@@ -1555,6 +1914,7 @@ mod tests {
         let newer = make(&state, ada, "Fixture kept").await;
         assert_eq!(slug(&state, newer.id).await, "fixture-kept");
         crate::archive::unarchive(&state, ada, kept.id, &[]).await.unwrap();
+        idle(&state).await;
         assert_eq!(slug(&state, kept.id).await, "fixture-kept-3");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -1601,7 +1961,7 @@ mod tests {
         assert_eq!(repository(&state, doc.id).await.as_deref(), Some("fixture-doc"));
         // One commit, by Polybius, its message naming no channel.
         assert_eq!(show(&state, shelf.id, "--format=%P").await.trim(), before);
-        let polybius = format!("Polybius <polybius@{}>", crate::repos::host_of(&state.public_origin));
+        let polybius = format!("Polybius <polybius+notes@{}>", crate::repos::host_of(&state.public_origin));
         assert_eq!(show(&state, shelf.id, "--format=%an <%ae>|%cn <%ce>").await.trim(), format!("{polybius}|{polybius}"));
         let message = show(&state, shelf.id, "--format=%B").await;
         assert!(!message.contains("fixture"), "{message}");
@@ -1655,6 +2015,7 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(renamed.name, "fixture-beta");
+        idle(&state).await;
         assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-beta/Base.md]]\n");
         let said: Vec<String> =
             notices(&state, shelf.id).await.into_iter().filter(|said| said.starts_with("Polybius brought")).collect();
@@ -1693,16 +2054,18 @@ mod tests {
         let batch = journal(&state, &moves, Why::Aligned, "Polybius").await.unwrap();
         let rows = journaled(&*state.db.conn().await).await.unwrap();
         let rewrite = Rewrite::new(rows.iter().map(|m| m.pair.clone()).collect(), &state.workspace.slug());
-        links(&state, &rows, &rewrite).await.unwrap();
+        links(&state, &rows, &rewrite, &state).await.unwrap();
         let after = applied(&rewrite, "Web is #fixture-doc.\n", TOLD).unwrap();
         mark(&state, batch, None, &format!("instructions {}", fingerprint(&after))).await.unwrap();
         crate::instructions::write(&state.layout, Some("Web is #fixture-doc.\n"), &after, 2).unwrap();
         let repo = state.git.path_of(shelf.id);
         let parent = tip(&state, shelf.id).await;
-        let (files, _) = rewritten_notes(&state, &repo, &parent, &rewrite).await.unwrap();
+        let files: Vec<(String, String)> =
+            rewritten_notes(&state, &repo, &parent, &rewrite).await.unwrap().into_iter().map(|(p, t, _)| (p, t)).collect();
         let identity = crate::repos::Identity::polybius(&state.public_origin);
         let made = crate::edits::texts_commit(&state.git, &repo, &parent, &files, "docs: fixture", &identity).await.unwrap();
-        mark(&state, batch, None, &format!("notes-pending {} {made} 0,1", shelf.id)).await.unwrap();
+        let record = Made { branch: "dev".into(), commit: Some(made.clone()), pairs: vec![0, 1], held: Vec::new() };
+        mark(&state, batch, None, &record.step(shelf.id)).await.unwrap();
         let moved = ["update-ref", "refs/heads/dev", made.as_str(), parent.as_str()];
         assert!(state.git.run_as(&repo, &moved, None, 100, Some(&identity)).await.unwrap().ok);
         assert!(!journal_empty(&state).await);
@@ -1718,6 +2081,11 @@ mod tests {
         assert_eq!(logged(&state, web.id).await.len(), 1);
         let said = logged(&state, web.id).await;
         assert!(said[0].contains("followed in 1 messages, 1 repositories' notes and 1 agents' memories"), "{said:?}");
+        // Stopped before it was told, its channel is told now, once.
+        let told: Vec<String> =
+            notices(&state, shelf.id).await.into_iter().filter(|said| said.starts_with("Polybius brought")).collect();
+        let commit = &made[..7];
+        assert_eq!(told, [format!("Polybius brought this channel's notes in line with renamed channels (commit {commit}).")]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1757,6 +2125,245 @@ mod tests {
         stale(&state, alpha.id, "fixture-old", None).await;
         assert_eq!(planned(&state.db).await.unwrap(), ["#fixture-old to #fixture-alpha"]);
         assert_eq!(slug(&state, alpha.id).await, "fixture-old");
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The repositories whose main branch moves, as by someone's commit, just before Polybius would move it there (see
+    /// `notes`): once each time one is listed.
+    static MEANWHILE: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) async fn meanwhile(state: &AppState, repo: &std::path::Path, branch: &str, tip: &str) {
+        let due = {
+            let mut listed = MEANWHILE.lock().unwrap();
+            listed.iter().position(|p| p == repo).map(|k| listed.remove(k)).is_some()
+        };
+        if due {
+            let files = [(format!("meanwhile-{}.md", crate::db::now()), "Meanwhile.\n".to_owned())];
+            let identity = crate::repos::Identity::polybius(&state.public_origin);
+            crate::edits::commit_texts(&state.git, repo, branch, tip, &files, "docs: meanwhile", &identity).await.unwrap();
+        }
+    }
+
+    fn move_meanwhile(state: &AppState, id: Id, times: usize) {
+        MEANWHILE.lock().unwrap().extend(std::iter::repeat_n(state.git.path_of(id), times));
+    }
+
+    #[test]
+    fn addresses_follow_by_their_fields_in_their_own_workspace() {
+        let rewrite = swap();
+        // In the workspace: its channel's field wherever it is, the workspace's named or not; another's stays.
+        let text = "/?file=Plan.md&c=fixture-web /?c=fixture-web&w=other /?c=fixture-web&w=fixture-ws&file=a.";
+        assert_eq!(
+            applied(&rewrite, text, message(true)).as_deref(),
+            Some("/?file=Plan.md&c=fixture-doc /?c=fixture-web&w=other /?c=fixture-doc&w=fixture-ws&file=a.")
+        );
+        // Elsewhere: only an address naming the workspace; links are the other workspace's own.
+        let text = "/?c=fixture-web /?file=a&c=fixture-web&w=fixture-ws [[#fixture-web/a.md]] /?w=other&c=fixture-web";
+        assert_eq!(
+            applied(&rewrite, text, message(false)).as_deref(),
+            Some("/?c=fixture-web /?file=a&c=fixture-doc&w=fixture-ws [[#fixture-web/a.md]] /?w=other&c=fixture-web")
+        );
+    }
+
+    #[test]
+    fn indented_code_and_a_list_item_s_fences_show_links_as_written() {
+        let rewrite = swap();
+        let text = "Text\n\n    [[#fixture-web/a]]\n\n- An item\n\n  ```\n  [[#fixture-web/b]]\n  ```\n\n1. A step\n   \
+                    ~~~~\n   [[#fixture-web/c]]\n   ~~~~\n\n[[#fixture-web/d]]\n    \
+                    [[#fixture-web/e]]\n\n\t[[#fixture-web/f]]\n";
+        let followed = "Text\n\n    [[#fixture-web/a]]\n\n- An item\n\n  ```\n  [[#fixture-web/b]]\n  ```\n\n1. A step\n   \
+                        ~~~~\n   [[#fixture-web/c]]\n   ~~~~\n\n[[#fixture-doc/d]]\n    \
+                        [[#fixture-doc/e]]\n\n\t[[#fixture-web/f]]\n";
+        assert_eq!(applied(&rewrite, text, NOTE).as_deref(), Some(followed));
+    }
+
+    /// Renamed, a channel keeps a numbered slug only while the slug its name makes is another's.
+    #[tokio::test]
+    async fn a_rename_takes_the_plain_slug_when_it_is_free() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-plain").await;
+        let ada = &users[0];
+        let sprint = make(&state, ada, "Fixture sprint 3").await;
+        assert_eq!(sprint.name, "fixture-sprint-3");
+        let moved = follow(&state, &sprint, "Fixture sprint", Why::Renamed, "Ada").await.unwrap();
+        assert_eq!(moved.as_deref(), Some("fixture-sprint"));
+        idle(&state).await;
+        // Its plain slug another's, a numbered one stays as it is, through a change of case.
+        let site = make(&state, ada, "Fixture site").await;
+        let other = make(&state, ada, "Fixture site").await;
+        assert_eq!(other.name, "fixture-site-2");
+        assert_eq!(follow(&state, &other, "Fixture Site", Why::Renamed, "Ada").await.unwrap(), None);
+        // Once it is free, the same rename takes it.
+        crate::archive::archive(&state, ada, site.id).await.unwrap();
+        crate::archive::delete(&state, ada, site.id).await.unwrap();
+        let other = crate::chat::channel_by_id(&state.db, other.id).await.unwrap().unwrap();
+        let moved = follow(&state, &other, "Fixture SITE", Why::Renamed, "Ada").await.unwrap();
+        assert_eq!(moved.as_deref(), Some("fixture-site"));
+        idle(&state).await;
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Every repository's name is taken, a row no channel would have (a direct conversation's, left by older data)
+    /// included: a move never takes it.
+    #[tokio::test]
+    async fn no_repository_s_name_is_taken_twice() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-taken").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        stale(&state, alpha.id, "fixture-old", Some("fixture-old")).await;
+        let (direct, _) = crate::chat::direct_between(&state, ada.id, bo.id).await.unwrap();
+        {
+            let conn = state.db.conn().await;
+            conn.execute("DELETE FROM repositories WHERE channel_id = ?1", [direct.id]).await.unwrap();
+            let sql = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (?1, 'fixture-alpha', ?2, 0)";
+            conn.execute(sql, (direct.id, ada.id)).await.unwrap();
+        }
+        assert_eq!(settle(&state).await, 1);
+        assert_eq!(slug(&state, alpha.id).await, "fixture-alpha");
+        let name = repository(&state, alpha.id).await.unwrap();
+        assert!(name != "fixture-alpha" && name.starts_with("fixture-alpha-"), "{name}");
+        assert_eq!(repository(&state, direct.id).await.as_deref(), Some("fixture-alpha"));
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Another workspace's messages follow only the addresses naming the moves' workspace, once: stopped after they
+    /// followed, before that was marked or counted, they are not rewritten again, and what followed is still counted.
+    #[tokio::test]
+    async fn another_workspace_s_addresses_follow_once() {
+        let two = crate::workspaces::tests::two("slugs-elsewhere").await;
+        let (first, second) = (&two.first, &two.second);
+        let web = make(second, &two.ada, "Fixture web").await;
+        let doc = make(second, &two.ada, "Fixture doc").await;
+        unname_repositories(second, &[web.id, doc.id]).await;
+        stale(second, web.id, "fixture-doc", Some("fixture-doc")).await;
+        stale(second, doc.id, "fixture-web", Some("fixture-web")).await;
+        let named = second.workspace.slug();
+        let written = format!("/?w={named}&c=fixture-doc /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
+        let id = crate::chat::insert_record(&first.db, 1, two.ada.id, &written, None).await.unwrap();
+
+        let moves = plan(&*second.db.conn().await, Asked::Every).await.unwrap();
+        let batch = journal(second, &moves, Why::Aligned, "Polybius").await.unwrap();
+        let rows = journaled(&*second.db.conn().await).await.unwrap();
+        let rewrite = Rewrite::new(rows.iter().map(|m| m.pair.clone()).collect(), &named);
+        assert_eq!(links_in(first, second.workspace.id, batch, &rewrite, false).await.unwrap(), [1, 0]);
+        let followed = format!("/?w={named}&c=fixture-web /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
+        assert_eq!(body(first, id).await, followed);
+
+        assert_eq!(settle(second).await, 0);
+        assert_eq!(body(first, id).await, followed);
+        assert!(journal_empty(second).await);
+        let said = logged(second, web.id).await;
+        assert!(said[0].contains("followed in 1 messages"), "{said:?}");
+        let said = logged(second, doc.id).await;
+        assert!(said[0].contains("followed in 0 messages"), "{said:?}");
+        // (Done, the batch is forgotten everywhere.)
+        let conn = first.db.conn().await;
+        let mut rows = conn.query("SELECT COUNT(*) FROM slug_links_done", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
+    }
+
+    /// A repository's branch moved as its notes were committed, they are committed again on top of it.
+    #[tokio::test]
+    async fn notes_follow_on_top_of_a_branch_that_moved() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-moved").await;
+        let ada = &users[0];
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        stale(&state, alpha.id, "fixture-old", None).await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-old/a]]\n")]).await;
+        move_meanwhile(&state, shelf.id, 1);
+        assert_eq!(settle(&state).await, 1);
+        assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-alpha/a]]\n");
+        let parent = show(&state, shelf.id, "--format=%s").await;
+        assert_eq!(parent.trim(), "docs: links and paths follow the channels' new slugs");
+        let before = state.git.run(&state.git.path_of(shelf.id), &["log", "-1", "--format=%s", "dev~1"], None, 4096).await;
+        assert_eq!(before.unwrap().text().trim(), "docs: meanwhile");
+        assert!(logged(&state, alpha.id).await[0].contains("1 repositories' notes"));
+        assert!(journal_empty(&state).await);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A step that always fails is tried once a round, a few times, then given up: said in the error log each time,
+    /// and in the channel by Polybius once given up. Meanwhile, the batches after it go on with the rest.
+    #[tokio::test]
+    async fn a_step_that_always_fails_is_given_up_and_said() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-give-up").await;
+        let ada = &users[0];
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        stale(&state, alpha.id, "fixture-old", None).await;
+        let beta = make(&state, ada, "Fixture beta").await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-old/a]] [[#fixture-beta/b]]\n")]).await;
+        let linking = post(&state, shelf.id, ada, "[[#fixture-beta/b]]").await;
+        // The shelf's branch moves whenever Polybius would move it, for the first batch's every try.
+        move_meanwhile(&state, shelf.id, TRIES * TRIES);
+        assert_eq!(settle(&state).await, 1);
+        assert!(!journal_empty(&state).await && logged(&state, alpha.id).await.is_empty());
+
+        // A later move goes on with what it can: its messages follow; the shelf's notes wait for the first batch's.
+        let moved = follow(&state, &beta, "Fixture gamma", Why::Renamed, "Ada").await.unwrap();
+        assert_eq!(moved.as_deref(), Some("fixture-gamma"));
+        idle(&state).await;
+        assert_eq!(body(&state, linking).await, "[[#fixture-gamma/b]]");
+        assert!(file(&state, shelf.id, ".polybius/Base.md").await.starts_with("[[#fixture-old/a]] [[#fixture-beta/b]]"));
+
+        // A third try, and it is given up: the later batch then takes the shelf's notes, and both are done.
+        assert_eq!(settle(&state).await, 0);
+        assert!(journal_empty(&state).await);
+        assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-old/a]] [[#fixture-gamma/b]]\n");
+        let said = notices(&state, shelf.id).await;
+        let gave_up = "Polybius could not bring this channel's notes in line with renamed channels and gave up: they may \
+                       still name #fixture-old by their former slugs (the error log says why).";
+        assert_eq!(said.iter().filter(|s| *s == gave_up).count(), 1, "{said:?}");
+        assert_eq!(said.iter().filter(|s| s.starts_with("Polybius brought")).count(), 1, "{said:?}");
+        let logged_alpha = logged(&state, alpha.id).await;
+        assert!(logged_alpha[0].ends_with("Some texts could not follow and still name it #fixture-old (see the error log)."));
+        let kinds = [crate::logbook::kind::ERROR.to_owned()];
+        let span = crate::logbook::Span { from: 0, to: i64::MAX, kinds: &kinds, last: 100 };
+        let errors = crate::logbook::read(&state, &crate::logbook::Book::Workspace, &span, |_| true).await;
+        let about: Vec<&str> =
+            errors.iter().map(|e| e.text.as_str()).filter(|t| t.contains("the notes of #fixture-shelf")).collect();
+        assert_eq!(about.len(), TRIES, "{about:?}");
+        assert!(about[TRIES - 1].contains("given up"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A file a channel publishes (its `AGENTS.md`) is left as it is, for a person to change, and its channel is told;
+    /// its notes, never published, follow.
+    #[tokio::test]
+    async fn published_files_are_left_to_people() {
+        let (state, data, users) = crate::deploy::tests::people("slugs-published").await;
+        let ada = &users[0];
+        let alpha = make(&state, ada, "Fixture alpha").await;
+        stale(&state, alpha.id, "fixture-old", None).await;
+        let shelf = make(&state, ada, "Fixture shelf").await;
+        let files = [(".polybius/Base.md", "[[#fixture-old/a]]\n"), ("AGENTS.md", "Read [[#fixture-old/a]].\n")];
+        commit(&state, shelf.id, ada, &files).await;
+        let mut settings = crate::mirror::settings_of(&state, shelf.id).await;
+        settings.on = true;
+        let key = format!("mirror:{}", shelf.id);
+        crate::db::set_setting(&state.db, &key, Some(&serde_json::to_string(&settings).unwrap())).await.unwrap();
+
+        assert_eq!(settle(&state).await, 1);
+        assert_eq!(file(&state, shelf.id, ".polybius/Base.md").await, "[[#fixture-alpha/a]]\n");
+        assert_eq!(file(&state, shelf.id, "AGENTS.md").await, "Read [[#fixture-old/a]].\n");
+        let said: Vec<String> =
+            notices(&state, shelf.id).await.into_iter().filter(|s| s.starts_with("Polybius brought")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].ends_with(
+                "AGENTS.md still name renamed channels by their former slugs (#fixture-old): this channel publishes them, so \
+                 Polybius left them for you to change."
+            ),
+            "{said:?}"
+        );
         assert!(journal_empty(&state).await);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

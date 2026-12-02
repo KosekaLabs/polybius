@@ -161,6 +161,8 @@ pub struct AppState {
     /// Held while a change checks something and then writes (a channel's name is free, a thread still exists, a note
     /// was not changed meanwhile), so two such changes never interleave. Reads never take it.
     pub writes: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// What follows the channels' slugs as they move, taken one batch after another outside `writes` (see `slugs`).
+    pub slugs: std::sync::Arc<slugs::Work>,
     /// The installation's accounts (see `accounts`): the people and agents, sessions, invites, devices, the powers
     /// over the server and its settings.
     pub accounts: Db,
@@ -591,6 +593,7 @@ pub async fn open_in(
         secure_cookies: url.starts_with("https://"),
         public_origin: origin_of(&url),
         writes: std::sync::Arc::default(),
+        slugs: std::sync::Arc::default(),
         accounts,
         workspace: std::sync::Arc::new(workspaces::Here::of(row)),
         link: workspaces::InstallLink::new(install),
