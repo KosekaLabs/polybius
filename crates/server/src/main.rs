@@ -47,6 +47,7 @@ mod folders;
 mod gateway;
 mod handle_history;
 mod harness;
+mod ids;
 mod inbox;
 mod install;
 mod instructions;
