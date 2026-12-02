@@ -399,7 +399,7 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
     let rows = accounts::workspaces(&install.accounts).await?;
     let slug = free_slug(&rows, name, None)?;
     let folder = loop {
-        let folder = crate::layout::random_folder();
+        let folder = crate::ids::random();
         if !rows.iter().any(|w| w.folder == folder) && crate::layout::empty_or_absent(&workspaces.join(&folder)) {
             break folder;
         }
@@ -882,7 +882,7 @@ pub(crate) mod tests {
         assert!(two.lab > accounts::ID_SPAN && two.file > accounts::ID_SPAN);
         // (Its folder named by an identifier, drawn as it was made.)
         let folder = two.second.layout.workspace().to_owned();
-        assert!(crate::layout::is_folder_id(&folder) && rows[1].folder == folder);
+        assert!(crate::ids::is_id(&folder) && rows[1].folder == folder);
         assert_eq!(two.second.layout.root(), two.root.join("data/workspaces").join(&folder));
         assert!(two.second.layout.database().is_file());
         assert_eq!(crate::space::space(&two.second.db).await.unwrap().name, "Second");
