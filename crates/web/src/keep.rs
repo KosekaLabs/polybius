@@ -55,6 +55,12 @@ pub fn set_owner(person: Id, workspace: Id) {
     OWNER.with(|owner| *owner.borrow_mut() = owner_of(person, workspace));
 }
 
+/// Whose things are kept now (the person signed in, in the workspace shown), if anyone's: what a call that ends later
+/// compares, so that it never acts for someone else, or in another workspace.
+pub fn owner() -> Option<String> {
+    Some(me()).filter(|owner| !owner.is_empty())
+}
+
 fn me() -> String {
     OWNER.with(|owner| owner.borrow().clone())
 }
@@ -676,7 +682,9 @@ mod tests {
             assert_eq!(renewed_key(key, 5, &owner), None, "{key}");
         }
         assert!(old_key("polybius-draft-5-4-0") && old_key("polybius-note-12-/api/channels/4/note?path=a.md"));
-        assert!(!old_key("polybius-draft-5@2-4-0") && !old_key("polybius-workspace") && !old_key("polybius-keep-old-workspace"));
+        for key in ["polybius-draft-5@2-4-0", "polybius-workspace", "polybius-keep-old-workspace"] {
+            assert!(!old_key(key), "{key}");
+        }
         // Taken into the workspace shown last, else into any, when that one is not the person's or they have one only.
         assert!(takes_old("atlas", "atlas", &["atlas", "beta"]));
         assert!(!takes_old("atlas", "beta", &["atlas", "beta"]));
