@@ -88,7 +88,8 @@ async fn copy_installation(data: &Path, into: &Path) -> io::Result<usize> {
 }
 
 /// Rehearses the migration on the copies in `folder`, with the schemas `accounts` and `workspaces`: a line for each
-/// database, or why one failed. A folder not marked as a rehearsal's is refused.
+/// database, and for each workspace whose start would move channels' slugs, which; or why one failed. A folder not
+/// marked as a rehearsal's is refused.
 async fn check(
     folder: &Path,
     accounts: &'static [&'static str],
@@ -126,6 +127,15 @@ async fn check(
             format!("migrated from version {} to {}", done.before, done.after)
         };
         said.push(format!("{name}: {migrated}, {} tables and {} rows read", done.tables, done.rows));
+        // What its first start would do with the channels' slugs, changing nothing (see `slugs::planned`).
+        if migrations == workspaces {
+            let db = Db::open_as_is(&path.to_string_lossy()).await.map_err(|e| format!("{name}: {e:#}"))?;
+            let planned = crate::slugs::planned(&db).await;
+            let moves = planned.map_err(|e| format!("{name}: the slugs could not be planned ({e:?})"))?;
+            if !moves.is_empty() {
+                said.push(format!("{name}: its start would move these channels' slugs: {}", moves.join(", ")));
+            }
+        }
     }
     Ok(said)
 }
@@ -232,6 +242,34 @@ mod tests {
         // The folder left by a rehearsal cut short goes; the data stays.
         remove_old(&data);
         assert!(!copies.exists() && live.is_file());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The rehearsal says which channels' slugs a workspace's start would bring in line with their names, and moves none.
+    #[tokio::test]
+    async fn the_slugs_a_start_would_move_are_said() {
+        let data = older_installation("slugs").await;
+        let live = data.join("workspaces/ada/workspace.db");
+        let insert = "INSERT INTO channels (kind, name, display_name, created_by, created_at) VALUES
+                      ('channel', 'fixture-old', 'Fixture new', 1, 0), ('channel', 'fixture-kept-2', 'Fixture kept', 1, 0)";
+        Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute(insert, ()).await.unwrap();
+        let copies = data.join(format!("{PREFIX}test"));
+        new_folder(&copies).unwrap();
+        copy_installation(&data, &copies).await.unwrap();
+        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await.unwrap();
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[2], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
+        let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
+        let conn = copy.conn().await;
+        let mut rows = conn.query("SELECT name FROM channels ORDER BY id", ()).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            names.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(names, ["fixture-old", "fixture-kept-2"]);
+        drop(rows);
+        drop(conn);
+        drop(copy);
         let _ = std::fs::remove_dir_all(&data);
     }
 

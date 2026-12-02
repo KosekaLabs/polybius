@@ -152,7 +152,8 @@ pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> 
 }
 
 /// Brings the archived channel `id` back, as the head `me`: listed again, with them in it as its lead, and those of its
-/// former members `reinvite` names. No one else comes back: the others are invited back by hand, if at all.
+/// former members `reinvite` names, its slug in line with its name (`slugs::follow`). No one else comes back: the
+/// others are invited back by hand, if at all.
 pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> ApiResult<Channel> {
     heads_only(me, Act::UnarchiveChannel)?;
     let channel = {
@@ -189,6 +190,15 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
         .await;
         finish(&conn, done).await?;
         drop(conn);
+        // Its slug comes in line with its name, as every channel's is: archived, it held its slug, but another may have
+        // taken its name meanwhile (see `slugs`). What follows is said in its log; it is back whatever comes of it.
+        let restored = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
+        if !restored.display_name.is_empty()
+            && let Err(e) =
+                crate::slugs::follow(state, &restored, &restored.display_name, crate::slugs::Why::Aligned, "Polybius").await
+        {
+            tracing::error!("Could not bring the slug of #{} in line with its name: {e:?}", restored.name);
+        }
         channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?
     };
     // It comes back at the end of the channels' order.

@@ -94,8 +94,9 @@ pub fn clean_username(raw: &str) -> ApiResult<String> {
             "A username is 2 to 32 characters: lowercase letters, digits, dots, hyphens and underscores.".into(),
         ));
     }
-    // The agents' handles are theirs, so a mention of @claude always reaches Claude.
-    if crate::agents::reserved(&username) {
+    // The agents' handles are theirs, so a mention of @claude always reaches Claude; and `polybius` is Polybius's own,
+    // the address its own commits go by (`repos::Identity::polybius`), which no one else's may be.
+    if crate::agents::reserved(&username) || username == "polybius" {
         return Err(ApiError::Conflict(words("The username {username} is taken.").with("username", username)));
     }
     Ok(username)

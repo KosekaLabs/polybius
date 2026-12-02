@@ -1626,7 +1626,8 @@ pub struct Message {
     #[serde(default)]
     pub permission: Option<PermissionRequest>,
     /// A notice of Polybius's own, about the agent whose id is its `author_id` (its work stopped, failed or was cut
-    /// short, where its changes went): Polybius's words, never the agent's, and shown as Polybius's.
+    /// short, where its changes went), or about a change of Polybius's own made for its `author_id` (a channel's notes
+    /// following other channels' new slugs): Polybius's words, never the author's, and shown as Polybius's.
     #[serde(default)]
     pub by_polybius: bool,
     /// What a notice says, kept so that each reader sees it in their language (its `body` says it in English, for the
