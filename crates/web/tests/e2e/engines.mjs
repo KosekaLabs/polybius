@@ -65,14 +65,22 @@ const UNHOLD = () => {
 // (`window.e2eUnderWay`, each address as many times as it is under way), told to the test as the page goes, whoever
 // makes it go (the step, or the app itself: a new language, say), through `e2eLeaving`. The page's own word, as
 // Playwright is not told of every request in every engine: WebKit shows it none that goes by the page's service worker.
+// A request begun once the page is going (after `beforeunload`, the new page still on its way) WebKit refuses at
+// once, long before `pagehide`: it is told as it fails, while the page can still tell it, not with those under way
+// as the page goes, where it is no more (and the new page, slow to come, would tell it too late).
 const UNDER_WAY = `(() => {
 	const open = window.fetch, underWay = (window.e2eUnderWay = [])
+	let leaving = false, hidden = false
 	window.fetch = function (input, init) {
 		const url = new URL(input instanceof Request ? input.url : String(input), location.href).href
+		const begunLeaving = leaving
 		underWay.push(url)
 		const done = () => underWay.splice(underWay.indexOf(url), 1)
 		const answer = open.call(this, input, init)
-		answer.then(done, done)
+		answer.then(done, () => {
+			done()
+			if (begunLeaving && !hidden) window.e2eLeaving?.([url])
+		})
 		return answer
 	}
 	// (Kept in the tab's session as the page goes, a word to the test then being lost, and told by the next page: those
@@ -83,8 +91,12 @@ const UNDER_WAY = `(() => {
 		return all.filter((url) => (taken.includes(url) ? (taken.splice(taken.indexOf(url), 1), false) : true))
 	}
 	let going = []
-	addEventListener("beforeunload", () => (going = underWay.slice()))
+	addEventListener("beforeunload", () => {
+		leaving = true
+		going = underWay.slice()
+	})
 	addEventListener("pagehide", () => {
+		hidden = true
 		const left = less([...going, ...less(underWay, going)], window.e2eTold || [])
 		if (left.length) sessionStorage.setItem("e2e-left-behind", JSON.stringify(left))
 	})

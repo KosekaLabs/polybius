@@ -2067,7 +2067,9 @@ async function steps(page) {
 
 	await test(page, "a session that ends while the live connection is down shows the sign-in", async () => {
 		// The live connection, cut, cannot open again; the server says then that the session ended: the sign-in shows.
-		// (The page's sockets, kept to close; the live one refused while `e2eRefuseLive` is set.)
+		// (The page's sockets, kept to close; the live one refused while `e2eRefuseLive` is set. Chromium runs a script
+		// for new pages only once its page events are on, which an earlier step may not have done.)
+		await page.send("Page.enable")
 		await page.send("Page.addScriptToEvaluateOnNewDocument", {
 			source: `if (sessionStorage.getItem("e2e-sockets")) {
 				const Open = window.WebSocket
