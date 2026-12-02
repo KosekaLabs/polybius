@@ -10,10 +10,10 @@ use std::collections::HashMap;
 
 use polybius_protocol::{Id, Message};
 
-use crate::{AppState, db::Db};
+use crate::{AppState, db::Db, handle_history::Holders};
 
 /// The setting that says a workspace's messages are kept with their mentions by id.
-const CONVERTED: &str = "mentions_by_id";
+pub(crate) const CONVERTED: &str = "mentions_by_id";
 
 /// Each party's handle now, by id (those removed too: their old messages still name them).
 pub async fn handles(db: &Db) -> HashMap<Id, String> {
@@ -59,45 +59,71 @@ pub async fn show(db: &Db, messages: &mut [Message]) {
     }
 }
 
-/// Keeps the workspace's messages with their mentions by id, once: those kept before held `@handle` as written. Each
-/// handle a party has now is turned into its reference (their histories after, see
-/// `message_edits::convert`).
+/// Who held which handle when, among the parties of the workspace whose database is `db` (those removed too: their
+/// old messages still name them), as the installation's accounts (`accounts`) keep it (see `handle_history`).
+pub async fn holders(accounts: &Db, db: &Db) -> Result<Holders, String> {
+    let history = crate::handle_history::all(accounts).await.map_err(|e| format!("{e:?}"))?;
+    let users = crate::auth::all_users(db).await.map_err(|e| format!("{e:?}"))?;
+    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    Ok(Holders::of(&history, &parties))
+}
+
+/// Keeps the workspace's messages with their mentions by id, once: those kept before held `@handle` as written (see
+/// `convert_in`; their histories after, see `message_edits::convert`). What cannot be read or written is said in the
+/// log, and the next start tries again.
 pub async fn convert(state: &AppState) {
     if crate::db::setting(&state.db, CONVERTED).await.ok().flatten().is_some() {
         return;
     }
-    let parties = parties(state).await;
-    let found: Vec<(Id, String)> = {
-        let conn = state.db.conn().await;
-        let mut found = Vec::new();
-        if let Ok(mut rows) = conn.query("SELECT id, body FROM messages WHERE instr(body, '@') > 0", ()).await {
-            while let Ok(Some(row)) = rows.next().await {
-                if let (Ok(id), Ok(body)) = (row.get::<Id>(0), row.get::<String>(1)) {
-                    found.push((id, body));
-                }
-            }
+    let holders = match holders(&state.accounts, &state.db).await {
+        Ok(holders) => holders,
+        Err(e) => {
+            tracing::error!("Who held which handle could not be read, to keep the mentions by id: {e}");
+            return;
         }
-        found
+    };
+    match convert_in(&state.db, &holders, true).await {
+        Ok(turned) => {
+            if let Err(e) = crate::db::set_setting(&state.db, CONVERTED, Some("1")).await {
+                tracing::error!("Could not note that the mentions are kept by id: {e:?}");
+            }
+            tracing::info!("{turned} messages keep their mentions by id now");
+        }
+        Err(e) => tracing::error!("The messages' mentions could not all be kept by id (tried again): {e}"),
+    }
+}
+
+/// Keeps the messages of the workspace whose database is `db` with their mentions by id (written, if `write`; else only
+/// counted, see `migration_rehearsal`): each handle of a party who held it when the message took its text (its last
+/// edit, else its posting), as `holders` tells it, turned into its reference. How many messages change.
+pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<usize, String> {
+    let found: Vec<(Id, String, i64)> = {
+        let conn = db.conn().await;
+        let read = async {
+            let sql = "SELECT id, body, COALESCE(edited_at, created_at) FROM messages WHERE instr(body, '@') > 0";
+            let mut rows = conn.query(sql, ()).await?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next().await? {
+                found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            Ok::<_, turso::Error>(found)
+        };
+        read.await.map_err(|e| format!("the messages could not be read ({e})"))?
     };
     let mut turned = 0;
-    for (id, body) in found {
-        let kept = polybius_protocol::handles::encode(&body, |handle| parties.get(handle).copied());
+    for (id, body, at) in found {
+        let kept = polybius_protocol::handles::encode(&body, |handle| holders.holder(handle, at));
         if kept == body {
             continue;
         }
-        let conn = state.db.conn().await;
-        match conn.execute("UPDATE messages SET body = ?1 WHERE id = ?2", (kept.as_str(), id)).await {
-            Ok(_) => turned += 1,
-            Err(e) => {
-                tracing::error!("Message {id}'s mentions could not be kept by id: {e}");
-                return;
-            }
+        turned += 1;
+        if write {
+            let conn = db.conn().await;
+            let sql = "UPDATE messages SET body = ?1 WHERE id = ?2";
+            conn.execute(sql, (kept.as_str(), id)).await.map_err(|e| format!("message {id} could not be written ({e})"))?;
         }
     }
-    if let Err(e) = crate::db::set_setting(&state.db, CONVERTED, Some("1")).await {
-        tracing::error!("Could not note that the mentions are kept by id: {e:?}");
-    }
-    tracing::info!("{turned} messages keep their mentions by id now");
+    Ok(turned)
 }
 
 /// The words a search looks for, each with what it may also match in a message as kept: a word that is a party's

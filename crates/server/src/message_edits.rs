@@ -24,13 +24,13 @@ use axum::{
 };
 use polybius_protocol::{Id, Message, MessageHistory, MessageVersion};
 
-use crate::{AppState, auth::CurrentUser, db::Db, error::ApiResult};
+use crate::{AppState, auth::CurrentUser, db::Db, error::ApiResult, handle_history::Holders};
 
 pub mod delta;
 pub mod notice;
 
 /// The setting that says a workspace's histories keep their texts as the messages are, with mentions by id.
-const CONVERTED: &str = "message_edits_by_id";
+pub(crate) const CONVERTED: &str = "message_edits_by_id";
 
 /// A row of a message's history as kept: its number, when, its change (the text, for the first) and whether Polybius
 /// made it.
@@ -241,97 +241,185 @@ pub async fn count_since(db: &Db, id: Id, since: i64) -> ApiResult<i64> {
     })
 }
 
-/// Keeps the workspace's histories with their texts as the messages are, once (see `CONVERTED`): those kept before
-/// held each mention with the handle it had then. Each version is rebuilt and each handle a party has now turned into
-/// its reference, and the last is made the message's text as kept, so that what changed around the history (a handle
-/// renamed since its last edit) is part of that edit. A history that cannot be read back keeps what it can: the edit
-/// that does not fit brings the text to the message's as kept, and the later ones, whose texts are lost, go.
+/// What the conversion of a workspace's histories did, or would do (see `convert`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Converted {
+    /// The histories read.
+    pub read: usize,
+    /// Those that changed.
+    pub changed: usize,
+    /// Those that end with a version of Polybius's now: their message's text was changed around them (its links
+    /// followed a renamed channel or workspace, a decision was added to a request's card) since its author's last edit.
+    pub by_polybius: usize,
+    /// Those cut short: an edit did not fit the version before it, and the ones after it were lost.
+    pub cut: usize,
+}
+
+/// Keeps the workspace's histories with their texts as the messages are, once (see `CONVERTED`): those kept before held
+/// each mention with the handle it had then (see `convert_in`). What cannot be read or written is said in the log, and
+/// the next start tries again.
 pub async fn convert(state: &AppState) {
     if crate::db::setting(&state.db, CONVERTED).await.ok().flatten().is_some() {
         return;
     }
-    let parties = crate::mentions::parties(state).await;
-    let mut found: Vec<(Id, String, Vec<Row>)> = Vec::new();
+    let holders = match crate::mentions::holders(&state.accounts, &state.db).await {
+        Ok(holders) => holders,
+        Err(e) => {
+            tracing::error!("Who held which handle could not be read, to keep the histories with mentions by id: {e}");
+            return;
+        }
+    };
+    match convert_in(&state.db, &holders, true).await {
+        Ok(done) => {
+            if let Err(e) = crate::db::set_setting(&state.db, CONVERTED, Some("1")).await {
+                tracing::error!("Could not note that the histories are kept with mentions by id: {e:?}");
+            }
+            tracing::info!(
+                "{} messages' histories keep their mentions by id now ({} end with a version of Polybius's, {} were cut short)",
+                done.changed,
+                done.by_polybius,
+                done.cut
+            );
+        }
+        Err(e) => tracing::error!("The messages' histories could not all be kept with mentions by id (tried again): {e}"),
+    }
+}
+
+/// A message as its history's conversion reads it: its text as kept, and when its author last edited it.
+struct Stored {
+    body: String,
+    edited_at: Option<i64>,
+}
+
+/// Keeps the histories of the workspace whose database is `db` with their texts as the messages are, mentions by id
+/// (written, if `write`; else only counted, see `migration_rehearsal`), as `holders` tells who held each handle when.
+/// Each version kept before held its mentions as shown when it was written: its handles are the parties who held them
+/// then (the first version's, when its history began, else when it was posted). An edit was kept against the text
+/// before it as it was shown then, with the handles of the time of the edit: a party renamed between two edits does
+/// not break it. Each version stays its author's; where the last is not the message's text (it was changed around its
+/// history), it is made the message's text if the two differ only by their mentions (whose by its handle then, whose by
+/// id now), else Polybius's version follows it, as `keep` would have kept it. A history that cannot be read back keeps
+/// what it can: the edit that does not fit brings the text to the message's, as of the last edit, and the later ones,
+/// whose texts are lost, go.
+pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<Converted, String> {
+    let mut found: Vec<(Id, Stored, Vec<Row>)> = Vec::new();
     {
-        let conn = state.db.conn().await;
-        let sql = "SELECT e.message_id, m.body, e.n, e.at, e.change, e.by_polybius
+        let conn = db.conn().await;
+        let sql = "SELECT e.message_id, m.body, m.edited_at, e.n, e.at, e.change, e.by_polybius
                    FROM message_edits e JOIN messages m ON m.id = e.message_id ORDER BY e.message_id, e.n";
         let read = async {
             let mut rows = conn.query(sql, ()).await?;
             while let Some(row) = rows.next().await? {
                 let id: Id = row.get(0)?;
-                let edit = (row.get(2)?, row.get(3)?, row.get(4)?, row.get::<i64>(5)? != 0);
+                let edit = (row.get(3)?, row.get(4)?, row.get(5)?, row.get::<i64>(6)? != 0);
                 match found.last_mut() {
                     Some((last, _, edits)) if *last == id => edits.push(edit),
-                    _ => found.push((id, row.get(1)?, vec![edit])),
+                    _ => {
+                        let stored = Stored { body: row.get(1)?, edited_at: row.get(2)? };
+                        found.push((id, stored, vec![edit]));
+                    }
                 }
             }
             Ok::<_, turso::Error>(())
         };
-        if let Err(e) = read.await {
-            tracing::error!("The messages' histories could not be read to keep them with mentions by id: {e}");
-            return;
-        }
+        read.await.map_err(|e| format!("the histories could not be read ({e})"))?;
     }
-    let mut turned = 0;
-    for (id, body, kept) in found {
-        let Some(rows) = converted(id, &body, &kept, &parties) else { continue };
-        let conn = state.db.conn().await;
-        let done = async {
-            conn.execute("BEGIN", ()).await?;
-            let written = async {
-                conn.execute("DELETE FROM message_edits WHERE message_id = ?1", [id]).await?;
-                for (n, at, change, by_polybius) in &rows {
-                    let sql = "INSERT INTO message_edits (message_id, n, at, change, by_polybius) VALUES (?1, ?2, ?3, ?4, ?5)";
-                    conn.execute(sql, (id, *n, *at, change.as_str(), i64::from(*by_polybius))).await?;
-                }
-                Ok::<_, turso::Error>(())
+    let mut done = Converted { read: found.len(), ..Converted::default() };
+    for (id, stored, kept) in found {
+        let Some((rows, outcome)) = converted(id, &stored, &kept, holders) else { continue };
+        done.changed += 1;
+        done.by_polybius += usize::from(outcome == Outcome::ByPolybius);
+        done.cut += usize::from(outcome == Outcome::Cut);
+        if !write {
+            continue;
+        }
+        let conn = db.conn().await;
+        conn.execute("BEGIN", ()).await.map_err(|e| e.to_string())?;
+        let written = async {
+            conn.execute("DELETE FROM message_edits WHERE message_id = ?1", [id]).await?;
+            for (n, at, change, by_polybius) in &rows {
+                let sql = "INSERT INTO message_edits (message_id, n, at, change, by_polybius) VALUES (?1, ?2, ?3, ?4, ?5)";
+                conn.execute(sql, (id, *n, *at, change.as_str(), i64::from(*by_polybius))).await?;
             }
-            .await;
-            match written {
-                Ok(()) => conn.execute("COMMIT", ()).await.map(drop),
-                Err(e) => {
-                    let _ = conn.execute("ROLLBACK", ()).await;
-                    Err(e)
-                }
+            Ok::<_, turso::Error>(())
+        }
+        .await;
+        let ended = match written {
+            Ok(()) => conn.execute("COMMIT", ()).await.map(drop),
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(e)
             }
         };
-        if let Err(e) = done.await {
-            tracing::error!("Message {id}'s history could not be kept with mentions by id: {e}");
-            return;
-        }
-        turned += 1;
+        ended.map_err(|e| format!("message {id}'s history could not be written ({e})"))?;
     }
-    if let Err(e) = crate::db::set_setting(&state.db, CONVERTED, Some("1")).await {
-        tracing::error!("Could not note that the histories are kept with mentions by id: {e:?}");
-    }
-    tracing::info!("{turned} messages' histories keep their mentions by id now");
+    Ok(done)
 }
 
-/// The rows of the message `id`'s history (`kept`, its texts with handles) with its texts as kept (`body`, its text
-/// now), each mention of one of the `parties` by id (see `convert`), if they change.
-fn converted(id: Id, body: &str, kept: &[Row], parties: &HashMap<String, Id>) -> Option<Vec<Row>> {
-    let [(0, ..), ..] = kept else {
+/// How a history's conversion ended (see `converted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Its versions as they were, mentions by id, the last the message's text.
+    Kept,
+    /// Polybius's version follows its author's last.
+    ByPolybius,
+    /// An edit did not fit: the history ends there.
+    Cut,
+}
+
+/// `text` (as kept: mentions by id) with each mention of `holders` as `@` and the handle its party held at `at`.
+fn shown_at(text: &str, holders: &Holders, at: i64) -> String {
+    polybius_protocol::handles::decode(text, |id| holders.held_by(id, at).map(str::to_owned))
+}
+
+/// `text` (as shown at `at`) with each mention of a party who held its handle then as a reference to its id (else, for
+/// the first version, `or`: when its message was posted).
+fn kept_at(text: &str, holders: &Holders, at: i64, or: Option<i64>) -> String {
+    polybius_protocol::handles::encode(text, |handle| {
+        holders.holder(handle, at).or_else(|| or.and_then(|or| holders.holder(handle, or)))
+    })
+}
+
+/// `text` with every mention, by id or by handle, as one and the same: what two texts that differ only by their
+/// mentions have alike.
+fn without_mentions(text: &str) -> String {
+    let named = polybius_protocol::handles::decode(text, |_| Some("x".to_owned()));
+    polybius_protocol::handles::encode(&named, |_| Some(0))
+}
+
+/// The rows of the message `id`'s history (`kept`, its texts with handles) with its texts as kept (`stored`, the message
+/// as it is now), each mention by id (see `convert_in`), and how it ended, if they change.
+fn converted(id: Id, stored: &Stored, kept: &[Row], holders: &Holders) -> Option<(Vec<Row>, Outcome)> {
+    let [(0, first_at, first, _), ..] = kept else {
         tracing::error!("Message {id}'s history has no first version: it is left as it is");
         return None;
     };
-    let mut texts = vec![kept[0].2.clone()];
-    for (n, _, change, _) in &kept[1..] {
-        let before = &texts[texts.len() - 1];
-        match delta::from_json(change).and_then(|d| delta::apply(before, &d)) {
-            Ok(text) => texts.push(text),
+    // (The first version was kept as shown when its history began: at its first edit, else as files were added to the
+    // message, which dated it anew.)
+    let began = kept.get(1).map(|(_, at, ..)| *at).or(stored.edited_at).unwrap_or(*first_at).max(*first_at);
+    let mut shown = vec![first.clone()];
+    let mut texts = vec![kept_at(first, holders, began, Some(*first_at))];
+    let mut outcome = Outcome::Kept;
+    for (n, at, change, _) in &kept[1..] {
+        let applied = delta::from_json(change).and_then(|delta| {
+            // (Kept against the text before as shown at the edit, with mentions by id; or, before they were, as written.)
+            let before = shown_at(&texts[texts.len() - 1], holders, *at);
+            delta::apply(&before, &delta).or_else(|_| delta::apply(&shown[shown.len() - 1], &delta))
+        });
+        match applied {
+            Ok(text) => {
+                texts.push(kept_at(&text, holders, *at, None));
+                shown.push(text);
+            }
             Err(problem) => {
                 tracing::warn!("Edit {n} of message {id} cannot be read back ({problem}): it ends its history now");
-                texts.push(body.to_owned());
+                texts.push(stored.body.clone());
+                outcome = Outcome::Cut;
                 break;
             }
         }
     }
-    let mut texts: Vec<String> =
-        texts.iter().map(|text| polybius_protocol::handles::encode(text, |handle| parties.get(handle).copied())).collect();
-    let last = texts.len() - 1;
-    body.clone_into(&mut texts[last]);
-    let rows: Vec<Row> = kept[..texts.len()]
+    let mut rows: Vec<Row> = kept[..texts.len()]
         .iter()
         .enumerate()
         .map(|(i, (n, at, _, by_polybius))| {
@@ -339,7 +427,58 @@ fn converted(id: Id, body: &str, kept: &[Row], parties: &HashMap<String, Id>) ->
             (*n, *at, change, *by_polybius)
         })
         .collect();
-    (rows != kept).then_some(rows)
+    let last = texts.len() - 1;
+    if outcome == Outcome::Cut {
+        // (The text as of the last edit, which the lost ones led to.)
+        rows[last].1 = kept[kept.len() - 1].1;
+    } else if texts[last] != stored.body {
+        if without_mentions(&texts[last]) == without_mentions(&stored.body) {
+            stored.body.clone_into(&mut texts[last]);
+            rows[last].2 =
+                if last == 0 { texts[0].clone() } else { delta::to_json(&delta::between(&texts[last - 1], &texts[last])) };
+        } else {
+            let (n, at) = (rows[last].0 + 1, rows[last].1);
+            rows.push((n, at, delta::to_json(&delta::between(&texts[last], &stored.body)), true));
+            outcome = Outcome::ByPolybius;
+        }
+    }
+    (rows != kept).then_some((rows, outcome))
+}
+
+/// The messages of the workspace whose database is `db` whose history cannot be read back (an edit that does not fit
+/// the version before it), each with why: none, once their histories are sound.
+pub async fn unreadable(db: &Db) -> Result<Vec<(Id, String)>, String> {
+    let conn = db.conn().await;
+    let read = async {
+        let mut rows = conn.query("SELECT message_id, n, change FROM message_edits ORDER BY message_id, n", ()).await?;
+        let mut broken = Vec::new();
+        let mut last: Option<(Id, Result<String, String>)> = None;
+        let close = |last: Option<(Id, Result<String, String>)>, broken: &mut Vec<(Id, String)>| {
+            if let Some((id, Err(problem))) = last {
+                broken.push((id, problem));
+            }
+        };
+        while let Some(row) = rows.next().await? {
+            let (id, n, change): (Id, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            last = match last {
+                Some((at, text)) if at == id => Some((
+                    id,
+                    text.and_then(|text| {
+                        delta::from_json(&change)
+                            .and_then(|d| delta::apply(&text, &d))
+                            .map_err(|problem| format!("edit {n}: {problem}"))
+                    }),
+                )),
+                other => {
+                    close(other, &mut broken);
+                    Some((id, if n == 0 { Ok(change) } else { Err("it has no first version".to_owned()) }))
+                }
+            };
+        }
+        close(last, &mut broken);
+        Ok::<_, turso::Error>(broken)
+    };
+    read.await.map_err(|e| format!("the histories could not be read ({e})"))
 }
 
 /// Forgets the edits of the messages `ids` (deleted).
@@ -664,36 +803,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// The histories kept with handles are kept with mentions by id, once: each version reads back as it did, the last
-    /// is the message's text, and one that does not read back keeps what does.
+    /// Inserts a message by `author` whose text as kept is `body`, posted at `posted`, with the history `texts` (each
+    /// version's time and text, the first's as kept, the others' as deltas from the text `bases` gives before each, or
+    /// the version before): its id.
+    async fn kept_before(
+        state: &AppState,
+        author: Id,
+        body: &str,
+        posted: i64,
+        texts: &[(i64, &str)],
+        bases: &[Option<&str>],
+    ) -> Id {
+        let conn = state.db.conn().await;
+        let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, ?3)";
+        conn.execute(sql, (author, body, posted)).await.unwrap();
+        let id = conn.last_insert_rowid();
+        for (n, (at, text)) in texts.iter().enumerate() {
+            let change = match n {
+                0 => (*text).to_owned(),
+                _ => delta::to_json(&delta::between(bases.get(n).copied().flatten().unwrap_or(texts[n - 1].1), text)),
+            };
+            let sql = "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)";
+            conn.execute(sql, (id, n as i64, *at, change)).await.unwrap();
+        }
+        id
+    }
+
+    /// The histories kept with handles are kept with mentions by id, once: each version's handles are the parties who
+    /// held them then, an edit kept against the text before as shown with a handle renamed since reads back, the
+    /// author's versions stay theirs, what changed around a history is Polybius's version after them, and a history
+    /// that does not read back keeps what does.
     #[tokio::test]
     async fn histories_kept_with_handles_are_converted_once() {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-convert").await;
-        let (ada, bo) = (&users[0], &users[1]);
-        let mut ids = Vec::new();
+        let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
+        let (b, c) = (format!("<@{}>", bo.id), format!("<@{}>", cy.id));
+        // Bo went by @robert until 1500, and by @bo since; Cy took @robert at 2000, and goes by it now.
         {
+            let conn = state.accounts.conn().await;
+            conn.execute("DELETE FROM handle_history", ()).await.unwrap();
+            conn.execute(
+                "INSERT INTO handle_history (user_id, handle, since, until, from_creation) VALUES
+                 (?1, 'robert', 0, 1500, 1), (?1, 'bo', 1500, NULL, 0), (?2, 'cy', 0, 2000, 1), (?2, 'robert', 2000, NULL, 0)",
+                (bo.id, cy.id),
+            )
+            .await
+            .unwrap();
+            state.db.conn().await.execute("UPDATE users SET username = 'robert' WHERE id = ?1", [cy.id]).await.unwrap();
+        }
+        let ids = [
+            // (Bo mentioned in each version.)
+            kept_before(
+                &state,
+                ada.id,
+                &format!("{b}, fixed it."),
+                1600,
+                &[(1600, "@bo, fix it?"), (1700, "@bo, fixed it.")],
+                &[],
+            )
+            .await,
+            // (Written and edited to Bo as @robert; edited again once he was @bo, against the text as the edit's page
+            // showed it, when @robert was Cy.)
+            kept_before(
+                &state,
+                ada.id,
+                &format!("{b}, done, and {c}?"),
+                1000,
+                &[(1000, "@robert, do it?"), (1200, "@robert, doing it?"), (2500, "@bo, done, and @robert?")],
+                &[None, None, Some("@bo, doing it?")],
+            )
+            .await,
+            // (As posted, files added since; a decision added to its text since, around its history.)
+            kept_before(&state, ada.id, &format!("{b}, may I? Approved."), 1600, &[(1600, "@bo, may I?")], &[]).await,
+            // (Its links followed a renamed channel since its author's last edit, around its history.)
+            kept_before(
+                &state,
+                ada.id,
+                "Please see [[#beta/a]]",
+                1600,
+                &[(1600, "See [[#alpha/a]]"), (1700, "Please see [[#alpha/a]]")],
+                &[],
+            )
+            .await,
+            // (Its mention, of Cy when it was written, kept as Bo's in its text since: they differ only by it.)
+            kept_before(&state, ada.id, &format!("{b}, hi."), 3000, &[(3000, "@robert, hi.")], &[]).await,
+        ];
+        // (One whose second edit does not fit: the third is lost.)
+        let broken = {
             let conn = state.db.conn().await;
-            let messages = [
-                // (Bo mentioned in each version; the last edit's text as kept now.)
-                ("<@2>, fixed it.", vec!["@bo, fix it?", "@bo, fixed it."]),
-                // (Bo was @robert at the last edit.)
-                ("<@2>, done.", vec!["@robert, do it?", "@robert, done."]),
-                // (Only its first version: files added.)
-                ("<@2>, look.", vec!["@bo, look."]),
-            ];
-            for (body, texts) in messages {
-                let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, 0)";
-                conn.execute(sql, (ada.id, body)).await.unwrap();
-                let id = conn.last_insert_rowid();
-                for (n, text) in texts.iter().enumerate() {
-                    let change =
-                        if n == 0 { (*text).to_owned() } else { delta::to_json(&delta::between(texts[n - 1], text)) };
-                    let sql = "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)";
-                    conn.execute(sql, (id, n as i64, n as i64 * 1000, change)).await.unwrap();
-                }
-                ids.push(id);
-            }
-            // (One whose second edit does not fit: the third is lost.)
             conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, 'Three.', 0)", [ada.id])
                 .await
                 .unwrap();
@@ -703,27 +900,50 @@ mod tests {
                 let sql = "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)";
                 conn.execute(sql, (id, n, n * 1000, change)).await.unwrap();
             }
-            ids.push(id);
-        }
+            id
+        };
         crate::db::set_setting(&state.db, CONVERTED, None).await.unwrap();
+        // Counted first (as the migration's rehearsal does), nothing written.
+        let holders = crate::mentions::holders(&state.accounts, &state.db).await.unwrap();
+        let counted = convert_in(&state.db, &holders, false).await.unwrap();
+        assert_eq!(counted, Converted { read: 6, changed: 6, by_polybius: 2, cut: 1 });
+        assert_eq!(unreadable(&state.db).await.unwrap().len(), 2, "the second and the broken one, as kept with handles");
         convert(&state).await;
+        assert!(unreadable(&state.db).await.unwrap().is_empty());
         let read = async |id: Id| {
             let message = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
             let history = history(&state.db, &message).await.unwrap();
-            let kept: Vec<String> = history.versions().unwrap().into_iter().map(|v| v.text).collect();
+            let kept: Vec<(String, bool)> = history.versions().unwrap().into_iter().map(|v| (v.text, v.by_polybius)).collect();
             let shown = versions_of(&state, ada, id).await.unwrap();
-            (kept, shown.versions.into_iter().map(|v| v.body).collect::<Vec<_>>())
+            (kept, shown.versions.into_iter().map(|v| v.body).collect::<Vec<_>>(), history.as_posted())
         };
-        let (kept, shown) = read(ids[0]).await;
-        assert_eq!(kept, ["<@2>, fix it?", "<@2>, fixed it."]);
+        let author = |text: &str| (text.to_owned(), false);
+        let (kept, shown, _) = read(ids[0]).await;
+        assert_eq!(kept, [author(&format!("{b}, fix it?")), author(&format!("{b}, fixed it."))]);
         assert_eq!(shown, ["@bo, fix it?", "@bo, fixed it."]);
-        assert_eq!(read(ids[1]).await.1, ["@robert, do it?", "@bo, done."]);
-        assert_eq!(read(ids[2]).await.0, ["<@2>, look."]);
-        let (kept, _) = read(ids[3]).await;
-        assert_eq!(kept, ["One.", "Two.", "Three."]);
-        // Once: Bo renamed since, nothing is turned again.
+        // Each mention is whoever held its handle then: Bo, then Cy, who holds it now; and the edit made once Bo was
+        // renamed reads back.
+        let (kept, shown, _) = read(ids[1]).await;
+        let texts = [format!("{b}, do it?"), format!("{b}, doing it?"), format!("{b}, done, and {c}?")];
+        assert_eq!(kept, texts.iter().map(|t| author(t)).collect::<Vec<_>>());
+        assert_eq!(shown, ["@bo, do it?", "@bo, doing it?", "@bo, done, and @robert?"]);
+        // What changed around a history is Polybius's, after its author's versions as they were.
+        let (kept, _, as_posted) = read(ids[2]).await;
+        assert_eq!(kept, [author(&format!("{b}, may I?")), (format!("{b}, may I? Approved."), true)]);
+        assert!(as_posted, "its first version is still the text as posted");
+        let (kept, _, _) = read(ids[3]).await;
+        assert_eq!(
+            kept,
+            [author("See [[#alpha/a]]"), author("Please see [[#alpha/a]]"), ("Please see [[#beta/a]]".to_owned(), true)]
+        );
+        assert_eq!(read(ids[4]).await.0, [author(&format!("{b}, hi."))]);
+        let (kept, _, _) = read(broken).await;
+        assert_eq!(kept, [author("One."), author("Two."), author("Three.")]);
+        // Once: a history still kept with handles afterwards is left as it is, and Bo renamed since changes no text.
+        let late = kept_before(&state, ada.id, &format!("{b}, late."), 4000, &[(4000, "@bo, late.")], &[]).await;
         state.db.conn().await.execute("UPDATE users SET username = 'bob' WHERE id = ?1", [bo.id]).await.unwrap();
         convert(&state).await;
+        assert_eq!(read(late).await.0, [author("@bo, late.")]);
         assert_eq!(read(ids[0]).await.1, ["@bob, fix it?", "@bob, fixed it."]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
