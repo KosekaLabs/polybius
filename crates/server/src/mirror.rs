@@ -947,13 +947,13 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
 // ---------------------------------------------------------------------------------------------------------------------
 // By itself.
 
-/// Whether a file of the channel's repository, by its path, is one its publication publishes from the branch `branch`
-/// at the commit `tip`: the publication is on and takes that branch, and neither its rules nor what the branch's
-/// `.internal` names there leave the file out. Rules that cannot be read leave nothing out, so a file is never taken
-/// for unpublished when it might be published.
-pub async fn publishes(state: &AppState, channel: Id, branch: &str, tip: &str) -> impl Fn(&str) -> bool + use<> {
+/// Whether a file of the channel's repository, by its path, is one its publication publishes, as the commit `tip` has
+/// it: the publication is on, and neither its rules nor what `.internal` names at `tip` leave the file out, whichever
+/// branches it publishes (a commit on one it leaves out may reach one it takes, by a merge). Rules that cannot be read
+/// leave nothing out, so a file is never taken for unpublished when it might be published.
+pub async fn publishes(state: &AppState, channel: Id, tip: &str) -> impl Fn(&str) -> bool + use<> {
     let settings = read::<MirrorSettings>(state, &settings_key(channel)).await;
-    let exclude = match settings.filter(|s| s.on && rules::branch_chosen(&s.branches, branch)) {
+    let exclude = match settings.filter(|s| s.on) {
         None => None,
         Some(settings) => {
             let at = format!("{tip}:{INTERNAL_FILE}");
