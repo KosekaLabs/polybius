@@ -1856,7 +1856,7 @@ async fn attach(
     };
     match kept {
         Kept::Open(terminal) => {
-            let session = crate::auth::session_hash(&headers).unwrap_or_default();
+            let session = crate::auth::session_hash(&state.install(), &headers).unwrap_or_default();
             terminal.touch();
             upgrade.on_upgrade(move |socket| view(socket, terminal, state, session))
         }
@@ -2694,11 +2694,11 @@ mod tests {
         // Shown live as it last was, then said ended, to the admin alone.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(axum::serve(listener, app(&state, &on)).into_future());
+        let server = tokio::spawn(axum::serve(listener, app(&state, &on).router).into_future());
         let ws = format!("/api/terminal/sessions/{id}/ws");
         let own = format!("http://{address}");
-        assert!(handshake(address, &ws, "bo", &own).await.0.starts_with("HTTP/1.1 403"));
-        let (head, mut stream) = handshake(address, &ws, "ada", &own).await;
+        assert!(handshake(&app_on, address, &ws, "bo", &own).await.0.starts_with("HTTP/1.1 403"));
+        let (head, mut stream) = handshake(&app_on, address, &ws, "ada", &own).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
         let shown = read_frames(&mut stream, ENDED_NOTICE).await;
         assert!(shown.contains("kept-10"), "{shown}");
@@ -2708,30 +2708,37 @@ mod tests {
         assert_eq!(call(&app_on, "DELETE", &close, Some("ada"), None).await.0, StatusCode::NO_CONTENT);
         assert_eq!(call(&app_on, "GET", "/api/terminal/sessions", Some("ada"), None).await.1, "[]");
         assert_eq!(call(&app_on, "DELETE", &close, Some("ada"), None).await.0, StatusCode::NOT_FOUND);
-        assert!(handshake(address, &ws, "ada", &own).await.0.starts_with("HTTP/1.1 404"));
+        assert!(handshake(&app_on, address, &ws, "ada", &own).await.0.starts_with("HTTP/1.1 404"));
         server.abort();
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// The terminal's routes as the server has them: under `/api`, behind the same-origin check.
-    fn app(state: &AppState, terminals: &Arc<Terminals>) -> Router {
-        Router::new()
-            .nest("/api", routes(Arc::clone(terminals)))
-            .layer(axum::middleware::from_fn_with_state(state.clone(), crate::same_origin))
-            .with_state(state.clone())
+    /// The terminal's routes as the server has them (under `/api`, behind the same-origin check), and the name of the
+    /// session cookie they read.
+    struct Routes {
+        router: Router,
+        cookie: String,
     }
 
-    async fn call(app: &Router, method: &str, uri: &str, who: Option<&str>, body: Option<&str>) -> (StatusCode, String) {
+    fn app(state: &AppState, terminals: &Arc<Terminals>) -> Routes {
+        let router = Router::new()
+            .nest("/api", routes(Arc::clone(terminals)))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), crate::same_origin))
+            .with_state(state.clone());
+        Routes { router, cookie: state.install().session_cookie() }
+    }
+
+    async fn call(app: &Routes, method: &str, uri: &str, who: Option<&str>, body: Option<&str>) -> (StatusCode, String) {
         let mut request = Request::builder().method(method).uri(uri).header("x-polybius", "1");
         if let Some(who) = who {
-            request = request.header(header::COOKIE, format!("polybius_session=tok-{who}"));
+            request = request.header(header::COOKIE, format!("{}=tok-{who}", app.cookie));
         }
         if body.is_some() {
             request = request.header(header::CONTENT_TYPE, "application/json");
         }
         let request = request.body(body.map_or_else(Body::empty, |b| Body::from(b.to_owned()))).unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
@@ -2795,24 +2802,24 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/api/terminal/sessions")
-            .header(header::COOKIE, "polybius_session=tok-ada")
+            .header(header::COOKIE, format!("{}=tok-ada", app_on.cookie))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(app_on.clone().oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(app_on.router.clone().oneshot(request).await.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(on.list().len(), 1);
 
         // Live, over a real connection: only the admin, and only from Polybius's own page.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(axum::serve(listener, app(&state, &on)).into_future());
+        let server = tokio::spawn(axum::serve(listener, app(&state, &on).router).into_future());
         let ws = format!("/api/terminal/sessions/{}/ws", opened.id);
         let own = format!("http://{address}");
-        assert!(handshake(address, &ws, "ada", "https://evil.example").await.0.starts_with("HTTP/1.1 403"));
+        assert!(handshake(&app_on, address, &ws, "ada", "https://evil.example").await.0.starts_with("HTTP/1.1 403"));
         assert!(
-            handshake(address, &ws, "ada", &format!("http://localhost:{}", address.port())).await.0.starts_with("HTTP/1.1 403")
+            handshake(&app_on, address, &ws, "ada", &format!("http://localhost:{}", address.port())).await.0.starts_with("HTTP/1.1 403")
         );
-        assert!(handshake(address, &ws, "bo", &own).await.0.starts_with("HTTP/1.1 403"));
-        let (head, mut stream) = handshake(address, &ws, "ada", &own).await;
+        assert!(handshake(&app_on, address, &ws, "bo", &own).await.0.starts_with("HTTP/1.1 403"));
+        let (head, mut stream) = handshake(&app_on, address, &ws, "ada", &own).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
         // The viewer is shown what was printed, then types and sees the answer.
         read_frames(&mut stream, "routed-21").await;
@@ -2830,13 +2837,14 @@ mod tests {
     }
 
     /// Opens a WebSocket by hand: the answer's head, and the connection.
-    async fn handshake(address: std::net::SocketAddr, path: &str, who: &str, origin: &str) -> (String, tokio::net::TcpStream) {
+    async fn handshake(app: &Routes, address: std::net::SocketAddr, path: &str, who: &str, origin: &str) -> (String, tokio::net::TcpStream) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\n\
-             Cookie: polybius_session=tok-{who}\r\n\r\n"
+             Cookie: {cookie}=tok-{who}\r\n\r\n",
+            cookie = app.cookie
         );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut head = Vec::new();

@@ -47,6 +47,60 @@ pub fn own_address() -> mabe::Result<SocketAddr> {
         .context("POLYBIUS_ADDR is not a socket address (for example 127.0.0.1:3500).")
 }
 
+/// The address people open as `POLYBIUS_URL` gives it, if it does (checked as Polybius opens: `check_configured_url`).
+fn configured_url() -> Option<String> {
+    std::env::var("POLYBIUS_URL").ok().map(|url| url.trim().to_owned()).filter(|url| !url.is_empty())
+}
+
+/// What is wrong with an address given as the one people open, if anything: it is `http://` or `https://`, then a
+/// host, and a port from 1 to 65535 if it shows one; never a user name (`user@host`), which no browser sends on.
+fn url_problem(url: &str) -> Option<&'static str> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Some("it has no scheme (http:// or https://)");
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Some("its scheme is neither http:// nor https://");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Some("it names a user (user@host), which Polybius never takes");
+    }
+    // (An IPv6 host's colons are inside its brackets: the port comes after them.)
+    let (host, port) = match authority.rsplit_once(']') {
+        Some((host, after)) => (host.trim_start_matches('['), after.strip_prefix(':')),
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    if host.is_empty() {
+        return Some("it has no host");
+    }
+    if port.is_some_and(|port| !port.parse::<u16>().is_ok_and(|port| port != 0)) {
+        return Some("its port is not a number from 1 to 65535");
+    }
+    None
+}
+
+/// Checks `POLYBIUS_URL`, if given, as Polybius opens: an address it cannot read is refused plainly, rather than taken
+/// for another (its port, which names the session cookie; its host, which the calls' relay is reached at).
+pub fn check_configured_url() -> mabe::Result<()> {
+    match configured_url().as_deref().and_then(url_problem) {
+        // (The address is not repeated: one naming a user may hold a password.)
+        Some(problem) => mabe::bail!(
+            "POLYBIUS_URL is not an address people can open: {problem}. Give it whole, as https://polybius.example.net \
+             or http://polybius.example.net:3500."
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Whether the address people open is Polybius's own guess (its own address: `POLYBIUS_URL` not given), which a proxy
+/// in front of it does not show.
+pub fn guessed_url() -> bool {
+    !through_tailscale() && configured_url().is_none()
+}
+
 /// The port in an address (`https://host:4444/` → 4444), or its scheme's (443 for HTTPS, 80 for HTTP).
 fn port_of_url(url: &str) -> Option<u16> {
     let (scheme, rest) = url.split_once("://")?;
@@ -93,7 +147,7 @@ fn with_port(url: &str, port: u16) -> String {
 /// Whether something else in front of Polybius (a web server, a tunnel) has the address people open: an address
 /// (`POLYBIUS_URL`) on another port than Polybius's own, without Tailscale.
 fn proxied(own: SocketAddr) -> bool {
-    !through_tailscale() && std::env::var("POLYBIUS_URL").ok().and_then(|u| port_of_url(&u)).is_some_and(|p| p != own.port())
+    !through_tailscale() && configured_url().and_then(|u| port_of_url(&u)).is_some_and(|p| p != own.port())
 }
 
 /// The port people reach Polybius on: the one chosen, else the address's (behind Tailscale) or Polybius's own. Behind
@@ -107,7 +161,7 @@ pub async fn port_in(db: &Db) -> ApiResult<u16> {
         return Ok(port);
     }
     Ok(if through_tailscale() {
-        std::env::var("POLYBIUS_URL").ok().and_then(|u| port_of_url(&u)).unwrap_or(443)
+        configured_url().and_then(|u| port_of_url(&u)).unwrap_or(443)
     } else {
         own.port()
     })
@@ -118,7 +172,7 @@ pub async fn port_in(db: &Db) -> ApiResult<u16> {
 pub async fn url_in(db: &Db) -> ApiResult<String> {
     let port = port_in(db).await?;
     let own = own_address().map_err(|_| ApiError::Internal)?;
-    let url = std::env::var("POLYBIUS_URL").unwrap_or_else(|_| format!("http://{own}"));
+    let url = configured_url().unwrap_or_else(|| format!("http://{own}"));
     let url = url.trim_end_matches('/');
     Ok(if proxied(own) { url.to_owned() } else { with_port(url, port) })
 }
@@ -247,7 +301,7 @@ pub async fn change(state: &AppState, port: u16) -> ApiResult<String> {
         tracing::info!("Polybius moved from port {old} to port {port}.");
     }
     let url = url_in(&state.accounts).await?;
-    crate::auth::name_session_cookie(&url);
+    state.install().name_session_cookie(&url);
     Ok(url)
 }
 
@@ -296,5 +350,22 @@ mod tests {
         assert_eq!(shown_port("HTTPS://host.example.net"), None);
         assert_eq!(shown_port("http://127.0.0.1:3500"), Some(3500));
         assert_eq!(shown_port("http://[::1]:80/"), None);
+    }
+
+    /// An address people open is read whole, or refused plainly: never one without its scheme (its port and host would
+    /// be guessed wrong), nor one naming a user.
+    #[test]
+    fn the_address_people_open_is_whole() {
+        for good in ["https://polybius.example.net", "HTTP://127.0.0.1:3500/", "http://[::1]:8080/x", "https://[::1]"] {
+            assert_eq!(url_problem(good), None, "{good}");
+        }
+        assert!(url_problem("polybius.example.net:8443").is_some_and(|p| p.contains("no scheme")));
+        assert!(url_problem("ftp://polybius.example.net").is_some_and(|p| p.contains("scheme")));
+        assert!(url_problem("https://ada@polybius.example.net").is_some_and(|p| p.contains("user")));
+        assert!(url_problem("https://ada:secret@polybius.example.net:8443/").is_some_and(|p| p.contains("user")));
+        assert!(url_problem("https://:8443").is_some_and(|p| p.contains("no host")));
+        assert!(url_problem("https://polybius.example.net:0").is_some_and(|p| p.contains("port")));
+        assert!(url_problem("https://polybius.example.net:99999").is_some_and(|p| p.contains("port")));
+        assert!(url_problem("https://polybius.example.net:https").is_some_and(|p| p.contains("port")));
     }
 }

@@ -276,7 +276,7 @@ pub async fn connect(
     ws: WebSocketUpgrade,
 ) -> Response {
     let events = state.live.tx.subscribe();
-    let session = crate::auth::session_hash(&headers).unwrap_or_default();
+    let session = crate::auth::session_hash(&state.install(), &headers).unwrap_or_default();
     let kind = Device::named(opening.device.as_deref());
     // A person's page names its device, which is kept among theirs; an agent has none.
     let seen = Seen::from_opening(

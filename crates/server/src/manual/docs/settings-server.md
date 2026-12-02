@@ -75,7 +75,9 @@ The tools that come with Polybius, which the agents' containers are given (see `
 
 ## Address
 
-How people reach Polybius. **People open** its address. **Port**: a number from 1 to 65535; Tailscale serves Polybius on this port, over HTTPS, to the team's devices, or Polybius listens on this port itself. **Move**: moving it moves everyone: open links and installed apps then need the new address, and everyone signs in again there (the sign-in is kept per port). On the server: `polybius port`.
+How people reach Polybius. **People open** its address. **Port**: a number from 1 to 65535; Tailscale serves Polybius on this port, over HTTPS, to the team's devices, or Polybius listens on this port itself. **Move**: moving it moves everyone: open links and installed apps then need the new address, and people may need to sign in again there. The sign-in's cookie is named after the port the address shows, unless it shows none or 3500, since browsers send a host's cookies to every port: a move to or from any other port has everyone sign in again; one between no port shown and 3500 does not. On the server: `polybius port`.
+
+**Behind a proxy** (a web server or a tunnel in front of Polybius, on another port than its own), set `POLYBIUS_URL` to the whole address people open (`https://polybius.example.net`, or with its port): without it, Polybius takes its own address for theirs and names the sign-in's cookie after the port it listens on, which another server on the same host may share, each then signing the other's people out. The server's log says the cookie's name as it starts. An address without `http://` or `https://`, or naming a user (`user@host`), is refused: Polybius does not start.
 
 ## Agents' server access
 

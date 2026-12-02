@@ -121,11 +121,27 @@ impl InstallLink {
 pub struct Installation {
     pub accounts: Db,
     served: RwLock<Vec<Served>>,
+    /// The session cookie's name, after the address people open (see `auth::session_cookie_for`): the installation's
+    /// own, so that one moved to another port (a test's, say) renames no other.
+    session_cookie: RwLock<String>,
 }
 
 impl Installation {
-    pub fn new(accounts: Db) -> Arc<Self> {
-        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()) })
+    /// The installation of `accounts`, people opening it at `url`.
+    pub fn new(accounts: Db, url: &str) -> Arc<Self> {
+        let session_cookie = RwLock::new(crate::auth::session_cookie_for(url));
+        Arc::new(Installation { accounts, served: RwLock::new(Vec::new()), session_cookie })
+    }
+
+    /// The session cookie's name now.
+    pub fn session_cookie(&self) -> String {
+        self.session_cookie.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Names the session cookie after the address people open now (`url`: its port moved). Whoever was signed in under
+    /// the old name signs in again, unless both addresses give it the same.
+    pub fn name_session_cookie(&self, url: &str) {
+        *self.session_cookie.write().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::auth::session_cookie_for(url);
     }
 
     /// Serves a workspace (its router made from the API), or serves it anew.
@@ -254,7 +270,7 @@ async fn named(install: &Installation, mut request: Request) -> Response {
 /// cookie carries), else to the installation's first.
 async fn default(install: &Installation, request: Request) -> Response {
     let mut chosen = None;
-    if let Some(hash) = crate::auth::session_hash(request.headers())
+    if let Some(hash) = crate::auth::session_hash(install, request.headers())
         && let Ok(Some(user)) = accounts::session_user(&install.accounts, &hash).await
         && let Ok(memberships) = accounts::memberships(&install.accounts, user).await
     {
@@ -765,7 +781,7 @@ pub(crate) mod tests {
             let mut request = axum::http::Request::builder()
                 .method(method)
                 .uri(path)
-                .header("cookie", format!("polybius_session=token-{person}"))
+                .header("cookie", format!("{}=token-{person}", self.install.session_cookie()))
                 .header("x-polybius", "1");
             if body.is_some() {
                 request = request.header("content-type", "application/json");
