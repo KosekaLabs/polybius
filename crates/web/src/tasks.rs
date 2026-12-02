@@ -157,7 +157,7 @@ pub fn TasksView() -> View {
         order.into_iter().filter(|id| with_tasks.contains(id) || linked.with(|l| l.contains(id))).collect::<Vec<_>>()
     });
     let page = create_node_ref();
-    crate::ui::light_up(store.task_target, page, "data-task", |task| task.id.clone());
+    crate::ui::light_up(store.task_target, page, "data-task", |task| task.id.clone(), |_| true, None);
     view! {
         section(class="tasks-page relative h-full") {
             header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
@@ -504,7 +504,7 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
                 let patch = now.patch.as_ref().map(|p| (p.landed.clone(), p.final_solution.clone()));
                 view! {
                     (if has_text {
-                        view! { div(class="message-body tasks-text", dangerously_set_inner_html=html) }
+                        view! { div(class="message-body tasks-text", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
                     } else {
                         view! {}
                     })

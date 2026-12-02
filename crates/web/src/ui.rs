@@ -502,51 +502,82 @@ pub fn before_reorder() {
     }
 }
 
-/// Brings what a link led to (`target`: a message, a task) into view in `list`, and lights it up a moment, once it
-/// shows there: the element whose `attribute` is its `key`, looked for every 50 ms, for 3 s at most, as it loads.
-/// `target` is cleared once it is found (or given up on).
+/// How many times `light_up` looks again for what a link led to once what it is in has loaded, every 50 ms: 3 s, as it
+/// is laid out (a view fading in, a page of messages put in place).
+const LOOKS: u32 = 60;
+
+/// Brings what a link led to (`target`: a message, a task, a comment on a line) into view in `list`, and lights it up a
+/// moment (the shared `.lit`), once it shows there: the element whose `attribute` is its `key`. It is looked for every
+/// 50 ms until what it is in has loaded (`loaded`), then for 3 s at most (`LOOKS`). `target` is cleared once it is
+/// found, or given up on: then `missing`, if given, is said (the store's notice), never nothing where a person asked.
 pub fn light_up<T: Clone + PartialEq + 'static>(
     target: Signal<Option<T>>,
     list: NodeRef,
     attribute: &'static str,
     key: fn(&T) -> String,
+    loaded: fn(&T) -> bool,
+    missing: Option<&'static str>,
 ) {
+    let store = try_use_context::<Store>();
     create_effect(move || {
-        let Some(found) = target.get_clone() else { return };
-        look_for(target, list, format!("[{attribute}=\"{}\"]", key(&found)), found, 0);
+        let Some(sought) = target.get_clone() else { return };
+        let selector = format!("[{attribute}=\"{}\"]", key(&sought));
+        look_for(Looking { target, list, selector, loaded, missing: missing.zip(store) }, sought, 0);
     });
 }
 
-fn look_for<T: Clone + PartialEq + 'static>(target: Signal<Option<T>>, list: NodeRef, selector: String, sought: T, tries: u32) {
+/// What `light_up` looks for, and where.
+struct Looking<T: 'static> {
+    target: Signal<Option<T>>,
+    list: NodeRef,
+    selector: String,
+    loaded: fn(&T) -> bool,
+    missing: Option<(&'static str, Store)>,
+}
+
+fn look_for<T: Clone + PartialEq + 'static>(looking: Looking<T>, sought: T, tries: u32) {
     gloo_timers::callback::Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
+        let target = looking.target;
         if !target.is_alive() || target.with_untracked(|t| t.as_ref() != Some(&sought)) {
             return;
         }
-        let found = list
+        let found = looking
+            .list
             .try_get()
             .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
-            .and_then(|l| l.query_selector(&selector).ok().flatten());
-        let Some(row) = found else {
-            if tries < 60 {
-                look_for(target, list, selector, sought, tries + 1);
+            .and_then(|l| l.query_selector(&looking.selector).ok().flatten());
+        let Some(element) = found else {
+            // (Counted only once what it is in has loaded: until then, it is waited for.)
+            let tries = if (looking.loaded)(&sought) { tries + 1 } else { tries.min(1) };
+            if tries <= LOOKS {
+                look_for(looking, sought, tries);
             } else {
                 target.set(None);
+                if let Some((words, store)) = looking.missing {
+                    store.notice.set(Some(words.to_owned()));
+                }
             }
             return;
         };
-        let options = web_sys::ScrollIntoViewOptions::new();
-        options.set_block(web_sys::ScrollLogicalPosition::Center);
-        row.scroll_into_view_with_scroll_into_view_options(&options);
-        let classes = row.class_list();
-        let _ = classes.remove_1("lit");
-        // (Read again, so the light starts over for a link followed twice.)
-        let _ = row.client_width();
-        let _ = classes.add_1("lit");
-        gloo_timers::callback::Timeout::new(2_400, move || {
-            let _ = row.class_list().remove_1("lit");
-        })
-        .forget();
+        light(&element);
         target.set(None);
+    })
+    .forget();
+}
+
+/// Brings `element` into view and lights it up a moment (`.lit`), again if it was lit already.
+fn light(element: &web_sys::Element) {
+    let options = web_sys::ScrollIntoViewOptions::new();
+    options.set_block(web_sys::ScrollLogicalPosition::Center);
+    element.scroll_into_view_with_scroll_into_view_options(&options);
+    let classes = element.class_list();
+    let _ = classes.remove_1("lit");
+    // (Read again, so the light starts over for a link followed twice.)
+    let _ = element.client_width();
+    let _ = classes.add_1("lit");
+    let element = element.clone();
+    gloo_timers::callback::Timeout::new(2_400, move || {
+        let _ = element.class_list().remove_1("lit");
     })
     .forget();
 }

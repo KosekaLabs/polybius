@@ -10,15 +10,20 @@ const CHARS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 /// How many characters an identifier has.
 const LENGTH: usize = 12;
 
-/// A new identifier, drawn at random.
+/// A new identifier, drawn at random: never digits alone (drawn again in the rare case), so it never reads as a number.
 pub fn random() -> String {
-    let mut bytes = [0_u8; LENGTH];
-    if getrandom::fill(&mut bytes).is_err() {
-        // (No randomness from the system: the moment and the process's number, hashed, are as unlikely to meet.)
-        let seed = format!("{}:{}:{:?}", std::process::id(), crate::db::now(), std::time::Instant::now());
-        bytes.copy_from_slice(&Sha256::digest(seed.as_bytes())[..LENGTH]);
+    loop {
+        let mut bytes = [0_u8; LENGTH];
+        if getrandom::fill(&mut bytes).is_err() {
+            // (No randomness from the system: the moment and the process's number, hashed, are as unlikely to meet.)
+            let seed = format!("{}:{}:{:?}", std::process::id(), crate::db::now(), std::time::Instant::now());
+            bytes.copy_from_slice(&Sha256::digest(seed.as_bytes())[..LENGTH]);
+        }
+        let id = of_bytes(&bytes);
+        if id.bytes().any(|b| b.is_ascii_lowercase()) {
+            return id;
+        }
     }
-    of_bytes(&bytes)
 }
 
 /// The identifier made from `seed` (the same each time, another for another seed): for what is already named once and
@@ -50,6 +55,7 @@ mod tests {
         for name in [random(), made_from("anything")] {
             assert!(is_id(&name), "{name}");
         }
+        assert!((0..1000).map(|_| random()).all(|id| id.parse::<u64>().is_err()), "a drawn identifier is never a number");
         for name in ["design", "acme-labs", "ABCDEFGHIJKL", "abcdefghijk", "abcdefghijk-", "42"] {
             assert!(!is_id(name), "{name}");
         }

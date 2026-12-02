@@ -353,8 +353,9 @@ pub async fn start_all(install: &Installation) {
 }
 
 /// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
-/// their names, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
-/// wait on, through restarts.) Its data is converted already (see `start_all`, and `create` for a new one).
+/// their names, the tasks' old numbers in their lists' logs (once), its scheduled wake-ups, who is here, the time spent,
+/// the drafts. (The agent's requests still waiting wait on, through restarts.) Its data is converted already (see
+/// `start_all`, and `create` for a new one).
 pub async fn start(state: &AppState) {
     #[cfg(test)]
     tests::starting(state).await;
@@ -367,6 +368,8 @@ pub async fn start(state: &AppState) {
     if settled > 0 {
         tracing::info!("{settled} channels' slugs were brought in line with their names");
     }
+    // (Once, after the tasks were given identifiers: which numbers they replace, in each list's log.)
+    crate::tasks::cite_old_numbers(state).await;
     crate::wakeups::start(state);
     crate::due::start(state);
     crate::agent_jobs::start(state);
