@@ -241,7 +241,7 @@ pub async fn settle(install: &crate::workspaces::Installation) {
 }
 
 /// The agents of a workspace (its database), each with when it was removed, if it was.
-async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>> {
+pub(crate) async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>> {
     let conn = workspace.conn().await;
     let mut rows = conn.query("SELECT id, removed_at FROM users WHERE is_agent = 1", ()).await?;
     let mut found = Vec::new();

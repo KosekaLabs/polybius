@@ -278,7 +278,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                     layout.data().display()
                 );
             }
-            crate::migration_rehearsal::run(layout.data(), &words[1..]).await
+            crate::migration_rehearsal::run(layout.data(), &layout.signing_keys(), &words[1..]).await
         }
         Some("link") => link(&words[1..]),
         Some("tools") => tools(&layout, &words[1..]).await,

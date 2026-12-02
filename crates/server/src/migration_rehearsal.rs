@@ -87,13 +87,14 @@ async fn copy_installation(data: &Path, into: &Path) -> io::Result<usize> {
     Ok(copied)
 }
 
-/// Rehearses the migration on the copies in `folder`, with the schemas `accounts` and `workspaces`: a line for each
-/// database, and for each workspace whose start would move channels' slugs, which; or why one failed. A folder not
-/// marked as a rehearsal's is refused.
+/// Rehearses the migration on the copies in `folder`, with the schemas `accounts` and `workspaces`, then what a start
+/// does with the data before it serves (see `started`), the installation's signing keys being `signs`: a line for each
+/// database, and for what a start would change; or why one failed. A folder not marked as a rehearsal's is refused.
 async fn check(
     folder: &Path,
     accounts: &'static [&'static str],
     workspaces: &'static [&'static str],
+    signs: &[crate::handle_history::Sign],
 ) -> Result<Vec<String>, String> {
     if !folder.join(MARK).is_file() {
         return Err(format!("{} is not a rehearsal's copies (it has no {MARK}): never the data itself", folder.display()));
@@ -119,7 +120,7 @@ async fn check(
         return Err(format!("there is no database to rehearse in {}", folder.display()));
     }
     let mut said = Vec::new();
-    for (name, path, migrations) in databases {
+    for (name, path, migrations) in &databases {
         let done = Db::rehearse(&path.to_string_lossy(), migrations).await.map_err(|e| format!("{name}: {e:#}"))?;
         let migrated = if done.before == done.after {
             format!("at version {}, nothing to migrate", done.after)
@@ -127,29 +128,116 @@ async fn check(
             format!("migrated from version {} to {}", done.before, done.after)
         };
         said.push(format!("{name}: {migrated}, {} tables and {} rows read", done.tables, done.rows));
-        // What its first start would do with the channels' slugs, changing nothing (see `slugs::planned`).
-        if migrations == workspaces {
-            let db = Db::open_as_is(&path.to_string_lossy()).await.map_err(|e| format!("{name}: {e:#}"))?;
-            let planned = crate::slugs::planned(&db).await;
-            let moves = planned.map_err(|e| format!("{name}: the slugs could not be planned ({e:?})"))?;
-            if !moves.is_empty() {
-                said.push(format!("{name}: its start would move these channels' slugs: {}", moves.join(", ")));
+    }
+    if accounts == crate::accounts::ACCOUNT_MIGRATIONS && workspaces == MIGRATIONS {
+        said.extend(started(&databases, signs).await?);
+    }
+    Ok(said)
+}
+
+/// Runs on the copies `databases` (the accounts' first, if copied, then each workspace's: what it is, where), migrated,
+/// what a start of this version does with the data before it serves, in its order, each step that a start does once
+/// only if no start did it already, the installation's signing keys being `signs`: which handle each party held when
+/// is brought up to date (`handle_history::reconcile`), then in each workspace its messages' mentions and their
+/// histories are kept by id (`mentions::convert_in`, `message_edits::convert_in`), and the slugs it would move are said
+/// (`slugs::planned`, changing nothing). A line for each that would change something, saying how much; an error if a
+/// step fails, or a message's history cannot be read back after them.
+async fn started(
+    databases: &[(String, PathBuf, &[&str])],
+    signs: &[crate::handle_history::Sign],
+) -> Result<Vec<String>, String> {
+    let mut said = Vec::new();
+    let open =
+        async |name: &str, path: &Path| Db::open_as_is(&path.to_string_lossy()).await.map_err(|e| format!("{name}: {e:#}"));
+    let (accounts, workspaces) = match databases.split_first() {
+        Some(((name, path, _), rest)) if path.file_name().is_some_and(|f| f == ACCOUNTS) => {
+            (Some(open(name, path).await?), rest)
+        }
+        _ => (None, databases),
+    };
+    let mut opened = Vec::new();
+    for (name, path, _) in workspaces {
+        opened.push((name.as_str(), path, open(name, path).await?));
+    }
+    if let Some(accounts) = &accounts {
+        // (Each workspace's agents, and when each was removed, by the workspace its copy is of.)
+        let rows = crate::accounts::workspaces(accounts).await.map_err(|e| format!("the accounts: {e:?}"))?;
+        let (mut removed, mut homes) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        for (name, path, db) in &opened {
+            let folder = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(row) = rows.iter().find(|row| row.folder == folder) else { continue };
+            let agents = crate::handle_history::agents_in(db).await.map_err(|e| format!("{name}: its agents ({e})"))?;
+            for (agent, at) in agents {
+                homes.insert(agent, row.id);
+                if let Some(at) = at {
+                    removed.entry(agent).and_modify(|first: &mut i64| *first = (*first).min(at)).or_insert(at);
+                }
             }
+        }
+        let now = crate::db::now();
+        let reconciled = crate::handle_history::reconcile(accounts, &removed, &homes, signs, now).await;
+        match reconciled.map_err(|e| format!("the accounts: which handle each party held when ({e})"))? {
+            0 => {}
+            parties => said.push(format!(
+                "the accounts: its start would bring which handle each party held when up to date for {parties} parties"
+            )),
+        }
+    }
+    for (name, _, db) in &opened {
+        match &accounts {
+            Some(accounts) => said.extend(kept_by_id(name, accounts, db).await?),
+            None => said.push(format!("{name}: its mentions and histories are not checked, without the accounts' copy")),
+        }
+        let broken = crate::message_edits::unreadable(db).await.map_err(|e| format!("{name}: {e}"))?;
+        if !broken.is_empty() {
+            let shown: Vec<String> = broken.iter().take(5).map(|(id, why)| format!("message {id} ({why})")).collect();
+            let more = if broken.len() > 5 { format!(" and {} more", broken.len() - 5) } else { String::new() };
+            let count = broken.len();
+            return Err(format!("{name}: {count} messages' histories cannot be read back: {}{more}", shown.join(", ")));
+        }
+        // What its first start would do with the channels' slugs, changing nothing (see `slugs::planned`).
+        let moves = crate::slugs::planned(db).await.map_err(|e| format!("{name}: the slugs could not be planned ({e:?})"))?;
+        if !moves.is_empty() {
+            said.push(format!("{name}: its start would move these channels' slugs: {}", moves.join(", ")));
         }
     }
     Ok(said)
 }
 
+/// Keeps the messages and their histories of the workspace `name`'s copy `db` with mentions by id, as its start would
+/// (each only if no start did already, see `mentions::convert`, `message_edits::convert`), with who held which handle
+/// when as the accounts' copy `accounts` says: a line for each that changes something.
+async fn kept_by_id(name: &str, accounts: &Db, db: &Db) -> Result<Vec<String>, String> {
+    let mut said = Vec::new();
+    let holders = crate::mentions::holders(accounts, db).await.map_err(|e| format!("{name}: who held which handle ({e})"))?;
+    let done = async |setting: &str| crate::db::setting(db, setting).await.ok().flatten().is_some();
+    if !done(crate::mentions::CONVERTED).await {
+        let turned = crate::mentions::convert_in(db, &holders, true).await.map_err(|e| format!("{name}: {e}"))?;
+        said.push(format!("{name}: its start would keep {turned} messages' mentions by id"));
+    }
+    if !done(crate::message_edits::CONVERTED).await {
+        let c = crate::message_edits::convert_in(db, &holders, true).await.map_err(|e| format!("{name}: {e}"))?;
+        said.push(format!(
+            "{name}: its start would keep {} of {} messages' histories with mentions by id: {} would end with a version of \
+             Polybius's, {} would be cut short",
+            c.changed, c.read, c.by_polybius, c.cut
+        ));
+    }
+    Ok(said)
+}
+
 /// `polybius rehearse-migration [--copies FOLDER]`: on the copies in that folder (an update's), else on copies of
-/// the data folder's databases, made in it and removed after (a second copy tried before it fails).
-pub async fn run(data: &Path, words: &[String]) -> mabe::Result<()> {
+/// the data folder's databases, made in it and removed after (a second copy tried before it fails). The installation's
+/// signing keys, which tell which handles their parties held (see `handle_history::Sign`), are read in `signing`.
+pub async fn run(data: &Path, signing: &Path, words: &[String]) -> mabe::Result<()> {
+    let signs = crate::handle_history::signs_in(signing);
     let copies = match words {
         [] => None,
         [flag, folder] if flag == "--copies" => Some(PathBuf::from(folder)),
         _ => mabe::bail!("Usage: polybius rehearse-migration [--copies FOLDER]"),
     };
     let said = match copies {
-        Some(folder) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await,
+        Some(folder) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &signs).await,
         None => {
             // (Run by hand from a binary that is not the installed one, the data folder may be `./data`, where there
             // is nothing: say so, rather than fail on the copies' folder.)
@@ -164,7 +252,7 @@ pub async fn run(data: &Path, words: &[String]) -> mabe::Result<()> {
                 outcome = match new_folder(&folder) {
                     Err(e) => Err(format!("the copies' folder could not be made ({e})")),
                     Ok(()) => match copy_installation(data, &folder).await {
-                        Ok(_) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await,
+                        Ok(_) => check(&folder, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &signs).await,
                         Err(e) => Err(format!("the data could not be copied ({e})")),
                     },
                 };
@@ -215,7 +303,7 @@ mod tests {
     #[tokio::test]
     async fn a_folder_without_an_installation_is_refused_plainly() {
         let empty = folder("empty");
-        let refused = run(&empty, &[]).await.unwrap_err().to_string();
+        let refused = run(&empty, &empty.join("keys"), &[]).await.unwrap_err().to_string();
         assert!(refused.contains("there is no installation in") && refused.contains("--data"), "{refused}");
         assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&empty);
@@ -229,8 +317,8 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         assert_eq!(copy_installation(&data, &copies).await.unwrap(), 2);
-        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await.unwrap();
-        assert_eq!(said.len(), 2, "{said:?}");
+        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
         assert!(said[0].starts_with("the accounts: at version"), "{said:?}");
         let last = MIGRATIONS.len();
         assert!(said[1].starts_with(&format!("the workspace ada: migrated from version {} to {last}", last - 1)), "{said:?}");
@@ -256,9 +344,10 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
-        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await.unwrap();
-        assert_eq!(said.len(), 3, "{said:?}");
-        assert_eq!(said[2], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
+        let said = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap();
+        assert_eq!(said.len(), 5, "{said:?}");
+        assert_eq!(said[2], "the workspace ada: its start would keep 0 messages' mentions by id");
+        assert_eq!(said[4], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
         let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
         let conn = copy.conn().await;
         let mut rows = conn.query("SELECT name FROM channels ORDER BY id", ()).await.unwrap();
@@ -270,6 +359,60 @@ mod tests {
         drop(rows);
         drop(conn);
         drop(copy);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The rehearsal runs on the copies what a start does with the data: the messages' mentions and their histories
+    /// kept by id, saying how many and how; it fails when a history cannot be read back after, and the live data is
+    /// left as it was.
+    #[tokio::test]
+    async fn a_start_s_conversions_are_rehearsed() {
+        use crate::message_edits::delta;
+        let data = older_installation("conversions").await;
+        let live = data.join("workspaces/ada/workspace.db");
+        let fix = delta::to_json(&delta::between("@bo, fix it?", "@bo, fixed it."));
+        let write = async |sql: String| {
+            Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute_batch(&sql).await.unwrap();
+        };
+        write(format!(
+            "INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('bo', 'Bo', 'member', 0, 0);
+             INSERT INTO messages (id, channel_id, author_id, body, created_at)
+             VALUES (1, 1, 1, '@bo, fixed it. Approved.', 0), (2, 1, 1, 'Three.', 0);
+             INSERT INTO message_edits (message_id, n, at, change)
+             VALUES (1, 0, 0, '@bo, fix it?'), (1, 1, 1000, '{fix}'), (2, 0, 0, 'One.'), (2, 1, 1000, '[100]');"
+        ))
+        .await;
+        let rehearse = async |name: &str| {
+            let copies = data.join(format!("{PREFIX}{name}"));
+            new_folder(&copies).unwrap();
+            copy_installation(&data, &copies).await.unwrap();
+            check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await
+        };
+        let said = rehearse("sound").await.unwrap();
+        assert_eq!(
+            said[2..],
+            [
+                "the workspace ada: its start would keep 1 messages' mentions by id",
+                "the workspace ada: its start would keep 2 of 2 messages' histories with mentions by id: 1 would end with \
+                 a version of Polybius's, 1 would be cut short"
+            ],
+            "{said:?}"
+        );
+        // A history with no first version, which no start can make whole, fails it.
+        write("INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (3, 1, 1, 'Lost.', 0);
+               INSERT INTO message_edits (message_id, n, at, change) VALUES (3, 1, 1000, '[5]');"
+            .to_owned())
+        .await;
+        let failed = rehearse("broken").await.unwrap_err();
+        assert!(failed.contains("1 messages' histories cannot be read back: message 3 (it has no first version)"), "{failed}");
+        // The live data was never converted.
+        let db = Db::open_as_is(&live.to_string_lossy()).await.unwrap();
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT body FROM messages WHERE id = 1", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<String>(0).unwrap(), "@bo, fixed it. Approved.");
+        drop(rows);
+        drop(conn);
+        drop(db);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -285,7 +428,7 @@ mod tests {
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
-        let failed = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, BROKEN).await.unwrap_err();
+        let failed = check(&copies, crate::accounts::ACCOUNT_MIGRATIONS, BROKEN, &[]).await.unwrap_err();
         assert!(failed.starts_with("the workspace ada:") && failed.contains("migration 2"), "{failed}");
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -294,11 +437,11 @@ mod tests {
     #[tokio::test]
     async fn the_data_itself_is_refused() {
         let data = older_installation("live").await;
-        let refused = check(&data, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await.unwrap_err();
+        let refused = check(&data, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.unwrap_err();
         assert!(refused.contains("never the data itself"), "{refused}");
         let empty = data.join(format!("{PREFIX}empty"));
         new_folder(&empty).unwrap();
-        assert!(check(&empty, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS).await.is_err());
+        assert!(check(&empty, crate::accounts::ACCOUNT_MIGRATIONS, MIGRATIONS, &[]).await.is_err());
         assert!(new_folder(&empty).is_err(), "a folder already there is never taken over");
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -307,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn by_hand_it_copies_the_data_folder() {
         let data = older_installation("hand").await;
-        run(&data, &[]).await.unwrap();
+        run(&data, &data.join("keys"), &[]).await.unwrap();
         let left: Vec<_> = std::fs::read_dir(&data)
             .unwrap()
             .flatten()
