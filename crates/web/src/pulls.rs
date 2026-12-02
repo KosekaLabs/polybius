@@ -459,16 +459,17 @@ pub fn pull(store: Store, channel: Id, id: Id) -> View {
                 return;
             }
             match loaded {
-                Ok(list) => choices.comments.set(list),
+                Ok(list) => {
+                    // A comment asked for but not among them (deleted since, say) is not looked for any longer; one
+                    // among them is, by its file, until it shows (`ui::light_up`).
+                    let sought = store.code_focus.get_untracked();
+                    if sought.is_some_and(|sought| !list.iter().any(|c| c.message.id == sought)) {
+                        store.code_focus.set(None);
+                    }
+                    choices.comments.set(list);
+                }
                 Err(e) => store.fail(e),
             }
-            // A comment asked for but not among them (deleted since, say) is not looked for any longer.
-            gloo_timers::callback::Timeout::new(800, move || {
-                if fetched.is_alive() {
-                    store.code_focus.set(None);
-                }
-            })
-            .forget();
         });
     });
     // A comment asked for from its thread is among the changes.
