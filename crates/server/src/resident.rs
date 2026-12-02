@@ -1315,9 +1315,10 @@ pub(crate) mod tests {
         Turn { agent, _held: turn.lock_owned().await }
     }
 
-    /// A test's turn with an agent (see `agent_turn`). Its end lets go of the agent's session before the next test's
-    /// turn begins: a test that ends without closing it (a failed assertion, a timeout) leaves it live no more, so the
-    /// next starts its own rather than failing on it (its task ends with the test's runtime).
+    /// A test's turn with an agent (see `agent_turn`). Its end lets go of the agent's session it sees live then (the
+    /// test's own: no other test's runs with the agent meanwhile) before the next test's turn begins: a test that ends
+    /// without closing it (a failed assertion, a timeout) leaves it live no more, so the next starts its own rather than
+    /// failing on it, and it is asked to stop, ending rather than left running unseen.
     pub(crate) struct Turn {
         agent: Id,
         _held: tokio::sync::OwnedMutexGuard<()>,
@@ -1325,7 +1326,14 @@ pub(crate) mod tests {
 
     impl Drop for Turn {
         fn drop(&mut self) {
-            live().remove(&self.agent);
+            let Some(seen) = find(self.agent) else { return };
+            {
+                let mut live = live();
+                if live.get(&self.agent).is_some_and(|s| Arc::ptr_eq(s, &seen)) {
+                    live.remove(&self.agent);
+                }
+            }
+            seen.stop.notify_one();
         }
     }
 
