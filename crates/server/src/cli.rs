@@ -151,18 +151,18 @@ Commands:
                                the settings do it too, Agents).
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
                                last update went.
-  update apply                 Gets the update now (a signed release, or in developer mode a build on the server),
-                               then installs it and restarts into it (the server running). Polybius also installs
-                               what it follows by itself, once a check finds it.
+  update apply                 Gets the update (a signed release, or in developer mode a build on the server), then
+                               installs it and restarts into it (the server running). Polybius never installs an
+                               update by itself: it only says what is new.
   update source releases [--follow NAME] [--repository URL|default]
-                               Polybius installs its releases (the default): each new release of the version followed
-                               (v1; or one tag, v1-alameda.0, held), signed, downloaded for this machine, nothing
-                               built, by itself. URL: another repository's releases on GitHub (default: the project's
+                               Polybius updates from its releases (the default): the newest release of the version
+                               followed (v1; or one tag, v1-alameda.0, held), signed, downloaded for this machine,
+                               nothing built. URL: another repository's releases on GitHub (default: the project's
                                own).
   update source local PATH|URL [BRANCH]
                                Developer mode: Polybius builds BRANCH (or a tag; else the version it runs) of a git
-                               repository, a folder on the server or an address (https, ssh), on the server, and
-                               installs each new commit of it by itself.
+                               repository, a folder on the server or an address (https, ssh), on the server: each
+                               new commit of it is an update.
   update follow NAME|default   Sets what is followed: a version (v1) or a tag (v1-alameda.0), and in developer mode
                                dev or another branch.
   update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
@@ -1024,11 +1024,10 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!("Polybius follows {follows}{}.", if name.is_empty() { ", the default" } else { "" }))
         }
-        // (Commands of before updates installed by themselves in every case: said so.)
-        ("update", ["auto" | "every", ..]) => Err("Polybius installs what it follows by itself now, and checks as often as \
+        // (Commands of before, when updates could be installed by themselves: said so.)
+        ("update", ["auto" | "every", ..]) => Err("Polybius no longer installs updates by itself, and checks as often as \
                                                   where it comes from calls for: there is nothing to turn on or set. \
-                                                  Following a tag (polybius update follow v1-alameda.0) holds one \
-                                                  version."
+                                                  An update is applied with polybius update apply."
             .into()),
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
@@ -1073,7 +1072,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 Err(text) => Err(format!("{said_now}\n{text}")),
             }
         }
-        ("restore", _) => Err("Stop the server first (`sudo systemctl stop polybius`, say), then restore.".into()),
+        ("restore", _) => Err(format!("{STOP_FIRST}, then restore.")),
         (command, _) => Err(format!(
             "`{}` is not a command of Polybius: see `polybius help`.",
             if command.is_empty() { "?" } else { command }
@@ -1431,6 +1430,10 @@ const WAY_OUT: &str = "To end it: start the server, which finishes or undoes it 
                        neither version it names can, put back by hand what its journal says, or keep the data as it \
                        stands with `polybius recover --as-is`.";
 
+/// What a command that needs the server stopped says first, for either way it runs.
+const STOP_FIRST: &str =
+    "Stop the server first (`sudo systemctl stop polybius`, or `systemctl --user stop polybius` where it runs as a user service)";
+
 /// Finishes or undoes a rollback stopped in the middle (`polybius recover`), as the server's start would, the server
 /// stopped; or, `--as-is`, leaves one neither program it names can end as it stands (see `rollback::keep_as_is`). With
 /// none, removes the copies of a backup a rollback stopped as it copied left beside the data.
@@ -1446,7 +1449,7 @@ fn recover(layout: &Layout, words: &[String]) -> Result<()> {
             println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
             return Ok(());
         }
-        bail!("Stop the server first (`systemctl --user stop polybius`, say): its start finishes or undoes it too.")
+        bail!("{STOP_FIRST}: its start finishes or undoes it too.")
     };
     if as_is && journaled {
         match crate::deploy::keep_as_is(layout) {
@@ -1471,7 +1474,7 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let Ok(_lock) = crate::lock_workspace(layout) else {
-        bail!("Stop the server first (`sudo systemctl stop polybius`, say), then restore.")
+        bail!("{STOP_FIRST}, then restore.")
     };
     // (A rollback stopped in the middle is finished or undone first, as the next start would: else that start would
     // take what is restored for what the rollback put in place. The backup it set aside stays: it may be the one
@@ -1570,11 +1573,10 @@ mod tests {
         );
         assert_eq!(run(&["update", "follow", "dev"]).await.unwrap(), "Polybius follows dev.");
         assert!(run(&["update", "follow", "../x"]).await.unwrap_err().starts_with("../x is neither"));
-        // In developer mode, each new commit installs by itself, checked every minute from a folder on the server:
-        // nothing to turn on, nor to set.
+        // A folder on the server is checked every minute, and what is new only shown: nothing to turn on, nor to set.
         let status = run(&["update"]).await.unwrap();
-        assert!(status.contains("It checks its source every minute and installs each new commit of dev by itself"), "{status}");
-        assert!(run(&["update", "auto", "on"]).await.unwrap_err().starts_with("Polybius installs what it follows by itself now"));
+        assert!(status.contains("It checks its source every minute and shows what is new: an update starts only when asked"), "{status}");
+        assert!(run(&["update", "auto", "on"]).await.unwrap_err().starts_with("Polybius no longer installs updates by itself"));
         assert!(run(&["update", "every", "15"]).await.is_err());
         assert_eq!(run(&["update", "follow", "default"]).await.unwrap(), "Polybius follows v1, the default.");
         // Who may update.
@@ -1705,6 +1707,15 @@ mod tests {
         assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
     }
 
+    /// Waits for the workspace's lock to be free, as a server that stops lets it go: a program another test starts
+    /// holds a copy of the lock's file, taken a moment before, until it runs. 10 s at most, then the call after says it.
+    fn free(layout: &Layout) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::lock_workspace(layout).is_err() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[tokio::test]
     async fn a_command_never_opens_data_a_rollback_left_half_put_back_and_says_the_way_out() {
         let folder = std::env::temp_dir().join(format!("polybius-cli-recover-{}", std::process::id()));
@@ -1725,9 +1736,11 @@ mod tests {
         // A command on the workspace, a restore, a rehearsal: each refuses, saying how to end it; nothing is opened.
         let refused = run_directly(&layout, &words(&["channels"]), false).await.err().unwrap().to_string();
         assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
+        free(&layout);
         let refused = restore(&layout, &words(&["/nowhere/backup"])).await.err().unwrap().to_string();
         assert!(refused.contains("Nothing was restored.") && refused.ends_with(WAY_OUT), "{refused}");
         let data = folder.to_string_lossy();
+        free(&layout);
         let refused = super::run(words(&["--data", &data, "rehearse-migration"])).await.err().unwrap().to_string();
         assert!(refused.contains("A rollback stopped in the middle") && refused.contains("polybius recover"), "{refused}");
         // (An update's rehearsal, on the copies it made, is not refused for it.)
@@ -1737,17 +1750,21 @@ mod tests {
         assert_eq!(std::fs::read(layout.database()).unwrap(), b"");
         // `polybius recover` acts only as one of the two programs, as the others do.
         assert!(recover(&layout, &words(&["--now"])).is_err());
+        free(&layout);
         let refused = recover(&layout, &[]).err().unwrap().to_string();
         assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
         // With `--as-is`, the data is kept as it stands, the server stopped only.
+        free(&layout);
         let lock = crate::lock_workspace(&layout).unwrap();
         assert!(recover(&layout, &words(&["--as-is"])).err().unwrap().to_string().starts_with("Stop the server first"));
         assert!(crate::rollback::journaled(&folder));
         drop(lock);
+        free(&layout);
         recover(&layout, &words(&["--as-is"])).unwrap();
         assert!(!crate::rollback::journaled(&folder));
         // Nothing left to do: said, and the copies a rollback stopped as it copied left removed.
         std::fs::create_dir_all(folder.join(".rolling-back-2")).unwrap();
+        free(&layout);
         recover(&layout, &[]).unwrap();
         assert!(!folder.join(".rolling-back-2").exists());
         let _ = std::fs::remove_dir_all(&folder);

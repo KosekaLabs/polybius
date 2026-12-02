@@ -32,47 +32,71 @@ self.addEventListener("fetch", (event) => {
 	const url = new URL(request.url)
 	if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return
 	if (request.mode === "navigate") {
-		event.respondWith(page(request))
+		event.respondWith(page(request, event))
 	} else if (BUILT.test(url.pathname) || KEPT.test(url.pathname)) {
-		event.respondWith(kept(request))
+		event.respondWith(kept(request, event))
 	} else if (FRESH.test(url.pathname)) {
-		event.respondWith(fresh(request))
+		event.respondWith(fresh(request, event))
 	}
 })
 
-// A build's file, a font or an icon: the copy kept, else the network's, kept for next time.
-async function kept(request) {
-	const cache = await caches.open(CACHE)
-	const copy = await cache.match(request, {ignoreSearch: false})
+// Keeps a copy once the page is answered (the worker kept alive until it is in): a copy that cannot be kept (the
+// device's storage full, a browser that keeps nothing) is only not kept, and never fails what was asked.
+function keep(event, put) {
+	const kept = put().catch(() => {})
+	try {
+		event.waitUntil(kept)
+	} catch {}
+}
+
+// The cache, if the browser gives one (none: nothing is kept, everything comes from the network).
+async function opened() {
+	try {
+		return await caches.open(CACHE)
+	} catch {
+		return null
+	}
+}
+
+// A build's file, a font or an icon: the copy kept, else the network's, kept for next time once it is answered.
+async function kept(request, event) {
+	const cache = await opened()
+	const copy = await cache?.match(request, {ignoreSearch: false}).catch(() => undefined)
 	if (copy) return copy
 	const response = await fetch(request)
-	if (response.ok && response.type === "basic") await cache.put(request, response.clone())
+	if (cache && response.ok && response.type === "basic") {
+		const copy = response.clone()
+		keep(event, () => cache.put(request, copy))
+	}
 	return response
 }
 
 // One of the app's marks: the network's, kept for when it fails; else the copy kept.
-async function fresh(request) {
-	const cache = await caches.open(CACHE)
+async function fresh(request, event) {
+	const cache = await opened()
 	try {
 		const response = await fetch(request, {cache: "no-cache"})
-		if (response.ok && response.type === "basic") await cache.put(request, response.clone())
+		if (cache && response.ok && response.type === "basic") {
+			const copy = response.clone()
+			keep(event, () => cache.put(request, copy))
+		}
 		return response
 	} catch (problem) {
-		const copy = await cache.match(request)
+		const copy = await cache?.match(request).catch(() => undefined)
 		if (copy) return copy
 		throw problem
 	}
 }
 
 // The page: from the network (the last one kept when it fails), the build files it does not name let go.
-async function page(request) {
-	const cache = await caches.open(CACHE)
+async function page(request, event) {
+	const cache = await opened()
 	try {
 		const response = await fetch(request)
-		if (response.ok && new URL(request.url).pathname === "/") {
+		if (cache && response.ok && new URL(request.url).pathname === "/") {
 			const copy = response.clone()
-			// (After the page is answered: it waits for nothing.)
-			copy.text().then(async (html) => {
+			keep(event, async () => {
+				const html = await copy.text()
 				await cache.put("/", new Response(html, {headers: {"content-type": "text/html; charset=utf-8"}}))
 				const named = new Set(html.match(/[\w.-]+-[0-9a-f]{8,16}(_bg)?\.(js|wasm|css)/g) || [])
 				for (const key of await cache.keys()) {
@@ -83,7 +107,7 @@ async function page(request) {
 		}
 		return response
 	} catch (problem) {
-		const last = await cache.match("/")
+		const last = await cache?.match("/").catch(() => undefined)
 		if (last) return last
 		throw problem
 	}

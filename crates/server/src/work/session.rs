@@ -855,7 +855,7 @@ async fn send_once(
             Err(Undelivered::Paused) => return Ok(Sent::Paused),
             Err(Undelivered::Refused(problem)) => {
                 tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.place.0);
-                // (Someone waits: it shows at work meanwhile, and rolling over it ends with its turn.)
+                // (Someone waits: it shows at work meanwhile, and the session ends with its turn.)
                 resident::awaited(at.agent);
             }
             Err(Undelivered::Idle) => {}
@@ -1616,7 +1616,7 @@ pub(super) async fn note_for(at: Seat, text: &str) -> bool {
 /// if it is idle, as `ask` (a note, or a scheduled wake-up). Kept for its `notices` tool. Answers whether it went in.
 async fn message(at: Seat, text: &str, kind: &str, ask: Ask) -> bool {
     let Some(handle) = handle(at) else { return false };
-    // (A session rolling over or retiring takes no more work, Polybius's words included: they wait for it to close, and
+    // (A session ending or retiring takes no more work, Polybius's words included: they wait for it to close, and
     // go to a fresh one, see `resident_told`. Otherwise a wake-up every half hour kept a full session going for ever.)
     if !resident::is_live(at.agent) || resident::ending(at.agent) {
         return false;
@@ -1785,20 +1785,6 @@ pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     let mut adopted = Vec::new();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
-        // (The places' own sessions the version before kept finish first: their work comes in, their requests again.)
-        // (Each record goes only once its session is finished, so a restart midway finishes the rest, and tells the
-        // agent's session again. It is told once, however many there were, with its next input: what it is told waits
-        // in memory, so a restart before then, every record gone, does not tell it; what they held came in all the same.)
-        let legacy = kept::legacy(&own.db, agent.id).await;
-        if let Some(first) = legacy.first() {
-            keep_waiting(Seat::new(first.place, agent.id), vec![LEGACY_NOTE.to_owned()]);
-        }
-        for legacy in legacy {
-            let place = legacy.place;
-            if finish_legacy(&own, &agent, legacy).await {
-                kept::forget_legacy(&own.db, agent.id, place).await;
-            }
-        }
         // (Its record stays until the session taken back keeps itself anew: a restart midway takes it back again.)
         let Some(record) = kept::take(&own.db, agent.id).await else { continue };
         let at = Seat::new(record.home, agent.id);
@@ -1913,111 +1899,18 @@ async fn landing_in(state: &AppState, agent: Id, copy: &Copy, landing: Landing) 
 /// (see `Task::let_go`).
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
-/// What the agent's one session is told, with its next input, of the places' own sessions the version before kept
-/// through the update (see `finish_legacy`), once however many there were.
-const LEGACY_NOTE: &str = "Polybius now gives you a single session, whichever place you are asked in. Your sessions \
-    from before, one in each place, were ended at the update: what they committed came in, what they left uncommitted is on \
-    branches of their own (`unmerged`), and the requests they had not answered come to this session again.";
-
-/// A place's own session that a keeper held through the update for the version before (an agent has one session now):
-/// it is ended (its keeper and its process), its commits come onto the main branch and what it left uncommitted onto
-/// a branch of its own (or, in a channel the agent was taken out of, all of it onto a branch of its own), said in its
-/// place, and its copies go (their lanes kept for the agent's session). The requests it had not answered stay kept
-/// (`pending`), and run again in the agent's one session. Finished again (a restart after its copies went, before its
-/// record did), it finds its keeper and copies gone and does nothing, says nothing. Answers whether it is finished: a
-/// copy whose channel could not be looked up stays as it is, all its copies with it, for the next start to finish.
-async fn finish_legacy(state: &AppState, me: &User, legacy: kept::Legacy) -> bool {
-    let place = legacy.place;
-    let ended = match &legacy.socket {
-        Some(socket) => crate::keeper::end_at(socket).await,
-        None => false,
-    };
-    let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
-    let asker = match legacy.now {
-        Some(id) => user(id).await,
-        None => None,
-    };
-    let mut changes = Vec::new();
-    let mut finished = true;
-    // (A copy gone was finished before: what it held came in then.)
-    for kept in legacy.copies.iter().filter(|c| c.writable && c.own && c.path.exists()) {
-        let channel = match crate::chat::channel_by_id(&state.db, kept.channel).await {
-            Ok(Some(channel)) => channel,
-            // (Its channel deleted: nowhere for it to come in.)
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!("Channel {} could not be looked up: {}'s work there from before waits for the next start: {e}", kept.channel, me.username);
-                finished = false;
-                continue;
-            }
-        };
-        let asked_for = match kept.asked_for {
-            Some(id) => user(id).await,
-            None => None,
-        };
-        let copy = Copy {
-            repo: state.git.path_of(channel.id),
-            channel,
-            path: kept.path.clone(),
-            name: kept.name.clone(),
-            main: kept.main.clone(),
-            base: kept.base.clone(),
-            writable: true,
-            author: None,
-            asked_for,
-            askers: kept.askers.clone(),
-            in_their_name: kept.in_their_name,
-            place: Some(place),
-            own: Some(place),
-        };
-        let Some(commits) = landing_in(state, me.id, &copy, Landing::Main).await else {
-            finished = false;
-            continue;
-        };
-        for (landing, leftovers) in [(commits, false), (Landing::Branch("stopped"), true)] {
-            match bring_in_as(state, &copy, me, asker.as_ref(), landing, leftovers).await {
-                Ok(brought) => changes.extend(brought.said),
-                Err(problem) => {
-                    tracing::warn!("{}'s work in channel {} from before could not come in: {problem}", me.username, kept.channel);
-                    changes.push(super::not_in_yet(me, &copy.channel, &problem));
-                }
-            }
-        }
-        super::lanes::keep(state, me, &copy).await;
-    }
-    if finished {
-        remove_own_copies(state, place).await;
-    }
-    tracing::info!(
-        "{}'s session in channel {} from before the update is finished (its keeper {}): an agent has one session now",
-        me.username,
-        place.0,
-        if ended { "ended" } else { "was gone" }
-    );
-    if (ended || !changes.is_empty())
-        && let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, place.0).await
-    {
-        let said = crate::ended::cut_short(&me.display_name);
-        crate::ended::post(state, &channel, me, place.1, None, Ending::notice(said, &changes)).await;
-    }
-    finished
-}
-
 /// Ends the keepers of the workspace's agents' sessions that hold no live session (see `keeper::sweep`): once every
 /// workspace took its sessions back after a restart, before any other starts. Their folder of sockets is the
 /// installation's, so only those of this workspace's own agents are looked at (an agent belongs to one workspace).
 /// Answers how many it ended.
 pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
-    let mut keep = resident::keepers();
+    let keep = resident::keepers();
     let mut folders = Vec::new();
     // (Its agents, those removed too, whose keepers may linger: the workspace's copy keeps only its own parties.)
     let parties = crate::auth::all_users(&state.db).await.unwrap_or_default();
     let agents: std::collections::HashSet<Id> = parties.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
-        // (And those holding sessions drained as they rolled over, whose commands still run: see `drain`.)
-        let drains = own.layout.agent_tmp().join(crate::drain::FOLDER);
-        keep.extend(crate::drain::under_way(&drains, crate::db::now()).iter().filter_map(|d| d.keeper));
         let sockets = own.layout.request_sockets();
         if !folders.contains(&sockets) {
             folders.push(sockets);
@@ -2099,9 +1992,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
             own: kept.own.then_some(at.place),
         });
     }
-    // Its tools, opened again where its container reaches them: beside its keeper's socket. (A session started before
-    // agents worked unrestricted, with an approvals desk, gets none back: what its harness would ask is refused, until
-    // it ends and the next starts unrestricted.)
+    // Its tools, opened again where its container reaches them: beside its keeper's socket.
     let sockets = record.socket.parent().map_or_else(|| state.layout.session_sockets(at.agent), Path::to_path_buf);
     // (What ran its jobs as kept, without any channel taken from it since its record was written: then its containers,
     // which may show it still, lose it at once, and its session's is made anew once it is idle, below.)
@@ -2653,11 +2544,7 @@ impl Task {
         }
         // (Not while a job it started still runs: its container shows them, and removing them would pull its folder
         // from under it. The next session here takes them up as they are, and the last to close removes them.)
-        let drains = self.state.layout.agent_tmp().join(crate::drain::FOLDER);
-        let drained = crate::drain::under_way(&drains, crate::db::now())
-            .iter()
-            .any(|d| (d.channel, d.thread) == (self.at.place.0, self.at.place.1));
-        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place) || drained;
+        let job_runs = crate::agent_jobs::runs_from(self.at.agent, self.at.place);
         if job_runs && !self.kept {
             tracing::info!("The agent's own copies in channel {} stay: a job of its still runs there", self.at.place.0);
         }
@@ -3011,7 +2898,6 @@ impl Task {
                 memory: tools.remembers(),
                 jail: tools.jail(),
             }),
-            desk: false,
             under_way: !self.under_way_in.is_empty(),
             under_way_in: self.under_way_in.iter().copied().collect(),
             subagents: crate::subagents::snapshot(self.at.agent),
@@ -4900,34 +4786,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn what_was_kept_through_a_restart_is_finished_or_forgotten_once() {
-        let (state, root, users) = crate::agent_tools::tests::workspace("session-kept-finished").await;
+    async fn a_kept_session_whose_keeper_is_gone_is_forgotten_and_nothing_is_said() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-kept-gone").await;
         let (bo, agent) = (&users[1], &users[3]);
         let _turn = crate::resident::tests::agent_turn(agent.id).await;
-        take_waiting(Seat::new((1, None), agent.id));
-        // Two places' sessions of the version before, as a restart finds them after their keepers and copies went and
-        // before their records did: one names no keeper at all.
+        // Its one session, kept by a keeper gone since (the server's machine restarted, say).
         let gone = root.join("gone");
-        let copy = serde_json::json!({
-            "channel": 1, "path": gone.join("copy"), "name": "x", "main": "dev", "base": "a",
-            "writable": true, "asked_for": null, "askers": [bo.id], "in_their_name": true, "own": true,
-        });
-        let records = [
-            (1, serde_json::json!({ "now": bo.id, "copies": [copy] })),
-            (3, serde_json::json!({ "socket": gone.join("keeper.sock"), "now": bo.id, "copies": [] })),
-        ];
-        let conn = state.db.conn().await;
-        for (channel, record) in records {
-            conn.execute(
-                "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, ?2, 0, ?3, 0)",
-                (agent.id, channel, record.to_string()),
-            )
-            .await
-            .unwrap();
-        }
-        // And its one session, kept by a keeper gone too.
         let record = kept::tests::a_record(&gone.join("one.sock").to_string_lossy(), bo.id, bo.id);
-        drop(conn);
         kept::keep(&state.db, agent.id, &record).await;
         let posted = || async {
             let conn = state.db.conn().await;
@@ -4936,114 +4801,13 @@ pub(crate) mod tests {
         };
         let before = posted().await;
         assert!(adopt_all(&state, "an update").await.is_empty(), "nothing to take back");
-        assert!(kept::legacy(&state.db, agent.id).await.is_empty(), "both finished and gone, the one with no keeper too");
         assert!(kept::take(&state.db, agent.id).await.is_none(), "a session that could not be taken back is forgotten");
         assert!(!taken_back(12), "its requests run again as any others");
-        assert_eq!(posted().await, before, "nothing ended and nothing came in: nothing said");
-        assert_eq!(take_waiting(Seat::new((1, None), agent.id)), vec![LEGACY_NOTE.to_owned()], "told once");
-        // Again (another restart), nothing is left to finish or tell.
-        adopt_all(&state, "an update").await;
-        assert!(take_waiting(Seat::new((1, None), agent.id)).is_empty());
-        // One whose copy is still there, in a channel that cannot be looked up (its members unreadable): its work stays
-        // in its copy, and its record with it, for the next start; nothing said.
-        let there = root.join("still-there");
-        std::fs::create_dir_all(&there).unwrap();
-        let copy = serde_json::json!({
-            "channel": 3, "path": there, "name": "team", "main": "dev", "base": "a",
-            "writable": true, "asked_for": null, "askers": [bo.id], "in_their_name": true, "own": true,
-        });
-        let conn = state.db.conn().await;
-        conn.execute(
-            "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, 3, 0, ?2, 0)",
-            (agent.id, serde_json::json!({ "now": bo.id, "copies": [copy] }).to_string()),
-        )
-        .await
-        .unwrap();
-        conn.execute("ALTER TABLE members RENAME TO members_away", ()).await.unwrap();
-        drop(conn);
-        adopt_all(&state, "an update").await;
-        let conn = state.db.conn().await;
-        conn.execute("ALTER TABLE members_away RENAME TO members", ()).await.unwrap();
-        drop(conn);
-        assert_eq!(kept::legacy(&state.db, agent.id).await.len(), 1, "kept for the next start");
-        assert!(there.is_dir(), "its copy stays as it is");
-        assert_eq!(posted().await, before);
-        // Its copy gone meanwhile (what it held came in), the next start finishes it, saying nothing.
-        std::fs::remove_dir_all(&there).unwrap();
-        adopt_all(&state, "an update").await;
-        assert!(kept::legacy(&state.db, agent.id).await.is_empty());
-        assert_eq!(posted().await, before);
-        take_waiting(Seat::new((3, None), agent.id));
-        take_waiting(Seat::new((1, None), agent.id));
+        assert_eq!(posted().await, before, "nothing said");
+        // Again (another restart), nothing is left.
+        assert!(adopt_all(&state, "an update").await.is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A place's own session of the version before, its copy still holding a commit: finished, the commit comes in once;
-    /// the server stopping before its record went (between bringing it in and `forget_legacy`), finished again at the
-    /// next start, nothing more comes in and nothing more is said.
-    #[tokio::test]
-    async fn what_was_kept_through_a_restart_comes_in_once_though_the_server_stopped_midway() {
-        use super::super::tests::{channel_with, landing_workspace};
-        let (state, data) = landing_workspace("session-kept-once").await;
-        super::super::ready_folders(&state.layout).unwrap();
-        let (channel, repo, _, base) = channel_with(&state, "kept-once", &[("a.rs", "fn a() {}\n")]).await;
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let _turn = crate::resident::tests::agent_turn(claude.id).await;
-        let conn = state.db.conn().await;
-        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (channel.id, claude.id))
-            .await
-            .unwrap();
-        drop(conn);
-        let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
-        let place = (channel.id, None);
-        // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        let copy = match super::super::prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
-            Ok(copy) => copy.unwrap(),
-            Err(problem) => {
-                assert!(problem.contains("namespace") || problem.contains("bubblewrap"), "{problem}");
-                eprintln!("Skipped: the chores' container cannot run here ({problem}).");
-                return;
-            }
-        };
-        let git = async |args: &[&str]| super::super::copy_git(&state, &copy.path, None, args, &[]).await;
-        std::fs::write(copy.path.join("b.rs"), "fn b() {}\n").unwrap();
-        git(&["add", "b.rs"]).await.unwrap();
-        git(&["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", "feat: b"]).await.unwrap();
-        let record = serde_json::json!({ "now": 1, "copies": [{
-            "channel": channel.id, "path": copy.path, "name": copy.name, "main": "dev", "base": base,
-            "writable": true, "asked_for": null, "askers": [1], "in_their_name": true, "own": true,
-        }] });
-        let conn = state.db.conn().await;
-        conn.execute(
-            "INSERT INTO agent_kept_sessions (agent_id, channel_id, thread_root, record, updated_at) VALUES (?1, ?2, 0, ?3, 0)",
-            (claude.id, channel.id, record.to_string()),
-        )
-        .await
-        .unwrap();
-        drop(conn);
-        let dev = async || state.git.refs(&repo).await.unwrap().get("refs/heads/dev").map(|(_, c)| c.clone()).unwrap();
-        let posted = async || {
-            let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [channel.id]).await.unwrap();
-            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
-        };
-        // Finished: its commit comes onto dev, said once; then the server stops before its record goes.
-        let legacy = kept::legacy(&state.db, claude.id).await.into_iter().next().unwrap();
-        assert!(finish_legacy(&state, &claude, legacy).await);
-        let landed = dev().await;
-        assert_ne!(landed, base, "its commit came in");
-        let said = posted().await;
-        assert!(!copy.path.exists(), "its copy went");
-        // The next start finds its record: nothing more comes in, nothing more is said, and its record goes.
-        let legacy = kept::legacy(&state.db, claude.id).await.into_iter().next().unwrap();
-        assert!(finish_legacy(&state, &claude, legacy).await);
-        kept::forget_legacy(&state.db, claude.id, place).await;
-        assert_eq!(dev().await, landed);
-        assert_eq!(posted().await, said);
-        assert!(kept::legacy(&state.db, claude.id).await.is_empty());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
