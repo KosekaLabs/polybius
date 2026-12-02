@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use gloo_net::http::{Request, RequestBuilder, Response};
+use gloo_net::http::{Method, Request, RequestBuilder, Response};
 use polybius_protocol::Problem;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -16,6 +16,9 @@ pub struct ApiError {
     pub message: String,
     /// The sign-in the call was made under (`sign_ins`), which a 401 speaks of.
     sign_in: u64,
+    /// Whether the call asked for a change (anything but a reading): something the person did, which a late 401
+    /// leaves undone (`late_action`). The readings are the page's own, made again as its views open.
+    change: bool,
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -23,7 +26,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 impl ApiError {
     /// A problem met by a call made now, under the current sign-in.
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Self { status, message: message.into(), sign_in: sign_ins() }
+        Self { status, message: message.into(), sign_in: sign_ins(), change: true }
     }
 
     /// Whether no answer came (the connection lost, or too slow): what was sent may have arrived.
@@ -37,12 +40,18 @@ impl ApiError {
         self.status == 401 && self.sign_in == sign_ins()
     }
 
+    /// Whether a change the person asked for was refused for a session that ended before they signed in again on this
+    /// page: it was not done, and they are to be told so. A reading refused so is the page's own, and says nothing.
+    pub fn late_action(&self) -> bool {
+        self.status == 401 && !self.ends_session() && self.change
+    }
+
     fn offline() -> Self {
         Self::new(0, tr("The server cannot be reached. Check the connection and try again."))
     }
 }
 
-async fn read<T: DeserializeOwned>(response: Response, sign_in: u64) -> ApiResult<T> {
+async fn read<T: DeserializeOwned>(response: Response, sign_in: u64, change: bool) -> ApiResult<T> {
     if response.ok() {
         // An empty answer (204) decodes as `()` through `null`.
         let text = response.text().await.map_err(|_| ApiError::offline())?;
@@ -58,7 +67,7 @@ async fn read<T: DeserializeOwned>(response: Response, sign_in: u64) -> ApiResul
         Ok(problem) => problem_said(&problem),
         Err(_) => trf("The server answered with an error ({status}).", &[("status", &response.status())]),
     };
-    let error = ApiError { status: response.status(), message, sign_in };
+    let error = ApiError { status: response.status(), message, sign_in, change };
     heard(&error);
     Err(error)
 }
@@ -224,9 +233,9 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder, body: Option<&impl S
         Some(body) => request.json(body).map_err(|_| ApiError::offline())?,
         None => request.build().map_err(|_| ApiError::offline())?,
     };
-    let sign_in = sign_ins();
+    let (sign_in, change) = (sign_ins(), request.method() != Method::GET);
     let response = request.send().await.map_err(|_| ApiError::offline())?;
-    read(response, sign_in).await
+    read(response, sign_in, change).await
 }
 
 const NO_BODY: Option<&()> = None;
@@ -240,7 +249,7 @@ pub async fn get_bytes(path: &str) -> ApiResult<Vec<u8>> {
     let sign_in = sign_ins();
     let response = Request::get(&ws_path(path)).send().await.map_err(|_| ApiError::offline())?;
     if !response.ok() {
-        return read::<()>(response, sign_in).await.map(|()| Vec::new());
+        return read::<()>(response, sign_in, false).await.map(|()| Vec::new());
     }
     response.binary().await.map_err(|_| ApiError::offline())
 }
@@ -296,7 +305,7 @@ pub async fn upload(
         .map_err(|_| ApiError::offline())?;
     let sign_in = sign_ins();
     let response = request.send().await.map_err(|_| ApiError::offline())?;
-    read(response, sign_in).await
+    read(response, sign_in, true).await
 }
 
 /// Adds a file to a conversation's project folder.
@@ -309,7 +318,7 @@ pub async fn upload_to_folder(channel_id: i64, path: &str, blob: &web_sys::Blob)
         .map_err(|_| ApiError::offline())?;
     let sign_in = sign_ins();
     let response = request.send().await.map_err(|_| ApiError::offline())?;
-    read(response, sign_in).await
+    read(response, sign_in, true).await
 }
 
 /// PUT, for notes.
@@ -332,7 +341,7 @@ pub async fn send_blob<T: DeserializeOwned>(method: &str, path: &str, blob: &web
         .map_err(|_| ApiError::offline())?;
     let sign_in = sign_ins();
     let response = request.send().await.map_err(|_| ApiError::offline())?;
-    read(response, sign_in).await
+    read(response, sign_in, true).await
 }
 
 #[cfg(test)]
@@ -366,5 +375,19 @@ mod tests {
         heard(&ApiError::new(403, "Not yours."));
         assert!(!ApiError::new(403, "Not yours.").ends_session());
         assert_eq!(told.get(), 2);
+    }
+
+    /// A late 401 is said only for a change the person asked for: a reading is the page's own, and says nothing.
+    #[test]
+    fn a_late_401_is_said_only_for_a_change() {
+        signed_in();
+        let change = ApiError::new(401, "Not signed in.");
+        let reading = ApiError { change: false, ..change.clone() };
+        // Under the sign-in now: the session ended, which is not a late refusal.
+        assert!(!change.late_action() && !reading.late_action());
+        signed_in();
+        assert!(change.late_action());
+        assert!(!reading.late_action());
+        assert!(!ApiError { status: 403, ..change }.late_action());
     }
 }
