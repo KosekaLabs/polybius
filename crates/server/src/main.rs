@@ -20,6 +20,7 @@ mod auth;
 mod backups;
 mod bash_gate;
 mod browser;
+mod broker;
 mod builds;
 mod call_relay;
 mod calls;
@@ -37,7 +38,6 @@ mod devices;
 mod due;
 mod downloads;
 mod drafts;
-mod drain;
 mod edits;
 mod ended;
 mod error;
@@ -45,8 +45,10 @@ mod faults;
 mod files;
 mod folders;
 mod gateway;
+mod handle_history;
 mod harness;
 mod inbox;
+mod install;
 mod instructions;
 #[cfg(test)]
 mod internal_words;
@@ -55,9 +57,11 @@ mod joined;
 mod keeper;
 mod kept_folder;
 mod languages;
+mod launcher;
 mod layout;
 mod limits;
 mod live;
+mod local_prompt;
 mod logbook;
 mod manual;
 mod memory;
@@ -70,9 +74,11 @@ mod notes_order;
 mod note_titles;
 mod notices;
 mod order;
+mod orphans;
 mod parties;
 mod pending;
 mod presence;
+mod processes;
 mod passkeys;
 mod profile;
 mod profiles;
@@ -80,6 +86,7 @@ mod providers;
 mod pulls;
 mod push;
 mod reads;
+mod releases;
 mod repos;
 mod resident;
 mod rollback;
@@ -98,17 +105,22 @@ mod tasks;
 mod speaking;
 mod static_files;
 mod subagents;
+mod supervisor;
 mod terminal;
 mod told;
+mod tools;
 mod transcribe;
 mod under_way;
 mod updates;
+#[cfg(test)]
+mod upgrade;
 mod usage;
 mod versioning;
 mod voice;
 mod wake;
 mod wakeups;
 mod whereabouts;
+mod withdraw;
 mod work;
 mod workspaces;
 mod writing;
@@ -367,8 +379,11 @@ fn api() -> Router<AppState> {
         .route("/pulls/{id}/reviews", post(pulls::review))
         .route("/backups", get(backups::view).put(backups::edit).post(backups::backup_now))
         .route("/archive-folder", get(archiving::view).put(archiving::edit))
+        .route("/tools", get(tools::view).put(tools::edit))
+        .route("/tools/update", post(tools::update_now))
         .route("/transcription", get(transcribe::view).put(transcribe::edit))
         .route("/transcription/corrections", put(transcribe::edit_corrections))
+        .route("/transcription/hints", put(transcribe::edit_hints))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit))
@@ -395,6 +410,7 @@ fn api() -> Router<AppState> {
         .route("/agents/{id}/running", get(running::view))
         .route("/agents/{id}/running/stop", post(running::stop))
         .route("/agents/{id}/wake-ups", get(wakeups::view).put(wakeups::edit))
+        .route("/agents/{id}/local-prompt", get(local_prompt::view).put(local_prompt::edit))
         .route("/agents/{id}/usage", get(usage::view))
         .route("/agents/{id}/limits", get(limits::view))
         .route("/agents/{id}/subagents", get(subagents::view).put(subagents::edit))
@@ -593,15 +609,43 @@ pub async fn open_in(
     Ok(state)
 }
 
+/// Whether the server runs inert (`polybius serve --inert`, see `serve`): it touches nothing beyond answering.
+static INERT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the server runs inert: no notification leaves it, no channel's code is published.
+pub fn inert() -> bool {
+    INERT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Runs the server on the workspace laid out as `layout` says: the API, the web client, the agents, the day's backups,
 /// and the command line's socket. It keeps serving when the port changes: the new port's listener comes in, and the
 /// old one stops taking connections (those open finish).
-pub async fn serve(layout: Layout) -> Result<()> {
+///
+/// Inert (`inert`: the port on the loopback it serves on), for a rehearsal on a copy of the data: it opens the
+/// workspaces and answers on the loopback alone, and does nothing else that touches the world or the live
+/// installation: no agent, no session or job taken back, no request run again, no backup, build clean, terminal,
+/// update, tools' update, call relay, command socket, Tailscale serve, transcription, notification or publication,
+/// and no rollback of a version that failed to start.
+pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     let data = layout.data();
     layout.establish().context(format!("Could not create the data folder {}.", data.display()))?;
     let _lock = lock_workspace(&layout)?;
-    // (A version just installed that already failed to start is rolled back here, before it opens the workspace.)
-    deploy::recover(&layout);
+    // (What the version before started, should this process have restarted in place, is waited for as it ends.)
+    let inherited = orphans::adopt_inherited();
+    if inherited > 0 {
+        tracing::info!("{inherited} processes started before the restart are waited for as they end");
+    }
+    if let Some(port) = inert {
+        INERT.store(true, std::sync::atomic::Ordering::Relaxed);
+        return serve_inert(layout, port).await;
+    }
+    // (No container the server starts sees its own folders, should one lie in a tree of the system they show.)
+    work::hide_from_containers(&layout);
+    // (A rollback stopped in the middle is finished or undone, and a version just installed that already failed to
+    // start is rolled back, here, before anything opens the workspace.)
+    if let Err(problem) = deploy::recover(&layout) {
+        mabe::bail!("Polybius does not start: {problem}");
+    }
     // The installation's first workspace (the one its accounts adopted), then every other it has.
     let state = open_workspace(layout.clone()).await?;
     let install = state.install();
@@ -610,8 +654,8 @@ pub async fn serve(layout: Layout) -> Result<()> {
     for workspace in install.all() {
         instructions::recover(&workspace.layout);
     }
-    // (The agents' conduct, once kept apart, is at the head of each workspace's instructions.)
-    conduct::into_instructions(&install).await.context("Could not move the agents' conduct into the workspaces' instructions.")?;
+    // (Each workspace's instructions that follow Polybius's default rules get this version's: see `conduct`.)
+    conduct::settle(&install).await.context("Could not settle the workspaces' instructions for agents.")?;
     // (Each model provider is one agent's own: those of before are given to the agents that named them, once, and those
     // of agents removed go.)
     let providers::Settled { given, removed, failed } = providers::settle(&install).await;
@@ -621,6 +665,14 @@ pub async fn serve(layout: Layout) -> Result<()> {
     if failed > 0 {
         tracing::warn!("The model providers of {failed} workspaces could not all be settled (the next start tries again)");
     }
+    // (Which handle each party held when: what this version did not write itself, before anything changes a handle.)
+    handle_history::settle(&install).await;
+    // (Each publication rule naming someone by a username, kept before rules named them by their id: whoever has it
+    // now, before anyone is renamed.)
+    mirror::settle(&install).await;
+    // (The signers' list as the history and every workspace's parties are now: what a version before wrote, or the
+    // history just brought up to date, would leave it behind.)
+    signing::write_allowed_signers(&state).await;
     // The invite printed at the last start is withdrawn, and a new one printed while there is no account (those made
     // with `polybius invite` stay).
     auth::forget_startup_invite(&state.accounts).await.context("Could not withdraw the earlier invite.")?;
@@ -636,11 +688,17 @@ pub async fn serve(layout: Layout) -> Result<()> {
     // Each workspace's own: its agent, its looks, who is here, the time spent, the drafts.
     for workspace in install.all() {
         workspaces::start(&workspace).await;
+        // (The agents' key brokers, on the ports the sessions that lived through the restart know.)
+        broker::restart_kept(&workspace).await;
     }
     // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
     // line, the address.
     backups::schedule(state.clone());
+    tools::schedule(state.clone());
     builds::start(&state);
+    // What the previews of the interface, removed since, left in the program's folder (see `deploy::tidy_previews`).
+    let layout = state.layout.clone();
+    tokio::task::spawn_blocking(move || deploy::tidy_previews(&layout));
     monitor::start(&state);
     terminal::start(&state);
     transcribe::start(&state);
@@ -652,6 +710,11 @@ pub async fn serve(layout: Layout) -> Result<()> {
     call_relay::start(&state).await;
     cli::listen(state.clone());
     address::ensure_front(&state.accounts).await;
+    // (Before the first request: the session cookie's name follows the address people open, see `auth`.)
+    match address::url_in(&state.accounts).await {
+        Ok(url) => auth::name_session_cookie(&url),
+        Err(e) => tracing::error!("The session cookie keeps its plain name: the address could not be read ({e:?})."),
+    }
 
     let app = workspaces::app(install.clone())
         .fallback_service(static_files::site(web.clone()))
@@ -744,6 +807,25 @@ pub async fn serve(layout: Layout) -> Result<()> {
     Ok(())
 }
 
+/// The server inert (see `serve`): the workspaces opened, the API and the web client on the loopback's `port`, nothing
+/// else, until it is stopped.
+async fn serve_inert(layout: Layout, port: u16) -> Result<()> {
+    let state = open_workspace(layout).await?;
+    let install = state.install();
+    workspaces::open_others(&install, &state.layout).await;
+    let web = state.layout.web();
+    let app = workspaces::app(install.clone())
+        .fallback_service(static_files::site(web.clone()))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), same_origin))
+        .layer(axum::middleware::from_fn(page_policy))
+        .layer(TraceLayer::new_for_http());
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await.context(format!("Could not listen on {addr}."))?;
+    tracing::info!("Polybius inert on {addr}: data in {}, nothing run but the answers", state.layout.data().display());
+    axum::serve(listener, app).with_graceful_shutdown(stop_signal()).await.context("The server stopped.")?;
+    Ok(())
+}
+
 /// Waits until the server is told to stop: from a terminal (Ctrl-C) or by the system (systemd sends SIGTERM).
 async fn stop_signal() {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -764,6 +846,9 @@ async fn stop_signal() {
 // Mabe's entry point is synchronous, so the async runtime is built here rather than with `#[tokio::main]`.
 #[mabe::main]
 fn main() -> Result<()> {
+    // The command line's launcher, root's copy for everyone on the server: it hands everything to the installed
+    // program, as the service's user (see `launcher`).
+    launcher::launch_if_launcher();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The MCP server Claude Code runs in the agent's container (its workspace tools), its hooks, and Polybius's own
     // harness: nothing else of the server runs there.
@@ -779,12 +864,12 @@ fn main() -> Result<()> {
         Some("session-context") => return context::session_context(args.get(1)),
         // What keeps a resident session apart from the server, through its restarts (see `keeper`).
         Some("session-keeper") => return keeper::main(args.get(1)),
-        // What runs a resident session's harness in its container (see `drain`).
-        Some("session-run") => return drain::main(args.get(1..).unwrap_or_default()),
+        // What runs a resident session's harness in its container (see `supervisor`).
+        Some("session-run") => return supervisor::main(args.get(1..).unwrap_or_default()),
         // Polybius's own harness, in the agent's container (see `harness::native`).
         Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),
         // The speech-to-text model in a process of its own, one voice message at a time (see `transcribe`).
-        Some("redux-worker") => return transcribe::worker(args.get(1..).unwrap_or_default()),
+        Some(transcribe::WORKER) => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}
     }
     // The program's environment file, for what the environment does not set (a command typed in a terminal).

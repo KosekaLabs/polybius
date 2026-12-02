@@ -45,7 +45,7 @@ use crate::{
 
 /// The log format every list of commits is read in: id, author, time (seconds), first line; fields and records apart
 /// by characters a commit's first line never holds.
-pub(crate) const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%ae%x1f%ce%x1f%s%x1e";
+pub(crate) const LOG_FORMAT: &str = "--format=%H%x1f%an%x1f%at%x1f%cn%x1f%ae%x1f%ce%x1f%ct%x1f%s%x1e";
 /// How long a browsing command may run.
 const COMMAND_TIME: Duration = Duration::from_secs(30);
 /// The largest file shown or downloaded from the browser.
@@ -108,10 +108,16 @@ pub struct Identity {
     pub address: String,
 }
 
+/// The server's host, as the addresses Polybius gives commits name it (`ada@host.example`): the host people open it
+/// at, else `polybius`.
+pub fn host_of(public_origin: &str) -> &str {
+    let host = public_origin.split_once("://").map_or(public_origin, |(_, rest)| rest);
+    host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius")
+}
+
 impl Identity {
     pub fn of(user: &User, public_origin: &str) -> Self {
-        let host = public_origin.split_once("://").map_or(public_origin, |(_, rest)| rest);
-        let host = host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius");
+        let host = host_of(public_origin);
         // Git refuses a name with no letter or digit in it (or with control characters): the username stands in.
         let name: String = user.display_name.chars().filter(|c| !c.is_control() && !"<>".contains(*c)).collect();
         let name = if name.chars().any(char::is_alphanumeric) { name.trim().to_owned() } else { user.username.clone() };
@@ -690,6 +696,8 @@ pub struct Listed {
     pub commit: CommitSummary,
     pub author_address: String,
     pub committer_address: String,
+    /// When it was committed, in milliseconds (its author's time is the commit's).
+    pub committed: i64,
 }
 
 /// Commits printed with `LOG_FORMAT`. A commit's committer is named only when not its author (another name or
@@ -703,15 +711,16 @@ pub(crate) fn parse_commits(text: &str) -> Vec<Listed> {
                 return None;
             }
             let author = fields.next()?.to_owned();
-            let time = fields.next()?.trim().parse::<i64>().ok()? * 1000;
+            let time = fields.next()?.trim().parse::<i64>().ok()?.checked_mul(1000)?;
             let committer = fields.next()?.to_owned();
             let author_address = fields.next()?.trim().to_owned();
             let committer_address = fields.next()?.trim().to_owned();
+            let committed = fields.next()?.trim().parse::<i64>().ok()?.checked_mul(1000)?;
             let another = committer != author || !committer_address.eq_ignore_ascii_case(&author_address);
             let committer = (!committer.is_empty() && another).then_some(committer);
             let summary = fields.next().unwrap_or_default().trim_end().chars().take(300).collect();
             let commit = CommitSummary { id, summary, author, time, committer, author_id: None, committer_id: None };
-            Some(Listed { commit, author_address, committer_address })
+            Some(Listed { commit, author_address, committer_address, committed })
         })
         .collect()
 }
@@ -1589,11 +1598,11 @@ pub async fn commit(
     let commit = state.git.resolve(&repo, &rev).await?;
     let meta = state
         .git
-        .run(&repo, &["show", "-s", "--format=%H%x00%P%x00%an%x00%at%x00%cn%x00%ae%x00%ce%x00%B", &commit], None, 1 << 20)
+        .run(&repo, &["show", "-s", "--format=%H%x00%P%x00%an%x00%at%x00%cn%x00%ae%x00%ce%x00%ct%x00%B", &commit], None, 1 << 20)
         .await?
         .text();
-    let fields: Vec<&str> = meta.splitn(8, '\0').collect();
-    let [_, parents, author, time, committer, author_address, committer_address, message] = fields[..] else {
+    let fields: Vec<&str> = meta.splitn(9, '\0').collect();
+    let [_, parents, author, time, committer, author_address, committer_address, committed, message] = fields[..] else {
         return Err(ApiError::Internal);
     };
     let parents: Vec<String> = parents.split_whitespace().map(str::to_owned).collect();
@@ -1602,18 +1611,22 @@ pub async fn commit(
     let (files, truncated) = state.git.changes(&repo, parents.first().map(String::as_str), &commit).await?;
     // Who wrote and committed it, told as for a list of commits.
     let another = committer != author || !committer_address.eq_ignore_ascii_case(author_address);
+    // (A time git did not give, which it always does: as at the epoch for the author, the author's for the committer.)
+    let ms = |seconds: &str| seconds.trim().parse::<i64>().ok().and_then(|at| at.checked_mul(1000));
+    let time = ms(time).unwrap_or(0);
     let listed = Listed {
         commit: CommitSummary {
             id: commit.clone(),
             summary: String::new(),
             author: author.to_owned(),
-            time: time.trim().parse::<i64>().unwrap_or(0) * 1000,
+            time,
             committer: (!committer.is_empty() && another).then(|| committer.to_owned()),
             author_id: None,
             committer_id: None,
         },
         author_address: author_address.to_owned(),
         committer_address: committer_address.to_owned(),
+        committed: ms(committed).unwrap_or(time),
     };
     let named = crate::contributions::Authors::load(&state).await.name_one(listed);
     Ok(Json(CommitDetail {
@@ -1829,14 +1842,15 @@ mod tests {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         let c = "c".repeat(40);
         let text = format!(
-            "{a}\x1fAda Lovelace\x1f1700000000\x1fAda Lovelace\x1fada@host\x1fada@host\x1fFirst: the engine\x1e\n\
-             {b}\x1fAda Lovelace\x1f1700000060\x1fClaude\x1fada@host\x1fclaude@host\x1fSecond: the notes\x1e\n\
-             {c}\x1fAda Lovelace\x1f1700000120\x1fAda Lovelace\x1fada@host\x1f1+adal@users.noreply.github.com\x1fThird\x1e"
+            "{a}\x1fAda Lovelace\x1f1700000000\x1fAda Lovelace\x1fada@host\x1fada@host\x1f1700000000\x1fFirst: the engine\x1e\n\
+             {b}\x1fAda Lovelace\x1f1700000060\x1fClaude\x1fada@host\x1fclaude@host\x1f1700000090\x1fSecond: the notes\x1e\n\
+             {c}\x1fAda Lovelace\x1f1700000120\x1fAda Lovelace\x1fada@host\x1f1+adal@users.noreply.github.com\x1f1700000120\x1fThird\x1e"
         );
         let listed = parse_commits(&text);
         assert_eq!(listed.len(), 3);
         assert_eq!(listed[1].author_address, "ada@host");
         assert_eq!(listed[1].committer_address, "claude@host");
+        assert_eq!(listed[1].committed, 1_700_000_090_000);
         let commits: Vec<CommitSummary> = listed.into_iter().map(|l| l.commit).collect();
         assert_eq!(commits[0].author, "Ada Lovelace");
         assert_eq!(commits[0].time, 1_700_000_000_000);

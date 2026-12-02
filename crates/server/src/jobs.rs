@@ -48,7 +48,7 @@ impl Seat {
 
 /// What one request to an agent is about: where it was asked, by whom (whose rights its work has), and its message
 /// (none for Polybius's own words: a scheduled wake-up, a job's end). An agent's one session works on many requests,
-/// each with its own context; its tools, its desk and its commits follow the context of the request concerned.
+/// each with its own context; its tools and its commits follow the context of the request concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Context {
     pub place: Place,
@@ -202,6 +202,8 @@ struct Running {
     audience: Vec<Id>,
     tools: OwnTools,
     stop: watch::Sender<Option<String>>,
+    /// It was stopped as its agent was taken out of its channel (see `stop_agent_in`): it ends quietly.
+    left: bool,
 }
 
 /// Every piece of work under way, waiting ones included.
@@ -249,7 +251,7 @@ impl Job {
             waiting: false,
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
-        running().push(Running { id, job, audience, tools: OwnTools::default(), stop });
+        running().push(Running { id, job, audience, tools: OwnTools::default(), stop, left: false });
         Self { id, place, agent, state: state.clone(), stop: stopped }
     }
 
@@ -301,6 +303,12 @@ impl Job {
     /// What it was doing last.
     pub fn last_step(&self) -> String {
         running().iter().find(|r| r.id == self.id).map(|r| r.job.step.clone()).unwrap_or_default()
+    }
+
+    /// Whether it was stopped as its agent was taken out of its channel (see `stop_agent_in`): it ends quietly, nothing
+    /// said in the channel, and its agent's session and its work elsewhere go on.
+    pub fn left(&self) -> bool {
+        running().iter().any(|r| r.id == self.id && r.left)
     }
 
     /// Waits until someone stops it; answers who.
@@ -478,6 +486,21 @@ pub fn under_way_in(channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
+/// Stops the agent `agent`'s pieces of work under way in a channel's places, as `who` took it out of the channel: each
+/// ends quietly (see `Job::left`), and its session and its work elsewhere go on. What it did there comes in as its
+/// session lets go of its copy (see `work::agent_left_channel`).
+pub fn stop_agent_in(agent: Id, channel_id: Id, who: &str) {
+    for entry in running().iter_mut().filter(|r| r.job.channel_id == channel_id && r.job.user_id == agent) {
+        entry.left = true;
+        stop_as(entry, who);
+    }
+}
+
+/// Whether the agent `agent` has a piece of work under way in one of a channel's places.
+pub fn agent_under_way_in(agent: Id, channel_id: Id) -> bool {
+    running().iter().any(|r| r.job.channel_id == channel_id && r.job.user_id == agent)
+}
+
 /// A step, on one line and no longer than `STEP_LENGTH`.
 fn shortened(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
@@ -649,13 +672,14 @@ mod tests {
         other.id = NEXT.fetch_add(1, Ordering::Relaxed);
         other.channel_id = crate::accounts::ID_SPAN + 5;
         let other_id = other.id;
-        running().push(Running { id, job, audience: vec![asker, admin], tools: OwnTools::default(), stop: sender });
+        running().push(Running { id, job, audience: vec![asker, admin], tools: OwnTools::default(), stop: sender, left: false });
         running().push(Running {
             id: other_id,
             job: other,
             audience: vec![asker, admin],
             tools: OwnTools::default(),
             stop: elsewhere,
+            left: false,
         });
         let (state, data, _) = crate::deploy::tests::people("jobs-stop").await;
         let form = || Json(StopAgent { channel_id, thread_root: None, id: None });
@@ -691,7 +715,7 @@ mod tests {
                 step: String::new(),
                 waiting,
             };
-            (Running { id: job.id, job, audience: vec![41], tools: OwnTools::default(), stop }, stopped)
+            (Running { id: job.id, job, audience: vec![41], tools: OwnTools::default(), stop, left: false }, stopped)
         };
         // Agent 40 at work in two places (one with a second piece waiting its turn there), agent 50 in one.
         let (a, a_stopped) = piece(40, 7, None, false);

@@ -56,19 +56,7 @@ async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
         place: String::new(),
         since,
     });
-    // (And those that went on through a rollover before sessions stopped rolling over, drained: see `drain`.)
-    let agent_state = crate::agents::state_for(state, agent).await;
-    let drains = agent_state.layout.agent_tmp().join(crate::drain::FOLDER);
-    let drained = crate::drain::still_running(&drains, crate::db::now()).into_iter().map(|(noted, id, what)| Running {
-        kind: RunningKind::Command,
-        what: if what.is_empty() { id.clone() } else { what },
-        id,
-        channel_id: noted.channel,
-        thread: noted.thread,
-        place: String::new(),
-        since: noted.since,
-    });
-    let mut all: Vec<Running> = commands.chain(drained).chain(jobs).collect();
+    let mut all: Vec<Running> = commands.chain(jobs).collect();
     all.sort_by_key(|r| r.since);
     for running in &mut all {
         if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, running.channel_id).await {
@@ -111,18 +99,8 @@ pub async fn stop(
                 .into_iter()
                 .map(|(task, _)| task)
                 .find(|task| task.id == form.id && task.kind != "local_agent");
-            // (Or one that went on through a rollover, drained: its session is the one before, its task id its own.)
-            let drains = crate::agents::state_for(&state, agent.id).await.layout.agent_tmp().join(crate::drain::FOLDER);
-            let drained = || {
-                crate::drain::still_running(&drains, crate::db::now())
-                    .into_iter()
-                    .find(|(noted, id, _)| *id == form.id && (noted.channel, noted.thread) == place)
-                    .map(|(_, id, description)| crate::harness::BackgroundTask { id, kind: "local_bash".into(), description })
-            };
-            let (task, session) = match live {
-                Some(task) => (task, crate::jobs::session(&state.db, place, agent.id).await.map(|s| s.id)),
-                None => (drained().ok_or_else(|| ApiError::NotFound("It no longer runs.".into()))?, None),
-            };
+            let task = live.ok_or_else(|| ApiError::NotFound("It no longer runs.".into()))?;
+            let session = crate::jobs::session(&state.db, place, agent.id).await.map(|s| s.id);
             let processes = processes_of(FsPath::new("/proc"), session.as_deref(), &task.id);
             if processes.is_empty() {
                 return Err(ApiError::NotFound("Its processes could not be found: it may have just ended.".into()));
@@ -156,7 +134,8 @@ fn processes_of(proc: &FsPath, session: Option<&str>, task: &str) -> Vec<i32> {
     let Ok(entries) = std::fs::read_dir(proc) else { return Vec::new() };
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-        if let Some(parent) = std::fs::read_to_string(entry.path().join("stat")).ok().as_deref().and_then(parent_in) {
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok();
+        if let Some(parent) = stat.as_deref().and_then(crate::processes::parent_in) {
             parents.insert(pid, parent);
         }
         let writes = std::fs::read_link(entry.path().join("fd/1")).is_ok_and(|out| out.to_string_lossy().ends_with(&ending));
@@ -180,12 +159,6 @@ fn processes_of(proc: &FsPath, session: Option<&str>, task: &str) -> Vec<i32> {
     let mut found: Vec<i32> = found.into_iter().collect();
     found.sort_unstable();
     found
-}
-
-/// A process's parent, from its `stat` (`pid (name) state ppid …`; the name may hold spaces and brackets).
-fn parent_in(stat: &str) -> Option<i32> {
-    let after = &stat[stat.rfind(')')? + 1..];
-    after.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Asks `processes` to end, then kills those still there after `GRACE`.
@@ -229,7 +202,6 @@ mod tests {
         assert_eq!(processes_of(&root, Some("s-1"), "../bx1"), Vec::<i32>::new());
         assert_eq!(processes_of(&root, Some("s-1"), "none"), Vec::<i32>::new());
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(parent_in("7 (a) b) c) S 3 7"), Some(3));
     }
 
     #[tokio::test]

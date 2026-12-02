@@ -19,9 +19,31 @@ Usage: polybius [--data DIR] [COMMAND]
 
 Commands:
   serve                        Runs the server (what `polybius` alone does).
+  serve --inert [PORT]         Runs it for a rehearsal on a copy of the data: on the loopback's PORT (3600) alone,
+                               answering and nothing else (no agent, backup, update, notification, publication...).
   link                         Puts the command line where every PATH finds it, sudo's too: /usr/local/bin/polybius,
                                a link to the installed binary that follows its updates (as root, once:
                                `sudo ~/.polybius/bin/polybius link`).
+  tools                        Lists the tools that come with Polybius (Node, Wrangler, uv and Python, Rust and trunk,
+                               Playwright, Claude Code; ffmpeg and Tailscale from the system), with the versions
+                               installed and the one in use.
+  tools install NAME...|--all  Installs a tool's latest version (or NAME@VERSION) from its official source, checked
+                               before anything of it is used, as Polybius's own user (never root), and makes it the
+                               one in use.
+  tools update [NAME...]       Installs the latest version of each tool installed (or those named) beside the one in
+                               use, and makes it the one in use.
+  tools check                  Runs each tool in use for its version, and says which fail.
+  tools libraries              Lists the system's packages Playwright's browsers need that the system lacks (which
+                               `sudo polybius install --tools` installs).
+  install [--prefix DIR] [--no-system] [--dry-run] [--check] [--user NAME] [--tools]
+          [--source URL|DIR | --binary FILE [--web DIR]]
+                               Installs Polybius on the server, as root (`sudo polybius install`): its user, its six
+                               folders (/opt/polybius, /etc/polybius, /var/lib/polybius, /var/cache/polybius,
+                               /var/log/polybius, /run/polybius), its service, the system's packages, the tools and
+                               the program (built from a source, given, or this binary). Run again, it repairs or
+                               upgrades the system's part. --prefix: under a root of its own; --no-system: no user,
+                               packages or service, as yourself; --dry-run: says each step; --check: says whether
+                               all is as it should be; --tools: only the tools' system part.
   invite                       Prints a link that makes one account (valid a week), or brings someone who has one
                                into the workspace.
   admin                        Lists the admins: those with access to the server from the web app (its terminal,
@@ -59,6 +81,10 @@ Commands:
   restore NAME|PATH            Puts a backup back in place of the workspace (the server stopped). What was there is
                                set aside in the workspace's folder first. A backup of the records alone (an update's
                                where backups go nowhere, or what a rollback set aside) puts back only those.
+  recover [--as-is]            Finishes or undoes a rollback stopped in the middle, as the server's start would (the
+                               server stopped); --as-is leaves one no start can end as it stands, its journal
+                               removed and what it set aside put back where nothing stands, or drops the journal of
+                               one taken to its end that a version from before journals ran on.
   transcription                Says whether voice messages are transcribed (Parakeet Redux, on the processor), where
                                that stands, and the busy file.
   transcription on|off         Turns transcription on (the model downloaded if need be, and loaded) or off (it is let
@@ -125,14 +151,20 @@ Commands:
                                the settings do it too, Agents).
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
                                last update went.
-  update apply                 Builds the update on the server, then installs it and restarts into it (the server
-                               running).
-  update source URL|default    Sets the git source Polybius updates from: an address (https, ssh) or a folder on
-                               the server (default: the project's own repository).
-  update follow NAME|default   Sets what is followed there: a version branch (v1), dev, or a tag (v1-alameda.0).
-  update auto on|off           Whether Polybius installs an update by itself once a check finds it (off by default);
-                               its restart waits for the calls under way to end, and for the agents.
-  update every MINUTES|default How often Polybius checks its source (default: every 360 minutes; 5 at least).
+  update apply                 Gets the update (a signed release, or in developer mode a build on the server), then
+                               installs it and restarts into it (the server running). Polybius never installs an
+                               update by itself: it only says what is new.
+  update source releases [--follow NAME] [--repository URL|default]
+                               Polybius updates from its releases (the default): the newest release of the version
+                               followed (v1; or one tag, v1-alameda.0, held), signed, downloaded for this machine,
+                               nothing built. URL: another repository's releases on GitHub (default: the project's
+                               own).
+  update source local PATH|URL [BRANCH]
+                               Developer mode: Polybius builds BRANCH (or a tag; else the version it runs) of a git
+                               repository, a folder on the server or an address (https, ssh), on the server: each
+                               new commit of it is an update.
+  update follow NAME|default   Sets what is followed: a version (v1) or a tag (v1-alameda.0), and in developer mode
+                               dev or another branch.
   update allow USERNAME        Lets a member, or an agent, update Polybius and roll it back (an admin always may;
                                the agent updates only for someone who may too).
   update deny USERNAME         Takes that back.
@@ -196,6 +228,19 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             println!("{}", crate::deploy::version());
             return Ok(());
         }
+        Some("install") => {
+            if let Err(e) = crate::install::run(&words[1..]) {
+                bail!("{e}");
+            }
+            return Ok(());
+        }
+        Some("install-build") => {
+            let [source] = &words[1..] else { bail!("`polybius install-build` takes the source.") };
+            if let Err(e) = crate::install::build_first(source).await {
+                bail!("{e}");
+            }
+            return Ok(());
+        }
         Some("self-test") => {
             return match crate::selftest::run(|line| println!("{line}")).await {
                 Ok(()) => {
@@ -209,10 +254,34 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     }
     let layout = Layout::from_folder(data);
     match words.first().map(String::as_str) {
-        None | Some("serve") => crate::serve(layout).await,
+        None | Some("serve") => {
+            let inert = match &words[words.len().min(1)..] {
+                [] => None,
+                [flag] if flag == "--inert" => Some(3600),
+                [flag, port] if flag == "--inert" => {
+                    Some(port.parse::<u16>().ok().filter(|p| *p > 0).context("--inert takes a port on the loopback.")?)
+                }
+                _ => bail!("`polybius serve` takes --inert [PORT] at most."),
+            };
+            crate::serve(layout, inert).await
+        }
         Some("restore") => restore(&layout, &words[1..]).await,
-        Some("rehearse-migration") => crate::migration_rehearsal::run(layout.data(), &words[1..]).await,
+        Some("recover") => recover(&layout, &words[1..]),
+        Some("rehearse-migration") => {
+            // (A copy of data a rollback left half put back says nothing of the data: the next start makes it whole.
+            // An update's own copies are its to judge: the version in place made them, and one from before journals,
+            // brought back by a rollback, leaves its journal there for good, which the next version's start drops.)
+            if words.get(1).is_none_or(|w| w != "--copies") && crate::rollback::journaled(layout.data()) {
+                bail!(
+                    "A rollback stopped in the middle is in {}: the next start finishes or undoes it (or `polybius \
+                     recover`, the server stopped). Rehearse the migration once it has.",
+                    layout.data().display()
+                );
+            }
+            crate::migration_rehearsal::run(layout.data(), &words[1..]).await
+        }
         Some("link") => link(&words[1..]),
+        Some("tools") => tools(&layout, &words[1..]).await,
         Some("agent") if words.get(1).is_some_and(|w| w == "sign-in") => agent_sign_in(&layout, &words[2..]).await,
         Some(_) => {
             // (Which workspace, said apart from the command's own words while they are read here, then passed on.)
@@ -253,10 +322,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 *path = std::path::absolute(&*path).context(format!("Could not find {path}."))?.to_string_lossy().into_owned();
             }
             // A source given as a folder here (not an address) is the command line's too.
-            if let [command, verb, source] = words.as_mut_slice()
+            if let [command, verb, kind, source, ..] = words.as_mut_slice()
                 && command == "update"
                 && verb == "source"
-                && source != "default"
+                && kind == "local"
                 && !source.contains(':')
                 && !source.starts_with('/')
             {
@@ -267,9 +336,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 words.push(format!("--workspace={slug}"));
             }
             // Making an admin, or unmaking one, takes root on the server (`sudo`): the server is asked as root, then
-            // the command line goes on as the data folder's owner, so nothing it writes belongs to root.
+            // the command line goes on as the data folder's owner, so nothing it writes belongs to root. Through the
+            // launcher (see `launcher`), root asked and handed its proof: the socket it connected as root, or the
+            // root-only proof file it opened, the server being stopped.
             // SAFETY: geteuid has no preconditions and cannot fail.
-            let root = unsafe { libc::geteuid() } == 0;
+            let euid_root = unsafe { libc::geteuid() } == 0;
+            let proof = crate::launcher::handed(&layout.command_socket(), &layout.config().join(crate::launcher::PROOF));
+            let root = euid_root || proof.is_some();
             if !root
                 && words.first().is_some_and(|w| w == "admin")
                 && let Some(verb) = words.get(1).filter(|v| *v == "grant" || *v == "revoke")
@@ -283,8 +356,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                 );
             }
             let asked = if root {
-                let stream = tokio::net::UnixStream::connect(layout.command_socket()).await.ok();
-                become_owner(&layout)?;
+                let stream = match proof {
+                    Some(crate::launcher::Proof::Socket(stream)) => {
+                        stream.set_nonblocking(true).context("Could not use the server's socket.")?;
+                        tokio::net::UnixStream::from_std(stream).ok()
+                    }
+                    Some(crate::launcher::Proof::File) => None,
+                    None => tokio::net::UnixStream::connect(layout.command_socket()).await.ok(),
+                };
+                if euid_root {
+                    become_owner(&layout)?;
+                }
                 match stream {
                     Some(stream) => Some(ask_on(stream, &words).await?),
                     None => None,
@@ -360,14 +442,18 @@ async fn run_directly(layout: &Layout, words: &[String], root: bool) -> Result<A
         bail!("There is no workspace in {} (start the server once to make it, or give --data).", layout.root().display());
     }
     let _lock = crate::lock_workspace(layout)?;
+    // (As the server does as it starts: a rollback stopped in the middle is finished or undone first, or nothing opens.)
+    match crate::deploy::recover_data(layout, crate::rollback::By::Command) {
+        Ok(Some(said)) => eprintln!("{said}"),
+        Ok(None) => {}
+        Err(problem) => bail!("{problem} {WAY_OUT}"),
+    }
     let state = crate::open_workspace(layout.clone()).await?;
     // (Every workspace of the installation, so `--workspace` finds its own.)
     crate::workspaces::open_others(&state.install(), &state.layout).await;
-    // (As the server does as it starts: the agents' conduct, once kept apart, is at the head of each workspace's
-    // instructions.)
-    crate::conduct::into_instructions(&state.install())
-        .await
-        .context("Could not move the agents' conduct into the workspaces' instructions.")?;
+    // (As the server does as it starts: each workspace's instructions that follow Polybius's default rules get this
+    // version's, see `conduct`.)
+    crate::conduct::settle(&state.install()).await.context("Could not settle the workspaces' instructions for agents.")?;
     Ok(match execute_as(&state, words, false, root).await {
         Ok(text) => Answer { ok: true, text },
         Err(text) => Answer { ok: false, text },
@@ -567,6 +653,10 @@ fn workspace_for(state: &AppState, words: &[String]) -> std::result::Result<(App
         None => Ok((state.install().first().unwrap_or_else(|| state.clone()), kept)),
     }
 }
+
+/// How `polybius update source` is said.
+const SOURCE_USAGE: &str = "polybius update source releases [--follow NAME] [--repository URL|default], or polybius \
+                            update source local PATH|URL [BRANCH]";
 
 /// Does a command (not `serve`, `help` or `restore`), through the server (`serving`) or on the workspace directly, in
 /// the workspace it is for (see `workspace_for`).
@@ -883,18 +973,50 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             }
             let who = first_admin(state).await?;
             let commit = crate::updates::apply(state, &who, None, None).await.map_err(said)?;
-            let follows = crate::updates::follows(state).await.map_err(said)?.name();
-            Ok(format!(
-                "Updating to {}: it builds on the server, then Polybius restarts into it. `polybius update` follows it.",
-                crate::deploy::named(Some(&follows), &commit)
-            ))
+            let place = crate::updates::place(state).await.map_err(said)?;
+            let version = crate::deploy::named(Some(&place.follow.name()), &commit);
+            Ok(match place.mode {
+                polybius_protocol::UpdateMode::Releases => format!(
+                    "Updating to {version}: it downloads the release and checks its signature, then Polybius restarts \
+                     into it. `polybius update` follows it."
+                ),
+                polybius_protocol::UpdateMode::Developer => format!(
+                    "Updating to {version}: it builds on the server, then Polybius restarts into it. `polybius update` \
+                     follows it."
+                ),
+            })
         }
-        ("update", ["source", source]) => {
-            let source = if *source == "default" { "" } else { source };
-            let form = polybius_protocol::EditUpdates { source: Some(source.to_owned()), ..Default::default() };
+        ("update", ["source", "releases", options @ ..]) => {
+            let mut form = polybius_protocol::EditUpdates {
+                mode: Some(polybius_protocol::UpdateMode::Releases),
+                follows: Some(String::new()),
+                ..Default::default()
+            };
+            let mut given = options.iter();
+            while let Some(option) = given.next() {
+                let value = given.next().filter(|v| !v.starts_with("--"));
+                match (*option, value) {
+                    ("--follow", Some(name)) => form.follows = Some(if *name == "default" { "" } else { name }.to_owned()),
+                    ("--repository", Some(url)) => form.releases = Some(if *url == "default" { "" } else { url }.to_owned()),
+                    _ => return Err(SOURCE_USAGE.into()),
+                }
+            }
             crate::updates::choose(state, None, &form).await.map_err(said)?;
-            Ok(format!("Polybius updates from {}.", crate::updates::source(state).await.map_err(said)?))
+            let place = crate::updates::place(state).await.map_err(said)?;
+            Ok(format!("Polybius installs the releases of {}, following {}.", place.source, place.follow.name()))
         }
+        ("update", ["source", "local", source, branch @ ..]) if branch.len() <= 1 => {
+            let form = polybius_protocol::EditUpdates {
+                mode: Some(polybius_protocol::UpdateMode::Developer),
+                source: Some((*source).to_owned()),
+                follows: Some(branch.first().map(|b| (*b).to_owned()).unwrap_or_default()),
+                ..Default::default()
+            };
+            crate::updates::choose(state, None, &form).await.map_err(said)?;
+            let place = crate::updates::place(state).await.map_err(said)?;
+            Ok(format!("Polybius is in developer mode: it builds {} of {}.", place.follow.name(), place.source))
+        }
+        ("update", ["source", ..]) => Err(SOURCE_USAGE.into()),
         ("update", ["follow", name]) => {
             let name = if *name == "default" { "" } else { name };
             let form = polybius_protocol::EditUpdates { follows: Some(name.to_owned()), ..Default::default() };
@@ -902,25 +1024,11 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let follows = crate::updates::follows(state).await.map_err(said)?.name();
             Ok(format!("Polybius follows {follows}{}.", if name.is_empty() { ", the default" } else { "" }))
         }
-        ("update", ["auto", on @ ("on" | "off")]) => {
-            let on = *on == "on";
-            crate::updates::set_automatic(state, on).await.map_err(said)?;
-            Ok(if on {
-                "Polybius installs its updates by itself now, once a check finds one: its restart waits for the calls \
-                 under way to end, and for the agents."
-                    .into()
-            } else {
-                "Polybius no longer installs its updates by itself: `polybius update apply` does.".into()
-            })
-        }
-        ("update", ["every", minutes]) => {
-            let minutes = match *minutes {
-                "default" => None,
-                given => Some(given.parse::<u32>().map_err(|_| "How often is a number of minutes (5 at least), or default.")?),
-            };
-            crate::updates::set_every(state, minutes).await.map_err(said)?;
-            Ok(format!("Polybius checks its source every {} minutes.", crate::updates::every(state).await))
-        }
+        // (Commands of before, when updates could be installed by themselves: said so.)
+        ("update", ["auto" | "every", ..]) => Err("Polybius no longer installs updates by itself, and checks as often as \
+                                                  where it comes from calls for: there is nothing to turn on or set. \
+                                                  An update is applied with polybius update apply."
+            .into()),
         ("update", [verb @ ("allow" | "deny"), username]) => {
             let name = username.trim_start_matches('@').to_lowercase();
             let party = crate::auth::user_where(&state.db, "username = ?1", name.as_str())
@@ -950,9 +1058,9 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 ["rollback"] => vec!["rollback".into()],
                 [verb @ ("allow" | "deny"), username] => vec!["update".into(), (*verb).into(), (*username).into()],
                 ["channel" | "branch", ..] => {
-                    return Err("Polybius no longer deploys from a channel: it follows a git source. Set it with \
-                                `polybius update source URL`, and what it follows there with `polybius update follow \
-                                NAME`."
+                    return Err("Polybius no longer deploys from a channel: it installs its releases, or in developer \
+                                mode builds a git repository. Set it with `polybius update source local PATH|URL \
+                                [BRANCH]`, and what it follows there with `polybius update follow NAME`."
                         .into());
                 }
                 _ => return Err("`polybius deploy` is now `polybius update`: see `polybius help`.".into()),
@@ -964,7 +1072,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                 Err(text) => Err(format!("{said_now}\n{text}")),
             }
         }
-        ("restore", _) => Err("Stop the server first (`systemctl --user stop polybius`, say), then restore.".into()),
+        ("restore", _) => Err(format!("{STOP_FIRST}, then restore.")),
         (command, _) => Err(format!(
             "`{}` is not a command of Polybius: see `polybius help`.",
             if command.is_empty() { "?" } else { command }
@@ -1213,6 +1321,94 @@ fn link(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `polybius tools …`: the tools that come with Polybius (see `tools`), on the server's disk, by its user.
+async fn tools(layout: &Layout, words: &[String]) -> Result<()> {
+    use crate::tools::{Outcome, TOOLS};
+    let sources = crate::tools::Sources::default();
+    let named = |names: &[String]| -> Result<Vec<(&'static crate::tools::Tool, Option<String>)>> {
+        names
+            .iter()
+            .map(|name| {
+                let (name, version) = match name.split_once('@') {
+                    Some((name, version)) => (name, Some(version.to_owned())),
+                    None => (name.as_str(), None),
+                };
+                let tool = crate::tools::tool(name).context(format!("Polybius has no tool named {name}."))?;
+                Ok((tool, version))
+            })
+            .collect()
+    };
+    let installable = |tool: &crate::tools::Tool| !matches!(tool.how, crate::tools::How::System(_));
+    match words.first().map(String::as_str) {
+        None | Some("list") => {
+            for tool in &TOOLS {
+                println!("{}", crate::tools::listed(layout, tool));
+            }
+            Ok(())
+        }
+        Some(verb @ ("install" | "update")) => {
+            let chosen = match &words[1..] {
+                [] if verb == "install" => bail!("Say which tools: polybius tools install NAME... (or --all)."),
+                [all] if all == "--all" => TOOLS.iter().filter(|t| installable(t)).map(|t| (t, None)).collect(),
+                [] => TOOLS
+                    .iter()
+                    .filter(|t| installable(t) && crate::tools::current(layout, t.name).is_some())
+                    .map(|t| (t, None))
+                    .collect(),
+                names => named(names)?,
+            };
+            let mut failed = 0;
+            for (tool, version) in chosen {
+                match crate::tools::install(layout, &sources, tool, version.as_deref()).await {
+                    Ok(Outcome::Installed(v)) => println!("{} {v} is installed, and in use.", tool.title),
+                    Ok(Outcome::Already(v)) => println!("{} {v} was installed already, and is in use.", tool.title),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("{e}");
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} tools could not be installed.");
+            }
+            Ok(())
+        }
+        Some("libraries") => {
+            match crate::tools::libraries_missing(layout).await {
+                Ok(missing) => {
+                    println!("{}", missing.join(" "));
+                    Ok(())
+                }
+                Err(e) => bail!("{e}"),
+            }
+        }
+        Some("check") => {
+            let mut failed = 0;
+            for tool in &TOOLS {
+                let current = crate::tools::current(layout, tool.name);
+                let system = !installable(tool);
+                if current.is_none() && !system {
+                    continue;
+                }
+                let (version, at) = current.map_or((String::new(), None), |(v, at)| (v, Some(at)));
+                match crate::tools::smoke(tool, &version, at.as_deref()).await {
+                    Ok(said) => println!("{}: {said}", tool.title),
+                    Err(e) if system => println!("{}: not on the system ({e})", tool.title),
+                    Err(e) => {
+                        failed += 1;
+                        println!("{}: FAILED: {e}", tool.title);
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} tools failed their check.");
+            }
+            Ok(())
+        }
+        Some(other) => bail!("`polybius tools {other}` is not a command: list, install, update or check."),
+    }
+}
+
 /// Makes `at` a link to `binary` (replacing a link, never anything else), in one step.
 fn linked_at(binary: &Path, at: &Path) -> Result<()> {
     if let Ok(found) = std::fs::symlink_metadata(at)
@@ -1229,6 +1425,47 @@ fn linked_at(binary: &Path, at: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What to do when a rollback stopped in the middle cannot be finished nor undone by a command (see `recover`).
+const WAY_OUT: &str = "To end it: start the server, which finishes or undoes it as the version in place needs; or, if \
+                       neither version it names can, put back by hand what its journal says, or keep the data as it \
+                       stands with `polybius recover --as-is`.";
+
+/// What a command that needs the server stopped says first, for either way it runs.
+const STOP_FIRST: &str =
+    "Stop the server first (`sudo systemctl stop polybius`, or `systemctl --user stop polybius` where it runs as a user service)";
+
+/// Finishes or undoes a rollback stopped in the middle (`polybius recover`), as the server's start would, the server
+/// stopped; or, `--as-is`, leaves one neither program it names can end as it stands (see `rollback::keep_as_is`). With
+/// none, removes the copies of a backup a rollback stopped as it copied left beside the data.
+fn recover(layout: &Layout, words: &[String]) -> Result<()> {
+    let as_is = match words {
+        [] => false,
+        [flag] if flag == "--as-is" => true,
+        _ => bail!("`polybius recover`, or `polybius recover --as-is`."),
+    };
+    let journaled = crate::rollback::journaled(layout.data());
+    let Ok(_lock) = crate::lock_workspace(layout) else {
+        if !journaled {
+            println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display());
+            return Ok(());
+        }
+        bail!("{STOP_FIRST}: its start finishes or undoes it too.")
+    };
+    if as_is && journaled {
+        match crate::deploy::keep_as_is(layout) {
+            Ok(said) => println!("{said}"),
+            Err(problem) => bail!("{problem}"),
+        }
+        return Ok(());
+    }
+    match crate::deploy::recover_data(layout, crate::rollback::By::Command) {
+        Ok(Some(said)) => println!("{said}"),
+        Ok(None) => println!("No rollback stopped in the middle is in {}: nothing to do.", layout.data().display()),
+        Err(problem) => bail!("{problem} {WAY_OUT}"),
+    }
+    Ok(())
+}
+
 /// Puts a backup back (`polybius restore NAME|PATH`): by its name in the backups' folder, or its path. The server must
 /// be stopped: the workspace's lock says so.
 async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
@@ -1237,8 +1474,16 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let Ok(_lock) = crate::lock_workspace(layout) else {
-        bail!("Stop the server first (`systemctl --user stop polybius`, say), then restore.")
+        bail!("{STOP_FIRST}, then restore.")
     };
+    // (A rollback stopped in the middle is finished or undone first, as the next start would: else that start would
+    // take what is restored for what the rollback put in place. The backup it set aside stays: it may be the one
+    // restored.)
+    match crate::deploy::recover_data(layout, crate::rollback::By::Restore) {
+        Ok(Some(said)) => println!("{said}"),
+        Ok(None) => {}
+        Err(problem) => bail!("{problem} Nothing was restored. {WAY_OUT}"),
+    }
     let backup = if given.contains('/') {
         PathBuf::from(given)
     } else {
@@ -1260,6 +1505,17 @@ async fn restore(layout: &Layout, words: &[String]) -> Result<()> {
     };
     let aside = backups::restore(layout, &backup).await.context(format!("Could not restore {}", backup.display()))?;
     println!("Restored {}. What was there is in {}.", backup.display(), aside.display());
+    let env = backups::restored_env(layout);
+    if env.is_file() {
+        let user = crate::layout::program::installation().and_then(|i| i.user).unwrap_or_else(|| "polybius".into());
+        println!(
+            "The backup's settings could not be put in place: they are in {}. Put them in place as root, then remove it:\n  \
+             sudo install -m 0640 -o root -g {user} {} {}",
+            env.display(),
+            env.display(),
+            layout.environment().display()
+        );
+    }
     Ok(())
 }
 
@@ -1292,17 +1548,36 @@ mod tests {
         };
         let missing = data.join("nowhere.git");
         let missing = missing.to_string_lossy();
-        assert_eq!(run(&["update", "source", &missing]).await.unwrap(), format!("Polybius updates from {missing}."));
+        // Its releases (the default), and developer mode, back and forth.
+        assert_eq!(
+            run(&["update", "source", "releases"]).await.unwrap(),
+            "Polybius installs the releases of https://github.com/KosekaLabs/polybius, following v1."
+        );
+        assert_eq!(
+            run(&["update", "source", "releases", "--follow", "v2", "--repository", "https://github.com/ada/polybius"])
+                .await
+                .unwrap(),
+            "Polybius installs the releases of https://github.com/ada/polybius, following v2."
+        );
+        assert!(run(&["update", "source", "releases", "--follow", "dev"]).await.unwrap_err().starts_with("Polybius installs releases"));
+        assert!(run(&["update", "source", "releases", "--follow"]).await.unwrap_err().starts_with("polybius update source"));
+        assert!(run(&["update", "source", "elsewhere"]).await.unwrap_err().starts_with("polybius update source"));
+        assert_eq!(
+            run(&["update", "source", "local", &missing, "dev"]).await.unwrap(),
+            format!("Polybius is in developer mode: it builds dev of {missing}.")
+        );
+        assert!(run(&["update"]).await.unwrap().starts_with(&format!("Polybius is in developer mode: it builds dev of {missing}.")));
+        assert_eq!(
+            run(&["update", "source", "local", &missing]).await.unwrap(),
+            format!("Polybius is in developer mode: it builds v1 of {missing}.")
+        );
         assert_eq!(run(&["update", "follow", "dev"]).await.unwrap(), "Polybius follows dev.");
         assert!(run(&["update", "follow", "../x"]).await.unwrap_err().starts_with("../x is neither"));
-        assert!(run(&["update", "auto", "on"]).await.unwrap().starts_with("Polybius installs its updates by itself now"));
-        assert!(run(&["update"]).await.unwrap().contains("It installs its updates by itself"));
-        assert!(run(&["update", "auto", "off"]).await.unwrap().starts_with("Polybius no longer installs"));
-        assert!(run(&["update", "auto", "maybe"]).await.is_err());
-        assert_eq!(run(&["update", "every", "15"]).await.unwrap(), "Polybius checks its source every 15 minutes.");
-        assert_eq!(run(&["update", "every", "1"]).await.unwrap(), "Polybius checks its source every 5 minutes.");
-        assert!(run(&["update", "every", "soon"]).await.is_err());
-        assert_eq!(run(&["update", "every", "default"]).await.unwrap(), "Polybius checks its source every 360 minutes.");
+        // A folder on the server is checked every minute, and what is new only shown: nothing to turn on, nor to set.
+        let status = run(&["update"]).await.unwrap();
+        assert!(status.contains("It checks its source every minute and shows what is new: an update starts only when asked"), "{status}");
+        assert!(run(&["update", "auto", "on"]).await.unwrap_err().starts_with("Polybius no longer installs updates by itself"));
+        assert!(run(&["update", "every", "15"]).await.is_err());
         assert_eq!(run(&["update", "follow", "default"]).await.unwrap(), "Polybius follows v1, the default.");
         // Who may update.
         assert_eq!(run(&["update", "allow", "bo"]).await.unwrap(), "Bo (@bo) may update Polybius now.");
@@ -1329,7 +1604,7 @@ mod tests {
         );
         assert!(run(&["deploy", "status"]).await.unwrap().starts_with("(`polybius deploy` is now `polybius update`.)\n"));
         assert!(run(&["deploy"]).await.unwrap_err().contains("The server is not running"));
-        assert!(run(&["deploy", "channel", "polybius"]).await.unwrap_err().contains("polybius update source URL"));
+        assert!(run(&["deploy", "channel", "polybius"]).await.unwrap_err().contains("polybius update source local"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1430,5 +1705,68 @@ mod tests {
         assert!(run(&["workspace", "head", "bo", "--workspace", "ops-team"]).await.unwrap().contains("joined the workspace"));
         let ops = two.install.by_slug("ops-team").unwrap();
         assert_eq!(crate::access::heads(&ops.db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [two.bo.id]);
+    }
+
+    /// Waits for the workspace's lock to be free, as a server that stops lets it go: a program another test starts
+    /// holds a copy of the lock's file, taken a moment before, until it runs. 10 s at most, then the call after says it.
+    fn free(layout: &Layout) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::lock_workspace(layout).is_err() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_never_opens_data_a_rollback_left_half_put_back_and_says_the_way_out() {
+        let folder = std::env::temp_dir().join(format!("polybius-cli-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let layout = Layout::within(&folder);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        std::fs::write(layout.database(), "").unwrap();
+        // A rollback stopped in the middle, begun from another program than this one, bringing back yet another, its
+        // accounts neither in place, nor aside, nor in its copies: one neither program could end.
+        let identity = |ino: u64| format!(r#"{{"ino": {ino}, "len": 1, "modified": 1, "modified_ns": 0}}"#);
+        let journal = format!(
+            r#"{{"staging": ".rolling-back-1", "aside": ".rolled-back-1", "steps": [{{"rel": "accounts.db", "aside": true, "put": true}}], "made": [], "before": {}, "after": {}, "set_aside": null, "made_since": []}}"#,
+            identity(1),
+            identity(2)
+        );
+        std::fs::write(folder.join(".rollback-journal.json"), journal).unwrap();
+        let words = |said: &[&str]| said.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // A command on the workspace, a restore, a rehearsal: each refuses, saying how to end it; nothing is opened.
+        let refused = run_directly(&layout, &words(&["channels"]), false).await.err().unwrap().to_string();
+        assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
+        free(&layout);
+        let refused = restore(&layout, &words(&["/nowhere/backup"])).await.err().unwrap().to_string();
+        assert!(refused.contains("Nothing was restored.") && refused.ends_with(WAY_OUT), "{refused}");
+        let data = folder.to_string_lossy();
+        free(&layout);
+        let refused = super::run(words(&["--data", &data, "rehearse-migration"])).await.err().unwrap().to_string();
+        assert!(refused.contains("A rollback stopped in the middle") && refused.contains("polybius recover"), "{refused}");
+        // (An update's rehearsal, on the copies it made, is not refused for it.)
+        let copies = folder.join("copies").to_string_lossy().into_owned();
+        let failed = super::run(words(&["--data", &data, "rehearse-migration", "--copies", &copies])).await.err().unwrap().to_string();
+        assert!(!failed.contains("A rollback stopped in the middle"), "{failed}");
+        assert_eq!(std::fs::read(layout.database()).unwrap(), b"");
+        // `polybius recover` acts only as one of the two programs, as the others do.
+        assert!(recover(&layout, &words(&["--now"])).is_err());
+        free(&layout);
+        let refused = recover(&layout, &[]).err().unwrap().to_string();
+        assert!(refused.contains("neither the version it began from") && refused.ends_with(WAY_OUT), "{refused}");
+        // With `--as-is`, the data is kept as it stands, the server stopped only.
+        free(&layout);
+        let lock = crate::lock_workspace(&layout).unwrap();
+        assert!(recover(&layout, &words(&["--as-is"])).err().unwrap().to_string().starts_with("Stop the server first"));
+        assert!(crate::rollback::journaled(&folder));
+        drop(lock);
+        free(&layout);
+        recover(&layout, &words(&["--as-is"])).unwrap();
+        assert!(!crate::rollback::journaled(&folder));
+        // Nothing left to do: said, and the copies a rollback stopped as it copied left removed.
+        std::fs::create_dir_all(folder.join(".rolling-back-2")).unwrap();
+        free(&layout);
+        recover(&layout, &[]).unwrap();
+        assert!(!folder.join(".rolling-back-2").exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

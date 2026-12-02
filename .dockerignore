@@ -1,0 +1,3 @@
+# The container image is built from release archives alone (see the Dockerfile).
+*
+!dist-release/

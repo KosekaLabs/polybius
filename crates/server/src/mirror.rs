@@ -56,19 +56,18 @@ use polybius_protocol::{
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
-        FindingKind, GITHUB, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
+        FindingKind, GITHUB, GITHUB_OF, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
         MirrorBaseCheck, PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
     },
     words::{Words, words},
 };
 
-use self::rules::{Exempt, Owner, Patterns, Replacer, Rewriter};
+use self::rules::{Exempt, Owner, Owners, Patterns, Replacer, Rewriter};
 use crate::{
     AppState,
     access::Access,
     error::{ApiError, ApiResult, to_completion},
     layout::Layout,
-    repos::Identity,
     work::signed::person_in,
 };
 
@@ -109,8 +108,7 @@ const BASE_HOST_KEY: &str = "mirror_base_host_key";
 
 /// The server's host, from the address people open (`host.example`).
 fn host_of(origin: &str) -> String {
-    let host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
-    host.split([':', '/']).next().filter(|h| !h.is_empty()).unwrap_or("polybius").to_lowercase()
+    crate::repos::host_of(origin).to_lowercase()
 }
 
 /// The settings a channel's publication has until a head changes them: nowhere yet, off, `dev` and the version
@@ -122,7 +120,11 @@ pub fn defaults(state: &AppState) -> MirrorSettings {
         repository: String::new(),
         branches: owned(&DEFAULT_BRANCHES),
         exclude: owned(&DEFAULT_EXCLUDE),
-        rewrites: vec![AddressRewrite { from: format!("*@{}", host_of(&state.public_origin)), to: GITHUB.to_owned() }],
+        rewrites: vec![AddressRewrite {
+            from: format!("*@{}", host_of(&state.public_origin)),
+            to: GITHUB.to_owned(),
+            party: None,
+        }],
         fallback: DEFAULT_FALLBACK.to_owned(),
         replacements: Vec::new(),
         words: Vec::new(),
@@ -147,6 +149,53 @@ async fn write<T: serde::Serialize>(state: &AppState, key: &str, value: &T) -> A
 /// How a channel's code is published, as set (the defaults until a head changes them).
 pub async fn settings_of(state: &AppState, channel: Id) -> MirrorSettings {
     read(state, &settings_key(channel)).await.unwrap_or_else(|| defaults(state))
+}
+
+/// Names, by their id, the party each `github:username` rule kept before rules named theirs means (see
+/// `AddressRewrite::party`): whoever has that username now, as such a rule was read, so that from then on it follows
+/// them through renames. At every start, before anyone is renamed; a workspace whose rules could not be read or kept
+/// is tried again at the next.
+pub async fn settle(install: &crate::workspaces::Installation) {
+    for state in install.all() {
+        match name_parties(&state).await {
+            Ok(0) => {}
+            Ok(changed) => tracing::info!("The publication rules of {changed} channels now name their parties by their id"),
+            Err(problem) => tracing::warn!(
+                "The publication rules of workspace {} could not name their parties (the next start tries again): {problem}",
+                state.workspace.id
+            ),
+        }
+    }
+}
+
+/// Names the parties of the rules of `state`'s channels that name none (see `settle`). How many channels' rules
+/// changed.
+async fn name_parties(state: &AppState) -> Result<usize, String> {
+    let _one = CHANGES.lock().await;
+    let users = crate::auth::all_users(&state.db).await.map_err(|e| format!("{e:?}"))?;
+    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let mut changed = 0;
+    for channel in set_channels(state).await? {
+        let key = settings_key(channel);
+        let Some(mut settings) = read::<MirrorSettings>(state, &key).await else { continue };
+        if rules::with_parties(&mut settings.rewrites, &parties) {
+            write(state, &key, &settings).await.map_err(|e| format!("{e:?}"))?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// `settings` as shown: each rewrite naming someone by their id (see `AddressRewrite::party`) names them by their
+/// username now, whatever they were called when it was kept.
+async fn as_shown(state: &AppState, mut settings: MirrorSettings) -> MirrorSettings {
+    let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+    for rule in &mut settings.rewrites {
+        if let Some(user) = rule.party.and_then(|party| users.iter().find(|u| u.id == party)) {
+            rule.to = format!("{GITHUB_OF}{}", user.username.to_lowercase());
+        }
+    }
+    settings
 }
 
 /// Where a channel's code was last published.
@@ -426,32 +475,26 @@ fn ssh_with(layout: &Layout, channel: Id, host: &str, key: &FsPath, host_keys: &
 // ---------------------------------------------------------------------------------------------------------------------
 // Who is who.
 
-/// Whom each known address belongs to, and whose keys sign: every party's addresses (their username at the server's
-/// host, the address Polybius gives them, the one they chose for their commits), each with them; and those addresses
-/// of the parties who sign, each with their key, if Polybius keeps one.
-async fn people(state: &AppState) -> (HashMap<String, Owner>, HashMap<String, PathBuf>) {
-    let host = host_of(&state.public_origin);
-    let mut owners = HashMap::new();
+/// Whom the addresses belong to, and whose keys sign: whose each address was when (see `contributions::Authors`), who
+/// each party is (their username, GitHub's address for them if they linked their account), and the key of each party
+/// who signs, if Polybius keeps one.
+async fn people(state: &AppState) -> (Owners, HashMap<Id, PathBuf>) {
+    let (users, mut authors) = crate::contributions::Authors::read(state).await;
+    let mut parties = HashMap::new();
     let mut signers = HashMap::new();
-    for user in crate::auth::all_users(&state.db).await.unwrap_or_default() {
+    for user in users {
         let choices = crate::signing::choices(state, &user).await;
+        authors.chose(&user, &choices);
         let github = match (&user.github_login, user.github_id) {
             (Some(login), Some(id)) => Some(format!("{id}+{login}@users.noreply.github.com")),
             _ => None,
         };
-        let owner = Owner { username: user.username.clone(), github };
-        let key = (choices.sign && crate::signing::public_key(&state.layout, user.id).is_some())
-            .then(|| crate::signing::private_key(&state.layout, user.id));
-        let derived = Identity::of(&user, &state.public_origin).address;
-        for address in [format!("{}@{host}", user.username), derived, choices.identity.address] {
-            let address = address.to_lowercase();
-            owners.entry(address.clone()).or_insert_with(|| owner.clone());
-            if let Some(key) = &key {
-                signers.entry(address).or_insert_with(|| key.clone());
-            }
+        parties.insert(user.id, Owner { username: user.username.clone(), github });
+        if choices.sign && crate::signing::public_key(&state.layout, user.id).is_some() {
+            signers.insert(user.id, crate::signing::private_key(&state.layout, user.id));
         }
     }
-    (owners, signers)
+    (Owners::new(authors, parties), signers)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -494,10 +537,9 @@ fn short_print(text: &str) -> String {
 
 /// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
 /// each address is and which key signs for it.
-fn fingerprint(settings: &MirrorSettings, owners: &HashMap<String, Owner>, signers: &HashMap<String, PathBuf>) -> String {
+fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<Id, PathBuf>) -> String {
     use sha2::{Digest, Sha256};
-    let mut owned: Vec<String> = owners.iter().map(|(a, o)| format!("{a} {} {:?}", o.username, o.github)).collect();
-    owned.sort();
+    let owned = owners.print();
     let mut keys: Vec<String> = signers
         .iter()
         .map(|(a, key)| format!("{a} {}", std::fs::read_to_string(key.with_extension("pub")).unwrap_or_default().trim()))
@@ -814,6 +856,9 @@ async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving:
 /// an admin confirms it (`admin`: one of them asks, and `confirmed` the number of commits the dry run said), and if the
 /// scan finds anything. Answers what it did; what it did or why it did not is kept as the last run.
 pub async fn publish(state: &AppState, channel: &Channel, admin: bool, confirmed: Option<u64>) -> Result<String, String> {
+    if crate::inert() {
+        return Err("This server runs inert (a rehearsal): it publishes nothing.".into());
+    }
     let lock = run_lock(channel.id);
     let _one = lock.lock().await;
     let done = publish_now(state, channel, admin, confirmed).await;
@@ -908,6 +953,10 @@ static WAITING: LazyLock<std::sync::Mutex<HashSet<Id>>> = LazyLock::new(Default:
 /// Tells the channel's publication that `branches` moved: if it is on, was published to its repository before, and
 /// publishes one of them, it publishes once changes settle. The first publication is never made by itself.
 pub async fn moved(state: &AppState, channel: Id, branches: &[String]) {
+    // (Inert, nothing is published: see `serve`.)
+    if crate::inert() {
+        return;
+    }
     let Some(settings) = read::<MirrorSettings>(state, &settings_key(channel)).await else { return };
     if !settings.on || !branches.iter().any(|b| rules::branch_chosen(&settings.branches, b)) {
         return;
@@ -959,7 +1008,7 @@ async fn view_of(state: &AppState, channel: &Channel, standing: &Standing) -> Mi
     let with_workspace_key = aim(settings.clone(), channel, &base).key == Key::Workspace;
     Mirror {
         channel_id: channel.id,
-        settings,
+        settings: as_shown(state, settings).await,
         defaults: defaults(state),
         base: (!base.address.is_empty()).then(|| base.address.clone()),
         suggested: suggested(channel),
@@ -1045,7 +1094,9 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
         settings.exclude = rules::clean_patterns(exclude).map_err(bad)?;
     }
     if let Some(rewrites) = &form.rewrites {
-        settings.rewrites = rules::clean_rewrites(rewrites).map_err(bad)?;
+        let users = crate::auth::all_users(&state.db).await?;
+        let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+        settings.rewrites = rules::clean_rewrites(rewrites, &settings.rewrites, &parties).map_err(bad)?;
     }
     if let Some(fallback) = &form.fallback {
         settings.fallback = rules::clean_fallback(fallback).map_err(bad)?;
@@ -1540,7 +1591,8 @@ pub async fn shown(state: &AppState, id: Id) -> Result<String, String> {
         Key::Workspace => format!("Workspace key (its account on the host writes to the repository): {key}"),
         Key::Channel => format!("Deploy key (add it to the repository, with write access): {key}"),
     };
-    let rewrites: Vec<String> = settings.rewrites.iter().map(|r| format!("{} → {}", r.from, r.to)).collect();
+    let rewrites: Vec<String> =
+        as_shown(state, settings.clone()).await.rewrites.iter().map(|r| format!("{} → {}", r.from, r.to)).collect();
     let replacements: Vec<String> =
         settings.replacements.iter().map(|r| format!("{}{} → {}", if r.regex { "re:" } else { "" }, r.from, r.to)).collect();
     let none = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };

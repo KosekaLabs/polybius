@@ -1,12 +1,12 @@
 //! The Updates section of the settings (the admins, and those an admin lets update): the version running, whether an
-//! update is out (its new commits) or a newer version, the last check and a check now, an update (followed step by
-//! step, through the server's restart) and a rollback, the last notice; then where updates come from (the source, the
-//! admins' to change), what is followed there (a version branch, `dev` or a tag), and for
-//! the admins, who else may update. When Polybius cannot replace its own files (a package manager installed it), it
+//! update is out (its new commits, or the release) or a newer version, the last check and a check now, an update
+//! (followed step by step, through the server's restart) and a rollback, the last notice; then where updates come from
+//! (the project's releases, or developer mode's git source: the admins' to change), what is followed there (a version,
+//! a tag, and in developer mode `dev` or another branch), and for the admins, who else may update. When Polybius cannot replace its own files (a package manager installed it), it
 //! only says an update is out, and how to get it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateState, Updates, User, access::Act};
+use polybius_protocol::{EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates, User, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -38,6 +38,16 @@ fn named(follows: Option<&str>, commit: &str) -> String {
     match follows.filter(|f| !f.is_empty()) {
         Some(follows) => format!("{follows} · {}", short(commit)),
         None => short(commit),
+    }
+}
+
+/// What an update brings, as people read it: the release's tag (with its commit, when known), else what is followed
+/// and its commit ("v1 · abc1234").
+fn brought(u: &Updates, target: &UpdateCommit) -> String {
+    match &u.release {
+        Some(tag) if target.id.is_empty() => tag.clone(),
+        Some(tag) => named(Some(tag), &target.id),
+        None => named(Some(&u.follows), &target.id),
     }
 }
 
@@ -144,8 +154,9 @@ fn commit_row(commit: &UpdateCommit) -> View {
     }
 }
 
-/// What can be followed, grouped: the version branches, `dev` (and any other branch), and the tags.
-fn follow_choices(names: &[String]) -> Vec<Choice<String>> {
+/// What can be followed, grouped: the version branches (from releases, the versions), `dev` (and any other branch),
+/// and the tags.
+fn follow_choices(names: &[String], releases: bool) -> Vec<Choice<String>> {
     let kind = |name: &str| -> u8 {
         let Some(rest) = name.strip_prefix('v') else { return 1 };
         if rest.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty() {
@@ -157,9 +168,8 @@ fn follow_choices(names: &[String]) -> Vec<Choice<String>> {
         }
     };
     let mut choices = Vec::new();
-    for (group, wanted, mark) in
-        [(tr("Version branches"), 0, "git-branch"), (tr("Development"), 1, "git-branch"), (tr("Tags"), 2, "tag")]
-    {
+    let versions = if releases { tr("Versions") } else { tr("Version branches") };
+    for (group, wanted, mark) in [(versions, 0, "git-branch"), (tr("Development"), 1, "git-branch"), (tr("Tags"), 2, "tag")] {
         for name in names.iter().filter(|n| kind(n) == wanted) {
             choices.push(Choice::new(name.clone(), name.clone()).under(group).with_icon(mark));
         }
@@ -174,20 +184,28 @@ pub fn updates_card(store: Store) -> View {
     let away = create_signal(false);
     // Whether the section follows a check or an update (asks about it until it is done).
     let following = create_signal(false);
-    // The source as typed (an admin's), and as the server last said it.
+    // The source (developer mode's git source, or the repository whose releases are installed) as typed (an admin's),
+    // and as the server last said it.
     let source_text = create_signal(String::new());
     let source_saved = create_signal(String::new());
+    let shown_source = |u: &Updates| match u.mode {
+        UpdateMode::Releases => u.releases.clone(),
+        UpdateMode::Developer => u.source.clone(),
+    };
     let show = move |updates: Updates| {
         // (While a check or an update is followed, most answers are the same as the one before: nothing that shows
         // them is told of those.)
         if info.with_untracked(|known| known.as_ref() == Some(&updates)) {
             return;
         }
-        // What is being typed stays; what was not changed follows the server.
-        if source_text.with_untracked(|typed| source_saved.with_untracked(|saved| typed == saved)) {
-            source_text.set(updates.source.clone());
+        // What is being typed stays; what was not changed follows the server (and the mode: another mode, another
+        // field).
+        let source = shown_source(&updates);
+        let same_mode = info.with_untracked(|known| known.as_ref().is_none_or(|k| k.mode == updates.mode));
+        if !same_mode || source_text.with_untracked(|typed| source_saved.with_untracked(|saved| typed == saved)) {
+            source_text.set(source.clone());
         }
-        source_saved.set(updates.source.clone());
+        source_saved.set(source);
         info.set(Some(updates));
     };
     let under_way = |u: &Updates| u.checking || matches!(u.state, UpdateState::Running { .. });
@@ -334,7 +352,7 @@ pub fn updates_card(store: Store) -> View {
                 } else {
                     view! { ul(class="divide-y divide-border text-sm") { (shown) (more) } }
                 };
-                let title = trf("Update available: {version}", &[("version", &named(Some(&u.follows), &target.id))]);
+                let title = trf("Update available: {version}", &[("version", &brought(&u, target))]);
                 view! {
                     p(class="merge-note text-text") {
                         span(class="dot") {}
@@ -344,7 +362,10 @@ pub fn updates_card(store: Store) -> View {
                 }
             }
             (Some(target), None) if u.running.commit.is_none() => {
-                let line = trf("{version} is at {commit}.", &[("version", &u.follows), ("commit", &short(&target.id))]);
+                let line = match &u.release {
+                    Some(tag) => trf("The newest release of {version} is {release}.", &[("version", &u.follows), ("release", tag)]),
+                    None => trf("{version} is at {commit}.", &[("version", &u.follows), ("commit", &short(&target.id))]),
+                };
                 view! { p(class="text-sm text-muted") { (line) } }
             }
             (Some(_), None) => {
@@ -404,16 +425,15 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // How often it checks, and whether it installs by itself (set from a terminal on the server).
-    let auto_said = move || {
+    // How often it checks (as often as the source calls for), and that it only shows what is new: in either mode, an
+    // update starts only when asked (2026-12-02). Where a package manager updates it, `actions` says so.
+    let checks_said = move || {
         let Some(u) = info.get_clone() else { return view! {} };
+        if u.managed.is_some() {
+            return view! {};
+        }
         let every = trf("Checks every {minutes} min.", &[("minutes", &u.every_minutes)]);
-        let auto = if u.automatic {
-            tr("Installs updates by itself, restarting once no call is under way.")
-        } else {
-            tr("Installs an update only when someone asks, from the server.")
-        };
-        let said = format!("{every} {auto}");
+        let said = format!("{every} {}", tr("It never installs an update by itself: one starts only when asked."));
         view! { p(class="hint mt-0") { (said) } }
     };
 
@@ -434,7 +454,7 @@ pub fn updates_card(store: Store) -> View {
                     (tr("Check now"))
                 }
             }
-            (auto_said())
+            (checks_said())
         }
     };
 
@@ -480,8 +500,8 @@ pub fn updates_card(store: Store) -> View {
         }
     };
 
-    // How to update: from a terminal on the server only, never a button (2026-11-22); or how to get an update
-    // where Polybius cannot install it itself.
+    // How to update now or go back: from a terminal on the server only, never a button (2026-11-22); or how to get
+    // an update where Polybius cannot install it itself.
     let actions = move || {
         let Some(u) = info.get_clone() else { return view! {} };
         if let Some(managed) = u.managed {
@@ -491,13 +511,17 @@ pub fn updates_card(store: Store) -> View {
             Some(problem) => view! { p(class="hint mt-0") { (problem) } },
             None => view! {},
         };
+        let how = match u.mode {
+            UpdateMode::Releases => tr("An update downloads the release and checks its signature, a rollback takes the version before; each backs up the data, then restarts Polybius: everyone is disconnected for a few seconds."),
+            UpdateMode::Developer => tr("Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds."),
+        };
         view! {
             (problem)
             div(class="hint space-y-1/3") {
-                p { (tr("Polybius is updated only from a terminal on the server, in the Server view:")) }
-                p { code(class="font-mono") { "polybius update apply" } " · " (tr("updates it")) }
+                p { (tr("To update now or go back, from a terminal on the server, in the Server view:")) }
+                p { code(class="font-mono") { "polybius update apply" } " · " (tr("updates it now")) }
                 p { code(class="font-mono") { "polybius rollback" } " · " (tr("puts the version before back")) }
-                p { (tr("Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds.")) }
+                p { (how) }
             }
         }
     };
@@ -516,54 +540,105 @@ pub fn updates_card(store: Store) -> View {
         None => view! {},
     };
 
-    // Where updates come from: the source (an admin changes it), and what is followed there.
+    // Where updates come from: the releases or developer mode, with the repository or the source (an admin changes
+    // them), and what is followed there.
     let save_source = move |e: web_sys::SubmitEvent| {
         e.prevent_default();
         let typed = source_text.get_clone();
-        // (Taken as unchanged, so the field shows the source as the server keeps it: the project's own, for an empty
+        // (Taken as unchanged, so the field shows the address as the server keeps it: the project's own, for an empty
         // one.)
         source_saved.set(typed.clone());
-        choose(EditUpdates { source: Some(typed), ..EditUpdates::default() });
+        let releases = info.with_untracked(|i| i.as_ref().is_some_and(|i| i.mode == UpdateMode::Releases));
+        choose(if releases {
+            EditUpdates { releases: Some(typed), ..EditUpdates::default() }
+        } else {
+            EditUpdates { source: Some(typed), ..EditUpdates::default() }
+        });
     };
     let source_changed = move || source_text.with(|typed| source_saved.with(|saved| typed.trim() != saved.trim()));
-    let source = if may_source {
-        view! {
-            form(class="space-y-1/2", on:submit=save_source) {
-                label(class="block") {
-                    span(class="label") { (tr("Source")) }
-                    div(class="flex items-center gap-1") {
-                        input(class="field font-mono text-sm", placeholder="https://github.com/KosekaLabs/polybius", aria-label=tr("The source"), "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=source_text)
-                        button(r#type="submit", class="btn btn-primary h-11 shrink-0", disabled=move || !source_changed()) { (tr("Save")) }
-                    }
+    // (Rebuilt only when the mode changes, so a poll never closes its menu.)
+    let mode = create_selector(move || info.with(|i| i.as_ref().map(|i| i.mode)));
+    let source = move || {
+        let Some(current) = mode.get() else { return view! {} };
+        let releases = current == UpdateMode::Releases;
+        let (label, hint, placeholder) = if releases {
+            (
+                tr("Repository"),
+                tr("Polybius installs the newest release of what it follows, signed, built for this machine: nothing is built on the server. Leave the address empty for the project's own repository on GitHub."),
+                "https://github.com/KosekaLabs/polybius",
+            )
+        } else {
+            (
+                tr("Source"),
+                tr("Any git address (https or ssh) or a folder on the server. Leave it empty for the project's own repository."),
+                "https://github.com/KosekaLabs/polybius",
+            )
+        };
+        if may_source {
+            let look = Look { name: tr("Where Polybius updates from"), icon: None, placeholder: tr("Choose"), class: "" };
+            let modes = vec![
+                Choice::new(UpdateMode::Releases, tr("Releases")).with_icon("box"),
+                Choice::new(UpdateMode::Developer, tr("Developer mode")).with_icon("code"),
+            ];
+            let picked = menu(
+                modes,
+                move || Some(current),
+                move |mode: UpdateMode| choose(EditUpdates { mode: Some(mode), ..EditUpdates::default() }),
+                look,
+            );
+            view! {
+                div {
+                    span(class="label") { (tr("Updates from")) }
+                    (picked)
+                    p(class="hint") { (tr("Releases: the project's signed releases. Developer mode: a git repository, built on the server, for those who develop Polybius.")) }
                 }
-                p(class="hint") { (tr("Any git address (https or ssh) or a folder on the server. Leave it empty for the project's own repository.")) }
+                form(class="space-y-1/2", on:submit=save_source) {
+                    label(class="block") {
+                        span(class="label") { (label) }
+                        div(class="flex items-center gap-1") {
+                            input(class="field font-mono text-sm", placeholder=placeholder, aria-label=label, "spellcheck"="false", autocapitalize="off", autocomplete="off", bind:value=source_text)
+                            button(r#type="submit", class="btn btn-primary h-11 shrink-0", disabled=move || !source_changed()) { (tr("Save")) }
+                        }
+                    }
+                    p(class="hint") { (hint) }
+                }
             }
-        }
-    } else {
-        view! {
-            div {
-                span(class="label") { (tr("Source")) }
-                p(class="break-all font-mono text-sm") { (source_saved.get_clone()) }
-                p(class="hint") { (tr("Only an admin changes where Polybius updates from.")) }
+        } else {
+            let from = if releases { tr("Releases") } else { tr("Developer mode") };
+            view! {
+                div {
+                    span(class="label") { (tr("Updates from")) }
+                    p(class="text-sm") { (from) }
+                    span(class="label") { (label) }
+                    p(class="break-all font-mono text-sm") { (source_saved.get_clone()) }
+                    p(class="hint") { (tr("Only an admin changes where Polybius updates from.")) }
+                }
             }
         }
     };
     // What is followed, picked among what the source has (rebuilt only when that changes, so a poll never closes it).
-    let followable = create_selector(move || info.with(|i| i.as_ref().map(|i| (i.follows.clone(), i.choices.clone()))));
+    let followable =
+        create_selector(move || info.with(|i| i.as_ref().map(|i| (i.follows.clone(), i.choices.clone(), i.mode))));
     let follows = move || {
-        let Some((current, names)) = followable.get_clone() else { return view! {} };
+        let Some((current, names, mode)) = followable.get_clone() else { return view! {} };
+        let releases = mode == UpdateMode::Releases;
         let look = Look { name: tr("What Polybius follows"), icon: Some("git-branch"), placeholder: tr("Choose"), class: "" };
         let picked = menu(
-            follow_choices(&names),
+            follow_choices(&names, releases),
             move || Some(current.clone()),
             move |name: String| choose(EditUpdates { follows: Some(name), ..EditUpdates::default() }),
             look,
         );
+        let hint = if releases {
+            tr("A version brings its newest release: fixes and features, never a breaking change. A tag stays on one release.")
+        } else {
+            tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is installed. A tag stays on one version.")
+        };
         view! {
             div {
                 span(class="label") { (tr("Follows")) }
                 (picked)
-                p(class="hint") { (tr("A version branch brings fixes and features, never a breaking change. dev is for those who develop Polybius: each new commit is an update. A tag stays on one version.")) }
+                p(class="hint") { (hint) }
             }
         }
     };
@@ -604,7 +679,7 @@ mod tests {
     #[test]
     fn what_can_be_followed_comes_grouped() {
         let names: Vec<String> = ["dev", "v2", "v1", "v1-bravo.1", "v1-alameda.0", "main"].map(String::from).to_vec();
-        let choices = follow_choices(&names);
+        let choices = follow_choices(&names, false);
         let grouped: Vec<(&str, &str)> = choices.iter().map(|c| (c.group.unwrap_or_default(), c.label.as_str())).collect();
         assert_eq!(
             grouped,
@@ -617,5 +692,8 @@ mod tests {
                 ("Tags", "v1-alameda.0"),
             ]
         );
+        // From releases, the versions are not branches.
+        let releases = follow_choices(&names[1..3], true);
+        assert_eq!(releases.iter().map(|c| c.group.unwrap_or_default()).collect::<Vec<_>>(), ["Versions", "Versions"]);
     }
 }

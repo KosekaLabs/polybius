@@ -23,10 +23,12 @@
 //! - The agent writes to any party (in its direct conversation with them), and in a channel only if it is in it (its
 //!   access to a channel is its own membership), whoever asks; in someone's name, only where they may write
 //!   themselves. At most 10 messages a minute (posted or sent), none empty, each recorded with who asked.
-//! - Each call of its one session is for a request (`for_request`): the one it names (`for`: open, or answered in the
-//!   last day, but open for what acts on the server or outside the workspace with the asker's rights), else the one
-//!   open, else the one it works on now; a call that acts for someone is refused while several people's requests are
-//!   open and it names none.
+//! - Each call of its one session is for a request (`for_request`), open from when its session is given it until the
+//!   turn that answers it ends: the one it names (`for`: open; or, for what follows a request up, one whose follow-up is
+//!   open, a job's end say, or one answered in the last day), else the one open (a follow-up of someone's work counting
+//!   as theirs for what follows it up), else the agent's own; a call that acts for someone is refused while several
+//!   people's requests are open and it names none, and one that acts with someone's rights while none is open (but
+//!   within a scheduled wake-up's turn, for the head who set it).
 //! - The agent reads only where it is a party (its own direct conversations, the channels it is in, and the archived
 //!   channels the heads let it read), with its own rights, whoever asks: what it may pass on to the person asking is
 //!   its to check (`may`).
@@ -72,7 +74,7 @@ mod voice;
 #[cfg(test)]
 pub use browsing::TOOLS as BROWSER_TOOLS;
 pub use drafting::{Folders, unsent};
-pub(crate) use wake::{wake, wake_kept};
+pub(crate) use wake::{wake, wake_for, wake_kept};
 /// The longest a workspace tool's call may take before Claude Code gives up on it (it is told to wait that long, and a
 /// minute more): what takes longer goes to the background (`job`, `shell`'s own).
 pub const LONGEST_CALL: Duration = Duration::from_secs(3 * 60);
@@ -102,13 +104,15 @@ const SEARCH_WORDS: usize = 8;
 const SEARCH_TEXT: usize = 600;
 
 /// Whom a piece of work is for: who asked it (with whose rights it works), and the agent, with its own folders (where
-/// it may attach files from), and the place it works in.
+/// it may attach files from), and the place it works in; and, for a call of an agent's session, the request it is for
+/// (its message), when one is (see `for_request`): a job or a watch it sets follows that request up when it ends.
 #[derive(Clone)]
 pub struct Caller {
     pub asker: User,
     pub agent: User,
     pub folders: Folders,
     pub place: Option<Place>,
+    pub request: Option<Id>,
 }
 
 impl Caller {
@@ -240,6 +244,28 @@ impl Calls {
         *held(&self.jail) = jail.map(Arc::new);
     }
 
+    /// What runs its jobs from now on, without what it binds from `folders` (see `agent_jobs::Jail::without`): changed
+    /// in one step, so a narrowing from elsewhere meanwhile is never undone. Answers what it was and what it is now.
+    pub fn narrow_jail(
+        &self,
+        folders: &[std::path::PathBuf],
+    ) -> Option<(Arc<crate::agent_jobs::Jail>, Arc<crate::agent_jobs::Jail>)> {
+        let mut jail = held(&self.jail);
+        let was = jail.clone()?;
+        let narrower = Arc::new(was.without(folders));
+        *jail = Some(narrower.clone());
+        Some((was, narrower))
+    }
+
+    /// What runs its jobs from now on, `was` again, if it is still `narrowed` (what `narrow_jail` took it to from
+    /// `was`): never undoing a change made to it since, a narrowing from elsewhere among them.
+    pub fn restore_jail(&self, (was, narrowed): (Arc<crate::agent_jobs::Jail>, Arc<crate::agent_jobs::Jail>)) {
+        let mut now = held(&self.jail);
+        if now.as_ref().is_some_and(|now| Arc::ptr_eq(now, &narrowed)) {
+            *now = Some(was);
+        }
+    }
+
     /// Whether it is an import of the agent's old memory file.
     fn importing(&self) -> bool {
         self.importing.load(std::sync::atomic::Ordering::SeqCst)
@@ -352,6 +378,11 @@ impl Tools {
     /// Whom its calls are for, to change it (see `Following`).
     pub fn following(&self) -> Following {
         self.asker.clone()
+    }
+
+    /// What its calls share (what runs its jobs among it), to read from outside its piece of work.
+    pub fn calls(&self) -> Arc<Calls> {
+        self.calls.clone()
     }
 
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
@@ -489,8 +520,8 @@ pub fn told(answers_here: bool) -> String {
          anyone, other agents included, whenever you need to. When someone asks you something, check that they may \
          have it before you tell them or do it for them: `may` says what a party may see and change by Polybius's \
          rules (the workspace's instructions may say more), and refuse plainly what they may not have. Whoever answers \
-         elsewhere is answered in that conversation, not here. `update` updates Polybius (it builds what Polybius \
-         follows in its update source, then restarts into it) when an admin lets you and the person you work for has \
+         elsewhere is answered in that conversation, not here. `update` updates Polybius (it installs what Polybius \
+         follows, its newest release or in developer mode a build of its source, then restarts into it) when an admin lets you and the person you work for has \
          a terminal on the server: it starts in the background, \
          and Polybius restarts only once your work ends, so after calling it, say that it started and end your turn at \
          once; `version` says which version runs, and what of its source is not live yet. Whatever Polybius tells you \
@@ -543,11 +574,16 @@ pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id
     })
 }
 
+/// The tools whose work serves only their answer: a call of theirs given up (its connection closed, as the relay closes
+/// it when Claude Code cancels the call or gives up waiting, or as it ends with its session) stops its work at once.
+const GIVEN_UP_WITH_THEIR_CALL: [&str; 1] = ["transcribe"];
+
 /// One call from the container: read (within the size cap), done, answered.
 async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::net::UnixStream) {
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
-    let read = BufReader::new(reader.take(MAX_CALL + 1)).read_line(&mut line).await;
+    let mut reader = BufReader::new(reader.take(MAX_CALL + 1));
+    let read = reader.read_line(&mut line).await;
     let request = match read {
         Ok(n) if n as u64 <= MAX_CALL => serde_json::from_str::<Value>(&line).ok(),
         _ => None,
@@ -608,13 +644,52 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
         return;
     }
     let tool = request.as_ref().and_then(|r| r["tool"].as_str()).unwrap_or_default().to_owned();
-    let answer = match request {
-        // (Each call is for a request of the agent's: the one it names, else the one open, else what it works on.)
-        Some(request) => match for_request(state, caller, calls, &tool, &request["arguments"]).await {
-            Ok(caller) => call(state, &caller, calls, &tool, &request["arguments"]).await,
-            Err(problem) => Err(problem),
-        },
-        None => Err("The call was too large or could not be read.".to_owned()),
+    let work = async {
+        match request {
+            // (Each call is for a request of the agent's: the one it names, else the one open, else what it works on.)
+            Some(request) => match for_request(state, caller, calls, &tool, &request["arguments"]).await {
+                Ok(caller) => call(state, &caller, calls, &tool, &request["arguments"]).await,
+                Err(problem) => Err(problem),
+            },
+            None => Err("The call was too large or could not be read.".to_owned()),
+        }
+    };
+    let answer = if GIVEN_UP_WITH_THEIR_CALL.contains(&tool.as_str()) {
+        // (The caller writes nothing more: its going away is the call given up, and the work is dropped. The end of
+        // what it writes alone is not: a caller may shut its writing and still wait for the answer. It is gone when
+        // the connection hangs up altogether (the socket says so as it closes), or fails.)
+        let given_up = async {
+            let mut byte = [0; 1];
+            loop {
+                match reader.read(&mut byte).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+            // (Its readiness tells the hanging up only as an edge, among others already seen: the socket is asked
+            // plainly instead, a few times a second, whether the caller hung up (or the connection failed).)
+            let socket = std::os::fd::AsRawFd::as_raw_fd(writer.as_ref());
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let mut asked = libc::pollfd { fd: socket, events: 0, revents: 0 };
+                // SAFETY: `poll` reads and writes only `asked`, one `pollfd` that outlives the call, and waits not
+                // at all (a timeout of 0); `socket` stays open as long as `writer`, borrowed by this future.
+                let polled = unsafe { libc::poll(&raw mut asked, 1, 0) };
+                if polled < 0 || asked.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            answer = work => answer,
+            () = given_up => {
+                tracing::info!("{}'s call to `{tool}` was given up: its work is stopped", caller.agent.username);
+                return;
+            }
+        }
+    } else {
+        work.await
     };
     let answer = match answer {
         Ok(result) => json!({ "ok": true, "text": result.to_string() }),
@@ -636,8 +711,8 @@ const WITH_ASKERS_RIGHTS: [&str; 8] =
 
 /// The tools that keep something for someone or in their name (the channel's log, the memory, a task, a job or a
 /// watch): named (`for`), their request may be one answered in the last day too, for what follows an answer (closing
-/// its task, writing the log).
-const FOLLOWING_UP: [&str; 5] = ["log", "remember", "task", "job", "watch"];
+/// its task, writing the log, forgetting what proved wrong).
+const FOLLOWING_UP: [&str; 6] = ["log", "remember", "forget", "task", "job", "watch"];
 
 /// Whether `tool` acts for someone (`WITH_ASKERS_RIGHTS` or `FOLLOWING_UP`): with several people's requests open and
 /// none named (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
@@ -645,12 +720,22 @@ fn for_someone(tool: &str) -> bool {
     WITH_ASKERS_RIGHTS.contains(&tool) || FOLLOWING_UP.contains(&tool)
 }
 
-/// The request a call of the agent's session is for, as its caller (whose rights, in which place):
-/// - the one its `for` names: a request of the agent's open, or answered in the last day, but then never to write in
-///   someone's name, nor for a tool that acts with the asker's rights (`WITH_ASKERS_RIGHTS`);
-/// - without it, the one request open if there is only one;
-/// - otherwise what the session works on now (its focus, as `Following` has it), but a call that acts for someone
-///   (`for_someone`, or a post in someone's name) is refused while several people's requests are open.
+/// The request a call of the agent's session is for, as its caller (whose rights, in which place). A request is open
+/// from when its session is given it until the turn that answers it ends (see `work::open_for`): one accepted but not
+/// given to it yet lends nothing, nor one someone stopped.
+/// - the one its `for` names: a request open; or one whose follow-up is open (a job set for it ended, say), or answered
+///   in the last day, but then never to write in someone's name, nor for a tool that acts with the asker's rights
+///   (`WITH_ASKERS_RIGHTS`);
+/// - without it, the one open (or those open, all one person's in one place); for what follows a request up
+///   (`FOLLOWING_UP`), a follow-up of someone's work open counts as theirs there;
+/// - with several people's open, a call that acts for someone (`for_someone`, or a post in someone's name) is refused;
+///   any other goes on with what the session works on now (its focus, as `Following` has it) if that person's request
+///   is open there, else with the agent's own rights only;
+/// - with none open, within a scheduled wake-up's turn, the head who set it, where it was set (see `work::waking_for`);
+///   otherwise a call that acts for someone (`for_someone`, the memory's included, or a post in someone's name) is
+///   refused, and any other goes on with the agent's own rights only, no one else's. (The focus is the last request or
+///   follow-up taken, never cleared when answered: it lends no one's rights, or a turn begun for a job's end acted as
+///   whoever asked last.)
 async fn for_request(
     state: &AppState,
     caller: &Caller,
@@ -658,61 +743,112 @@ async fn for_request(
     tool: &str,
     arguments: &Value,
 ) -> Result<Caller, String> {
-    if caller.place.is_none() || calls.importing() {
-        return Ok(caller.clone());
-    }
+    let Some(focus) = caller.place.filter(|_| !calls.importing()) else { return Ok(caller.clone()) };
     let agent = caller.agent.id;
-    let open = crate::pending::of_agent(&state.db, agent).await;
+    let open = crate::work::open_for(agent);
+    let following = FOLLOWING_UP.contains(&tool);
+    // (What may lend its person's rights to this call: the requests open; for what follows one up, follow-ups too.)
+    let counted: Vec<&crate::work::OpenAsk> = open.iter().filter(|o| !o.follow_up || following).collect();
     let in_name = matches!(tool, "post" | "send") && arguments["in_their_name"] == true;
-    let request = match arguments.get("for").and_then(Value::as_i64) {
-        Some(id) => match open.iter().find(|p| p.message == id) {
-            Some(found) => Some(found.clone()),
-            None => {
-                let lately = crate::pending::answered_lately(agent).into_iter().map(|(p, _)| p).find(|p| p.message == id);
-                let Some(lately) = lately else {
-                    return Err(format!(
-                        "Message {id} is no request of yours, open or answered in the last day: `for` names the message \
-                         of a request you were asked (each notice names it)."
-                    ));
-                };
-                if in_name {
-                    return Err(format!(
-                        "Your request of message {id} is answered: in someone's name, write only for a request still open."
-                    ));
-                }
-                // (What acts with the asker's rights does so only while their work is under way: never on the
-                // strength of a request answered hours ago.)
-                if WITH_ASKERS_RIGHTS.contains(&tool) {
-                    return Err(format!(
-                        "Your request of message {id} is answered: `{tool}` acts with its asker's rights, so only for a \
-                         request still open (the work under way, not yet answered)."
-                    ));
-                }
-                Some(lately)
-            }
-        },
-        None if open.len() == 1 => open.first().cloned(),
-        None => {
-            let mut whose: Vec<(Place, Id)> = open.iter().map(|p| (p.place, p.asker)).collect();
-            whose.sort_unstable();
-            whose.dedup();
-            if whose.len() > 1 && (for_someone(tool) || in_name) {
-                let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-                let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
-                let listed: Vec<String> =
-                    open.iter().map(|p| format!("message {} (asked by {} in channel {})", p.message, named(p.asker), p.place.0)).collect();
-                return Err(format!(
-                    "Several people's requests are open: say which one this call is for with `for`, the message of its \
-                     request ({}).",
-                    listed.join(", ")
-                ));
-            }
-            None
+    // (With no one's request to act for: the agent's own rights, where its session is.)
+    let on_its_own = || Caller { asker: caller.agent.clone(), request: None, ..caller.clone() };
+    if let Some(id) = arguments.get("for").and_then(Value::as_i64) {
+        if let Some(found) = open.iter().find(|o| !o.follow_up && o.message == Some(id)) {
+            return as_asker_of(state, caller, Some((found.asker, found.place, Some(id)))).await;
         }
-    };
-    let Some(request) = request else { return Ok(caller.clone()) };
-    let asker = crate::auth::user_by_id(&state.db, request.asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
-    Ok(Caller { asker, place: Some(request.place), ..caller.clone() })
+        let followed = open.iter().find(|o| o.follow_up && o.message == Some(id)).map(|o| (o.asker, o.place));
+        let lately = match followed {
+            Some(_) => None,
+            None => crate::pending::answered_lately(&state.db, agent).await.into_iter().find(|(p, _)| p.message == id),
+        };
+        let Some((asker, place)) = followed.or(lately.map(|(p, _)| (p.asker, p.place))) else {
+            return Err(format!(
+                "Message {id} is no request of yours, open or answered in the last day: `for` names the message of a \
+                 request you were asked (each notice names it)."
+            ));
+        };
+        if in_name {
+            return Err(format!(
+                "Your request of message {id} is answered: in someone's name, write only for a request still open."
+            ));
+        }
+        // (What acts with the asker's rights does so only while their work is under way: never on the strength of a
+        // request answered hours ago.)
+        if WITH_ASKERS_RIGHTS.contains(&tool) {
+            return Err(format!(
+                "Your request of message {id} is answered: `{tool}` acts with its asker's rights, so only for a request \
+                 still open (the work under way, not yet answered)."
+            ));
+        }
+        return as_asker_of(state, caller, Some((asker, place, Some(id)))).await;
+    }
+    let mut whose: Vec<(Place, Id)> = counted.iter().map(|o| (o.place, o.asker)).collect();
+    whose.sort_unstable();
+    whose.dedup();
+    // (One person's requests in one place: whichever is named, the call is for them, there.)
+    if let ([_], Some(last)) = (whose.as_slice(), counted.last()) {
+        return as_asker_of(state, caller, Some((last.asker, last.place, last.message))).await;
+    }
+    let waking = crate::work::waking_for(agent);
+    if whose.is_empty() {
+        if let Some((head, place)) = waking {
+            return as_asker_of(state, caller, Some((head, place, None))).await;
+        }
+        if for_someone(tool) || in_name {
+            return Err(format!(
+                "No request of yours is open: `{tool}` acts for someone (with their rights, or keeping something for \
+                 them or in their name), so only for a request still open, within a scheduled wake-up's turn, or, to \
+                 follow up one answered in the last day, with `for` naming its message."
+            ));
+        }
+        return Ok(on_its_own());
+    }
+    if for_someone(tool) || in_name {
+        let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
+        let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+        let listed: Vec<String> = counted
+            .iter()
+            .filter_map(|o| {
+                let what = if o.follow_up { "followed up for" } else { "asked by" };
+                o.message.map(|m| format!("message {m} ({what} {} in channel {})", named(o.asker), o.place.0))
+            })
+            .collect();
+        return Err(format!(
+            "Several people's requests are open: say which one this call is for with `for`, the message of its request \
+             ({}).",
+            listed.join(", ")
+        ));
+    }
+    let asker = caller.asker.id;
+    let focused = whose.contains(&(focus, asker)) || waking == Some((asker, focus));
+    Ok(if focused { caller.clone() } else { on_its_own() })
+}
+
+/// The place `channel` is, as the agent is told: `#name`, or a direct conversation.
+pub(crate) fn named_place(channel: &Channel) -> String {
+    if channel.kind == ChannelKind::Channel { format!("#{}", channel.name) } else { "that direct conversation".to_owned() }
+}
+
+/// Refuses what would act on the channel `channel_id` (or wake the agent's session there) when the agent no longer
+/// works there: it is not a member of it (taken out, or never in it), or it is archived (see `work::works_in`). Its
+/// tools do what a person in a channel can do, but only in its own channels.
+pub(crate) async fn working_in(state: &AppState, agent: Id, channel_id: Id) -> Result<(), String> {
+    match crate::work::membership(state, agent, channel_id).await {
+        crate::work::Membership::Member => return Ok(()),
+        crate::work::Membership::Unknown => return Err(crate::work::not_known_in(channel_id)),
+        crate::work::Membership::Out => {}
+    }
+    match crate::chat::channel_by_id(&state.db, channel_id).await {
+        Ok(Some(channel)) => Err(crate::work::no_longer_in(&channel)),
+        _ => Err(format!("You do not work in channel {channel_id}: nothing of yours runs there.")),
+    }
+}
+
+/// `caller`, for `whose` (an asker, in a place, and their request, if known) if any, else as it is.
+async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(Id, Place, Option<Id>)>) -> Result<Caller, String> {
+    let Some((asker, place, request)) = whose else { return Ok(caller.clone()) };
+    let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
+    Ok(Caller { asker, place: Some(place), request, ..caller.clone() })
 }
 
 /// Does what a tool is called for, for `caller`: what it answers, or why it cannot.
@@ -752,6 +888,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "tasks" => tasking::tasks(state, caller, arguments).await,
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
+        "local_prompt" => crate::local_prompt::tool(state, &caller.agent, &caller.asker, arguments).await,
         "edits" => history::edits(state, caller, arguments).await,
         "transcribe" => voice::transcribe(state, caller, arguments).await,
         "unpack" => unpack::unpack(state, caller, arguments).await,
@@ -835,7 +972,7 @@ async fn parties(state: &AppState) -> Result<Value, String> {
 async fn channels(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let channels = known_channels(state).await?;
-    let archived = crate::archive::readable_archived(state, caller.agent.id).await;
+    let archived = crate::archive::readable_archived(state, caller.agent.id).await.map_err(failed)?;
     let mut listed: Vec<Value> = channels
         .iter()
         .map(|c| {
@@ -1140,8 +1277,8 @@ async fn update(state: &AppState, caller: &Caller, args: &Value) -> Result<Value
         crate::wakeups::updated_from(state, agent.id, seat.place, asker.id).await;
     }
     Ok(json!({
-        "updating_to": commit.chars().take(7).collect::<String>(),
-        "next": "It builds now, then Polybius restarts into it once your work ends: say that it started, keep your \
+        "updating_to": crate::deploy::named(None, &commit),
+        "next": "It gets ready now (a build, or a release downloaded and checked), then Polybius restarts into it once your work ends: say that it started, keep your \
                  memory current, end your turn now, and do not wait for it. Once it is back, Polybius wakes you to see \
                  that it is live and carry on your work.",
     }))
@@ -1231,6 +1368,7 @@ async fn log(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, S
         let (name, channel) = (&asker.display_name, &channel.name);
         return Err(format!("{name} may not change #{channel}, so you cannot write in its log for them."));
     }
+    working_in(state, caller.agent.id, channel.id).await?;
     let text = args["text"].as_str().map(str::trim).unwrap_or_default();
     if text.is_empty() {
         return Err("Say what happened (`text`).".into());
@@ -1269,6 +1407,7 @@ async fn archive(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
         let (name, channel) = (&asker.display_name, &channel.name);
         return Err(format!("{name} may not change #{channel}, so you cannot archive in it for them."));
     }
+    working_in(state, agent.id, channel.id).await?;
     let Some(path) = args["path"].as_str().filter(|p| !p.trim().is_empty()) else {
         return Err("Say what to archive (`path`, in the repository: `old/notes.md`, `drafts`).".into());
     };
@@ -1299,6 +1438,7 @@ async fn release(state: &AppState, caller: &Caller, args: &Value) -> Result<Valu
         let (name, channel) = (&asker.display_name, &channel.name);
         return Err(format!("{name} may not change #{channel}, so you cannot release it for them."));
     }
+    working_in(state, agent.id, channel.id).await?;
     let step = crate::versioning::Step::parse(
         args["action"].as_str().unwrap_or_default(),
         args["name"].as_str(),
@@ -1356,7 +1496,7 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
             let Some(name) = from.trim().strip_prefix('#').or_else(|| from.trim().strip_prefix('\u{FF03}')) else {
                 return Err(problem);
             };
-            let archived = crate::archive::readable_archived(state, agent.id).await;
+            let archived = crate::archive::readable_archived(state, agent.id).await.map_err(failed)?;
             return match find_channel(archived, name.trim()) {
                 Ok(channel) => {
                     let said = format!("#{} (archived)", channel.name);
@@ -1790,7 +1930,9 @@ fn workspace_listing() -> Value {
                 own messages included, and what you had read and was edited since): what a notice tells you of, with \
                 the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
                 Each message comes with its author, their role and the time, its files where you find them \
-                (`[attached: name, at path]`) and its voice messages' transcripts. A message you had read and was \
+                (`[attached: name, at path]`) and its voice messages' transcripts (timed blocks, a line each: \
+                `[0:12–0:31] what was said`, `[0:31–0:36] …` for a pause, the quiet at the start and end included; one \
+                block with no pause as its text alone). A message you had read and was \
                 edited since comes as how many times it was edited, not its text again: `edits` shows what changed \
                 (or ask with `whole` true for its text).",
             "inputSchema": {
@@ -1925,8 +2067,8 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "update",
-            "description": "Updates Polybius: builds what it follows in its update source (a version branch, dev or a \
-                tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
+            "description": "Updates Polybius: installs what it follows (its newest release of a version, or a tag; in \
+                developer mode a build of its source's branch or tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
                 and the person you work for has a terminal on the server (people update only from there), and not while a call is under way (a restart ends it) or your own \
                 subagents or background commands run. It starts in the background and answers at once; Polybius restarts only once \
                 your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
@@ -2190,11 +2332,16 @@ fn workspace_listing() -> Value {
                 by another model, or cut short, and this gives what was said; the message keeps its own transcript (its \
                 sender corrects theirs). Or any audio or video file (MP3, M4A, \
                 MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
-                shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). A file is heard an hour at \
-                most at a time (`from` and `to` for another stretch; the answer says where to go on from). Both come \
+                shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). \
+                A call answers within three minutes with what was heard by then (how much sound that is depends on \
+                the server: its processor, and how busy it is): a longer file \
+                (or a long stretch, an hour at most) takes several calls, its answer's `next` saying so and where to go \
+                on from (`from` \"12:34.56\", no word lost or repeated); `from` and `to` choose any stretch. Both come \
                 as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
-                pause. Polybius keeps nothing of it: write the text wherever the work needs it, when the \
-                person you work for wants it kept. Only a message the person you work for can see too.",
+                pause, the quiet at the start and end included (`[0:00–0:04] …`): they span the whole stretch heard. \
+                A stretch with no speech at all comes back empty: no block, not even its quiet. Polybius keeps \
+                nothing of it: write the text wherever the work needs it, when the person you work for wants it kept. \
+                Only a message the person you work for can see too.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2205,7 +2352,7 @@ fn workspace_listing() -> Value {
                         copies, your inbox, your home) or in a channel's data folder (read only ones too), as your \
                         container shows it." },
                     "from": { "type": ["number", "string"], "description": "Where to start in a file: seconds (`90`) or \
-                        `m:ss` / `h:mm:ss` (`1:30`). Its start if not given." },
+                        `m:ss` / `h:mm:ss` (`1:30`, `12:34.56`), as an answer's `next` gives it. Its start if not given." },
                     "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
                         (an hour after `from` at most) if not given." },
                 },
@@ -2356,6 +2503,20 @@ fn workspace_listing() -> Value {
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
+            "name": "local_prompt",
+            "description": "Your local system prompt: your own ways, tied to no channel, for you alone, after the \
+                workspace's AGENTS.md and each channel's (empty unless written; the heads write it in your settings too). \
+                Without `text`, it answers it, with who changed it last and when; with `text`, it replaces the whole of it \
+                (empty: none), at once. Each change is written in the workspace's log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "The whole new local system prompt, in Markdown (empty: \
+                        none; 32 KB at most). Leave it out to read it." },
+                },
+            },
+        },
+        {
             "name": "job",
             "description": "Starts a long command as a job: it runs in your container as this session does (the same \
                 folders and rights), at the lowest priority, apart from this session, so it lives on when the session's \
@@ -2368,14 +2529,14 @@ fn workspace_listing() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command, run by bash." },
-                    "for": { "type": "string", "description": "What it is for, in a few words: said back when it \
-                        ends, and in `jobs`." },
+                    "purpose": { "type": "string", "description": "What it is for, in a few words: said back when \
+                        it ends, and in `jobs`." },
                     "folder": { "type": "string", "description": "The folder it runs in, as your container shows \
                         it: /workspace if not given." },
                     "hours": { "type": "number", "description": "How long it may run before it is stopped: 24 if not \
                         given, at most 168." },
                 },
-                "required": ["command", "for"],
+                "required": ["command", "purpose"],
             },
         },
         {
@@ -2426,7 +2587,9 @@ fn workspace_listing() -> Value {
 /// `polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]`, run by Claude Code in the container: the MCP
 /// server (over its standard input and output) of the workspace tools (with `--server`, those that read the server too;
 /// with `--memory`, the memory tools too; with `--memory-only`, those alone). Each call goes to Polybius through
-/// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result.
+/// `SOCKET`, in a thread of its own, and its answer comes back as the tool's result. A call Claude Code gives up
+/// (`notifications/cancelled`: it was interrupted, or waited as long as it is told to) has its connection closed, which
+/// stops its work on the server for the tools whose work serves only their answer (see `serve`), and is not answered.
 pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
     let Some(socket) = socket.cloned() else {
         mabe::bail!("Usage: polybius mcp-workspace SOCKET [--server] [--memory|--memory-only]")
@@ -2438,10 +2601,15 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
         let mut out = held(out);
         let _ = writeln!(out, "{message}").and_then(|()| out.flush());
     };
+    let under_way = UnderWay::default();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-        // (A notification, `notifications/initialized` say, is answered by nothing.)
+        if message["method"] == "notifications/cancelled" {
+            under_way.cancel(&message["params"]["requestId"]);
+            continue;
+        }
+        // (Another notification, `notifications/initialized` say, is answered by nothing.)
         let Some(id) = message.get("id").cloned() else { continue };
         let result = match message["method"].as_str().unwrap_or_default() {
             "initialize" => json!({
@@ -2452,13 +2620,23 @@ pub fn relay(socket: Option<&String>, flags: &[String]) -> mabe::Result<()> {
             "tools/list" => listing(reads_server, offered),
             "tools/call" => {
                 let (out, socket, params, own) = (out.clone(), socket.clone(), message["params"].clone(), own.clone());
+                let name = params["name"].as_str().unwrap_or_default().to_owned();
+                // Polybius's own tools run here, in the container; the others on the server.
+                let here = crate::harness::native::tools::is_own(&name) && offered != Offered::MemoryOnly;
+                if !here {
+                    // (Before the next line is read, so that a cancel that follows finds it.)
+                    under_way.begin(&id);
+                }
+                let under_way = under_way.clone();
                 std::thread::spawn(move || {
-                    let name = params["name"].as_str().unwrap_or_default().to_owned();
-                    // Polybius's own tools run here, in the container; the others on the server.
-                    let mut result = if crate::harness::native::tools::is_own(&name) && offered != Offered::MemoryOnly {
+                    let mut result = if here {
                         own.call(&name, &params["arguments"])
                     } else {
-                        let (ok, text) = call_through(&socket, &params);
+                        let (ok, text) = call_through(&socket, &params, |stream| under_way.connected(&id, stream));
+                        if !under_way.end(&id) {
+                            // (Given up: answered by nothing, as MCP has it.)
+                            return;
+                        }
                         json!({ "content": content(ok, text), "isError": !ok })
                     };
                     // (A command of its own that ended in the background, which the server could not tell the session,
@@ -2600,11 +2778,50 @@ fn content(ok: bool, text: String) -> Value {
     json!([{ "type": "text", "text": text }])
 }
 
+/// The relay's calls under way on the server, by their request's id (as JSON), each with its connection once made: a
+/// call given up (`cancel`) has it shut, which the server sees as the call given up.
+#[derive(Clone, Default)]
+struct UnderWay(Arc<Mutex<std::collections::HashMap<String, Option<std::os::unix::net::UnixStream>>>>);
+
+impl UnderWay {
+    /// The call `id` begins.
+    fn begin(&self, id: &Value) {
+        held(&self.0).insert(id.to_string(), None);
+    }
+
+    /// The call `id` reached the server through `stream` (shut at once if it was given up meanwhile).
+    fn connected(&self, id: &Value, stream: &std::os::unix::net::UnixStream) {
+        match held(&self.0).get_mut(&id.to_string()) {
+            Some(kept) => *kept = stream.try_clone().ok(),
+            None => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// The call `id` is given up: its connection shut, if made.
+    fn cancel(&self, id: &Value) {
+        if let Some(Some(stream)) = held(&self.0).remove(&id.to_string()) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// The call `id` ended: whether it is still wanted (not given up meanwhile).
+    fn end(&self, id: &Value) -> bool {
+        held(&self.0).remove(&id.to_string()).is_some()
+    }
+}
+
 /// Calls a tool through the socket: whether it went, and what it answered.
-fn call_through(socket: &str, params: &Value) -> (bool, String) {
+fn call_through(
+    socket: &str,
+    params: &Value,
+    connected: impl FnOnce(&std::os::unix::net::UnixStream),
+) -> (bool, String) {
     let request = json!({ "tool": params["name"], "arguments": params["arguments"] });
     let answered = (|| -> std::io::Result<Value> {
         let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+        connected(&stream);
         writeln!(stream, "{request}")?;
         let mut line = String::new();
         std::io::BufReader::new(stream).read_line(&mut line)?;
@@ -2619,6 +2836,22 @@ fn call_through(socket: &str, params: &Value) -> (bool, String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn no_tool_has_a_for_of_its_own_as_every_tool_s_for_names_its_request() {
+        // (`listing` gives every workspace tool the request's `for`, over whatever the tool said: a `for` of its own
+        // would be taken from it, and the tool could no longer be called.)
+        for tool in workspace_listing()["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert!(tool["inputSchema"]["properties"].get("for").is_none(), "{name} has a `for` of its own");
+        }
+        let listed = listing(true, Offered::WithMemory);
+        for tool in listed["tools"].as_array().unwrap() {
+            let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert!(!required.iter().any(|r| r == "for"), "{name} requires the request's `for`");
+        }
+    }
 
     /// The rule that lets Claude Code use the tools without asking (see `harness::claude_code`).
     fn allowed() -> String {
@@ -2657,7 +2890,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn caller(users: &[User], asker: usize) -> Caller {
-        Caller { asker: users[asker].clone(), agent: users[3].clone(), folders: Folders::default(), place: None }
+        Caller { asker: users[asker].clone(), agent: users[3].clone(), folders: Folders::default(), place: None, request: None }
     }
 
     #[tokio::test]
@@ -2665,29 +2898,67 @@ pub(crate) mod tests {
         let (state, data, users) = workspace("for-requests").await;
         let calls = Calls::default();
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
+        // (Its session's handle, for a wake-up, is the agent's: no other test's meanwhile.)
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
         // Its session works for Cy now (its focus), in #team.
         let working = Caller { place: Some((3, None)), ..caller(&users, 2) };
         let call = |tool: &'static str, arguments: Value| {
             let (state, working, calls) = (&state, working.clone(), &calls);
             async move { for_request(state, &working, calls, tool, &arguments).await }
         };
-        // No request open: what its session works on now (Cy's, in #team), for every tool.
+        // No request open: where its session is (#team), but never with Cy's rights, nor anyone's but its own: the
+        // focus is only the last request taken, answered maybe long ago. What acts for someone is refused, the memory's
+        // writes included.
+        for tool in ["read", "post", "recall", "memory_core", "search"] {
+            let got = call(tool, json!({})).await.unwrap();
+            assert_eq!((got.asker.id, got.place), (agent.id, Some((3, None))), "{tool}");
+        }
+        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP) {
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
+        }
+        assert!(FOLLOWING_UP.contains(&"forget") && FOLLOWING_UP.contains(&"remember"));
+        assert!(call("post", json!({ "in_their_name": true })).await.err().unwrap_or_default().contains("No request"));
+        // Within a scheduled wake-up's turn, for the head who set it, where it was set: with their rights, every call,
+        // until that turn ends.
+        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let open = crate::work::OpenAsks::new(&state, &general, (1, Some(9)), agent);
+        open.wake_up((1, Some(9)), ada.id);
+        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "recall"]) {
+            let got = call(tool, json!({})).await.unwrap();
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((1, Some(9)))), "{tool}");
+        }
+        open.all_answered();
+        assert!(call("server_run", json!({})).await.err().unwrap_or_default().contains("No request of yours is open"));
+        assert_eq!(call("recall", json!({})).await.unwrap().asker.id, agent.id);
+        // A request accepted but not given to its session yet lends nothing.
+        crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
+        assert!(call("server_run", json!({})).await.err().unwrap_or_default().contains("No request of yours is open"));
+        assert_eq!(call("post", json!({})).await.unwrap().asker.id, agent.id);
+        // Given, one open: that one's person and place, and that request.
+        open.request(101, (3, Some(5)), ada.id);
+        let got = call("post", json!({})).await.unwrap();
+        assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((3, Some(5))), Some(101)));
+        // Two of the same person's in the same place: theirs too, for every tool, never the focus.
+        crate::pending::accept(&state.db, 100, (3, Some(5)), ada.id, agent.id).await;
+        open.request(100, (3, Some(5)), ada.id);
         for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "post"]) {
             let got = call(tool, json!({})).await.unwrap();
-            assert_eq!((got.asker.id, got.place), (users[2].id, Some((3, None))), "{tool}");
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))), "{tool}");
         }
-        // One open: that one's person and place.
-        crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
-        let got = call("post", json!({})).await.unwrap();
-        assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))));
+        crate::pending::answered(&state.db, agent.id, &[100]).await;
+        open.answered(100);
         // Two people's open: what acts for someone needs `for`, whichever group it is in; anything else goes on with
-        // its focus.
+        // its focus while that person's request is open there (Bo's, in #team), else with its own rights only (Cy's
+        // is not).
         crate::pending::accept(&state.db, 102, (3, None), bo.id, agent.id).await;
+        open.request(102, (3, None), bo.id);
         for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP) {
             assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("say which one this call is for"), "{tool}");
         }
         assert!(call("post", json!({ "in_their_name": true })).await.is_err());
-        assert_eq!(call("read", json!({})).await.unwrap().asker.id, users[2].id);
+        assert_eq!(call("read", json!({})).await.unwrap().asker.id, agent.id);
+        let on_bos = Caller { asker: bo.clone(), ..working.clone() };
+        assert_eq!(for_request(&state, &on_bos, &calls, "read", &json!({})).await.unwrap().asker.id, bo.id);
         let got = call("task", json!({ "for": 102 })).await.unwrap();
         assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
         // A message that is no request of its: refused.
@@ -2695,6 +2966,7 @@ pub(crate) mod tests {
         // Answered, a request may still be named, for what follows an answer (its task closed, the log written), but
         // never to write in someone's name, nor for what acts with its asker's rights.
         crate::pending::answered(&state.db, agent.id, &[101]).await;
+        open.answered(101);
         assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
         assert!(call("post", json!({ "for": 101, "in_their_name": true })).await.err().unwrap_or_default().contains("is answered"));
         for tool in WITH_ASKERS_RIGHTS {
@@ -2705,7 +2977,7 @@ pub(crate) mod tests {
             assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))), "{tool}");
         }
         // Hours after, still within the day: the same.
-        crate::pending::backdate(agent.id, 101, 3 * 3_600_000);
+        crate::pending::backdate(&state.db, agent.id, 101, 3 * 3_600_000).await;
         assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
         for tool in WITH_ASKERS_RIGHTS {
             assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("acts with its asker's rights"), "{tool}");
@@ -2714,15 +2986,45 @@ pub(crate) mod tests {
             assert_eq!(call(tool, json!({ "for": 101 })).await.unwrap().asker.id, ada.id, "{tool}");
         }
         // Past the day, it is no request of the agent's any more, for any tool.
-        crate::pending::backdate(agent.id, 101, 22 * 3_600_000);
+        crate::pending::backdate(&state.db, agent.id, 101, 22 * 3_600_000).await;
         for tool in ["read", "log", "task", "server_read"] {
             assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("no request of yours"), "{tool}");
         }
+        // A follow-up of it open (a job set for it ended), even past the day: what follows it up names it, and acts for
+        // Ada there; nothing else does, and nothing acts with her rights.
+        open.follow_up((3, Some(5)), ada.id, Some(101));
+        for tool in FOLLOWING_UP {
+            let got = call(tool, json!({ "for": 101 })).await.unwrap();
+            assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((3, Some(5))), Some(101)), "{tool}");
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("say which one"), "{tool}: Bo's is open");
+        }
+        for tool in WITH_ASKERS_RIGHTS {
+            assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("acts with its asker's rights"), "{tool}");
+        }
         // While open, the same tools go for it.
         assert_eq!(call("server_read", json!({ "for": 102 })).await.unwrap().asker.id, bo.id);
+        // Once Bo's is answered too, nothing is open: a later turn (a job's end) acts with no one's rights, Ada's (who
+        // asked last) no more than his, even working for him.
+        crate::pending::answered(&state.db, agent.id, &[102]).await;
+        open.answered(102);
+        // With only the follow-up open, what follows a request up acts for Ada, named or not; nothing else does.
+        for tool in FOLLOWING_UP {
+            let got = call(tool, json!({})).await.unwrap();
+            assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((3, Some(5))), Some(101)), "{tool}");
+        }
+        for tool in WITH_ASKERS_RIGHTS {
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
+        }
+        assert_eq!(call("post", json!({})).await.unwrap().asker.id, agent.id);
+        open.all_answered();
+        for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP) {
+            assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
+        }
+        assert_eq!(for_request(&state, &on_bos, &calls, "recall", &json!({})).await.unwrap().asker.id, agent.id);
         // Every workspace tool may name it.
         let listed = listing(false, Offered::WithMemory);
         assert!(listed["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "post").all(|t| t["inputSchema"]["properties"]["for"].is_object()));
+        drop(open);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -2872,6 +3174,7 @@ pub(crate) mod tests {
                 "tasks",
                 "time",
                 "location",
+                "local_prompt",
                 "job",
                 "jobs",
                 "watch",
@@ -2898,12 +3201,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[61..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[62..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[64..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[65..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -2914,7 +3217,7 @@ pub(crate) mod tests {
             json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server", "--memory-only"])
         );
         assert_eq!(required(&with, "server_run"), json!(["command"]));
-        assert_eq!(required(&listed, "job"), json!(["command", "for"]));
+        assert_eq!(required(&listed, "job"), json!(["command", "purpose"]));
         assert_eq!(required(&listed, "watch"), json!(["path"]));
         assert_eq!(server_with(true, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER, "--server"]));
         assert_eq!(server_with(false, Offered::Workspace).1["args"], json!(["mcp-workspace", SOCKET_IN_CONTAINER]));
@@ -2930,8 +3233,48 @@ pub(crate) mod tests {
         assert_eq!((name, config["args"][0].as_str()), ("polybius-workspace", Some("mcp-workspace")));
         assert_eq!(allowed(), "mcp__polybius-workspace");
         // Without Polybius to answer, a call says so, as an error.
-        let (ok, text) = call_through("/nonexistent/workspace.sock", &json!({ "name": "parties", "arguments": {} }));
+        let (ok, text) = call_through("/nonexistent/workspace.sock", &json!({ "name": "parties", "arguments": {} }), |_| {});
         assert!(!ok && text.contains("could not be reached"), "{text}");
+    }
+
+    #[test]
+    fn a_call_claude_code_gives_up_is_shut_and_left_unanswered() {
+        let dir = std::env::temp_dir().join(format!("polybius-under-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("workspace.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let under_way = UnderWay::default();
+        let id = json!(7);
+        under_way.begin(&id);
+        let calling = std::thread::spawn({
+            let (under_way, id, socket) = (under_way.clone(), id.clone(), socket.to_string_lossy().into_owned());
+            move || {
+                let params = json!({ "name": "transcribe", "arguments": { "path": "talk.mp3" } });
+                let said = call_through(&socket, &params, |stream| under_way.connected(&id, stream));
+                (said, under_way.end(&id))
+            }
+        });
+        // The server has the call, and works on it.
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        let mut reading = std::io::BufReader::new(stream);
+        reading.read_line(&mut line).unwrap();
+        assert!(line.contains("transcribe"), "{line}");
+        // Claude Code gives it up (`notifications/cancelled`): the server sees the connection end, and the call is
+        // left unanswered.
+        under_way.cancel(&id);
+        let mut rest = Vec::new();
+        assert_eq!(std::io::Read::read_to_end(&mut reading, &mut rest).unwrap(), 0, "the connection ended");
+        let ((ok, _), wanted) = calling.join().unwrap();
+        assert!(!ok && !wanted);
+        // A call given up before it reached the server is shut as it does.
+        under_way.begin(&id);
+        under_way.cancel(&id);
+        let (pair, other) = std::os::unix::net::UnixStream::pair().unwrap();
+        under_way.connected(&id, &pair);
+        assert_eq!(std::io::Read::read(&mut &other, &mut [0; 1]).unwrap(), 0);
+        assert!(!under_way.end(&id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2944,7 +3287,11 @@ pub(crate) mod tests {
         let (state, data, users) = workspace("update").await;
         // (A source that is not there: an update stops at it, here.)
         let nowhere = data.join("nowhere.git").to_string_lossy().into_owned();
-        let form = polybius_protocol::EditUpdates { source: Some(nowhere), ..Default::default() };
+        let form = polybius_protocol::EditUpdates {
+            mode: Some(polybius_protocol::UpdateMode::Developer),
+            source: Some(nowhere),
+            ..Default::default()
+        };
         crate::updates::choose(&state, None, &form).await.unwrap();
         let calls = Calls::default();
         let (ada, bo) = (caller(&users, 0), caller(&users, 1));
@@ -2959,7 +3306,7 @@ pub(crate) mod tests {
         // `version`: which version runs; for those who may update (here the admin it works for), what of the source is
         // not in it yet and how updates go; for anyone else, only which version runs.
         let full = call(&state, &ada, &calls, "version", &json!({})).await.unwrap();
-        assert!(full["version"].as_str().unwrap().starts_with("Polybius follows "), "{full}");
+        assert!(full["version"].as_str().unwrap().starts_with("Polybius is in developer mode: it builds "), "{full}");
         let only = call(&state, &bo, &calls, "version", &json!({})).await.unwrap();
         assert!(only.get("version").is_none() && only["runs"].is_string(), "{only}");
         crate::updates::grant(&state, users[3].id, true, None).await.unwrap();
@@ -2981,7 +3328,7 @@ pub(crate) mod tests {
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let focus = crate::jobs::Context::new(place.place, users[0].id, None);
         crate::resident::spawn_with(place.agent, focus, fake_claude("update"), sender, QUICK).unwrap();
-        crate::resident::send(place.agent, "hold it").await.unwrap();
+        crate::resident::send(crate::work::Queued::for_tests(), place.agent, "hold it").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Background { running: true }) {}
         let busy = Caller { place: Some(place.place), ..ada.clone() };
         let refused = update(&busy).await;

@@ -277,7 +277,7 @@ async fn default(install: &Installation, request: Request) -> Response {
 /// folder's `workspaces/` (none if the accounts name no folder for it).
 pub fn layout_for(first: &crate::layout::Layout, row: &WorkspaceRow) -> Option<crate::layout::Layout> {
     let agent = crate::layout::default_agent();
-    (!row.folder.is_empty()).then(|| crate::layout::Layout::new(first.home(), first.data(), &row.folder, &agent))
+    (!row.folder.is_empty()).then(|| first.sibling(&row.folder, &agent))
 }
 
 /// Opens every workspace of the installation not served yet (and not archived), beside the first one's layout

@@ -12,6 +12,11 @@
 //! long that takes. If the file changed meanwhile, the proposal is merged into it as it is now (see `merge`: the
 //! changes made since and the proposal's, line by line, as git merges): where the two touch the same lines, it no longer
 //! applies, and nothing is written.
+//!
+//! A workspace's file may follow Polybius's default rules (see `conduct`): the default part first, kept by Polybius,
+//! then the workspace's own. Everything here changes only the own part: a proposal holding the default part has it
+//! taken off (`conduct::own_of`), its card shows the change to the own part, and the file is written with the default
+//! part as it is.
 
 use std::{fmt::Write as _, io::Write as _, path::Path};
 
@@ -34,8 +39,29 @@ pub fn current(layout: &Layout) -> std::io::Result<Option<String>> {
     }
 }
 
-/// `GET /api/space/instructions`: the workspace's `AGENTS.md` as it is (empty if there is none), for its heads to edit
-/// in its settings.
+/// The parts of the workspace's instructions `now` (none: no file): the default part, if they follow the default, and
+/// the own part (none: no file).
+fn parts_of(now: Option<&str>) -> (Option<&str>, Option<&str>) {
+    match now.map(crate::conduct::parts) {
+        Some(crate::conduct::Parts { default, own }) => (default, Some(own)),
+        None => (None, None),
+    }
+}
+
+/// What the settings show of the workspace's instructions `now` (none: no file): its own part, whether it follows the
+/// default, and the default's text as this version ships it.
+fn shown(now: Option<&str>) -> polybius_protocol::Instructions {
+    let (default, own) = parts_of(now);
+    polybius_protocol::Instructions {
+        content: own.unwrap_or_default().to_owned(),
+        base: None,
+        default: Some(crate::conduct::DEFAULT.to_owned()),
+        follows_default: Some(default.is_some()),
+    }
+}
+
+/// `GET /api/space/instructions`: the workspace's `AGENTS.md` as it is (its own part, empty if there is none, and
+/// whether it follows Polybius's default rules), for its heads to edit in its settings.
 pub async fn get(
     axum::extract::State(state): axum::extract::State<AppState>,
     crate::auth::CurrentUser(me): crate::auth::CurrentUser,
@@ -47,12 +73,13 @@ pub async fn get(
         tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
         crate::error::ApiError::Internal
     })?;
-    Ok(axum::Json(polybius_protocol::Instructions { content: content.unwrap_or_default(), base: None }))
+    Ok(axum::Json(shown(content.as_deref())))
 }
 
-/// `PUT /api/space/instructions`: a head writes the workspace's `AGENTS.md` from its settings, as an approved proposal
-/// is written (`apply`: the version before kept, a change made since the editing began merged in, or refused if the
-/// two clash), and every session of its agents under way is told to read it again.
+/// `PUT /api/space/instructions`: a head writes the workspace's `AGENTS.md` from its settings (its own part, and whether
+/// it follows Polybius's default rules), as an approved proposal is written (`apply`: the version before kept, a change
+/// made since the editing began merged in, or refused if the two clash), and every session of its agents under way is
+/// told to read it again.
 pub async fn put(
     axum::extract::State(state): axum::extract::State<AppState>,
     crate::auth::CurrentUser(me): crate::auth::CurrentUser,
@@ -64,11 +91,12 @@ pub async fn put(
         return Err(ApiError::BadRequest(polybius_protocol::words::words("{file} is too long.").with("file", INSTRUCTIONS)));
     }
     let layout = state.layout.clone();
-    let base = form.base.clone().filter(|b| !b.is_empty());
+    let base = form.base.clone();
     let content = form.content.clone();
+    let follows = form.follows_default;
     let written = tokio::task::spawn_blocking(move || {
         let _one = PROPOSALS_WRITE.lock().map_err(|_| Unwritten::Failed("locked".into()))?;
-        apply(&layout, base.as_deref(), &content, crate::db::now())
+        apply(&layout, base.as_deref(), &content, follows, crate::db::now())
     })
     .await
     .map_err(|_| ApiError::Internal)?;
@@ -90,7 +118,7 @@ pub async fn put(
     tracing::info!("{reached} session(s) of the agent told that {INSTRUCTIONS} changed");
     let layout = state.layout.clone();
     let now = tokio::task::spawn_blocking(move || current(&layout)).await.map_err(|_| ApiError::Internal)?;
-    Ok(axum::Json(polybius_protocol::Instructions { content: now.ok().flatten().unwrap_or_default(), base: None }))
+    Ok(axum::Json(shown(now.ok().flatten().as_deref())))
 }
 
 /// One write of the instructions from the settings at a time (a proposal's own are under the approvals' lock).
@@ -113,12 +141,28 @@ pub enum Applied {
     Merged,
 }
 
-/// Writes an approved proposal (`content`, made on `base`, the file as it was then; none: there was none) at `at`: as
-/// it is, if the file is still `base`; else merged with the changes made since (see `merge`), unless the two clash.
-pub fn apply(layout: &Layout, base: Option<&str>, content: &str, at: i64) -> Result<Applied, Unwritten> {
+/// Writes an approved proposal (`content`, the workspace's own part, made on `base`, the own part as it was then; none:
+/// there was no file) at `at`: as it is, if the own part is still `base`; else merged with the changes made since (see
+/// `merge`), unless the two clash. The file follows the default as it does, unless `follows` says otherwise: then the
+/// default part (as Polybius keeps it) comes first, and anything of it in `content` is taken off.
+pub fn apply(layout: &Layout, base: Option<&str>, content: &str, follows: Option<bool>, at: i64) -> Result<Applied, Unwritten> {
     let now = current(layout).map_err(|e| Unwritten::Failed(format!("could not read it: {e}")))?;
-    let (applied, text) = resolve(now.as_deref(), base, content)?;
-    if let Some(text) = text {
+    let (default, own_now) = parts_of(now.as_deref());
+    let follows = follows.unwrap_or(default.is_some());
+    // (No file, and no own part, are one to whoever writes the own part.)
+    let base = match (own_now, base) {
+        (Some(""), None) => Some(""),
+        (None, Some("")) => None,
+        _ => base,
+    };
+    let content = match follows {
+        true => crate::conduct::own_of(content, Some(default.unwrap_or(crate::conduct::DEFAULT))).to_owned(),
+        false => crate::conduct::without_mark(content),
+    };
+    let (applied, own) = resolve(own_now, base, &content)?;
+    let own = own.as_deref().or(own_now).unwrap_or_default();
+    let text = if follows { crate::conduct::compose(own) } else { own.to_owned() };
+    if now.as_deref() != Some(text.as_str()) {
         write(layout, now.as_deref(), &text, at)?;
     }
     Ok(applied)
@@ -169,7 +213,7 @@ pub fn merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
 }
 
 /// For each line of `old`, the line of `new` it stays as, if it does (the longest common run of lines, see `script`).
-fn matched(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
+pub(crate) fn matched(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     let mut stays = vec![None; old.len()];
     let (mut i, mut j) = (0, 0);
     for (line, _) in script(old, new) {
@@ -435,22 +479,25 @@ pub fn diff(old: &str, new: &str) -> Diff {
 }
 
 /// When a piece of work ends: the agent's proposals, each if it differs from the file, go on their cards (see
-/// `approvals`): one for the workspace's `AGENTS.md` to every head, each in their direct conversation with the agent;
+/// `approvals`): one for the workspace's `AGENTS.md` to every head, each in their direct conversation with the agent
+/// (for its own part: a file that follows the default has the default part taken off the proposal);
 /// one for a channel's (`proposals/<repository>/AGENTS.md`) to that channel's leads and the heads, in the channel. The
 /// work was asked in `channel` (in the thread `thread_root`, by `asker`): a proposal that cannot be put is said there.
 pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>, asker: &User, agent: &User) {
     let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
     if let Some(content) = taken(state, &place, crate::work::take_proposal(state, MAX_PROPOSAL).await, INSTRUCTIONS).await {
-        let base = match current(&state.layout) {
-            Ok(base) => base,
+        let now = match current(&state.layout) {
+            Ok(now) => now,
             Err(e) => {
                 tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
                 return;
             }
         };
-        if base.as_deref() != Some(content.as_str()) {
-            let diff = diff(base.as_deref().unwrap_or_default(), &content);
-            match crate::approvals::propose(state, &place, &diff, base.as_deref(), &content).await {
+        let (default, base) = parts_of(now.as_deref());
+        let content = crate::conduct::own_of(&content, default);
+        if base != Some(content) {
+            let diff = diff(base.unwrap_or_default(), content);
+            match crate::approvals::propose(state, &place, &diff, base, content).await {
                 Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
                 Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
             }
@@ -649,22 +696,61 @@ mod tests {
         std::fs::create_dir_all(layout.root()).unwrap();
         let file = layout.instructions();
         let read = || std::fs::read_to_string(&file).unwrap();
-        assert_eq!(apply(&layout, None, "one\ntwo\nthree\n", 1_000), Ok(Applied::Made));
-        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", 2_000), Ok(Applied::Written));
+        assert_eq!(apply(&layout, None, "one\ntwo\nthree\n", None, 1_000), Ok(Applied::Made));
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", None, 2_000), Ok(Applied::Written));
         // Proposed on the version before: merged with what changed since.
-        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "zero\none\ntwo\nthree\n", 3_000), Ok(Applied::Merged));
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "zero\none\ntwo\nthree\n", None, 3_000), Ok(Applied::Merged));
         assert_eq!(read(), "zero\none\n2\nthree\n");
         assert_eq!(std::fs::read_dir(layout.instructions_history()).unwrap().count(), 2);
         // The same change made meanwhile: nothing more to write.
-        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", 4_000), Ok(Applied::Merged));
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\n2\nthree\n", None, 4_000), Ok(Applied::Merged));
         assert_eq!(std::fs::read_dir(layout.instructions_history()).unwrap().count(), 2);
         // Clashing with what changed since: nothing is written.
-        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\nTWO\nthree\n", 5_000), Err(Unwritten::Changed));
+        assert_eq!(apply(&layout, Some("one\ntwo\nthree\n"), "one\nTWO\nthree\n", None, 5_000), Err(Unwritten::Changed));
         assert_eq!(read(), "zero\none\n2\nthree\n");
         // Gone since: nothing to merge into.
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(apply(&layout, Some("one\n"), "one\ntwo\n", 6_000), Err(Unwritten::Changed));
+        assert_eq!(apply(&layout, Some("one\n"), "one\ntwo\n", None, 6_000), Err(Unwritten::Changed));
         assert!(!file.exists());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn only_the_own_part_changes_and_the_default_part_stays_polybiuss() {
+        use crate::conduct::{DEFAULT, MARK, compose};
+        let data = std::env::temp_dir().join(format!("polybius-instructions-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let layout = Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        let read = || current(&layout).unwrap();
+        // Following the default, from no file: the default, then the own part.
+        assert_eq!(apply(&layout, None, "# Ours\n", Some(true), 1_000), Ok(Applied::Made));
+        assert_eq!(read().as_deref(), Some(compose("# Ours\n").as_str()));
+        // A change of the own part, made on the own part as it was; the whole file proposed comes to the same.
+        assert_eq!(apply(&layout, Some("# Ours\n"), "# Ours\n\nBe brief.\n", None, 2_000), Ok(Applied::Written));
+        assert_eq!(read().as_deref(), Some(compose("# Ours\n\nBe brief.\n").as_str()));
+        let whole = compose("# Ours\n\nBe brief.\nBe kind.\n");
+        assert_eq!(apply(&layout, Some("# Ours\n\nBe brief.\n"), &whole, None, 3_000), Ok(Applied::Written));
+        assert_eq!(read().as_deref(), Some(whole.as_str()));
+        // Merged with a change of the own part made since.
+        assert_eq!(apply(&layout, Some("# Ours\n\nBe brief.\n"), "# Rules\n\nBe brief.\n", None, 4_000), Ok(Applied::Merged));
+        assert_eq!(read().as_deref(), Some(compose("# Rules\n\nBe brief.\nBe kind.\n").as_str()));
+        // No longer following: the own part alone.
+        let own = "# Rules\n\nBe brief.\nBe kind.\n";
+        assert_eq!(apply(&layout, Some(own), own, Some(false), 5_000), Ok(Applied::Written));
+        assert_eq!(read().as_deref(), Some(own));
+        // A head who writes the default's text as its own (the settings no longer copy it there): it stays, as its own,
+        // and the line never.
+        let kept = format!("{DEFAULT}\n{MARK}\n{own}");
+        assert_eq!(apply(&layout, Some(own), &kept, Some(false), 6_000), Ok(Applied::Written));
+        assert_eq!(read().as_deref(), Some(format!("{DEFAULT}\n{own}").as_str()));
+        // Following again, with no own part: an empty own part and no file are one.
+        std::fs::remove_file(layout.instructions()).unwrap();
+        assert_eq!(apply(&layout, Some(""), "", Some(true), 7_000), Ok(Applied::Made));
+        assert_eq!(read().as_deref(), Some(compose("").as_str()));
+        assert_eq!(apply(&layout, None, "Ours.\n", None, 8_000), Ok(Applied::Written));
+        assert_eq!(read().as_deref(), Some(compose("Ours.\n").as_str()));
         std::fs::remove_dir_all(&data).unwrap();
     }
 

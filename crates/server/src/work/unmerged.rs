@@ -1,12 +1,12 @@
 //! The agent's work left on branches of their own, not on their channel's main branch: commits that clashed with what
 //! the main branch got meanwhile, work stopped or cut short by a restart, work kept from an earlier request, commits
 //! held for their authorship (see `authorship`). Each such branch is kept in the database until its commits reach the
-//! main branch, or a design branch (`design/…`, see `designs`) for a design's work, or the branch is gone; the agent is told of the
-//! ones it may merge as each of its turns begins, so none is forgotten; those held for their authorship it is told to
-//! leave, for a head decides them. Each branch is its agent's, by its name (`<username>/…`, see `work::branch_off`): an
-//! agent is told only of its own. When someone else's change to a channel's repository (a person's push, a pull request
-//! merged, another agent's work) takes one of them onto the main branch or a design branch, or deletes it, its agent is told
-//! so where that work was asked (see `after_change`).
+//! main branch, or a design branch (`design/…`, see `designs`) for a design's work, or the branch is gone; the agent is
+//! told of the ones it may merge as each of its turns begins, so none is forgotten; those held for their authorship it
+//! is told to leave, for a head decides them. Each branch is its agent's, by its name (`<username>/…`, see
+//! `work::branch_off`): an agent is told only of its own. When someone else's change to a channel's repository (a
+//! person's push, a pull request merged, another agent's work) takes one of them onto the main branch or a design
+//! branch, or deletes it, its agent is told so where that work was asked (see `after_change`).
 
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -22,10 +22,11 @@ const TOLD_AT_MOST: usize = 20;
 pub(crate) struct Unmerged {
     pub channel: Id,
     pub branch: String,
-    /// Why it is there: `clashing`, `stopped`, `kept` or `rewritten`; `authorship` (held for whom its commits are
-    /// attributed to, until a head decides), `authorship-denied` (a head denied them), `instructions` (held for the
-    /// `AGENTS.md` files they change, until the channel's leads or a head decide), `instructions-denied`, or `approved`
-    /// (held only for commits another card held, which was approved since).
+    /// Why it is there: `clashing`, `stopped`, `kept`, `rewritten` or `removed` (the agent was taken out of the
+    /// channel); `authorship` (held for whom its commits are attributed to, until a head decides), `authorship-denied`
+    /// (a head denied them), `instructions` (held for the instructions they change: `AGENTS.md`, `CLAUDE.md`,
+    /// `.claude/…`, until the channel's leads or a head decide), `instructions-denied`, or `approved` (held only for
+    /// commits another card held, which was approved since).
     pub why: String,
     /// The files that clashed, if it clashed; the commits held, if they were held for a card.
     pub files: Vec<String>,
@@ -57,8 +58,8 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
     }
 }
 
-/// The branches of a channel that hold the agent's commits for a card (for their authorship, or for the `AGENTS.md`
-/// files they change: waiting, or denied).
+/// The branches of a channel that hold the agent's commits for a card (for their authorship, or for the instructions
+/// they change: waiting, or denied).
 pub(crate) async fn held(state: &AppState, channel: Id) -> Vec<Unmerged> {
     use super::authorship::{DENIED, HELD, INSTRUCTIONS_DENIED, INSTRUCTIONS_HELD};
     let held = [HELD, DENIED, INSTRUCTIONS_HELD, INSTRUCTIONS_DENIED];
@@ -262,7 +263,7 @@ pub(crate) struct Listed {
     pub why: String,
     /// Its work was asked in the place the agent works in.
     pub here: bool,
-    /// Its commits wait for a card (held for their authorship or the `AGENTS.md` files they change, or denied): the
+    /// Its commits wait for a card (held for their authorship or the instructions they change, or denied): the
     /// agent leaves it.
     pub held: bool,
 }
@@ -287,13 +288,14 @@ pub(crate) async fn listed(state: &AppState, me: &User, asker: &User, place: Opt
             "stopped" => ("unfinished: stopped, failed or cut short by a restart".to_owned(), false),
             "kept" => ("unfinished, from an earlier request".to_owned(), false),
             "rewritten" => (format!("it does not build on {main}"), false),
+            super::REMOVED => ("you were taken out of the channel while you worked".to_owned(), false),
             "approved" => ("held for the authorship of commits a head approved since".to_owned(), false),
             super::authorship::HELD => ("waiting for a head's decision".to_owned(), true),
             super::authorship::DENIED => ("a head denied them".to_owned(), true),
             super::authorship::INSTRUCTIONS_HELD => {
-                ("they change an AGENTS.md: waiting for the channel's leads or a head".to_owned(), true)
+                ("they change instructions: waiting for the channel's leads or a head".to_owned(), true)
             }
-            super::authorship::INSTRUCTIONS_DENIED => ("they change an AGENTS.md, and were denied".to_owned(), true),
+            super::authorship::INSTRUCTIONS_DENIED => ("they change instructions, and were denied".to_owned(), true),
             other => (other.to_owned(), false),
         };
         found.push(Listed {
@@ -341,9 +343,10 @@ pub(crate) async fn told(state: &AppState, me: &User, asker: &User, place: Place
     if !held.is_empty() {
         told.push(format!(
             "These branches hold commits of yours that wait for a card (attributed to someone else than whom you worked \
-             for, or you, which a head alone decides; or changing an AGENTS.md, which the channel's leads or a head \
-             decide):\n{}\nLeave them: never merge them yourself; if their changes are still wanted, ask whoever asked \
-             for them.",
+             for, or you, which a head alone decides; or changing instructions: an AGENTS.md, a CLAUDE.md, a \
+             CLAUDE.local.md, anything in a .claude folder or the root's .mcp.json, which the channel's leads or a head \
+             decide):\n{}\nLeave them: never merge them yourself; if their changes are still wanted, ask whoever \
+             asked for them.",
             listed(held)
         ));
     }

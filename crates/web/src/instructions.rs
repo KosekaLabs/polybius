@@ -2,6 +2,9 @@
 //! instructions every agent here follows, before each channel's own) and a channel's (in its details, by whoever may
 //! change its files: the instructions for work in that channel, at its repository's root). A text field of code, and
 //! below it its Undo and Save, always there, greyed until the text changes.
+//!
+//! The workspace's may follow Polybius's default rules: a switch says whether it does, the default's text is shown
+//! above (read only, kept current by Polybius's updates), and the field holds only the workspace's own rules.
 
 use polybius_protocol::{Id, Instructions, NoteContent, SaveNote};
 use sycamore::prelude::*;
@@ -12,9 +15,33 @@ use crate::{api, i18n::tr, store::Store};
 /// The file's name, at the root of the workspace's folder or of a channel's repository.
 const FILE: &str = "AGENTS.md";
 
-/// The editor: `text` as it is typed, `saved` as it was read or last saved (none until read), `save` keeps `text`.
-fn editor(text: Signal<String>, saved: Signal<Option<String>>, locked: bool, busy: Signal<bool>, save: impl Fn() + Copy + 'static) -> View {
-    let changed = move || saved.with(|s| s.as_ref().is_some_and(|s| text.with(|t| t != s)));
+/// What else an editor saves beside its text (the workspace's: whether it follows the default): whether it changed,
+/// and how Undo puts it back.
+#[derive(Clone, Copy)]
+pub(crate) struct Also<C: Fn() -> bool + Copy + 'static, U: Fn() + Copy + 'static> {
+    changed: C,
+    undo: U,
+}
+
+/// Nothing else.
+pub(crate) fn nothing_else() -> Also<impl Fn() -> bool + Copy + 'static, impl Fn() + Copy + 'static> {
+    Also { changed: || false, undo: || {} }
+}
+
+/// The editor (an `AGENTS.md`'s, and an agent's local system prompt's): `label` names its field, `text` as it is typed,
+/// `saved` as it was read or last saved (none until read), `also` what else is saved with it, `save` keeps them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn editor(
+    label: &'static str,
+    text: Signal<String>,
+    saved: Signal<Option<String>>,
+    locked: bool,
+    busy: Signal<bool>,
+    also: Also<impl Fn() -> bool + Copy + 'static, impl Fn() + Copy + 'static>,
+    placeholder: impl Fn() -> &'static str + 'static,
+    save: impl Fn() + Copy + 'static,
+) -> View {
+    let changed = move || saved.with(|s| s.as_ref().is_some_and(|s| text.with(|t| t != s))) || (also.changed)();
     let foot = if locked {
         view! {}
     } else {
@@ -22,6 +49,7 @@ fn editor(text: Signal<String>, saved: Signal<Option<String>>, locked: bool, bus
             div(class="form-foot") {
                 button(r#type="button", class="btn", disabled=move || !changed(), on:click=move |_| {
                     if let Some(s) = saved.get_clone() { text.set(s); }
+                    (also.undo)();
                 }) { (tr("Undo")) }
                 button(r#type="submit", class="btn btn-primary", disabled=move || !changed() || busy.get()) { (tr("Save")) }
             }
@@ -32,11 +60,11 @@ fn editor(text: Signal<String>, saved: Signal<Option<String>>, locked: bool, bus
             textarea(
                 class="field instructions-field",
                 rows="14",
-                aria-label=FILE,
+                aria-label=label,
                 "spellcheck"="false",
                 readonly=locked,
                 disabled=move || saved.with(Option::is_none),
-                placeholder=tr("Instructions for the agents, in Markdown…"),
+                placeholder=placeholder,
                 bind:value=text,
             )
             (foot)
@@ -44,24 +72,41 @@ fn editor(text: Signal<String>, saved: Signal<Option<String>>, locked: bool, bus
     }
 }
 
-/// The workspace's `AGENTS.md`, in its settings (the heads): what every agent here reads first. Saved, each session of
-/// its agents under way is told to read it again; a change made meanwhile (an agent's proposal approved) is merged in.
+/// The workspace's `AGENTS.md`, in its settings (the heads): what every agent here reads first. Whether it begins with
+/// Polybius's default rules (shown, read only, while it does), then the workspace's own, in the field. Turned off, only
+/// the workspace's own rules remain: the default's text is not copied into the field.
+/// Saved, each session of its agents under way is told to read it again; a change made meanwhile (an agent's proposal
+/// approved) is merged in.
 pub fn workspace_card(store: Store) -> View {
     let text = create_signal(String::new());
     let saved = create_signal(None::<String>);
+    let follows = create_signal(false);
+    let followed = create_signal(false);
+    let default = create_signal(String::new());
     let busy = create_signal(false);
+    let take = move |got: Instructions| {
+        text.set(got.content.clone());
+        follows.set(got.follows_default.unwrap_or(false));
+        followed.set(got.follows_default.unwrap_or(false));
+        if let Some(rules) = got.default {
+            default.set(rules);
+        }
+        saved.set(Some(got.content));
+    };
     spawn_local(async move {
         match api::get::<Instructions>("/api/space/instructions").await {
-            Ok(got) if saved.is_alive() => {
-                text.set(got.content.clone());
-                saved.set(Some(got.content));
-            }
+            Ok(got) if saved.is_alive() => take(got),
             Ok(_) => {}
             Err(e) => store.fail(e),
         }
     });
     let save = move || {
-        let form = Instructions { content: text.get_clone(), base: saved.get_clone() };
+        let form = Instructions {
+            content: text.get_clone(),
+            base: saved.get_clone(),
+            default: None,
+            follows_default: Some(follows.get()),
+        };
         busy.set(true);
         spawn_local(async move {
             let done = api::put::<Instructions>("/api/space/instructions", &form).await;
@@ -71,18 +116,48 @@ pub fn workspace_card(store: Store) -> View {
             busy.set(false);
             match done {
                 Ok(now) => {
-                    text.set(now.content.clone());
-                    saved.set(Some(now.content));
+                    take(now);
                     store.notice.set(Some(tr("AGENTS.md is saved: the agents read it again.").into()));
                 }
                 Err(e) => store.fail(e),
             }
         });
     };
+    // (The field keeps the workspace's own rules either way: the default's text never moves into it.)
+    let set_follows = move |on: bool| follows.set(on);
+    let also = Also { changed: move || follows.get() != followed.get(), undo: move || follows.set(followed.get_untracked()) };
+    let shown = move || {
+        follows.get().then(|| {
+            view! {
+                details(class="space-y-1/2") {
+                    summary(class="text-sm cursor-pointer") { (tr("Polybius's default rules")) }
+                    textarea(class="field instructions-field", rows="14", aria-label=tr("Polybius's default rules"), readonly=true, "spellcheck"="false", prop:value=move || default.get_clone())
+                }
+            }
+        })
+    };
+    let placeholder = move || {
+        if follows.get() { tr("This workspace's own rules, after the default's, in Markdown…") } else { tr("Instructions for the agents, in Markdown…") }
+    };
+    let body = view! {
+        div(class="space-y-1") {
+            ul(class="text-sm") {
+                li(class="setting-row py-1/2") {
+                    span {
+                        span(class="block") { (tr("Begin with Polybius's default rules")) }
+                        span(class="block text-xs text-faint") { (tr("General good practice for agents, kept current by Polybius's updates: this workspace's own rules follow them. Turned off, only its own rules remain.")) }
+                    }
+                    (crate::ui::switch(move || follows.get(), set_follows, tr("Begin with Polybius's default rules")))
+                }
+            }
+            (shown)
+            (editor(FILE, text, saved, false, busy, also, placeholder, save))
+        }
+    };
     crate::settings::card(
         "AGENTS.md",
         tr("The instructions every agent here follows, before each channel's own. Only the heads see and change them; an agent proposes a change, for a head to approve."),
-        editor(text, saved, false, busy, save),
+        body,
     )
 }
 
@@ -134,7 +209,7 @@ pub fn channel_section(store: Store, id: Id, locked: bool) -> View {
         div {
             span(class="label") { "AGENTS.md" }
             p(class="hint mt-0 mb-1/2") { (tr("The instructions agents follow for work in this channel, after the workspace's. Kept at its repository's root.")) }
-            (editor(text, saved, locked, busy, save))
+            (editor(FILE, text, saved, locked, busy, nothing_else(), || tr("Instructions for the agents, in Markdown…"), save))
         }
     }
 }
