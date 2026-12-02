@@ -2138,7 +2138,15 @@ async function steps(page) {
 			await refusing([{method: "PUT", path: apiPath("channels/\\d+/note")}])
 			await page.send("Input.insertText", {text: `\n\n${words}`})
 			await signInAgain()
-			if (!(await page.eval(`[...document.querySelectorAll(".note-body h1")].some((h) => h.textContent.trim() === "Plan")`))) await openPlan()
+			// (Signed in again on the page, the note shows again as it was; loaded again, the conversation may show
+			// instead: the note is opened then.)
+			const noteShown = `!!document.querySelector(".note-body, textarea.font-mono")`
+			await page.until(
+				`${noteShown} || (!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0)`,
+				"the note or the conversation, signed in again",
+				LOAD_MS
+			)
+			if (!(await page.eval(noteShown))) await openPlan()
 			await page.until(
 				`(async () => { const note = await fetch("/api/channels/${channelId}/note?path=.polybius/Plan.md"); return note.ok && (await note.json()).content.includes(${JSON.stringify(words)}) })()`,
 				"the words saved on the server",
