@@ -878,6 +878,35 @@ Retired: agents no longer ask for this, so nothing was done.'
     ALTER TABLE agent_jobs ADD COLUMN request_id INTEGER;
     ALTER TABLE agent_notices ADD COLUMN request_id INTEGER;
     ",
+    // The channels' slugs under way to their new ones (see `slugs`): each channel a batch moves, its slug and its
+    // repository's name before and after, why it moved and for whom, the steps done and what each moved, written in the
+    // same transaction as its new slug and removed once every step is done, so a move a stop cut short is finished at
+    // the next start. In every workspace, the batches whose links its messages followed already, by the workspace they
+    // came from (`slug_links_done`), so that step is never taken twice.
+    "
+    CREATE TABLE slug_moves (
+        batch INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        from_slug TEXT NOT NULL,
+        to_slug TEXT NOT NULL,
+        from_repository TEXT NOT NULL,
+        to_repository TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        why TEXT NOT NULL,
+        by_name TEXT NOT NULL,
+        steps TEXT NOT NULL DEFAULT '',
+        messages INTEGER NOT NULL DEFAULT 0,
+        memories INTEGER NOT NULL DEFAULT 0,
+        repositories INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (batch, channel_id)
+    );
+    CREATE TABLE slug_links_done (
+        origin INTEGER NOT NULL,
+        batch INTEGER NOT NULL,
+        PRIMARY KEY (origin, batch)
+    );
+    ",
 ];
 
 /// The database, shared by every request. Its one connection is behind a lock, so statements run one after another:

@@ -1421,6 +1421,7 @@
 	"Tokens written": "Jetons écrits",
 	"Too many workspaces are called {name}.": "Trop d’espaces de travail s’appellent {name}.",
 	"Too many channels are called {display_name}.": "Trop de canaux s’appellent {display_name}.",
+	"Polybius brought this channel's notes in line with renamed channels (commit {commit}).": "Polybius a mis les notes de ce canal en accord avec les canaux renommés (commit {commit}).",
 	"Too many files conflict to merge here.": "Trop de fichiers sont en conflit pour fusionner ici.",
 	"Too many files conflict to resolve them here: merge with git.": "Trop de fichiers sont en conflit pour les résoudre ici : fusionnez avec git.",
 	"Too many readings at once. Wait for one to end.": "Trop de lectures à la fois. Attendez qu’une se termine.",

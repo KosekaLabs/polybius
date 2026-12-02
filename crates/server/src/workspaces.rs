@@ -319,7 +319,9 @@ pub async fn start(state: &AppState) {
     crate::mentions::convert(state).await;
     crate::harness::setting::migrate(&state.db).await;
     crate::agents::ensure(state).await;
-    // (Before any agent's session starts, so that each has the channels under the slugs their names make.)
+    // (Before any session starts anew, so that it has the channels' copies and data folders under their repositories'
+    // names as they follow the slugs. A session its keeper held through the restart keeps its container, and them under
+    // the names they had, until it ends.)
     let settled = crate::slugs::settle(state).await;
     if settled > 0 {
         tracing::info!("{settled} channels' slugs were brought in line with their names");
