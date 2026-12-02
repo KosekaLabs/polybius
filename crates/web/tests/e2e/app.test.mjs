@@ -1996,17 +1996,23 @@ async function steps(page) {
 		const session = {name, value, domain, path, expires, httpOnly, secure, ...(sameSite ? {sameSite} : {})}
 		const port = new URL(site).port
 		assert.equal(found?.name, port === "3500" ? "polybius_session" : `polybius_session_${port}`, "the session cookie's name")
-		// The session ends under the open app (as when another server on the host took its cookie): the next action meets
-		// it, here a language chosen in the settings, and the sign-in shows at once, never an action failing without a word.
+		// The session ends under the open app (as when another server on the host took its cookie): whatever meets it
+		// first shows the sign-in at once, never an action failing without a word. Here a language chosen in the
+		// settings, unless the app's own requests met it first (the sign-in then shows already, the language unchanged).
 		await page.send("Network.setCookie", {...session, value: "no-one-s"})
-		await page.until(
-			`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
-				if (!pill) return null; pill.setAttribute("data-e2e", "language"); return true })()`,
-			"the Language menu"
-		)
-		await page.click('[data-e2e="language"]')
-		await mark("[role=option]", "Français", "french")
-		await page.click('[data-e2e="french"]')
+		const pill = `(() => { if (${heading("Sign in to Polybius")}) return "sign-in";
+			const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
+			if (!pill) return null; pill.setAttribute("data-e2e", "language"); return "pill" })()`
+		if ((await page.until(pill, "the Language menu, or the sign-in")) === "pill") {
+			try {
+				await page.click('[data-e2e="language"]')
+				await mark("[role=option]", "Français", "french")
+				await page.click('[data-e2e="french"]')
+			} catch (problem) {
+				// (The app met the ended session between two clicks: the sign-in took the settings' place.)
+				if (!(await page.eval(heading("Sign in to Polybius")))) throw problem
+			}
+		}
 		await page.until(heading("Sign in to Polybius"), "the sign-in", 10_000)
 		// Its own session back (the step's stand-in for signing in again), the app opens again, still in English.
 		await page.send("Network.setCookie", session)
