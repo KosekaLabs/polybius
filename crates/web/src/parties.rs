@@ -18,7 +18,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Device, Event, OldId, NewDirect, OnDevice, PartyStatus, Presence, Role, ToolUse, WritingTo,
+    Activity, Channel, ChannelKind, Device, Event, Id, OldId, NewDirect, OnDevice, PartyStatus, Presence, Role, ToolUse, WritingTo,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -682,13 +682,13 @@ pub fn new_conversation(store: Store) -> View {
 /// Whether what others do in a place shows above its editable bubble: everywhere but in a direct conversation itself,
 /// whose header says it (its other party's line, `line_in_header`). A thread's pane, which covers the header on a
 /// phone, still shows it.
-pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<OldId>) -> bool {
+pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<Id>) -> bool {
     kind != ChannelKind::Direct || thread_root.is_some()
 }
 
 /// What others are doing in a place (a conversation, or a thread in it), above its editable bubble: those whose draft
 /// shows there say it themselves, in their own bubble. Nothing in a direct conversation itself (`shown_above_bubble`).
-pub fn here(store: Store, channel_id: OldId, thread_root: Option<OldId>) -> View {
+pub fn here(store: Store, channel_id: OldId, thread_root: Option<Id>) -> View {
     let kind = untrack(|| store.channel(channel_id).map(|c| c.kind));
     if kind.is_some_and(|kind| !shown_above_bubble(kind, thread_root)) {
         return view! {};
@@ -919,10 +919,10 @@ mod tests {
     #[test]
     fn what_others_do_shows_above_the_bubble_but_in_a_direct_conversation() {
         assert!(shown_above_bubble(ChannelKind::Channel, None));
-        assert!(shown_above_bubble(ChannelKind::Channel, Some(7)));
+        assert!(shown_above_bubble(ChannelKind::Channel, Some(crate::test_ids::m(7))));
         // A direct conversation's header says it; its thread's pane, which may cover the header, still does.
         assert!(!shown_above_bubble(ChannelKind::Direct, None));
-        assert!(shown_above_bubble(ChannelKind::Direct, Some(7)));
+        assert!(shown_above_bubble(ChannelKind::Direct, Some(crate::test_ids::m(7))));
     }
 
     fn on(devices: &[(Device, &str)]) -> Vec<OnDevice> {

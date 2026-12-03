@@ -9,7 +9,7 @@
 //! is a shell's: `terminal.rs` shows it and acts on both). A time written in UTC shows in the reader's own time
 //! (`local_time`).
 
-use polybius_protocol::{Attachment, AttachmentKind, OldId, marks};
+use polybius_protocol::{Attachment, AttachmentKind, Id, OldId, marks};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
 use crate::highlight::{self, Lang};
@@ -213,7 +213,7 @@ fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<
 /// and those it placed so far. Outside a message there are none, and the text is left as it is.
 struct Files<'a> {
     list: Option<&'a [Attachment]>,
-    placed: Vec<OldId>,
+    placed: Vec<Id>,
     /// The message's conversation and author, for its voice messages to play (none in a live draft).
     from: Option<(OldId, OldId)>,
     /// Its voice messages are not placed: it is one voice message alone, which shows as its full player.
@@ -551,7 +551,7 @@ pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) ->
 /// its mark is (in a paragraph: in code, a link's words or a picture's description, by its name). Also says which
 /// files it placed: the others show after the text. A voice message placed shows as its pill, which plays (`from`: the
 /// message's conversation and author); a message that is one voice message alone places none (its full player shows).
-pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(OldId, OldId)>) -> (String, Vec<OldId>) {
+pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(OldId, OldId)>) -> (String, Vec<Id>) {
     let voice_apart = only_voice(source, files);
     let mut files = Files { list: Some(files), placed: Vec::new(), from, voice_apart };
     let html = render_in(source, usernames, Context::Message, &mut files);
@@ -818,8 +818,9 @@ mod tests {
     #[test]
     fn files_placed_in_a_message_show_as_chips_where_they_sit() {
         use polybius_protocol::marks::mark;
-        let file = |id: OldId, name: &str, kind: AttachmentKind| Attachment {
-            id,
+        use crate::test_ids::f;
+        let file = |n: i64, name: &str, kind: AttachmentKind| Attachment {
+            id: f(n),
             name: name.into(),
             mime: String::new(),
             size: 2048,
@@ -833,33 +834,34 @@ mod tests {
             file(3, "voice.webm", AttachmentKind::Voice),
             file(4, "\"><b>x.txt", AttachmentKind::File),
         ];
-        let (html, placed) = render_message(&format!("Look at {} and tell me.", mark(1)), &[], &files, None);
-        assert_eq!(placed, vec![1]);
-        assert!(html.starts_with(r#"<p>Look at <a class="file-chip" href="/api/files/1" target="_blank""#), "{html}");
+        let (html, placed) = render_message(&format!("Look at {} and tell me.", mark(f(1))), &[], &files, None);
+        assert_eq!(placed, vec![f(1)]);
+        assert!(html.starts_with(&format!(r#"<p>Look at <a class="file-chip" href="/api/files/{}" target="_blank""#, f(1))), "{html}");
         assert!(html.contains(r#"data-type="PNG""#) && html.ends_with("</a> and tell me.</p>\n"), "{html}");
         // In code, by its name and not placed; a voice message as its pill, which plays from its message; one of a
         // file it does not carry shows nothing; placed twice, a file shows once.
-        let body = format!("`{}` {} {} {} {}", mark(2), mark(3), mark(9), mark(1), mark(1));
+        let body = format!("`{}` {} {} {} {}", mark(f(2)), mark(f(3)), mark(f(9)), mark(f(1)), mark(f(1)));
         let (html, placed) = render_message(&body, &[], &files, Some((7, 8)));
-        assert_eq!(placed, vec![3, 1]);
+        assert_eq!(placed, vec![f(3), f(1)]);
         assert!(html.contains("<code>notes.pdf</code>"), "{html}");
         assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
         assert!(
-            html.contains(
-                r#"<span class="voice-chip" role="group" data-voice="3" data-ms="0" data-channel="7" data-author="8""#
-            ),
+            html.contains(&format!(
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="0" data-channel="7" data-author="8""#,
+                f(3)
+            )),
             "{html}"
         );
         assert!(!html.contains('\u{FFFC}'));
         // A message that is one voice message alone places none: its full player shows.
-        let (html, placed) = render_message(&format!(" {} ", mark(3)), &[], &files, None);
+        let (html, placed) = render_message(&format!(" {} ", mark(f(3))), &[], &files, None);
         assert!(placed.is_empty() && !html.contains("voice-chip"), "{html}");
         // A file to download says so, and its name is escaped.
-        let (html, _) = render_message(&mark(4), &[], &files, None);
+        let (html, _) = render_message(&mark(f(4)), &[], &files, None);
         assert!(html.contains(r#"download="&quot;&gt;&lt;b&gt;x.txt""#) && !html.contains("<b>"), "{html}");
-        assert!(html.contains(r#"href="/api/files/4?download=1""#), "{html}");
+        assert!(html.contains(&format!(r#"href="/api/files/{}?download=1""#, f(4))), "{html}");
         // Outside a message, the text is left as it is.
-        assert!(render(&format!("a{}", mark(1)), &[], None).contains('\u{FFFC}'));
+        assert!(render(&format!("a{}", mark(f(1))), &[], None).contains('\u{FFFC}'));
     }
 
     #[test]

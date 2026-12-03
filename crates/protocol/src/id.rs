@@ -178,7 +178,7 @@ pub enum Kind {
 impl Kind {
     /// The word that names the kind in what an old number's identifier is made from. A channel's is the one its folder
     /// was always named from, so that a channel's identifier and its folder's name are one.
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
             Kind::User => "user",
             Kind::Workspace => "workspace",

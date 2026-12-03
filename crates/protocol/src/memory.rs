@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{OldId, Timestamp};
+use crate::{Id, OldId, Timestamp};
 
 /// What a memory is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,8 +142,8 @@ pub struct Memory {
     pub due_at: Option<Timestamp>,
     /// Where it was written: the conversation, its thread, a message.
     pub source_channel: Option<OldId>,
-    pub source_thread: Option<OldId>,
-    pub source_message: Option<OldId>,
+    pub source_thread: Option<Id>,
+    pub source_message: Option<Id>,
     /// For whom the agent was working when it wrote it.
     pub asked_by: Option<OldId>,
     /// Who wrote its text as it is now: the agent, or a person who corrected it.

@@ -2554,9 +2554,9 @@ pub(crate) mod tests {
             let conn = state.db.conn().await;
             for (edited, rewritten) in [(Some(since + 1), None), (None, Some(since + 1)), (Some(5), Some(5)), (None, None)] {
                 conn.execute(
-                    "INSERT INTO messages (channel_id, author_id, body, created_at, edited_at, rewritten_at)
-                     VALUES (1, ?1, 'Text.', 0, ?2, ?3)",
-                    (users[0].id, edited, rewritten),
+                    "INSERT INTO messages (id, channel_id, author_id, body, created_at, edited_at, rewritten_at)
+                     VALUES (?4, 1, ?1, 'Text.', COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1, ?2, ?3)",
+                    (users[0].id, edited, rewritten, crate::ids::new()),
                 )
                 .await
                 .unwrap();

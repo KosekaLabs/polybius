@@ -40,7 +40,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, OldId, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
+    Channel, ChannelKind, Event, Id, OldId, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
     access::{self, Act, Standing},
     words::words,
 };
@@ -49,7 +49,7 @@ use serde::Deserialize;
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
     logbook::{self, Book, Entry},
 };
@@ -233,7 +233,7 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
                 by: row.get::<Option<OldId>>(19)?.unwrap_or_default(),
                 landed: row.get(20)?,
                 final_solution: row.get(21)?,
-                agreed_in: row.get(22)?,
+                agreed_in: row.id_if_any(22)?,
             }),
             None => None,
         };
@@ -246,7 +246,7 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
             asked_by: row.get(5)?,
             added_by: row.get(6)?,
             created_at: row.get(7)?,
-            message_id: row.get(8)?,
+            message_id: row.id_if_any(8)?,
             state: state_of(&state),
             agent_id: row.get(10)?,
             waiting_on: row.get(11)?,
@@ -559,7 +559,7 @@ pub struct Adding<'a> {
     /// Where it goes (1: first); last if none.
     pub rank: Option<u32>,
     /// The message it was asked in.
-    pub message: Option<OldId>,
+    pub message: Option<Id>,
 }
 
 /// Adds a task to its list for the person `person` (who asks for it), by `agent` if an agent puts it there for them.
@@ -624,7 +624,7 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
                         V::Integer(person.id),
                         V::Integer(agent.map_or(person.id, |a| a.id)),
                         V::Integer(at),
-                        adding.message.map_or(V::Null, V::Integer),
+                        adding.message.into(),
                         V::Text(id.clone()),
                     ],
                 ),
@@ -844,7 +844,7 @@ pub async fn set_state(
 /// for it, a head, or the channel's lead: those who may drop it), themselves (never an agent writing in their name, a
 /// notification or Polybius's own words), after the task was asked and not as its request, in a conversation `person`
 /// sees.
-async fn agreed(state: &AppState, person: &User, list: &List, task: &Task, id: OldId) -> ApiResult<bool> {
+async fn agreed(state: &AppState, person: &User, list: &List, task: &Task, id: Id) -> ApiResult<bool> {
     let Some(message) = crate::chat::message_by_id(&state.db, id).await? else { return Ok(false) };
     if message.via.is_some() || message.push.is_some() || message.by_polybius {
         return Ok(false);
@@ -874,7 +874,7 @@ pub struct Patching<'a> {
     /// The final, clean solution still to come.
     pub final_solution: &'a str,
     /// The message in which whoever asked for the task agreed to a temporary solution (needed of an agent).
-    pub agreed_in: Option<OldId>,
+    pub agreed_in: Option<Id>,
 }
 
 /// Records on `task` (open) a temporary solution that landed, for `person`, who may add to its list: the task stays in
@@ -1421,13 +1421,13 @@ mod tests {
         the_request["agreed"] = json!(1);
         assert!(task(the_request).await.unwrap_err().contains("ask them first"));
         let conn = state.db.conn().await;
+        let okay = crate::ids::new();
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (3, 2, NULL, 'OK for now.', ?1)",
-            [crate::db::now() + 1],
+            "INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at) VALUES (?2, 3, 2, NULL, 'OK for now.', ?1)",
+            (crate::db::now() + 1, okay),
         )
         .await
         .unwrap();
-        let okay = conn.last_insert_rowid();
         drop(conn);
         let mut agreed = patch;
         agreed["agreed"] = json!(okay);

@@ -22,9 +22,15 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{OldId, Message, MessageHistory, MessageVersion};
+use polybius_protocol::{Id, Message, MessageHistory, MessageVersion, OldId};
 
-use crate::{AppState, auth::CurrentUser, db::Db, error::ApiResult, handle_history::Holders};
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    db::{Db, RowIds},
+    error::ApiResult,
+    handle_history::Holders,
+};
 
 pub mod delta;
 pub mod notice;
@@ -32,8 +38,8 @@ pub mod notice;
 /// The setting that says a workspace's histories keep their texts as the messages are, with mentions by id.
 pub(crate) const CONVERTED: &str = "message_edits_by_id";
 
-/// The setting that says how far a conversion of the histories went (see `convert_in`): the last message whose history
-/// it wrote, every history up to it being converted. Written in the transaction that writes that history, and removed
+/// The setting that says how far a conversion of the histories went (see `convert_in`): the moment of the last message
+/// whose history it wrote (its place in the order: see `MessageAt`), every history up to it being converted. Written in the transaction that writes that history, and removed
 /// once they all are (`CONVERTED`).
 const THROUGH: &str = "message_edits_by_id_through";
 
@@ -105,7 +111,7 @@ impl History {
 /// text replaced. Answers whether it changed the text: the same text as kept (a mention typed in another case, say)
 /// keeps no edit and leaves the message as it was, unless files were added to it or taken off (`files`), which date it
 /// anew; its history begins all the same, so it still says it was posted with that text.
-pub(crate) async fn edit(conn: &turso::Connection, id: OldId, after: &str, at: i64, files: bool) -> turso::Result<bool> {
+pub(crate) async fn edit(conn: &turso::Connection, id: Id, after: &str, at: i64, files: bool) -> turso::Result<bool> {
     let changed = keep(conn, id, after, at, false).await?;
     if changed || files {
         conn.execute("UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3", (after, at, id)).await?;
@@ -116,7 +122,7 @@ pub(crate) async fn edit(conn: &turso::Connection, id: OldId, after: &str, at: i
 /// Polybius edits the message `id`'s text to `after` (as kept) at `at`, as its links follow a renamed channel or
 /// workspace, on `conn`, which the caller holds (in its transaction): the edit is kept as Polybius's, and the message
 /// says when, apart from its author's edits (`rewritten_at`), so that no one reads it as edited since.
-pub(crate) async fn rewrite(conn: &turso::Connection, id: OldId, after: &str, at: i64) -> turso::Result<()> {
+pub(crate) async fn rewrite(conn: &turso::Connection, id: Id, after: &str, at: i64) -> turso::Result<()> {
     if keep(conn, id, after, at, true).await? {
         conn.execute("UPDATE messages SET body = ?1, rewritten_at = ?2 WHERE id = ?3", (after, at, id)).await?;
     }
@@ -126,7 +132,7 @@ pub(crate) async fn rewrite(conn: &turso::Connection, id: OldId, after: &str, at
 /// Keeps an edit of the message `id` to `after`, at `at`, by Polybius or its author, after its text as kept: false if
 /// it changes nothing (its history begun all the same). A text changed around the history (`stored`) is kept first as
 /// Polybius's edit, at the same time.
-async fn keep(conn: &turso::Connection, id: OldId, after: &str, at: i64, by_polybius: bool) -> turso::Result<bool> {
+async fn keep(conn: &turso::Connection, id: Id, after: &str, at: i64, by_polybius: bool) -> turso::Result<bool> {
     let Some((before, since)) = stored(conn, id).await? else { return Ok(false) };
     if by_polybius && after == before {
         return Ok(false);
@@ -159,7 +165,7 @@ async fn keep(conn: &turso::Connection, id: OldId, after: &str, at: i64, by_poly
 /// Inserts the edit `n` of the message `id`, from `before` to `after`.
 async fn add(
     conn: &turso::Connection,
-    id: OldId,
+    id: Id,
     n: i64,
     at: i64,
     before: &str,
@@ -174,7 +180,7 @@ async fn add(
 
 /// The message `id`'s text as kept, and when it took its place (its last edit, its author's or Polybius's, else its
 /// posting), if it exists.
-async fn stored(conn: &turso::Connection, id: OldId) -> turso::Result<Option<(String, i64)>> {
+async fn stored(conn: &turso::Connection, id: Id) -> turso::Result<Option<(String, i64)>> {
     let sql = "SELECT body, created_at, edited_at, rewritten_at FROM messages WHERE id = ?1";
     let mut rows = conn.query(sql, [id]).await?;
     let Some(row) = rows.next().await? else { return Ok(None) };
@@ -184,7 +190,7 @@ async fn stored(conn: &turso::Connection, id: OldId) -> turso::Result<Option<(St
 
 /// The number of the last version kept of the message `id` and its text, rebuilt (or why it cannot be), if its
 /// history has begun.
-async fn last_kept(conn: &turso::Connection, id: OldId) -> turso::Result<Option<(i64, Result<String, String>)>> {
+async fn last_kept(conn: &turso::Connection, id: Id) -> turso::Result<Option<(i64, Result<String, String>)>> {
     let mut rows = conn.query("SELECT n, change FROM message_edits WHERE message_id = ?1 ORDER BY n", [id]).await?;
     let mut last: Option<(i64, Result<String, String>)> = None;
     while let Some(row) = rows.next().await? {
@@ -236,7 +242,7 @@ pub async fn history(db: &Db, message: &Message) -> ApiResult<History> {
 }
 
 /// How many edits of the message `id` its author made after the time `since` (Polybius's are not news to anyone).
-pub async fn count_since(db: &Db, id: OldId, since: i64) -> ApiResult<i64> {
+pub async fn count_since(db: &Db, id: Id, since: i64) -> ApiResult<i64> {
     let conn = db.conn().await;
     let sql = "SELECT COUNT(*) FROM message_edits WHERE message_id = ?1 AND n > 0 AND at > ?2 AND by_polybius = 0";
     let mut rows = conn.query(sql, (id, since)).await?;
@@ -318,26 +324,26 @@ struct Stored {
 /// conversion cut short (a failure, a stop) takes up after the last history it wrote, and never converts one twice
 /// (a history converted already would be read again as if its mentions were handles).
 pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<Converted, String> {
-    let through: OldId = match crate::db::setting(db, THROUGH).await {
-        Ok(through) => through.and_then(|t| t.parse().ok()).unwrap_or(0),
+    let through: i64 = match crate::db::setting(db, THROUGH).await {
+        Ok(through) => through.and_then(|t| t.parse().ok()).unwrap_or(crate::chat::BEFORE_EVERY),
         Err(e) => return Err(format!("how far the histories' conversion went could not be read ({e:?})")),
     };
-    let mut found: Vec<(OldId, Stored, Vec<Row>)> = Vec::new();
+    let mut found: Vec<(Id, i64, Stored, Vec<Row>)> = Vec::new();
     {
         let conn = db.conn().await;
-        let sql = "SELECT e.message_id, m.body, m.edited_at, e.n, e.at, e.change, e.by_polybius
-                   FROM message_edits e JOIN messages m ON m.id = e.message_id WHERE e.message_id > ?1
-                   ORDER BY e.message_id, e.n";
+        let sql = "SELECT e.message_id, m.body, m.edited_at, e.n, e.at, e.change, e.by_polybius, m.created_at
+                   FROM message_edits e JOIN messages m ON m.id = e.message_id WHERE m.created_at > ?1
+                   ORDER BY m.created_at, e.n";
         let read = async {
             let mut rows = conn.query(sql, [through]).await?;
             while let Some(row) = rows.next().await? {
-                let id: OldId = row.get(0)?;
+                let id = row.id(0)?;
                 let edit = (row.get(3)?, row.get(4)?, row.get(5)?, row.get::<i64>(6)? != 0);
                 match found.last_mut() {
-                    Some((last, _, edits)) if *last == id => edits.push(edit),
+                    Some((last, _, _, edits)) if *last == id => edits.push(edit),
                     _ => {
                         let stored = Stored { body: row.get(1)?, edited_at: row.get(2)? };
-                        found.push((id, stored, vec![edit]));
+                        found.push((id, row.get(7)?, stored, vec![edit]));
                     }
                 }
             }
@@ -346,7 +352,7 @@ pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<Conve
         read.await.map_err(|e| format!("the histories could not be read ({e})"))?;
     }
     let mut done = Converted { read: found.len(), ..Converted::default() };
-    for (id, stored, kept) in found {
+    for (id, posted_at, stored, kept) in found {
         let Some((rows, outcome)) = converted(id, &stored, &kept, holders) else { continue };
         done.changed += 1;
         done.by_polybius += usize::from(outcome == Outcome::ByPolybius);
@@ -363,7 +369,7 @@ pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<Conve
                 conn.execute(sql, (id, *n, *at, change.as_str(), i64::from(*by_polybius))).await?;
             }
             let sql = "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)";
-            conn.execute(sql, (THROUGH, id.to_string())).await?;
+            conn.execute(sql, (THROUGH, posted_at.to_string())).await?;
             #[cfg(test)]
             tests::fail_at(id)?;
             Ok::<_, turso::Error>(())
@@ -414,7 +420,7 @@ fn without_mentions(text: &str) -> String {
 
 /// The rows of the message `id`'s history (`kept`, its texts with handles) with its texts as kept (`stored`, the message
 /// as it is now), each mention by id (see `convert_in`), and how it ended, if they change.
-fn converted(id: OldId, stored: &Stored, kept: &[Row], holders: &Holders) -> Option<(Vec<Row>, Outcome)> {
+fn converted(id: Id, stored: &Stored, kept: &[Row], holders: &Holders) -> Option<(Vec<Row>, Outcome)> {
     let [(0, first_at, first, _), ..] = kept else {
         tracing::error!("Message {id}'s history has no first version: it is left as it is");
         return None;
@@ -472,19 +478,19 @@ fn converted(id: OldId, stored: &Stored, kept: &[Row], holders: &Holders) -> Opt
 
 /// The messages of the workspace whose database is `db` whose history cannot be read back (an edit that does not fit
 /// the version before it), each with why: none, once their histories are sound.
-pub async fn unreadable(db: &Db) -> Result<Vec<(OldId, String)>, String> {
+pub async fn unreadable(db: &Db) -> Result<Vec<(Id, String)>, String> {
     let conn = db.conn().await;
     let read = async {
         let mut rows = conn.query("SELECT message_id, n, change FROM message_edits ORDER BY message_id, n", ()).await?;
         let mut broken = Vec::new();
-        let mut last: Option<(OldId, Result<String, String>)> = None;
-        let close = |last: Option<(OldId, Result<String, String>)>, broken: &mut Vec<(OldId, String)>| {
+        let mut last: Option<(Id, Result<String, String>)> = None;
+        let close = |last: Option<(Id, Result<String, String>)>, broken: &mut Vec<(Id, String)>| {
             if let Some((id, Err(problem))) = last {
                 broken.push((id, problem));
             }
         };
         while let Some(row) = rows.next().await? {
-            let (id, n, change): (OldId, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let (id, n, change): (Id, i64, String) = (row.id(0)?, row.get(1)?, row.get(2)?);
             last = match last {
                 Some((at, text)) if at == id => Some((
                     id,
@@ -507,7 +513,7 @@ pub async fn unreadable(db: &Db) -> Result<Vec<(OldId, String)>, String> {
 }
 
 /// Forgets the edits of the messages `ids` (deleted).
-pub async fn forget(db: &Db, ids: &[OldId]) -> ApiResult<()> {
+pub async fn forget(db: &Db, ids: &[Id]) -> ApiResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -545,7 +551,7 @@ pub fn after_posting(ms: i64) -> String {
 pub async fn versions(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<MessageHistory>> {
     let (message, _) = crate::chat::accessible_message(&state.db, id, &me).await?;
     let history = history(&state.db, &message).await?;
@@ -569,9 +575,9 @@ mod tests {
 
     /// The messages whose history's conversion fails as it is written, as a stop would leave it (taken back whole),
     /// once each time listed. (Ids of the tests' own, which no other test's messages have.)
-    static FAIL: std::sync::Mutex<Vec<OldId>> = std::sync::Mutex::new(Vec::new());
+    static FAIL: std::sync::Mutex<Vec<Id>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) fn fail_at(id: OldId) -> turso::Result<()> {
+    pub(super) fn fail_at(id: Id) -> turso::Result<()> {
         let mut listed = FAIL.lock().unwrap();
         match listed.iter().position(|m| *m == id) {
             Some(k) => {
@@ -589,19 +595,21 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-resume").await;
         let (ada, bo) = (&users[0], &users[1]);
         let b = format!("<@{}>", bo.id);
-        let ids = [9_310_001, 9_310_002, 9_310_003];
+        let ids = [crate::ids::m(9_310_001), crate::ids::m(9_310_002), crate::ids::m(9_310_003)];
+        // (Posted after the workspace's own messages, each at a moment of its own.)
+        let posted = [2_001, 2_002, 2_003];
         {
             let conn = state.db.conn().await;
-            for id in ids {
-                let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, 1, ?2, ?3, 0)";
-                conn.execute(sql, (id, ada.id, format!("{b}, fixed it."))).await.unwrap();
+            for (id, at) in ids.into_iter().zip(posted) {
+                let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, 1, ?2, ?3, ?4)";
+                conn.execute(sql, (id, ada.id, format!("{b}, fixed it."), at)).await.unwrap();
                 let fix = delta::to_json(&delta::between("@bo, fix it?", "@bo, fixed it."));
                 let sql = "INSERT INTO message_edits (message_id, n, at, change)
                            VALUES (?1, 0, 0, '@bo, fix it?'), (?1, 1, 1000, ?2)";
                 conn.execute(sql, (id, fix)).await.unwrap();
             }
         }
-        let kept = async |id: OldId| {
+        let kept = async |id: Id| {
             let message = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
             history(&state.db, &message).await.unwrap().versions().unwrap().into_iter().map(|v| v.text).collect::<Vec<_>>()
         };
@@ -617,7 +625,7 @@ mod tests {
         FAIL.lock().unwrap().push(ids[1]);
         convert(&state).await;
         assert_eq!(setting(CONVERTED).await, None);
-        assert_eq!(setting(THROUGH).await, Some(ids[0].to_string()));
+        assert_eq!(setting(THROUGH).await, Some(posted[0].to_string()));
         assert_eq!(kept(ids[0]).await, converted);
         assert_eq!(kept(ids[1]).await, ["@bo, fix it?", "@bo, fixed it."]);
         // The next takes up after it: the other two are read, the first never again.
@@ -756,13 +764,13 @@ mod tests {
     }
 
     /// The message `id`'s author edits it to `body`.
-    async fn edit_as(state: &AppState, user: &polybius_protocol::User, id: OldId, body: &str) -> Message {
+    async fn edit_as(state: &AppState, user: &polybius_protocol::User, id: Id, body: &str) -> Message {
         let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
         crate::chat::edit_message(State(state.clone()), CurrentUser(user.clone()), Path(id), form).await.unwrap().0
     }
 
     /// Polybius edits the message `id`, its text as kept turned by `turn`, as its links follow a renamed channel.
-    async fn rewrite_as_polybius(state: &AppState, id: OldId, turn: impl Fn(&str) -> String) -> i64 {
+    async fn rewrite_as_polybius(state: &AppState, id: Id, turn: impl Fn(&str) -> String) -> i64 {
         tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         let conn = state.db.conn().await;
         let (body, _) = stored(&conn, id).await.unwrap().unwrap();
@@ -796,7 +804,7 @@ mod tests {
         let since = edited.edited_at.unwrap();
         assert_eq!(count_since(&state.db, posted.id, since).await.unwrap(), 0);
         assert_eq!(count_since(&state.db, posted.id, 0).await.unwrap(), 1);
-        assert!(crate::chat::edited_after(&state.db, 1, None, posted.id, since).await.unwrap().is_empty());
+        assert!(crate::chat::edited_after(&state.db, 1, None, posted.created_at, since).await.unwrap().is_empty());
         // Bo goes by another handle: every version names him by it, and the next edit keeps the history whole.
         state.db.conn().await.execute("UPDATE users SET username = 'bob' WHERE id = ?1", [bo.id]).await.unwrap();
         let seen = versions_of(&state, ada, posted.id).await.unwrap();
@@ -815,7 +823,7 @@ mod tests {
             ]
         );
         assert_eq!(last.last_edit(), Some((last.edited_at.unwrap(), false)));
-        assert!(!crate::chat::edited_after(&state.db, 1, None, posted.id, since).await.unwrap().is_empty());
+        assert!(!crate::chat::edited_after(&state.db, 1, None, posted.created_at, since).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -896,7 +904,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// Inserts a message by `author` whose text as kept is `body`, posted at `posted`, with the history `texts` (each
+    /// Inserts a message by `author` whose text as kept is `body`, posted at `posted` (or just after the newest message, if
+    /// that is later: each message at a moment of its own), with the history `texts` (each
     /// version's time and text, the first's as kept, the others' as deltas from the text `bases` gives before each, or
     /// the version before): its id.
     async fn kept_before(
@@ -906,11 +915,12 @@ mod tests {
         posted: i64,
         texts: &[(i64, &str)],
         bases: &[Option<&str>],
-    ) -> OldId {
+    ) -> Id {
         let conn = state.db.conn().await;
-        let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, ?3)";
-        conn.execute(sql, (author, body, posted)).await.unwrap();
-        let id = conn.last_insert_rowid();
+        let id = crate::ids::new();
+        // (At `posted` itself, which its history begins at: each test's its own, never the fixture's 1, 1000 or 1001.)
+        let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, 1, ?2, ?3, ?4)";
+        conn.execute(sql, (id, author, body, posted)).await.unwrap();
         for (n, (at, text)) in texts.iter().enumerate() {
             let change = match n {
                 0 => (*text).to_owned(),
@@ -961,20 +971,20 @@ mod tests {
                 &state,
                 ada.id,
                 &format!("{b}, done, and {c}?"),
-                1000,
-                &[(1000, "@robert, do it?"), (1200, "@robert, doing it?"), (2500, "@bo, done, and @robert?")],
+                1100,
+                &[(1100, "@robert, do it?"), (1200, "@robert, doing it?"), (2500, "@bo, done, and @robert?")],
                 &[None, None, Some("@bo, doing it?")],
             )
             .await,
             // (As posted, files added since; a decision added to its text since, around its history.)
-            kept_before(&state, ada.id, &format!("{b}, may I? Approved."), 1600, &[(1600, "@bo, may I?")], &[]).await,
+            kept_before(&state, ada.id, &format!("{b}, may I? Approved."), 1601, &[(1601, "@bo, may I?")], &[]).await,
             // (Its links followed a renamed channel since its author's last edit, around its history.)
             kept_before(
                 &state,
                 ada.id,
                 "Please see [[#beta/a]]",
-                1600,
-                &[(1600, "See [[#alpha/a]]"), (1700, "Please see [[#alpha/a]]")],
+                1602,
+                &[(1602, "See [[#alpha/a]]"), (1700, "Please see [[#alpha/a]]")],
                 &[],
             )
             .await,
@@ -984,10 +994,10 @@ mod tests {
         // (One whose second edit does not fit: the third is lost.)
         let broken = {
             let conn = state.db.conn().await;
-            conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, 'Three.', 0)", [ada.id])
-                .await
-                .unwrap();
-            let id = conn.last_insert_rowid();
+            let id = crate::ids::new();
+            let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+                       VALUES (?1, 1, ?2, 'Three.', (SELECT COALESCE(MAX(created_at), 0) + 1 FROM messages))";
+            conn.execute(sql, (id, ada.id)).await.unwrap();
             let one = delta::to_json(&delta::between("One.", "Two."));
             for (n, change) in [(0, "One."), (1, one.as_str()), (2, "[100]"), (3, r#"[1,"x"]"#)] {
                 let sql = "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)";
@@ -1004,7 +1014,7 @@ mod tests {
         assert_eq!(unreadable(&state.db).await.unwrap().len(), 2, "the second and the broken one, as kept with handles");
         convert(&state).await;
         assert!(unreadable(&state.db).await.unwrap().is_empty());
-        let read = async |id: OldId| {
+        let read = async |id: Id| {
             let message = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
             let history = history(&state.db, &message).await.unwrap();
             let kept: Vec<(String, bool)> = history.versions().unwrap().into_iter().map(|v| (v.text, v.by_polybius)).collect();
@@ -1044,7 +1054,7 @@ mod tests {
     }
 
     /// What `GET /api/messages/{id}/edits` answers `user`.
-    async fn versions_of(state: &AppState, user: &polybius_protocol::User, id: OldId) -> ApiResult<MessageHistory> {
+    async fn versions_of(state: &AppState, user: &polybius_protocol::User, id: Id) -> ApiResult<MessageHistory> {
         versions(State(state.clone()), CurrentUser(user.clone()), Path(id)).await.map(|json| json.0)
     }
 }

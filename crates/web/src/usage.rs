@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(day_words(&busy), "93 % from the cache · 35K written · 412 requests · 200K by subagents");
         let place = UsagePlace {
             place: "@ada".to_owned(),
-            thread_root: Some(7),
+            thread_root: Some(crate::test_ids::m(7)),
             requests: 1,
             read: 1_900_000,
             written: 60_000,

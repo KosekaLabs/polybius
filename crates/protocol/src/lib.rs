@@ -15,7 +15,7 @@ pub mod words;
 
 pub use access::{Powers, Role};
 pub use id::{Id, Kind, Named, NotAnId};
-pub use place::{Place, follows_thread, mentions, shows};
+pub use place::{Place, follows_thread, listing_order, mentions, shows};
 
 /// What `GET /api/health` answers: the server is up, and which build it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,7 +497,7 @@ pub struct PartyStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlaceActivity {
     pub channel_id: OldId,
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     pub user_id: OldId,
     pub activity: Activity,
 }
@@ -509,7 +509,7 @@ pub struct PlaceActivity {
 pub struct ActivitySignal {
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     pub activity: Activity,
     pub active: bool,
 }
@@ -522,7 +522,7 @@ pub struct Draft {
     pub user_id: OldId,
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     /// The text, with one U+FFFC object character where each file sits.
     pub body: String,
     /// The files already uploaded for it, in the order of those characters.
@@ -548,12 +548,12 @@ pub struct Draft {
 pub struct DraftUpdate {
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     #[serde(default)]
     pub body: String,
     /// The uploaded files' ids, in order.
     #[serde(default)]
-    pub attachments: Vec<OldId>,
+    pub attachments: Vec<Id>,
     #[serde(default)]
     pub recording: bool,
     /// The recording under way, for the writer's other devices to show.
@@ -1597,10 +1597,10 @@ pub struct NewDirect {
 /// A message in a channel. A message with a `thread_root` is a reply in that message's thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
-    pub id: OldId,
+    pub id: Id,
     pub channel_id: OldId,
     pub author_id: OldId,
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     /// Its text, Markdown, with a mark where each file placed in it sits (`marks`).
     pub body: String,
     pub created_at: Timestamp,
@@ -1661,7 +1661,7 @@ pub struct Via {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_in: Option<OldId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asked_thread: Option<OldId>,
+    pub asked_thread: Option<Id>,
 }
 
 impl Message {
@@ -1698,7 +1698,7 @@ impl Message {
 /// one after it is its text after an edit, dated by that edit. The last is its text now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageHistory {
-    pub message_id: OldId,
+    pub message_id: Id,
     pub posted_at: Timestamp,
     /// Whether the first version is the text as posted.
     pub from_posting: bool,
@@ -1724,7 +1724,7 @@ pub struct MessageVersion {
 /// changed since (or held commits whose branch changed since, or a card of a kind no longer made), `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
-    pub id: OldId,
+    pub id: Id,
     /// Claude Code's name for the tool (`Bash`, `Edit`…), and what it does, in words (`Run a command`).
     pub tool: String,
     pub action: String,
@@ -1817,7 +1817,7 @@ pub enum AttachmentKind {
 /// posted with its message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
-    pub id: OldId,
+    pub id: Id,
     pub name: String,
     pub mime: String,
     /// In bytes.
@@ -1853,8 +1853,8 @@ pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePosition {
     /// The voice message's attachment (none in what `PUT` takes: it is in the address).
-    #[serde(default)]
-    pub attachment_id: OldId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<Id>,
     /// Milliseconds from its start.
     pub position_ms: i64,
 }
@@ -1865,10 +1865,10 @@ pub struct NewMessage {
     /// The text, with a mark where each of its files is placed, if any is (`marks`; one not among its attachments, or
     /// of a voice message, is dropped).
     pub body: String,
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     /// Attachments uploaded beforehand by the same person, sent with the message.
     #[serde(default)]
-    pub attachments: Vec<OldId>,
+    pub attachments: Vec<Id>,
     /// In a pull request's thread: the line of its changes the reply comments on.
     #[serde(default)]
     pub anchor: Option<NewAnchor>,
@@ -1883,9 +1883,26 @@ pub struct ReadMark {
     pub user_id: OldId,
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
-    pub message_id: OldId,
+    pub thread_root: Option<Id>,
+    /// The message read up to.
+    pub message: MessageAt,
     pub at: Timestamp,
+}
+
+/// A message as a read mark or what is new names it: its identifier, and its place in its conversation's order, the
+/// moment it was posted (`Message::created_at`: no two messages share one), by which marks and messages are compared,
+/// even once the message is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MessageAt {
+    pub id: Id,
+    pub at: Timestamp,
+}
+
+impl Message {
+    /// It, as a read mark names it.
+    pub fn at(&self) -> MessageAt {
+        MessageAt { id: self.id, at: self.created_at }
+    }
 }
 
 /// Where the person stands in one of their places (`Place`: a conversation outside threads, or a thread in it): the
@@ -1895,11 +1912,11 @@ pub struct ReadMark {
 pub struct PlaceState {
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     #[serde(default)]
-    pub read: Option<OldId>,
+    pub read: Option<MessageAt>,
     #[serde(default)]
-    pub newest: Option<OldId>,
+    pub newest: Option<MessageAt>,
 }
 
 impl PlaceState {
@@ -1925,10 +1942,11 @@ impl PlaceState {
 pub struct ReadState {
     #[serde(default)]
     pub places: Vec<PlaceState>,
-    /// The newest message in the workspace when this was said: a thread it lists nothing new in, of which the page
-    /// knew nothing newer, has nothing new for the person.
+    /// When the newest message in the workspace was posted, when this was said (its place in the order: see
+    /// `MessageAt`): a thread it lists nothing new in, of which the page knew nothing newer, has nothing new for the
+    /// person.
     #[serde(default)]
-    pub upto: Option<OldId>,
+    pub upto: Option<Timestamp>,
 }
 
 impl ReadState {
@@ -1944,7 +1962,7 @@ impl ReadState {
         self.places.iter().filter(|p| p.channel_id == channel_id).any(|p| match (p.thread_root, p.newest) {
             (_, None) => false,
             (None, Some(_)) => true,
-            (Some(_), Some(newest)) => read.is_none_or(|read| newest > read),
+            (Some(_), Some(newest)) => read.is_none_or(|read| newest.at > read.at),
         })
     }
 
@@ -1959,8 +1977,8 @@ impl ReadState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkRead {
     #[serde(default)]
-    pub thread_root: Option<OldId>,
-    pub message_id: OldId,
+    pub thread_root: Option<Id>,
+    pub message_id: Id,
 }
 
 /// What `PATCH /api/messages/{id}` takes: the new text, files uploaded beforehand by its author to add to the message
@@ -1970,9 +1988,9 @@ pub struct MarkRead {
 pub struct EditMessage {
     pub body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<OldId>,
+    pub attachments: Vec<Id>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remove: Vec<OldId>,
+    pub remove: Vec<Id>,
 }
 
 /// What a signed-in client loads first (`GET /api/workspace`): who it is, who else is here, and the channels it can see.
@@ -2053,7 +2071,7 @@ fn yes() -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fault {
     pub channel_id: OldId,
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     /// The agent whose work it was.
     pub agent_id: OldId,
     /// When, in milliseconds since the Unix epoch.
@@ -2078,7 +2096,7 @@ pub enum Event {
     MessageEdited(Message),
     MessageDeleted {
         channel_id: OldId,
-        id: OldId,
+        id: Id,
         root: Option<Message>,
     },
     /// A channel was created or changed (its name, topic, icon, folder, members).
@@ -2092,7 +2110,7 @@ pub enum Event {
     /// An agent started (`active`) or finished working on an answer in a conversation (or a thread in it).
     Thinking {
         channel_id: OldId,
-        thread_root: Option<OldId>,
+        thread_root: Option<Id>,
         user_id: OldId,
         active: bool,
     },
@@ -2127,23 +2145,23 @@ pub enum Event {
     DraftEnded {
         user_id: OldId,
         channel_id: OldId,
-        thread_root: Option<OldId>,
+        thread_root: Option<Id>,
         #[serde(default)]
-        posted: Option<OldId>,
+        posted: Option<Id>,
     },
     /// A page's change to its writer's own draft was refused, made on an older copy than the server's (the page was away
     /// while another device wrote there, or sent it): the draft as it is now (none: it ended), for that page's box to
     /// show (sent to that page alone).
     DraftStale {
         channel_id: OldId,
-        thread_root: Option<OldId>,
+        thread_root: Option<Id>,
         draft: Option<Draft>,
     },
     /// A page's change to its writer's own draft was taken: the revision it made (sent to that page alone), which its
     /// next change is made on (`DraftUpdate::base`).
     DraftTaken {
         channel_id: OldId,
-        thread_root: Option<OldId>,
+        thread_root: Option<Id>,
         revision: u64,
     },
     /// A party read a place further (sent to the conversation's members).
@@ -2155,7 +2173,7 @@ pub enum Event {
     /// A place's fault is gone (closed, or the agent answered there again): its bar goes.
     FaultCleared {
         channel_id: OldId,
-        thread_root: Option<OldId>,
+        thread_root: Option<Id>,
     },
     /// Whether an update of Polybius, or a newer version of it, is out (sent to those who may update, when a check
     /// finds it changed).
@@ -2589,7 +2607,7 @@ pub struct PullRequest {
     /// Its number in the channel's repository (`#3`).
     pub number: i64,
     /// Its card in the conversation.
-    pub message_id: OldId,
+    pub message_id: Id,
     pub author_id: OldId,
     pub title: String,
     /// What it is for, in Markdown.
@@ -3210,7 +3228,7 @@ pub struct UsagePlace {
     pub place: String,
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     pub requests: u64,
     pub read: u64,
     pub written: u64,
@@ -3262,7 +3280,7 @@ pub struct EditSuggestions {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuggestFor {
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     pub text: String,
 }
 
@@ -3428,7 +3446,7 @@ pub struct Task {
     pub added_by: OldId,
     pub created_at: Timestamp,
     /// The message it was asked in, if any.
-    pub message_id: Option<OldId>,
+    pub message_id: Option<Id>,
     pub state: TaskState,
     /// The agent working on it (once one started it), and when it last took it up.
     pub agent_id: Option<OldId>,
@@ -3457,7 +3475,7 @@ pub struct TaskPatch {
     pub landed: String,
     pub final_solution: String,
     #[serde(default)]
-    pub agreed_in: Option<OldId>,
+    pub agreed_in: Option<Id>,
 }
 
 /// What `POST /api/tasks` takes: a new task, in a channel's list (or the workspace's, with none), asked by the person
@@ -3507,7 +3525,7 @@ pub struct AgentJob {
     /// The piece of work itself (two can be under way in one place: one working, one waiting its turn).
     pub id: u64,
     pub channel_id: OldId,
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     /// The agent.
     pub user_id: OldId,
     pub asker_id: OldId,
@@ -3521,7 +3539,7 @@ pub struct AgentJob {
 pub struct StopAgent {
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<OldId>,
+    pub thread_root: Option<Id>,
     /// That piece of work only, if given (else every one there that one may stop).
     #[serde(default)]
     pub id: Option<u64>,
@@ -3549,7 +3567,7 @@ pub struct Running {
     pub what: String,
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread: Option<OldId>,
+    pub thread: Option<Id>,
     /// Its conversation, as the agent's tools name it (`@ada`, `#design`); empty if it cannot be named.
     #[serde(default)]
     pub place: String,
@@ -3574,7 +3592,7 @@ pub struct StopRunning {
     pub id: String,
     pub channel_id: OldId,
     #[serde(default)]
-    pub thread: Option<OldId>,
+    pub thread: Option<Id>,
 }
 
 /// What `POST /api/agents/{id}/stop` answers: in how many places the agent's work was stopped.

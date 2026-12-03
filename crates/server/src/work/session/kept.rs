@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use polybius_protocol::{OldId, LineAnchor};
+use polybius_protocol::{Id, LineAnchor, OldId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,7 +19,7 @@ use crate::{db::Db, jobs::Place};
 /// A message given to the session and not answered yet (see `super::Ask`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) enum KeptAsk {
-    Request { message: OldId, anchor: Option<LineAnchor>, place: Place, asker: OldId },
+    Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: OldId },
     /// Polybius's own word: a scheduled wake-up for the head who set it (`head`), a follow-up of someone's work
     /// (`follows`), or a plain note (neither). Fields with defaults, left out when empty, so a record reads both ways: a
     /// version that knows them not reads a plain note, as it wrote one, and one written by it reads as a plain note here.
@@ -38,7 +38,7 @@ pub(in crate::work) enum KeptAsk {
 pub(in crate::work) struct KeptFollowUp {
     pub asker: OldId,
     #[serde(default)]
-    pub request: Option<OldId>,
+    pub request: Option<Id>,
 }
 
 /// One of its copies (see `super::super::Copy`).
@@ -198,6 +198,8 @@ pub(in crate::work) async fn take(db: &Db, agent: OldId) -> Option<Record> {
 #[cfg(test)]
 pub(in crate::work) mod tests {
     use super::*;
+    use crate::ids::m;
+
 
     /// A session kept for an agent, working for `now` (and for `before` earlier), its keeper at `socket`.
     pub(in crate::work) fn a_record(socket: &str, before: OldId, now: OldId) -> Record {
@@ -206,10 +208,10 @@ pub(in crate::work) mod tests {
             socket: socket.into(),
             people: vec![(before, 10), (now, 20)],
             now,
-            place: (5, Some(6)),
+            place: (5, Some(m(6))),
             home: (7, None),
             asks: vec![
-                KeptAsk::Request { message: 12, anchor: None, place: (5, Some(6)), asker: now },
+                KeptAsk::Request { message: m(12), anchor: None, place: (5, Some(m(6))), asker: now },
                 KeptAsk::Note { place: (7, None), head: None, follows: None },
             ],
             taken: 1,
@@ -239,7 +241,7 @@ pub(in crate::work) mod tests {
             notices: true,
             tools: None,
             under_way: true,
-            under_way_in: vec![(5, Some(6))],
+            under_way_in: vec![(5, Some(m(6)))],
             subagents: Value::Array(Vec::new()),
         }
     }
@@ -251,7 +253,7 @@ pub(in crate::work) mod tests {
         let asks = vec![
             KeptAsk::Note { place: (7, None), head: None, follows: None },
             KeptAsk::Note { place: (7, None), head: Some(1), follows: None },
-            KeptAsk::Note { place: (5, Some(6)), head: None, follows: Some(KeptFollowUp { asker: 2, request: Some(12) }) },
+            KeptAsk::Note { place: (5, Some(m(6))), head: None, follows: Some(KeptFollowUp { asker: 2, request: Some(m(12)) }) },
         ];
         let written = serde_json::to_value(&asks).unwrap();
         assert_eq!(written[0], serde_json::json!({ "Note": { "place": [7, null] } }), "a plain note as before");
@@ -262,12 +264,12 @@ pub(in crate::work) mod tests {
             Note { place: Place },
         }
         let before: Vec<Before> = serde_json::from_value(written).unwrap();
-        assert_eq!(before, [Before::Note { place: (7, None) }, Before::Note { place: (7, None) }, Before::Note { place: (5, Some(6)) }]);
+        assert_eq!(before, [Before::Note { place: (7, None) }, Before::Note { place: (7, None) }, Before::Note { place: (5, Some(m(6))) }]);
         // A plain note written before them reads as one; a follow-up with no request, with none.
         let old: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, null] } })).unwrap();
         assert_eq!(old, KeptAsk::Note { place: (7, None), head: None, follows: None });
-        let unknown: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, 8], "follows": { "asker": 2 } } })).unwrap();
-        assert_eq!(unknown, KeptAsk::Note { place: (7, Some(8)), head: None, follows: Some(KeptFollowUp { asker: 2, request: None }) });
+        let unknown: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, m(8)], "follows": { "asker": 2 } } })).unwrap();
+        assert_eq!(unknown, KeptAsk::Note { place: (7, Some(m(8))), head: None, follows: Some(KeptFollowUp { asker: 2, request: None }) });
     }
 
     /// A session's tools are its version's when it was started with the very tools this version lists it, by the same
@@ -305,7 +307,7 @@ pub(in crate::work) mod tests {
         written["desk"] = Value::Bool(false);
         written["unknown"] = serde_json::json!({ "any": [1, 2] });
         let read: Record = serde_json::from_value(written).unwrap();
-        assert_eq!((read.socket, read.now, read.place), (PathBuf::from("/run/s/keeper.sock"), 2, (5, Some(6))));
+        assert_eq!((read.socket, read.now, read.place), (PathBuf::from("/run/s/keeper.sock"), 2, (5, Some(m(6)))));
     }
 
     #[tokio::test]

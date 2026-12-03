@@ -429,7 +429,7 @@ mod tests {
     /// admin's with the backups hidden in it.
     fn sample() -> (Layout, View) {
         let layout = Layout::within("/srv/space");
-        let place = (4, Some(9));
+        let place = (4, Some(crate::ids::m(9)));
         let (engine, design) = (channel(7, "engine"), channel(8, "design"));
         let own = layout.copy_of(&engine, Some(place));
         let copies = [
@@ -491,7 +491,7 @@ mod tests {
         let bound: Vec<(PathBuf, PathBuf, bool)> =
             view.binds().iter().map(|b| (b.host.clone(), b.container.clone(), b.rw)).collect();
         let expected: Vec<(PathBuf, PathBuf, bool)> = [
-            (at(&format!("channels/{}/copies/claude@4-9", crate::layout::channel_folder(7))), "/workspace/engine", true),
+            (at(&format!("channels/{}/copies/claude@4-{}", crate::layout::channel_folder(7), crate::ids::m(9))), "/workspace/engine", true),
             (at(&format!("channels/{}/copies/claude@cache", crate::layout::channel_folder(7))), "/workspace/engine/target", true),
             (at(&format!("channels/{}/repository.git", crate::layout::channel_folder(7))), "/workspace/engine.git", false),
             (at(&format!("channels/{}/copies/claude", crate::layout::channel_folder(8))), "/workspace/design", false),
@@ -527,9 +527,9 @@ mod tests {
 
         // Both ways: a path of the container is found on the server, and back.
         for (shown, host) in [
-            ("/workspace/engine", at(&format!("channels/{}/copies/claude@4-9", crate::layout::channel_folder(7)))),
+            ("/workspace/engine", at(&format!("channels/{}/copies/claude@4-{}", crate::layout::channel_folder(7), crate::ids::m(9)))),
             ("/home/claude", at("agents/claude/home")),
-            ("/workspace/engine/src/main.rs", at(&format!("channels/{}/copies/claude@4-9/src/main.rs", crate::layout::channel_folder(7)))),
+            ("/workspace/engine/src/main.rs", at(&format!("channels/{}/copies/claude@4-{}/src/main.rs", crate::layout::channel_folder(7), crate::ids::m(9)))),
             ("/workspace/design.git/HEAD", at(&format!("channels/{}/repository.git/HEAD", crate::layout::channel_folder(8)))),
             ("/workspace/engine.data/runs/1.log", at(&format!("channels/{}/data/runs/1.log", crate::layout::channel_folder(7)))),
             ("/home/claude/notes.md", at("agents/claude/home/notes.md")),
@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn a_resident_session_has_its_own_copy_where_the_shared_one_is_shown() {
         let (_, view) = sample();
-        let own = Bind::new(at(&format!("channels/{}/copies/claude@4-9", crate::layout::channel_folder(7))), "/workspace/engine", true);
+        let own = Bind::new(at(&format!("channels/{}/copies/claude@4-{}", crate::layout::channel_folder(7), crate::ids::m(9))), "/workspace/engine", true);
         let cache = Bind::new(at(&format!("channels/{}/copies/claude@cache", crate::layout::channel_folder(7))), "/workspace/engine/target", true);
         let position = |bind: &Bind| view.binds().iter().position(|b| b == bind);
         assert!(position(&own).unwrap() < position(&cache).unwrap(), "{:?}", view.binds());
@@ -592,7 +592,7 @@ mod tests {
             view.host_of(Path::new("/workspace/engine/target/debug/x")),
             Some(at(&format!("channels/{}/copies/claude@cache/debug/x", crate::layout::channel_folder(7))))
         );
-        assert_eq!(view.host_of(Path::new("/workspace/engine/a.rs")), Some(at(&format!("channels/{}/copies/claude@4-9/a.rs", crate::layout::channel_folder(7)))));
+        assert_eq!(view.host_of(Path::new("/workspace/engine/a.rs")), Some(at(&format!("channels/{}/copies/claude@4-{}/a.rs", crate::layout::channel_folder(7), crate::ids::m(9)))));
         // (The copy it may only read stays the shared one.)
         assert_eq!(view.host_of(Path::new("/workspace/design/b.md")), Some(at(&format!("channels/{}/copies/claude/b.md", crate::layout::channel_folder(8)))));
     }
@@ -674,7 +674,7 @@ mod tests {
         let layout = Layout::within("/srv/space");
         let engine = channel(7, "engine");
         outside(&layout, &chores(&layout, &layout.copy_of(&engine, None), Some(&layout.repository(7))));
-        outside(&layout, &chores(&layout, &layout.copy_of(&engine, Some((4, Some(9)))), None));
+        outside(&layout, &chores(&layout, &layout.copy_of(&engine, Some((4, Some(crate::ids::m(9))))), None));
         outside(&layout, &signing_in(&layout, "claude").0);
     }
 

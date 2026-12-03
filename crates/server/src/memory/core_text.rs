@@ -39,7 +39,7 @@ pub struct Given<'a> {
     pub asker: &'a User,
     pub viewer: &'a Viewer,
     /// The conversation it works in (and the thread in it), if any.
-    pub place: Option<(&'a Channel, Option<OldId>)>,
+    pub place: Option<(&'a Channel, Option<polybius_protocol::Id>)>,
     /// Every memory of the agent's.
     pub memories: &'a [Memory],
     pub users: &'a [User],

@@ -31,11 +31,11 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{OldId, User};
+use polybius_protocol::{Id, Named, OldId, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{AppState, agent_tools::Caller, jobs::Place};
+use crate::{AppState, agent_tools::Caller, db::RowIds, jobs::Place};
 
 /// The script a job's container runs: in its folder (`$1`), its output to its log (`$2`), its command (`$3`) through
 /// bash if there is one, at the lowest priority.
@@ -272,7 +272,7 @@ struct Standing {
     asker: OldId,
     /// The request it was set for (its message), if a request was named or open: the turn its end begins follows it
     /// up (see `agent_tools::for_request`).
-    request: Option<OldId>,
+    request: Option<Id>,
     spec: Spec,
     started_at: i64,
     ends_at: i64,
@@ -394,7 +394,7 @@ async fn insert(state: &AppState, caller: &Caller, place: Place, spec: &Spec, en
     conn.execute(
         "INSERT INTO agent_jobs (agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, request_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        (agent, place.0, place.1.unwrap_or(0), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at, request),
+        (agent, place.0, crate::db::key_of(place.1), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at, request),
     )
     .await
     .map_err(|e| format!("Polybius could not keep it ({e})."))?;
@@ -435,13 +435,12 @@ async fn rows(state: &AppState, filter: &str, agent: Option<OldId>) -> Vec<Stand
             let kind: String = row.get(5)?;
             let spec: String = row.get(6)?;
             let Some(spec) = Spec::read(&kind, &spec) else { continue };
-            let thread: OldId = row.get(3)?;
             found.push(Standing {
                 id: row.get(0)?,
                 agent: row.get(1)?,
-                place: (row.get(2)?, (thread != 0).then_some(thread)),
+                place: (row.get(2)?, row.id_if_any(3)?),
                 asker: row.get(4)?,
-                request: row.get(11)?,
+                request: row.id_if_any(11)?,
                 spec,
                 started_at: row.get(7)?,
                 ends_at: row.get(8)?,
@@ -892,7 +891,7 @@ async fn left_behind(state: &AppState, standing: &Standing, agent: &User, short:
 /// How a job's or a watch's end (`standing`'s, saying `text`) is told to the agent `agent`: for whom (the asker, or the
 /// agent itself), following up which request, and in which words (see `told::told_for`: a follow-up lasts as long as
 /// the request it was set for, and its asker's place in the channel).
-async fn as_told(state: &AppState, agent: &User, standing: &Standing, text: String) -> (User, Option<OldId>, String) {
+async fn as_told(state: &AppState, agent: &User, standing: &Standing, text: String) -> (User, Option<Id>, String) {
     let (asker, request, why) = crate::told::told_for(state, agent, standing.asker, standing.request, standing.place.0).await;
     let text = match why {
         Some(why) => format!("{text}\n{why}"),
@@ -1340,11 +1339,14 @@ fn purpose_in(arguments: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::m;
 
     #[test]
     fn a_job_is_for_what_its_purpose_says() {
         assert_eq!(purpose_in(&json!({ "purpose": " the tests ", "for": 12 })), "the tests");
         assert_eq!(purpose_in(&json!({ "for": 12 })), "", "a number names a request, not a purpose");
+        assert_eq!(purpose_in(&json!({ "for": "12" })), "", "nor does a number written as text");
+        assert_eq!(purpose_in(&json!({ "for": m(12) })), "", "nor an id");
         assert_eq!(purpose_in(&json!({ "purpose": "x".repeat(TEXT_AT_MOST + 5) })).len(), TEXT_AT_MOST);
     }
 
@@ -1369,7 +1371,7 @@ mod tests {
         let user = async |id: OldId| crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
         let (ada, kit) = (user(1).await, user(2).await);
         assert_eq!((ada.username.as_str(), kit.username.as_str()), ("ada", "kit"));
-        let place = (1, Some(40));
+        let place = (1, Some(m(40)));
         let standing = |request| Standing {
             id: 1,
             agent: kit.id,
@@ -1396,26 +1398,26 @@ mod tests {
         let (asker, request, text) = told(None).await;
         assert_eq!((asker.id, request, text.as_str()), (ada.id, None, "It ended."));
         // Set for a request still open: it follows it up, for its asker.
-        crate::pending::accept(&state.db, 41, place, ada.id, kit.id).await;
-        let (asker, request, text) = told(Some(41)).await;
-        assert_eq!((asker.id, request), (ada.id, Some(41)));
-        assert!(text.contains("names it with `for` (41)"), "{text}");
+        crate::pending::accept(&state.db, m(41), place, ada.id, kit.id).await;
+        let (asker, request, text) = told(Some(m(41))).await;
+        assert_eq!((asker.id, request), (ada.id, Some(m(41))));
+        assert!(text.contains(&format!("names it with `for` ({})", m(41))), "{text}");
         // Answered within the day: still.
-        crate::pending::answered(&state.db, kit.id, &[41]).await;
-        assert!(crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (asker, request, _) = told(Some(41)).await;
-        assert_eq!((asker.id, request), (ada.id, Some(41)));
+        crate::pending::answered(&state.db, kit.id, &[m(41)]).await;
+        assert!(crate::pending::followed_up(&state.db, kit.id, m(41)).await);
+        let (asker, request, _) = told(Some(m(41))).await;
+        assert_eq!((asker.id, request), (ada.id, Some(m(41))));
         // Answered more than a day ago: a plain notice, the agent's own (`told_ask` makes it a note), its request named
         // only as what it was set for.
-        crate::pending::backdate(&state.db, kit.id, 41, 25 * 3_600_000).await;
-        assert!(!crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (asker, request, text) = told(Some(41)).await;
+        crate::pending::backdate(&state.db, kit.id, m(41), 25 * 3_600_000).await;
+        assert!(!crate::pending::followed_up(&state.db, kit.id, m(41)).await);
+        let (asker, request, text) = told(Some(m(41))).await;
         assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer open nor answered in the last day"), "{text}");
         assert!(!text.contains("names it with `for`"), "{text}");
         // A request never kept (forgotten with its channel): the same.
-        assert!(!crate::pending::followed_up(&state.db, kit.id, 99).await);
-        assert_eq!(told(Some(99)).await.1, None);
+        assert!(!crate::pending::followed_up(&state.db, kit.id, m(99)).await);
+        assert_eq!(told(Some(m(99))).await.1, None);
         // Its asker gone: the agent's own too.
         let gone = Standing { asker: 99, ..standing(None) };
         let (asker, request, text) = as_told(&state, &kit, &gone, "It ended.".into()).await;
@@ -1430,7 +1432,7 @@ mod tests {
         // The agent taken out of it: only its short words, as its own notice, nothing of what it did or saw there.
         state.db.conn().await.execute(out, [kit.id]).await.unwrap();
         let ended = Told { text: "It ended. Its log ends with: what the channel holds".into(), short: "It ended.".into() };
-        tell(&state, &standing(Some(41)), ended, "watch", true).await;
+        tell(&state, &standing(Some(m(41))), ended, "watch", true).await;
         let notice = crate::told::logged(&state, kit.id, None, None, 1).await.pop().unwrap();
         assert_eq!((notice.asker, notice.place, notice.kind.as_str()), (kit.id, place, "told"));
         assert!(notice.words.starts_with("It ended. It was set in #general, which you no longer work in"), "{}", notice.words);
@@ -1610,7 +1612,7 @@ mod tests {
         };
         let (state, data, users) = workspace("agent-jobs").await;
         // (Set for a request of Ada's: its end follows it up.)
-        let here = Caller { place: Some((1, None)), request: Some(77), ..caller(&users, 0) };
+        let here = Caller { place: Some((1, None)), request: Some(m(77)), ..caller(&users, 0) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         // No container, no jobs.
@@ -1639,7 +1641,7 @@ mod tests {
         let job = ended(id).await;
         assert_eq!(job["state"], "ended with exit code 4", "{job}");
         let kept = rows(&state, "id = ?1", Some(id)).await;
-        assert_eq!(kept.iter().map(|s| s.request).collect::<Vec<_>>(), [Some(77)]);
+        assert_eq!(kept.iter().map(|s| s.request).collect::<Vec<_>>(), [Some(m(77))]);
         let log = std::fs::read_to_string(root.join(format!("home/tmp/jobs/{id}.log"))).unwrap();
         assert_eq!(log, format!("{}\ndone\n", root.display()));
         // One stopped: it says so; and its keeper's folder is gone.

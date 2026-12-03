@@ -9,7 +9,7 @@
 //! which would read its whole context again for a notice that needs nothing done. With no turn under way there, it is
 //! not told: the message, once sent, is what reaches it.
 
-use polybius_protocol::{Channel, ChannelKind, OldId, User};
+use polybius_protocol::{Channel, ChannelKind, Id, OldId, User};
 
 use crate::AppState;
 
@@ -21,7 +21,7 @@ pub const TOLD: &str = "\n\nWhen someone starts writing to you (in your direct c
 
 /// What the agent is told: who started writing to it where (`from`, as its tools name the conversation; `thread`), and
 /// when, in Polybius's words; that it is for it alone and not a message.
-fn words(person: &User, channel: &Channel, from: &str, thread: Option<OldId>, at: i64) -> String {
+fn words(person: &User, channel: &Channel, from: &str, thread: Option<Id>, at: i64) -> String {
     let name = &person.display_name;
     let place = match (channel.kind, thread) {
         (ChannelKind::Direct, None) => "in your direct conversation".to_owned(),
@@ -38,14 +38,14 @@ fn words(person: &User, channel: &Channel, from: &str, thread: Option<OldId>, at
 
 /// `writer`'s draft began in `channel_id` (the thread `thread_root` in it): an agent whose direct conversation it is
 /// is told, if the writer is a person. In the background.
-pub fn began(state: &AppState, writer: OldId, channel_id: OldId, thread_root: Option<OldId>) {
+pub fn began(state: &AppState, writer: OldId, channel_id: OldId, thread_root: Option<Id>) {
     let state = state.clone();
     tokio::spawn(async move { tell(&state, writer, channel_id, thread_root, None).await });
 }
 
 /// `writer`'s draft in the channel `channel_id` came to mention the agents `agents` (their ids): each is told, if the
 /// writer is a person. In the background.
-pub fn mentioned(state: &AppState, writer: OldId, channel_id: OldId, thread_root: Option<OldId>, agents: Vec<OldId>) {
+pub fn mentioned(state: &AppState, writer: OldId, channel_id: OldId, thread_root: Option<Id>, agents: Vec<OldId>) {
     if agents.is_empty() {
         return;
     }
@@ -67,7 +67,7 @@ pub fn newly_mentioned(agents: &[(OldId, String)], before: &str, after: &str) ->
 
 /// Tells the agents concerned that `writer` writes to them: the agent of a direct conversation (`only` none), or those
 /// a channel's draft mentions (`only`).
-async fn tell(state: &AppState, writer: OldId, channel_id: OldId, thread_root: Option<OldId>, only: Option<Vec<OldId>>) {
+async fn tell(state: &AppState, writer: OldId, channel_id: OldId, thread_root: Option<Id>, only: Option<Vec<OldId>>) {
     let Ok(Some(person)) = crate::auth::user_by_id(&state.db, writer).await else { return };
     let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await else { return };
     if person.is_agent || !channel.members.contains(&person.id) {
@@ -102,7 +102,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("writing").await;
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         let at = crate::db::now();
-        let told = words(&users[1], &team, "#team", Some(1), at);
+        let told = words(&users[1], &team, "#team", Some(crate::ids::m(1)), at);
         let expected = format!(
             "Polybius tells you, for you alone (no one sees this): Bo started writing to you in a thread of #team, a \
              message that mentions you, at {}. It is not sent yet",

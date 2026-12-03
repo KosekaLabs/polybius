@@ -25,13 +25,13 @@
 use std::collections::HashSet;
 
 use polybius_protocol::{
-    Channel, ChannelKind, OldId, User,
+    Channel, ChannelKind, Id, OldId, User,
     access::{self, Role},
     memory::{Audience, Memory, MemoryKind, MemoryRevision, MemoryStatus},
 };
 
 use crate::{
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
 };
 
@@ -68,8 +68,8 @@ fn from_row(row: &turso::Row) -> Result<Memory, turso::Error> {
         subject_id: row.get(8)?,
         due_at: row.get(9)?,
         source_channel: row.get(10)?,
-        source_thread: row.get(11)?,
-        source_message: row.get(12)?,
+        source_thread: row.id_if_any(11)?,
+        source_message: row.id_if_any(12)?,
         asked_by: row.get(13)?,
         written_by: row.get(14)?,
         pinned: pinned != 0,
@@ -246,7 +246,7 @@ pub struct New {
     pub audience_id: Option<OldId>,
     pub subject_id: Option<OldId>,
     pub due_at: Option<i64>,
-    pub source: (Option<OldId>, Option<OldId>, Option<OldId>),
+    pub source: (Option<OldId>, Option<Id>, Option<Id>),
     pub asked_by: Option<OldId>,
     pub written_by: Option<OldId>,
     pub pinned: bool,

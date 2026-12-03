@@ -11,7 +11,7 @@ use std::{
 };
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Attachment, AttachmentKind, OldId, Message, VOICE_SPEEDS};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, OldId, VOICE_SPEEDS};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -92,7 +92,7 @@ fn is_pdf(attachment: &Attachment) -> bool {
 }
 
 /// The address of a PDF's first page, drawn.
-pub fn page_url(id: OldId) -> String {
+pub fn page_url(id: Id) -> String {
     api::ws_path(&format!("/api/files/{id}/page"))
 }
 
@@ -112,7 +112,7 @@ const PAGE_BYTES: usize = 6000;
 
 thread_local! {
     /// The Markdown documents' beginnings, rendered, by file (none while it is fetched).
-    static PAGES: RefCell<std::collections::HashMap<OldId, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+    static PAGES: RefCell<std::collections::HashMap<Id, Option<String>>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// A Markdown document's beginning, rendered, if it was fetched; else it is fetched (once), and every miniature of it
@@ -162,7 +162,7 @@ fn fill_pages(root: &web_sys::Element) {
         if !element.inner_html().is_empty() {
             return;
         }
-        let Some(id) = element.get_attribute("data-page-of").and_then(|id| id.parse::<OldId>().ok()) else { return };
+        let Some(id) = element.get_attribute("data-page-of").and_then(|id| Id::parse(&id)) else { return };
         if let Some(Some(html)) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
             element.set_inner_html(&html);
         }
@@ -1002,7 +1002,7 @@ pub fn listen_for_chips() {
 /// message from before files had places, or from a tool that places none), as chips after it, then its voice messages
 /// not placed (as their full players).
 /// `placed` says which files its text shows, as it is now.
-pub fn attachments_view(message: &Message, current: ReadSignal<Option<Message>>, placed: ReadSignal<Vec<OldId>>) -> View {
+pub fn attachments_view(message: &Message, current: ReadSignal<Option<Message>>, placed: ReadSignal<Vec<Id>>) -> View {
     if message.attachments.is_empty() {
         return view! {};
     }
@@ -1781,7 +1781,7 @@ mod tests {
 
     fn voice(transcript: Option<&str>) -> Attachment {
         Attachment {
-            id: 9,
+            id: crate::test_ids::f(9),
             name: "voice.webm".into(),
             mime: "audio/webm".into(),
             size: 1,
@@ -1804,9 +1804,10 @@ mod tests {
     fn a_voice_message_has_one_element_wherever_it_shows() {
         let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((7, 8)));
         assert!(
-            html.starts_with(
-                r#"<span class="voice-chip" role="group" data-voice="9" data-ms="76000" data-channel="7" data-author="8""#
-            ),
+            html.starts_with(&format!(
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="7" data-author="8""#,
+                crate::test_ids::f(9)
+            )),
             "{html}"
         );
         // Every part, in order: play, holding what is left (its length, before it plays), the bars, the speed, the

@@ -11,9 +11,13 @@ use std::{
     },
 };
 
-use polybius_protocol::OldId;
+use polybius_protocol::{Id, OldId};
 
-use crate::{AppState, db::Db, jobs::Place};
+use crate::{
+    AppState,
+    db::{Db, RowIds},
+    jobs::Place,
+};
 
 /// How long a request is kept to run again: one older than that (the server was down that long) is dropped.
 const KEPT_FOR: i64 = 24 * 60 * 60 * 1000;
@@ -22,7 +26,7 @@ const KEPT_FOR: i64 = 24 * 60 * 60 * 1000;
 /// and when it was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
-    pub message: OldId,
+    pub message: Id,
     pub place: Place,
     pub asker: OldId,
     /// The agent's account.
@@ -41,14 +45,14 @@ fn accepted_at() -> i64 {
 }
 
 /// Keeps a request accepted: the agent `agent` works on (or answers) `message` in `place`, for `asker`.
-pub async fn accept(db: &Db, message: OldId, place: Place, asker: OldId, agent: OldId) {
+pub async fn accept(db: &Db, message: Id, place: Place, asker: OldId, agent: OldId) {
     let at = accepted_at();
     let conn = db.conn().await;
     let kept = conn
         .execute(
             "INSERT OR REPLACE INTO agent_pending (message_id, agent_id, channel_id, thread_root, asked_by, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (message, agent, place.0, place.1.unwrap_or(0), asker, at),
+            (message, agent, place.0, crate::db::key_of(place.1), asker, at),
         )
         .await;
     if let Err(e) = kept {
@@ -58,7 +62,7 @@ pub async fn accept(db: &Db, message: OldId, place: Place, asker: OldId, agent: 
 
 /// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped). Each is kept a day more as
 /// answered, with its place and asker, through restarts (see `answered_lately`).
-pub async fn answered(db: &Db, agent: OldId, messages: &[OldId]) {
+pub async fn answered(db: &Db, agent: OldId, messages: &[Id]) {
     let now = crate::db::now();
     let conn = db.conn().await;
     for message in messages {
@@ -115,7 +119,7 @@ pub async fn all(db: &Db) -> Vec<Pending> {
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
-             ORDER BY created_at, message_id, agent_id",
+             ORDER BY created_at, agent_id",
             (),
         )
         .await;
@@ -128,7 +132,7 @@ pub async fn of_agent(db: &Db, agent: OldId) -> Vec<Pending> {
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
-             WHERE agent_id = ?1 ORDER BY created_at, message_id",
+             WHERE agent_id = ?1 ORDER BY created_at",
             [agent],
         )
         .await;
@@ -143,7 +147,7 @@ pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id, answered_at FROM agent_answered
-             WHERE agent_id = ?1 AND answered_at >= ?2 ORDER BY answered_at, message_id",
+             WHERE agent_id = ?1 AND answered_at >= ?2 ORDER BY answered_at, created_at",
             (agent, crate::db::now() - ANSWERED_FOR),
         )
         .await;
@@ -153,10 +157,9 @@ pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
     };
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> Result<(Pending, i64), turso::Error> {
-            let thread: OldId = row.get(2)?;
             let pending = Pending {
-                message: row.get(0)?,
-                place: (row.get(1)?, (thread != 0).then_some(thread)),
+                message: row.id(0)?,
+                place: (row.get(1)?, row.id_if_any(2)?),
                 asker: row.get(3)?,
                 agent: row.get(5)?,
                 at: row.get(4)?,
@@ -175,7 +178,7 @@ pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
 /// the last day: the window in which what follows it up (a job or a watch set for it ending) still does, as its
 /// follow-up (see `agent_jobs::tell`). Past it (or forgotten: its channel left, archived), no longer: a job set again on
 /// each follow-up never keeps it going for ever. Not when it cannot be read.
-pub async fn followed_up(db: &Db, agent: OldId, message: OldId) -> bool {
+pub async fn followed_up(db: &Db, agent: OldId, message: Id) -> bool {
     let conn = db.conn().await;
     let rows = conn
         .query(
@@ -204,7 +207,7 @@ pub async fn followed_up(db: &Db, agent: OldId, message: OldId) -> bool {
 /// Makes the agent `agent`'s request of message `message`, answered, as if answered `by` milliseconds earlier (a test's
 /// request answered hours ago).
 #[cfg(test)]
-pub async fn backdate(db: &Db, agent: OldId, message: OldId, by: i64) {
+pub async fn backdate(db: &Db, agent: OldId, message: Id, by: i64) {
     let conn = db.conn().await;
     conn.execute(
         "UPDATE agent_answered SET answered_at = answered_at - ?3 WHERE message_id = ?1 AND agent_id = ?2",
@@ -229,10 +232,9 @@ async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
     let mut kept = Vec::new();
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> Result<Pending, turso::Error> {
-            let thread: OldId = row.get(2)?;
             Ok(Pending {
-                message: row.get(0)?,
-                place: (row.get(1)?, (thread != 0).then_some(thread)),
+                message: row.id(0)?,
+                place: (row.get(1)?, row.id_if_any(2)?),
                 asker: row.get(3)?,
                 agent: row.get(5)?,
                 at: row.get(4)?,
@@ -248,10 +250,10 @@ async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
 
 /// The requests a restart cut short (their places told where the work stood), to run again at once if the restart
 /// does not happen after all.
-static SET_ASIDE: LazyLock<Mutex<Vec<OldId>>> = LazyLock::new(Default::default);
+static SET_ASIDE: LazyLock<Mutex<Vec<Id>>> = LazyLock::new(Default::default);
 
 /// Sets requests aside: a restart cut them short, and they stay kept, to run again after it.
-pub fn set_aside(messages: &[OldId]) {
+pub fn set_aside(messages: &[Id]) {
     SET_ASIDE.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(messages);
 }
 
@@ -273,7 +275,7 @@ pub fn resume_set_aside(state: &AppState) {
 
 /// Runs again the requests kept (only those of `only`, if given), with `carry`: oldest first, the places side by side,
 /// each place's requests one after another, in order. One kept too long is dropped. Waits until all are carried.
-async fn run_again<F, Fut>(state: &AppState, only: Option<Vec<OldId>>, carry: F)
+async fn run_again<F, Fut>(state: &AppState, only: Option<Vec<Id>>, carry: F)
 where
     F: Fn(AppState, Pending) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -323,6 +325,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::m;
+
 
     #[test]
     fn requests_are_stamped_in_the_order_they_are_accepted() {
@@ -353,20 +357,20 @@ mod tests {
         crate::accounts::take_in(&state).await.unwrap();
         // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
         // millisecond).
-        let (thread, direct) = ((1, Some(10)), (2, None));
-        accept(&state.db, 11, thread, 1, 9).await;
-        accept(&state.db, 20, direct, 2, 9).await;
-        accept(&state.db, 12, thread, 2, 9).await;
-        accept(&state.db, 13, thread, 1, 9).await;
+        let (thread, direct) = ((1, Some(m(10))), (2, None));
+        accept(&state.db, m(11), thread, 1, 9).await;
+        accept(&state.db, m(20), direct, 2, 9).await;
+        accept(&state.db, m(12), thread, 2, 9).await;
+        accept(&state.db, m(13), thread, 1, 9).await;
         // One kept since long ago.
-        accept(&state.db, 5, thread, 1, 9).await;
-        state.db.conn().await.execute("UPDATE agent_pending SET created_at = 0 WHERE message_id = 5", ()).await.unwrap();
-        let order: Vec<OldId> = all(&state.db).await.iter().map(|p| p.message).collect();
-        assert_eq!(order[0], 5);
-        assert_eq!(all(&state.db).await.iter().find(|p| p.message == 20).unwrap().place, direct);
+        accept(&state.db, m(5), thread, 1, 9).await;
+        state.db.conn().await.execute("UPDATE agent_pending SET created_at = 0 WHERE message_id = ?1", [m(5)]).await.unwrap();
+        let order: Vec<Id> = all(&state.db).await.iter().map(|p| p.message).collect();
+        assert_eq!(order[0], m(5));
+        assert_eq!(all(&state.db).await.iter().find(|p| p.message == m(20)).unwrap().place, direct);
 
         // One is answered: it is forgotten.
-        answered(&state.db, 9, &[12]).await;
+        answered(&state.db, 9, &[m(12)]).await;
         let carried = std::sync::Arc::new(Mutex::new(Vec::new()));
         let record = {
             let carried = carried.clone();
@@ -382,24 +386,24 @@ mod tests {
         run_again(&state, None, record.clone()).await;
         let seen = carried.lock().unwrap().clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
-        let in_thread: Vec<OldId> = seen.iter().copied().filter(|m| *m != 20).collect();
-        assert_eq!(in_thread, [11, 13], "each place's requests in order");
+        let in_thread: Vec<Id> = seen.iter().copied().filter(|message| *message != m(20)).collect();
+        assert_eq!(in_thread, [m(11), m(13)], "each place's requests in order");
         // The one too old is dropped; the others stay kept until their answers are posted.
-        let left: Vec<OldId> = all(&state.db).await.iter().map(|p| p.message).collect();
-        assert_eq!(left, [11, 20, 13]);
+        let left: Vec<Id> = all(&state.db).await.iter().map(|p| p.message).collect();
+        assert_eq!(left, [m(11), m(20), m(13)]);
 
         // A restart that did not happen runs again only what it set aside.
         carried.lock().unwrap().clear();
-        run_again(&state, Some(vec![13]), record).await;
-        assert_eq!(*carried.lock().unwrap(), [13]);
+        run_again(&state, Some(vec![m(13)]), record).await;
+        assert_eq!(*carried.lock().unwrap(), [m(13)]);
 
         // A message asking two agents is kept for each, and each answer forgets only its own.
-        accept(&state.db, 30, thread, 1, 9).await;
-        accept(&state.db, 30, thread, 1, 8).await;
-        let asked: Vec<OldId> = all(&state.db).await.iter().filter(|p| p.message == 30).map(|p| p.agent).collect();
+        accept(&state.db, m(30), thread, 1, 9).await;
+        accept(&state.db, m(30), thread, 1, 8).await;
+        let asked: Vec<OldId> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
         assert_eq!(asked, [9, 8], "in the order they were accepted");
-        answered(&state.db, 9, &[30]).await;
-        let asked: Vec<OldId> = all(&state.db).await.iter().filter(|p| p.message == 30).map(|p| p.agent).collect();
+        answered(&state.db, 9, &[m(30)]).await;
+        let asked: Vec<OldId> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
         assert_eq!(asked, [8]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

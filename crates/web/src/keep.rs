@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 
-use polybius_protocol::OldId;
+use polybius_protocol::{Id, Kind, Named, OldId};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -144,19 +144,58 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
+/// What this device kept before identifiers names a file or a message by the number it had then: it names the
+/// identifier made from that number (`Id::of_number`) from now on.
+pub fn upgrade_id(value: &mut serde_json::Value, kind: Kind) {
+    if let Some(n) = value.as_i64() {
+        *value = serde_json::Value::String(Id::of_number(kind, n).to_string());
+    }
+}
+
+/// A draft kept before identifiers: its uploaded files by their old numbers.
+fn upgrade_draft(draft: Option<&mut serde_json::Value>) {
+    let files = draft.and_then(|d| d.get_mut("files")).and_then(serde_json::Value::as_array_mut);
+    for file in files.into_iter().flatten() {
+        if let Some(id) = file.get_mut("Uploaded").and_then(|a| a.get_mut("id")) {
+            upgrade_id(id, Kind::Attachment);
+        }
+    }
+}
+
+/// What this device kept, as JSON, read as it is now: `upgrade` first brings what was kept before identifiers up to
+/// date.
+fn read_kept<T: serde::de::DeserializeOwned>(text: &str, upgrade: impl FnOnce(&mut serde_json::Value)) -> Option<T> {
+    let mut kept: serde_json::Value = serde_json::from_str(text).ok()?;
+    upgrade(&mut kept);
+    serde_json::from_value(kept).ok()
+}
+
+/// A place's draft as kept (`Backup`), read.
+fn read_backup(text: &str) -> Option<Backup> {
+    read_kept(text, |kept| upgrade_draft(kept.get_mut("draft")))
+}
+
 fn now() -> f64 {
     js_sys::Date::now()
 }
 
-/// A place as its keys name it: the conversation, then the thread (0 for none).
+/// A place as its keys name it: the conversation, then the thread (its first message's identifier; 0 for none).
 fn place_name(key: DraftKey) -> String {
-    format!("{}-{}", key.0, key.1.unwrap_or(0))
+    match key.1 {
+        Some(thread) => format!("{}-{thread}", key.0),
+        None => format!("{}-0", key.0),
+    }
 }
 
+/// A place from its name in a key; one kept before identifiers names its thread by its old number, which names the
+/// identifier made from it (`Id::of_number`).
 fn parse_place(name: &str) -> Option<DraftKey> {
     let (channel, thread) = name.split_once('-')?;
-    let thread: OldId = thread.parse().ok()?;
-    Some((channel.parse().ok()?, (thread != 0).then_some(thread)))
+    let thread = match Named::parse(thread)? {
+        Named::Number(0) => None,
+        named => Some(named.id(Kind::Message)),
+    };
+    Some((channel.parse().ok()?, thread))
 }
 
 /// The browser storage's items whose key starts with `prefix`: what follows the prefix, and the value.
@@ -195,13 +234,13 @@ pub enum Winner {
 
 /// The server's copy of a place's draft, as `winner` compares it: its text, its files' ids, when it last changed (by
 /// the server's clock, in milliseconds).
-pub type ServerCopy<'a> = (&'a str, &'a [OldId], i64);
+pub type ServerCopy<'a> = (&'a str, &'a [Id], i64);
 
 /// Which copy of a place's draft comes back: this device's, if the server has the same, or if the server was never
 /// told it and has nothing newer.
 pub fn winner(local: &Backup, server: Option<ServerCopy>) -> Winner {
     let (body, files) = local.draft.uploaded();
-    let ids: Vec<OldId> = files.iter().map(|a| a.id).collect();
+    let ids: Vec<Id> = files.iter().map(|a| a.id).collect();
     let same = match server {
         Some((text, files, _)) => text == body && files == ids.as_slice(),
         None => body.is_empty() && ids.is_empty(),
@@ -235,7 +274,7 @@ fn draft_item(key: DraftKey) -> String {
 }
 
 fn read_of(owner: &str, key: DraftKey) -> Option<Backup> {
-    storage()?.get_item(&draft_item_of(owner, key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+    storage()?.get_item(&draft_item_of(owner, key)).ok().flatten().and_then(|text| read_backup(&text))
 }
 
 fn read(key: DraftKey) -> Option<Backup> {
@@ -304,7 +343,7 @@ pub fn forget(key: DraftKey) {
 }
 
 /// The server was told a place's draft (its text, and its uploaded files' ids): if it is the one kept, it is told.
-pub fn told(key: DraftKey, body: &str, ids: &[OldId]) {
+pub fn told(key: DraftKey, body: &str, ids: &[Id]) {
     let Some(mut backup) = read(key).filter(|b| !b.told) else { return };
     let (text, files) = backup.draft.uploaded();
     if text == body && files.iter().map(|a| a.id).eq(ids.iter().copied()) {
@@ -320,7 +359,7 @@ pub fn backups() -> Vec<(DraftKey, Backup)> {
     }
     stored_under(&format!("{DRAFT_PREFIX}{}-", me()))
         .into_iter()
-        .filter_map(|(place, text)| Some((parse_place(&place)?, serde_json::from_str(&text).ok()?)))
+        .filter_map(|(place, text)| Some((parse_place(&place)?, read_backup(&text)?)))
         .collect()
 }
 
@@ -354,7 +393,13 @@ pub fn left_sending() -> Vec<(DraftKey, Draft)> {
     let mut found = Vec::new();
     for (id, text) in stored_under(&format!("{SENDING_PREFIX}{}-", me())) {
         forget_sending(&id);
-        if let Ok(left) = serde_json::from_str::<(DraftKey, Draft)>(&text) {
+        let upgrade = |kept: &mut serde_json::Value| {
+            if let Some(thread) = kept.get_mut(0).and_then(|key| key.get_mut(1)) {
+                upgrade_id(thread, Kind::Message);
+            }
+            upgrade_draft(kept.get_mut(1));
+        };
+        if let Some(left) = read_kept::<(DraftKey, Draft)>(&text, upgrade) {
             found.push(left);
         }
     }
@@ -535,7 +580,12 @@ fn pieces_prefix(key: DraftKey, id: u64) -> String {
 }
 
 fn read_note_of(owner: &str, key: DraftKey) -> Option<RecordingNote> {
-    storage()?.get_item(&recording_item_of(owner, key)).ok().flatten().and_then(|text| serde_json::from_str(&text).ok())
+    storage()?.get_item(&recording_item_of(owner, key)).ok().flatten().and_then(|text| read_recording_note(&text))
+}
+
+/// A recording's note as kept, read (the draft it goes with, kept before identifiers, brought up to date).
+fn read_recording_note(text: &str) -> Option<RecordingNote> {
+    read_kept(text, |kept| upgrade_draft(kept.get_mut("with")))
 }
 
 fn read_note(key: DraftKey) -> Option<RecordingNote> {
@@ -636,7 +686,7 @@ pub async fn left_recordings() -> Vec<LeftRecording> {
     }
     let mut found = Vec::new();
     for (place, text) in stored_under(&format!("{RECORDING_PREFIX}{}-", me())) {
-        let (Some(key), Ok(note)) = (parse_place(&place), serde_json::from_str::<RecordingNote>(&text)) else { continue };
+        let (Some(key), Some(note)) = (parse_place(&place), read_recording_note(&text)) else { continue };
         if !left_behind(note.left, note.at, now()) || RECORDING_HERE.with(|here| here.borrow().contains(&key)) {
             continue;
         }
@@ -665,10 +715,11 @@ mod tests {
     use super::*;
     use crate::store::{DraftFile, Upload};
 
-    fn file(id: OldId) -> DraftFile {
+    /// The file once numbered `n`, by the identifier made from that number.
+    fn file(n: i64) -> DraftFile {
         DraftFile::Uploaded(Attachment {
-            id,
-            name: format!("{id}.png"),
+            id: crate::test_ids::f(n),
+            name: format!("{n}.png"),
             mime: "image/png".into(),
             size: 1,
             kind: AttachmentKind::Image,
@@ -689,7 +740,7 @@ mod tests {
     fn the_same_copy_comes_back_with_its_uploads() {
         let local = backup("Look \u{FFFC} and \u{FFFC}", vec![file(7), uploading("u1")], 1_000.0, true);
         // The server keeps the uploaded file only, and its place.
-        assert_eq!(winner(&local, Some(("Look \u{FFFC} and ", &[7], 5_000))), Winner::Local);
+        assert_eq!(winner(&local, Some(("Look \u{FFFC} and ", &[crate::test_ids::f(7)], 5_000))), Winner::Local);
         // A draft of files still uploading only: the server has nothing of it.
         assert_eq!(winner(&backup("\u{FFFC}", vec![uploading("u1")], 1_000.0, true), None), Winner::Local);
     }
@@ -770,18 +821,22 @@ mod tests {
         assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&ada_there, (4, None)));
         assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&bo_here, (4, None)));
         assert_eq!(upload_item_of(&ada_here, "u1"), "5@2:up:u1");
-        assert_eq!(recording_item_of(&ada_here, (4, Some(12))), "polybius-recording-5@2-4-12");
+        assert_eq!(recording_item_of(&ada_here, (4, Some(crate::test_ids::m(12)))), format!("polybius-recording-5@2-4-{}", crate::test_ids::m(12)));
         assert_eq!(pieces_prefix_of(&ada_here, (4, None), 9), "5@2:rec:4-0:9:");
     }
 
     #[test]
     fn places_are_named_and_read_back() {
+        let thread = Id::parse("k3j9x0aq2m7b").unwrap();
         assert_eq!(place_name((4, None)), "4-0");
-        assert_eq!(place_name((4, Some(12))), "4-12");
+        assert_eq!(place_name((4, Some(thread))), "4-k3j9x0aq2m7b");
         assert_eq!(parse_place("4-0"), Some((4, None)));
-        assert_eq!(parse_place("4-12"), Some((4, Some(12))));
+        assert_eq!(parse_place("4-k3j9x0aq2m7b"), Some((4, Some(thread))));
+        // One kept before identifiers: its thread's old number names the identifier made from it.
+        assert_eq!(parse_place("4-12"), Some((4, Some(Id::of_number(Kind::Message, 12)))));
         assert_eq!(parse_place("4"), None);
         assert_eq!(parse_place("x-1"), None);
+        assert_eq!(parse_place("4-nope"), None);
     }
 
     #[test]
@@ -802,6 +857,22 @@ mod tests {
         let note = RecordingNote { with: Some(with.clone()), ..old };
         let read: RecordingNote = serde_json::from_str(&serde_json::to_string(&note).unwrap()).unwrap();
         assert_eq!(read.with, Some(with));
+    }
+
+    // What a device kept before identifiers (its files, and a thread, by their old numbers) still comes back, naming
+    // the identifiers made from those numbers.
+    #[test]
+    fn what_was_kept_before_identifiers_comes_back() {
+        let old = r#"{"draft":{"text":"Look \ufffc","files":[{"Uploaded":{"id":7,"name":"7.png","mime":"image/png",
+            "size":1,"kind":"image","duration_ms":null,"transcript":null}},{"Uploading":{"key":"u1","name":"big.pdf",
+            "mime":"","size":9,"voice_ms":null,"live":null}}]},"at":1000.0,"told":true}"#;
+        let read = read_backup(old).unwrap();
+        assert_eq!(read, backup("Look \u{FFFC}", vec![file(7), uploading("u1")], 1_000.0, true));
+        // As it is kept now, it reads back as it is.
+        assert_eq!(read_backup(&serde_json::to_string(&read).unwrap()), Some(read));
+        let note = r#"{"id":3,"mime":"audio/webm","ms":1200,"at":5.0,"with":{"text":"","files":[{"Uploaded":{"id":7,
+            "name":"7.png","mime":"image/png","size":1,"kind":"image","duration_ms":null,"transcript":null}}]}}"#;
+        assert_eq!(read_recording_note(note).and_then(|n| n.with).map(|d| d.files), Some(vec![file(7)]));
     }
 
     #[test]

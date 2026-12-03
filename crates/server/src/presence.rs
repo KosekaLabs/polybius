@@ -558,7 +558,9 @@ impl Tracker {
     pub fn activities_for(&self, user: OldId) -> Vec<PlaceActivity> {
         let mut list: Vec<PlaceActivity> =
             self.doing.iter().filter(|(_, d)| d.audience.contains(&user)).map(|(a, _)| *a).collect();
-        list.sort_by_key(|a| (a.channel_id, a.thread_root, a.user_id, a.activity));
+        // (In a steady order: a thread's identifier says nothing of when it began.)
+        let key = |a: &PlaceActivity| (a.channel_id, a.thread_root.map(|t| t.to_string()), a.user_id, a.activity);
+        list.sort_by_cached_key(key);
         list
     }
 
@@ -679,7 +681,7 @@ pub(crate) fn at_work_among(
         *seats.entry(seat).or_default() |= !waiting;
     }
     let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
-    seats.sort_unstable_by_key(|(seat, _)| (seat.place, seat.agent));
+    seats.sort_by_cached_key(|(seat, _)| (seat.place.0, seat.place.1.map(|t| t.to_string()), seat.agent));
     let mut agents: HashMap<OldId, AtWork> = HashMap::new();
     // (Its subagents counted once, however many places it works in.)
     let mut counted: HashSet<OldId> = HashSet::new();

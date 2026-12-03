@@ -168,7 +168,7 @@ mod tests {
         // What it read and was edited since: how many times, and where to see what changed, not the text again.
         let got = read(json!({ "from": "#team", "new": true })).await;
         let shown = &got["messages"][0];
-        assert_eq!((shown["id"].as_i64(), shown["edits_since_you_read"].as_i64()), (Some(posted.id), Some(2)));
+        assert_eq!((shown["id"].as_str(), shown["edits_since_you_read"].as_i64()), (Some(posted.id.as_str()), Some(2)));
         assert_eq!((shown["edited_since_you_read"].as_bool(), shown["author"].as_str()), (Some(true), Some("Bo")));
         assert!(shown.get("text").is_none(), "{shown}");
         assert!(shown["note"].as_str().unwrap().starts_with("Edited 2 times since you read it: `edits` shows what changed"));
@@ -176,7 +176,7 @@ mod tests {
         let again = read(json!({ "from": "#team", "new": true })).await;
         assert!(again["messages"].as_array().unwrap().is_empty());
         let latest = read(json!({ "from": "#team" })).await;
-        let latest = latest["messages"].as_array().unwrap().iter().find(|m| m["id"] == posted.id).unwrap().clone();
+        let latest = latest["messages"].as_array().unwrap().iter().find(|m| m["id"] == posted.id.as_str()).unwrap().clone();
         assert_eq!((latest["text"].as_str(), latest["edits"].as_i64()), (Some("Meet at one, in the hall."), Some(2)));
         // Edited again: `whole` gives the text as it is now, with the mark that it was edited since.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;

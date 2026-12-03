@@ -59,7 +59,7 @@ fn pull_from(row: &turso::Row) -> turso::Result<PullRequest> {
         id: row.get(0)?,
         channel_id: row.get(1)?,
         number: row.get(2)?,
-        message_id: row.get(3)?,
+        message_id: crate::db::RowIds::id(row, 3)?,
         author_id: row.get(4)?,
         title: row.get(5)?,
         body: row.get(6)?,

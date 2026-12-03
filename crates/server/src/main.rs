@@ -87,6 +87,7 @@ mod providers;
 mod pulls;
 mod push;
 mod reads;
+mod renumber;
 mod releases;
 mod repos;
 mod resident;
@@ -553,6 +554,9 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     }
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
+    // (Its files named as their attachments are, once its database names them so.)
+    crate::files::name_files_by_identifier(&files);
+    crate::layout::name_copies_by_identifier(&layout.channels());
     crate::layout::note_established(&layout).context("Could not note the workspace in the data folder.")?;
     Ok((layout, db))
 }

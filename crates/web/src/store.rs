@@ -10,8 +10,8 @@ use std::{
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
-    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, OldId, Message,
-    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, User, Workspace,
+    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, OldId, Message,
+    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, Timestamp, User, Workspace,
     access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,7 @@ pub enum Dialog {
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
     EntryIcon(OldId),
     /// The versions of an edited message.
-    History(OldId),
+    History(Id),
     /// Making a workspace (an admin).
     NewWorkspace,
     /// Joining the workspace of the invite opened while signed in (`Store::invite`).
@@ -357,7 +357,7 @@ pub struct Store {
     /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
     pub devices_changed: Signal<(OldId, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
-    pub code_focus: Signal<Option<OldId>>,
+    pub code_focus: Signal<Option<Id>>,
     /// The comments on lines being written, by pull request.
     pub review_drafts: Signal<HashMap<OldId, ReviewDraft>>,
     /// What was chosen for each pull request's conflicts.
@@ -421,7 +421,7 @@ pub struct Store {
     pub faults: Signal<Vec<polybius_protocol::Fault>>,
     /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
     /// one in the thread pane (a thread's first message is in the conversation too).
-    pub held: Signal<Option<(OldId, bool)>>,
+    pub held: Signal<Option<(Id, bool)>>,
     /// How far each party has read in the conversation open, outside threads and in each thread (`reads.rs`).
     pub reads: Signal<Vec<ReadMark>>,
     /// Whether the page is in front of its person (shown and focused), so what it shows counts as read.
@@ -440,7 +440,7 @@ pub struct Shown {
     /// The thread shown, by its first message: none in the conversation's pane, and in the thread's while it is closed.
     /// (The first of `messages`, in the thread's pane: it is open while it shows something, so what it shows and
     /// whether it is open change as one.)
-    pub root: ReadSignal<Option<OldId>>,
+    pub root: ReadSignal<Option<Id>>,
     /// The place's messages loaded so far, oldest first.
     pub messages: Signal<Vec<Message>>,
     /// Whether older messages may exist before the first one loaded.
@@ -453,7 +453,7 @@ pub struct Shown {
     /// Whether a page of newer messages is being loaded.
     pub loading_newer: Signal<bool>,
     /// The message to bring into view and light up once it shows (a link to it followed).
-    pub target: Signal<Option<OldId>>,
+    pub target: Signal<Option<Id>>,
     /// Whether the list is to go to its end once its latest page is in (back to the latest, asked for).
     pub to_end: Signal<bool>,
 }
@@ -504,9 +504,10 @@ impl Shown {
     }
 }
 
-/// A page of a place's messages, oldest first: its latest, or those before the message `before`.
-async fn page(place: Place, before: Option<OldId>) -> api::ApiResult<Vec<Message>> {
-    let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
+/// A page of a place's messages, oldest first: its latest, or those posted before the moment `before` (a message's
+/// `created_at`, its place in the order).
+async fn page(place: Place, before: Option<Timestamp>) -> api::ApiResult<Vec<Message>> {
+    let before = before.map(|at| format!("&before={at}")).unwrap_or_default();
     page_where(place, &before).await
 }
 
@@ -529,12 +530,13 @@ pub fn narrow() -> bool {
 /// The latest page of a conversation in place of what showed further back, with what arrived live after it while it
 /// loaded (nothing of what showed before it: there is no hole).
 fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Message> {
-    let last = latest.last().map_or(0, |m| m.id);
-    let newer: Vec<Message> = std::mem::take(shown).into_iter().filter(|m| m.id > last).collect();
+    let last = latest.last().map_or(0, |m| m.created_at);
+    let newer: Vec<Message> = std::mem::take(shown).into_iter().filter(|m| m.created_at > last).collect();
     merge(latest, newer)
 }
 
-/// Messages merged by id, oldest first: what was loaded, and what arrived live meanwhile.
+/// Messages merged by id, oldest first (by the moment each was posted): what was loaded, and what arrived live
+/// meanwhile.
 fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
     for message in more {
         match into.iter_mut().find(|m| m.id == message.id) {
@@ -542,7 +544,7 @@ fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec
             None => into.push(message),
         }
     }
-    into.sort_by_key(|m| m.id);
+    into.sort_by_key(|m| m.created_at);
     into
 }
 
@@ -957,15 +959,15 @@ impl Store {
                 && self.current.get_untracked() == Some(id)
                 && !self.conversation.more_after.get_untracked()
             {
-                let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
-                let oldest_fetched = messages.first().map(|m| m.id);
+                let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.created_at));
+                let oldest_fetched = messages.first().map(|m| m.created_at);
                 let gap = messages.len() == PAGE && matches!((newest_shown, oldest_fetched), (Some(n), Some(o)) if o > n);
                 if gap {
                     // The page, and any message that arrived live while it loaded.
-                    let newest_fetched = messages.last().map_or(0, |m| m.id);
+                    let newest_fetched = messages.last().map_or(0, |m| m.created_at);
                     self.conversation.more_before.set(true);
                     self.conversation.messages.update(|shown| {
-                        let live: Vec<Message> = shown.iter().filter(|m| m.id > newest_fetched).cloned().collect();
+                        let live: Vec<Message> = shown.iter().filter(|m| m.created_at > newest_fetched).cloned().collect();
                         *shown = merge(messages, live);
                     });
                 } else {
@@ -984,7 +986,7 @@ impl Store {
             {
                 let me = self.me_id();
                 for mine in marks.iter().filter(|m| m.user_id == me) {
-                    self.standing.update(|s| s.read_to((id, mine.thread_root), mine.message_id));
+                    self.standing.update(|s| s.read_to((id, mine.thread_root), mine.message));
                 }
                 self.reads.update(|known| {
                     for mark in marks {
@@ -1002,7 +1004,7 @@ impl Store {
 
     /// Opens a conversation and loads its latest messages, or with `at`, those around that message (a link to it
     /// followed), which then shows in view, lit up.
-    fn open_at(self, id: OldId, at: Option<OldId>) {
+    fn open_at(self, id: OldId, at: Option<Id>) {
         if self.current.get_untracked() != Some(id) {
             self.thread.close();
             self.reads.set(Vec::new());
@@ -1063,7 +1065,7 @@ impl Store {
     /// Shows the conversation open around one of its messages: those loaded, if it is among them; else a page around
     /// it in place of what showed (none of the history between it and the latest is loaded), with the newer ones
     /// read on to as the person scrolls down (`load_newer`). The message comes into view, lit up.
-    fn show_around(self, id: OldId, at: OldId) {
+    fn show_around(self, id: OldId, at: Id) {
         if self.conversation.messages.with_untracked(|m| m.iter().any(|m| m.id == at)) {
             self.conversation.target.set(Some(at));
             return;
@@ -1072,8 +1074,10 @@ impl Store {
             match page_where((id, None), &format!("&around={at}")).await {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     let half = PAGE / 2;
-                    let before = messages.iter().filter(|m| m.id < at).count();
-                    let after = messages.iter().filter(|m| m.id > at).count();
+                    // (Placed by the moment it was posted, as the page is.)
+                    let moment = messages.iter().find(|m| m.id == at).map(|m| m.created_at);
+                    let before = messages.iter().filter(|m| moment.is_some_and(|t| m.created_at < t)).count();
+                    let after = messages.iter().filter(|m| moment.is_some_and(|t| m.created_at > t)).count();
                     self.conversation.more_before.set(before >= half);
                     self.conversation.more_after.set(after >= half);
                     self.conversation.target.set(Some(at));
@@ -1088,7 +1092,7 @@ impl Store {
     /// Follows a link to a message (`/?m=<id>`): its conversation opens on it, or its thread, beside it, on the
     /// reply; it comes into view, lit up, however far back it is. One that is gone, or in a conversation the person
     /// is not in, is said so.
-    pub fn go_to_message(self, at: OldId) {
+    pub fn go_to_message(self, at: Id) {
         spawn_local(async move {
             let message = match api::get::<Message>(&format!("/api/messages/{at}")).await {
                 Ok(message) => message,
@@ -1153,7 +1157,7 @@ impl Store {
     /// Loads the page of messages after the last one shown, when it is shown from further back (once at a time);
     /// once it reaches the latest, new messages join it again as they come.
     pub fn load_newer(self) {
-        let last = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
+        let last = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.created_at));
         let (Some(id), Some(last)) = (self.current.get_untracked(), last) else {
             return;
         };
@@ -1181,7 +1185,7 @@ impl Store {
 
     /// Loads the page of messages before the first one shown (once at a time).
     pub fn load_older(self) {
-        let first = self.conversation.messages.with_untracked(|m| m.first().map(|m| m.id));
+        let first = self.conversation.messages.with_untracked(|m| m.first().map(|m| m.created_at));
         let (Some(id), Some(first)) = (self.current.get_untracked(), first) else {
             return;
         };
@@ -1205,12 +1209,12 @@ impl Store {
     /// Opens a thread of the conversation open (named by its first message, or by a reply in it) in the pane beside
     /// it, if that conversation is still the one open when it arrives: its messages, read as the conversation's are,
     /// a page at a time from the latest back to its first message (its pane shows it whole).
-    pub fn open_thread(self, root: OldId) {
+    pub fn open_thread(self, root: Id) {
         let Some(channel) = self.current.get_untracked() else { return };
         spawn_local(async move {
             let mut messages: Vec<Message> = Vec::new();
             loop {
-                match page((channel, Some(root)), messages.first().map(|m| m.id)).await {
+                match page((channel, Some(root)), messages.first().map(|m| m.created_at)).await {
                     Ok(older) => {
                         let last = older.len() < PAGE;
                         messages = merge(older, messages);
@@ -1244,7 +1248,7 @@ impl Store {
             Some(existing) => *existing = message.clone(),
             None => {
                 list.push(message.clone());
-                list.sort_by_key(|m| m.id);
+                list.sort_by_key(|m| m.created_at);
             }
         }
     }
@@ -1360,7 +1364,7 @@ impl Store {
             }
             Event::MessageDeleted { id, root, channel_id } => {
                 // A voice message of it playing stops at once.
-                let mut gone: Vec<OldId> = Vec::new();
+                let mut gone: Vec<Id> = Vec::new();
                 for pane in self.panes() {
                     pane.messages.with_untracked(|list| {
                         gone.extend(list.iter().filter(|m| m.id == id).flat_map(|m| m.attachments.iter().map(|a| a.id)));
@@ -1606,11 +1610,12 @@ mod tests {
     use polybius_protocol::AttachmentKind;
 
     use super::*;
+    use crate::test_ids::f;
 
-    fn file(id: OldId) -> DraftFile {
+    fn file(n: i64) -> DraftFile {
         DraftFile::Uploaded(Attachment {
-            id,
-            name: format!("{id}.txt"),
+            id: f(n),
+            name: format!("{n}.txt"),
             mime: "text/plain".into(),
             size: 1,
             kind: AttachmentKind::File,
@@ -1623,7 +1628,7 @@ mod tests {
         DraftFile::Uploading(Upload { key: key.into(), name: "a.pdf".into(), mime: String::new(), size: 1, voice_ms: None, live: None })
     }
 
-    fn ids(files: &[Attachment]) -> Vec<OldId> {
+    fn ids(files: &[Attachment]) -> Vec<Id> {
         files.iter().map(|a| a.id).collect()
     }
 
@@ -1665,7 +1670,7 @@ mod tests {
         let draft = Draft { text: "a\u{FFFC}b\u{FFFC}c\u{FFFC}".into(), files: vec![file(1), uploading("u1"), file(3)] };
         let (text, files) = draft.uploaded();
         assert_eq!(text, "a\u{FFFC}bc\u{FFFC}");
-        assert_eq!(ids(&files), vec![1, 3]);
+        assert_eq!(ids(&files), vec![f(1), f(3)]);
         // A draft written before files sat in the text: their places at the end.
         let old = Draft { text: "Hi".into(), files: vec![file(4)] };
         assert_eq!(old.uploaded().0, "Hi\u{FFFC}");

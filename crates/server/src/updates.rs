@@ -39,7 +39,7 @@
 
 use polybius_protocol::words::words;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{
         LazyLock, Mutex, PoisonError,
@@ -1132,7 +1132,7 @@ async fn release_target(state: &AppState, repository: &str, follow: &Follow, run
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
 /// asked for. Its commits come in when its turn ends; the update then starts from them, so an agent updates to its own
 /// fresh work without a second session waiting for it to land.
-static AFTER_TURN: LazyLock<Mutex<BTreeMap<crate::jobs::Seat, (User, User)>>> = LazyLock::new(Mutex::default);
+static AFTER_TURN: LazyLock<Mutex<HashMap<crate::jobs::Seat, (User, User)>>> = LazyLock::new(Mutex::default);
 
 /// Asks for an update once the turn at `seat` ends and its changes are in.
 pub fn after_turn(seat: crate::jobs::Seat, agent: User, asker: User) {

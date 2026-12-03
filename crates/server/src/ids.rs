@@ -23,6 +23,26 @@ pub fn random() -> String {
     new().to_string()
 }
 
+/// The message (or, as `Kind::Message` says, the thread or the request) the tests' workspaces number `n`: the
+/// identifier made from that number, as an old message's (see `Id::of_number`). The one helper every test names a
+/// message of its fixtures by.
+#[cfg(test)]
+pub fn m(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Message, n)
+}
+
+/// The file the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn f(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Attachment, n)
+}
+
+/// `ids` with each identifier once, where it first stands.
+pub fn each_once(ids: &mut Vec<Id>) {
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+}
+
 /// The identifier made from `seed` (the same each time, another for another seed), as text: for what is already named
 /// once and for all by something else, so that nothing needs to keep it (see `Id::made_from`).
 pub fn made_from(seed: &str) -> String {

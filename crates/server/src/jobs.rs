@@ -19,12 +19,13 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentJob, AgentWork, Channel, Event, OldId, StopAgent, StoppedWork, ToolUse};
+use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, MessageAt, OldId, StopAgent, StoppedWork, ToolUse};
 use tokio::sync::watch;
 
 use crate::{
     AppState,
     auth::CurrentUser,
+    db::RowIds,
     error::{ApiError, ApiResult},
     harness::{OwnTools, ToolKind},
 };
@@ -34,7 +35,7 @@ pub use polybius_protocol::Place;
 
 /// An agent's seat in a place: each agent has its own session there (live, kept, or a piece of work under way), beside
 /// other agents' (two agents asked in one thread, or talking in their own direct conversation, each keep theirs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Seat {
     pub place: Place,
     pub agent: OldId,
@@ -53,11 +54,11 @@ impl Seat {
 pub struct Context {
     pub place: Place,
     pub asker: OldId,
-    pub request: Option<OldId>,
+    pub request: Option<Id>,
 }
 
 impl Context {
-    pub fn new(place: Place, asker: OldId, request: Option<OldId>) -> Self {
+    pub fn new(place: Place, asker: OldId, request: Option<Id>) -> Self {
         Self { place, asker, request }
     }
 }
@@ -74,10 +75,11 @@ pub const CONTINUING: &str = "You have one session, which goes on whichever plac
 /// The longest step shown, in characters.
 const STEP_LENGTH: usize = 120;
 
-/// A place's session, as kept: its harness's id for it, the newest message it has read, and when it read them.
+/// A place's session, as kept: its harness's id for it, the newest message it has read (none yet), and when it read
+/// them.
 pub struct Session {
     pub id: String,
-    pub seen: OldId,
+    pub seen: Option<MessageAt>,
     pub seen_at: i64,
 }
 
@@ -86,28 +88,40 @@ pub async fn session(db: &crate::db::Db, place: Place, agent: OldId) -> Option<S
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT session_id, seen, seen_at FROM agent_sessions WHERE channel_id = ?1 AND thread_root = ?2 AND agent_id = ?3",
-            (place.0, place.1.unwrap_or(0), agent),
+            "SELECT session_id, seen, seen_upto, seen_at FROM agent_sessions
+             WHERE channel_id = ?1 AND thread_root = ?2 AND agent_id = ?3",
+            (place.0, crate::db::key_of(place.1), agent),
         )
         .await
         .ok()?;
     let row = rows.next().await.ok()??;
-    Some(Session { id: row.get(0).ok()?, seen: row.get(1).ok()?, seen_at: row.get(2).ok()? })
+    let seen = row.id_if_any(1).ok()?.map(|id| row.get(2).map(|at| MessageAt { id, at })).transpose().ok()?;
+    Some(Session { id: row.get(0).ok()?, seen, seen_at: row.get(3).ok()? })
 }
 
-/// Keeps the agent `agent`'s session in a place, read up to the message `seen` at the time `seen_at`. What the same
-/// session has read never goes back: a message sent in earlier may be kept after a later one.
-pub async fn keep(db: &crate::db::Db, place: Place, agent: OldId, id: &str, seen: OldId, seen_at: i64) {
+/// Keeps the agent `agent`'s session in a place, read up to the message `seen` (none yet) at the time `seen_at`. What
+/// the same session has read never goes back: a message sent in earlier may be kept after a later one.
+pub async fn keep(db: &crate::db::Db, place: Place, agent: OldId, id: &str, seen: Option<MessageAt>, seen_at: i64) {
     let (seen, seen_at) = match session(db, place, agent).await {
-        Some(kept) if kept.id == id && kept.seen > seen => (kept.seen, kept.seen_at),
+        Some(kept) if kept.id == id && kept.seen.map(|k| k.at) > seen.map(|s| s.at) => (kept.seen, kept.seen_at),
         _ => (seen, seen_at),
     };
     let conn = db.conn().await;
     let kept = conn
         .execute(
-            "INSERT OR REPLACE INTO agent_sessions (channel_id, thread_root, agent_id, session_id, seen, seen_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (place.0, place.1.unwrap_or(0), agent, id, seen, seen_at, crate::db::now()),
+            "INSERT OR REPLACE INTO agent_sessions
+                 (channel_id, thread_root, agent_id, session_id, seen, seen_upto, seen_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                place.0,
+                crate::db::key_of(place.1),
+                agent,
+                id,
+                crate::db::key_of(seen.map(|s| s.id)),
+                seen.map_or(0, |s| s.at),
+                seen_at,
+                crate::db::now(),
+            ),
         )
         .await;
     if let Err(e) = kept {
@@ -719,7 +733,8 @@ mod tests {
     #[tokio::test]
     async fn a_head_stops_all_of_an_agents_work() {
         // (A list of its own: other tests use the server's.)
-        let piece = |agent: OldId, channel_id: OldId, thread_root: Option<OldId>, waiting: bool| {
+        let piece = |agent: OldId, channel_id: OldId, thread_root: Option<i64>, waiting: bool| {
+            let thread_root = thread_root.map(crate::ids::m);
             let (stop, stopped) = watch::channel(None);
             let job = AgentJob {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -774,21 +789,29 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("polybius-keep-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let db = crate::db::Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
-        let place = (3, Some(4));
-        keep(&db, place, 7, "one", 10, 100).await;
-        keep(&db, place, 7, "one", 8, 90).await;
+        // (What a session read: the message numbered `n` before identifiers, posted at the moment `n`.)
+        let seen = |n| Some(MessageAt { id: crate::ids::m(n), at: n });
+        let place = (3, Some(crate::ids::m(4)));
+        assert_eq!(session(&db, place, 7).await.map(|s| s.id), None);
+        keep(&db, place, 7, "one", None, 50).await;
+        assert_eq!(session(&db, place, 7).await.map(|s| (s.seen, s.seen_at)), Some((None, 50)));
+        keep(&db, place, 7, "one", seen(10), 100).await;
+        keep(&db, place, 7, "one", seen(8), 90).await;
         let kept = session(&db, place, 7).await.unwrap();
-        assert_eq!((kept.seen, kept.seen_at), (10, 100));
-        keep(&db, place, 7, "one", 12, 120).await;
-        assert_eq!(session(&db, place, 7).await.unwrap().seen, 12);
+        assert_eq!((kept.seen, kept.seen_at), (seen(10), 100));
+        keep(&db, place, 7, "one", seen(12), 120).await;
+        assert_eq!(session(&db, place, 7).await.unwrap().seen, seen(12));
         // A new session has read only what it was given.
-        keep(&db, place, 7, "two", 9, 130).await;
+        keep(&db, place, 7, "two", seen(9), 130).await;
         let kept = session(&db, place, 7).await.unwrap();
-        assert_eq!((kept.id.as_str(), kept.seen), ("two", 9));
-        // Another agent's marks in the same place are its own.
-        keep(&db, place, 8, "other", 3, 140).await;
+        assert_eq!((kept.id.as_str(), kept.seen), ("two", seen(9)));
+        // Another agent's marks in the same place are its own, and so are the agent's in another.
+        keep(&db, place, 8, "other", seen(3), 140).await;
         assert_eq!(session(&db, place, 7).await.unwrap().id, "two");
-        assert_eq!(session(&db, place, 8).await.unwrap().seen, 3);
+        assert_eq!(session(&db, place, 8).await.unwrap().seen, seen(3));
+        keep(&db, (3, None), 7, "two", seen(2), 150).await;
+        assert_eq!(session(&db, (3, None), 7).await.unwrap().seen, seen(2));
+        assert_eq!(session(&db, place, 7).await.unwrap().seen, seen(9));
         // Each agent's one session, kept until a head starts it anew.
         assert_eq!(agent_session(&db, 7).await, None);
         keep_agent_session(&db, 7, "s-7").await;

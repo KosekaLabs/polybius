@@ -5,7 +5,7 @@
 //! server has one, this device keeps it (`keep.rs`), so a reload brings it back to its box rather than losing it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, OldId, Message};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, OldId, Timestamp};
 use sycamore::prelude::*;
 
 use crate::{
@@ -33,8 +33,9 @@ pub struct Leaving {
     pub voice_ms: Option<i64>,
     /// Whether one of its files could not be uploaded.
     pub lost: bool,
-    /// The newest message shown in its place when it was sent (`OldId::MAX`, its place not being shown).
-    pub after: OldId,
+    /// When the newest message shown in its place when it was sent was posted (`Timestamp::MAX`, its place not being
+    /// shown): its place in the order, past which it is looked for.
+    pub after: Timestamp,
     /// Its text as the server is being sent it, once it is.
     pub body: Option<String>,
     /// Whose it is: the person, in the workspace, who sent it (`keep::owner`). It shows only to them.
@@ -72,7 +73,7 @@ fn may_go(all: &[Leaving], id: &str, waited_enough: bool) -> bool {
 fn came_through(messages: &[Message], me: OldId, leaving: &Leaving) -> bool {
     let Some(body) = &leaving.body else { return false };
     messages.iter().any(|m| {
-        m.id > leaving.after
+        m.created_at > leaving.after
             && m.author_id == me
             && m.channel_id == leaving.place.0
             && m.thread_root == leaving.place.1
@@ -95,7 +96,8 @@ fn pane_of(store: Store, place: DraftKey) -> Option<Signal<Vec<Message>>> {
 /// A message leaves its box: it shows at once, on its way. Answers what names it.
 pub fn begin(store: Store, place: DraftKey, draft: Draft, voice_ms: Option<i64>) -> String {
     let id = crate::composer::new_key();
-    let after = pane_of(store, place).map_or(OldId::MAX, |pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
+    let after =
+        pane_of(store, place).map_or(Timestamp::MAX, |pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.created_at)));
     if voice_ms.is_none() {
         keep::keep_sending(&id, place, &draft);
     }
@@ -137,11 +139,11 @@ pub async fn turn(store: Store, id: &str) -> (Draft, bool) {
 pub fn posting(store: Store, id: &str, body: &str) {
     let place = store.sending.with_untracked(|all| all.iter().find(|l| l.id == id).map(|l| l.place));
     let newest =
-        place.and_then(|place| pane_of(store, place)).map(|pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
+        place.and_then(|place| pane_of(store, place)).map(|pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.created_at)));
     store.sending.update(|all| {
         if let Some(leaving) = all.iter_mut().find(|l| l.id == id) {
             leaving.body = Some(body.to_owned());
-            leaving.after = newest.unwrap_or(OldId::MAX);
+            leaving.after = newest.unwrap_or(Timestamp::MAX);
         }
     });
 }
@@ -200,10 +202,10 @@ struct Shown {
     uploading: Vec<String>,
 }
 
-/// A voice message not uploaded yet, as its pill shows it: its length, nothing to play.
+/// A voice message not uploaded yet, as its pill shows it: its length, nothing to play (an identifier no file has).
 fn voice_on_its_way(ms: i64) -> Attachment {
     Attachment {
-        id: 0,
+        id: Id::made_from("a voice message on its way"),
         name: String::new(),
         mime: String::new(),
         size: 0,
@@ -302,6 +304,7 @@ fn bubble(store: Store, id: String) -> View {
 mod tests {
     use super::*;
     use crate::store::Upload;
+    use crate::test_ids::{f, m};
 
     /// Where a file sits in a draft's text.
     const OBJECT: char = '\u{FFFC}';
@@ -317,9 +320,9 @@ mod tests {
         })
     }
 
-    fn attachment(id: OldId) -> Attachment {
+    fn attachment(n: i64) -> Attachment {
         Attachment {
-            id,
+            id: f(n),
             name: "big.pdf".into(),
             mime: String::new(),
             size: 9,
@@ -389,16 +392,16 @@ mod tests {
         assert!(may_go(&all, "b", false));
     }
 
-    fn message(id: OldId, author: OldId, body: &str) -> Message {
+    fn message(n: i64, author: OldId, body: &str) -> Message {
         serde_json::from_value(serde_json::json!({
-            "id": id, "channel_id": 1, "author_id": author, "thread_root": null, "body": body,
-            "created_at": 0, "edited_at": null, "reply_count": 0,
+            "id": m(n), "channel_id": 1, "author_id": author, "thread_root": null, "body": body,
+            "created_at": n, "edited_at": null, "reply_count": 0,
         }))
         .unwrap()
     }
 
-    fn voice(id: OldId) -> Attachment {
-        Attachment { kind: AttachmentKind::Voice, duration_ms: Some(4_000), name: "voice.webm".into(), ..attachment(id) }
+    fn voice(n: i64) -> Attachment {
+        Attachment { kind: AttachmentKind::Voice, duration_ms: Some(4_000), name: "voice.webm".into(), ..attachment(n) }
     }
 
     /// A voice message on its way shows as its pill, uploaded or not, never as a file to download.
@@ -409,7 +412,7 @@ mod tests {
         let shown = shown_of(&[], &sent);
         assert!(shown.files.is_empty(), "no voice message among the files");
         assert_eq!(shown.uploading, vec!["big.pdf".to_owned()]);
-        assert!(shown.html.contains("voice-chip") || shown.voices.iter().any(|v| v.id == 5), "the voice message as a pill");
+        assert!(shown.html.contains("voice-chip") || shown.voices.iter().any(|v| v.id == f(5)), "the voice message as a pill");
         assert!(!shown.html.contains("file-chip"), "not as a file: {}", shown.html);
         // Still uploading, or still being recorded: a pill of its length.
         let mut recording = leaving("b", (1, None), vec![DraftFile::Uploading(Upload { voice_ms: Some(3_000), ..up("u2") })]);

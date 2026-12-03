@@ -68,14 +68,14 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, ChannelKind, Event, OldId,
+    Channel, ChannelKind, Event, Id, OldId,
     words::{Notice, words},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
 };
 
@@ -1073,10 +1073,10 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
             )
             .await?;
         }
-        let messages = newest("SELECT COALESCE(MAX(id), 0) FROM messages").await?;
+        let messages = newest("SELECT COALESCE(MAX(created_at), 0) FROM messages").await?;
         conn.execute(
-            "INSERT INTO slug_links_done (origin, batch, upto) VALUES (?1, ?2, ?3)",
-            (state.workspace.id, batch, messages),
+            "INSERT INTO slug_links_done (origin, batch, upto, cursor) VALUES (?1, ?2, ?3, ?4)",
+            (state.workspace.id, batch, messages, crate::chat::BEFORE_EVERY),
         )
         .await?;
         let memories = newest("SELECT COALESCE(MAX(id), 0) FROM memories").await?;
@@ -1201,15 +1201,23 @@ const TRIES: usize = 4;
 /// How many times the notes of a repository whose branch moved meanwhile are tried again at once (see `notes`).
 const ATTEMPTS: usize = 3;
 
-/// How many messages or memories, in the order of their ids, a part of their step reads, each part in a transaction of
-/// its own: what waits for the database meanwhile (posting) waits for a part at most. (Two in tests, which so go through
-/// several.)
+/// How many messages or memories, in their order (a message's position, a memory's id), a part of their step reads,
+/// each part in a transaction of its own: what waits for the database meanwhile (posting) waits for a part at most.
+/// (Two in tests, which so go through several.)
 pub(crate) const PART: i64 = if cfg!(test) { 2 } else { 2000 };
 
-/// Where the part of the rows of `table` (`messages` or `memories`) after the id `cursor` ends (see `PART`): at its
-/// `PART`th row, or at the id `upto` before it.
+/// What orders the rows of `table` for its step's parts, never two the same: a message's position (its moment, see
+/// `chat::insert_message`), a memory's id.
+pub(crate) fn order_of(table: &str) -> &'static str {
+    if table == "messages" { "created_at" } else { "id" }
+}
+
+/// Where the part of the rows of `table` (`messages` or `memories`) after `cursor` ends (see `PART`, `order_of`): at
+/// its `PART`th row, or at `upto` before it.
 pub(crate) async fn part_end(conn: &turso::Connection, table: &str, cursor: i64, upto: i64) -> turso::Result<i64> {
-    let sql = format!("SELECT id FROM {table} WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT 1 OFFSET {}", PART - 1);
+    let order = order_of(table);
+    let sql =
+        format!("SELECT {order} FROM {table} WHERE {order} > ?1 AND {order} <= ?2 ORDER BY {order} LIMIT 1 OFFSET {}", PART - 1);
     let mut rows = conn.query(&sql, (cursor, upto)).await?;
     Ok(match rows.next().await? {
         Some(row) => row.get(0)?,
@@ -1537,15 +1545,15 @@ async fn links_in(other: &AppState, origin: OldId, batch: i64, rewrite: &Rewrite
             let (upto, cursor, kept, finished) = match found {
                 Some(found) => found,
                 None => {
-                    let mut rows = conn.query("SELECT COALESCE(MAX(id), 0) FROM messages", ()).await?;
+                    let mut rows = conn.query("SELECT COALESCE(MAX(created_at), 0) FROM messages", ()).await?;
                     let upto: i64 = match rows.next().await? {
                         Some(row) => row.get(0)?,
                         None => 0,
                     };
                     drop(rows);
-                    let sql = "INSERT INTO slug_links_done (origin, batch, upto) VALUES (?1, ?2, ?3)";
-                    conn.execute(sql, (origin, batch, upto)).await?;
-                    (upto, 0, String::new(), false)
+                    let sql = "INSERT INTO slug_links_done (origin, batch, upto, cursor) VALUES (?1, ?2, ?3, ?4)";
+                    conn.execute(sql, (origin, batch, upto, crate::chat::BEFORE_EVERY)).await?;
+                    (upto, crate::chat::BEFORE_EVERY, String::new(), false)
                 }
             };
             let mut counts = vec![0_i64; rewrite.pairs.len()];
@@ -1561,16 +1569,17 @@ async fn links_in(other: &AppState, origin: OldId, batch: i64, rewrite: &Rewrite
                 // edited by their authors before it too: Polybius's edits are apart, see `message_edits::rewrite`.)
                 let sql = format!(
                     "SELECT id, body FROM messages
-                     WHERE id > ?1 AND id <= ?2 AND (?3 = 1 OR created_at <= ?4) AND (edited_at IS NULL OR edited_at < ?4)
+                     WHERE created_at > ?1 AND created_at <= ?2 AND (?3 = 1 OR created_at <= ?4)
+                     AND (edited_at IS NULL OR edited_at < ?4)
                      AND ({})",
                     having(&["body"], 5, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), i64::from(here).into(), before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut found: Vec<(OldId, String)> = Vec::new();
+                let mut found: Vec<(Id, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    found.push((row.get(0)?, row.get(1)?));
+                    found.push((row.id(0)?, row.get(1)?));
                 }
                 drop(rows);
                 let at = crate::db::now();
@@ -1590,20 +1599,20 @@ async fn links_in(other: &AppState, origin: OldId, batch: i64, rewrite: &Rewrite
                 let mut values: Vec<turso::Value> = vec![before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut drafts: Vec<(OldId, OldId, OldId, String)> = Vec::new();
+                let mut drafts: Vec<(OldId, OldId, Option<Id>, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    drafts.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+                    drafts.push((row.get(0)?, row.get(1)?, row.id_if_any(2)?, row.get(3)?));
                 }
                 drop(rows);
                 for (user, channel, thread, body) in drafts {
                     let Some((body, pairs)) = rewrite.apply(&body, reach) else { continue };
                     conn.execute(
                         "UPDATE drafts SET body = ?1 WHERE user_id = ?2 AND channel_id = ?3 AND thread_root = ?4",
-                        (body.as_str(), user, channel, thread),
+                        (body.as_str(), user, channel, crate::db::key_of(thread)),
                     )
                     .await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
-                    drafted.push((user, channel, (thread != 0).then_some(thread)));
+                    drafted.push((user, channel, thread));
                 }
             }
             let kept = counts.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
@@ -2547,12 +2556,12 @@ mod tests {
         crate::logbook::read(state, &book, &span, |_| true).await.into_iter().map(|e| e.text).collect()
     }
 
-    async fn post(state: &AppState, channel: OldId, who: &User, body: &str) -> OldId {
+    async fn post(state: &AppState, channel: OldId, who: &User, body: &str) -> Id {
         let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         crate::chat::post_as(state, channel, who, form).await.unwrap().0.id
     }
 
-    async fn body(state: &AppState, id: OldId) -> String {
+    async fn body(state: &AppState, id: Id) -> String {
         crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap().body
     }
 
@@ -2609,12 +2618,13 @@ mod tests {
 
     /// What Polybius said in a channel, of its own.
     async fn notices(state: &AppState, channel: OldId) -> Vec<String> {
-        let ids: Vec<OldId> = {
+        let ids: Vec<Id> = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT id FROM messages WHERE channel_id = ?1 ORDER BY id", [channel]).await.unwrap();
+            let sql = "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY created_at";
+            let mut rows = conn.query(sql, [channel]).await.unwrap();
             let mut ids = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
-                ids.push(row.get(0).unwrap());
+                ids.push(row.id(0).unwrap());
             }
             ids
         };
@@ -3308,7 +3318,8 @@ mod tests {
         // (Its author's edits only are said as edits since: Polybius's are apart.)
         assert_eq!((message.edited_at, message.rewritten_at), (None, Some(versions[4].at)));
         assert_eq!(crate::message_edits::count_since(&state.db, first, 0).await.unwrap(), 0);
-        assert!(crate::chat::edited_after(&state.db, shelf.id, None, first, 0).await.unwrap().is_empty());
+        let position = crate::chat::position_of(&state.db, first).await.unwrap().unwrap();
+        assert!(crate::chat::edited_after(&state.db, shelf.id, None, position, 0).await.unwrap().is_empty());
         let id: OldId = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT id, revision, by_polybius FROM memories WHERE key = 'first'", ()).await.unwrap();

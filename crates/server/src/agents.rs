@@ -30,8 +30,8 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, OldId, LineAnchor, Message,
-    NewMessage, User, mentions,
+    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message, MessageAt,
+    NewMessage, OldId, Timestamp, User, mentions,
     words::{phrase, words},
 };
 use serde_json::{Value, json};
@@ -1131,7 +1131,7 @@ async fn no_answer_words(state: &AppState, channel: &Channel, message: &Message)
         (ChannelKind::Direct, Some(a)) => format!("@{}", a.username),
         _ => format!("#{}", channel.name),
     };
-    let thread = message.thread_root.map(|t| format!(", \"thread\": {t}")).unwrap_or_default();
+    let thread = message.thread_root.map(|t| format!(", \"thread\": \"{t}\"")).unwrap_or_default();
     format!(
         "{who} wrote to you (message {id}), saying it needs no answer: it starts no turn of yours. Read it when it suits \
          you with `read`: {{\"from\": \"{from}\", \"new\": true{thread}}}.",
@@ -1388,7 +1388,7 @@ pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Op
 /// made by the first wake-up (and again if it was deleted, or when they are another head's), opened by Polybius's
 /// notice saying how often they come (`minutes`, its wake-ups' interval), as a notice of its own (the agent's words come
 /// in the thread). Only a scheduled wake-up makes it (see `wake_up`).
-pub(crate) async fn wake_thread(state: &AppState, agent: &User, head: &User, minutes: i64) -> Result<(Channel, OldId), String> {
+pub(crate) async fn wake_thread(state: &AppState, agent: &User, head: &User, minutes: i64) -> Result<(Channel, Id), String> {
     let said = |e: ApiError| e.to_string();
     let (channel, _) = crate::chat::direct_between(state, agent.id, head.id).await.map_err(said)?;
     let key = crate::wakeups::place_key(agent.id);
@@ -1439,7 +1439,7 @@ pub(crate) async fn post_answer(
     state: &AppState,
     channel: &Channel,
     agent: &User,
-    thread_root: Option<OldId>,
+    thread_root: Option<Id>,
     anchor: Option<LineAnchor>,
     body: String,
 ) {
@@ -1466,22 +1466,22 @@ async fn transcript(state: &AppState, reader: OldId, channel: &Channel, message:
 }
 
 /// The conversation as the agent `reader` reads it (the thread, or the channel's recent messages), only what came after
-/// the message `after` if given, up to the request, and the newest message in it. With an `inbox` (to work), the files
-/// attached to them are given to the agent there, and it is told where. The agent has read the place up to the request
-/// then (its read receipt).
+/// the position `after` if given (see `MessageAt`), up to the request, and the newest message in it. With an `inbox`
+/// (to work), the files attached to them are given to the agent there, and it is told where. The agent has read the
+/// place up to the request then (its read receipt).
 pub async fn transcript_since(
     state: &AppState,
     reader: OldId,
     channel: &Channel,
     message: &Message,
-    after: Option<OldId>,
+    after: Option<Timestamp>,
     inbox: Option<&mut crate::inbox::Inbox>,
-) -> Result<(String, OldId), String> {
+) -> Result<(String, MessageAt), String> {
     let mut messages = place_messages(state, channel, message).await?;
     // Up to the request itself: what came after it is the next piece of work's, read then (a request waiting its turn
     // must not act on a later message, someone else's maybe, with this asker's rights).
-    messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
-    let newest = message.id;
+    messages.retain(|m| after.is_none_or(|after| m.created_at > after) && m.created_at <= message.created_at);
+    let newest = message.at();
     let inbox = inbox.map(|inbox| {
         inbox.replan(&messages);
         &*inbox
@@ -1491,13 +1491,14 @@ pub async fn transcript_since(
     Ok((rendered, newest))
 }
 
-/// The messages of the place a message is in, up to `seen`, edited after `seen_at`: what a session read there and
-/// has changed since, rendered as `transcript_since` renders them, each after a line saying so. Empty when none was.
+/// The messages of the place a message is in, up to the position `seen`, edited after `seen_at`: what a session read
+/// there and has changed since, rendered as `transcript_since` renders them, each after a line saying so. Empty when
+/// none was.
 pub async fn edited_since(
     state: &AppState,
     channel: &Channel,
     message: &Message,
-    seen: OldId,
+    seen: Timestamp,
     seen_at: i64,
 ) -> Result<String, String> {
     let mut messages = place_messages(state, channel, message).await?;
@@ -1510,9 +1511,9 @@ pub async fn edited_since(
     Ok(out)
 }
 
-/// Whether a message was read up to `seen` and edited after `seen_at`.
-fn edited(message: &Message, seen: OldId, seen_at: i64) -> bool {
-    message.id <= seen && message.edited_at.is_some_and(|at| at > seen_at)
+/// Whether a message was read up to the position `seen` and edited after `seen_at`.
+fn edited(message: &Message, seen: Timestamp, seen_at: i64) -> bool {
+    message.created_at <= seen && message.edited_at.is_some_and(|at| at > seen_at)
 }
 
 /// The messages of the place a message is in: its thread, whole, or the conversation's latest outside threads.
@@ -1550,7 +1551,7 @@ async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::in
 fn said(m: &Message, inbox: Option<&crate::inbox::Inbox>) -> String {
     use polybius_protocol::AttachmentKind::Voice;
     let placed = polybius_protocol::marks::placed(&m.body);
-    let file = |id: OldId| m.attachments.iter().find(|a| a.id == id && a.kind != Voice);
+    let file = |id: Id| m.attachments.iter().find(|a| a.id == id && a.kind != Voice);
     let text = polybius_protocol::marks::replace(m.body.trim(), |id| {
         file(id).map(|a| crate::inbox::said(inbox, a).trim_start().to_owned())
     });
@@ -1787,8 +1788,8 @@ mod tests {
     #[test]
     fn files_are_read_where_they_were_placed() {
         use polybius_protocol::{Attachment, AttachmentKind, marks::mark};
-        let file = |id: OldId, name: &str, kind: AttachmentKind| Attachment {
-            id,
+        let file = |n: i64, name: &str, kind: AttachmentKind| Attachment {
+            id: crate::ids::f(n),
             name: name.into(),
             mime: String::new(),
             size: 1,
@@ -1797,11 +1798,11 @@ mod tests {
             transcript: (kind == AttachmentKind::Voice).then(|| "Hello".into()),
         };
         let message = Message {
-            id: 9,
+            id: crate::ids::m(9),
             channel_id: 1,
             author_id: 1,
             thread_root: None,
-            body: format!("Look at this {} and tell me.", mark(1)),
+            body: format!("Look at this {} and tell me.", mark(crate::ids::f(1))),
             created_at: 0,
             edited_at: None,
             rewritten_at: None,
@@ -1947,13 +1948,14 @@ mod tests {
 
     #[test]
     fn edited_messages_are_read_again() {
-        let message = |id: OldId, edited_at: Option<i64>| Message {
-            id,
+        // (The message numbered `n` before identifiers, posted at the moment `n`.)
+        let message = |n: i64, edited_at: Option<i64>| Message {
+            id: crate::ids::m(n),
             channel_id: 1,
             author_id: 1,
             thread_root: None,
             body: "Hello".into(),
-            created_at: 1_000,
+            created_at: n,
             edited_at,
             rewritten_at: None,
             edits: 0,
@@ -2051,9 +2053,10 @@ mod tests {
         crate::db::set_setting(&state.db, &format!("agent_gpu_{}", aria.id), Some("1")).await.unwrap();
         assert!(crate::agent_access::gpu_on(&state, aria.id).await && !crate::agent_access::gpu_on(&state, claude.id).await);
         // Its sessions are its own, in the same place.
-        crate::jobs::keep(&state.db, (1, Some(5)), aria.id, "s-aria", 5, 0).await;
-        assert!(crate::jobs::session(&state.db, (1, Some(5)), claude.id).await.is_none());
-        assert_eq!(crate::jobs::session(&state.db, (1, Some(5)), aria.id).await.unwrap().id, "s-aria");
+        let five = crate::ids::m(5);
+        crate::jobs::keep(&state.db, (1, Some(five)), aria.id, "s-aria", Some(MessageAt { id: five, at: 5 }), 0).await;
+        assert!(crate::jobs::session(&state.db, (1, Some(five)), claude.id).await.is_none());
+        assert_eq!(crate::jobs::session(&state.db, (1, Some(five)), aria.id).await.unwrap().id, "s-aria");
         // Its memory is its own.
         let memory = crate::memory::New {
             agent_id: aria.id,

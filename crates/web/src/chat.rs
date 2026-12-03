@@ -9,7 +9,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, OldId, Message, ReadMark, Via, access::Act};
+use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, MessageAt, OldId, ReadMark, Timestamp, Via, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -37,7 +37,7 @@ thread_local! {
 }
 
 /// Shows a message's actions after a long press, with a light buzz where the device has one.
-fn hold(store: Store, key: (OldId, bool)) {
+fn hold(store: Store, key: (Id, bool)) {
     HELD_PRESS.set(true);
     store.held.set(Some(key));
     let Some(window) = web_sys::window() else { return };
@@ -424,14 +424,14 @@ pub fn Sidebar() -> View {
 /// The message being edited in a list (a conversation or a thread) and its text, which belongs to the list rather
 /// than to the row, so a row rebuilt during the edit (a message above deleted) keeps what was typed.
 #[derive(Clone, Copy)]
-struct Editing(Signal<Option<OldId>>, Signal<String>);
+struct Editing(Signal<Option<Id>>, Signal<String>);
 
 /// Who has read each of one's own messages in a list (a conversation or a thread), by message (`reads::receipts`).
-type Receipts = ReadSignal<HashMap<OldId, Vec<ReadMark>>>;
+type Receipts = ReadSignal<HashMap<Id, Vec<ReadMark>>>;
 
 /// A message as it is now in the store (edits, reply counts, transcripts), in the pane that shows it: the thread
 /// open, or the conversation.
-fn find_message(store: Store, id: OldId, in_thread: bool) -> Option<Message> {
+fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
     let pane = if in_thread { store.thread } else { store.conversation };
     pane.messages.with(|list| list.iter().find(|m| m.id == id).cloned())
 }
@@ -1094,12 +1094,12 @@ const OLDER_AHEAD_SCREENS: i32 = 2;
 fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
     let element = move || list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok());
     // How far from its end the list stood when the page was asked for, and the first message shown then.
-    let held = create_signal(None::<(i32, OldId)>);
+    let held = create_signal(None::<(i32, Timestamp)>);
     let ahead = move || {
         if !store.conversation.more_before.get_untracked() || store.conversation.loading_older.get_untracked() {
             return;
         }
-        let first = store.conversation.messages.with_untracked(|m| m.first().map(|m| m.id));
+        let first = store.conversation.messages.with_untracked(|m| m.first().map(|m| m.created_at));
         let (Some(element), Some(first)) = (element(), first) else {
             return;
         };
@@ -1109,7 +1109,7 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
         }
     };
     create_effect(move || {
-        let first = store.conversation.messages.with(|m| m.first().map(|m| m.id));
+        let first = store.conversation.messages.with(|m| m.first().map(|m| m.created_at));
         let Some((from_end, first_before)) = held.get_untracked() else { return };
         if first.is_some_and(|f| f < first_before) {
             held.set(None);
@@ -1142,7 +1142,7 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
 }
 
 /// Keeps the others' live drafts in a place in view as they grow, unless the person scrolled up to read.
-fn follow_drafts(store: Store, channel_id: OldId, thread_root: Option<OldId>, list: NodeRef) {
+fn follow_drafts(store: Store, channel_id: OldId, thread_root: Option<Id>, list: NodeRef) {
     let size = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter()
@@ -1520,13 +1520,14 @@ fn conversation_header(store: Store) -> View {
 pub fn Conversation() -> View {
     let store = use_context::<Store>();
     let list = create_node_ref();
-    let editing = Editing(create_signal(None::<OldId>), create_signal(String::new()));
+    let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let laid_out = create_memo(move || store.conversation.messages.with(|m| rows(m)));
     // Who has read one's messages here, outside threads; and the server hears how far the person reads.
     let receipts = create_memo(move || {
         let me = store.me_id();
         let members = store.current.get().and_then(|id| store.channel(id)).map(|c| c.members).unwrap_or_default();
-        let shown: Vec<(OldId, OldId)> = store.conversation.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        let shown: Vec<(MessageAt, OldId)> =
+            store.conversation.messages.with(|m| m.iter().map(|m| (m.at(), m.author_id)).collect());
         store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, None))
     });
     crate::reads::follow(store);
@@ -1534,7 +1535,7 @@ pub fn Conversation() -> View {
     // Keep the newest message in view as messages arrive, unless the person scrolled up to read; one's own message
     // just sent always glides into view, right above the emptied message box.
     // Older messages loaded above leave it where it stands: only a new last message counts.
-    let last_seen = create_signal((0usize, None::<OldId>));
+    let last_seen = create_signal((0usize, None::<Id>));
     create_effect(move || {
         let (count, last) = store.conversation.messages.with(|m| (m.len(), m.last().map(|m| m.id)));
         let (count_before, last_before) = last_seen.get_untracked();
@@ -1750,7 +1751,7 @@ fn conversation_body(
     let newer_ahead = load_newer_ahead(store, list);
     // (At once: a conversation loads more as it moves, which a glide through it would set off.)
     let scroll = web_sys::ScrollBehavior::Auto;
-    crate::ui::light_up(store.conversation.target, list, "data-message", OldId::to_string, |_| true, None, scroll);
+    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string, |_| true, None, scroll);
     let away = create_signal(false);
     // (Set only when it changes: a scroll otherwise changes nothing of the page.)
     let note_away = move || {
@@ -1877,10 +1878,10 @@ fn load_newer_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
 #[component]
 pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
-    let editing = Editing(create_signal(None::<OldId>), create_signal(String::new()));
+    let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
     let scroll = web_sys::ScrollBehavior::Smooth;
-    crate::ui::light_up(store.thread.target, list, "data-message", OldId::to_string, |_| true, None, scroll);
+    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string, |_| true, None, scroll);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());
@@ -1894,11 +1895,11 @@ pub fn ThreadPanel() -> View {
     let receipts: Receipts = *read_marks;
     create_effect(move || {
         let me = store.me_id();
-        let shown: Vec<(OldId, OldId)> = store.thread.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        let shown: Vec<(MessageAt, OldId)> = store.thread.messages.with(|m| m.iter().map(|m| (m.at(), m.author_id)).collect());
         // (Its first message names the thread, and says its conversation.)
         if let Some(place) = store.thread.messages.with(|m| m.first().map(Message::place)) {
             let members = store.channel(place.0).map(|c| c.members).unwrap_or_default();
-            let read = store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(shown[0].0)));
+            let read = store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(shown[0].0.id)));
             read_marks.set(read);
         }
     });

@@ -6,4 +6,4 @@ Limits: at most 10 messages a minute, sent drafts included. A clock time must ca
 
 For your real answer where you were asked, use `draft` and `send`: people watch it being written.
 
-Example: `post` with `to` "@ada" and `text` "Saw it, on it: I'll fix the header first." → `{"id": 4657, "to": "@ada", "thread": null}`.
+Example: `post` with `to` "@ada" and `text` "Saw it, on it: I'll fix the header first." → `{"id": "q7c2m9x4ka1b", "to": "@ada", "thread": null}`.

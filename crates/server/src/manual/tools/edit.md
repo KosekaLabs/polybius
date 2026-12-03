@@ -4,4 +4,4 @@ Use it to correct a message of yours, as a person corrects theirs: a slip, a wro
 
 Only your own messages. It answers `message`, `in`, `thread`, `edited` (false when the text was the same) and a note.
 
-Example: `edit` with `message` 4657 and `text` "The build is green: the release is at 18:00 UTC."
+Example: `edit` with `message` "q7c2m9x4ka1b" and `text` "The build is green: the release is at 18:00 UTC."

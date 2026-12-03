@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, OldId, Message};
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Message, OldId};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
@@ -25,7 +25,7 @@ use tower_http::services::ServeFile;
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
 };
 
@@ -301,17 +301,17 @@ pub async fn store_from(
         }
     };
     let size = i64::try_from(size).unwrap_or(i64::MAX);
-    let id = {
+    let id = crate::ids::new();
+    {
         let conn = state.db.conn().await;
         conn.execute(
-            "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
-            (uploader, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
+            "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+            (id, uploader, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
         )
         .await
         .map_err(|e| format!("The file could not be kept ({e})."))?;
-        conn.last_insert_rowid()
-    };
+    }
     if let Err(e) = temporary.persist(&file_path(&state.layout.files(), id)).await {
         tracing::error!("Could not store the agent's file {id}: {e}");
         let _ = state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await;
@@ -345,7 +345,7 @@ fn kind_name(kind: AttachmentKind) -> &'static str {
 
 fn attachment_from(row: &turso::Row) -> turso::Result<Attachment> {
     Ok(Attachment {
-        id: row.get(0)?,
+        id: row.id(0)?,
         name: row.get(1)?,
         mime: row.get(2)?,
         size: row.get(3)?,
@@ -356,8 +356,33 @@ fn attachment_from(row: &turso::Row) -> turso::Result<Attachment> {
 }
 
 /// Where an attachment's bytes live.
-pub fn file_path(files: &FsPath, id: OldId) -> PathBuf {
-    files.join(id.to_string())
+pub fn file_path(files: &FsPath, id: Id) -> PathBuf {
+    files.join(id.as_str())
+}
+
+/// Gives each attachment's stored file (and its page, drawn or not) the name of its identifier where it still has the
+/// name of the number it had before identifiers (see `renumber::messages`). Run as the server starts, before anything
+/// reads a file; never writes over a file, and leaves what is not an attachment's.
+pub fn name_files_by_identifier(files: &FsPath) {
+    let Ok(entries) = std::fs::read_dir(files) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (number, rest) = match name.find('.') {
+            Some(dot) => name.split_at(dot),
+            None => (name.as_str(), ""),
+        };
+        let Ok(n) = number.parse::<i64>() else { continue };
+        if n <= 0 || !matches!(rest, "" | ".page.png" | ".page.none") {
+            continue;
+        }
+        let renamed = files.join(format!("{}{rest}", Id::of_number(polybius_protocol::Kind::Attachment, n)));
+        if renamed.exists() {
+            continue;
+        }
+        if let Err(e) = std::fs::rename(entry.path(), &renamed) {
+            tracing::warn!("Could not name the stored file {name} by its identifier: {e}");
+        }
+    }
 }
 
 /// Fills in the attachments of `messages`, read in one query.
@@ -365,19 +390,21 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     if messages.is_empty() {
         return Ok(());
     }
-    let ids: Vec<OldId> = messages.iter().map(|m| m.id).collect();
+    let ids: Vec<Id> = messages.iter().map(|m| m.id).collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
     let conn = db.conn().await;
+    // (In the order they were uploaded.)
     let mut rows = conn
         .query(
             format!(
-                "SELECT {ATTACHMENT_COLUMNS}, message_id FROM attachments WHERE message_id IN ({placeholders}) ORDER BY id"
+                "SELECT {ATTACHMENT_COLUMNS}, message_id FROM attachments WHERE message_id IN ({placeholders})
+                 ORDER BY created_at, rowid"
             ),
             turso::params_from_iter(ids),
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let message_id: OldId = row.get(7)?;
+        let message_id = row.id(7)?;
         let attachment = attachment_from(&row)?;
         if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
             message.attachments.push(attachment);
@@ -387,7 +414,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// Checks, before a message is posted, that its attachments are the uploader's own and not sent yet.
-pub async fn check_unsent(db: &Db, uploader: OldId, attachments: &[OldId]) -> ApiResult<()> {
+pub async fn check_unsent(db: &Db, uploader: OldId, attachments: &[Id]) -> ApiResult<()> {
     let conn = db.conn().await;
     for id in attachments {
         let mut rows = conn
@@ -401,7 +428,7 @@ pub async fn check_unsent(db: &Db, uploader: OldId, attachments: &[OldId]) -> Ap
 }
 
 /// The attachments among `ids` that are `uploader`'s own and not sent yet, in the order asked (for a draft).
-pub async fn unsent_of(db: &Db, uploader: OldId, ids: &[OldId]) -> ApiResult<Vec<Attachment>> {
+pub async fn unsent_of(db: &Db, uploader: OldId, ids: &[Id]) -> ApiResult<Vec<Attachment>> {
     let conn = db.conn().await;
     let mut found = Vec::new();
     for id in ids {
@@ -424,7 +451,7 @@ pub async fn unsent_of(db: &Db, uploader: OldId, ids: &[OldId]) -> ApiResult<Vec
 
 /// Ties uploaded attachments to the message just posted. Only the uploader's own attachments, not yet sent, are taken;
 /// if one was taken meanwhile (the same file sent twice at once), none stays tied and the caller deletes the message.
-pub async fn link(db: &Db, message_id: OldId, uploader: OldId, attachments: &[OldId]) -> ApiResult<()> {
+pub async fn link(db: &Db, message_id: Id, uploader: OldId, attachments: &[Id]) -> ApiResult<()> {
     let conn = db.conn().await;
     for id in attachments {
         let changed = conn
@@ -442,7 +469,7 @@ pub async fn link(db: &Db, message_id: OldId, uploader: OldId, attachments: &[Ol
 }
 
 /// Deletes the attachments of the messages in `message_ids`, rows and files.
-pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[OldId]) -> ApiResult<()> {
+pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResult<()> {
     if message_ids.is_empty() {
         return Ok(());
     }
@@ -457,7 +484,7 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[OldId]) -> ApiRe
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            ids.push(row.get::<OldId>(0)?);
+            ids.push(row.id(0)?);
         }
         drop(rows);
         // (Where people stopped in its voice messages goes with them, and who fetched them.)
@@ -484,12 +511,12 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[OldId]) -> ApiRe
 /// Takes the attachments of the channel `channel_id`'s messages off, on `conn`, which the caller holds (in its
 /// transaction, deleting the channel): their rows and what is kept of them. Answers their ids: their files are deleted
 /// once the change is in (`remove_stored`), and stay if it is rolled back.
-pub(crate) async fn take_off_channel(conn: &turso::Connection, channel_id: OldId) -> turso::Result<Vec<OldId>> {
+pub(crate) async fn take_off_channel(conn: &turso::Connection, channel_id: OldId) -> turso::Result<Vec<Id>> {
     let of_channel = "SELECT id FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?1)";
     let mut ids = Vec::new();
     let mut rows = conn.query(of_channel, [channel_id]).await?;
     while let Some(row) = rows.next().await? {
-        ids.push(row.get::<OldId>(0)?);
+        ids.push(row.id(0)?);
     }
     drop(rows);
     for table in KEPT_OF_ATTACHMENTS {
@@ -506,7 +533,7 @@ const KEPT_OF_ATTACHMENTS: [&str; 2] = ["voice_positions", "file_fetches"];
 /// Takes the attachments `ids` off the message `message_id`, on `conn`, which the caller holds (in its transaction):
 /// their rows and what is kept of them. Says whether each was that message's (none is left half taken off: the caller
 /// rolls back when one was not). Their files are deleted once the change is in (`remove_stored`).
-pub(crate) async fn take_off(conn: &turso::Connection, message_id: OldId, ids: &[OldId]) -> turso::Result<bool> {
+pub(crate) async fn take_off(conn: &turso::Connection, message_id: Id, ids: &[Id]) -> turso::Result<bool> {
     for id in ids {
         let gone = conn.execute("DELETE FROM attachments WHERE id = ?1 AND message_id = ?2", (*id, message_id)).await?;
         if gone == 0 {
@@ -520,7 +547,7 @@ pub(crate) async fn take_off(conn: &turso::Connection, message_id: OldId, ids: &
 }
 
 /// Deletes the stored files of the attachments `ids` (their rows gone).
-pub async fn remove_stored(files: &FsPath, ids: &[OldId]) {
+pub async fn remove_stored(files: &FsPath, ids: &[Id]) {
     for id in ids {
         let _ = tokio::fs::remove_file(file_path(files, *id)).await;
         // (And its page, drawn or not.)
@@ -603,21 +630,17 @@ pub async fn upload(
         _ => file_length,
     };
 
-    let inserted = {
+    let id = crate::ids::new();
+    {
         let conn = state.db.conn().await;
-        match conn
-            .execute(
-                "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, i64::from(measured.is_some() || kind == AttachmentKind::File), now()),
-            )
-            .await
-        {
-            Ok(_) => Ok(conn.last_insert_rowid()),
-            Err(e) => Err(e),
-        }
-    };
-    let id = inserted?;
+        let measured = i64::from(measured.is_some() || kind == AttachmentKind::File);
+        conn.execute(
+            "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (id, me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, measured, now()),
+        )
+        .await?;
+    }
     if let Err(e) = temporary.persist(&file_path(&state.layout.files(), id)).await {
         tracing::error!("Could not store the upload {id}: {e}");
         state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await?;
@@ -631,20 +654,20 @@ pub async fn upload(
 }
 
 /// The attachment `id`, its uploader, and the message it was sent with.
-pub(crate) async fn attachment_by_id(db: &Db, id: OldId) -> ApiResult<Option<(Attachment, OldId, Option<OldId>)>> {
+pub(crate) async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, OldId, Option<Id>)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(format!("SELECT {ATTACHMENT_COLUMNS}, uploader_id, message_id FROM attachments WHERE id = ?1"), [id])
         .await?;
     Ok(match rows.next().await? {
-        Some(row) => Some((attachment_from(&row)?, row.get(7)?, row.get(8)?)),
+        Some(row) => Some((attachment_from(&row)?, row.get(7)?, row.id_if_any(8)?)),
         None => None,
     })
 }
 
 /// Whether the attachment `id`, not sent yet, is in a draft of `uploader`'s that `reader` sees, in a place `reader` is
 /// in (an agent's draft, or for an agent, a draft its writer shares: see `drafts`).
-pub async fn in_draft_for(state: &AppState, uploader: OldId, id: OldId, reader: OldId) -> ApiResult<bool> {
+pub async fn in_draft_for(state: &AppState, uploader: OldId, id: Id, reader: OldId) -> ApiResult<bool> {
     for channel_id in state.live.drafts(|d| d.showing(uploader, id, reader)) {
         let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
         if channel.is_some_and(|c| c.members.contains(&reader)) {
@@ -660,7 +683,7 @@ pub async fn in_draft_for(state: &AppState, uploader: OldId, id: OldId, reader: 
 pub async fn serve(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     request: Request,
 ) -> ApiResult<Response> {
     let not_found = || ApiError::NotFound("This file does not exist.".into());
@@ -742,11 +765,11 @@ fn page_kind(attachment: &Attachment) -> Option<PageKind> {
 }
 
 /// Where a PDF's first page, drawn, is kept beside its file (and that it could not be drawn).
-fn page_path(files: &FsPath, id: OldId) -> PathBuf {
+fn page_path(files: &FsPath, id: Id) -> PathBuf {
     files.join(format!("{id}.page.png"))
 }
 
-fn no_page_path(files: &FsPath, id: OldId) -> PathBuf {
+fn no_page_path(files: &FsPath, id: Id) -> PathBuf {
     files.join(format!("{id}.page.none"))
 }
 
@@ -756,7 +779,7 @@ static DRAWING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// `GET /api/files/{id}/page`: a document's page, for its miniature and its preview, to whoever may read the file: a
 /// Markdown document's beginning (as text, the app renders it), a PDF's first page (a PNG, drawn once and kept beside
 /// the file). Not a download: it is not counted as one.
-pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<OldId>) -> ApiResult<Response> {
+pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {
@@ -797,7 +820,7 @@ pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, P
 
 /// A PDF's first page as a PNG: kept from before, else drawn now (one at a time, `PAGE_TIME` at most) and kept. None
 /// when it cannot be drawn (that is kept too, so it is not tried again).
-async fn pdf_page(files: &FsPath, id: OldId, stored: &FsPath) -> Option<Vec<u8>> {
+async fn pdf_page(files: &FsPath, id: Id, stored: &FsPath) -> Option<Vec<u8>> {
     let kept = page_path(files, id);
     if let Ok(png) = tokio::fs::read(&kept).await {
         return Some(png);
@@ -859,7 +882,7 @@ fn first_page(bytes: Vec<u8>) -> Option<Vec<u8>> {
 pub async fn edit_transcript(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<EditTranscript>,
 ) -> ApiResult<Json<Attachment>> {
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
@@ -887,7 +910,7 @@ pub async fn edit_transcript(
 pub async fn attachment(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<Attachment>> {
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
@@ -902,7 +925,7 @@ pub async fn attachment(
 }
 
 /// Sets a transcript produced by the server (the transcription), and tells the people concerned.
-pub async fn set_transcript(state: &AppState, id: OldId, transcript: &str) -> ApiResult<()> {
+pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiResult<()> {
     let Some((_, _, message)) = attachment_by_id(&state.db, id).await? else {
         return Ok(());
     };
@@ -935,6 +958,7 @@ pub async fn set_transcript(state: &AppState, id: OldId, transcript: &str) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::f;
 
     #[test]
     fn an_svg_is_told_by_its_start_and_shown_as_a_picture() {
@@ -999,23 +1023,23 @@ mod tests {
         let (good, bad) = (files.join("1"), files.join("2"));
         std::fs::write(&good, one_page_pdf()).unwrap();
         std::fs::write(&bad, b"not a pdf").unwrap();
-        let drawn = pdf_page(files, 1, &good).await.expect("drawn");
-        assert_eq!(std::fs::read(page_path(files, 1)).unwrap(), drawn, "kept beside the file");
+        let drawn = pdf_page(files, f(1), &good).await.expect("drawn");
+        assert_eq!(std::fs::read(page_path(files, f(1))).unwrap(), drawn, "kept beside the file");
         // Kept: the file itself changed, the page is what was drawn.
         std::fs::write(&good, b"changed").unwrap();
-        assert_eq!(pdf_page(files, 1, &good).await, Some(drawn));
-        assert_eq!(pdf_page(files, 2, &bad).await, None);
-        assert!(no_page_path(files, 2).exists());
+        assert_eq!(pdf_page(files, f(1), &good).await, Some(drawn));
+        assert_eq!(pdf_page(files, f(2), &bad).await, None);
+        assert!(no_page_path(files, f(2)).exists());
         // Its file removed, its page goes with it.
-        remove_stored(files, &[1, 2]).await;
-        assert!(!page_path(files, 1).exists() && !no_page_path(files, 2).exists());
+        remove_stored(files, &[f(1), f(2)]).await;
+        assert!(!page_path(files, f(1)).exists() && !no_page_path(files, f(2)).exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn markdown_and_pdf_files_show_as_pages() {
         let file = |name: &str, mime: &str| Attachment {
-            id: 1,
+            id: f(1),
             name: name.into(),
             mime: mime.into(),
             size: 1,
