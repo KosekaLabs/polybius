@@ -322,10 +322,7 @@ pub async fn store_from(
 
 /// A name for a temporary file no one else uses at the same time.
 pub fn temporary_name(prefix: &str) -> String {
-    let mut bytes = [0u8; 12];
-    let _ = getrandom::fill(&mut bytes);
-    let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!(".{prefix}.{suffix}.part")
+    format!(".{prefix}.{}.part", crate::ids::random_hex(12))
 }
 
 const ATTACHMENT_COLUMNS: &str = "id, name, mime, size, kind, duration_ms, transcript";

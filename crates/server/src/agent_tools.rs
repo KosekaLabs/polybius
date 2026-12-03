@@ -1899,10 +1899,9 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 /// and a version whose tools differ does not take it back, but ends it (see `work::session::adopt`): its conversation
 /// goes on in a new session, with the new tools.
 pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
-    use sha2::{Digest, Sha256};
     let review = crate::harness::native::tools::review_spec();
     let listed = json!([listing(reads_server, offered), [review.name, review.description, review.schema]]);
-    Sha256::digest(listed.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::ids::sha256_hex(listed.to_string())
 }
 
 /// What a workspace tool's `for` is.

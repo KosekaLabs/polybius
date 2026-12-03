@@ -272,9 +272,7 @@ impl Shell {
 
 /// A new task's id.
 pub fn task_id() -> String {
-    let mut bytes = [0u8; 4];
-    let _ = getrandom::fill(&mut bytes);
-    format!("b{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("b{}", crate::ids::random_hex(4))
 }
 
 /// The git configuration a command run unasked is given (see `Shell::bash`), on top of any its environment holds.

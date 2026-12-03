@@ -276,7 +276,7 @@ pub async fn unable(state: &AppState, agent: Option<Id>, choice: &super::setting
 fn fingerprint(key: Option<&str>) -> String {
     use sha2::Digest;
     let Some(key) = key else { return "none".into() };
-    sha2::Sha256::digest(key.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    crate::ids::hex(&sha2::Sha256::digest(key.as_bytes())[..8])
 }
 
 /// What the server answers the harness over the workspace tools' socket (`{"gate":"model"}`), for the agent `agent`

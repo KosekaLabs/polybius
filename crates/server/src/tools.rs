@@ -267,11 +267,7 @@ async fn download(client: &reqwest::Client, url: &str, to: &Path) -> Result<Stri
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| format!("{}: {e}", to.display()))?;
     }
     tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| format!("{}: {e}", to.display()))?;
-    Ok(hex(&hash.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    Ok(crate::ids::hex(&hash.finalize()))
 }
 
 /// The checksum a checksums file gives `name` (`<sha256>  <name>`, or `<sha256> *<name>`; a file for one archive may
@@ -1512,7 +1508,7 @@ mod tests {
     }
 
     fn sha(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
+        crate::ids::sha256_hex(bytes)
     }
 
     #[tokio::test]

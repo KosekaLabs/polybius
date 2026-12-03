@@ -108,7 +108,7 @@ async fn secret(state: &AppState) -> Result<String, String> {
     }
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("no randomness for its secret ({e})"))?;
-    let made: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let made = crate::ids::hex(&bytes);
     set_setting(&state.accounts, SECRET, Some(&made)).await.map_err(|e| e.to_string())?;
     Ok(made)
 }
