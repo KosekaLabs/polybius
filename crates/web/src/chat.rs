@@ -556,32 +556,15 @@ fn message_view(
             });
         }
     };
+    // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
+    // Copied, it says so as its text does (below), as a task's link does (`code::copy_shown`).
+    let copy_link = move |_| {
+        let link = crate::doc_links::absolute(&crate::doc_links::message_address(id));
+        // (Held open, the actions close once the check has been seen.)
+        crate::code::copy_shown(store, link, linked, release);
+    };
     // Copies the message's text in one click (each file placed in it by its name), and says so by a check in place of
     // its icon for a moment.
-    // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
-    let copy_link = move |_| {
-        let link = match web_sys::window().and_then(|w| w.location().origin().ok()) {
-            Some(origin) => format!("{origin}{}", crate::doc_links::message_address(id)),
-            None => crate::doc_links::message_address(id),
-        };
-        crate::code::copy_then(link, move |done| {
-            if !done {
-                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
-                return;
-            }
-            if !linked.is_alive() {
-                return;
-            }
-            linked.set(true);
-            spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if linked.is_alive() {
-                    linked.set(false);
-                }
-                release();
-            });
-        });
-    };
     let copy = move |_| {
         let body = current.with_untracked(|m| {
             m.as_ref().map_or_else(String::new, |m| {
@@ -590,24 +573,8 @@ fn message_view(
                 })
             })
         });
-        crate::code::copy_then(body, move |done| {
-            if !done {
-                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
-                return;
-            }
-            if !copied.is_alive() {
-                return;
-            }
-            copied.set(true);
-            spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if copied.is_alive() {
-                    copied.set(false);
-                }
-                // Held open, the actions close once the check has been seen.
-                release();
-            });
-        });
+        // (Held open, the actions close once the check has been seen.)
+        crate::code::copy_shown(store, body, copied, release);
     };
     // A finger resting on the message: where it went down, and the wait before the actions show. Moving it (a scroll,
     // which also cancels the pointer) or lifting it early drops the press.
