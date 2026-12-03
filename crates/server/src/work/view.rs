@@ -67,7 +67,7 @@ impl Bind {
     }
 }
 
-/// The name a channel's copy has, in the view and among the copies on disk: its repository's name, or its number. (A
+/// The name a channel's copy has, in the view and among the copies on disk: its repository's name, or its identifier. (A
 /// repository's name is made of lowercase letters, digits and hyphens, from the channel's slug: no dot, so the names
 /// beside it, `<name>.git` and `<name>.data`, never clash with another.)
 pub fn name(channel: &Channel) -> String {

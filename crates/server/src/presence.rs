@@ -861,11 +861,11 @@ mod tests {
     use polybius_protocol::Id;
     use crate::ids::{c, u};
 
-    const CY: Id = Id::constant("1whtsi9ed62m"); // u(1)
-    const ADA: Id = Id::constant("8bha1d9o3190"); // u(2)
-    const AGENT: Id = Id::constant("i0yofyljcuf5"); // u(3)
-    const BO: Id = Id::constant("5ombsnk6zjkk"); // u(4)
-    const ROBOT: Id = Id::constant("67m3q4tdhbqk"); // u(5)
+    const CY: Id = crate::ids::PARTY[0];
+    const ADA: Id = crate::ids::PARTY[1];
+    const AGENT: Id = crate::ids::PARTY[2];
+    const BO: Id = crate::ids::PARTY[3];
+    const ROBOT: Id = crate::ids::PARTY[4];
 
     fn typing(user: Id, channel_id: Id) -> PlaceActivity {
         PlaceActivity { channel_id, thread_root: None, user_id: user, activity: Activity::Typing }

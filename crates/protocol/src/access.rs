@@ -351,7 +351,7 @@ pub fn role_in(user: &User, channel: Option<&Channel>) -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::u;
+    use crate::testing::u;
 
     fn party(id: Id, role: Role) -> User {
         User {
@@ -371,7 +371,7 @@ mod tests {
 
     fn channel(members: &[Id], leads: &[Id]) -> Channel {
         Channel {
-            id: crate::Id::of_number(crate::Kind::Channel, 9),
+            id: crate::testing::c(9),
             kind: ChannelKind::Channel,
             name: "plans".into(),
             display_name: "Plans".into(),
@@ -479,7 +479,7 @@ mod tests {
         let member = Standing::of(&party(u(3), Role::Member));
         let agent = Standing::new(&party(u(4), Role::Agent), Powers { admin: true, ..Powers::default() });
         let mut elsewhere = channel(&[u(1), u(2), u(3)], &[u(3)]);
-        elsewhere.id = crate::Id::of_number(crate::Kind::Channel, 10);
+        elsewhere.id = crate::testing::c(10);
         for act in CHANNEL {
             assert!(may(&head, act, Some(&plans)) && may(&head, act, Some(&elsewhere)), "{act:?}");
             assert!(may(&lead, act, Some(&plans)), "{act:?}");

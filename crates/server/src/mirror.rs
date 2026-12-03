@@ -221,7 +221,7 @@ fn deploy_key(layout: &Layout, channel: Id) -> PathBuf {
     layout.mirror_keys().join(channel.to_string())
 }
 
-/// The workspace's key, among the channels' deploy keys (a channel's is named by its number alone).
+/// The workspace's key, among the channels' deploy keys (a channel's is named by its identifier alone).
 fn workspace_key(state: &AppState) -> PathBuf {
     state.layout.mirror_keys().join(format!("workspace-{}", state.workspace.id))
 }

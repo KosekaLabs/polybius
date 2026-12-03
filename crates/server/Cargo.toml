@@ -112,5 +112,7 @@ flate2 = { version = "1.1.10", default-features = false, features = ["rust_backe
 brotli = { version = "8.0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+# The identifiers tests name records by, shared with the web's tests.
+polybius-protocol = { workspace = true, features = ["turso", "testing"] }
 # The tests that run by the clock (a transcription's time, say) on a clock of their own, paused and moved on at once.
 tokio = { version = "1.54.1", features = ["test-util"] }

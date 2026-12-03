@@ -528,12 +528,12 @@ mod tests {
     use polybius_protocol::PlaceState;
 
     use super::*;
-    use crate::test_ids::{at as at_msg, c, m};
+    use polybius_protocol::testing::{PARTY, at as at_msg, c, m};
 
-    const ME: Id = Id::constant("partyme00001");
-    const BO: Id = Id::constant("partybo00002");
-    const CLAUDE: Id = Id::constant("partyclaude3");
-    const GONE: Id = Id::constant("partygone004");
+    const ME: Id = PARTY[0];
+    const BO: Id = PARTY[1];
+    const CLAUDE: Id = PARTY[2];
+    const GONE: Id = PARTY[3];
 
     fn mark(user_id: Id, thread_root: Option<i64>, message: i64, at: Timestamp) -> ReadMark {
         ReadMark { user_id, channel_id: c(7), thread_root: thread_root.map(m), message: at_msg(message), at }

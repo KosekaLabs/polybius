@@ -75,8 +75,8 @@ mod tests {
 
     #[test]
     fn a_thread_shows_its_first_message_and_its_replies() {
-        let m = |n| crate::Id::of_number(crate::Kind::Message, n);
-        let (c1, c2) = (crate::Id::of_number(crate::Kind::Channel, 1), crate::Id::of_number(crate::Kind::Channel, 2));
+        use crate::testing::{c, m};
+        let (c1, c2) = (c(1), c(2));
         // Outside threads: the conversation's messages that are no reply.
         assert!(shows((c1, None), m(3), (c1, None)));
         assert!(!shows((c1, None), m(2), (c1, Some(m(1)))));

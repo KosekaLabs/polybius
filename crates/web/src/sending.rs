@@ -305,7 +305,7 @@ fn bubble(store: Store, id: String) -> View {
 mod tests {
     use super::*;
     use crate::store::Upload;
-    use crate::test_ids::{c, f, m, u};
+    use polybius_protocol::testing::{c, f, m, u};
 
     /// Where a file sits in a draft's text.
     const OBJECT: char = '\u{FFFC}';

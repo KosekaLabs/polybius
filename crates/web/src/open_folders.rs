@@ -166,7 +166,7 @@ pub fn keep_data(conversation: Id, open: bool, folders: &HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::c;
+    use polybius_protocol::testing::c;
 
     const DAY: f64 = 24.0 * 3600.0 * 1000.0;
 

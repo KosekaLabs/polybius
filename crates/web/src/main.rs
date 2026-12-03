@@ -80,8 +80,6 @@ mod usage;
 mod transcription;
 mod version;
 mod tasks;
-#[cfg(test)]
-mod test_ids;
 mod waiting;
 mod wakeups;
 mod welcome;

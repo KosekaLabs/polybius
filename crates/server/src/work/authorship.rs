@@ -692,13 +692,6 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     Ok((!hold.commits.is_empty()).then_some(hold))
 }
 
-/// A place as a card kept it: its channel and thread by their identifiers, or by the numbers they had.
-fn place_as_kept<'de, D: serde::Deserializer<'de>>(kept: D) -> Result<Option<(Id, Option<Id>)>, D::Error> {
-    use polybius_protocol::{Kind, Named};
-    let place: Option<(Named, Option<Named>)> = Option::deserialize(kept)?;
-    Ok(place.map(|(channel, thread)| (channel.id(Kind::Channel), thread.map(|thread| thread.id(Kind::Message)))))
-}
-
 /// Commits held for their authorship, as their card keeps them: what it shows, and what bringing them in needs (the
 /// branch they wait on and its commit, where the work started, where it was going, for whom and by which agent, and
 /// where it was asked).
@@ -722,7 +715,7 @@ pub(crate) struct Held {
     pub author: Option<Id>,
     #[serde(deserialize_with = "polybius_protocol::id::user_as_kept")]
     pub agent: Id,
-    #[serde(default, deserialize_with = "place_as_kept")]
+    #[serde(default, deserialize_with = "polybius_protocol::id::place_if_kept")]
     pub place: Option<(Id, Option<Id>)>,
     pub attributed_to: Vec<String>,
     /// The commits attributed to someone they may not be, every one (full ids).

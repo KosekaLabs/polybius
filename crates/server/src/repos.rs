@@ -1100,8 +1100,8 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
     repository_name_among(&channel.name, channel.kind, channel.id, &taken).ok_or(ApiError::Internal)
 }
 
-/// The name a repository takes from its conversation's slug `slug` (its kind `kind`, its number `id`), when the other
-/// repositories have the names `taken`: the slug as letters, digits and hyphens, else with the conversation's number,
+/// The name a repository takes from its conversation's slug `slug` (its kind `kind`, its identifier `id`), when the other
+/// repositories have the names `taken`: the slug as letters, digits and hyphens, else with the conversation's identifier,
 /// else with a counter after that, the first that is free. None when none is.
 pub(crate) fn repository_name_among(slug: &str, kind: ChannelKind, id: Id, taken: &HashSet<String>) -> Option<String> {
     let mut name = String::new();

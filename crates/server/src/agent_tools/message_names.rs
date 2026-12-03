@@ -12,7 +12,7 @@ const WORDS: [&str; 4] = ["messages", "message", "msgs", "msg"];
 /// The messages `text` names by their identifiers or numbers, as written (the first few): one of `WORDS`, then an
 /// identifier with a digit in it (`message k3j9x0aq2m7b`: a word of as many letters is not one) or a number of three
 /// digits or more (`message 4942`, `msg #4942`, `messages 4942`).
-pub fn message_numbers(text: &str) -> Vec<&str> {
+pub fn messages_named(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut at = 0;
@@ -85,7 +85,7 @@ fn numbered(text: &str) -> Option<usize> {
 
 /// The refusal for a message that names messages by their identifiers or numbers, or nothing when it names none.
 pub fn refused(text: &str, what: &str) -> Result<(), String> {
-    let named = message_numbers(text);
+    let named = messages_named(text);
     if named.is_empty() {
         return Ok(());
     }
@@ -101,15 +101,15 @@ pub fn refused(text: &str, what: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{message_numbers, refused};
+    use super::{messages_named, refused};
 
     #[test]
     fn a_message_named_by_its_number_is_found() {
-        assert_eq!(message_numbers("In my message 4942, I said so."), ["message 4942"]);
-        assert_eq!(message_numbers("See msg #3513 and Message 3519, then messages 3525."), ["msg #3513", "Message 3519", "messages 3525"]);
-        assert_eq!(message_numbers("Mon message n° 4942 le dit."), ["message n° 4942"]);
+        assert_eq!(messages_named("In my message 4942, I said so."), ["message 4942"]);
+        assert_eq!(messages_named("See msg #3513 and Message 3519, then messages 3525."), ["msg #3513", "Message 3519", "messages 3525"]);
+        assert_eq!(messages_named("Mon message n° 4942 le dit."), ["message n° 4942"]);
         assert!(refused("my msg 4942", "posted").unwrap_err().contains("(/?m=4942)"));
-        assert_eq!(message_numbers("As message k3j9x0aq2m7b says, and msg #K3J9X0AQ2M7B."), ["message k3j9x0aq2m7b", "msg #K3J9X0AQ2M7B"]);
+        assert_eq!(messages_named("As message k3j9x0aq2m7b says, and msg #K3J9X0AQ2M7B."), ["message k3j9x0aq2m7b", "msg #K3J9X0AQ2M7B"]);
         assert!(refused("my message k3j9x0aq2m7b", "posted").unwrap_err().contains("(/?m=k3j9x0aq2m7b)"));
     }
 
@@ -124,7 +124,7 @@ mod tests {
             "See [your message of 28 Nov](/?m=k3j9x0aq2m7b).",
             "",
         ] {
-            assert!(message_numbers(text).is_empty(), "{text}: {:?}", message_numbers(text));
+            assert!(messages_named(text).is_empty(), "{text}: {:?}", messages_named(text));
         }
     }
 
@@ -141,13 +141,13 @@ mod tests {
             "Ton msg 4942 👍",
         ] {
             for end in (0..=text.len()).filter(|i| text.is_char_boundary(*i)) {
-                let _ = message_numbers(&text[..end]);
+                let _ = messages_named(&text[..end]);
                 let _ = refused(&text[..end], "posted");
             }
         }
-        assert_eq!(message_numbers("Ton msg 4942 👍, déjà vu"), ["msg 4942"]);
-        assert_eq!(message_numbers("Voilà — message #4942."), ["message #4942"]);
-        assert!(message_numbers("émessage 4942").is_empty(), "inside a word, whatever its letters");
-        assert!(message_numbers("msg 4942é").is_empty(), "a number run on into a word");
+        assert_eq!(messages_named("Ton msg 4942 👍, déjà vu"), ["msg 4942"]);
+        assert_eq!(messages_named("Voilà — message #4942."), ["message #4942"]);
+        assert!(messages_named("émessage 4942").is_empty(), "inside a word, whatever its letters");
+        assert!(messages_named("msg 4942é").is_empty(), "a number run on into a word");
     }
 }

@@ -1781,7 +1781,7 @@ mod tests {
 
     fn voice(transcript: Option<&str>) -> Attachment {
         Attachment {
-            id: crate::test_ids::f(9),
+            id: polybius_protocol::testing::f(9),
             name: "voice.webm".into(),
             mime: "audio/webm".into(),
             size: 1,
@@ -1802,13 +1802,13 @@ mod tests {
 
     #[test]
     fn a_voice_message_has_one_element_wherever_it_shows() {
-        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((crate::test_ids::c(7), crate::test_ids::u(8))));
+        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((polybius_protocol::testing::c(7), polybius_protocol::testing::u(8))));
         assert!(
             html.starts_with(&format!(
                 r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="{}" data-author="{}""#,
-                crate::test_ids::f(9),
-                crate::test_ids::c(7),
-                crate::test_ids::u(8)
+                polybius_protocol::testing::f(9),
+                polybius_protocol::testing::c(7),
+                polybius_protocol::testing::u(8)
             )),
             "{html}"
         );

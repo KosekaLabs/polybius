@@ -243,6 +243,15 @@ impl Named {
         Id::parse(text).map(Named::Id)
     }
 
+    /// The old number `text` writes in digits alone, if it is one (a key, a file's or a mention's name kept before
+    /// identifiers); none for an identifier, or anything else.
+    pub fn old_number(text: &str) -> Option<i64> {
+        match Named::parse(text)? {
+            Named::Number(n) => Some(n),
+            Named::Id(_) => None,
+        }
+    }
+
     /// The identifier it names, for a record of `kind`: an old number's is the one made from it.
     pub fn id(self, kind: Kind) -> Id {
         match self {
@@ -282,6 +291,18 @@ impl<'de> Deserialize<'de> for Named {
     }
 }
 
+/// `value`, in a JSON record kept before identifiers, naming a record of `kind` by its identifier where it named it by
+/// its old number (`Id::of_number`); whether it did (else it is left as it is).
+pub fn name_kept_number(value: &mut serde_json::Value, kind: Kind) -> bool {
+    match value.as_i64() {
+        Some(n) => {
+            *value = serde_json::Value::String(Id::of_number(kind, n).to_string());
+            true
+        }
+        None => false,
+    }
+}
+
 /// A channel as a record kept before channels had identifiers may name it: by its identifier, or by its old number
 /// (`#[serde(deserialize_with = "polybius_protocol::id::channel_as_kept")]`, for what is kept, never what people send).
 pub fn channel_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Id, D::Error> {
@@ -314,10 +335,11 @@ pub fn terminal_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Id, D::Err
     Ok(Named::deserialize(kept)?.id(Kind::Terminal))
 }
 
-/// The party the tests number `n` (as people were numbered before identifiers).
-#[cfg(test)]
-pub(crate) fn u(n: i64) -> Id {
-    Id::of_number(Kind::User, n)
+/// A place or none, as a record kept before identifiers may name it: its channel and its thread (a message) by their
+/// identifiers, or by the numbers they had (with `#[serde(default)]`, a record without it has none).
+pub fn place_if_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Option<crate::Place>, D::Error> {
+    let place: Option<(Named, Option<Named>)> = Option::deserialize(kept)?;
+    Ok(place.map(|(channel, thread)| (channel.id(Kind::Channel), thread.map(|thread| thread.id(Kind::Message)))))
 }
 
 #[cfg(feature = "turso")]

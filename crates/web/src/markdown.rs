@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn files_placed_in_a_message_show_as_chips_where_they_sit() {
         use polybius_protocol::marks::mark;
-        use crate::test_ids::f;
+        use polybius_protocol::testing::f;
         let file = |n: i64, name: &str, kind: AttachmentKind| Attachment {
             id: f(n),
             name: name.into(),
@@ -841,7 +841,7 @@ mod tests {
         // In code, by its name and not placed; a voice message as its pill, which plays from its message; one of a
         // file it does not carry shows nothing; placed twice, a file shows once.
         let body = format!("`{}` {} {} {} {}", mark(f(2)), mark(f(3)), mark(f(9)), mark(f(1)), mark(f(1)));
-        let (html, placed) = render_message(&body, &[], &files, Some((crate::test_ids::c(7), crate::test_ids::u(8))));
+        let (html, placed) = render_message(&body, &[], &files, Some((polybius_protocol::testing::c(7), polybius_protocol::testing::u(8))));
         assert_eq!(placed, vec![f(3), f(1)]);
         assert!(html.contains("<code>notes.pdf</code>"), "{html}");
         assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
@@ -849,8 +849,8 @@ mod tests {
             html.contains(&format!(
                 r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="0" data-channel="{}" data-author="{}""#,
                 f(3),
-                crate::test_ids::c(7),
-                crate::test_ids::u(8)
+                polybius_protocol::testing::c(7),
+                polybius_protocol::testing::u(8)
             )),
             "{html}"
         );
@@ -892,7 +892,7 @@ mod tests {
         assert!(html.contains(">example.com/?c=hq&amp;file=x.md</span>"), "{html}");
         // Outside a message, no chips; in a note, `[[#channel/path]]` is a link to it.
         assert!(!render("[[#garden/Base.md]]", &[], None).contains("doc-chip"));
-        let note = NoteContext { channel_id: crate::test_ids::c(1), path: "docs/Plan.md" };
+        let note = NoteContext { channel_id: polybius_protocol::testing::c(1), path: "docs/Plan.md" };
         let html = render("Read [[#hq/Log.md#Today]] and [[Other]].", &[], Some(&note));
         assert!(html.contains(r##"<a href="/?c=hq&amp;file=Log.md#Today">"##), "{html}");
         assert!(html.contains(r##"href="#note:docs/Other.md""##), "{html}");
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn a_readme_keeps_the_text_and_the_images_of_its_html() {
-        let repo = RepoContext { channel_id: crate::test_ids::c(5), rev: "dev", folder: "docs" };
+        let repo = RepoContext { channel_id: polybius_protocol::testing::c(5), rev: "dev", folder: "docs" };
         let html = render_repo(
             "<div align=\"center\"><img src=\"../img/logo.svg\" alt=\"Logo\"> <script>alert(1)</script></div>\n\n\
              <a href=\"https://x\"><img src=\"https://img.shields.io/x\" alt=\"badge\"></a>\n\n\
@@ -1051,7 +1051,7 @@ mod tests {
 
     #[test]
     fn a_readme_reads_html_blocks_whole() {
-        let repo = RepoContext { channel_id: crate::test_ids::c(5), rev: "dev", folder: "" };
+        let repo = RepoContext { channel_id: polybius_protocol::testing::c(5), rev: "dev", folder: "" };
         let html = render_repo(
             "<!--\n  hidden notes\n-->\n<h1 align=\"center\">\n  Title\n</h1>\n<p>Intro</p>\n<img\n  src=\"docs/shot%201.png?raw=true\"\n  alt=\"Shot\" />\n<style>\nbody { color: red }\n</style>\n\n\
              Mail <security@example.com>, read [the guide](docs/User%20Guide.md), see ![x](img/a.png#gh-dark-mode-only).\n",
@@ -1070,7 +1070,7 @@ mod tests {
 
     #[test]
     fn wiki_links_resolve_in_the_folder() {
-        let note = NoteContext { channel_id: crate::test_ids::c(1), path: "docs/Plan.md" };
+        let note = NoteContext { channel_id: polybius_protocol::testing::c(1), path: "docs/Plan.md" };
         let html = render("see [[Ideas]], [[../Base|the base]] and [[Board.excalidraw]]", &[], Some(&note));
         assert!(html.contains("#note:docs/Ideas.md"));
         assert!(html.contains("#note:Base.md"));

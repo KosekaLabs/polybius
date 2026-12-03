@@ -255,7 +255,7 @@ pub fn archiving_switch(store: Store, agent: Id) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::c;
+    use polybius_protocol::testing::c;
 
     #[test]
     fn each_way_to_have_a_folder_reads_back() {

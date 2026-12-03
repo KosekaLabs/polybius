@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use polybius_protocol::{Id, Kind};
 use regex::{Captures, Regex};
 
-use super::{Column, Texts, column, in_order, position_of, rebuild, record, rewrite_histories, rewrite_texts};
+use super::{Column, Texts, column, in_order, position_of, rebuild_all, rewrite_histories, rewrite_texts};
 
 const M: Kind = Kind::Message;
 const F: Kind = Kind::Attachment;
@@ -83,14 +83,7 @@ pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<
         // by no version since one session went on everywhere.)
         conn.execute("DELETE FROM agent_kept_session", ()).await?;
         conn.execute("DROP TABLE IF EXISTS agent_kept_sessions", ()).await?;
-        record(conn, COLUMNS).await?;
-        let mut tables: Vec<&str> = COLUMNS.iter().map(|c| c.table).collect();
-        tables.sort_unstable();
-        tables.dedup();
-        for table in tables {
-            rebuild(conn, table, COLUMNS).await?;
-        }
-        Ok(())
+        rebuild_all(conn, COLUMNS).await
     })
 }
 

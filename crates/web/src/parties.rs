@@ -732,7 +732,7 @@ pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::u;
+    use polybius_protocol::testing::u;
 
     const MINUTE: f64 = 60_000.0;
 
@@ -925,10 +925,10 @@ mod tests {
     #[test]
     fn what_others_do_shows_above_the_bubble_but_in_a_direct_conversation() {
         assert!(shown_above_bubble(ChannelKind::Channel, None));
-        assert!(shown_above_bubble(ChannelKind::Channel, Some(crate::test_ids::m(7))));
+        assert!(shown_above_bubble(ChannelKind::Channel, Some(polybius_protocol::testing::m(7))));
         // A direct conversation's header says it; its thread's pane, which may cover the header, still does.
         assert!(!shown_above_bubble(ChannelKind::Direct, None));
-        assert!(shown_above_bubble(ChannelKind::Direct, Some(crate::test_ids::m(7))));
+        assert!(shown_above_bubble(ChannelKind::Direct, Some(polybius_protocol::testing::m(7))));
     }
 
     fn on(devices: &[(Device, &str)]) -> Vec<OnDevice> {

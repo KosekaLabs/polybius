@@ -941,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_browse_asks_for_what_it_shows() {
-        let agent = crate::test_ids::u(4);
+        let agent = polybius_protocol::testing::u(4);
         assert_eq!(browse_path(agent, None, Showing::Everything, ""), format!("/api/agents/{agent}/memory?status=active"));
         assert_eq!(
             browse_path(agent, Some(MemoryKind::Fact), Showing::Channels, " release day "),

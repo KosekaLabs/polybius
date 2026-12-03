@@ -522,11 +522,11 @@ fn backup_of(json: &str) -> Option<Backup> {
     let mut kept: serde_json::Value = serde_json::from_str(json).ok()?;
     // (Kept before identifiers: the note and its files by their old numbers.)
     if let Some(id) = kept.get_mut("id") {
-        crate::keep::upgrade_id(id, Kind::Message);
+        polybius_protocol::id::name_kept_number(id, Kind::Message);
     }
     for list in ["files", "removed"] {
         for id in kept.get_mut(list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
-            crate::keep::upgrade_id(id, Kind::Attachment);
+            polybius_protocol::id::name_kept_number(id, Kind::Attachment);
         }
     }
     serde_json::from_value(kept).ok()
@@ -1208,7 +1208,7 @@ mod tests {
     use polybius_protocol::{Attachment, marks::mark};
 
     use super::*;
-    use crate::test_ids::{c, f, m, u, w};
+    use polybius_protocol::testing::{c, f, m, u, w};
 
     #[test]
     fn a_notes_title_is_its_first_heading() {

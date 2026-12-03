@@ -271,20 +271,12 @@ pub fn parse_channel(text: &str) -> Option<Id> {
     Named::parse(text).map(|named| named.id(Kind::Channel))
 }
 
-/// What this device kept before identifiers names a conversation, a message or a file (`kind`) by the number it had
-/// then: it names the identifier made from that number (`Id::of_number`) from now on.
-pub fn upgrade_id(value: &mut serde_json::Value, kind: Kind) {
-    if let Some(n) = value.as_i64() {
-        *value = serde_json::Value::String(Id::of_number(kind, n).to_string());
-    }
-}
-
 /// A draft kept before identifiers: its uploaded files by their old numbers.
 fn upgrade_draft(draft: Option<&mut serde_json::Value>) {
     let files = draft.and_then(|d| d.get_mut("files")).and_then(serde_json::Value::as_array_mut);
     for file in files.into_iter().flatten() {
         if let Some(id) = file.get_mut("Uploaded").and_then(|a| a.get_mut("id")) {
-            upgrade_id(id, Kind::Attachment);
+            polybius_protocol::id::name_kept_number(id, Kind::Attachment);
         }
     }
 }
@@ -534,7 +526,7 @@ fn read_sending(text: &str) -> Option<(DraftKey, Draft)> {
         if let Some(key) = kept.get_mut(0) {
             for (part, kind) in [(0, Kind::Channel), (1, Kind::Message)] {
                 if let Some(id) = key.get_mut(part) {
-                    upgrade_id(id, kind);
+                    polybius_protocol::id::name_kept_number(id, kind);
                 }
             }
         }
@@ -850,12 +842,12 @@ mod tests {
 
     use super::*;
     use crate::store::{DraftFile, Upload};
-    use crate::test_ids::{c, m, u, w};
+    use polybius_protocol::testing::{c, m, u, w};
 
     /// The file once numbered `n`, by the identifier made from that number.
     fn file(n: i64) -> DraftFile {
         DraftFile::Uploaded(Attachment {
-            id: crate::test_ids::f(n),
+            id: polybius_protocol::testing::f(n),
             name: format!("{n}.png"),
             mime: "image/png".into(),
             size: 1,
@@ -877,7 +869,7 @@ mod tests {
     fn the_same_copy_comes_back_with_its_uploads() {
         let local = backup("Look \u{FFFC} and \u{FFFC}", vec![file(7), uploading("u1")], 1_000.0, true);
         // The server keeps the uploaded file only, and its place.
-        assert_eq!(winner(&local, Some(("Look \u{FFFC} and ", &[crate::test_ids::f(7)], 5_000))), Winner::Local);
+        assert_eq!(winner(&local, Some(("Look \u{FFFC} and ", &[polybius_protocol::testing::f(7)], 5_000))), Winner::Local);
         // A draft of files still uploading only: the server has nothing of it.
         assert_eq!(winner(&backup("\u{FFFC}", vec![uploading("u1")], 1_000.0, true), None), Winner::Local);
     }

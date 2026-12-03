@@ -789,11 +789,11 @@ mod tests {
     use super::*;
     use crate::ids::{c, f, m, u};
 
-    const ADA: Id = Id::constant("1whtsi9ed62m"); // u(1)
-    const BO: Id = Id::constant("8bha1d9o3190"); // u(2)
-    const CY: Id = Id::constant("i0yofyljcuf5"); // u(3)
+    const ADA: Id = crate::ids::PARTY[0];
+    const BO: Id = crate::ids::PARTY[1];
+    const CY: Id = crate::ids::PARTY[2];
     /// An agent.
-    const AI: Id = Id::constant("5ombsnk6zjkk"); // u(4)
+    const AI: Id = crate::ids::PARTY[3];
 
     /// The place the tests' drafts are written in, unless one says another.
     fn here() -> Id {

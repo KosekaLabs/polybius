@@ -1618,7 +1618,7 @@ mod tests {
     use polybius_protocol::AttachmentKind;
 
     use super::*;
-    use crate::test_ids::{c, f, u};
+    use polybius_protocol::testing::{c, f, u};
 
     fn file(n: i64) -> DraftFile {
         DraftFile::Uploaded(Attachment {

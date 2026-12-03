@@ -228,7 +228,7 @@ pub fn TasksView() -> View {
     });
     let page = create_node_ref();
     let missing = Some(tr("That task could not be shown here."));
-    let (key, read, scroll) = (|t: &Target| t.task.id.clone(), |t: &Target| t.read, web_sys::ScrollBehavior::Smooth);
+    let (key, read, scroll) = (|t: &Target| t.task.id.to_string(), |t: &Target| t.read, web_sys::ScrollBehavior::Smooth);
     crate::ui::light_up(store.task_target, page, "data-task", key, read, missing, scroll);
     view! {
         section(class="tasks-page relative h-full") {
@@ -307,10 +307,10 @@ pub fn channel_pane(store: Store, id: Id) -> View {
 fn task_list(store: Store, channel: Option<Id>, linked: bool) -> View {
     let list_key = key(channel);
     let ids = create_selector(move || {
-        store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).map(|t| t.id.clone()).collect::<Vec<_>>())
+        store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).map(|t| t.id).collect::<Vec<_>>())
     });
     let ranks = create_selector(move || may_rank(store, channel));
-    let open_id = create_signal(None::<String>);
+    let open_id = create_signal(None::<Id>);
     view! {
         div(class="tasks-list-wrap") {
             (if may_add(store, channel) { add_box(store, channel) } else { view! {} })
@@ -324,7 +324,7 @@ fn task_list(store: Store, channel: Option<Id>, linked: bool) -> View {
                 data-reorder=format!("tasks:{list_key}"),
                 data-reorder-drag=move || ranks.get().then_some(""),
             ) {
-                Keyed(list=ids, view=move |id| row(store, id, open_id), key=|id| id.clone())
+                Keyed(list=ids, view=move |id| row(store, id, open_id), key=|id| *id)
             }
             (closed_section(store, channel, linked))
         }
@@ -431,33 +431,27 @@ fn asked_words(store: Store, task: &Task) -> String {
 
 /// A task's identifier, at the end of its row: discreet, and a click copies the task's link (`/?t=<id>`), which opens
 /// it from anywhere (`go_to`).
-fn id_pill(store: Store, id: String) -> View {
-    let label = id.clone();
-    let link = move || crate::doc_links::absolute(&crate::doc_links::task_address(&id));
+fn id_pill(store: Store, id: Id) -> View {
+    let label = id.to_string();
+    let link = move || crate::doc_links::absolute(&crate::doc_links::task_address(id.as_str()));
     crate::code::copy_pill(store, "sha tasks-id", label, "link-minimalistic-2", tr("Copy the task's link"), tr("Link copied"), link)
 }
 
 /// A task of the list, `id`, as the store has it now: its rank (by which it is dragged), its title, where it stands
 /// and its identifier; opened, what it is in full and what one may do with it.
-fn row(store: Store, id: String, open_id: Signal<Option<String>>) -> View {
-    let task = {
-        let id = id.clone();
-        create_selector(move || store.tasks.with(|all| all.iter().find(|t| t.id == id).cloned()))
-    };
-    let opened = {
-        let id = id.clone();
-        create_selector(move || open_id.with(|open| open.as_ref() == Some(&id)))
-    };
+fn row(store: Store, id: Id, open_id: Signal<Option<Id>>) -> View {
+    let task = create_selector(move || store.tasks.with(|all| all.iter().find(|t| t.id == id).cloned()));
+    let opened = create_selector(move || open_id.with(|open| *open == Some(id)));
     let rank = move || task.with(|t| t.as_ref().map(|t| t.rank.to_string()).unwrap_or_default());
     let rank_said = move || trf("Rank {rank}", &[("rank", &rank())]);
     let title = move || task.with(|t| t.as_ref().map(|t| t.title.clone()).unwrap_or_default());
     let asked = move || task.with(|t| t.as_ref().map(|t| asked_words(store, t)).unwrap_or_default());
     let state = move || task.with(|t| t.as_ref().and_then(|t| state_words(store, t).map(|words| (state_class(t.state), words))));
     let patched = move || task.with(|t| t.as_ref().is_some_and(|t| t.patch.is_some()));
-    let pill = id_pill(store, id.clone());
-    let reorder_id = id.clone();
+    let pill = id_pill(store, id);
+    let (reorder_id, data_task) = (id.to_string(), id.to_string());
     view! {
-        li(class=move || if opened.get() { "tasks-row open" } else { "tasks-row" }, data-reorder-id=reorder_id, data-task=id) {
+        li(class=move || if opened.get() { "tasks-row open" } else { "tasks-row" }, data-reorder-id=reorder_id, data-task=data_task) {
             div(class="tasks-row-line") {
                 span(class="tasks-rank", data-reorder-handle="", aria-label=rank_said) { (rank) }
                 button(
@@ -467,7 +461,7 @@ fn row(store: Store, id: String, open_id: Signal<Option<String>>) -> View {
                     on:click=move |_| open_id.set(if opened.get_untracked() {
                         None
                     } else {
-                        task.with_untracked(|t| t.as_ref().map(|t| t.id.clone()))
+                        task.with_untracked(|t| t.as_ref().map(|t| t.id))
                     }),
                 ) {
                     span(class="tasks-title-text") { (title) }
@@ -501,7 +495,7 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
     let busy = create_signal(false);
     let exists = create_selector(move || task.with(Option::is_some));
     let change = move |form: TaskChange| {
-        let Some(id) = task.with_untracked(|t| t.as_ref().map(|t| t.id.clone())) else { return };
+        let Some(id) = task.with_untracked(|t| t.as_ref().map(|t| t.id)) else { return };
         if busy.get_untracked() {
             return;
         }
@@ -766,9 +760,9 @@ fn closed_section(store: Store, channel: Option<Id>, linked: bool) -> View {
                             view! { span(class="tasks-note") { (said) } }
                         };
                         let title = task.title.clone();
-                        let pill = id_pill(store, task.id.clone());
+                        let pill = id_pill(store, task.id);
                         view! {
-                            li(class="tasks-row closed", data-task=task.id) {
+                            li(class="tasks-row closed", data-task=task.id.to_string()) {
                                 div(class="tasks-row-line") {
                                     div(class="tasks-title") {
                                         span(class="tasks-title-text") { (title) }
@@ -822,7 +816,7 @@ fn with_pinned(store: Store, mut found: Vec<Task>, pinned: Option<Task>) -> Vec<
 
 /// The new order of a list a head (or lead) dragged a task in (`reorder.js`): it shows at once and goes to the server,
 /// which tells everyone. `list` is the list's name (`tasks:<key>`), `ids` its tasks' identifiers in their new order.
-pub fn reordered(store: Store, list: &str, ids: Vec<String>) {
+pub fn reordered(store: Store, list: &str, ids: Vec<Id>) {
     let Some(channel) = list.strip_prefix("tasks:").and_then(list_of_key) else { return };
     if !untrack(|| may_rank(store, channel)) {
         return;
@@ -849,7 +843,7 @@ pub fn reordered(store: Store, list: &str, ids: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::c;
+    use polybius_protocol::testing::c;
 
     #[test]
     fn a_list_is_named_by_its_channel_or_as_the_workspaces() {

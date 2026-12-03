@@ -1230,7 +1230,7 @@ pub fn admins_card(store: Store) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::u;
+    use polybius_protocol::testing::u;
 
     fn party(n: i64, role: Role) -> User {
         User {

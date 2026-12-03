@@ -674,7 +674,7 @@ pub fn live_bubbles(store: Store, channel_id: Id, thread_root: Option<Id>) -> Vi
 mod tests {
     use super::*;
 
-    use crate::test_ids::{c, m, u};
+    use polybius_protocol::testing::{c, m, u};
 
     /// The place the tests write in.
     fn here() -> DraftKey {
@@ -788,7 +788,7 @@ mod tests {
     fn text_as_it_will_read() {
         use polybius_protocol::{AttachmentKind, marks::mark};
         let file = |n: i64, kind: AttachmentKind| Attachment {
-            id: crate::test_ids::f(n),
+            id: polybius_protocol::testing::f(n),
             name: format!("{n}"),
             mime: String::new(),
             size: 1,
@@ -797,7 +797,7 @@ mod tests {
             transcript: None,
         };
         let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice)];
-        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here {}", mark(crate::test_ids::f(4)), mark(crate::test_ids::f(5))));
+        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here {}", mark(polybius_protocol::testing::f(4)), mark(polybius_protocol::testing::f(5))));
         assert_eq!(readable("\u{FFFC}", &[]), "");
     }
 }

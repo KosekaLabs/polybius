@@ -62,7 +62,7 @@ use crate::{AppState, db::now, jobs::Place};
 
 mod browsing;
 mod clock;
-mod numbers;
+mod message_names;
 mod drafting;
 mod history;
 mod lookups;
@@ -767,17 +767,8 @@ async fn for_request(
     // (With no one's request to act for: the agent's own rights, where its session is.)
     let on_its_own = || Caller { asker: caller.agent.clone(), request: None, ..caller.clone() };
     let refused = |given: &Value| format!("`for` is the message of a request, its id as each notice names it, not {given}.");
-    let named = match arguments.get("for") {
-        None | Some(Value::Null) => None,
-        // (A message by its id, or, as an agent may still name one it was told of before identifiers, by its number.)
-        Some(given @ Value::Number(n)) => {
-            Some(n.as_i64().map(|n| Id::of_number(Kind::Message, n)).ok_or_else(|| refused(given))?)
-        }
-        Some(given @ Value::String(said)) => {
-            Some(Named::parse(said).map(|named| named.id(Kind::Message)).ok_or_else(|| refused(given))?)
-        }
-        Some(given) => return Err(refused(given)),
-    };
+    // (A message by its id, or, as an agent may still name one it was told of before identifiers, by its number.)
+    let named = named_in(arguments, "for", Kind::Message).map_err(|_| refused(&arguments["for"]))?;
     if let Some(id) = named {
         if let Some(found) = open.iter().find(|o| !o.follow_up && o.message == Some(id)) {
             return as_asker_of(state, caller, Some((found.asker, found.place, Some(id)))).await;
@@ -1210,7 +1201,7 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
         return Err("A message cannot be empty.".into());
     }
     clock::refused(text, "posted")?;
-    numbers::refused(text, "posted")?;
+    message_names::refused(text, "posted")?;
     let to = arguments["to"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;

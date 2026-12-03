@@ -537,9 +537,9 @@ mod tests {
     use crate::ids::c;
     use crate::presence::Party;
 
-    const CY: Id = Id::constant("1whtsi9ed62m"); // u(1)
-    const ADA: Id = Id::constant("8bha1d9o3190"); // u(2)
-    const BO: Id = Id::constant("i0yofyljcuf5"); // u(3)
+    const CY: Id = crate::ids::PARTY[0];
+    const ADA: Id = crate::ids::PARTY[1];
+    const BO: Id = crate::ids::PARTY[2];
 
     /// Cy types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
     fn cy_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
