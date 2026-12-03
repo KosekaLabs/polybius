@@ -1,0 +1,103 @@
+//! The "Agents at work" card of the server's settings (the admins only): how many agents may be at work at once on the
+//! server, all its workspaces together: Unlimited (the default) or a number. Saved as it is picked, it applies at once;
+//! lowered, it stops no work under way, and an agent asked meanwhile waits for a place, saying so.
+
+use polybius_protocol::{AGENTS_AT_ONCE, AgentsAtOnce, EditAgentsAtOnce};
+use sycamore::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api,
+    builds::setting,
+    i18n::{plural, tr},
+    menu::{Choice, Look, menu},
+    settings::card,
+    store::Store,
+};
+
+/// What its menu offers: Unlimited, then each number, with the one set now among them if it is not one of them (set
+/// elsewhere).
+fn offered(now: Option<u32>) -> Vec<Option<u32>> {
+    let mut numbers = AGENTS_AT_ONCE.to_vec();
+    if let Some(now) = now.filter(|n| !numbers.contains(n)) {
+        numbers.push(now);
+        numbers.sort_unstable();
+    }
+    std::iter::once(None).chain(numbers.into_iter().map(Some)).collect()
+}
+
+/// A limit, in words.
+fn limit_in_words(limit: Option<u32>) -> String {
+    match limit {
+        None => tr("Unlimited").to_owned(),
+        Some(n) => plural(n, "{n} agent", "{n} agents"),
+    }
+}
+
+/// The card (the admins only).
+pub fn places_card(store: Store) -> View {
+    let info = create_signal(None::<AgentsAtOnce>);
+    spawn_local(async move {
+        match api::get::<AgentsAtOnce>("/api/agents/at-once").await {
+            Ok(got) if info.is_alive() => info.set(Some(got)),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+    let limit = create_selector(move || info.with(|i| i.map(|i| i.limit)));
+    // Shown at once, saved; the server's answer (or, if it refuses, what it keeps) follows.
+    let pick = move |value: Option<u32>| {
+        let Some(before) = info.get_untracked().filter(|i| i.limit != value) else { return };
+        info.set(Some(AgentsAtOnce { limit: value, ..before }));
+        spawn_local(async move {
+            match api::put::<AgentsAtOnce>("/api/agents/at-once", &EditAgentsAtOnce { limit: value }).await {
+                Ok(saved) if info.is_alive() => info.set(Some(saved)),
+                Ok(_) => {}
+                Err(e) => {
+                    store.fail(e);
+                    if info.is_alive() {
+                        info.set(Some(before));
+                    }
+                }
+            }
+        });
+    };
+    // (Rebuilt only when what it offers changes, not when a value is picked, which would close it.)
+    let choices_now = create_selector(move || limit.get().map(offered));
+    let limit_menu = move || {
+        let Some(values) = choices_now.get_clone() else { return view! {} };
+        let choices = values.into_iter().map(|v| Choice::new(v, limit_in_words(v))).collect();
+        let look = Look { name: tr("Agents at work at once"), icon: Some("users-group-rounded"), placeholder: "…", class: "" };
+        menu(choices, move || limit.get(), pick, look)
+    };
+    let row = setting(
+        tr("Agents at work at once"),
+        tr("All workspaces together. Lowered, it stops no work under way: an agent asked meanwhile waits for a place, and says so."),
+        view! { (limit_menu) },
+    );
+    let at_work = move || {
+        info.with(|i| i.map(|i| plural(i.at_work, "{n} agent at work now.", "{n} agents at work now."))).unwrap_or_default()
+    };
+    let content = view! {
+        p(class="text-sm text-muted") { (at_work) }
+        ul(class="divide-y divide-border") { (row) }
+    };
+    card(tr("Agents at work"), "", content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlimited_comes_first_and_a_limit_set_elsewhere_is_offered() {
+        assert_eq!(offered(None).first(), Some(&None));
+        assert_eq!(offered(None).len(), AGENTS_AT_ONCE.len() + 1);
+        let with_five = offered(Some(5));
+        assert!(with_five.contains(&Some(5)));
+        assert_eq!(with_five.len(), AGENTS_AT_ONCE.len() + 2);
+        assert_eq!(limit_in_words(None), "Unlimited");
+        assert_eq!(limit_in_words(Some(1)), "1 agent");
+        assert_eq!(limit_in_words(Some(3)), "3 agents");
+    }
+}

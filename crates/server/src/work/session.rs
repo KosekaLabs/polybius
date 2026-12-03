@@ -51,8 +51,8 @@ mod kept;
 /// How long a new session may take to begin.
 const BEGINNING: Duration = Duration::from_secs(120);
 
-/// A slot, held while a session is at work.
-type Slot = tokio::sync::SemaphorePermit<'static>;
+/// A place among the agents at work (see `places`), held while a session is at work.
+type Slot = crate::places::Place;
 
 /// What the server keeps of a live session, beside its process.
 struct Handle {
@@ -891,12 +891,12 @@ async fn send_once(
 
 /// Waits for a slot; answers who stopped the job, if someone did meanwhile.
 async fn take_slot(job: &Job) -> Result<Slot, String> {
-    if let Some(slot) = super::try_slot() {
+    if let Some(slot) = crate::places::try_take() {
         return Ok(slot);
     }
-    job.waiting();
+    job.queued();
     tokio::select! {
-        slot = super::slot() => Ok(slot),
+        slot = crate::places::take() => Ok(slot),
         who = job.stopped() => Err(who),
     }
 }
@@ -2368,7 +2368,7 @@ impl Task {
             };
             let wants_slot = self.wants_slot();
             let wake = tokio::select! {
-                slot = super::slot(), if wants_slot => Wake::Slot(slot),
+                slot = crate::places::take(), if wants_slot => Wake::Slot(slot),
                 Some(note) = notes.recv() => Wake::Noted(note),
                 (place, who) = stopping => Wake::Stopped(place, who),
                 happening = happenings.recv() => Wake::Happened(happening.map(|(_, h)| h)),
@@ -2596,7 +2596,7 @@ impl Task {
         let waiting = {
             let mut shared = self.handle.shared();
             if shared.slot.is_none() {
-                shared.slot = super::try_slot();
+                shared.slot = crate::places::try_take();
             }
             if shared.out(&place) {
                 return None;
@@ -2610,7 +2610,7 @@ impl Task {
             Job::begin(&self.state, &channel, place, self.me.id, asker)
         });
         if waiting {
-            job.waiting();
+            job.queued();
         }
         Some(job)
     }

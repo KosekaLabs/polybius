@@ -205,6 +205,9 @@ pub struct Back {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtWork {
     pub thinking: bool,
+    /// Every piece of work of its waits for a place among the agents at work (see `places`): shown waiting for one,
+    /// never thinking.
+    pub queued: bool,
     pub tool: Option<ToolUse>,
     pub tasks: u32,
     pub jobs: Option<ToolUse>,
@@ -546,9 +549,11 @@ impl Tracker {
             last_active: if presence == Presence::Idle { last_active } else { None },
             activity,
             writing_to: None,
-            thinking: work.thinking,
+            // (Waiting for a place, it is not thinking: it says so.)
+            thinking: work.thinking && !work.queued,
+            queued: work.thinking && work.queued,
             // (Between its turns, what its jobs in the background do.)
-            tool: if work.thinking { work.tool } else { work.jobs },
+            tool: if work.queued { work.jobs } else if work.thinking { work.tool } else { work.jobs },
             subagents: work.tasks,
             on,
             ready: presence == Presence::Offline && self.ready.contains(&user),
@@ -652,15 +657,20 @@ async fn ready_agents(state: &AppState) -> HashSet<Id> {
 /// `subagents` counts them for its limit, in live sessions and other work alike: never background commands). Only its
 /// work in this workspace (`here`): what it does in another is told there alone.
 fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
-    let jobs = crate::jobs::snapshot_in(here.id)
-        .into_iter()
-        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting));
-    let jobs: Vec<(crate::jobs::Seat, bool)> = jobs.collect();
+    let snapshot = crate::jobs::snapshot_in(here.id);
+    let jobs: Vec<(crate::jobs::Seat, bool)> = snapshot
+        .iter()
+        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting))
+        .collect();
     // (An agent's session is its own, wherever it is asked: what it does counts here when it works here.)
     let here_agents: HashSet<Id> = jobs.iter().map(|(seat, _)| seat.agent).collect();
     let activity = crate::resident::activity().into_iter().filter(|(agent, ..)| here_agents.contains(agent)).collect();
     let using_tools = crate::jobs::using_tools_in(here.id);
     let mut agents = at_work_among(activity, jobs, using_tools);
+    for (agent, work) in &mut agents {
+        let mut its = snapshot.iter().filter(|job| job.user_id == *agent).peekable();
+        work.queued = its.peek().is_some() && its.all(|job| job.queued);
+    }
     for (agent, doing) in crate::agent_jobs::background(here.id) {
         agents.entry(agent).or_default().jobs = Some(doing);
     }
@@ -1187,7 +1197,7 @@ mod tests {
     #[test]
     fn agents_at_work_are_told() {
         let mut tracker = Tracker::default();
-        let at_work = |thinking, tool, tasks| HashMap::from([(AGENT, AtWork { thinking, tool, tasks, jobs: None })]);
+        let at_work = |thinking, tool, tasks| HashMap::from([(AGENT, AtWork { thinking, tool, tasks, ..AtWork::default() })]);
         let changes = tracker.agents(at_work(true, None, 0), 0);
         assert!(changes.statuses[0].shown.thinking);
         assert_eq!(changes.statuses[0].shown.tool, None);
@@ -1221,7 +1231,7 @@ mod tests {
     }
 
     fn at_work(thinking: bool, tasks: u32) -> HashMap<Id, AtWork> {
-        HashMap::from([(AGENT, AtWork { thinking, tool: None, tasks, jobs: None })])
+        HashMap::from([(AGENT, AtWork { thinking, tasks, ..AtWork::default() })])
     }
 
     #[test]
@@ -1303,6 +1313,19 @@ mod tests {
         let gone = tracker.agents(HashMap::new(), 4_000 + 2 * IDLE_AFTER);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
         assert_eq!(gone.statuses[0].shown.last_online, Some(4_000 + 2 * IDLE_AFTER));
+    }
+
+    #[test]
+    fn an_agent_waiting_for_a_place_shows_waiting_never_thinking() {
+        let mut tracker = Tracker::default();
+        let queued = HashMap::from([(AGENT, AtWork { thinking: true, queued: true, ..AtWork::default() })]);
+        let changes = tracker.agents(queued, 1_000);
+        let shown = &changes.statuses[0].shown;
+        assert_eq!((shown.presence, shown.thinking, shown.queued), (Presence::Online, false, true));
+        // Its place taken, it works: thinking, no longer waiting.
+        let changes = tracker.agents(at_work(true, 0), 2_000);
+        let shown = &changes.statuses[0].shown;
+        assert_eq!((shown.thinking, shown.queued), (true, false));
     }
 
     #[test]

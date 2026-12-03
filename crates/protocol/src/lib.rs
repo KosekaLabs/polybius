@@ -473,6 +473,10 @@ pub struct PartyStatus {
     pub writing_to: Option<WritingTo>,
     #[serde(default)]
     pub thinking: bool,
+    /// An agent asked that waits for a place among the agents at work (as many are at work as the server's settings
+    /// allow): shown waiting, never thinking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     /// While a tool use of its own is under way in its turn, the kind of the latest begun.
     #[serde(default)]
     pub tool: Option<ToolUse>,
@@ -503,6 +507,7 @@ impl PartyStatus {
             activity: None,
             writing_to: None,
             thinking: false,
+            queued: false,
             tool: None,
             subagents: 0,
             on: Vec::new(),
@@ -3084,6 +3089,28 @@ pub const BUILD_LIMITS_GB: [u32; 5] = [5, 10, 20, 50, 100];
 pub const DEFAULT_BUILD_LIMIT_GB: u32 = 20;
 pub const MAX_BUILD_LIMIT_GB: u32 = 10_000;
 
+/// What `GET /api/agents/at-once` answers (the admins only): how many agents may be at work at once on the server, all
+/// its workspaces together (`limit`: none, the default, for no limit), and how many are at work now. Changed, it applies
+/// at once; lowered, it stops no work under way: the next one waits until fewer are at work, and says so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsAtOnce {
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub at_work: u32,
+}
+
+/// What `PUT /api/agents/at-once` takes (the admins only): the limit, or none for no limit.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct EditAgentsAtOnce {
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// The limits its menu offers beside "Unlimited"; the server takes any from 1 to `MAX_AGENTS_AT_ONCE`.
+pub const AGENTS_AT_ONCE: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+pub const MAX_AGENTS_AT_ONCE: u32 = 1000;
+
 /// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3571,6 +3598,10 @@ pub struct AgentJob {
     pub started_at: Timestamp,
     pub step: String,
     pub waiting: bool,
+    /// It waits for a place among the agents at work (as many are at work as the server's settings allow), not only
+    /// for its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 /// What `POST /api/agent/stop` takes: where the work to stop is (only a head may stop it).

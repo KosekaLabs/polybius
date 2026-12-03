@@ -50,6 +50,7 @@ mod page;
 mod parties;
 mod passkeys;
 mod pictures;
+mod places;
 mod player;
 mod profile;
 mod pulls;
