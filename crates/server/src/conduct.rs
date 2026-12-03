@@ -513,7 +513,7 @@ pub async fn tell_sessions(install: &crate::workspaces::Installation) -> usize {
 
 /// The workspaces whose instructions `settle` wrote and whose sessions were not told yet (see `UNTOLD`), each marked as
 /// told now.
-async fn untold(install: &crate::workspaces::Installation) -> Vec<polybius_protocol::OldId> {
+async fn untold(install: &crate::workspaces::Installation) -> Vec<polybius_protocol::Id> {
     let mut untold = Vec::new();
     for state in install.all() {
         match crate::db::setting(&state.db, UNTOLD).await {

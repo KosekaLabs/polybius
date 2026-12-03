@@ -6,7 +6,7 @@
 //! only says an update is out, and how to get it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{EditUpdates, OldId, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates, User, access::Act};
+use polybius_protocol::{EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates, User, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -67,7 +67,7 @@ pub(crate) fn moment(at: i64) -> String {
 }
 
 /// Lets a party update, or no longer (an admin only), and keeps the page's copy of them current.
-fn grant(store: Store, id: OldId, on: bool) {
+fn grant(store: Store, id: Id, on: bool) {
     spawn_local(async move {
         match api::put::<User>(&format!("/api/updates/grants/{id}"), &UpdateGrant { may_update: on }).await {
             Ok(user) => store.apply(polybius_protocol::Event::UserUpdated(user)),
@@ -78,7 +78,7 @@ fn grant(store: Store, id: OldId, on: bool) {
 
 /// A party's "May update" switch (an admin only), saved at once. The Updates section and the Agents and Members cards
 /// show the same switch, so each follows the others.
-pub(crate) fn update_switch(store: Store, id: OldId) -> View {
+pub(crate) fn update_switch(store: Store, id: Id) -> View {
     let on = create_selector(move || store.user(id).is_some_and(|u| u.may_update));
     let label = create_selector(move || {
         store.user(id).map(|u| trf("{name} may update", &[("name", &u.display_name)])).unwrap_or_default()

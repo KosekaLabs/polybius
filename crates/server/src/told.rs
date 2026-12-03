@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, Id, OldId, User};
+use polybius_protocol::{Channel, Id, User};
 
 use crate::{AppState, agents::Agent, db::RowIds, jobs::Job, jobs::Place};
 
@@ -142,10 +142,9 @@ pub async fn in_session(
 /// A notice as kept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Logged {
-    /// Its number, in the order they were given.
-    pub id: OldId,
+    pub id: Id,
     /// Whom the work it came with was for.
-    pub asker: OldId,
+    pub asker: Id,
     pub place: Place,
     /// What kind it is: `message`, `wake-up`, `told`, `note`, `restart`.
     pub kind: String,
@@ -155,13 +154,13 @@ pub struct Logged {
 
 /// Keeps a notice given to `agent` in `place`, for the work of `asker`, as the newest of its log (its oldest beyond
 /// `KEPT` go). Nothing fails for the caller: a notice that cannot be kept is only logged.
-pub async fn log(state: &AppState, agent: OldId, asker: OldId, place: Place, kind: &str, words: &str) {
+pub async fn log(state: &AppState, agent: Id, asker: Id, place: Place, kind: &str, words: &str) {
     log_for(state, agent, asker, None, place, kind, words).await;
 }
 
 /// `log`, for a notice following up `asker`'s request of the message `request`, if any.
 /// Answers whether it was kept (its row written).
-async fn log_for(state: &AppState, agent: OldId, asker: OldId, request: Option<Id>, place: Place, kind: &str, words: &str) -> bool {
+async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, place: Place, kind: &str, words: &str) -> bool {
     let (channel_id, thread_root) = place;
     let words = if words.chars().count() > LONGEST {
         format!("{}… (cut here)", words.chars().take(LONGEST).collect::<String>())
@@ -171,18 +170,18 @@ async fn log_for(state: &AppState, agent: OldId, asker: OldId, request: Option<I
     let conn = state.db.conn().await;
     let kept = conn
         .execute(
-            "INSERT INTO agent_notices (agent_id, asker_id, channel_id, thread_root, kind, words, at, request_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            (agent, asker, channel_id, thread_root, kind, words.as_str(), crate::db::now(), request),
+            "INSERT INTO agent_notices (id, agent_id, asker_id, channel_id, thread_root, kind, words, at, request_id)
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (agent, asker, channel_id, thread_root, kind, words.as_str(), crate::db::now(), request, crate::ids::new()),
         )
         .await;
     let written = kept.is_ok();
     let pruned = match kept {
         Ok(_) => {
             conn.execute(
-                "DELETE FROM agent_notices WHERE agent_id = ?1 AND id <= (SELECT id FROM agent_notices WHERE agent_id = ?1
-                 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
-                (agent, KEPT),
+                "DELETE FROM agent_notices WHERE agent_id = ?1 AND id IN (SELECT id FROM agent_notices WHERE agent_id = ?1
+                 ORDER BY at DESC, id DESC LIMIT ?3 OFFSET ?2)",
+                (agent, KEPT, i64::MAX),
             )
             .await
         }
@@ -205,17 +204,17 @@ const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
 const RETRY_FOR: i64 = 24 * 60 * 60 * 1000;
 
 /// The notices being given again, by workspace and number (one at a time each: a session that starts can take long).
-static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, OldId)>>> =
+static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, Id)>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn retrying() -> std::sync::MutexGuard<'static, std::collections::HashSet<(std::path::PathBuf, OldId)>> {
+fn retrying() -> std::sync::MutexGuard<'static, std::collections::HashSet<(std::path::PathBuf, Id)>> {
     RETRYING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a notice no session could take was (see `keep_undelivered`): for whom (`asker`, and the request of theirs it
 /// follows up, if any), where in its channel, and of what kind.
 pub struct Undelivered<'a> {
-    pub asker: OldId,
+    pub asker: Id,
     pub request: Option<Id>,
     pub thread_root: Option<Id>,
     pub kind: &'a str,
@@ -258,7 +257,7 @@ pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel,
 pub async fn told_for(
     state: &AppState,
     agent: &User,
-    asker: OldId,
+    asker: Id,
     request: Option<Id>,
     channel_id: Id,
 ) -> (User, Option<Id>, Option<String>) {
@@ -303,7 +302,7 @@ pub async fn told_for(
 
 /// Says how giving again the undelivered notice `id` went (`taken`: a session took it): taken, its undelivered entry
 /// goes (the session logged it anew as it took it); else it stays, to be given again.
-pub async fn retried(state: &AppState, id: OldId, taken: bool) {
+pub async fn retried(state: &AppState, id: Id, taken: bool) {
     if taken {
         let conn = state.db.conn().await;
         if let Err(e) = conn.execute("DELETE FROM agent_notices WHERE id = ?1", [id]).await {
@@ -336,8 +335,8 @@ pub fn retry_undelivered(state: &AppState) {
     });
 }
 
-/// An undelivered notice as kept: its number, agent, asker, the request it follows up (if any), place, kind and words.
-type Kept = (OldId, OldId, OldId, Option<Id>, Place, String, String);
+/// An undelivered notice as kept: its id, agent, asker, the request it follows up (if any), place, kind and words.
+type Kept = (Id, Id, Id, Option<Id>, Place, String, String);
 
 /// The workspace's undelivered notices from the last day (see `Kept`).
 async fn undelivered(state: &AppState) -> Vec<Kept> {
@@ -345,7 +344,7 @@ async fn undelivered(state: &AppState) -> Vec<Kept> {
     let rows = conn
         .query(
             "SELECT id, agent_id, asker_id, channel_id, thread_root, kind, words, request_id FROM agent_notices
-             WHERE kind LIKE ?1 AND at >= ?2 ORDER BY id",
+             WHERE kind LIKE ?1 AND at >= ?2 ORDER BY at, id",
             (format!("{UNDELIVERED}%"), crate::db::now() - RETRY_FOR),
         )
         .await;
@@ -355,7 +354,7 @@ async fn undelivered(state: &AppState) -> Vec<Kept> {
         let read = || -> turso::Result<Kept> {
             let kind: String = row.get(5)?;
             let kind = kind.strip_prefix(UNDELIVERED).unwrap_or(&kind).to_owned();
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.id_if_any(7)?, (row.id(3)?, row.id_if_any(4)?), kind, row.get(6)?))
+            Ok((row.id(0)?, row.id(1)?, row.id(2)?, row.id_if_any(7)?, (row.id(3)?, row.id_if_any(4)?), kind, row.get(6)?))
         };
         if let Ok(notice) = read() {
             found.push(notice);
@@ -397,15 +396,27 @@ async fn retry_once(state: &AppState) {
     }
 }
 
+/// Where a notice stands among an agent's, to list those after it: when it was told, and its id (see `logged`).
+pub type NoticeAt = (i64, Id);
+
+/// When the notice `id` to `agent` was told, with its id (see `NoticeAt`), if it is kept.
+pub async fn notice_at(state: &AppState, agent: Id, id: Id) -> Option<NoticeAt> {
+    let conn = state.db.conn().await;
+    let mut rows = conn.query("SELECT at FROM agent_notices WHERE agent_id = ?1 AND id = ?2", (agent, id)).await.ok()?;
+    Some((rows.next().await.ok()??.get(0).ok()?, id))
+}
+
 /// The newest `limit` notices given to `agent` (after the notice `after`, and from the time `from`, when given),
 /// oldest first.
-pub async fn logged(state: &AppState, agent: OldId, after: Option<OldId>, from: Option<i64>, limit: i64) -> Vec<Logged> {
+pub async fn logged(state: &AppState, agent: Id, after: Option<NoticeAt>, from: Option<i64>, limit: i64) -> Vec<Logged> {
     let conn = state.db.conn().await;
+    // (After a notice: told after it, or in the same millisecond and after it in a fixed order, as they are listed.)
+    let (after_at, after_id) = after.map_or((i64::MIN, String::new()), |(at, id)| (at, id.to_string()));
     let rows = conn
         .query(
             "SELECT id, asker_id, channel_id, thread_root, kind, words, at FROM agent_notices
-             WHERE agent_id = ?1 AND id > ?2 AND at >= ?3 ORDER BY id DESC LIMIT ?4",
-            (agent, after.unwrap_or(0), from.unwrap_or(0), limit),
+             WHERE agent_id = ?1 AND (at > ?2 OR (at = ?2 AND id > ?3)) AND at >= ?4 ORDER BY at DESC, id DESC LIMIT ?5",
+            (agent, after_at, after_id, from.unwrap_or(0), limit),
         )
         .await;
     let mut found = Vec::new();
@@ -413,8 +424,8 @@ pub async fn logged(state: &AppState, agent: OldId, after: Option<OldId>, from: 
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> turso::Result<Logged> {
             Ok(Logged {
-                id: row.get(0)?,
-                asker: row.get(1)?,
+                id: row.id(0)?,
+                asker: row.id(1)?,
                 place: (row.id(2)?, row.id_if_any(3)?),
                 kind: row.get(4)?,
                 words: row.get(5)?,
@@ -453,7 +464,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
 
 
     #[tokio::test]
@@ -469,7 +480,7 @@ mod tests {
         assert!(got[1].words.ends_with("… (cut here)") && got[1].words.chars().count() == LONGEST + 12);
         assert_eq!(got[1].place, (c(3), Some(m(1))));
         // After a notice, or the newest few.
-        assert_eq!(logged(&state, agent, Some(got[0].id), None, 10).await.len(), 1);
+        assert_eq!(logged(&state, agent, notice_at(&state, agent, got[0].id).await, None, 10).await.len(), 1);
         assert_eq!(logged(&state, agent, None, None, 1).await[0].id, got[1].id);
         assert!(logged(&state, agent, None, Some(crate::db::now() + 60_000), 10).await.is_empty());
         // Only the newest are kept.
@@ -491,7 +502,7 @@ mod tests {
     async fn a_notice_follows_its_request_up_only_while_that_request_is_followed_up_and_its_asker_is_there() {
         let (state, data, users) = crate::agent_tools::tests::workspace("told-for").await;
         let (bo, agent) = (&users[1], &users[3]);
-        let gone = 999;
+        let gone = u(999);
         let place = (c(3), None);
         // For no request: for its asker, nothing added; its asker gone, the agent's own.
         let (whom, request, why) = told_for(&state, agent, bo.id, None, c(3)).await;

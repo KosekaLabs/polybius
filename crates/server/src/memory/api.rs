@@ -20,7 +20,7 @@ use axum::{
 };
 use polybius_protocol::words::words;
 use polybius_protocol::{
-    Id, OldId, User,
+    Id, User,
     access::Act,
     memory::{
         Audience, DecideMemories, Decided, EditMemory, ForgetMemory, Memory, MemoryCore, MemoryKind, MemoryList,
@@ -37,13 +37,13 @@ use crate::{
 };
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for_head(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn agent_for_head(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, Act::ManageAgent)?;
     agent(state, id).await
 }
 
 /// The agent `id`, not found if it is not one.
-async fn agent(state: &AppState, id: OldId) -> ApiResult<User> {
+async fn agent(state: &AppState, id: Id) -> ApiResult<User> {
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent)
@@ -51,7 +51,7 @@ async fn agent(state: &AppState, id: OldId) -> ApiResult<User> {
 }
 
 /// The memory `id`, if `viewer` sees it (else not found, whether it exists or not).
-async fn seen(state: &AppState, viewer: &Viewer, id: OldId) -> ApiResult<Memory> {
+async fn seen(state: &AppState, viewer: &Viewer, id: Id) -> ApiResult<Memory> {
     super::by_id(&state.db, id)
         .await?
         .filter(|m| reads(m, viewer))
@@ -102,10 +102,10 @@ fn filtered(memories: Vec<Memory>, query: &MemoryQuery, users: &[User]) -> ApiRe
         .collect();
     let words = query.q.as_deref().unwrap_or_default();
     if super::search::words(words).is_empty() {
-        kept.sort_by_key(|m| (-m.updated_at, -m.id));
+        kept.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| crate::ids::fixed_order(&b.id, &a.id)));
         return Ok(kept);
     }
-    let documents: Vec<(OldId, String)> = kept
+    let documents: Vec<(Id, String)> = kept
         .iter()
         .map(|m| {
             let about = m
@@ -132,7 +132,7 @@ fn filtered(memories: Vec<Memory>, query: &MemoryQuery, users: &[User]) -> ApiRe
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Query(query): Query<MemoryQuery>,
 ) -> ApiResult<Json<MemoryList>> {
     let agent = agent_for_head(&state, &me, id).await?;
@@ -141,8 +141,8 @@ pub async fn list(
     let memories = super::of_agent(&state.db, agent.id).await?;
     let mut private: Vec<PrivateCount> = Vec::new();
     for memory in memories.iter().filter(|m| m.audience == Audience::Member && m.status != MemoryStatus::Forgotten) {
-        let Some(member) = memory.audience_id.filter(|m| *m != crate::ids::person(me.id)) else { continue };
-        let Some(member) = users.iter().find(|u| crate::ids::person(u.id) == member).map(|u| u.id) else { continue };
+        let Some(member) = memory.audience_id.filter(|m| *m != me.id) else { continue };
+        let Some(member) = users.iter().find(|u| u.id == member).map(|u| u.id) else { continue };
         match private.iter_mut().find(|p| p.member_id == member) {
             Some(count) => count.count += 1,
             None => private.push(PrivateCount { member_id: member, count: 1 }),
@@ -159,7 +159,7 @@ pub async fn list(
 pub async fn erase_all(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<u32>> {
     let agent = agent_for_head(&state, &me, id).await?;
     let erased = super::erase_all(&state.db, agent.id).await?;
@@ -173,7 +173,7 @@ pub struct CoreQuery {
     pub channel: Option<Id>,
     pub thread: Option<Id>,
     /// The person it would work for (oneself when not given).
-    pub asker: Option<OldId>,
+    pub asker: Option<Id>,
 }
 
 /// `GET /api/agents/{id}/memory/core`: the core the agent would be given now (a head only), for a place and whom it
@@ -181,7 +181,7 @@ pub struct CoreQuery {
 pub async fn core(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Query(query): Query<CoreQuery>,
 ) -> ApiResult<Json<MemoryCore>> {
     let agent = agent_for_head(&state, &me, id).await?;
@@ -209,7 +209,7 @@ pub async fn core(
 pub async fn source(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<MemorySource>> {
     let agent = agent_for_head(&state, &me, id).await?;
     Ok(Json(source_of(&state, &agent).await))
@@ -231,7 +231,7 @@ async fn source_of(state: &AppState, agent: &User) -> MemorySource {
 pub async fn set_source(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<MemorySource>,
 ) -> ApiResult<Json<MemorySource>> {
     let agent = agent_for_head(&state, &me, id).await?;
@@ -244,7 +244,7 @@ pub async fn set_source(
 pub async fn import(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<MemorySource>> {
     let agent = agent_for_head(&state, &me, id).await?;
     super::import::start(&state, &agent, &me, None, false).await.map_err(|e| ApiError::Conflict(e.into()))?;
@@ -257,7 +257,7 @@ pub async fn import(
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<DecideMemories>,
 ) -> ApiResult<Json<Decided>> {
     let agent = agent(&state, id).await?;
@@ -289,10 +289,10 @@ pub async fn decide(
 
 /// What the agent `agent` knows of `me`: their private memories and those about them (proposals, and forgotten ones,
 /// too).
-fn of_me(memories: Vec<Memory>, me: OldId) -> Vec<Memory> {
+fn of_me(memories: Vec<Memory>, me: Id) -> Vec<Memory> {
     memories
         .into_iter()
-        .filter(|m| m.subject_id == Some(me) || (m.audience == Audience::Member && m.audience_id == Some(crate::ids::person(me))))
+        .filter(|m| m.subject_id == Some(me) || (m.audience == Audience::Member && m.audience_id == Some(me)))
         .collect()
 }
 
@@ -301,12 +301,12 @@ fn of_me(memories: Vec<Memory>, me: OldId) -> Vec<Memory> {
 pub async fn mine(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<MemoryList>> {
     let agent = agent(&state, id).await?;
     let viewer = Viewer::of(&state.db, &me).await?;
     let mut memories = of_me(super::of_agent(&state.db, agent.id).await?, me.id);
-    memories.sort_by_key(|m| (-m.updated_at, -m.id));
+    memories.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| crate::ids::fixed_order(&b.id, &a.id)));
     let proposed = memories.iter().filter(|m| m.status == MemoryStatus::Proposed && edits_audience(m, &viewer)).count();
     let memories = memories.into_iter().map(|m| for_viewer(m, &viewer)).collect();
     Ok(Json(MemoryList { memories, private: Vec::new(), proposed: u32::try_from(proposed).unwrap_or(u32::MAX) }))
@@ -317,10 +317,10 @@ pub async fn mine(
 pub async fn erase_mine(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<u32>> {
     let agent = agent(&state, id).await?;
-    let ids: Vec<OldId> = of_me(super::of_agent(&state.db, agent.id).await?, me.id).iter().map(|m| m.id).collect();
+    let ids: Vec<Id> = of_me(super::of_agent(&state.db, agent.id).await?, me.id).iter().map(|m| m.id).collect();
     super::erase(&state.db, &ids).await?;
     tracing::info!("{} had {} forget all it knew of them ({} memories)", me.username, agent.username, ids.len());
     Ok(Json(u32::try_from(ids.len()).unwrap_or(u32::MAX)))
@@ -357,7 +357,7 @@ pub async fn of_channel(
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<EditMemory>,
 ) -> ApiResult<Json<Memory>> {
     let viewer = Viewer::of(&state.db, &me).await?;
@@ -405,7 +405,7 @@ pub async fn edit(
 pub async fn forget(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<ForgetMemory>,
 ) -> ApiResult<Json<Memory>> {
     let viewer = Viewer::of(&state.db, &me).await?;
@@ -422,7 +422,7 @@ pub async fn forget(
 }
 
 /// `DELETE /api/memories/{id}`: erases a memory for good, with its history: by whom it is about, or whose alone it is.
-pub async fn erase(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<OldId>) -> ApiResult<()> {
+pub async fn erase(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<()> {
     let viewer = Viewer::of(&state.db, &me).await?;
     let memory = seen(&state, &viewer, id).await?;
     if !erases(&memory, &viewer) {
@@ -437,7 +437,7 @@ pub async fn erase(State(state): State<AppState>, CurrentUser(me): CurrentUser, 
 pub async fn history(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<MemoryRevision>>> {
     let viewer = Viewer::of(&state.db, &me).await?;
     let memory = seen(&state, &viewer, id).await?;
@@ -451,7 +451,7 @@ mod tests {
     use crate::agent_tools::tests::workspace;
     use crate::memory::{New, insert};
 
-    fn new(agent: OldId, audience: Audience, audience_id: Option<Id>, text: &str) -> New {
+    fn new(agent: Id, audience: Audience, audience_id: Option<Id>, text: &str) -> New {
         New {
             agent_id: agent,
             kind: MemoryKind::Fact,
@@ -476,7 +476,7 @@ mod tests {
         let (state, _data, users) = workspace("memory-api").await;
         let (ada, bo, cy, agent) = (&users[0], &users[1], &users[2], &users[3]);
         let db = &state.db;
-        let bo_private = insert(db, &new(agent.id, Audience::Member, Some(crate::ids::person(bo.id)), "Bo is moving house.")).await.unwrap();
+        let bo_private = insert(db, &new(agent.id, Audience::Member, Some(bo.id), "Bo is moving house.")).await.unwrap();
         let about_cy =
             insert(db, &New { subject_id: Some(cy.id), ..new(agent.id, Audience::Workspace, None, "Cy draws the icons.") })
                 .await
@@ -503,7 +503,7 @@ mod tests {
         };
         // A head: the workspace's, the channels', proposals; Bo's private one only counted.
         let seen_by_ada = listed(ada).await.unwrap().0;
-        let ids: Vec<OldId> = seen_by_ada.memories.iter().map(|m| m.id).collect();
+        let ids: Vec<Id> = seen_by_ada.memories.iter().map(|m| m.id).collect();
         assert!(ids.contains(&about_cy.id) && ids.contains(&team.id) && ids.contains(&proposal.id));
         assert!(!ids.contains(&bo_private.id));
         assert_eq!(seen_by_ada.private, [PrivateCount { member_id: bo.id, count: 1 }]);
@@ -574,8 +574,8 @@ mod tests {
     async fn a_heads_preview_of_someone_elses_core_hides_their_private_memories() {
         let (state, _data, users) = workspace("memory-core-preview").await;
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
-        insert(&state.db, &new(agent.id, Audience::Member, Some(crate::ids::person(bo.id)), "Bo is moving house.")).await.unwrap();
-        let preview = |asker: OldId| {
+        insert(&state.db, &new(agent.id, Audience::Member, Some(bo.id), "Bo is moving house.")).await.unwrap();
+        let preview = |asker: Id| {
             core(
                 State(state.clone()),
                 CurrentUser(ada.clone()),

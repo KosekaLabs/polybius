@@ -9,7 +9,7 @@
 //! is a shell's: `terminal.rs` shows it and acts on both). A time written in UTC shows in the reader's own time
 //! (`local_time`).
 
-use polybius_protocol::{Attachment, AttachmentKind, Id, OldId, marks};
+use polybius_protocol::{Attachment, AttachmentKind, Id, marks};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
 use crate::highlight::{self, Lang};
@@ -215,7 +215,7 @@ struct Files<'a> {
     list: Option<&'a [Attachment]>,
     placed: Vec<Id>,
     /// The message's conversation and author, for its voice messages to play (none in a live draft).
-    from: Option<(Id, OldId)>,
+    from: Option<(Id, Id)>,
     /// Its voice messages are not placed: it is one voice message alone, which shows as its full player.
     voice_apart: bool,
 }
@@ -551,7 +551,7 @@ pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) ->
 /// its mark is (in a paragraph: in code, a link's words or a picture's description, by its name). Also says which
 /// files it placed: the others show after the text. A voice message placed shows as its pill, which plays (`from`: the
 /// message's conversation and author); a message that is one voice message alone places none (its full player shows).
-pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(Id, OldId)>) -> (String, Vec<Id>) {
+pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(Id, Id)>) -> (String, Vec<Id>) {
     let voice_apart = only_voice(source, files);
     let mut files = Files { list: Some(files), placed: Vec::new(), from, voice_apart };
     let html = render_in(source, usernames, Context::Message, &mut files);
@@ -841,15 +841,16 @@ mod tests {
         // In code, by its name and not placed; a voice message as its pill, which plays from its message; one of a
         // file it does not carry shows nothing; placed twice, a file shows once.
         let body = format!("`{}` {} {} {} {}", mark(f(2)), mark(f(3)), mark(f(9)), mark(f(1)), mark(f(1)));
-        let (html, placed) = render_message(&body, &[], &files, Some((crate::test_ids::c(7), 8)));
+        let (html, placed) = render_message(&body, &[], &files, Some((crate::test_ids::c(7), crate::test_ids::u(8))));
         assert_eq!(placed, vec![f(3), f(1)]);
         assert!(html.contains("<code>notes.pdf</code>"), "{html}");
         assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
         assert!(
             html.contains(&format!(
-                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="0" data-channel="{}" data-author="8""#,
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="0" data-channel="{}" data-author="{}""#,
                 f(3),
-                crate::test_ids::c(7)
+                crate::test_ids::c(7),
+                crate::test_ids::u(8)
             )),
             "{html}"
         );

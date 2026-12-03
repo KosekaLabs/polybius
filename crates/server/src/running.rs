@@ -15,7 +15,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{OldId, Running, RunningKind, StopRunning, User};
+use polybius_protocol::{Id, Running, RunningKind, StopRunning, User};
 
 use crate::{
     AppState,
@@ -27,13 +27,13 @@ use crate::{
 const GRACE: Duration = Duration::from_secs(3);
 
 /// The agent `id`, for a head who may stop agents' work: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::StopAgentWork)?;
     crate::agents::agent_by_id(state, id).await
 }
 
 /// What `agent` runs now, oldest first, each with its conversation named.
-async fn running_of(state: &AppState, agent: OldId) -> Vec<Running> {
+async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
     // (Its session's commands, shown where it works now.)
     let at = crate::resident::focus(agent).map_or_else(crate::jobs::nowhere, |focus| focus.place);
     let commands = crate::subagents::tasks_of(agent).into_iter().filter(|(task, _)| task.kind != "local_agent").map(
@@ -70,7 +70,7 @@ async fn running_of(state: &AppState, agent: OldId) -> Vec<Running> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<Vec<Running>>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(running_of(&state, agent.id).await))
@@ -81,18 +81,19 @@ pub async fn view(
 pub async fn stop(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<StopRunning>,
 ) -> ApiResult<Json<Vec<Running>>> {
     let agent = agent_for(&state, &me, id).await?;
     let place = (form.channel_id, form.thread);
     match form.kind {
         RunningKind::Job => {
-            let number = form.id.parse::<i64>().map_err(|_| ApiError::NotFound("It no longer runs.".into()))?;
-            if !crate::agent_jobs::stop_job(agent.id, number, &me.display_name).await {
+            let job = polybius_protocol::Named::parse(&form.id).map(|named| named.id(polybius_protocol::Kind::Job));
+            let job = job.ok_or_else(|| ApiError::NotFound("It no longer runs.".into()))?;
+            if !crate::agent_jobs::stop_job(agent.id, job, &me.display_name).await {
                 return Err(ApiError::NotFound("It no longer runs.".into()));
             }
-            tracing::info!("{} stopped job {number} of {}", me.username, agent.username);
+            tracing::info!("{} stopped job {job} of {}", me.username, agent.username);
         }
         RunningKind::Command => {
             let live = crate::subagents::tasks_of(agent.id)

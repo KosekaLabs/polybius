@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    Channel, Event, Id, MarkRead, MessageAt, OldId, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions,
+    Channel, Event, Id, MarkRead, MessageAt, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions,
     shows,
 };
 
@@ -35,12 +35,12 @@ use crate::{
 /// that is further than it was (later in the order messages were posted in: see `MessageAt`), and the conversation's
 /// members are told. Only a member of the conversation reads it. Nothing fails for the caller: a mark that cannot be
 /// kept is only logged.
-pub async fn mark(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<Id>, message: MessageAt) {
+pub async fn mark(state: &AppState, user_id: Id, channel: &Channel, thread_root: Option<Id>, message: MessageAt) {
     mark_at(state, user_id, channel, thread_root, message, now()).await;
 }
 
 /// `mark`, saying the party read the place at the time `at`.
-async fn mark_at(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<Id>, message: MessageAt, at: i64) {
+async fn mark_at(state: &AppState, user_id: Id, channel: &Channel, thread_root: Option<Id>, message: MessageAt, at: i64) {
     if !channel.members.contains(&user_id) {
         return;
     }
@@ -74,7 +74,7 @@ pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root
 }
 
 /// How far a party has read in a place, and when: the newest message it read there, if any.
-pub async fn last_read(db: &Db, user_id: OldId, channel_id: Id, thread_root: Option<Id>) -> ApiResult<Option<(MessageAt, i64)>> {
+pub async fn last_read(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id>) -> ApiResult<Option<(MessageAt, i64)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -90,7 +90,7 @@ pub async fn last_read(db: &Db, user_id: OldId, channel_id: Id, thread_root: Opt
 
 /// A party has read a place again at the time `at`, its mark where it was: what was edited there before is no longer
 /// new to it (see `notices`). Nothing fails for the caller.
-pub async fn reread(db: &Db, user_id: OldId, channel_id: Id, thread_root: Option<Id>, at: i64) {
+pub async fn reread(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id>, at: i64) {
     let done = db
         .conn()
         .await
@@ -108,7 +108,7 @@ pub async fn reread(db: &Db, user_id: OldId, channel_id: Id, thread_root: Option
 /// did not move.
 async fn advance(
     db: &Db,
-    user_id: OldId,
+    user_id: Id,
     channel_id: Id,
     thread_root: Option<Id>,
     message: MessageAt,
@@ -154,7 +154,7 @@ pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
     let mut marks = Vec::new();
     while let Some(row) = rows.next().await? {
         marks.push(ReadMark {
-            user_id: row.get(0)?,
+            user_id: row.id(0)?,
             channel_id,
             thread_root: row.id_if_any(1)?,
             message: MessageAt { id: row.id(2)?, at: row.get(3)? },
@@ -182,7 +182,7 @@ fn stand((channel_id, thread_root): Place, read: Option<MessageAt>, newest: Opti
 /// said by `NEW_TO_THEM`, the same in every place; which places are theirs is all that differs: everyone in a
 /// conversation follows it outside threads, a thread is a person's by `follows_thread`, and in a thread not theirs
 /// only a reply that mentions them is new to them (`mentions`). By conversation, then outside threads first.
-async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<PlaceState>> {
+async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceState>> {
     // Their conversations, and their marks there, place by place (outside threads: '').
     let mut rows = conn
         .query(
@@ -323,7 +323,7 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
 }
 
 /// Where `user_id` stands, place by place (`standing`), as their pages take it.
-pub async fn states(db: &Db, user_id: OldId) -> ApiResult<ReadState> {
+pub async fn states(db: &Db, user_id: Id) -> ApiResult<ReadState> {
     let conn = db.conn().await;
     // (Taken first: whatever comes after it is past it, and kept by the page as it heard it.)
     let mut rows = conn.query("SELECT MAX(created_at) FROM messages", ()).await?;
@@ -389,7 +389,7 @@ mod tests {
     use polybius_protocol::{Named, NewMessage};
 
     use super::*;
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
 
     /// A workspace of its own: Ada (the admin), Bo and Cy, and the agent; #general (Ada, Bo, the agent) with a
     /// message of Ada's, Bo's reply in its thread, and a message of Bo's; #design (Cy alone) with a message of Cy's.
@@ -404,17 +404,18 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
-                        ('claude', 'Claude', 'agent', 1, 0);
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'cy', 'Cy', 'member', 0, 3),
+                        ('{u4}', 'claude', 'Claude', 'agent', 1, 4);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (id, kind, name, created_by, created_at)
-                 VALUES ('{general}', 'channel', 'general', 1, 0), ('{design}', 'channel', 'design', 3, 0);
+                 VALUES ('{general}', 'channel', 'general', '{u1}', 0), ('{design}', 'channel', 'design', '{u3}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES ('{general}', 1, 0), ('{general}', 2, 0), ('{general}', 4, 0), ('{design}', 3, 0);
+                 VALUES ('{general}', '{u1}', 0), ('{general}', '{u2}', 0), ('{general}', '{u4}', 0), ('{design}', '{u3}', 0);
                  INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
-                 VALUES ('{}', '{general}', 1, NULL, 'Lunch?', 1), ('{}', '{general}', 2, '{}', 'Yes.', 1000),
-                        ('{}', '{general}', 2, NULL, 'Where?', 2000), ('{}', '{design}', 3, NULL, 'Mine.', 2);",
+                 VALUES ('{}', '{general}', '{u1}', NULL, 'Lunch?', 1), ('{}', '{general}', '{u2}', '{}', 'Yes.', 1000),
+                        ('{}', '{general}', '{u2}', NULL, 'Where?', 2000), ('{}', '{design}', '{u3}', NULL, 'Mine.', 2);",
                 m(1),
                 m(2),
                 m(1),
@@ -422,6 +423,10 @@ mod tests {
                 m(4),
                 general = c(1),
                 design = c(2),
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
+                u4 = u(4),
             ))
             .await
             .unwrap();
@@ -433,7 +438,7 @@ mod tests {
         read(State(state.clone()), CurrentUser(who.clone()), Path(Named::Id(c(1))), Json(mark)).await
     }
 
-    fn at(marks: &[ReadMark], user_id: OldId, thread_root: Option<Id>) -> Option<Id> {
+    fn at(marks: &[ReadMark], user_id: Id, thread_root: Option<Id>) -> Option<Id> {
         marks.iter().find(|mark| (mark.user_id, mark.thread_root) == (user_id, thread_root)).map(|mark| mark.message.id)
     }
 
@@ -447,9 +452,8 @@ mod tests {
         assert_eq!(post(&state, bo, main(3)).await.unwrap(), StatusCode::NO_CONTENT);
         let told = heard.drain();
         let [(Some(audience), Event::Read(mark))] = told.as_slice() else { panic!("{told:?}") };
-        let mut audience = audience.clone();
-        audience.sort_unstable();
-        assert_eq!(audience, [1, 2, 4]);
+        let audience: std::collections::HashSet<Id> = audience.iter().copied().collect();
+        assert_eq!(audience, [1, 2, 4].map(crate::ids::u).into());
         assert_eq!((mark.user_id, mark.channel_id, mark.thread_root, mark.message.id), (bo.id, c(1), None, m(3)));
 
         // Back, or the same again: it stays, and nothing is told.
@@ -482,7 +486,8 @@ mod tests {
         assert_eq!(listed.len(), 4);
 
         // Someone who left no longer counts.
-        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = 2", [c(1)]).await.unwrap();
+        let gone = "DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2";
+        state.db.conn().await.execute(gone, (c(1), bo.id)).await.unwrap();
         let kept = super::marks(&state.db, c(1)).await.unwrap();
         assert_eq!(kept.iter().map(|m| m.user_id).collect::<Vec<_>>(), [ada.id, ada.id]);
         drop(state);
@@ -536,10 +541,11 @@ mod tests {
 
         // Joining a conversation, what was written before is not new; what comes after is.
         let conn = state.db.conn().await;
-        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 1, 5000)", [c(2)]).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 5000)";
+        conn.execute(joined, (c(2), ada.id)).await.unwrap();
         drop(conn);
         assert_eq!(standing(&state, ada, c(2)).await, Some((None, None)));
-        let welcome = write(&state, c(2), 3, None, "Welcome.", crate::db::now() + 6000).await;
+        let welcome = write(&state, c(2), u(3), None, "Welcome.", crate::db::now() + 6000).await;
         assert_eq!(standing(&state, ada, c(2)).await.and_then(|(_, newest)| newest), Some(welcome));
         // An archived channel is no one's.
         state.db.conn().await.execute("UPDATE channels SET archived_at = 1 WHERE id = ?1", [c(2)]).await.unwrap();
@@ -651,13 +657,13 @@ mod tests {
             crate::chat::post_notice(&state, c(1), ada, None, &polybius_protocol::words::words("Done.").into()).await.unwrap();
         assert_eq!(standing(&state, ada, c(1)).await.and_then(|(_, newest)| newest), Some(about_ada.id));
         // And one from before its words were kept.
-        let older = write(&state, c(1), 1, None, "Ada stopped Claude.", crate::db::now() + 1000).await;
+        let older = write(&state, c(1), u(1), None, "Ada stopped Claude.", crate::db::now() + 1000).await;
         let conn = state.db.conn().await;
         conn.execute("UPDATE messages SET push = ?1 WHERE id = ?2", (crate::chat::BY_POLYBIUS, older)).await.unwrap();
         drop(conn);
         assert_eq!(standing(&state, ada, c(1)).await.and_then(|(_, newest)| newest), Some(older));
         // A record that cannot be read as one counts as its author's, and spoils nothing else.
-        let spoilt = write(&state, c(1), 1, None, "?", crate::db::now() + 2000).await;
+        let spoilt = write(&state, c(1), u(1), None, "?", crate::db::now() + 2000).await;
         let conn = state.db.conn().await;
         conn.execute("UPDATE messages SET push = '{oops' WHERE id = ?1", [spoilt]).await.unwrap();
         drop(conn);
@@ -681,7 +687,7 @@ mod tests {
 
     /// Writes a message as `author` (in the thread `root`, if given) at the time `at` (later than every message
     /// before it: the order messages are posted in): its id.
-    async fn write(state: &AppState, channel: Id, author: OldId, root: Option<Id>, body: &str, at: i64) -> Id {
+    async fn write(state: &AppState, channel: Id, author: Id, root: Option<Id>, body: &str, at: i64) -> Id {
         let id = crate::ids::new();
         let conn = state.db.conn().await;
         conn.execute(
@@ -739,9 +745,11 @@ mod tests {
         // In a direct conversation, every thread is the person's.
         let conn = state.db.conn().await;
         conn.execute_batch(&format!(
-            "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{direct}', 'direct', '', 3, 0);
-             INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{direct}', 1, 0), ('{direct}', 3, 0);",
+            "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{direct}', 'direct', '', '{cy}', 0);
+             INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{direct}', '{ada}', 0), ('{direct}', '{cy}', 0);",
             direct = c(9),
+            ada = ada.id,
+            cy = cy.id,
         ))
         .await
         .unwrap();
@@ -753,7 +761,8 @@ mod tests {
 
         // With no mark in a thread, replies from before one joined are not new; those after are.
         let conn = state.db.conn().await;
-        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 3, ?2)", (c(1), later + 5000)).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, ?3)";
+        conn.execute(joined, (c(1), cy.id, later + 5000)).await.unwrap();
         drop(conn);
         write(&state, c(1), claude.id, Some(m(3)), "@cy was not here yet.", later + 4500).await;
         assert!(threads(&state, cy, c(1)).await.is_empty());
@@ -814,21 +823,21 @@ mod tests {
             .query("SELECT user_id, channel_id, thread_root, message_id, read_at FROM reads ORDER BY 1, 2, 3", ())
             .await
             .unwrap();
-        let mut marks: Vec<(OldId, Id, Id, Id, i64)> = Vec::new();
+        let mut marks: Vec<(Id, Id, Id, Id, i64)> = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
-            let place = (row.get(0).unwrap(), row.id(1).unwrap(), row.id(2).unwrap());
+            let place = (row.id(0).unwrap(), row.id(1).unwrap(), row.id(2).unwrap());
             marks.push((place.0, place.1, place.2, row.id(3).unwrap(), row.get(4).unwrap()));
         }
         drop(rows);
         // (Sorted as the database lists them: by person, conversation, then thread.)
-        marks.sort_by(|a, b| (a.0, a.1.as_str(), a.2.as_str()).cmp(&(b.0, b.1.as_str(), b.2.as_str())));
-        let mut expected: [(OldId, Id, Id, Id, i64); 4] = [
-            (1, c(1), m(1), m(3), 1000),
-            (1, c(1), m(5), m(7), 1000),
-            (1, c(2), m(8), m(10), 1000),
-            (2, c(1), m(5), m(7), 1000),
+        marks.sort_by(|a, b| (a.0.as_str(), a.1.as_str(), a.2.as_str()).cmp(&(b.0.as_str(), b.1.as_str(), b.2.as_str())));
+        let mut expected: [(Id, Id, Id, Id, i64); 4] = [
+            (u(1), c(1), m(1), m(3), 1000),
+            (u(1), c(1), m(5), m(7), 1000),
+            (u(1), c(2), m(8), m(10), 1000),
+            (u(2), c(1), m(5), m(7), 1000),
         ];
-        expected.sort_by(|a, b| (a.0, a.1.as_str(), a.2.as_str()).cmp(&(b.0, b.1.as_str(), b.2.as_str())));
+        expected.sort_by(|a, b| (a.0.as_str(), a.1.as_str(), a.2.as_str()).cmp(&(b.0.as_str(), b.1.as_str(), b.2.as_str())));
         assert_eq!(marks, expected);
         // The two settings are gone.
         let mut rows = conn.query("SELECT COUNT(*) FROM settings WHERE key LIKE 'unread_%'", ()).await.unwrap();
@@ -836,21 +845,21 @@ mod tests {
         drop(rows);
         drop(conn);
         // What is new to each is what was: the replies since that time, in their threads.
-        let threads = async |who: OldId| {
+        let threads = async |who: Id| {
             let states = states(&db, who).await.unwrap();
             let threads = states.places.iter().filter_map(|p| Some((p.channel_id, p.thread_root?, p.read, p.newest?)));
             threads.collect::<Vec<_>>()
         };
-        let threads = async |who: OldId| {
+        let threads = async |who: Id| {
             let found = threads(who).await;
             let mut found: Vec<_> = found.into_iter().map(|(channel, root, read, newest)| (channel, root, read.map(|r| r.id), newest.id)).collect();
             // (In no order of their channels' own: identifiers have none.)
             found.sort_by_key(|(channel, ..)| [c(1), c(2)].iter().position(|c| c == channel));
             found
         };
-        assert_eq!(threads(1).await, [(c(1), m(1), Some(m(3)), m(4)), (c(2), m(8), Some(m(10)), m(11))]);
-        assert!(threads(2).await.is_empty());
-        assert!(threads(3).await.is_empty());
+        assert_eq!(threads(u(1)).await, [(c(1), m(1), Some(m(3)), m(4)), (c(2), m(8), Some(m(10)), m(11))]);
+        assert!(threads(u(2)).await.is_empty());
+        assert!(threads(u(3)).await.is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }

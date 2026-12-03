@@ -43,7 +43,7 @@
 use std::{collections::HashSet, path::Path as FsPath, sync::Arc};
 
 use polybius_protocol::{
-    HeldCommit, HeldCommits, Id, OldId, Timestamp, User,
+    HeldCommit, HeldCommits, Id, Timestamp, User,
     access::{Role, workspace_role},
     words::{Words, counted, words},
 };
@@ -113,7 +113,7 @@ pub(crate) struct Person {
 /// A party among the handles held when: their account, the server's host, who held which handle when.
 #[derive(Clone, Debug)]
 struct Hosted {
-    user: OldId,
+    user: Id,
     host: String,
     holders: Arc<Holders>,
 }
@@ -268,7 +268,7 @@ impl Named {
 
     /// The parties `parties`, who held the handles `history` says, on a server people open at `public_origin`.
     pub(crate) fn of(parties: Vec<User>, history: &[crate::handle_history::Held], public_origin: &str) -> Self {
-        let known: Vec<(OldId, &str)> = parties.iter().map(|p| (p.id, p.username.as_str())).collect();
+        let known: Vec<(Id, &str)> = parties.iter().map(|p| (p.id, p.username.as_str())).collect();
         let holders = Arc::new(Holders::of(history, &known));
         let host = crate::repos::host_of(public_origin).to_owned();
         Self { holders, origin: public_origin.to_owned(), host, parties }
@@ -300,7 +300,7 @@ impl Named {
     /// the server's host is the one under the handle they held then, as `Holders::holder` tells it (before their
     /// account was made, the one it was made with, if it was that handle's first). None when they held none then: no
     /// address at the host was theirs.
-    pub(crate) fn then(&self, user: OldId, identity: &Identity, at: Timestamp) -> Option<Identity> {
+    pub(crate) fn then(&self, user: Id, identity: &Identity, at: Timestamp) -> Option<Identity> {
         let at_host = identity.address.rsplit_once('@').is_some_and(|(_, host)| host.eq_ignore_ascii_case(&self.host));
         if !at_host {
             return Some(identity.clone());
@@ -583,7 +583,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     };
     // Each party a commit is for, by name and addresses (as they chose for their commits), and whether Polybius
     // commits for them (they sign, and let the agents commit in their name).
-    let mut known: std::collections::HashMap<OldId, (Person, bool)> = std::collections::HashMap::new();
+    let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
     for commit in commits {
         // For whom it is.
@@ -716,9 +716,12 @@ pub(crate) struct Held {
     pub asked_by: String,
     /// Who asked, as the card names them (none: the agent did it on its own, a scheduled wake-up say).
     pub asked: Option<String>,
-    /// Whose name, besides the agent's, their commits could carry: the person the work was for.
-    pub author: Option<OldId>,
-    pub agent: OldId,
+    /// Whose name, besides the agent's, their commits could carry: the person the work was for (both as cards kept
+    /// before people had identifiers name them, too).
+    #[serde(default, deserialize_with = "polybius_protocol::id::user_if_kept")]
+    pub author: Option<Id>,
+    #[serde(deserialize_with = "polybius_protocol::id::user_as_kept")]
+    pub agent: Id,
     #[serde(default, deserialize_with = "place_as_kept")]
     pub place: Option<(Id, Option<Id>)>,
     pub attributed_to: Vec<String>,
@@ -1323,10 +1326,11 @@ pub(crate) async fn deny(state: &AppState, held: &Held) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     fn user(username: &str, name: &str, github: Option<(&str, i64)>) -> User {
         serde_json::from_value(serde_json::json!({
-            "id": 7, "username": username, "display_name": name,
+            "id": u(7), "username": username, "display_name": name,
             "github_login": github.map(|g| g.0), "github_id": github.map(|g| g.1),
         }))
         .unwrap()
@@ -1422,9 +1426,9 @@ mod tests {
         assert!(asked_by("feat: a\n\nAsked-by: Ada\n\nCo-Authored-By: C <c@x>").is_empty());
         assert!(asked_by(&format!("chore: left\n\nAsked-by: {SOMEONE_EARLIER}")).is_empty());
         let mut ada = user("ada", "Ada Lovelace", None);
-        ada.id = 1;
+        ada.id = crate::ids::u(1);
         let mut bo = user("bo", "Bo", None);
-        bo.id = 2;
+        bo.id = crate::ids::u(2);
         // (Neither has a row: each has always had their handle.)
         let parties = Named::of(vec![ada, bo], &[], "https://chat.example.com");
         let named = |written: &[&str]| {
@@ -1445,7 +1449,7 @@ mod tests {
         // Ada (1), made @bo at 0, is @ada since 1000; Bo (2) took @bo at 2000; the agent Cy (3), made @cy at 0, is
         // @cyd since 1500; the agent Eve (4) was made @eve at 3000; Di (5) was made @zo at 3000, which Gil (6, not
         // here) held from 100 to 200.
-        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,
@@ -1454,34 +1458,34 @@ mod tests {
             workspace: None,
         };
         let history = [
-            held(1, "bo", 0, Some(1000)),
-            held(1, "ada", 1000, None),
-            held(2, "bo", 2000, None),
-            held(3, "cy", 0, Some(1500)),
-            held(3, "cyd", 1500, None),
-            crate::handle_history::Held { at_creation: true, ..held(4, "eve", 3000, None) },
-            held(6, "zo", 100, Some(200)),
-            crate::handle_history::Held { at_creation: true, ..held(5, "zo", 3000, None) },
+            held(crate::ids::u(1), "bo", 0, Some(1000)),
+            held(crate::ids::u(1), "ada", 1000, None),
+            held(crate::ids::u(2), "bo", 2000, None),
+            held(crate::ids::u(3), "cy", 0, Some(1500)),
+            held(crate::ids::u(3), "cyd", 1500, None),
+            crate::handle_history::Held { at_creation: true, ..held(crate::ids::u(4), "eve", 3000, None) },
+            held(crate::ids::u(6), "zo", 100, Some(200)),
+            crate::handle_history::Held { at_creation: true, ..held(crate::ids::u(5), "zo", 3000, None) },
         ];
         let (mut ada, mut bo, mut cy) = (user("ada", "Ada", None), user("bo", "Bo", None), user("cyd", "Cy", None));
         let (mut eve, mut di) = (user("eve", "Eve", None), user("zo", "Di", None));
-        (ada.id, bo.id, cy.id, cy.is_agent, eve.id, eve.is_agent, di.id) = (1, 2, 3, true, 4, true, 5);
+        (ada.id, bo.id, cy.id, cy.is_agent, eve.id, eve.is_agent, di.id) = (u(1), u(2), u(3), true, u(4), true, u(5));
         let parties = vec![ada.clone(), bo, cy.clone(), eve.clone(), di.clone()];
         let named = Named::of(parties, &history, "https://chat.example.com");
         let asking = |written: &str, at: Timestamp| {
             party_asking(&[written.to_owned()], &named, at).map(|u| u.id).map_err(|_| written.to_owned())
         };
-        assert_eq!(asking("@bo", 500), Ok(1));
-        assert_eq!(asking("@BO", 2500), Ok(2));
+        assert_eq!(asking("@bo", 500), Ok(crate::ids::u(1)));
+        assert_eq!(asking("@BO", 2500), Ok(crate::ids::u(2)));
         // (Between, the handle names Ada still, its last holder, though Bo took it since: whose a commit is never
         // changes after it was made.)
-        assert_eq!(asking("@bo", 1500), Ok(1));
-        assert_eq!(asking("bo", 1500), Ok(1));
-        assert_eq!(named.holder("cy", 1000).map(|u| u.id), Some(3));
+        assert_eq!(asking("@bo", 1500), Ok(crate::ids::u(1)));
+        assert_eq!(asking("bo", 1500), Ok(crate::ids::u(1)));
+        assert_eq!(named.holder("cy", 1000).map(|u| u.id), Some(crate::ids::u(3)));
         // (Given up, and no one took it since: still Cy's, in an `Author:` or `Asked-by:` line as in an address, as a
         // session begun before its rename writes it.)
-        assert_eq!(named.holder("cy", 1600).map(|u| u.id), Some(3));
-        assert_eq!(asking("@cy", 1600), Ok(3));
+        assert_eq!(named.holder("cy", 1600).map(|u| u.id), Some(crate::ids::u(3)));
+        assert_eq!(asking("@cy", 1600), Ok(crate::ids::u(3)));
         // The agent's commits by the handles it held too (a session begun before its rename commits as it was then),
         // and an address at the host as it was when a commit was written.
         let agent = named.person(&cy);
@@ -1495,24 +1499,24 @@ mod tests {
         assert!(!ada_s.is("Ada", "bo@chat.example.com", 2500) && !ada_s.is("Ada", "ada@chat.example.com", 500));
         assert!(bo_s.is("Bo", "bo@chat.example.com", 2500) && !bo_s.is("Bo", "bo@chat.example.com", 500));
         let now = Identity::of(&cy, "https://chat.example.com");
-        assert_eq!(named.then(3, &now, 1000).map(|i| i.address), Some("cy@chat.example.com".to_owned()));
-        assert_eq!(named.then(3, &now, 1600).map(|i| i.address), Some("cyd@chat.example.com".to_owned()));
+        assert_eq!(named.then(crate::ids::u(3), &now, 1000).map(|i| i.address), Some("cy@chat.example.com".to_owned()));
+        assert_eq!(named.then(crate::ids::u(3), &now, 1600).map(|i| i.address), Some("cyd@chat.example.com".to_owned()));
         let chosen = Identity { name: "Ada".into(), address: "ada@example.com".into() };
-        assert_eq!(named.then(1, &chosen, 500), Some(chosen));
+        assert_eq!(named.then(crate::ids::u(1), &chosen, 500), Some(chosen));
         let ada_now = Identity::of(&ada, "https://chat.example.com");
-        assert_eq!(named.then(1, &ada_now, 500).map(|i| i.address), Some("bo@chat.example.com".to_owned()));
+        assert_eq!(named.then(crate::ids::u(1), &ada_now, 500).map(|i| i.address), Some("bo@chat.example.com".to_owned()));
         // Bo held no handle before 2000: no address at the host was his then.
-        assert_eq!(named.then(2, &Identity::of(&named.parties[1], "https://chat.example.com"), 1500), None);
+        assert_eq!(named.then(crate::ids::u(2), &Identity::of(&named.parties[1], "https://chat.example.com"), 1500), None);
         // A commit dated before an account was made (brought in from elsewhere) is its own under the handle it was
         // made with, if no one held that handle before: Eve's, and signed as such; not Di's, @zo once Gil's.
-        assert_eq!(named.holder("eve", 2500).map(|u| u.id), Some(4));
+        assert_eq!(named.holder("eve", 2500).map(|u| u.id), Some(crate::ids::u(4)));
         assert!(named.person(&eve).is("Eve", "eve@chat.example.com", 2500));
         let eve_now = Identity::of(&eve, "https://chat.example.com");
-        assert_eq!(named.then(4, &eve_now, 2500).map(|i| i.address), Some("eve@chat.example.com".to_owned()));
+        assert_eq!(named.then(crate::ids::u(4), &eve_now, 2500).map(|i| i.address), Some("eve@chat.example.com".to_owned()));
         assert!(named.holder("zo", 2500).is_none() && !named.person(&di).is("Di", "zo@chat.example.com", 2500));
-        assert_eq!(named.then(5, &Identity::of(&di, "https://chat.example.com"), 2500), None);
+        assert_eq!(named.then(crate::ids::u(5), &Identity::of(&di, "https://chat.example.com"), 2500), None);
         assert_eq!(
-            named.then(5, &Identity::of(&di, "https://chat.example.com"), 3500).map(|i| i.address),
+            named.then(crate::ids::u(5), &Identity::of(&di, "https://chat.example.com"), 3500).map(|i| i.address),
             Some("zo@chat.example.com".to_owned())
         );
     }

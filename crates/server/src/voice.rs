@@ -13,7 +13,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{AttachmentKind, Id, Kind, Named, OldId, VoicePosition};
+use polybius_protocol::{AttachmentKind, Id, Kind, Named, VoicePosition};
 
 use crate::{
     AppState,
@@ -43,7 +43,7 @@ fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard>
 /// (`transcribe`, waiting for it if need be), unless transcription is off. `live`: its uploader and the key of its
 /// recording, sent live as it was made, whose parts were transcribed then (only what is left after them is transcribed
 /// now).
-pub fn transcribe_later(state: AppState, id: Id, live: Option<(OldId, String)>) {
+pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
         // (One wait for the model in all: what is left of it after the live recording's rest, for the whole.)
@@ -222,7 +222,7 @@ async fn by_command(id: Id, path: &std::path::Path) -> String {
 }
 
 /// Keeps where `user_id` stopped in the voice message `attachment_id` (0, or less: from the start, which forgets it).
-async fn keep_position(db: &Db, user_id: OldId, attachment_id: Id, position_ms: i64) -> ApiResult<()> {
+async fn keep_position(db: &Db, user_id: Id, attachment_id: Id, position_ms: i64) -> ApiResult<()> {
     let conn = db.conn().await;
     if position_ms <= 0 {
         conn.execute("DELETE FROM voice_positions WHERE user_id = ?1 AND attachment_id = ?2", (user_id, attachment_id)).await?;
@@ -255,7 +255,7 @@ pub async fn set_position(
 }
 
 /// Where `user_id` stopped in the voice messages of a conversation (its threads too), those not at their start.
-async fn positions_in(db: &Db, user_id: OldId, channel_id: Id) -> ApiResult<Vec<VoicePosition>> {
+async fn positions_in(db: &Db, user_id: Id, channel_id: Id) -> ApiResult<Vec<VoicePosition>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -290,7 +290,7 @@ mod tests {
 
     use super::*;
     use crate::db::RowIds;
-    use crate::ids::{c, f, m};
+    use crate::ids::{c, f, m, u};
 
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
@@ -346,20 +346,22 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0);
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'cy', 'Cy', 'member', 0, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (id, kind, name, created_by, created_at)
-                 VALUES ('{c1}', 'channel', 'general', 1, 0), ('{c2}', 'channel', 'design', 3, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c2}', 3, 0);
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'channel', 'design', '{u3}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c2}', '{u3}', 0);
                  INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
-                 VALUES ('{m1}', '{c1}', 1, NULL, '', 1), ('{m2}', '{c1}', 2, NULL, 'Here.', 1000),
-                        ('{m3}', '{c2}', 3, NULL, '', 500), ('{m4}', '{c1}', 2, '{m1}', '', 2000);
+                 VALUES ('{m1}', '{c1}', '{u1}', NULL, '', 1), ('{m2}', '{c1}', '{u2}', NULL, 'Here.', 1000),
+                        ('{m3}', '{c2}', '{u3}', NULL, '', 500), ('{m4}', '{c1}', '{u2}', '{m1}', '', 2000);
                  INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, created_at)
-                 VALUES ('{f1}', '{m1}', 1, 'voice.webm', 'audio/webm', 9, 'voice', 120000, 0),
-                        ('{f2}', '{m2}', 2, 'notes.pdf', 'application/pdf', 9, 'file', NULL, 1),
-                        ('{f3}', '{m3}', 3, 'voice.webm', 'audio/webm', 9, 'voice', 5000, 2),
-                        ('{f4}', '{m4}', 2, 'voice.webm', 'audio/webm', 9, 'voice', 8000, 3);",
+                 VALUES ('{f1}', '{m1}', '{u1}', 'voice.webm', 'audio/webm', 9, 'voice', 120000, 0),
+                        ('{f2}', '{m2}', '{u2}', 'notes.pdf', 'application/pdf', 9, 'file', NULL, 1),
+                        ('{f3}', '{m3}', '{u3}', 'voice.webm', 'audio/webm', 9, 'voice', 5000, 2),
+                        ('{f4}', '{m4}', '{u2}', 'voice.webm', 'audio/webm', 9, 'voice', 8000, 3);",
                 c1 = c(1),
                 c2 = c(2),
                 m1 = m(1),
@@ -370,6 +372,9 @@ mod tests {
                 f2 = f(2),
                 f3 = f(3),
                 f4 = f(4),
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
             ))
             .await
             .unwrap();
@@ -423,8 +428,9 @@ mod tests {
             .execute_batch(
                 &format!(
                     "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-                     VALUES ('{}', NULL, 2, 'voice.webm', 'audio/webm', 9, 'voice', 3000, 'helo there', 4);",
-                    f(5)
+                     VALUES ('{}', NULL, '{u2}', 'voice.webm', 'audio/webm', 9, 'voice', 3000, 'helo there', 4);",
+                    f(5),
+                    u2 = crate::ids::u(2),
                 ),
             )
             .await

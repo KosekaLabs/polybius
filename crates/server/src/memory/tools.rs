@@ -6,7 +6,7 @@
 //! remembered is proposed and `forget` is off.
 
 use polybius_protocol::{
-    Channel, ChannelKind, Id, OldId, User,
+    Channel, ChannelKind, Id, User,
     memory::{Audience, Memory, MemoryKind, MemoryStatus, clean_key, clean_text},
 };
 use serde_json::{Value, json};
@@ -105,7 +105,7 @@ pub fn listing() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "integer", "description": "The memory's id." },
+                    "id": { "type": "string", "description": "The memory's id." },
                     "reason": { "type": "string", "description": "Why, in a few words." },
                 },
                 "required": ["id", "reason"],
@@ -224,7 +224,7 @@ fn audience_for(
     };
     let Some(given) = given else {
         return Ok(match place {
-            Some(c) if c.kind == ChannelKind::Direct => (Audience::Member, Some(crate::ids::person(asker.id))),
+            Some(c) if c.kind == ChannelKind::Direct => (Audience::Member, Some(asker.id)),
             Some(c) => (Audience::Channel, Some(c.id)),
             None => (Audience::Agent, None),
         });
@@ -232,7 +232,7 @@ fn audience_for(
     match given.to_lowercase().as_str() {
         "workspace" | "everyone" => Ok((Audience::Workspace, None)),
         "agent" | "own" | "mine" | "yours" => Ok((Audience::Agent, None)),
-        "member" | "private" => Ok((Audience::Member, Some(crate::ids::person(asker.id)))),
+        "member" | "private" => Ok((Audience::Member, Some(asker.id))),
         "channel" => here(),
         name if name.starts_with('#') || name.starts_with('\u{FF03}') => {
             let name = name.trim_start_matches(['#', '\u{FF03}']);
@@ -248,9 +248,9 @@ fn audience_for(
         named if named.starts_with('@') || named.starts_with('\u{FF20}') => {
             let party = super::party_named(users, named).ok_or_else(|| format!("No one here is called {named}."))?;
             if party.id == asker.id {
-                Ok((Audience::Member, Some(crate::ids::person(asker.id))))
+                Ok((Audience::Member, Some(asker.id)))
             } else if importing && !party.is_agent {
-                Ok((Audience::Member, Some(crate::ids::person(party.id))))
+                Ok((Audience::Member, Some(party.id)))
             } else {
                 Err(format!(
                     "A private memory is only ever the person you work for ({}): for something about {}, give `about` \
@@ -453,7 +453,7 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
 }
 
 /// Sets what was given besides a replaced text: pinned, when it comes due, whom it is about.
-async fn retouch(state: &AppState, id: OldId, pin: Option<bool>, due: Option<i64>, subject: Option<OldId>) -> Result<(), String> {
+async fn retouch(state: &AppState, id: Id, pin: Option<bool>, due: Option<i64>, subject: Option<Id>) -> Result<(), String> {
     let conn = state.db.conn().await;
     if let Some(pin) = pin {
         conn.execute("UPDATE memories SET pinned = ?2 WHERE id = ?1", (id, i64::from(pin))).await.map_err(|e| e.to_string())?;
@@ -500,10 +500,10 @@ async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &
         .collect();
     let found: Vec<&Memory> = if search::words(query).is_empty() {
         let mut latest = candidates;
-        latest.sort_by_key(|m| (-m.updated_at, -m.id));
+        latest.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| crate::ids::fixed_order(&b.id, &a.id)));
         latest
     } else {
-        let documents: Vec<(OldId, String)> = candidates.iter().map(|m| (m.id, document(m, &users))).collect();
+        let documents: Vec<(Id, String)> = candidates.iter().map(|m| (m.id, document(m, &users))).collect();
         search::rank(query, &documents)
             .into_iter()
             .filter_map(|(id, _)| candidates.iter().find(|m| m.id == id).copied())
@@ -523,7 +523,7 @@ async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &
 /// `forget`: forgets a memory the agent may recall for whom it works, with why (one of the workspace's only for a
 /// head).
 async fn forget(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
-    let id = arguments["id"].as_i64().ok_or("`id` is a memory's id.")?;
+    let id = crate::agent_tools::named_in(arguments, "id", polybius_protocol::Kind::Memory)?.ok_or("`id` is a memory's id.")?;
     let reason = text_in(arguments, "reason")?.ok_or("Say why it is forgotten, in `reason`.")?;
     let asker = &caller.asker;
     let viewer = Viewer::of(&state.db, asker).await.map_err(failed)?;
@@ -568,8 +568,13 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c5}', 'direct', '', 2, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c5}', 2, 0), ('{c5}', 4, 0);", c5 = c(5)),
+                &format!(
+                    "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c5}', 'direct', '', '{bo}', 0);
+                     INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c5}', '{bo}', 0), ('{c5}', '{agent}', 0);",
+                    c5 = c(5),
+                    bo = users[1].id,
+                    agent = users[3].id,
+                ),
             )
             .await
             .unwrap();
@@ -621,7 +626,7 @@ mod tests {
             (again["id"].clone(), again["replaced"].clone(), again["revision"].clone()),
             (first["id"].clone(), json!(true), json!(2))
         );
-        let id = first["id"].as_i64().unwrap();
+        let id = first["id"].as_str().unwrap().parse::<Id>().unwrap();
         assert_eq!(crate::memory::history(&state.db, id).await.unwrap()[0].text, "Bo writes in French.");
         for _ in 0..2 {
             tool(&state, &bo_dm, "remember", json!({ "kind": "episode", "text": "Bo shipped the build." })).await.unwrap();
@@ -717,7 +722,7 @@ mod tests {
         .await
         .unwrap();
         assert!(active.get("proposed").is_none(), "a head's goes in at once");
-        let id = active["id"].as_i64().unwrap();
+        let id = active["id"].as_str().unwrap().parse::<Id>().unwrap();
         let refused = tool(&state, &bo, "forget", json!({ "id": id, "reason": "moved" })).await;
         assert!(refused.unwrap_err().contains("a head for the workspace's"));
         tool(&state, &ada, "forget", json!({ "id": id, "reason": "moved" })).await.unwrap();
@@ -759,7 +764,7 @@ mod tests {
         .unwrap();
         assert_eq!(again["proposed"], true);
         assert!(again.get("replaced").is_none());
-        let id = kept["id"].as_i64().unwrap();
+        let id = kept["id"].as_str().unwrap().parse::<Id>().unwrap();
         assert_eq!(crate::memory::by_id(&state.db, id).await.unwrap().unwrap().text, "Stand-up at nine.");
         // Nor has it forgotten.
         let refused = tool(&state, &bo, "forget", json!({ "id": id, "reason": "no" })).await;
@@ -781,7 +786,8 @@ mod tests {
                 .unwrap();
         assert_eq!((imported["proposed"].clone(), imported["audience"].clone()), (json!(true), json!("private to Cy")));
         assert!(call(&state, &ada, true, "forget", &json!({ "id": 1, "reason": "x" })).await.is_err());
-        let memory = crate::memory::by_id(&state.db, imported["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let id = imported["id"].as_str().unwrap().parse::<Id>().unwrap();
+        let memory = crate::memory::by_id(&state.db, id).await.unwrap().unwrap();
         assert!(memory.imported && memory.status == MemoryStatus::Proposed);
     }
 
@@ -798,7 +804,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let memory = crate::memory::by_id(&state.db, skill["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let id = skill["id"].as_str().unwrap().parse::<Id>().unwrap();
+        let memory = crate::memory::by_id(&state.db, id).await.unwrap().unwrap();
         assert_eq!(memory.summary.as_deref(), Some("Deploy the website"));
         let again = tool(
             &state,

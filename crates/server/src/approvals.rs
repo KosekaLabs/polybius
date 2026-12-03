@@ -38,7 +38,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Decide, Event, Id, Message, OldId, PermissionRequest, TerminalRead, User,
+    Channel, ChannelKind, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User,
     access::{self, Act},
 };
 use serde_json::Value;
@@ -751,7 +751,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.id(3)?, row.id_if_any(4)?, row.get::<OldId>(5)?)
+        (base, content, row.get::<String>(2)?, row.id(3)?, row.id_if_any(4)?, row.id(5)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -863,7 +863,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.id(3)?, row.get::<OldId>(4)?)
+        (base, content, row.get::<String>(2)?, row.id(3)?, row.id(4)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -1051,7 +1051,7 @@ pub(crate) static CARDS_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
 
     /// The newest message in the conversation `channel`.
     async fn newest_in(state: &AppState, channel: Id) -> Message {
@@ -1072,12 +1072,19 @@ mod tests {
                 .conn()
                 .await
                 .execute_batch(
-                    &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                     VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0),
-                            ('claude', 'Claude', 'agent', 1, 0);
+                    &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                     VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                            ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                      INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                     INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', 1, 0);
-                     INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c1}', 3, 0);", c1 = c(1)),
+                     INSERT INTO channels (id, kind, name, created_by, created_at)
+                     VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                     INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                                 ('{c1}', '{u3}', 0);",
+                        c1 = c(1),
+                        u1 = crate::ids::u(1),
+                        u2 = crate::ids::u(2),
+                        u3 = crate::ids::u(3),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -1099,11 +1106,17 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 2, 0), ('{c1}', 3, 0);", c1 = c(1)),
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u2}', 0), ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                ),
             )
             .await
             .unwrap();
@@ -1153,11 +1166,18 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c1}', 3, 0);", c1 = c(1)),
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                ),
             )
             .await
             .unwrap();
@@ -1206,7 +1226,8 @@ mod tests {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
-                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request)).unwrap()
+                let told = crate::told::logged(&state, u(3), None, None, 50).await;
+                told.into_iter().find(|n| n.words.contains(&request)).unwrap()
             }
         };
         let told = told_of(id).await;
@@ -1284,11 +1305,19 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0),
-                        ('cy', 'Cy', 'head', 0, 0);
-                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c1}', 3, 0);", c1 = c(1)),
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3),
+                        ('{u4}', 'cy', 'Cy', 'head', 0, 4);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                    u4 = crate::ids::u(4),
+                ),
             )
             .await
             .unwrap();
@@ -1342,14 +1371,22 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0),
-                        ('cy', 'Cy', 'member', 0, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3),
+                        ('{u4}', 'cy', 'Cy', 'member', 0, 4);
                  INSERT INTO channels (id, kind, name, created_by, created_at)
-                 VALUES ('{c1}', 'channel', 'general', 1, 0), ('{c2}', 'channel', 'engine', 2, 0);
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'channel', 'engine', '{u2}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at, role)
-                 VALUES ('{c1}', 1, 0, 'lead'), ('{c1}', 4, 0, 'member'), ('{c1}', 3, 0, 'member'),
-                        ('{c2}', 2, 0, 'lead'), ('{c2}', 4, 0, 'member'), ('{c2}', 3, 0, 'member');", c1 = c(1), c2 = c(2)),
+                 VALUES ('{c1}', '{u1}', 0, 'lead'), ('{c1}', '{u4}', 0, 'member'), ('{c1}', '{u3}', 0, 'member'),
+                        ('{c2}', '{u2}', 0, 'lead'), ('{c2}', '{u4}', 0, 'member'), ('{c2}', '{u3}', 0, 'member');",
+                    c1 = c(1),
+                    c2 = c(2),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                    u4 = crate::ids::u(4),
+                ),
             )
             .await
             .unwrap();
@@ -1444,8 +1481,9 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
-                     ('{ten}', '{c1}', 3, 'may I run this command?', 1), ('{eleven}', '{c1}', 3, 'may I read a terminal?', 2),
-                     ('{twelve}', '{c1}', 3, 'may I edit this file?', 3);
+                     ('{ten}', '{c1}', '{k}', 'may I run this command?', 1),
+                     ('{eleven}', '{c1}', '{k}', 'may I read a terminal?', 2),
+                     ('{twelve}', '{c1}', '{k}', 'may I edit this file?', 3);
                  INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at)
                  VALUES ('{ten}', '{ten}', 'permission', 'Bash', 'Run this command', 'ls', 'members', 'pending', 0),
                         ('{eleven}', '{eleven}', 'terminal', 'terminal', 'Read a terminal on the server', '{{}}', 'admin', 'pending', 0),
@@ -1455,7 +1493,10 @@ mod tests {
                      ('agent_harness_5', '{{\"model\":\"m\"}}');",
                 ten = m(10),
                 eleven = m(11),
-                twelve = m(12), c1 = c(1)))
+                twelve = m(12),
+                c1 = c(1),
+                k = claude.id,
+            ))
             .await
             .unwrap();
         // The migration that retired them, run on what was there before it.

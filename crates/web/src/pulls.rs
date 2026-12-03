@@ -3,7 +3,7 @@
 //! makes in the conversation, whose thread is its discussion.
 
 use polybius_protocol::{
-    Compare, EditPull, Id, OldId, LineComment, MergeMethod, MergePull, Mergeable, NewPull, NewReview, PullRequest, PullState,
+    Compare, EditPull, Id, LineComment, MergeMethod, MergePull, Mergeable, NewPull, NewReview, PullRequest, PullState,
     PullView, RepositoryView, Side, Verdict,
 };
 use sycamore::prelude::*;
@@ -53,7 +53,7 @@ fn reviews_summary(pull: &PullRequest) -> String {
     }
 }
 
-fn name_of(store: Store, user: OldId) -> String {
+fn name_of(store: Store, user: Id) -> String {
     store.user(user).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name)
 }
 
@@ -358,7 +358,7 @@ fn mergeable_line(mergeable: &Mergeable, pull: Option<&PullRequest>) -> View {
 
 /// One pull request: its title and state, what it is for, its reviews, merging it, and what it brings (its commits and
 /// its changes).
-pub fn pull(store: Store, channel: Id, id: OldId) -> View {
+pub fn pull(store: Store, channel: Id, id: Id) -> View {
     let view_data = create_signal(Load::<PullView>::Loading);
     let asked = create_signal(0u32);
     create_effect(move || {
@@ -604,7 +604,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
         let html = markdown::render(&pull.body, &usernames, None);
         view! { div(class="message-body readme break-words text-[15px] leading-relaxed", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
     };
-    let may_rewrite = pull.author_id == me || moderates;
+    let may_rewrite = Some(pull.author_id) == me || moderates;
     let open = pull.state == PullState::Open;
 
     let reviews = pull
@@ -630,7 +630,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
         view! { div(class="flex flex-wrap gap-1") { (reviews) } }
     };
 
-    let review_buttons = if open && pull.author_id != me {
+    let review_buttons = if open && Some(pull.author_id) != me {
         let (approve, changes) = (format!("/api/pulls/{id}/reviews"), format!("/api/pulls/{id}/reviews"));
         view! {
             button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=move |_| act(approve.clone(), Action::Review(Verdict::Approved))) {

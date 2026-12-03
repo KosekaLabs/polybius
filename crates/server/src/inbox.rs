@@ -199,7 +199,7 @@ fn safe_name(attachment: &Attachment) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{c, f, m};
+    use crate::ids::{c, f, m, u};
 
 
 
@@ -238,7 +238,7 @@ mod tests {
         let message = |n: i64, attachments: Vec<Attachment>| Message {
             id: m(n),
             channel_id: c(1),
-            author_id: 1,
+            author_id: u(1),
             thread_root: None,
             body: String::new(),
             created_at: 0,
@@ -287,7 +287,7 @@ mod tests {
         let message = Message {
             id: m(3),
             channel_id: c(4),
-            author_id: 1,
+            author_id: u(1),
             thread_root: Some(m(9)),
             body: String::new(),
             created_at: 0,

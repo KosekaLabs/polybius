@@ -36,7 +36,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use polybius_protocol::{Id, OldId, User};
+use polybius_protocol::{Id, User};
 
 use super::{
     Copy,
@@ -62,20 +62,20 @@ const MAX_LIST: usize = 16 << 20;
 pub(super) struct Signer {
     agent: Signs,
     /// The agent's account.
-    agent_id: OldId,
+    agent_id: Id,
     /// The people whose names the agent's commits may carry (see `Copy::in_their_name`): those the work was for.
-    people: Vec<OldId>,
+    people: Vec<Id>,
     /// The workspace's parties, as the commits name them.
     named: Named,
     /// The parties credited so far, by id (none: they come in as they were).
-    credited: Mutex<HashMap<OldId, Option<Credited>>>,
+    credited: Mutex<HashMap<Id, Option<Credited>>>,
 }
 
 /// Someone who signs: the party, whose commits they are (by name and address), who commits them (as they are now),
 /// with which key.
 #[derive(Clone)]
 struct Signs {
-    party: OldId,
+    party: Id,
     who: Person,
     identity: Identity,
     key: std::path::PathBuf,
@@ -85,7 +85,7 @@ struct Signs {
 /// and signed by `signs` (none: its committer as it was, unsigned).
 #[derive(Clone)]
 struct Credited {
-    party: OldId,
+    party: Id,
     author: Identity,
     signs: Option<Signs>,
 }
@@ -175,7 +175,7 @@ async fn whose(state: &AppState, named: &Named, party: &User) -> Person {
 /// made first if it has none (each person's, as their commits come). None if the agent's key cannot be made (the
 /// server lacks `ssh-keygen`, say): nothing is signed then, and the commits come in as they were made, as before
 /// signing was.
-pub(super) async fn signer(state: &AppState, me: &User, people: Vec<OldId>) -> Option<Signer> {
+pub(super) async fn signer(state: &AppState, me: &User, people: Vec<Id>) -> Option<Signer> {
     let named = Named::load(state).await.unwrap_or_else(|problem| {
         tracing::error!("The agent's commits come in signed as its own only: the parties could not be read ({problem})");
         Named::default()

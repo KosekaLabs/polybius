@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, OldId, Timestamp};
+use crate::{Id, Timestamp};
 
 /// The branches published unless a head chooses others: `dev` and the version branches (`v1`, `v2`…).
 pub const DEFAULT_BRANCHES: [&str; 2] = ["dev", "v[0-9]*"];
@@ -62,8 +62,8 @@ pub struct AddressRewrite {
     /// names them through their renames (shown by their username now), never whoever takes the one they gave up. None
     /// for any other target, and for a username no one had then: it names whoever has that username now, and the
     /// server names them by their id at its next start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub party: Option<OldId>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::id::user_if_kept")]
+    pub party: Option<Id>,
 }
 
 /// A text replaced in what is published: wherever `from` is in a file's text or a commit's message, it becomes `to`.
@@ -402,6 +402,7 @@ pub enum MirrorBaseCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::u;
 
     #[test]
     fn a_rewrite_kept_before_rewrites_named_their_party_is_read() {
@@ -409,7 +410,7 @@ mod tests {
         assert_eq!(kept, AddressRewrite { from: "*@old.example".into(), to: "github:ada".into(), party: None });
         // Written again, it is as it was.
         assert_eq!(serde_json::to_string(&kept).unwrap(), r#"{"from":"*@old.example","to":"github:ada"}"#);
-        let named = AddressRewrite { party: Some(7), ..kept };
+        let named = AddressRewrite { party: Some(u(7)), ..kept };
         assert_eq!(serde_json::from_str::<AddressRewrite>(&serde_json::to_string(&named).unwrap()).unwrap(), named);
     }
 

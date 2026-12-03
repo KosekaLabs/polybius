@@ -15,7 +15,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentLimits, OldId, UsageLimit, access::Act};
+use polybius_protocol::{AgentLimits, Id, UsageLimit, access::Act};
 use serde_json::Value;
 
 use crate::{
@@ -30,14 +30,14 @@ use crate::{
 const KEPT: Duration = Duration::from_secs(5 * 60);
 
 /// The answers kept, by agent: when each was asked, and what it said.
-static KEPT_ANSWERS: LazyLock<tokio::sync::Mutex<HashMap<OldId, (Instant, AgentLimits)>>> =
+static KEPT_ANSWERS: LazyLock<tokio::sync::Mutex<HashMap<Id, (Instant, AgentLimits)>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
 /// `GET /api/agents/{id}/limits`: the usage limits of the agent's Claude account (a head).
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentLimits>> {
     crate::access::require_role(&me, Act::ManageAgent)?;
     let agent = agent_by_id(&state, id).await?;

@@ -8,7 +8,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, Id, ImportRepository, OldId, Push, RefUpdate, RepositoryView,
+    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, Id, ImportRepository, Push, RefUpdate, RepositoryView,
     Tree, TreeEntry, TreeEntryKind,
 };
 use sycamore::prelude::*;
@@ -692,7 +692,7 @@ fn breadcrumb(store: Store, name: &str, path: &str) -> View {
 }
 
 /// The name a party goes by now, else the name git recorded.
-fn party_name(store: Store, party: Option<OldId>, recorded: &str) -> String {
+fn party_name(store: Store, party: Option<Id>, recorded: &str) -> String {
     party.and_then(|id| store.user(id)).map_or_else(|| recorded.to_owned(), |u| u.display_name)
 }
 
@@ -701,9 +701,9 @@ fn party_name(store: Store, party: Option<OldId>, recorded: &str) -> String {
 pub(crate) fn made_by(
     store: Store,
     author: &str,
-    author_id: Option<OldId>,
+    author_id: Option<Id>,
     committer: Option<&str>,
-    committer_id: Option<OldId>,
+    committer_id: Option<Id>,
 ) -> String {
     let author = party_name(store, author_id, author);
     match committer {
@@ -1362,7 +1362,7 @@ const CARD_COMMITS: usize = 5;
 /// The card a push makes in its channel's conversation: per branch or tag, what happened and the commits it brought,
 /// each opening in the repository. Posted as from its commits' author (`poster`), it says quietly who committed them
 /// when another (the agent, for whoever asked).
-pub fn push_card(store: Store, push: &Push, poster: OldId) -> View {
+pub fn push_card(store: Store, push: &Push, poster: Id) -> View {
     let updates = push
         .refs
         .iter()

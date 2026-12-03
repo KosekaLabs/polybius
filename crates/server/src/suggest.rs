@@ -39,7 +39,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    EditSuggestions, Event, Id, Message, OldId, SuggestFor, Suggestion, Suggestions, Timestamp, words::words,
+    EditSuggestions, Event, Id, Message, SuggestFor, Suggestion, Suggestions, Timestamp, words::words,
 };
 use unicode_normalization::{IsNormalized, UnicodeNormalization, char::is_combining_mark, is_nfc_quick};
 
@@ -52,7 +52,7 @@ use crate::{
 };
 
 /// The setting that says someone turned them off for themselves.
-fn off_key(user: OldId) -> String {
+fn off_key(user: Id) -> String {
     format!("suggestions_off:{user}")
 }
 
@@ -75,7 +75,7 @@ const IN_USE: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 
 /// Whether the person `user` turned them off for themselves.
-async fn off_for(db: &Db, user: OldId) -> bool {
+async fn off_for(db: &Db, user: Id) -> bool {
     setting(db, &off_key(user)).await.ok().flatten().as_deref() == Some("1")
 }
 
@@ -147,7 +147,7 @@ pub async fn suggest(
 
 /// Makes sure the person's counts are held, learning them if they are not (unless another request is learning them
 /// meanwhile, or they found no room a moment ago: nothing is suggested until they are held).
-async fn ready(state: &AppState, user: OldId) -> ApiResult<()> {
+async fn ready(state: &AppState, user: Id) -> ApiResult<()> {
     let Some(limits) = state.live.words(|w| w.begin(user)) else { return Ok(()) };
     let state = state.clone();
     // (In a task of its own: a request given up meanwhile leaves no one learning them for ever.)
@@ -167,12 +167,12 @@ async fn ready(state: &AppState, user: OldId) -> ApiResult<()> {
 /// ended it (an error, a panic), so that another request learns them again.
 struct Learning {
     live: Live,
-    user: OldId,
+    user: Id,
     held: bool,
 }
 
 impl Learning {
-    fn hold(mut self, counts: Counts, handles: HashMap<OldId, String>) {
+    fn hold(mut self, counts: Counts, handles: HashMap<Id, String>) {
         self.held = true;
         self.live.words(|w| w.hold(self.user, counts, &handles));
     }
@@ -244,7 +244,7 @@ impl Default for Limits {
 /// The person's own messages, newest first, up to `limits.tokens` words, as `Live` would tell them (mentions shown,
 /// with the handles they were shown with, which are given too). Answers whether they are the newest only (the person
 /// wrote more).
-async fn learn(db: &Db, user: OldId, limits: Limits) -> ApiResult<(Vec<Written>, bool, HashMap<OldId, String>)> {
+async fn learn(db: &Db, user: Id, limits: Limits) -> ApiResult<(Vec<Written>, bool, HashMap<Id, String>)> {
     let handles = crate::mentions::handles(db).await;
     let batch_size = i64::try_from(limits.batch).unwrap_or(i64::MAX);
     let mut written = Vec::new();
@@ -526,7 +526,7 @@ enum Change {
     /// A conversation deleted.
     ForgetPlace(Id),
     /// A party's handle now (lowercase).
-    Renamed { user: OldId, handle: Box<str> },
+    Renamed { user: Id, handle: Box<str> },
 }
 
 /// One person's counts.
@@ -1117,10 +1117,10 @@ struct Held {
 /// found no room lately (and when), each party's handle as last known (lowercase), and how much is learned.
 #[derive(Default)]
 struct Space {
-    held: HashMap<OldId, Held>,
-    learning: HashMap<OldId, Vec<Change>>,
-    refused: HashMap<OldId, Instant>,
-    handles: HashMap<OldId, Box<str>>,
+    held: HashMap<Id, Held>,
+    learning: HashMap<Id, Vec<Change>>,
+    refused: HashMap<Id, Instant>,
+    handles: HashMap<Id, Box<str>>,
     limits: Limits,
 }
 
@@ -1192,7 +1192,7 @@ impl Words<'_> {
     /// Whether `user`'s counts are to be learned by the request asking: not if they are held, being learned, or found
     /// no room a moment ago (nothing is suggested then). If they are, they count as being learned from now on, and
     /// the limits to learn them with are given.
-    fn begin(&mut self, user: OldId) -> Option<Limits> {
+    fn begin(&mut self, user: Id) -> Option<Limits> {
         let space = self.here();
         if space.held.contains_key(&user) || space.learning.contains_key(&user) {
             return None;
@@ -1207,7 +1207,7 @@ impl Words<'_> {
 
     /// Holds `user`'s counts, just learned with the parties' `handles` of then, once the changes heard meanwhile are
     /// taken in; if there is no room for them, they are not held (tried again after `RETRY`).
-    fn hold(&mut self, user: OldId, mut counts: Counts, handles: &HashMap<OldId, String>) {
+    fn hold(&mut self, user: Id, mut counts: Counts, handles: &HashMap<Id, String>) {
         let space = self.here();
         // (Let go meanwhile, as the person turned them off: not held.)
         let Some(changes) = space.learning.remove(&user) else { return };
@@ -1234,12 +1234,12 @@ impl Words<'_> {
     }
 
     /// Learning `user`'s counts ended before they were held: another request will try again.
-    fn given_up(&mut self, user: OldId) {
+    fn given_up(&mut self, user: Id) {
         self.here().learning.remove(&user);
     }
 
     /// Lets go of `user`'s counts, and of those being learned.
-    pub fn let_go(&mut self, user: OldId) {
+    pub fn let_go(&mut self, user: Id) {
         let space = self.here();
         space.held.remove(&user);
         space.learning.remove(&user);
@@ -1318,7 +1318,7 @@ impl Words<'_> {
     }
 
     /// What is suggested to `user` for `asked`, in the conversation `channel_id` (empty: nothing).
-    fn suggest(&mut self, user: OldId, channel_id: Id, asked: &Asked<'_>) -> String {
+    fn suggest(&mut self, user: Id, channel_id: Id, asked: &Asked<'_>) -> String {
         let Some(held) = self.here().held.get_mut(&user) else { return String::new() };
         held.used = Instant::now();
         answer(&held.counts, channel_id, asked)

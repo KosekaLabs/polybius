@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 
-use polybius_protocol::{BrowserAction, BrowserActionKind, BrowserTab, BrowserWatch, OldId};
+use polybius_protocol::{BrowserAction, BrowserActionKind, BrowserTab, BrowserWatch, Id};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -79,12 +79,12 @@ fn action_icon(kind: BrowserActionKind) -> &'static str {
 }
 
 /// An agent's tabs one may watch, in its profile: none shown when there are none.
-pub fn tabs_section(store: Store, agent: OldId) -> View {
+pub fn tabs_section(store: Store, agent: Id) -> View {
     let tabs = create_signal(Vec::<BrowserTab>::new());
     let asked = create_signal(0_u32);
     let changed = create_selector(move || {
         let (who, count) = store.browser_tabs_version.get();
-        if who == agent { count } else { 0 }
+        if who == Some(agent) { count } else { 0 }
     });
     create_effect(move || {
         changed.track();

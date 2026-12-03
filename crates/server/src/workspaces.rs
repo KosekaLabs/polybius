@@ -19,26 +19,28 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Event, OldId};
+use polybius_protocol::{Event, Id};
 use tower::ServiceExt;
 
 use crate::{
     AppState,
     accounts::{self, WorkspaceRow},
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
 };
 
 /// Which workspace a state is: its number and its slug (which follows its name: see `follow_name`).
 #[derive(Clone, Debug)]
 pub struct Here {
-    pub id: OldId,
+    pub id: Id,
+    /// When it was made (Unix milliseconds): workspaces are listed in that order.
+    pub created_at: i64,
     slug: Arc<std::sync::RwLock<String>>,
 }
 
 impl Here {
     pub fn of(row: &WorkspaceRow) -> Self {
-        Here { id: row.id, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())) }
+        Here { id: row.id, created_at: row.created_at, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())) }
     }
 
     /// Its slug, as its addresses have it now (`/api/w/<slug>/`, `?w=<slug>`).
@@ -147,7 +149,10 @@ impl Installation {
         let mut served = self.served.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         served.retain(|s| s.state.workspace.id != state.workspace.id);
         served.push(Served { state, router });
-        served.sort_by_key(|s| s.state.workspace.id);
+        served.sort_by(|a, b| {
+            let (a, b) = (&a.state.workspace, &b.state.workspace);
+            a.created_at.cmp(&b.created_at).then_with(|| crate::ids::fixed_order(&a.id, &b.id))
+        });
     }
 
     fn served(&self) -> Vec<Served> {
@@ -173,7 +178,7 @@ impl Installation {
     }
 
     /// A workspace served, by its number.
-    pub fn by_id(&self, id: OldId) -> Option<AppState> {
+    pub fn by_id(&self, id: Id) -> Option<AppState> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| Self::handed(s.state))
     }
 
@@ -186,13 +191,13 @@ impl Installation {
         self.served().into_iter().find(|s| s.state.workspace.slug() == slug).map(|s| s.router)
     }
 
-    fn router_by_id(&self, id: OldId) -> Option<Router> {
+    fn router_by_id(&self, id: Id) -> Option<Router> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.router)
     }
 
     /// Writes a party's account into the copy of every workspace served that they are in, and tells each that they
     /// changed.
-    pub async fn mirror(&self, user: OldId) -> ApiResult<()> {
+    pub async fn mirror(&self, user: Id) -> ApiResult<()> {
         let memberships = accounts::memberships(&self.accounts, user).await?;
         for state in self.all() {
             if !memberships.iter().any(|(w, _)| w.id == state.workspace.id) {
@@ -216,7 +221,7 @@ impl Installation {
 
     /// Sends an event of the installation's (an update's progress, a change to the server's powers) to every
     /// workspace's connections, to `to` alone if given.
-    pub fn send_everywhere(&self, to: Option<Vec<OldId>>, event: Event) {
+    pub fn send_everywhere(&self, to: Option<Vec<Id>>, event: Event) {
         for state in self.all() {
             state.live.send(to.clone(), event.clone());
         }
@@ -399,18 +404,18 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
             break folder;
         }
     };
-    // Its row: its number, then its ids' range from it.
     let row = {
-        let conn = install.accounts.conn().await;
-        conn.execute(
-            "INSERT INTO workspaces (slug, name, folder, id_base, created_by, created_at) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-            (slug.as_str(), name, folder.as_str(), by.map(|u| u.id), crate::db::now()),
-        )
-        .await?;
-        let id = conn.last_insert_rowid();
-        let id_base = (id - 1).saturating_mul(accounts::ID_SPAN);
-        conn.execute("UPDATE workspaces SET id_base = ?1 WHERE id = ?2", (id_base, id)).await?;
-        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder, id_base, archived_at: None }
+        let (id, created_at) = (crate::ids::new(), crate::db::now());
+        install
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO workspaces (id, slug, name, folder, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (id, slug.as_str(), name, folder.as_str(), by.map(|u| u.id), created_at),
+            )
+            .await?;
+        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder, created_at, archived_at: None }
     };
     if let Some(by) = by {
         accounts::join(&install.accounts, row.id, by.id, polybius_protocol::Role::Head).await?;
@@ -486,7 +491,7 @@ pub fn slug_of(name: &str) -> String {
 
 /// A workspace's slug, from its name: the one it makes, else with a number after it, when another workspace (but
 /// `except`, the one renamed) goes by it.
-fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<OldId>) -> ApiResult<String> {
+fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>) -> ApiResult<String> {
     let slug = slug_of(name);
     let taken = |candidate: &str| rows.iter().any(|w| Some(w.id) != except && w.slug == candidate);
     for n in 1..1000 {
@@ -542,7 +547,7 @@ pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<Strin
 /// Puts a person with an account in the workspace `state` with `role` (a member, unless they make it): the workspace's
 /// copy takes them in, everyone there is told, its agent opens its conversation with them, and they are told their
 /// workspaces.
-pub async fn join(state: &AppState, user: OldId, role: polybius_protocol::Role) -> ApiResult<polybius_protocol::User> {
+pub async fn join(state: &AppState, user: Id, role: polybius_protocol::Role) -> ApiResult<polybius_protocol::User> {
     accounts::join(&state.accounts, state.workspace.id, user, role).await?;
     accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user)).await?;
     let joined = crate::auth::user_by_id(&state.db, user).await?.ok_or(ApiError::Internal)?;
@@ -554,7 +559,7 @@ pub async fn join(state: &AppState, user: OldId, role: polybius_protocol::Role) 
 
 /// The workspaces `user` is in, as their switcher shows them: each one's name and icon, their role there, and whether
 /// anything there is unread for them.
-pub async fn entries_for(install: &Installation, user: OldId) -> ApiResult<Vec<polybius_protocol::WorkspaceEntry>> {
+pub async fn entries_for(install: &Installation, user: Id) -> ApiResult<Vec<polybius_protocol::WorkspaceEntry>> {
     let mut entries = Vec::new();
     for (row, role) in accounts::memberships(&install.accounts, user).await? {
         let Some(state) = install.by_id(row.id) else { continue };
@@ -573,7 +578,7 @@ pub async fn entries_for(install: &Installation, user: OldId) -> ApiResult<Vec<p
 }
 
 /// Tells `user`, wherever they are connected, their workspaces now.
-pub async fn tell_workspaces(install: &Installation, user: OldId) {
+pub async fn tell_workspaces(install: &Installation, user: Id) {
     match entries_for(install, user).await {
         Ok(entries) => install.send_everywhere(Some(vec![user]), Event::WorkspacesChanged(entries)),
         Err(e) => tracing::warn!("Could not tell party {user} their workspaces: {e:?}"),
@@ -614,7 +619,7 @@ pub async fn invite_info(
         let conn = state.accounts.conn().await;
         let mut rows = conn.query("SELECT workspace_id FROM invites WHERE token_hash = ?1", [hash.as_str()]).await?;
         match rows.next().await? {
-            Some(row) => Some(row.get::<OldId>(0)?),
+            Some(row) => Some(row.id(0)?),
             None => None,
         }
     };
@@ -777,12 +782,17 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
-                 VALUES ('{c1}', 'channel', 'general', 'General', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES ('{c1}', 1, 0, 'lead'), ('{c1}', 2, 0, 'member');", c1 = c(1)),
+                 VALUES ('{c1}', 'channel', 'general', 'General', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES ('{c1}', '{u1}', 0, 'lead'),
+                                                                                   ('{c1}', '{u2}', 0, 'member');",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                ),
             )
             .await
             .unwrap();
@@ -870,12 +880,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_second_workspace_has_its_own_people_ids_and_folders() {
         let two = two("own").await;
-        // Its row, its range of ids, its folder beside the first's.
+        // Its row, after the first's, its identifier drawn, its folder beside the first's.
         let rows = accounts::workspaces(&two.install.accounts).await.unwrap();
-        assert_eq!(
-            rows.iter().map(|r| (r.slug.as_str(), r.id_base)).collect::<Vec<_>>(),
-            [("first", 0), ("second", accounts::ID_SPAN)]
-        );
+        assert_eq!(rows.iter().map(|r| r.slug.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(rows[0].id == crate::ids::w(1) && rows[1].id != rows[0].id);
         assert!(crate::chat::channel_by_id(&two.first.db, two.lab).await.unwrap().is_none(), "the second's channels are its own");
         // (Its folder named by an identifier, drawn as it was made.)
         let folder = two.second.layout.workspace().to_owned();
@@ -984,9 +992,9 @@ pub(crate) mod tests {
         {
             let conn = two.first.db.conn().await;
             conn.execute(
-                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
-                 VALUES (?1, 'fact', 'lab', 'The lab: ?w=second&c=lab', 'agent', 'active', 5, 5)",
-                [two.ada.id],
+                "INSERT INTO memories (id, agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?2, ?1, 'fact', 'lab', 'The lab: ?w=second&c=lab', 'agent', 'active', 5, 5)",
+                [two.ada.id, crate::ids::new()],
             )
             .await
             .unwrap();

@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id, Message, OldId, User};
+use polybius_protocol::{Channel, ChannelKind, Id, Message, User};
 
 use crate::{AppState, jobs::Place};
 
@@ -203,7 +203,7 @@ async fn to_tell(
     editor: &User,
     id: Id,
     burst: &Burst,
-    work: &[(Place, OldId)],
+    work: &[(Place, Id)],
 ) -> Option<(Channel, Message, Place)> {
     let message = crate::chat::message_by_id(&state.db, id).await.ok().flatten()?;
     let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.ok().flatten()?;
@@ -223,9 +223,9 @@ async fn to_tell(
 
 /// The places of the agent's work under way (`agent`: its id), each with whom it is for: its pieces of work, and its
 /// live sessions.
-fn work_of(agent: OldId) -> Vec<(Place, OldId)> {
+fn work_of(agent: Id) -> Vec<(Place, Id)> {
     let jobs = crate::jobs::snapshot().into_iter().filter(|job| job.user_id == agent);
-    let mut work: Vec<(Place, OldId)> = jobs.map(|job| ((job.channel_id, job.thread_root), job.asker_id)).collect();
+    let mut work: Vec<(Place, Id)> = jobs.map(|job| ((job.channel_id, job.thread_root), job.asker_id)).collect();
     work.extend(crate::resident::focus(agent).map(|focus| (focus.place, focus.asker)));
     work
 }
@@ -239,10 +239,10 @@ fn addressed(
     channel: &Channel,
     message: &Message,
     before: &str,
-    agent: OldId,
+    agent: Id,
     username: &str,
-    editor: OldId,
-    work: &[(Place, OldId)],
+    editor: Id,
+    work: &[(Place, Id)],
 ) -> Option<Place> {
     if !channel.members.contains(&agent) {
         return None;
@@ -258,7 +258,7 @@ fn addressed(
 
 /// Whether the agent (`agent`) had read `message` before its edits (the last made at `last_at`), and not since: its
 /// read mark in a place showing it is at or past it, and it last read there before the edit.
-async fn read_before(state: &AppState, agent: OldId, message: &Message, last_at: i64) -> crate::error::ApiResult<bool> {
+async fn read_before(state: &AppState, agent: Id, message: &Message, last_at: i64) -> crate::error::ApiResult<bool> {
     let mut read = false;
     for (channel_id, thread_root) in message.places() {
         if let Some((mark, read_at)) = crate::reads::last_read(&state.db, agent, channel_id, thread_root).await?
@@ -416,7 +416,7 @@ mod tests {
             crate::reads::mark(&state, agent.id, channel, thread_root, up_to.at()).await;
         };
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(5));
-        let told = async |who: &User, message: &Message, before: &str, work: &[(Place, OldId)]| {
+        let told = async |who: &User, message: &Message, before: &str, work: &[(Place, Id)]| {
             let message = crate::chat::message_by_id(&state.db, message.id).await.unwrap().unwrap();
             let burst = burst(before, message.edited_at.unwrap());
             to_tell(&state, agent, "claude", who, message.id, &burst, work).await.map(|(_, _, place)| place)

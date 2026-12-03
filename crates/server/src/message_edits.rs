@@ -22,7 +22,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Id, Kind, Message, MessageHistory, MessageVersion, Named, OldId};
+use polybius_protocol::{Id, Kind, Message, MessageHistory, MessageVersion, Named};
 
 use crate::{
     AppState,
@@ -92,7 +92,7 @@ impl History {
     }
 
     /// Every version as it reads, with each mention as its party's handle now (`handles`, see `mentions::handles`).
-    pub fn shown(&self, handles: &HashMap<OldId, String>) -> Result<Vec<Version>, String> {
+    pub fn shown(&self, handles: &HashMap<Id, String>) -> Result<Vec<Version>, String> {
         let mut versions = self.versions()?;
         for version in &mut versions {
             version.text = crate::mentions::shown(&version.text, handles);
@@ -415,7 +415,7 @@ fn kept_at(text: &str, holders: &Holders, at: i64, or: Option<i64>) -> String {
 /// mentions have alike.
 fn without_mentions(text: &str) -> String {
     let named = polybius_protocol::handles::decode(text, |_| Some("x".to_owned()));
-    polybius_protocol::handles::encode(&named, |_| Some(0))
+    polybius_protocol::handles::encode(&named, |_| Some(polybius_protocol::Id::constant("anyone000000")))
 }
 
 /// The rows of the message `id`'s history (`kept`, its texts with handles) with its texts as kept (`stored`, the message
@@ -912,7 +912,7 @@ mod tests {
     /// the version before): its id.
     async fn kept_before(
         state: &AppState,
-        author: OldId,
+        author: Id,
         body: &str,
         posted: i64,
         texts: &[(i64, &str)],

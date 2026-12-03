@@ -52,7 +52,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, Id, Kind, Message, Named, NewMessage, OldId, PlaceActivity, User, access};
+use polybius_protocol::{
+    Activity, AttachmentKind, Channel, ChannelKind, Id, Kind, Message, Named, NewMessage, PlaceActivity, User, access,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -157,7 +159,7 @@ pub struct Tools {
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
     state: AppState,
-    agent: OldId,
+    agent: Id,
     calls: Arc<Calls>,
     /// Whom its calls are for: the caller's asker, as it is now.
     asker: Following,
@@ -309,7 +311,7 @@ impl Calls {
 
     /// A turn of `agent`'s ended: it no longer types where it left a draft, not even for the few seconds after its last
     /// change (the draft stays, to finish or send later).
-    pub fn rest(&self, state: &AppState, agent: OldId) {
+    pub fn rest(&self, state: &AppState, agent: Id) {
         let places: Vec<Place> = held(&self.typing).drain().collect();
         for (channel_id, thread_root) in places {
             let activity = PlaceActivity { channel_id, thread_root, user_id: agent, activity: Activity::Typing };
@@ -561,7 +563,7 @@ pub fn told(answers_here: bool) -> String {
 /// How the tools name a conversation (`to`, `from`): `@username` for the agent's direct conversation with a party,
 /// `#name` for a channel (`#ID` when another channel has its name). None if they cannot (a conversation with no one
 /// else).
-pub async fn place_name(state: &AppState, channel: &Channel, agent: OldId) -> Option<String> {
+pub async fn place_name(state: &AppState, channel: &Channel, agent: Id) -> Option<String> {
     Some(match channel.kind {
         ChannelKind::Direct => {
             let users = crate::auth::all_users(&state.db).await.ok()?;
@@ -578,7 +580,7 @@ pub async fn place_name(state: &AppState, channel: &Channel, agent: OldId) -> Op
 
 /// How the tools name the place a piece of work was asked in (a conversation, and the thread in it), for the agent to
 /// answer there: none if they cannot (a conversation with no one else).
-pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: OldId) -> Option<String> {
+pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Id) -> Option<String> {
     let to = place_name(state, channel, agent).await?;
     Some(match thread_root {
         Some(root) => format!("`to` {to} with `thread` \"{root}\""),
@@ -800,7 +802,7 @@ async fn for_request(
         }
         return as_asker_of(state, caller, Some((asker, place, Some(id)))).await;
     }
-    let mut whose: Vec<(Place, OldId)> = counted.iter().map(|o| (o.place, o.asker)).collect();
+    let mut whose: Vec<(Place, Id)> = counted.iter().map(|o| (o.place, o.asker)).collect();
     let mut once = HashSet::new();
     whose.retain(|one| once.insert(*one));
     // (One person's requests in one place: whichever is named, the call is for them, there.)
@@ -823,7 +825,8 @@ async fn for_request(
     }
     if for_someone(tool) || in_name {
         let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-        let named = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+        let named =
+            |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
         let listed: Vec<String> = counted
             .iter()
             .filter_map(|o| {
@@ -850,7 +853,7 @@ pub(crate) fn named_place(channel: &Channel) -> String {
 /// Refuses what would act on the channel `channel_id` (or wake the agent's session there) when the agent no longer
 /// works there: it is not a member of it (taken out, or never in it), or it is archived (see `work::works_in`). Its
 /// tools do what a person in a channel can do, but only in its own channels.
-pub(crate) async fn working_in(state: &AppState, agent: OldId, channel_id: Id) -> Result<(), String> {
+pub(crate) async fn working_in(state: &AppState, agent: Id, channel_id: Id) -> Result<(), String> {
     match crate::work::membership(state, agent, channel_id).await {
         crate::work::Membership::Member => return Ok(()),
         crate::work::Membership::Unknown => return Err(crate::work::not_known_in(channel_id)),
@@ -863,7 +866,7 @@ pub(crate) async fn working_in(state: &AppState, agent: OldId, channel_id: Id) -
 }
 
 /// `caller`, for `whose` (an asker, in a place, and their request, if known) if any, else as it is.
-async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(OldId, Place, Option<Id>)>) -> Result<Caller, String> {
+async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(Id, Place, Option<Id>)>) -> Result<Caller, String> {
     let Some((asker, place, request)) = whose else { return Ok(caller.clone()) };
     let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
     Ok(Caller { asker, place: Some(place), request, ..caller.clone() })
@@ -1740,7 +1743,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
 }
 
 /// How `read` names a conversation the agent is in: `#channel`, or `@party` for its direct conversation with them.
-fn place_named(channel: &Channel, agent: OldId, users: &[User]) -> String {
+fn place_named(channel: &Channel, agent: Id, users: &[User]) -> String {
     if channel.kind == ChannelKind::Channel {
         return format!("#{}", channel.name);
     }
@@ -2318,7 +2321,7 @@ fn workspace_listing() -> Value {
                     "see": { "type": "string", "description": format!("A conversation: {place}.") },
                     "change": { "type": "string", "description": "A channel, as #name: whether they may have its \
                         repository changed." },
-                    "memory": { "type": "integer", "description": "One of your memories, by its id: whether they may know it." },
+                    "memory": { "type": "string", "description": "One of your memories, by its id: whether they may know it." },
                 },
                 "required": ["party"],
             },
@@ -2362,13 +2365,13 @@ fn workspace_listing() -> Value {
             "name": "notices",
             "description": "What Polybius told you on its own lately, oldest first: the notices of people's messages, \
                 your scheduled wake-ups, what it told you for you alone (someone back online, a download), the notes of a \
-                restart or of your session's limit, and the reminders that came with them. Each with its number, time, \
+                restart or of your session's limit, and the reminders that came with them. Each with its id, time, \
                 place, kind and words. Only those of work asked by the person you work for (all, for a head).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "since": { "type": ["integer", "string"], "description": "Only those after this notice's number, \
-                        or from this time (UTC, as `2026-11-16 22:50`)." },
+                    "since": { "type": "string", "description": "Only those after this notice (its id), or from this \
+                        time (UTC, as `2026-11-16 22:50`)." },
                     "limit": { "type": "integer", "description": "How many, the newest: 20 if not given, at most 100." },
                 },
             },
@@ -2614,7 +2617,7 @@ fn workspace_listing() -> Value {
                 here quietly.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "stop": { "type": "integer", "description": "A job's number, to stop it." } },
+                "properties": { "stop": { "type": "string", "description": "A job's id, to stop it." } },
             },
         },
         {
@@ -2646,7 +2649,7 @@ fn workspace_listing() -> Value {
                 or stops one (`stop`).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "stop": { "type": "integer", "description": "A watch's number, to stop it." } },
+                "properties": { "stop": { "type": "string", "description": "A watch's id, to stop it." } },
             },
         },
     ] })
@@ -2904,7 +2907,7 @@ fn call_through(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ids::{c, f, m};
+    use crate::ids::{c, f, m, u};
 
 
     /// The id a tool answered (a message's, a thread's, a file's), as its JSON gives it.
@@ -2973,19 +2976,23 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
-                        ('claude', 'Claude', 'agent', 1, 0);
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'cy', 'Cy', 'member', 0, 3), ('{u4}', 'claude', 'Claude', 'agent', 1, 4);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (id, kind, name, created_by, created_at)
-                 VALUES ('{c1}', 'channel', 'general', 1, 0), ('{c2}', 'channel', 'design', 3, 0),
-                        ('{c3}', 'channel', 'team', 2, 0), ('{c4}', 'direct', '', 2, 0);
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'channel', 'design', '{u3}', 0),
+                        ('{c3}', 'channel', 'team', '{u2}', 0), ('{c4}', 'direct', '', '{u2}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c1}', 4, 0), ('{c2}', 3, 0), ('{c3}', 2, 0), ('{c3}', 3, 0),
-                        ('{c3}', 4, 0), ('{c4}', 2, 0), ('{c4}', 3, 0);
+                 VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0), ('{c1}', '{u4}', 0), ('{c2}', '{u3}', 0),
+                        ('{c3}', '{u2}', 0), ('{c3}', '{u3}', 0), ('{c3}', '{u4}', 0), ('{c4}', '{u2}', 0), ('{c4}', '{u3}', 0);
                  INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
-                 VALUES ('{one}', '{c3}', 2, NULL, 'Lunch?', 1), ('{two}', '{c3}', 3, '{one}', 'Yes.', 1000),
-                        ('{three}', '{c4}', 2, NULL, 'Between us.', 1001);",
+                 VALUES ('{one}', '{c3}', '{u2}', NULL, 'Lunch?', 10), ('{two}', '{c3}', '{u3}', '{one}', 'Yes.', 1000),
+                        ('{three}', '{c4}', '{u2}', NULL, 'Between us.', 1001);",
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
+                u4 = u(4),
                 one = m(1),
                 two = m(2),
                 three = m(3),
@@ -3486,7 +3493,7 @@ pub(crate) mod tests {
         let from_team = json!({ "from": "#team" });
         // Not until the admin lets it.
         assert!(call(&state, &ada, &calls, "read", &from_team).await.is_err());
-        crate::db::set_setting(&state.db, "agent_archived_4", Some("all")).await.unwrap();
+        crate::db::set_setting(&state.db, &format!("agent_archived_{}", users[3].id), Some("all")).await.unwrap();
         let got = call(&state, &ada, &calls, "read", &from_team).await.unwrap();
         assert_eq!(got["from"], "#team (archived)");
         assert_eq!(got["messages"][0]["text"], "Lunch?", "{got}");
@@ -3582,10 +3589,10 @@ pub(crate) mod tests {
             (message.channel_id, message.author_id, message.body.as_str()),
             (direct.id, users[3].id, "Bo likes your picture.")
         );
-        let asked: i64 = {
+        let asked: Id = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [id]).await.unwrap();
-            rows.next().await.unwrap().unwrap().get(0).unwrap()
+            crate::db::RowIds::id(&rows.next().await.unwrap().unwrap(), 0).unwrap()
         };
         assert_eq!(asked, users[1].id);
         // The same conversation the next time.
@@ -3766,8 +3773,8 @@ pub(crate) mod tests {
             .await
             .execute(
                 "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-                 VALUES (?1, ?2, 2, 'voice.webm', 'audio/webm', 10, 'voice', 3000, 'Pizza on Friday', 0)",
-                (crate::ids::f(1), m(1)),
+                 VALUES (?1, ?2, ?3, 'voice.webm', 'audio/webm', 10, 'voice', 3000, 'Pizza on Friday', 0)",
+                (f(1), m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
@@ -3793,10 +3800,11 @@ pub(crate) mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, transcript, created_at)
-                 VALUES ('{}', 1, 'plan.png', 'image/png', 3, 'image', NULL, 0),
-                        ('{}', 1, 'voice.webm', 'audio/webm', 3, 'voice', 'Call me.', 0);",
+                 VALUES ('{}', '{u1}', 'plan.png', 'image/png', 3, 'image', NULL, 0),
+                        ('{}', '{u1}', 'voice.webm', 'audio/webm', 3, 'voice', 'Call me.', 0);",
                 f(1),
-                f(2)
+                f(2),
+                u1 = crate::ids::u(1),
             ))
             .await
             .unwrap();
@@ -3830,7 +3838,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "png");
         // Its mark moved there (its read receipt): nothing is new any more.
         let read_up_to = |state: AppState| async move {
-            crate::reads::last_read(&state.db, 4, direct.id, None).await.unwrap().map(|(mark, _)| mark.id)
+            crate::reads::last_read(&state.db, u(4), direct.id, None).await.unwrap().map(|(mark, _)| mark.id)
         };
         assert_eq!(read_up_to(state.clone()).await, Some(looked.id));
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();

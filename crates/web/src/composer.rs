@@ -26,7 +26,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message, NewMessage, OldId, User, marks};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, NewMessage, User, marks};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -287,7 +287,7 @@ struct Party {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<String>,
-    tone: i64,
+    tone: u32,
     agent: bool,
 }
 
@@ -299,7 +299,7 @@ impl Party {
             name: user.display_name.clone(),
             role,
             picture: user.avatar.map(|version| crate::api::ws_path(&format!("/api/users/{}/avatar?v={version}", user.id))),
-            tone: user.id.rem_euclid(3),
+            tone: crate::ui::tone_of(user.id),
             agent: user.is_agent,
         }
     }
@@ -321,12 +321,11 @@ fn role_badge(role: polybius_protocol::access::Role) -> &'static str {
 /// them, in its settings), and an agent not in a channel can neither read nor answer there. It all comes from the
 /// workspace the client holds, which lists only the conversations its person is in.
 fn parties(store: Store, channel_id: Id) -> Vec<Party> {
-    let me = store.me_id();
     let Some(members) = store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| c.members.clone())) else {
         return Vec::new();
     };
     store.users.with(|users| {
-        users.iter().filter(|u| u.id != me && !u.removed && members.contains(&u.id)).map(Party::of).collect()
+        users.iter().filter(|u| !store.is_me(u.id) && !u.removed && members.contains(&u.id)).map(Party::of).collect()
     })
 }
 
@@ -968,9 +967,10 @@ fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<I
 }
 
 /// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
-/// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom).
-fn play_in_box(player: crate::player::Player, channel: Id, author: OldId, value: &JsValue) {
-    let Some(file) = from_js::<FileRef>(value) else { return };
+/// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom, the person signed
+/// in: with no one signed in, nothing plays).
+fn play_in_box(player: crate::player::Player, channel: Id, author: Option<Id>, value: &JsValue) {
+    let (Some(author), Some(file)) = (author, from_js::<FileRef>(value)) else { return };
     if let (Some(attachment), Some(ms)) = (file.id, file.voice_ms) {
         player.toggle(crate::player::Loaded { attachment, channel, author }, ms);
     }

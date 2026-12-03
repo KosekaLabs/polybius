@@ -52,7 +52,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{Id, 
-    Channel, ChannelKind, OldId,
+    Channel, ChannelKind,
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
@@ -173,7 +173,7 @@ pub async fn settle(install: &crate::workspaces::Installation) {
 async fn name_parties(state: &AppState) -> Result<usize, String> {
     let _one = CHANGES.lock().await;
     let users = crate::auth::all_users(&state.db).await.map_err(|e| format!("{e:?}"))?;
-    let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
     let mut changed = 0;
     for channel in set_channels(state).await? {
         let key = settings_key(channel);
@@ -478,7 +478,7 @@ fn ssh_with(layout: &Layout, channel: Id, host: &str, key: &FsPath, host_keys: &
 /// Whom the addresses belong to, and whose keys sign: whose each address was when (see `contributions::Authors`), who
 /// each party is (their username, GitHub's address for them if they linked their account), and the key of each party
 /// who signs, if Polybius keeps one.
-async fn people(state: &AppState) -> (Owners, HashMap<OldId, PathBuf>) {
+async fn people(state: &AppState) -> (Owners, HashMap<Id, PathBuf>) {
     let (users, mut authors) = crate::contributions::Authors::read(state).await;
     let mut parties = HashMap::new();
     let mut signers = HashMap::new();
@@ -536,7 +536,7 @@ fn short_print(text: &str) -> String {
 
 /// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
 /// each address is and which key signs for it.
-fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<OldId, PathBuf>) -> String {
+fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<Id, PathBuf>) -> String {
     let owned = owners.print();
     let mut keys: Vec<String> = signers
         .iter()
@@ -1003,7 +1003,7 @@ async fn by_itself(state: &AppState, channel_id: Id) {
             if before.is_some_and(|b| !b.ok && b.said == problem) {
                 return;
             }
-            let heads: Vec<OldId> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
+            let heads: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
             let said = words("Polybius did not publish {channel}'s code: {problem}")
                 .with("channel", channel.shown_name())
                 .with("problem", problem);
@@ -1111,7 +1111,7 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
     }
     if let Some(rewrites) = &form.rewrites {
         let users = crate::auth::all_users(&state.db).await?;
-        let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+        let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
         settings.rewrites = rules::clean_rewrites(rewrites, &settings.rewrites, &parties).map_err(bad)?;
     }
     if let Some(fallback) = &form.fallback {

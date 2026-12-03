@@ -6,7 +6,7 @@
 //! with each memory, what the one looking may do with it.
 
 use polybius_protocol::{
-    ChannelKind, Id, Kind, OldId, Role,
+    ChannelKind, Id, Role,
     memory::{
         Audience, DecideMemories, Decided, EditMemory, ForgetMemory, Memory, MemoryCore, MemoryKind, MemoryList,
         MemoryRevision, MemorySource, MemoryStatus,
@@ -32,12 +32,6 @@ pub fn kind_word(kind: MemoryKind) -> &'static str {
     }
 }
 
-/// A person as a member's memory names its audience: by the identifier their number makes (`Id::of_number`), until
-/// people are named by identifiers themselves.
-fn audience_of(user: OldId) -> Id {
-    Id::of_number(Kind::User, user)
-}
-
 /// Whose a memory is, in words: the workspace's, a channel's, someone's alone, or the agent's own.
 fn audience_words(store: Store, memory: &Memory) -> String {
     match memory.audience {
@@ -48,11 +42,9 @@ fn audience_words(store: Store, memory: &Memory) -> String {
             None => tr("A channel").to_owned(),
         },
         Audience::Member => {
-            let member = memory.audience_id.and_then(|id| {
-                store.users.with(|users| users.iter().find(|u| audience_of(u.id) == id).cloned())
-            });
+            let member = memory.audience_id.and_then(|id| store.user(id));
             match member {
-                Some(user) if user.id == store.me_id() => tr("Private to you").to_owned(),
+                Some(user) if store.is_me(user.id) => tr("Private to you").to_owned(),
                 Some(user) => trf("Private to {name}", &[("name", &user.display_name)]),
                 None => tr("Private to someone gone").to_owned(),
             }
@@ -106,7 +98,7 @@ impl Showing {
 
 /// The address of a head's browse of the agent `agent`'s memory: of `kind` (all if none), as `showing` says, searched
 /// for `words`.
-fn browse_path(agent: OldId, kind: Option<MemoryKind>, showing: Showing, words: &str) -> String {
+fn browse_path(agent: Id, kind: Option<MemoryKind>, showing: Showing, words: &str) -> String {
     let (audience, status) = showing.query();
     let mut path = format!("/api/agents/{agent}/memory?status={status}");
     if let Some(audience) = audience {
@@ -129,7 +121,7 @@ fn bump(changed: Signal<u32>) {
 }
 
 /// Accepts or rejects proposals of the agent `agent`'s, then asks again.
-fn decide(store: Store, agent: OldId, ids: Vec<OldId>, accept: bool, changed: Signal<u32>) {
+fn decide(store: Store, agent: Id, ids: Vec<Id>, accept: bool, changed: Signal<u32>) {
     if ids.is_empty() {
         return;
     }
@@ -240,7 +232,7 @@ fn row(store: Store, memory: Memory, changed: Signal<u32>) -> View {
     let audience = audience_words(store, &memory);
     tags.push(view! { span { (audience) } });
     if let Some(user) = memory.subject_id.and_then(|s| store.user(s)) {
-        let about = if user.id == store.me_id() {
+        let about = if store.is_me(user.id) {
             tr("About you").to_owned()
         } else {
             trf("About {name}", &[("name", &user.display_name)])
@@ -391,7 +383,7 @@ fn listed(store: Store, memories: Vec<Memory>, changed: Signal<u32>, empty: &'st
 
 /// The agent `agent`'s memory, in its row of the Agents card (the heads only): where it comes from, its old file's
 /// import, and, opened, its memories to browse, the core it would be given, and erasing it whole.
-pub fn agent_section(store: Store, agent: OldId) -> View {
+pub fn agent_section(store: Store, agent: Id) -> View {
     let source = create_signal(None::<MemorySource>);
     let open = create_signal(false);
     let source_path = move || format!("/api/agents/{agent}/memory/source");
@@ -555,7 +547,7 @@ pub fn agent_section(store: Store, agent: OldId) -> View {
 
 /// A head's browse of the agent `agent`'s memory: by kind and by what it shows, searched; the proposals to decide in
 /// bulk; how many private memories each person has; the core it would be given; and erasing it whole.
-fn browse(store: Store, agent: OldId) -> View {
+fn browse(store: Store, agent: Id) -> View {
     let kind = create_signal(None::<MemoryKind>);
     let showing = create_signal(Showing::Everything);
     let words = create_signal(String::new());
@@ -705,9 +697,10 @@ fn browse(store: Store, agent: OldId) -> View {
 
 /// The core the agent `agent` would be given now, for a channel (or none) and a person, shown on asking: a person's
 /// private memories show only when it is oneself.
-fn core_preview(store: Store, agent: OldId) -> View {
+fn core_preview(store: Store, agent: Id) -> View {
     let channel = create_signal(None::<Id>);
-    let asker = create_signal(store.me_id());
+    let Some(me) = store.me_id() else { return view! {} };
+    let asker = create_signal(me);
     let core = create_signal(None::<MemoryCore>);
     let shown = create_signal(false);
     create_effect(move || {
@@ -791,7 +784,7 @@ fn core_preview(store: Store, agent: OldId) -> View {
 
 /// What the agent `agent` knows of the one looking, in its profile: their private memories and those about them, to
 /// correct, accept or erase, one or all.
-pub fn about_you(store: Store, agent: OldId) -> View {
+pub fn about_you(store: Store, agent: Id) -> View {
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
     create_effect(move || {
@@ -826,7 +819,7 @@ pub fn about_you(store: Store, agent: OldId) -> View {
         None => view! { p(class="hint mt-0") { (tr("Loading…")) } },
         Some(found) => {
             let any = !found.memories.is_empty();
-            let proposals: Vec<OldId> =
+            let proposals: Vec<Id> =
                 found.memories.iter().filter(|m| m.status == MemoryStatus::Proposed && m.may_decide).map(|m| m.id).collect();
             let bulk = if proposals.is_empty() {
                 view! {}
@@ -898,7 +891,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
         match list.get_clone() {
             None => view! { p(class="hint mt-0") { (tr("Loading…")) } },
             Some(found) => {
-                let proposals: Vec<(OldId, OldId)> = found
+                let proposals: Vec<(Id, Id)> = found
                     .memories
                     .iter()
                     .filter(|m| m.status == MemoryStatus::Proposed && m.may_decide)
@@ -906,7 +899,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
                     .collect();
                 let bulk = match proposals.first() {
                     Some((agent, _)) => {
-                        let (agent, ids): (OldId, Vec<OldId>) =
+                        let (agent, ids): (Id, Vec<Id>) =
                             (*agent, proposals.iter().filter(|p| p.0 == *agent).map(|p| p.1).collect());
                         let words = plural(ids.len(), "{n} proposal waits for you.", "{n} proposals wait for you.");
                         view! {
@@ -948,13 +941,14 @@ mod tests {
 
     #[test]
     fn a_browse_asks_for_what_it_shows() {
-        assert_eq!(browse_path(4, None, Showing::Everything, ""), "/api/agents/4/memory?status=active");
+        let agent = crate::test_ids::u(4);
+        assert_eq!(browse_path(agent, None, Showing::Everything, ""), format!("/api/agents/{agent}/memory?status=active"));
         assert_eq!(
-            browse_path(4, Some(MemoryKind::Fact), Showing::Channels, " release day "),
-            "/api/agents/4/memory?status=active&audience=channel&kind=fact&q=release%20day"
+            browse_path(agent, Some(MemoryKind::Fact), Showing::Channels, " release day "),
+            format!("/api/agents/{agent}/memory?status=active&audience=channel&kind=fact&q=release%20day")
         );
-        assert_eq!(browse_path(4, None, Showing::Proposed, ""), "/api/agents/4/memory?status=proposed");
-        assert_eq!(browse_path(4, None, Showing::Forgotten, ""), "/api/agents/4/memory?status=forgotten");
+        assert_eq!(browse_path(agent, None, Showing::Proposed, ""), format!("/api/agents/{agent}/memory?status=proposed"));
+        assert_eq!(browse_path(agent, None, Showing::Forgotten, ""), format!("/api/agents/{agent}/memory?status=forgotten"));
     }
 
     #[test]

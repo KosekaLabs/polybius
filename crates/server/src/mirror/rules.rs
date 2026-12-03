@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use polybius_protocol::{
-    OldId, Timestamp,
+    Id, Timestamp,
     mirror::{AddressRewrite, GITHUB, GITHUB_OF, Replacement},
 };
 
@@ -282,7 +282,7 @@ fn address_like(text: &str) -> bool {
 /// Names, by their id, the party of each `github:username` rule that names none (kept before rules named theirs, or
 /// naming a username no one had then): whoever has that username now (`parties`: each one's id and username), as such
 /// a rule is read until then (see `Rewriter::rewrite`). Whether any changed.
-pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(OldId, &str)]) -> bool {
+pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(Id, &str)]) -> bool {
     let mut changed = false;
     for rule in rules.iter_mut().filter(|r| r.party.is_none()) {
         let Some(name) = rule.to.strip_prefix(GITHUB_OF) else { continue };
@@ -305,7 +305,7 @@ pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(OldId, &str)]) -> 
 pub fn clean_rewrites(
     given: &[AddressRewrite],
     before: &[AddressRewrite],
-    parties: &[(OldId, &str)],
+    parties: &[(Id, &str)],
 ) -> Result<Vec<AddressRewrite>, String> {
     let mut kept: Vec<AddressRewrite> = Vec::new();
     for rewrite in given {
@@ -560,16 +560,16 @@ pub struct Owner {
 #[derive(Clone, Debug, Default)]
 pub struct Owners {
     authors: Authors,
-    parties: HashMap<OldId, Owner>,
+    parties: HashMap<Id, Owner>,
 }
 
 impl Owners {
-    pub fn new(authors: Authors, parties: HashMap<OldId, Owner>) -> Self {
+    pub fn new(authors: Authors, parties: HashMap<Id, Owner>) -> Self {
         Owners { authors, parties }
     }
 
     /// The party whose `address` was at `at`.
-    pub fn party(&self, address: &str, at: Timestamp) -> Option<OldId> {
+    pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
         self.authors.party(address, at)
     }
 
@@ -607,7 +607,7 @@ impl Rewriter {
     }
 
     /// The party whose `address` was at `at`.
-    pub fn party(&self, address: &str, at: Timestamp) -> Option<OldId> {
+    pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
         self.owners.party(address, at)
     }
 
@@ -722,6 +722,7 @@ pub fn addresses_in(text: &str) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     fn patterns(list: &[&str]) -> Patterns {
         Patterns::parse(&list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
@@ -792,7 +793,7 @@ mod tests {
     }
 
     /// Parties (each their id, username and GitHub address, if linked), with who held which handle when.
-    fn owners(parties: &[(OldId, &str, Option<&str>)], history: &[crate::handle_history::Held]) -> Owners {
+    fn owners(parties: &[(Id, &str, Option<&str>)], history: &[crate::handle_history::Held]) -> Owners {
         let users: Vec<polybius_protocol::User> = parties
             .iter()
             .map(|(id, username, _)| polybius_protocol::User {
@@ -822,7 +823,7 @@ mod tests {
 
     #[test]
     fn addresses_are_rewritten_to_github_or_the_fallback() {
-        let owners = owners(&[(1, "ada", Some("7+ada@users.noreply.github.com")), (2, "bo", None)], &[]);
+        let owners = owners(&[(u(1), "ada", Some("7+ada@users.noreply.github.com")), (u(2), "bo", None)], &[]);
         let rules = clean_rewrites(
             &[
                 AddressRewrite { from: "*@HOST.example".into(), to: "GitHub".into(), party: None },
@@ -859,7 +860,7 @@ mod tests {
     #[test]
     fn an_address_at_the_host_is_rewritten_as_whose_it_was_then() {
         // Ada (1) was @bo until 1000 s, then @ada; Bo (2) took @bo at 2000 s. Both linked GitHub.
-        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,
@@ -867,9 +868,10 @@ mod tests {
             at_creation: since == 0,
             workspace: None,
         };
-        let history = [held(1, "bo", 0, Some(1_000_000)), held(1, "ada", 1_000_000, None), held(2, "bo", 2_000_000, None)];
+        let history =
+            [held(u(1), "bo", 0, Some(1_000_000)), held(u(1), "ada", 1_000_000, None), held(u(2), "bo", 2_000_000, None)];
         let owners = owners(
-            &[(1, "ada", Some("7+ada@users.noreply.github.com")), (2, "bo", Some("8+bo@users.noreply.github.com"))],
+            &[(u(1), "ada", Some("7+ada@users.noreply.github.com")), (u(2), "bo", Some("8+bo@users.noreply.github.com"))],
             &history,
         );
         let rule = AddressRewrite { from: "*@host.example".into(), to: "github".into(), party: None };
@@ -885,7 +887,7 @@ mod tests {
         );
         assert_eq!(
             (rewriter.party("bo@host.example", 500_000), rewriter.party("bo@host.example", 2_500_000)),
-            (Some(1), Some(2))
+            (Some(u(1)), Some(u(2)))
         );
     }
 
@@ -893,36 +895,36 @@ mod tests {
     fn an_agent_s_address_is_rewritten_as_its_own_though_another_workspace_s_agent_shares_it() {
         // This workspace's agent Aria (1) was made @aria at 0, its GitHub linked; another workspace's (9) at 1000 s,
         // under the same handle.
-        let agent = |user: OldId, workspace: OldId, since: Timestamp| crate::handle_history::Held {
-            user,
+        let agent = |user: i64, workspace: i64, since: Timestamp| crate::handle_history::Held {
+            user: u(user),
             handle: "aria".into(),
             since,
             until: None,
             at_creation: true,
-            workspace: Some(workspace),
+            workspace: Some(crate::ids::w(workspace)),
         };
         let history = [agent(1, 1, 0), agent(9, 2, 1_000_000)];
-        let owners = owners(&[(1, "aria", Some("7+aria@users.noreply.github.com"))], &history);
+        let owners = owners(&[(u(1), "aria", Some("7+aria@users.noreply.github.com"))], &history);
         let rule = AddressRewrite { from: "*@host.example".into(), to: "github".into(), party: None };
         let rules = clean_rewrites(&[rule], &[], &[]).unwrap();
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.person("Aria <aria@host.example> 1500 +0000"), "Aria <7+aria@users.noreply.github.com> 1500 +0000");
-        assert_eq!(rewriter.party("aria@host.example", 1_500_000), Some(1));
+        assert_eq!(rewriter.party("aria@host.example", 1_500_000), Some(u(1)));
     }
 
     #[test]
     fn a_rewrite_may_name_whose_github_address_it_becomes() {
-        let owners = owners(&[(1, "ada", Some("7+ada@users.noreply.github.com"))], &[]);
+        let owners = owners(&[(u(1), "ada", Some("7+ada@users.noreply.github.com"))], &[]);
         let rules = clean_rewrites(
             &[
                 AddressRewrite { from: "ada@old.example".into(), to: "GitHub:Ada".into(), party: None },
                 AddressRewrite { from: "bo@old.example".into(), to: "github:bo".into(), party: None },
             ],
             &[],
-            &[(1, "ada")],
+            &[(u(1), "ada")],
         )
         .unwrap();
-        assert_eq!((rules[0].to.as_str(), rules[0].party), ("github:ada", Some(1)));
+        assert_eq!((rules[0].to.as_str(), rules[0].party), ("github:ada", Some(u(1))));
         assert_eq!(rules[1].party, None);
         let rewriter = Rewriter::new(rules, "{user}@users.noreply.invalid".into(), owners);
         assert_eq!(rewriter.rewrite("Ada@old.example", 0).as_deref(), Some("7+ada@users.noreply.github.com"));
@@ -938,22 +940,22 @@ mod tests {
     fn a_rewrite_naming_an_agent_since_removed_is_kept_as_it_was() {
         // The agent Aria (3) was @aria when the rule was kept; removed, it is `aria~3`, and the rule is shown so.
         let rule = |to: &str| AddressRewrite { from: "aria@old.example".into(), to: to.into(), party: None };
-        let kept = clean_rewrites(&[rule("github:aria")], &[], &[(3, "aria")]).unwrap();
-        assert_eq!(kept[0].party, Some(3));
-        let now = [(3, "aria~3")];
-        let shown = AddressRewrite { party: Some(3), ..rule("github:aria~3") };
+        let kept = clean_rewrites(&[rule("github:aria")], &[], &[(u(3), "aria")]).unwrap();
+        assert_eq!(kept[0].party, Some(u(3)));
+        let now = [(u(3), "aria~3")];
+        let shown = AddressRewrite { party: Some(u(3)), ..rule("github:aria~3") };
         assert_eq!(clean_rewrites(&[shown], &kept, &now).unwrap(), kept);
         // Given anew (typed), such a name is no username; nor with its party, where no rule was kept so.
         assert!(clean_rewrites(&[rule("github:aria~3")], &kept, &now).is_err());
-        assert!(clean_rewrites(&[AddressRewrite { party: Some(3), ..rule("github:aria~3") }], &[], &now).is_err());
-        let elsewhere = AddressRewrite { from: "aria@new.example".into(), to: "github:aria~3".into(), party: Some(3) };
+        assert!(clean_rewrites(&[AddressRewrite { party: Some(u(3)), ..rule("github:aria~3") }], &[], &now).is_err());
+        let elsewhere = AddressRewrite { from: "aria@new.example".into(), to: "github:aria~3".into(), party: Some(u(3)) };
         assert!(clean_rewrites(&[elsewhere], &kept, &now).is_err());
     }
 
     #[test]
     fn a_rewrite_naming_someone_follows_them_through_renames() {
         // Ada (1) was @ada when the rule was kept; she is @adele from 1000 s, and Bo (2), once @bo, took @ada at 2000 s.
-        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,
@@ -962,33 +964,33 @@ mod tests {
             workspace: None,
         };
         let history = [
-            held(1, "ada", 0, Some(1_000_000)),
-            held(1, "adele", 1_000_000, None),
-            held(2, "bo", 0, Some(2_000_000)),
-            held(2, "ada", 2_000_000, None),
+            held(u(1), "ada", 0, Some(1_000_000)),
+            held(u(1), "adele", 1_000_000, None),
+            held(u(2), "bo", 0, Some(2_000_000)),
+            held(u(2), "ada", 2_000_000, None),
         ];
         let (ada_s, bo_s) = ("7+ada@users.noreply.github.com", "8+bo@users.noreply.github.com");
-        let owners = owners(&[(1, "adele", Some(ada_s)), (2, "ada", Some(bo_s))], &history);
+        let owners = owners(&[(u(1), "adele", Some(ada_s)), (u(2), "ada", Some(bo_s))], &history);
         let rule = |to: &str| AddressRewrite { from: "ada@old.example".into(), to: to.into(), party: None };
-        let kept = clean_rewrites(&[rule("github:ada")], &[], &[(1, "ada"), (2, "bo")]).unwrap();
-        assert_eq!(kept[0].party, Some(1));
-        let now = [(1, "adele"), (2, "ada")];
+        let kept = clean_rewrites(&[rule("github:ada")], &[], &[(u(1), "ada"), (u(2), "bo")]).unwrap();
+        assert_eq!(kept[0].party, Some(u(1)));
+        let now = [(u(1), "adele"), (u(2), "ada")];
         let named = |given: AddressRewrite, before: &[AddressRewrite]| clean_rewrites(&[given], before, &now).unwrap()[0].party;
-        let of = |to: &str, party: OldId| AddressRewrite { party: Some(party), ..rule(to) };
+        let of = |to: &str, party: Id| AddressRewrite { party: Some(party), ..rule(to) };
         // Given back as a page showed it, before her rename or after, it names her still: even from a page left open
         // across a second rename (to @adeline) and Bo taking @adele.
-        assert_eq!(named(of("github:ada", 1), &kept), Some(1));
-        assert_eq!(named(of("github:adele", 1), &kept), Some(1));
-        let later = [(1, "adeline"), (2, "adele")];
-        assert_eq!(clean_rewrites(&[of("github:adele", 1)], &kept, &later).unwrap(), kept);
+        assert_eq!(named(of("github:ada", u(1)), &kept), Some(u(1)));
+        assert_eq!(named(of("github:adele", u(1)), &kept), Some(u(1)));
+        let later = [(u(1), "adeline"), (u(2), "adele")];
+        assert_eq!(clean_rewrites(&[of("github:adele", u(1))], &kept, &later).unwrap(), kept);
         // A line typed or changed names whoever has the username now: a head typing @ada after Bo took it names Bo, and
         // a username no one has names no one.
-        assert_eq!(named(rule("github:ada"), &kept), Some(2));
-        assert_eq!(named(rule("github:adele"), &kept), Some(1));
+        assert_eq!(named(rule("github:ada"), &kept), Some(u(2)));
+        assert_eq!(named(rule("github:adele"), &kept), Some(u(1)));
         assert_eq!(named(rule("github:cy"), &kept), None);
         // A party given with a line the server never showed for them is not taken at its word.
-        assert_eq!(named(of("github:ada", 1), &[]), Some(2));
-        assert_eq!(named(of("github:cy", 1), &[]), None);
+        assert_eq!(named(of("github:ada", u(1)), &[]), Some(u(2)));
+        assert_eq!(named(of("github:cy", u(1)), &[]), None);
         let fallback = "{user}@users.noreply.invalid".to_owned();
         let rewriter = Rewriter::new(kept, fallback.clone(), owners.clone());
         for at in [500_000, 1_500_000, 2_500_000] {
@@ -1002,7 +1004,7 @@ mod tests {
             assert_eq!(unnamed.rewrite("ada@old.example", at).as_deref(), Some(bo_s), "at {at}");
         }
         assert!(with_parties(&mut before, &now));
-        assert_eq!(before.iter().map(|r| r.party).collect::<Vec<_>>(), [Some(2), None, None]);
+        assert_eq!(before.iter().map(|r| r.party).collect::<Vec<_>>(), [Some(u(2)), None, None]);
         assert!(!with_parties(&mut before, &now));
     }
 

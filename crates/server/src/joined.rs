@@ -13,9 +13,9 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, OldId, User, words::words};
+use polybius_protocol::{Channel, Id, User, words::words};
 
-use crate::{AppState, error::ApiError, jobs::Job, told::Delivered};
+use crate::{db::RowIds, AppState, error::ApiError, jobs::Job, told::Delivered};
 
 /// How long the notice waits for other work under way in that conversation to end.
 const WAIT_AT_MOST: Duration = Duration::from_secs(10 * 60);
@@ -27,7 +27,7 @@ pub const TOLD: &str = "\n\nWhen someone joins the workspace, Polybius tells you
      and nothing is posted.";
 
 /// The setting that keeps a newcomer's notice until their first connection, with when they joined.
-fn untold_key(user: OldId) -> String {
+fn untold_key(user: Id) -> String {
     format!("joined_untold:{user}")
 }
 
@@ -40,12 +40,12 @@ pub struct Inviter {
 
 /// When `user` joined the workspace `state` and who invited them (none for the invite the server printed at its start,
 /// or one whose maker is gone), as the installation's accounts keep it; none if they are not in it.
-pub async fn joined_at(state: &AppState, user: OldId) -> Result<Option<(i64, Option<Inviter>)>, ApiError> {
+pub async fn joined_at(state: &AppState, user: Id) -> Result<Option<(i64, Option<Inviter>)>, ApiError> {
     Ok(all_joined(state).await?.into_iter().find(|(id, ..)| *id == user).map(|(_, at, by)| (at, by)))
 }
 
 /// When each person of the workspace `state` joined it and who invited them, as the installation's accounts keep it.
-pub async fn all_joined(state: &AppState) -> Result<Vec<(OldId, i64, Option<Inviter>)>, ApiError> {
+pub async fn all_joined(state: &AppState) -> Result<Vec<(Id, i64, Option<Inviter>)>, ApiError> {
     let conn = state.accounts.conn().await;
     let mut rows = conn
         .query(
@@ -62,14 +62,14 @@ pub async fn all_joined(state: &AppState) -> Result<Vec<(OldId, i64, Option<Invi
     while let Some(row) = rows.next().await? {
         let (name, username): (Option<String>, Option<String>) = (row.get(2)?, row.get(3)?);
         let by = name.zip(username).map(|(name, username)| Inviter { name, username });
-        all.push((row.get(0)?, row.get(1)?, by));
+        all.push((row.id(0)?, row.get(1)?, by));
     }
     Ok(all)
 }
 
 /// `user` joined the workspace `state`: the agents are told at their first connection (at once, if they are connected
 /// already).
-pub async fn joined(state: &AppState, user: OldId) {
+pub async fn joined(state: &AppState, user: Id) {
     let at = crate::db::now();
     if let Ok(Some(person)) = crate::auth::user_by_id(&state.db, user).await {
         let text = format!("{} (@{}) joined the workspace.", person.display_name, person.username);
@@ -87,7 +87,7 @@ pub async fn joined(state: &AppState, user: OldId) {
 /// `user` connected to the workspace while none of their pages was open (`presence::Back`): if they joined and the
 /// agents were not told yet, they are told now, in the background. Answers whether they were (their coming back online
 /// is then not told besides).
-pub async fn first_connection(state: &AppState, user: OldId) -> bool {
+pub async fn first_connection(state: &AppState, user: Id) -> bool {
     let Some(at) = take_untold(state, user).await else { return false };
     let state = state.clone();
     tokio::spawn(async move { tell_agents(&state, user, at).await });
@@ -96,7 +96,7 @@ pub async fn first_connection(state: &AppState, user: OldId) -> bool {
 
 /// When `user` joined, if the agents are still to be told, which they are now to be (taken once: two pages opening at
 /// once tell them once).
-async fn take_untold(state: &AppState, user: OldId) -> Option<i64> {
+async fn take_untold(state: &AppState, user: Id) -> Option<i64> {
     let key = untold_key(user);
     let at = crate::db::setting(&state.db, &key).await.ok().flatten()?;
     let taken = state.db.conn().await.execute("DELETE FROM settings WHERE key = ?1", [key.as_str()]).await;
@@ -105,7 +105,7 @@ async fn take_untold(state: &AppState, user: OldId) -> Option<i64> {
 
 /// Tells every agent of the workspace that can work (Claude Code, contained, signed in) that `user` joined at `at`, each
 /// in its own direct conversation with them, all at once.
-async fn tell_agents(state: &AppState, user: OldId, at: i64) {
+async fn tell_agents(state: &AppState, user: Id, at: i64) {
     let Ok(Some(person)) = crate::auth::user_by_id(&state.db, user).await else { return };
     if person.is_agent {
         return;

@@ -16,7 +16,7 @@
 use std::cell::Cell;
 
 use polybius_protocol::{
-    Event, Id, NewTask, OldId, Task, TaskChange, TaskOrder, TaskOutcome, TaskState,
+    Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState,
     access::Act,
 };
 use sycamore::prelude::*;
@@ -164,7 +164,9 @@ fn list_of_key(key: &str) -> Option<Option<Id>> {
 fn may_add(store: Store, channel: Option<Id>) -> bool {
     match channel {
         None => true,
-        Some(id) => store.may(Act::ReachEveryChannel) || store.channel(id).is_some_and(|c| c.members.contains(&store.me_id())),
+        Some(id) => {
+            store.may(Act::ReachEveryChannel) || store.channel(id).is_some_and(|c| c.members.iter().any(|m| store.is_me(*m)))
+        }
     }
 }
 
@@ -178,11 +180,11 @@ fn may_rank(store: Store, channel: Option<Id>) -> bool {
 
 /// Whether the person may edit or drop `task`: they asked for it, or they may set the order.
 fn may_change(store: Store, task: &Task) -> bool {
-    task.asked_by == store.me_id() || may_rank(store, task.channel_id)
+    store.is_me(task.asked_by) || may_rank(store, task.channel_id)
 }
 
 /// The name of whoever `id` is.
-fn name(store: Store, id: OldId) -> String {
+fn name(store: Store, id: Id) -> String {
     store.user(id).map(|u| u.display_name).unwrap_or_else(|| tr("someone no longer here").to_owned())
 }
 

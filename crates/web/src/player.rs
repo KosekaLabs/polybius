@@ -23,7 +23,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Id, OldId, VOICE_SPEEDS, VoicePosition};
+use polybius_protocol::{Id, VOICE_SPEEDS, VoicePosition};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -53,7 +53,7 @@ const FETCHING_AT_ONCE: usize = 2;
 pub struct Loaded {
     pub attachment: Id,
     pub channel: Id,
-    pub author: OldId,
+    pub author: Id,
 }
 
 /// The player's state, shared through the context (`App`), alive as long as the page.
@@ -766,7 +766,7 @@ impl Player {
 
 /// Which voice message plays from a conversation now: its sender, while one does (the conversation's id read by
 /// `channel`, none for an entry with no conversation yet).
-fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> ReadSignal<Option<OldId>> {
+fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> ReadSignal<Option<Id>> {
     create_selector(move || {
         let here = channel()?;
         if !player.playing.get() {
@@ -795,7 +795,7 @@ pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'stati
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     let label = move || match from.get() {
-        Some(author) if author == store.me_id() => tr("Stop your voice message").to_owned(),
+        Some(author) if store.is_me(author) => tr("Stop your voice message").to_owned(),
         Some(author) => match store.user(author) {
             Some(user) => trf("Stop the voice message from {name}", &[("name", &user.display_name)]),
             None => tr("Stop the voice message").to_owned(),
@@ -864,7 +864,7 @@ fn elements_of(id: Option<Id>) -> Vec<web_sys::HtmlElement> {
 }
 
 /// Where a voice message was sent from: its conversation and its sender.
-type Origin = (Id, OldId);
+type Origin = (Id, Id);
 
 /// The voice message an element shows, its length as recorded (seconds), and where it was sent from (none in a live
 /// draft, where it does not play).
@@ -874,7 +874,8 @@ fn voice_of(chip: &web_sys::Element) -> Option<(Id, f64, Option<Origin>)> {
     #[allow(clippy::cast_precision_loss)]
     let recorded = number("data-ms").unwrap_or(0) as f64 / 1000.0;
     let channel = chip.get_attribute("data-channel").and_then(|v| Id::parse(&v));
-    Some((id, recorded, channel.zip(number("data-author"))))
+    let author = chip.get_attribute("data-author").and_then(|v| Id::parse(&v));
+    Some((id, recorded, channel.zip(author)))
 }
 
 /// The part of a voice message's element an event happened on (`play`, `bars`, `speed`, `text`…), and the element.

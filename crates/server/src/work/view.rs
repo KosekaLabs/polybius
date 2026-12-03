@@ -399,7 +399,8 @@ mod tests {
 
     fn channel(id: Id, slug: &str) -> Channel {
         let mut channel: Channel = serde_json::from_value(serde_json::json!({
-            "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
+            "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": crate::ids::u(1),
+            "created_at": 0, "members": [],
         }))
         .unwrap();
         channel.kind = ChannelKind::Channel;

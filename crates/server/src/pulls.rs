@@ -13,9 +13,9 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{Id, words::words};
+use polybius_protocol::words::words;
 use polybius_protocol::{
-    Channel, EditPull, OldId, MergeMethod, MergePull, Mergeable, Message, NewPull, NewReview, PullRef, PullRequest, PullState,
+    Channel, EditPull, Id, MergeMethod, MergePull, Mergeable, Message, NewPull, NewReview, PullRef, PullRequest, PullState,
     PullView, Push, RefUpdate, Review, User, Verdict,
 };
 
@@ -56,18 +56,18 @@ fn verdict_text(verdict: Verdict) -> &'static str {
 
 fn pull_from(row: &turso::Row) -> turso::Result<PullRequest> {
     Ok(PullRequest {
-        id: row.get(0)?,
+        id: row.id(0)?,
         channel_id: row.id(1)?,
         number: row.get(2)?,
         message_id: crate::db::RowIds::id(row, 3)?,
-        author_id: row.get(4)?,
+        author_id: row.id(4)?,
         title: row.get(5)?,
         body: row.get(6)?,
         source: row.get(7)?,
         target: row.get(8)?,
         state: state_from(&row.get::<String>(9)?),
         reviews: Vec::new(),
-        merged_by: row.get(10)?,
+        merged_by: row.id_if_any(10)?,
         merge_commit: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
@@ -89,7 +89,7 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
     if pulls.is_empty() {
         return Ok(pulls);
     }
-    let ids: Vec<OldId> = pulls.iter().map(|p| p.id).collect();
+    let ids: Vec<Id> = pulls.iter().map(|p| p.id).collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
     let mut rows = conn
         .query(
@@ -101,9 +101,9 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let pull_id: OldId = row.get(0)?;
+        let pull_id: Id = row.id(0)?;
         let review = Review {
-            user_id: row.get(1)?,
+            user_id: row.id(1)?,
             verdict: verdict_from(&row.get::<String>(2)?),
             commit: row.get(3)?,
             at: row.get(4)?,
@@ -115,7 +115,7 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
     Ok(pulls)
 }
 
-pub(crate) async fn pull_by_id(db: &Db, id: OldId) -> ApiResult<Option<PullRequest>> {
+pub(crate) async fn pull_by_id(db: &Db, id: Id) -> ApiResult<Option<PullRequest>> {
     Ok(pulls_where(db, "id = ?", vec![id.into()]).await?.pop())
 }
 
@@ -135,7 +135,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// The pull request `id` and its channel, if `me` is in the channel.
-pub async fn accessible_pull(state: &AppState, id: OldId, me: &User) -> ApiResult<(PullRequest, Channel)> {
+pub async fn accessible_pull(state: &AppState, id: Id, me: &User) -> ApiResult<(PullRequest, Channel)> {
     let not_found = || ApiError::NotFound("This pull request does not exist.".into());
     let pull = pull_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     let channel = accessible_channel(&state.db, pull.channel_id, me).await.map_err(|_| not_found())?;
@@ -233,11 +233,12 @@ pub async fn create(
         let message_id = insert_record(&state.db, id, me.id, &text, None).await?;
         let created = now();
         let pull_id = {
+            let pull_id = crate::ids::new();
             let conn = state.db.conn().await;
             conn.execute(
-                "INSERT INTO pull_requests (channel_id, number, message_id, author_id, title, body, source, target, state,
+                "INSERT INTO pull_requests (id, channel_id, number, message_id, author_id, title, body, source, target, state,
                                             created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?9)",
+                 VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?9)",
                 (
                     id,
                     number,
@@ -248,10 +249,11 @@ pub async fn create(
                     form.source.as_str(),
                     form.target.as_str(),
                     created,
+                    pull_id,
                 ),
             )
             .await?;
-            conn.last_insert_rowid()
+            pull_id
         };
         let message = announce(&state, &channel, message_id).await?;
         // Those its description mentions hear of it.
@@ -267,7 +269,7 @@ pub async fn create(
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<PullView>> {
     let (pull, _) = accessible_pull(&state, id, &me).await?;
     let compare = match hosted(&state, pull.channel_id, &me).await {
@@ -297,7 +299,7 @@ pub async fn view(
 }
 
 /// Where a merged or closed pull request's branches stood when it was: where they parted, and its tip.
-pub async fn recorded(db: &Db, id: OldId) -> ApiResult<(Option<String>, Option<String>)> {
+pub async fn recorded(db: &Db, id: Id) -> ApiResult<(Option<String>, Option<String>)> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT base, head FROM pull_requests WHERE id = ?1", [id]).await?;
     Ok(match rows.next().await? {
@@ -344,7 +346,7 @@ async fn repository_since(db: &Db, channel_id: Id) -> ApiResult<Option<i64>> {
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<EditPull>,
 ) -> ApiResult<Json<PullRequest>> {
     to_completion(async move {
@@ -492,7 +494,7 @@ fn tell_author(state: &AppState, pull: &PullRequest, channel: &Channel, me: &Use
 pub async fn review(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<NewReview>,
 ) -> ApiResult<Json<PullRequest>> {
     to_completion(async move {
@@ -532,7 +534,7 @@ pub async fn review(
 pub async fn merge(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<MergePull>,
 ) -> ApiResult<Json<PullRequest>> {
     to_completion(async move {

@@ -263,11 +263,10 @@ pub fn SearchView() -> View {
         if words.is_empty() {
             return Vec::new();
         }
-        let me = store.me_id();
         store.channels.with(|channels| {
             channels
                 .iter()
-                .filter(|c| c.kind == ChannelKind::Channel && c.members.contains(&me))
+                .filter(|c| c.kind == ChannelKind::Channel && c.members.iter().any(|m| store.is_me(*m)))
                 .filter(|c| {
                     let said = format!("{} {} {}", c.display_name, c.name, c.topic).to_lowercase();
                     words.iter().all(|w| said.contains(w.as_str()))

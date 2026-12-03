@@ -5,7 +5,7 @@
 //! server has one, this device keeps it (`keep.rs`), so a reload brings it back to its box rather than losing it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message, OldId, Timestamp};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, Timestamp};
 use sycamore::prelude::*;
 
 use crate::{
@@ -69,12 +69,13 @@ fn may_go(all: &[Leaving], id: &str, waited_enough: bool) -> bool {
 }
 
 /// Whether the message has come into its place's list though its answer never came (the connection lost after the
-/// server took it): a message of the person's with its text, newer than those there when it was sent.
-fn came_through(messages: &[Message], me: OldId, leaving: &Leaving) -> bool {
+/// server took it): a message of the person's (`me`, the one signed in) with its text, newer than those there when it
+/// was sent.
+fn came_through(messages: &[Message], me: Option<Id>, leaving: &Leaving) -> bool {
     let Some(body) = &leaving.body else { return false };
     messages.iter().any(|m| {
         m.created_at > leaving.after
-            && m.author_id == me
+            && Some(m.author_id) == me
             && m.channel_id == leaving.place.0
             && m.thread_root == leaving.place.1
             && m.body == *body
@@ -263,7 +264,7 @@ fn bubble(store: Store, id: String) -> View {
         let usernames: Vec<String> = store.users.with_untracked(|us| us.iter().map(|u| u.username.clone()).collect());
         leaving.map_or_else(Shown::default, |l| shown_of(&usernames, &l))
     });
-    let me = store.me_id();
+    let Some(me) = store.me_id() else { return view! {} };
     let name = store.user(me).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name);
     let picture = avatar(store, me, "h-9 w-9");
     let tag = role_tag_in(store, me, store.current.get_untracked());
@@ -304,7 +305,7 @@ fn bubble(store: Store, id: String) -> View {
 mod tests {
     use super::*;
     use crate::store::Upload;
-    use crate::test_ids::{c, f, m};
+    use crate::test_ids::{c, f, m, u};
 
     /// Where a file sits in a draft's text.
     const OBJECT: char = '\u{FFFC}';
@@ -392,9 +393,9 @@ mod tests {
         assert!(may_go(&all, "b", false));
     }
 
-    fn message(n: i64, author: OldId, body: &str) -> Message {
+    fn message(n: i64, author: i64, body: &str) -> Message {
         serde_json::from_value(serde_json::json!({
-            "id": m(n), "channel_id": c(1), "author_id": author, "thread_root": null, "body": body,
+            "id": m(n), "channel_id": c(1), "author_id": u(author), "thread_root": null, "body": body,
             "created_at": n, "edited_at": null, "reply_count": 0,
         }))
         .unwrap()
@@ -434,10 +435,11 @@ mod tests {
     #[test]
     fn a_message_the_server_took_is_seen() {
         let mut sent = leaving("a", (c(1), None), Vec::new());
-        assert!(!came_through(&[message(11, 7, "Hello")], 7, &sent), "not before it was given to the server");
+        assert!(!came_through(&[message(11, 7, "Hello")], Some(u(7)), &sent), "not before it was given to the server");
         sent.body = Some("Hello".into());
-        assert!(came_through(&[message(11, 7, "Hello")], 7, &sent));
-        assert!(!came_through(&[message(9, 7, "Hello")], 7, &sent), "the same words, said before");
-        assert!(!came_through(&[message(11, 8, "Hello")], 7, &sent), "the same words, by someone else");
+        assert!(came_through(&[message(11, 7, "Hello")], Some(u(7)), &sent));
+        assert!(!came_through(&[message(9, 7, "Hello")], Some(u(7)), &sent), "the same words, said before");
+        assert!(!came_through(&[message(11, 8, "Hello")], Some(u(7)), &sent), "the same words, by someone else");
+        assert!(!came_through(&[message(11, 7, "Hello")], None, &sent), "no one signed in");
     }
 }

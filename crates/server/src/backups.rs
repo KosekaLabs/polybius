@@ -157,7 +157,7 @@ pub(crate) struct Made<'a> {
 /// each workspace's, by its id.
 pub(crate) struct Held<'a> {
     pub accounts: &'a turso::Connection,
-    pub workspaces: Vec<(polybius_protocol::OldId, &'a turso::Connection)>,
+    pub workspaces: Vec<(polybius_protocol::Id, &'a turso::Connection)>,
 }
 
 /// The folders a backup lists of the installation as it was made (`rollback.json` in it): the workspaces' (in the data
@@ -1458,14 +1458,16 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'claude', 'Claude', 'agent', 1, 2);
                  INSERT INTO channels (id, kind, name, created_by, created_at)
-                 VALUES ('{}', 'channel', 'general', 1, 0), ('{}', 'channel', 'design', 1, 0),
-                        ('{}', 'channel', 'team', 1, 0);",
+                 VALUES ('{}', 'channel', 'general', '{u1}', 0), ('{}', 'channel', 'design', '{u1}', 0),
+                        ('{}', 'channel', 'team', '{u1}', 0);",
                 c(1),
                 c(2),
                 c(3),
+                u1 = crate::ids::u(1),
+                u2 = crate::ids::u(2),
             ))
             .await
             .unwrap();

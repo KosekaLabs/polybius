@@ -47,7 +47,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentServerRead, OldId, SERVER_CALLS_KEPT, ServerCall, User, access::Act};
+use polybius_protocol::{AgentServerRead, Id, SERVER_CALLS_KEPT, ServerCall, User, access::Act};
 use serde_json::{Value, json};
 
 use crate::{
@@ -81,19 +81,19 @@ static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// One recording at a time, so none is lost.
 static RECORDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn on_key(agent: OldId) -> String {
+fn on_key(agent: Id) -> String {
     format!("agent_server_read_{agent}")
 }
 
-fn anyone_key(agent: OldId) -> String {
+fn anyone_key(agent: Id) -> String {
     format!("agent_server_read_anyone_{agent}")
 }
 
-fn terminals_key(agent: OldId) -> String {
+fn terminals_key(agent: Id) -> String {
     format!("agent_terminals_unasked_{agent}")
 }
 
-fn calls_key(agent: OldId) -> String {
+fn calls_key(agent: Id) -> String {
     format!("agent_server_calls_{agent}")
 }
 
@@ -102,17 +102,17 @@ async fn flag(state: &AppState, key: &str) -> bool {
 }
 
 /// Whether an admin lets the agent `agent` read the server.
-pub async fn granted(state: &AppState, agent: OldId) -> bool {
+pub async fn granted(state: &AppState, agent: Id) -> bool {
     flag(state, &on_key(agent)).await
 }
 
 /// Whether an admin lets the agent `agent` read the server for anyone's requests, not only admins'.
-async fn for_anyone(state: &AppState, agent: OldId) -> bool {
+async fn for_anyone(state: &AppState, agent: Id) -> bool {
     flag(state, &anyone_key(agent)).await
 }
 
 /// Whether an admin lets the agent `agent` read the admins' terminals.
-async fn reads_terminals(state: &AppState, agent: OldId) -> bool {
+async fn reads_terminals(state: &AppState, agent: Id) -> bool {
     flag(state, &terminals_key(agent)).await
 }
 
@@ -159,7 +159,7 @@ pub async fn may_read(state: &AppState, agent: &User, _asker: &User) -> Result<(
 
 /// Whether what `agent` reads of the server (its files, programs and terminals) may be passed on to `person`: an admin,
 /// or anyone when an admin lets the agent read it for anyone's requests.
-pub async fn for_whom(state: &AppState, agent: OldId, person: &User) -> bool {
+pub async fn for_whom(state: &AppState, agent: Id, person: &User) -> bool {
     is_admin(state, person).await || for_anyone(state, agent).await
 }
 
@@ -311,7 +311,7 @@ fn shown_arguments(tool: &str, arguments: &Value) -> String {
 }
 
 /// Keeps a call among the agent's latest.
-async fn record(state: &AppState, agent: OldId, call: ServerCall) {
+async fn record(state: &AppState, agent: Id, call: ServerCall) {
     let _held = RECORDING.lock().await;
     let mut calls = recent(state, agent).await;
     calls.insert(0, call);
@@ -323,7 +323,7 @@ async fn record(state: &AppState, agent: OldId, call: ServerCall) {
 }
 
 /// The agent's latest calls, newest first.
-async fn recent(state: &AppState, agent: OldId) -> Vec<ServerCall> {
+async fn recent(state: &AppState, agent: Id) -> Vec<ServerCall> {
     crate::db::setting(&state.db, &calls_key(agent))
         .await
         .ok()
@@ -895,7 +895,7 @@ async fn run(state: &AppState, arguments: &Value) -> Result<Value, String> {
 // The settings.
 
 /// The agent `id`, for someone who may give agents access to the server (an admin), else refused.
-async fn agent_for(state: &AppState, access: &Access, id: OldId) -> ApiResult<User> {
+async fn agent_for(state: &AppState, access: &Access, id: Id) -> ApiResult<User> {
     access.require(Act::GiveAgentServerAccess)?;
     crate::auth::user_by_id(&state.db, id)
         .await?
@@ -903,7 +903,7 @@ async fn agent_for(state: &AppState, access: &Access, id: OldId) -> ApiResult<Us
         .ok_or_else(|| ApiError::NotFound("There is no such agent.".into()))
 }
 
-async fn view_of(state: &AppState, agent: OldId) -> AgentServerRead {
+async fn view_of(state: &AppState, agent: Id) -> AgentServerRead {
     AgentServerRead {
         on: granted(state, agent).await,
         anyone: for_anyone(state, agent).await,
@@ -913,7 +913,7 @@ async fn view_of(state: &AppState, agent: OldId) -> AgentServerRead {
 }
 
 /// `GET /api/agents/{id}/server`: whether an agent may read the server, for whom, and its latest reads (admins only).
-pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<OldId>) -> ApiResult<Json<AgentServerRead>> {
+pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<AgentServerRead>> {
     let agent = agent_for(&state, &access, id).await?;
     Ok(Json(view_of(&state, agent.id).await))
 }
@@ -923,7 +923,7 @@ pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<
 pub async fn edit(
     State(state): State<AppState>,
     access: Access,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<AgentServerRead>,
 ) -> ApiResult<Json<AgentServerRead>> {
     let agent = agent_for(&state, &access, id).await?;
@@ -948,7 +948,7 @@ pub(crate) mod tests {
     use crate::agent_tools::tests::{caller, workspace};
 
     /// The agent's latest calls, for other modules' tests.
-    pub(crate) async fn recent_calls(state: &AppState, agent: OldId) -> Vec<ServerCall> {
+    pub(crate) async fn recent_calls(state: &AppState, agent: Id) -> Vec<ServerCall> {
         recent(state, agent).await
     }
 
@@ -960,7 +960,7 @@ pub(crate) mod tests {
         std::fs::canonicalize(&root).unwrap()
     }
 
-    async fn set(state: &AppState, agent: OldId, on: bool, anyone: bool) {
+    async fn set(state: &AppState, agent: Id, on: bool, anyone: bool) {
         crate::db::set_setting(&state.db, &on_key(agent), on.then_some("1")).await.unwrap();
         crate::db::set_setting(&state.db, &anyone_key(agent), anyone.then_some("1")).await.unwrap();
     }
@@ -995,7 +995,7 @@ pub(crate) mod tests {
         assert!(call(&state, &for_ada, "server_list", &json!({ "path": "/" })).await.is_err());
         // Every call was recorded, newest first, with who asked and how it went.
         let calls = recent(&state, agent.id).await;
-        let seen: Vec<(&str, OldId, &str)> = calls.iter().map(|c| (c.tool.as_str(), c.asked_by, c.outcome.as_str())).collect();
+        let seen: Vec<(&str, Id, &str)> = calls.iter().map(|c| (c.tool.as_str(), c.asked_by, c.outcome.as_str())).collect();
         assert_eq!(seen[0], ("server_list", ada.id, &*calls[0].outcome));
         assert!(calls[0].outcome.starts_with("refused"));
         assert_eq!((seen[1].0, seen[1].1, seen[1].2), ("server_list", bo.id, "ok"));
@@ -1021,10 +1021,10 @@ pub(crate) mod tests {
             let state = state.clone();
             async move { Access { standing: crate::access::standing(&state.db, &user).await.unwrap(), me: user } }
         };
-        let put_all = |access: Access, id: OldId, on: bool, anyone: bool, terminals: bool| {
+        let put_all = |access: Access, id: Id, on: bool, anyone: bool, terminals: bool| {
             edit(State(state.clone()), access, Path(id), Json(AgentServerRead { on, anyone, terminals, calls: Vec::new() }))
         };
-        let put = |access: Access, id: OldId, on: bool, anyone: bool| put_all(access, id, on, anyone, false);
+        let put = |access: Access, id: Id, on: bool, anyone: bool| put_all(access, id, on, anyone, false);
         assert!(matches!(view(State(state.clone()), access_of(bo).await, Path(agent.id)).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(put(access_of(bo).await, agent.id, true, false).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(put(access_of(agent).await, agent.id, true, false).await, Err(ApiError::Forbidden(_))));

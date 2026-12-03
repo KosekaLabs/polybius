@@ -172,6 +172,7 @@ fn lines_in(given: &Value) -> Result<usize, String> {
 mod tests {
     use super::*;
     use crate::ids::c;
+    use polybius_protocol::Id;
     use crate::agent_tools::tests::{caller, workspace};
 
     #[tokio::test]
@@ -231,7 +232,7 @@ mod tests {
         assert_eq!(cards().await, 0, "no card was posted");
         // Every read is kept among the agent's latest calls, newest first, never what it showed.
         let recorded = crate::server_read::tests::recent_calls(&state, agent).await;
-        let seen: Vec<(&str, &str, i64)> = recorded.iter().map(|c| (c.tool.as_str(), c.outcome.as_str(), c.asked_by)).collect();
+        let seen: Vec<(&str, &str, Id)> = recorded.iter().map(|c| (c.tool.as_str(), c.outcome.as_str(), c.asked_by)).collect();
         assert_eq!(seen, [("terminal", "read", users[1].id), ("terminal", "read", users[0].id)]);
         assert_eq!(recorded[0].arguments, "Terminal 1, last 20 lines: To see the deploy's error.");
         assert!(recorded.iter().all(|c| !c.arguments.contains("ghp_")));

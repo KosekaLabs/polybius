@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Channel, ChannelKind, Device, Id, OldId, PartyProfile, Role, TimeConnected, Timestamp, User, access};
+use polybius_protocol::{Channel, ChannelKind, Device, Id, PartyProfile, Role, TimeConnected, Timestamp, User, access};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -537,7 +537,7 @@ fn tip_of(element: &web_sys::Element, frame: &web_sys::Element) -> Option<Tip> {
 }
 
 /// A party's profile, for the stage.
-pub fn party_profile(store: Store, id: OldId) -> View {
+pub fn party_profile(store: Store, id: Id) -> View {
     let project = create_signal(None::<Id>);
     let profile = create_signal(None::<PartyProfile>);
     let loading = create_signal(true);
@@ -706,7 +706,7 @@ pub(crate) fn elsewhere(shared: &[polybius_protocol::SharedWorkspace], here: Opt
 
 /// Who they are: their picture, name, role and handle, what they run, their GitHub account if they linked one, and
 /// their bio.
-fn header(store: Store, id: OldId) -> View {
+fn header(store: Store, id: Id) -> View {
     let who = create_selector(move || store.user(id));
     let running = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
@@ -927,7 +927,7 @@ fn local_midnight(day: i64) -> Timestamp {
 /// each with arrows to the one before and after): its total and daily average, its bars, the hours of the day, and for a
 /// person, the shares of a phone, a laptop and a desktop. Projects do not filter it. When recording began is said when the period
 /// starts before. `since` follows when recording began, for the footer.
-fn time_section(id: OldId, agent: bool, since: Signal<Option<Timestamp>>) -> View {
+fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
     let period = create_signal(Period::Week);
     let back = create_signal(0_i64);
     let data = create_signal(None::<TimeConnected>);
@@ -1259,7 +1259,7 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
     };
     let scope = if store.may(access::Act::ReachEveryChannel) {
         tr("As a head, you see all of their projects and conversations.")
-    } else if store.me_id() == data.party {
+    } else if store.is_me(data.party) {
         tr("Others see only what they share with you.")
     } else {
         tr("Only the projects and conversations you share with them count.")
@@ -1271,13 +1271,14 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ids::u;
 
     #[test]
     fn a_profile_says_what_they_run_as_far_as_one_shares_it() {
-        let user = |id: OldId, role: Role| User {
-            id,
-            username: format!("u{id}"),
-            display_name: format!("U{id}"),
+        let user = |n: i64, role: Role| User {
+            id: u(n),
+            username: format!("u{n}"),
+            display_name: format!("U{n}"),
             role,
             is_agent: role == Role::Agent,
             avatar: None,
@@ -1287,17 +1288,17 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let channel = |n: i64, name: &str, members: &[OldId], leads: &[OldId]| Channel {
+        let channel = |n: i64, name: &str, members: &[i64], leads: &[i64]| Channel {
             id: crate::test_ids::c(n),
             kind: ChannelKind::Channel,
             name: name.to_lowercase(),
             display_name: name.to_owned(),
             topic: String::new(),
-            members: members.to_vec(),
+            members: members.iter().copied().map(u).collect(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
-            leads: leads.to_vec(),
+            leads: leads.iter().copied().map(u).collect(),
             picture: None,
             archived_at: None,
             versioning: Default::default(),

@@ -18,13 +18,6 @@ pub fn new() -> Id {
     })
 }
 
-/// The identifier the person numbered `user` has where a record names people by identifiers already (a memory's
-/// member, see `memory::Audience::Member`): the one their number gives them (`Id::of_number`), as every person will
-/// have once people are named by identifiers too.
-pub fn person(user: polybius_protocol::OldId) -> Id {
-    Id::of_number(polybius_protocol::Kind::User, user)
-}
-
 /// A new identifier, drawn at random, as text: never digits alone, so it never reads as a number.
 pub fn random() -> String {
     new().to_string()
@@ -48,6 +41,49 @@ pub fn c(n: i64) -> Id {
 #[cfg(test)]
 pub fn f(n: i64) -> Id {
     Id::of_number(polybius_protocol::Kind::Attachment, n)
+}
+
+/// The party (a person or an agent) the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn u(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::User, n)
+}
+
+/// The model provider the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn provider(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Provider, n)
+}
+
+/// The device the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn device(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Device, n)
+}
+
+/// The memory the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn memory(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Memory, n)
+}
+
+/// The terminal the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn terminal(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Terminal, n)
+}
+
+/// The workspace the tests number `n` (see `m`): an installation's first is `w(1)`.
+#[cfg(test)]
+pub fn w(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Workspace, n)
+}
+
+/// Two identifiers in a fixed order that means nothing (their text's): to break a tie between records alike in all
+/// that orders them (two made in the same millisecond), the same way each time. Never an order of their own: an
+/// identifier is not a count.
+pub fn fixed_order(a: &Id, b: &Id) -> std::cmp::Ordering {
+    a.as_str().cmp(b.as_str())
 }
 
 /// `ids` with each identifier once, where it first stands.
@@ -99,6 +135,16 @@ pub fn is_id(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parties the tests name by a constant (`const ADA: Id = Id::constant(…)`) are those `u` numbers.
+    #[test]
+    fn the_tests_constant_parties_are_their_numbers() {
+        let constants = ["1whtsi9ed62m", "8bha1d9o3190", "i0yofyljcuf5", "5ombsnk6zjkk", "67m3q4tdhbqk"];
+        for (n, text) in (1..).zip(constants) {
+            assert_eq!(Id::constant(text), u(n));
+        }
+        assert_eq!(Id::constant("9oxzf32sj53a"), u(9));
+    }
 
     #[test]
     fn bytes_in_hexadecimal() {

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{OldId, Task, TaskOutcome, TaskState, User};
+use polybius_protocol::{Id, Task, TaskOutcome, TaskState, User};
 use serde_json::{Value, json};
 
 use super::{Caller, Target, failed, target};
@@ -111,14 +111,14 @@ async fn of_its_channel(state: &AppState, caller: &Caller, list: &List) -> Resul
 }
 
 /// Everyone, by id, to say who is who.
-async fn handles(state: &AppState) -> Result<HashMap<OldId, String>, String> {
+async fn handles(state: &AppState) -> Result<HashMap<Id, String>, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     Ok(users.into_iter().map(|u: User| (u.id, format!("@{}", u.username))).collect())
 }
 
 /// A task as the tools show it (its text cut short in a list, unless `whole`).
-fn shown(task: &Task, list: &List, who: &HashMap<OldId, String>, whole: bool) -> Value {
-    let name = |id: OldId| who.get(&id).cloned().unwrap_or_else(|| "someone no longer here".to_owned());
+fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Value {
+    let name = |id: Id| who.get(&id).cloned().unwrap_or_else(|| "someone no longer here".to_owned());
     let mut text = task.text.clone();
     let cut = !whole && text.chars().count() > TEXT_IN_LIST;
     if cut {

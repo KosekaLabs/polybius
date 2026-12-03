@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Call, CallAction, CallLeg, Event, Id, OldId, Timestamp};
+use polybius_protocol::{Call, CallAction, CallLeg, Event, Id, Timestamp};
 use serde_json::json;
 
 use crate::AppState;
@@ -27,7 +27,7 @@ struct Running {
     serial: u64,
     direct: bool,
     /// Who is told of it: the conversation's people as it began.
-    members: Vec<OldId>,
+    members: Vec<Id>,
     /// Whether two people were in it at once.
     answered: bool,
 }
@@ -43,15 +43,15 @@ pub struct Calls {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
     /// To the conversation's people: the call as it is now.
-    Changed { members: Vec<OldId>, call: Call },
+    Changed { members: Vec<Id>, call: Call },
     /// To the conversation's people: its call ended.
-    Ended { members: Vec<OldId>, channel_id: Id },
+    Ended { members: Vec<Id>, channel_id: Id },
     /// To one page: it is in the call now.
     Joined { leg: u64, channel_id: Id, others: Vec<u64> },
     /// To one page: what another said to it.
     Relay { to: u64, channel_id: Id, from: u64, data: String },
     /// A call began: ring these people's devices, and stop ringing after `RING` (`serial` names the call).
-    Ring { channel_id: Id, serial: u64, rung: Vec<OldId>, caller: OldId },
+    Ring { channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id },
 }
 
 /// A conversation, as a call needs it.
@@ -60,14 +60,14 @@ pub struct Place {
     pub channel_id: Id,
     pub direct: bool,
     /// Its people, in the order the server keeps.
-    pub members: Vec<OldId>,
+    pub members: Vec<Id>,
     /// Those of its people who can take a call (not its agents).
-    pub people: Vec<OldId>,
+    pub people: Vec<Id>,
 }
 
 impl Calls {
     /// The calls under way in `me`'s conversations, the oldest first.
-    pub fn of(&self, me: OldId) -> Vec<Call> {
+    pub fn of(&self, me: Id) -> Vec<Call> {
         let mut calls: Vec<Call> = self.running.values().filter(|r| r.members.contains(&me)).map(|r| r.call.clone()).collect();
         calls.sort_by(|a, b| (a.started_at, a.channel_id.as_str()).cmp(&(b.started_at, b.channel_id.as_str())));
         calls
@@ -90,13 +90,13 @@ impl Calls {
     }
 
     /// `me` calls the place's people from page `leg`, or joins its call if one is under way.
-    pub fn start(&mut self, place: &Place, me: OldId, leg: u64, video: bool, now: Timestamp) -> Vec<Out> {
+    pub fn start(&mut self, place: &Place, me: Id, leg: u64, video: bool, now: Timestamp) -> Vec<Out> {
         if self.running.contains_key(&place.channel_id) {
             return self.join(place.channel_id, me, leg, video);
         }
         self.next_serial += 1;
         let serial = self.next_serial;
-        let rung: Vec<OldId> = place.people.iter().copied().filter(|p| *p != me).collect();
+        let rung: Vec<Id> = place.people.iter().copied().filter(|p| *p != me).collect();
         let call = Call {
             channel_id: place.channel_id,
             started_by: me,
@@ -118,7 +118,7 @@ impl Calls {
     }
 
     /// `me` joins the conversation's call from page `leg` (answers it).
-    pub fn join(&mut self, channel_id: Id, me: OldId, leg: u64, video: bool) -> Vec<Out> {
+    pub fn join(&mut self, channel_id: Id, me: Id, leg: u64, video: bool) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         if !running.members.contains(&me) || running.call.legs.iter().any(|l| l.leg == leg) {
             return Vec::new();
@@ -147,7 +147,7 @@ impl Calls {
     }
 
     /// `me` declines the conversation's call, on all their devices.
-    pub fn decline(&mut self, channel_id: Id, me: OldId) -> Vec<Out> {
+    pub fn decline(&mut self, channel_id: Id, me: Id) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         if !running.call.ringing.contains(&me) {
             return Vec::new();
@@ -213,14 +213,11 @@ impl Calls {
 
 /// How many people are in a call (one with two devices in it counts once).
 fn people_in(call: &Call) -> usize {
-    let mut people: Vec<OldId> = call.legs.iter().map(|l| l.user_id).collect();
-    people.sort_unstable();
-    people.dedup();
-    people.len()
+    call.legs.iter().map(|l| l.user_id).collect::<std::collections::HashSet<Id>>().len()
 }
 
 /// The conversation `channel_id`, as a call needs it, if `me` is one of its people.
-async fn place(state: &AppState, channel_id: Id, me: OldId) -> Option<Place> {
+async fn place(state: &AppState, channel_id: Id, me: Id) -> Option<Place> {
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten()?;
     if !channel.members.contains(&me) {
         return None;
@@ -237,7 +234,7 @@ async fn place(state: &AppState, channel_id: Id, me: OldId) -> Option<Place> {
 }
 
 /// What `me`'s page `leg` does about a call.
-pub async fn act(state: &AppState, me: OldId, leg: u64, action: CallAction) {
+pub async fn act(state: &AppState, me: Id, leg: u64, action: CallAction) {
     let out = match action {
         CallAction::Start { channel_id, video } => {
             let Some(place) = place(state, channel_id, me).await else { return };
@@ -293,7 +290,7 @@ fn tell(state: &AppState, out: Vec<Out>) -> Vec<Out> {
 }
 
 /// Rings `rung`'s devices through a notification (their pages ring by themselves), and stops ringing after `RING`.
-async fn ring(state: &AppState, channel_id: Id, serial: u64, rung: Vec<OldId>, caller: OldId) {
+async fn ring(state: &AppState, channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id) {
     let name = crate::auth::user_by_id(&state.db, caller).await.ok().flatten().map(|u| u.display_name).unwrap_or_default();
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
     let in_channel =
@@ -351,12 +348,12 @@ fn ice_servers(given: Option<&str>, username: Option<String>, password: Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::c;
+    use crate::ids::{c, u};
 
-    const ADA: OldId = 1;
-    const BO: OldId = 2;
-    const CY: OldId = 3;
-    const AGENT: OldId = 9;
+    const ADA: Id = Id::constant("1whtsi9ed62m"); // u(1)
+    const BO: Id = Id::constant("8bha1d9o3190"); // u(2)
+    const CY: Id = Id::constant("i0yofyljcuf5"); // u(3)
+    const AGENT: Id = Id::constant("9oxzf32sj53a"); // u(9)
 
     fn direct() -> Place {
         Place { channel_id: c(10), direct: true, members: vec![ADA, BO], people: vec![ADA, BO] }
@@ -394,7 +391,7 @@ mod tests {
         assert!(!out.iter().any(|o| matches!(o, Out::Ring { .. })));
         // A page joins once; one not of its people never.
         assert!(calls.join(c(20), CY, 300, false).is_empty());
-        assert!(calls.join(c(20), 42, 400, false).is_empty());
+        assert!(calls.join(c(20), u(42), 400, false).is_empty());
     }
 
     #[test]
@@ -494,7 +491,7 @@ mod tests {
         calls.gone(200);
         assert_eq!(calls.call(c(20)).unwrap().legs.len(), 1);
         assert_eq!(calls.of(BO).len(), 1, "its people still see it");
-        assert!(calls.of(42).is_empty());
+        assert!(calls.of(u(42)).is_empty());
     }
 
     #[test]

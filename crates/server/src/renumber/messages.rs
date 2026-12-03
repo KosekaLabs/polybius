@@ -3,18 +3,17 @@
 //! file's. As it is frozen with its step, nothing outside it uses it.
 //!
 //! Before the tables are made again, each message's moment is made its place in the order messages were posted in
-//! (`in_order`): no two share one, those of one moment ordered by their numbers. What compared message numbers (a read mark, how far an agent's session read, how far a conversion went) gets that
-//! position instead (`positions`). Then the texts that name a message or a file by its number say its identifier
+//! (`renumber::in_order`): no two share one, those of one moment ordered by their numbers. What compared message
+//! numbers (a read mark, how far an agent's session read, how far a conversion went) gets that position instead
+//! (`positions`). Then the texts that name a message or a file by its number say its identifier
 //! (`texts`): a file's mark in a message (in every version of its history too), and a link to a message.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use polybius_protocol::{Id, Kind};
 use regex::{Captures, Regex};
 
-use super::{Column, column, rebuild, record};
-use crate::message_edits::delta;
+use super::{Column, Texts, column, in_order, position_of, rebuild, record, rewrite_histories, rewrite_texts};
 
 const M: Kind = Kind::Message;
 const F: Kind = Kind::Attachment;
@@ -75,7 +74,7 @@ pub(crate) const SQL: &str = "
 /// What the step makes in Rust, in its transaction (see the module's words).
 pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<Output = turso::Result<()>> + Send + '_>> {
     Box::pin(async move {
-        in_order(conn).await?;
+        in_order(conn, "messages").await?;
         positions(conn).await?;
         texts(conn).await?;
         copies_noted(conn).await?;
@@ -95,60 +94,25 @@ pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<
     })
 }
 
-/// Each message's moment its place in the order messages were posted in: by their moments, those of the same moment by
-/// their numbers, each moved forward a millisecond where it shared one with the one before it, so that no two share
-/// one and each keeps the moment it shows, or one a few milliseconds later; never at 0 or before, the place before
-/// every message (`chat::BEFORE_EVERY`), nor later than now (a clock set wrong once would otherwise put every message
-/// posted since after its moment, a new message being placed after the newest: see `chat::insert_message`).
-///
-/// (By moments rather than numbers: each keeps the moment it shows. Where the two orders disagree, a clock stepped
-/// back, a few messages show in another order, and what compared numbers takes the newest moment of those numbered up
-/// to it: see `position_of`.)
-async fn in_order(conn: &turso::Connection) -> turso::Result<()> {
-    let now = crate::db::now();
-    let mut moved = Vec::new();
-    let mut rows = conn.query("SELECT id, created_at FROM messages ORDER BY MIN(created_at, ?1), id", [now]).await?;
-    let mut last = 0_i64;
-    while let Some(row) = rows.next().await? {
-        let (id, at) = (row.get::<i64>(0)?, row.get::<i64>(1)?);
-        let placed = at.min(now).max(last.saturating_add(1));
-        if placed != at {
-            moved.push((id, placed));
-        }
-        last = placed;
-    }
-    drop(rows);
-    for (id, at) in moved {
-        conn.execute("UPDATE messages SET created_at = ?2 WHERE id = ?1", (id, at)).await?;
-    }
-    Ok(())
-}
-
-/// The position (see `in_order`) of the message numbered by `column` (in SQL): the newest moment of the messages
-/// numbered up to it (0: none), so that every message a comparison of numbers counted as up to it still is (a read
-/// one is never new again).
-fn position_of(column: &str) -> String {
-    format!("COALESCE((SELECT MAX(created_at) FROM messages WHERE id <= {column}), 0)")
-}
-
 /// What compared message numbers compares positions: a read mark (`reads.upto_at`), how far an agent's session read
 /// in a place (`agent_sessions.seen_upto`), how far a step of a renamed channel's links went through a workspace's
 /// messages, and how far the conversion of the histories went.
 async fn positions(conn: &turso::Connection) -> turso::Result<()> {
     conn.execute("ALTER TABLE reads ADD COLUMN upto_at INTEGER NOT NULL DEFAULT 0", ()).await?;
-    conn.execute(&format!("UPDATE reads SET upto_at = {}", position_of("reads.message_id")), ()).await?;
+    conn.execute(&format!("UPDATE reads SET upto_at = {}", position_of("messages", "reads.message_id")), ()).await?;
     conn.execute("ALTER TABLE agent_sessions ADD COLUMN seen_upto INTEGER NOT NULL DEFAULT 0", ()).await?;
-    conn.execute(&format!("UPDATE agent_sessions SET seen_upto = {}", position_of("agent_sessions.seen")), ()).await?;
+    let seen = position_of("messages", "agent_sessions.seen");
+    conn.execute(&format!("UPDATE agent_sessions SET seen_upto = {seen}"), ()).await?;
     for table in ["slug_links_done", "workspace_links_done"] {
         // (What it stops at: every message it would have gone through, and maybe a few more. How far it went: back to
         // the start, before every message, where `in_order` places none, as a message's links followed already are
         // left as they are, and one skipped would never follow.)
-        let to = position_of(&format!("{table}.upto"));
+        let to = position_of("messages", &format!("{table}.upto"));
         conn.execute(&format!("UPDATE {table} SET upto = {to} WHERE upto <> 0"), ()).await?;
         conn.execute(&format!("UPDATE {table} SET cursor = 0"), ()).await?;
     }
     let through = "message_edits_by_id_through";
-    let to = position_of("CAST(value AS INTEGER)");
+    let to = position_of("messages", "CAST(value AS INTEGER)");
     conn.execute(&format!("UPDATE settings SET value = CAST({to} AS TEXT) WHERE key = ?1"), [through]).await?;
     Ok(())
 }
@@ -200,7 +164,7 @@ pub(crate) fn renamed(text: &str) -> String {
 /// histories, memories and their earlier texts, tasks, proposed instructions and requests' words; and the files of the
 /// drafts, by their identifiers.
 async fn texts(conn: &turso::Connection) -> turso::Result<()> {
-    let fields: &[(&str, &str, &[&str])] = &[
+    let fields: Texts = &[
         ("messages", "id", &["body"]),
         ("memories", "id", &["text", "summary"]),
         ("memory_revisions", "rowid", &["text", "summary"]),
@@ -208,26 +172,8 @@ async fn texts(conn: &turso::Connection) -> turso::Result<()> {
         ("instructions_proposals", "request_id", &["content"]),
         ("agent_requests", "message_id", &["summary", "result"]),
     ];
-    for (table, key, columns) in fields {
-        for c in *columns {
-            let mut changed = Vec::new();
-            let sql = format!("SELECT {key}, {c} FROM {table} WHERE {c} LIKE '%m=%' OR {c} LIKE '%' || char(65532) || '%'");
-            let mut rows = conn.query(&sql, ()).await?;
-            while let Some(row) = rows.next().await? {
-                let (k, text) = (row.get_value(0)?, row.get::<Option<String>>(1)?);
-                let Some(text) = text else { continue };
-                let after = renamed(&text);
-                if after != text {
-                    changed.push((k, after));
-                }
-            }
-            drop(rows);
-            for (k, after) in changed {
-                conn.execute(&format!("UPDATE {table} SET {c} = ?2 WHERE {key} = ?1"), (k, after)).await?;
-            }
-        }
-    }
-    histories(conn).await?;
+    rewrite_texts(conn, fields, &["'%m=%'", "'%' || char(65532) || '%'"], renamed).await?;
+    rewrite_histories(conn, renamed).await?;
     let mut drafts = Vec::new();
     let mut rows = conn.query("SELECT rowid, attachments FROM drafts WHERE attachments <> ''", ()).await?;
     while let Some(row) = rows.next().await? {
@@ -243,43 +189,6 @@ async fn texts(conn: &turso::Connection) -> turso::Result<()> {
         conn.execute("UPDATE drafts SET attachments = ?2 WHERE rowid = ?1", (row, named.join(","))).await?;
     }
     Ok(())
-}
-
-/// Every message's history with each of its versions renamed (see `renamed`): its first version kept as its text, each
-/// edit as the delta from the version before, both renamed. A history that cannot be read back (damaged) is left.
-async fn histories(conn: &turso::Connection) -> turso::Result<()> {
-    let mut kept: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
-    let mut rows = conn.query("SELECT message_id, n, change FROM message_edits ORDER BY message_id, n", ()).await?;
-    while let Some(row) = rows.next().await? {
-        kept.entry(row.get::<i64>(0)?).or_default().push((row.get::<i64>(1)?, row.get::<String>(2)?));
-    }
-    drop(rows);
-    for (message, edits) in kept {
-        let Some(versions) = read_back(&edits) else { continue };
-        let renamed: Vec<String> = versions.iter().map(|v| renamed(v)).collect();
-        if renamed == versions {
-            continue;
-        }
-        for (i, (n, _)) in edits.iter().enumerate() {
-            let change = match i {
-                0 => renamed[0].clone(),
-                _ => delta::to_json(&delta::between(&renamed[i - 1], &renamed[i])),
-            };
-            conn.execute("UPDATE message_edits SET change = ?3 WHERE message_id = ?1 AND n = ?2", (message, *n, change)).await?;
-        }
-    }
-    Ok(())
-}
-
-/// The versions a history's rows make (its first text, then each edit's delta), or none if they do not read back.
-fn read_back(edits: &[(i64, String)]) -> Option<Vec<String>> {
-    let (first, rest) = edits.split_first()?;
-    let mut versions = vec![first.1.clone()];
-    for (_, change) in rest {
-        let before = versions.last()?;
-        versions.push(delta::apply(before, &delta::from_json(change).ok()?).ok()?);
-    }
-    Some(versions)
 }
 
 #[cfg(test)]
@@ -317,7 +226,7 @@ mod tests {
         )
         .await
         .unwrap();
-        in_order(&conn).await.unwrap();
+        in_order(&conn, "messages").await.unwrap();
         let mut rows = conn.query("SELECT id, created_at FROM messages ORDER BY id", ()).await.unwrap();
         let mut placed = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
@@ -326,10 +235,4 @@ mod tests {
         assert_eq!(placed, [(1, 1), (2, 2), (3, 100), (4, 2000), (5, 400), (6, 401), (7, 402), (8, 2001)]);
     }
 
-    #[test]
-    fn a_history_reads_back_or_is_left() {
-        let edits = vec![(0, "Hello \u{FFFC}3\u{FFFC}".to_owned()), (1, r#"[6,-3,"world"]"#.to_owned())];
-        assert_eq!(read_back(&edits), Some(vec!["Hello \u{FFFC}3\u{FFFC}".to_owned(), "Hello world".to_owned()]));
-        assert_eq!(read_back(&[(0, "a".to_owned()), (1, "[5]".to_owned())]), None);
-    }
 }

@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
 };
 
-use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id, OldId};
+use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 
@@ -548,16 +548,19 @@ pub fn readable(body: &str, files: &[Attachment]) -> String {
 }
 
 /// The others' drafts in a place, by when they began (their writers, in that order).
-pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id>, me: OldId) -> Vec<OldId> {
-    let mut here: Vec<&SharedDraft> =
-        drafts.iter().filter(|d| d.channel_id == channel_id && d.thread_root == thread_root && d.user_id != me).collect();
-    here.sort_by_key(|d| (d.started_at, d.user_id));
+pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id>, me: Option<Id>) -> Vec<Id> {
+    let mut here: Vec<&SharedDraft> = drafts
+        .iter()
+        .filter(|d| d.channel_id == channel_id && d.thread_root == thread_root && Some(d.user_id) != me)
+        .collect();
+    // (Begun at the same moment, in a fixed order that means nothing.)
+    here.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.user_id.as_str().cmp(b.user_id.as_str())));
     here.into_iter().map(|d| d.user_id).collect()
 }
 
 /// One of the others' drafts, live: faded, with its writer's picture, name and role, "Writing…" (or "Recording…"), its
 /// text as it will read once sent, and its files.
-fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: OldId) -> View {
+fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter().find(|d| d.user_id == user_id && d.channel_id == channel_id && d.thread_root == thread_root).cloned()
@@ -622,7 +625,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: OldId)
 /// Someone's draft in the thread of the message `root`, under that message in the conversation: their picture and
 /// name, "Writing…" (or "Recording…"), the start of what they write, faded; pressed, it opens the thread. It shows from
 /// the draft's first word, so an answer starting a thread is seen, and its thread opened, before it is sent.
-pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: OldId) -> View {
+pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter()
@@ -671,7 +674,7 @@ pub fn live_bubbles(store: Store, channel_id: Id, thread_root: Option<Id>) -> Vi
 mod tests {
     use super::*;
 
-    use crate::test_ids::{c, m};
+    use crate::test_ids::{c, m, u};
 
     /// The place the tests write in.
     fn here() -> DraftKey {
@@ -762,8 +765,8 @@ mod tests {
 
     #[test]
     fn the_others_drafts_in_a_place() {
-        let draft = |user_id, thread_root, started_at| SharedDraft {
-            user_id,
+        let draft = |user, thread_root, started_at| SharedDraft {
+            user_id: u(user),
             channel_id: c(4),
             thread_root,
             body: "x".into(),
@@ -776,9 +779,9 @@ mod tests {
         };
         let all = vec![draft(3, None, 30), draft(1, None, 10), draft(2, None, 20), draft(5, Some(m(8)), 5)];
         // One's own is left out (one writes in one's own bubble), the thread's are its own.
-        assert_eq!(writers_in(&all, c(4), None, 2), vec![1, 3]);
-        assert_eq!(writers_in(&all, c(4), Some(m(8)), 2), vec![5]);
-        assert!(writers_in(&all, c(9), None, 2).is_empty());
+        assert_eq!(writers_in(&all, c(4), None, Some(u(2))), vec![u(1), u(3)]);
+        assert_eq!(writers_in(&all, c(4), Some(m(8)), Some(u(2))), vec![u(5)]);
+        assert!(writers_in(&all, c(9), None, Some(u(2))).is_empty());
     }
 
     #[test]

@@ -14,9 +14,9 @@
 //! minutes at most); otherwise it works on it as it does when someone comes back online (`wake`), and may send nothing
 //! (only what it sends with its tools is ever posted). Its `downloads` tool looks up the same.
 
-use polybius_protocol::{Attachment, Channel, Id, Message, OldId, User};
+use polybius_protocol::{Attachment, Channel, Id, Message, User};
 
-use crate::{
+use crate::{db::RowIds, 
     AppState,
     db::Db,
     error::{ApiError, ApiResult},
@@ -67,7 +67,7 @@ pub fn counts(range: Option<&str>) -> bool {
 /// A person's fetches of a file, of one kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
-    pub user: OldId,
+    pub user: Id,
     pub kind: Fetch,
     pub first_at: i64,
     pub last_at: i64,
@@ -77,7 +77,7 @@ pub struct Fetched {
 /// `who` fetched `attachment` (sent by `uploader` with the message `message`) as `kind`: kept if an agent sent it and
 /// `who` is a person other than whoever sent it, and the agent is told at their first download. In the background: the
 /// file is served meanwhile.
-pub fn fetched(state: &AppState, who: &User, attachment: &Attachment, uploader: OldId, message: Id, kind: Fetch) {
+pub fn fetched(state: &AppState, who: &User, attachment: &Attachment, uploader: Id, message: Id, kind: Fetch) {
     if who.is_agent || who.id == uploader {
         return;
     }
@@ -103,7 +103,7 @@ pub fn fetched(state: &AppState, who: &User, attachment: &Attachment, uploader: 
 }
 
 /// Keeps that `user` fetched `attachment` as `kind` at `at`: answers whether it is their first fetch of that kind.
-pub(crate) async fn record(db: &Db, attachment: Id, user: OldId, kind: Fetch, at: i64) -> ApiResult<bool> {
+pub(crate) async fn record(db: &Db, attachment: Id, user: Id, kind: Fetch, at: i64) -> ApiResult<bool> {
     // (The connection is held from the read to the write: no other fetch is kept in between.)
     let conn = db.conn().await;
     let mut rows = conn
@@ -152,7 +152,7 @@ pub(crate) async fn fetches(db: &Db, attachment: Id) -> ApiResult<Vec<Fetched>> 
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
         let kind = if row.get::<String>(1)? == "download" { Fetch::Download } else { Fetch::View };
-        found.push(Fetched { user: row.get(0)?, kind, first_at: row.get(2)?, last_at: row.get(3)?, times: row.get(4)? });
+        found.push(Fetched { user: row.id(0)?, kind, first_at: row.get(2)?, last_at: row.get(3)?, times: row.get(4)? });
     }
     Ok(found)
 }
@@ -238,7 +238,7 @@ async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{c, f, m};
+    use crate::ids::{c, f, m, u};
 
     #[test]
     fn a_download_is_asked_for_or_a_file_the_page_cannot_show() {
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn the_notice_says_who_what_where_and_when() {
         let ada = User {
-            id: 1,
+            id: u(1),
             username: "ada".into(),
             display_name: "Ada".into(),
             role: polybius_protocol::Role::Head,
@@ -326,9 +326,12 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES ('{}', 4, 'plot.png', 'image/png', 3, 'image', 0), ('{}', 2, 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
+                 VALUES ('{}', '{u4}', 'plot.png', 'image/png', 3, 'image', 0),
+                        ('{}', '{u2}', 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
                 f(1),
-                f(2)
+                f(2),
+                u2 = crate::ids::u(2),
+                u4 = crate::ids::u(4),
             ))
             .await
             .unwrap();
@@ -360,7 +363,7 @@ mod tests {
         fetch(cy, f(1), "", Some("bytes=100-")).await;
         fetch(agent, f(1), "?download=1", None).await;
         fetch(cy, f(2), "?download=1", None).await;
-        let kept: Vec<(OldId, Fetch)> = fetches(&state.db, f(1)).await.unwrap().iter().map(|f| (f.user, f.kind)).collect();
+        let kept: Vec<(Id, Fetch)> = fetches(&state.db, f(1)).await.unwrap().iter().map(|f| (f.user, f.kind)).collect();
         assert_eq!(kept, [(bo.id, Fetch::View), (bo.id, Fetch::Download)]);
         assert!(fetches(&state.db, f(2)).await.unwrap().is_empty());
         drop(state);

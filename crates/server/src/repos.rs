@@ -1775,6 +1775,7 @@ fn split_patches(text: &str) -> Vec<Patch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     #[test]
     fn imports_reach_only_the_internet() {
@@ -1881,7 +1882,7 @@ mod tests {
 
     fn someone(github: Option<(&str, i64)>) -> User {
         User {
-            id: 7,
+            id: u(7),
             username: "ada".into(),
             display_name: "Ada <Lovelace>".into(),
             role: polybius_protocol::Role::Member,
@@ -1969,22 +1970,21 @@ mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0)",
-                (),
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES (?1, 'ada', 'Ada', 'head', 0, 1)",
+                [u(1)],
             )
             .await
             .unwrap();
-        let ada = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        let ada = crate::auth::user_by_id(&state.db, u(1)).await.unwrap().unwrap();
         (state, ada)
     }
 
     /// A channel, its repository made.
     async fn channel(state: &AppState, name: &str) -> Id {
         let conn = state.db.conn().await;
-        conn.execute("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', ?2, 1, 0)", (crate::ids::new(), name))
-            .await
-            .unwrap();
+        let made = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', ?2, ?3, 0)";
+        conn.execute(made, (crate::ids::new(), name, u(1))).await.unwrap();
         let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
         let id = rows.next().await.unwrap().unwrap().id(0).unwrap();
         drop(rows);

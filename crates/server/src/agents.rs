@@ -31,7 +31,7 @@ use axum::{
 };
 use polybius_protocol::{
     AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message, MessageAt,
-    NewMessage, OldId, Timestamp, User, mentions,
+    NewMessage, Timestamp, User, mentions,
     words::{phrase, words},
 };
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ use tokio::io::AsyncWriteExt;
 use crate::{
     AppState,
     auth::{CurrentUser, user_where},
+    db::RowIds,
     ended::Ending,
     error::{ApiError, ApiResult},
     harness::Kind,
@@ -173,8 +174,8 @@ const FIRST_SETTING: &str = "first_agent";
 
 /// The workspace's first agent's id, if it has joined: the one kept (`first_agent`), else the agent with the configured
 /// handle that no head made, kept from then on.
-pub async fn first_id(db: &crate::db::Db) -> Option<OldId> {
-    if let Some(id) = crate::db::setting(db, FIRST_SETTING).await.ok().flatten().and_then(|v| v.parse::<OldId>().ok()) {
+pub async fn first_id(db: &crate::db::Db) -> Option<Id> {
+    if let Some(id) = crate::db::setting(db, FIRST_SETTING).await.ok().flatten().and_then(|v| v.parse::<Id>().ok()) {
         return Some(id);
     }
     let config = configured()?;
@@ -224,22 +225,22 @@ fn chosen(agent: &mut Agent, choice: crate::harness::setting::Choice) {
 
 /// The setting that names the folder of an agent a head made (`agents/<folder>/`, its copies `copies/<folder>…`): the
 /// workspace's first agent has none, its folders where they always were.
-fn folder_key(agent: OldId) -> String {
+fn folder_key(agent: Id) -> String {
     format!("agent_folder_{agent}")
 }
 
 /// The folder of the agent `agent`'s own, if it is not the workspace's first agent.
-pub async fn folder_of(db: &crate::db::Db, agent: OldId) -> Option<String> {
+pub async fn folder_of(db: &crate::db::Db, agent: Id) -> Option<String> {
     crate::db::setting(db, &folder_key(agent)).await.ok().flatten().filter(|f| !f.is_empty())
 }
 
 /// Whether the agent `agent` is the workspace's first agent, the one the server's configuration sets up.
-pub async fn is_first(db: &crate::db::Db, agent: OldId) -> bool {
+pub async fn is_first(db: &crate::db::Db, agent: Id) -> bool {
     folder_of(db, agent).await.is_none()
 }
 
 /// The workspace as the agent `agent` works in it: the same, with the agent's own folders (see `Layout::for_agent`).
-pub async fn state_for(state: &AppState, agent: OldId) -> AppState {
+pub async fn state_for(state: &AppState, agent: Id) -> AppState {
     let folder = folder_of(&state.db, agent).await;
     AppState { layout: state.layout.for_agent(folder.as_deref()), ..state.clone() }
 }
@@ -278,7 +279,7 @@ pub async fn config_of(db: &crate::db::Db, agent: &User) -> Option<Agent> {
 }
 
 /// The agent `id` of this workspace, as any request names it: not found if it is no agent here (or was removed).
-pub async fn agent_by_id(state: &AppState, id: OldId) -> ApiResult<User> {
+pub async fn agent_by_id(state: &AppState, id: Id) -> ApiResult<User> {
     crate::auth::user_by_id(&state.db, id)
         .await?
         .filter(|u| u.is_agent && !u.removed)
@@ -463,7 +464,7 @@ fn effort_choice(id: &str) -> Choice {
 pub async fn models(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<polybius_protocol::ProviderModels>> {
     let agent = for_head(&state, &me, id).await?;
     let Some(provider) = crate::providers::own(&state, agent.id).await? else {
@@ -504,7 +505,7 @@ async fn setup_of(state: &AppState, agent: &User) -> ApiResult<Json<AgentSetup>>
 }
 
 /// The agent `id`, for a head.
-async fn for_head(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn for_head(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     agent_by_id(state, id).await
 }
@@ -524,7 +525,7 @@ async fn claude_bin(state: &AppState, me: &User, agent: &User) -> ApiResult<(Str
 pub async fn sign_in_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSignIn>> {
     let agent = agent_by_id(&state, id).await?;
     let (bin, own) = claude_bin(&state, &me, &agent).await?;
@@ -536,7 +537,7 @@ pub async fn sign_in_agent(
 pub async fn sign_in_agent_code(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = agent_by_id(&state, id).await?;
@@ -550,7 +551,7 @@ pub async fn sign_in_agent_code(
 pub async fn cancel_agent_sign_in(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<()> {
     let agent = agent_by_id(&state, id).await?;
     claude_bin(&state, &me, &agent).await?;
@@ -562,7 +563,7 @@ pub async fn cancel_agent_sign_in(
 pub async fn sign_out_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = agent_by_id(&state, id).await?;
     let (bin, own) = claude_bin(&state, &me, &agent).await?;
@@ -745,7 +746,7 @@ async fn edit_agent(state: &AppState, me: &User, agent: &User, form: &EditAgent)
 pub async fn view_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = for_head(&state, &me, id).await?;
     setup_of(&state, &agent).await
@@ -756,7 +757,7 @@ pub async fn view_agent(
 pub async fn edit_setup(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<EditAgent>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = for_head(&state, &me, id).await?;
@@ -777,7 +778,7 @@ fn clean_name(raw: &str) -> ApiResult<String> {
 /// An agent's handle, as given: 2 to 32 lowercase letters, digits, dots, hyphens and underscores, not starting with a
 /// dot, and free: no one on the server, and no agent of any workspace, has it (one given up is free at once), nor is it
 /// the configured agent's (but to the first agent, `except`) or Polybius's own.
-async fn free_handle(state: &AppState, raw: &str, except: Option<OldId>) -> ApiResult<String> {
+async fn free_handle(state: &AppState, raw: &str, except: Option<Id>) -> ApiResult<String> {
     let handle = raw.trim().trim_start_matches('@').to_lowercase();
     let valid = handle.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
     if !(2..=32).contains(&handle.chars().count()) || !valid || handle.starts_with('.') {
@@ -973,7 +974,7 @@ pub async fn create_route(
 pub async fn rename_route(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<polybius_protocol::RenameAgent>,
 ) -> ApiResult<Json<User>> {
     let agent = agent_by_id(&state, id).await?;
@@ -984,7 +985,7 @@ pub async fn rename_route(
 pub async fn remove_route(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<polybius_protocol::RemoveAgent>,
 ) -> ApiResult<()> {
     let agent = agent_by_id(&state, id).await?;
@@ -1003,13 +1004,13 @@ fn kind_name(backend: &Backend) -> &'static str {
 /// a channel it is a member of. A mention elsewhere does not reach it: it can neither read nor answer there (in a
 /// direct conversation between people, or a channel it is not in: a mention never makes it a member, only a channel's
 /// leads or a head do, in the channel's settings).
-pub(crate) fn addressed(body: &str, channel: &Channel, agent: OldId, username: &str) -> bool {
+pub(crate) fn addressed(body: &str, channel: &Channel, agent: Id, username: &str) -> bool {
     channel.members.contains(&agent) && (channel.kind == ChannelKind::Direct || mentions(body, username))
 }
 
 /// Whether an edit from `before` to `after` newly asks for the agent: only in a channel it is a member of, when the
 /// mention of `@username` is new. A direct conversation is left out: every message there already asks it.
-pub(crate) fn newly_addressed(before: &str, after: &str, channel: &Channel, agent: OldId, username: &str) -> bool {
+pub(crate) fn newly_addressed(before: &str, after: &str, channel: &Channel, agent: Id, username: &str) -> bool {
     channel.kind == ChannelKind::Channel
         && channel.members.contains(&agent)
         && !mentions(before, username)
@@ -1039,7 +1040,7 @@ pub async fn ensure(state: &AppState) -> bool {
 
 /// Opens the direct conversation between each agent and `user_id` that is not open yet, if an agent is configured, so
 /// every agent is in everyone's sidebar.
-pub async fn open_direct_with(state: &AppState, user_id: OldId) {
+pub async fn open_direct_with(state: &AppState, user_id: Id) {
     if configured().is_none() {
         return;
     }
@@ -1049,7 +1050,7 @@ pub async fn open_direct_with(state: &AppState, user_id: OldId) {
 }
 
 /// Opens the direct conversation between `agent` and `user_id`, if it is not open yet.
-async fn open_direct_between(state: &AppState, agent: &User, user_id: OldId) {
+async fn open_direct_between(state: &AppState, agent: &User, user_id: Id) {
     let _gate = state.writes.lock().await;
     match crate::chat::direct_between(state, user_id, agent.id).await {
         Ok((_, true)) => tracing::info!("Opened {}'s conversation with user {user_id}", agent.display_name),
@@ -1148,11 +1149,11 @@ const AGENT_WAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(36
 type Wakes = std::collections::VecDeque<std::time::Instant>;
 
 /// When each agent last woke each other agent, by (from, to), within the window.
-static WAKES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(OldId, OldId), Wakes>>> =
+static WAKES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(Id, Id), Wakes>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Whether the agent `from` may wake the agent `to` now (and counts it if so).
-fn wake_allowed(from: OldId, to: OldId) -> bool {
+fn wake_allowed(from: Id, to: Id) -> bool {
     let mut wakes = WAKES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     may_wake(wakes.entry((from, to)).or_default(), std::time::Instant::now())
 }
@@ -1184,7 +1185,7 @@ pub(crate) async fn asker_of(state: &AppState, message: &Message) -> Result<User
         let conn = state.db.conn().await;
         match conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [message.id]).await {
             Ok(mut rows) => match rows.next().await {
-                Ok(Some(row)) => row.get::<OldId>(0).ok(),
+                Ok(Some(row)) => row.id(0).ok(),
                 _ => None,
             },
             Err(_) => None,
@@ -1218,7 +1219,7 @@ where
 
 /// The agent `agent` answers `message`, in a conversation it is a member of (see `addressed`); the request is kept
 /// until its answer is posted.
-async fn ask(state: AppState, agent: User, channel: Channel, message: Message, asker: OldId) {
+async fn ask(state: AppState, agent: User, channel: Channel, message: Message, asker: Id) {
     let Some(config) = config_of(&state.db, &agent).await else { return };
     if !channel.members.contains(&agent.id) {
         return;
@@ -1330,7 +1331,7 @@ async fn carry_kept(state: AppState, pending: crate::pending::Pending, again: bo
 /// workspace's first head), in a thread of its direct conversation with them, which goes on from one wake-up to the
 /// next (see `wake_thread`). It says something only with its tools: its final text is never posted, only where its
 /// changes went. Nothing else wakes it there.
-pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Option<OldId>) -> Result<(), String> {
+pub(crate) async fn wake_up(state: &AppState, agent: &User, minutes: i64, by: Option<Id>) -> Result<(), String> {
     let config = config_of(&state.db, agent).await.ok_or("there is no agent")?;
     // (In its own folders.)
     let state = &state_for(state, agent.id).await;
@@ -1461,7 +1462,7 @@ pub(crate) fn fit(text: String) -> String {
 }
 
 /// The conversation as the agent reads it: the thread, or the channel's recent messages.
-async fn transcript(state: &AppState, reader: OldId, channel: &Channel, message: &Message) -> Result<String, String> {
+async fn transcript(state: &AppState, reader: Id, channel: &Channel, message: &Message) -> Result<String, String> {
     transcript_since(state, reader, channel, message, None, None).await.map(|(text, _)| text)
 }
 
@@ -1471,7 +1472,7 @@ async fn transcript(state: &AppState, reader: OldId, channel: &Channel, message:
 /// place up to the request then (its read receipt).
 pub async fn transcript_since(
     state: &AppState,
-    reader: OldId,
+    reader: Id,
     channel: &Channel,
     message: &Message,
     after: Option<Timestamp>,
@@ -1525,7 +1526,7 @@ async fn place_messages(state: &AppState, channel: &Channel, message: &Message) 
 /// Messages as the agent reads them, one line each: who, when, and what they said or attached.
 async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::inbox::Inbox>) -> Result<String, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(|e| e.to_string())?;
-    let name = |id: OldId| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
+    let name = |id: Id| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
     let mut out = String::new();
     for m in messages {
         let seconds = m.created_at / 1000;
@@ -1627,7 +1628,7 @@ fn system_prompt(agent: &Agent, unable: Option<&str>) -> String {
 async fn answer(
     state: &AppState,
     agent: &Agent,
-    me: OldId,
+    me: Id,
     channel: &Channel,
     message: &Message,
     unable: Option<&str>,
@@ -1781,7 +1782,7 @@ async fn openai(url: &str, key: Option<&str>, model: &str, system: &str, prompt:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::c;
+    use crate::ids::{c, f, u};
     use polybius_protocol::ChannelKind;
 
     use crate::providers::Api;
@@ -1790,7 +1791,7 @@ mod tests {
     fn files_are_read_where_they_were_placed() {
         use polybius_protocol::{Attachment, AttachmentKind, marks::mark};
         let file = |n: i64, name: &str, kind: AttachmentKind| Attachment {
-            id: crate::ids::f(n),
+            id: f(n),
             name: name.into(),
             mime: String::new(),
             size: 1,
@@ -1801,9 +1802,9 @@ mod tests {
         let message = Message {
             id: crate::ids::m(9),
             channel_id: c(1),
-            author_id: 1,
+            author_id: u(1),
             thread_root: None,
-            body: format!("Look at this {} and tell me.", mark(crate::ids::f(1))),
+            body: format!("Look at this {} and tell me.", mark(f(1))),
             created_at: 0,
             edited_at: None,
             rewritten_at: None,
@@ -1830,7 +1831,7 @@ mod tests {
         );
     }
 
-    fn channel(kind: ChannelKind, members: Vec<OldId>) -> Channel {
+    fn channel(kind: ChannelKind, members: Vec<Id>) -> Channel {
         Channel {
             id: c(1),
             kind,
@@ -1839,7 +1840,7 @@ mod tests {
             topic: String::new(),
             members,
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
             leads: Vec::new(),
             picture: None,
@@ -1853,7 +1854,7 @@ mod tests {
         use polybius_protocol::{LineAnchor, LineKind, PatchLine, Side};
         let line = |kind, text: &str| PatchLine { kind, old: None, new: Some(1), text: text.into() };
         let anchor = LineAnchor {
-            pull_id: 1,
+            pull_id: u(1),
             path: "README.md".into(),
             side: Side::New,
             line: 2,
@@ -1889,34 +1890,34 @@ mod tests {
 
     #[test]
     fn mentions_and_directs() {
-        let general = channel(ChannelKind::Channel, vec![1, 2, 9]);
-        assert!(addressed("hey @claude, help", &general, 9, "claude"));
-        assert!(addressed("@Claude?", &general, 9, "claude"));
-        assert!(!addressed("mail me at me@claude.ai", &general, 9, "claude"));
-        assert!(!addressed("@claudette hi", &general, 9, "claude"));
-        assert!(!addressed("@claude.smith can you review it?", &general, 9, "claude"));
-        assert!(addressed("thanks @claude.", &general, 9, "claude"));
-        assert!(!addressed("hello", &general, 9, "claude"));
-        assert!(addressed("hello", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
+        let general = channel(ChannelKind::Channel, vec![u(1), u(2), u(9)]);
+        assert!(addressed("hey @claude, help", &general, u(9), "claude"));
+        assert!(addressed("@Claude?", &general, u(9), "claude"));
+        assert!(!addressed("mail me at me@claude.ai", &general, u(9), "claude"));
+        assert!(!addressed("@claudette hi", &general, u(9), "claude"));
+        assert!(!addressed("@claude.smith can you review it?", &general, u(9), "claude"));
+        assert!(addressed("thanks @claude.", &general, u(9), "claude"));
+        assert!(!addressed("hello", &general, u(9), "claude"));
+        assert!(addressed("hello", &channel(ChannelKind::Direct, vec![u(1), u(9)]), u(9), "claude"));
         // A direct conversation between people never reaches it, mention or not.
-        assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![1, 2]), 9, "claude"));
+        assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![u(1), u(2)]), u(9), "claude"));
         // Nor a channel it is not a member of: a mention there asks it nothing.
-        let theirs = channel(ChannelKind::Channel, vec![1, 2]);
-        assert!(!addressed("ask @aria", &theirs, 8, "aria"));
+        let theirs = channel(ChannelKind::Channel, vec![u(1), u(2)]);
+        assert!(!addressed("ask @aria", &theirs, u(8), "aria"));
     }
 
     #[test]
     fn edits_that_add_a_mention() {
-        let general = channel(ChannelKind::Channel, vec![1, 2, 9]);
-        assert!(newly_addressed("can you help?", "@claude can you help?", &general, 9, "claude"));
+        let general = channel(ChannelKind::Channel, vec![u(1), u(2), u(9)]);
+        assert!(newly_addressed("can you help?", "@claude can you help?", &general, u(9), "claude"));
         // Already asked, or no longer asked: nothing new.
-        assert!(!newly_addressed("@claude help", "@claude, help please", &general, 9, "claude"));
-        assert!(!newly_addressed("@claude help", "help", &general, 9, "claude"));
-        assert!(!newly_addressed("help", "@claude.smith help", &general, 9, "claude"));
+        assert!(!newly_addressed("@claude help", "@claude, help please", &general, u(9), "claude"));
+        assert!(!newly_addressed("@claude help", "help", &general, u(9), "claude"));
+        assert!(!newly_addressed("help", "@claude.smith help", &general, u(9), "claude"));
         // In a direct conversation every message already asks it.
-        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![u(1), u(9)]), u(9), "claude"));
         // In a channel it is not in, a new mention asks it nothing.
-        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Channel, vec![1, 2]), 9, "claude"));
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Channel, vec![u(1), u(2)]), u(9), "claude"));
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -1953,7 +1954,7 @@ mod tests {
         let message = |n: i64, edited_at: Option<i64>| Message {
             id: crate::ids::m(n),
             channel_id: c(1),
-            author_id: 1,
+            author_id: u(1),
             thread_root: None,
             body: "Hello".into(),
             created_at: n,
@@ -1981,7 +1982,7 @@ mod tests {
 
     #[test]
     fn a_message_asks_only_the_agents_it_is_for() {
-        let agent = |id: OldId, username: &str| User {
+        let agent = |id: Id, username: &str| User {
             id,
             username: username.into(),
             display_name: username.into(),
@@ -1994,18 +1995,18 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let agents = [agent(9, "claude"), agent(10, "aria")];
-        let asked = |body: &str, channel: &Channel| -> Vec<OldId> {
+        let agents = [agent(u(9), "claude"), agent(u(10), "aria")];
+        let asked = |body: &str, channel: &Channel| -> Vec<Id> {
             agents.iter().filter(|a| addressed(body, channel, a.id, &a.username)).map(|a| a.id).collect()
         };
-        let general = channel(ChannelKind::Channel, vec![1, 2, 9, 10]);
+        let general = channel(ChannelKind::Channel, vec![u(1), u(2), u(9), u(10)]);
         // In a channel, the agent mentioned, every agent mentioned, or none.
-        assert_eq!(asked("@aria can you look?", &general), [10]);
-        assert_eq!(asked("@claude and @aria, together", &general), [9, 10]);
+        assert_eq!(asked("@aria can you look?", &general), [u(10)]);
+        assert_eq!(asked("@claude and @aria, together", &general), [u(9), u(10)]);
         assert!(asked("no one in particular", &general).is_empty());
         // In a direct conversation, its own agent, mention or not.
-        assert_eq!(asked("hello", &channel(ChannelKind::Direct, vec![1, 10])), [10]);
-        assert_eq!(asked("@claude hello", &channel(ChannelKind::Direct, vec![1, 10])), [10]);
+        assert_eq!(asked("hello", &channel(ChannelKind::Direct, vec![u(1), u(10)])), [u(10)]);
+        assert_eq!(asked("@claude hello", &channel(ChannelKind::Direct, vec![u(1), u(10)])), [u(10)]);
     }
 
     #[tokio::test]

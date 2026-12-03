@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::{Json, extract::State};
-use polybius_protocol::{ChannelOrder, Event, Id, Kind, Named, OldId, User};
+use polybius_protocol::{ChannelOrder, Event, Id, Kind, Named, User};
 
 use crate::{
     AppState,
@@ -81,24 +81,24 @@ pub async fn order(db: &Db) -> ApiResult<Vec<Id>> {
 }
 
 /// The channels each party is in (direct conversations too: the order skips them).
-async fn memberships(db: &Db) -> ApiResult<HashMap<OldId, HashSet<Id>>> {
+async fn memberships(db: &Db) -> ApiResult<HashMap<Id, HashSet<Id>>> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT user_id, channel_id FROM members", ()).await?;
-    let mut all: HashMap<OldId, HashSet<Id>> = HashMap::new();
+    let mut all: HashMap<Id, HashSet<Id>> = HashMap::new();
     while let Some(row) = rows.next().await? {
-        all.entry(row.get(0)?).or_default().insert(row.id(1)?);
+        all.entry(row.id(0)?).or_default().insert(row.id(1)?);
     }
     Ok(all)
 }
 
 /// The channels `user` is in, in order.
-pub async fn order_for(db: &Db, user: OldId) -> ApiResult<Vec<Id>> {
+pub async fn order_for(db: &Db, user: Id) -> ApiResult<Vec<Id>> {
     let mut theirs = memberships(db).await?.remove(&user).unwrap_or_default();
     Ok(order(db).await?.into_iter().filter(|id| theirs.remove(id)).collect())
 }
 
 /// Tells each of `users` their own channels in order (before a channel they join, so it lands in its place).
-pub async fn tell(state: &AppState, users: impl IntoIterator<Item = OldId>) -> ApiResult<()> {
+pub async fn tell(state: &AppState, users: impl IntoIterator<Item = Id>) -> ApiResult<()> {
     let order = order(&state.db).await?;
     let memberships = memberships(&state.db).await?;
     for user in users {
@@ -118,7 +118,7 @@ fn logged(done: ApiResult<()>, what: &str) {
 
 /// Puts the channel `id` at the end of the order (a channel just made, or brought back from the archive), and tells
 /// `members` (those in it) their channels in the new order.
-pub async fn put_last(state: &AppState, id: Id, members: &[OldId]) {
+pub async fn put_last(state: &AppState, id: Id, members: &[Id]) {
     let moved = async {
         let _changing = CHANGING.lock().await;
         let mut order = order(&state.db).await?;
@@ -165,7 +165,7 @@ pub async fn reorder(state: &AppState, me: &User, moved: &[Id]) -> ApiResult<Vec
         }
         set_setting(&state.db, SETTING, Some(&format(&merge(&order, moved)))).await?;
     }
-    let everyone: Vec<OldId> = crate::auth::all_users(&state.db).await?.into_iter().map(|u| u.id).collect();
+    let everyone: Vec<Id> = crate::auth::all_users(&state.db).await?.into_iter().map(|u| u.id).collect();
     tell(state, everyone).await?;
     tracing::info!("{} reordered the channels", me.username);
     order_for(&state.db, me.id).await
@@ -207,7 +207,7 @@ mod tests {
     }
 
     /// What each party heard of the order, by whom.
-    fn heard(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Vec<Id>)> {
+    fn heard(events: &[(Option<Vec<Id>>, Event)]) -> Vec<(Id, Vec<Id>)> {
         events
             .iter()
             .filter_map(|(to, e)| match (to.as_deref(), e) {

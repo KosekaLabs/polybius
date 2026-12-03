@@ -13,8 +13,12 @@
 
 use polybius_protocol::{Id, Kind};
 
+use crate::message_edits::delta;
+
+pub(crate) mod accounts;
 pub(crate) mod channels;
 pub(crate) mod messages;
+pub(crate) mod people;
 
 /// A column that names a record of `kind` by its number: in every row, or only in the rows `only` (a condition on
 /// the row) takes, where a column names records of several kinds (one `Column` for each).
@@ -153,6 +157,119 @@ pub async fn rebuild(conn: &turso::Connection, table: &str, columns: &[Column]) 
     Ok(())
 }
 
+/// Each row's moment (`created_at`) of `table` its place in the order its rows were written in: by their moments,
+/// those of the same moment by their numbers, each moved forward a millisecond where it shared one with the one before
+/// it, so that no two share one and each keeps the moment it shows, or one a few milliseconds later; never at 0 or
+/// before, the place before every row (`chat::BEFORE_EVERY`), nor later than now (a clock set wrong once would
+/// otherwise put every row written since after its moment, a new one being placed after the newest: see
+/// `chat::insert_message`, `memory::remember`).
+///
+/// (By moments rather than numbers: each keeps the moment it shows. Where the two orders disagree, a clock stepped
+/// back, a few rows show in another order, and what compared numbers takes the newest moment of those numbered up to
+/// it: see `position_of`.)
+pub async fn in_order(conn: &turso::Connection, table: &str) -> turso::Result<()> {
+    let now = crate::db::now();
+    let mut moved = Vec::new();
+    let sql = format!("SELECT id, created_at FROM {} ORDER BY MIN(created_at, ?1), id", quoted(table));
+    let mut rows = conn.query(&sql, [now]).await?;
+    let mut last = 0_i64;
+    while let Some(row) = rows.next().await? {
+        let (id, at) = (row.get::<i64>(0)?, row.get::<i64>(1)?);
+        let placed = at.min(now).max(last.saturating_add(1));
+        if placed != at {
+            moved.push((id, placed));
+        }
+        last = placed;
+    }
+    drop(rows);
+    for (id, at) in moved {
+        conn.execute(&format!("UPDATE {} SET created_at = ?2 WHERE id = ?1", quoted(table)), (id, at)).await?;
+    }
+    Ok(())
+}
+
+/// The position (see `in_order`) in `table` of the row numbered by `column` (in SQL): the newest moment of the rows
+/// numbered up to it (0: none), so that every row a comparison of numbers counted as up to it still is (a read message
+/// is never new again).
+pub fn position_of(table: &str, column: &str) -> String {
+    format!("COALESCE((SELECT MAX(created_at) FROM {} WHERE id <= {column}), 0)", quoted(table))
+}
+
+/// Text columns, each table's: its name, the column its rows are found by, and its columns of text.
+pub type Texts = &'static [(&'static str, &'static str, &'static [&'static str])];
+
+/// Each of the texts `fields` holding one of `holding` (SQL patterns for `LIKE`: only those are read) as `rename` makes
+/// it.
+pub async fn rewrite_texts(
+    conn: &turso::Connection,
+    fields: Texts,
+    holding: &[&str],
+    rename: fn(&str) -> String,
+) -> turso::Result<()> {
+    for (table, key, columns) in fields {
+        for c in *columns {
+            let mut changed = Vec::new();
+            let held = holding.iter().map(|like| format!("{c} LIKE {like}")).collect::<Vec<_>>().join(" OR ");
+            let mut rows = conn.query(&format!("SELECT {key}, {c} FROM {table} WHERE {held}"), ()).await?;
+            while let Some(row) = rows.next().await? {
+                let (k, text) = (row.get_value(0)?, row.get::<Option<String>>(1)?);
+                let Some(text) = text else { continue };
+                let after = rename(&text);
+                if after != text {
+                    changed.push((k, after));
+                }
+            }
+            drop(rows);
+            for (k, after) in changed {
+                conn.execute(&format!("UPDATE {table} SET {c} = ?2 WHERE {key} = ?1"), (k, after)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every message's history with each of its versions as `rename` makes it: its first version kept as its text, each
+/// edit as the delta from the version before, both renamed. A history that cannot be read back (damaged) is left.
+pub async fn rewrite_histories(conn: &turso::Connection, rename: fn(&str) -> String) -> turso::Result<()> {
+    let mut kept: Vec<(turso::Value, Vec<(i64, String)>)> = Vec::new();
+    let mut rows = conn.query("SELECT message_id, n, change FROM message_edits ORDER BY message_id, n", ()).await?;
+    while let Some(row) = rows.next().await? {
+        let (message, edit) = (row.get_value(0)?, (row.get::<i64>(1)?, row.get::<String>(2)?));
+        match kept.last_mut() {
+            Some((last, edits)) if *last == message => edits.push(edit),
+            _ => kept.push((message, vec![edit])),
+        }
+    }
+    drop(rows);
+    for (message, edits) in kept {
+        let Some(versions) = read_back(&edits) else { continue };
+        let renamed: Vec<String> = versions.iter().map(|v| rename(v)).collect();
+        if renamed == versions {
+            continue;
+        }
+        for (i, (n, _)) in edits.iter().enumerate() {
+            let change = match i {
+                0 => renamed[0].clone(),
+                _ => delta::to_json(&delta::between(&renamed[i - 1], &renamed[i])),
+            };
+            conn.execute("UPDATE message_edits SET change = ?3 WHERE message_id = ?1 AND n = ?2", (message.clone(), *n, change))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The versions a history's rows make (its first text, then each edit's delta), or none if they do not read back.
+fn read_back(edits: &[(i64, String)]) -> Option<Vec<String>> {
+    let (first, rest) = edits.split_first()?;
+    let mut versions = vec![first.1.clone()];
+    for (_, change) in rest {
+        let before = versions.last()?;
+        versions.push(delta::apply(before, &delta::from_json(change).ok()?).ok()?);
+    }
+    Some(versions)
+}
+
 /// The highest number `table`'s counter gave, if it has one.
 async fn counter_of(conn: &turso::Connection, table: &str) -> turso::Result<Option<i64>> {
     let mut rows = conn.query("SELECT seq FROM sqlite_sequence WHERE name = ?1", [table]).await?;
@@ -241,6 +358,13 @@ fn top_level_parts(body: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_reads_back_or_is_left() {
+        let edits = vec![(0, "Hello \u{FFFC}3\u{FFFC}".to_owned()), (1, r#"[6,-3,"world"]"#.to_owned())];
+        assert_eq!(read_back(&edits), Some(vec!["Hello \u{FFFC}3\u{FFFC}".to_owned(), "Hello world".to_owned()]));
+        assert_eq!(read_back(&[(0, "a".to_owned()), (1, "[5]".to_owned())]), None);
+    }
 
     #[test]
     fn a_schema_gets_its_columns_as_text() {

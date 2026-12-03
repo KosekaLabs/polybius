@@ -68,7 +68,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, ChannelKind, Event, Id, OldId,
+    Channel, ChannelKind, Event, Id,
     words::{Notice, words},
 };
 use serde::{Deserialize, Serialize};
@@ -816,7 +816,7 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
 /// A move in the journal, with the steps done and what they moved so far.
 #[derive(Clone, Debug)]
 struct Journaled {
-    batch: i64,
+    batch: Id,
     channel: Id,
     pair: Pair,
     name: String,
@@ -929,7 +929,7 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
         .query(
             "SELECT batch, channel_id, from_slug, to_slug, from_repository, to_repository, display_name, why, by_name, steps,
                     messages, memories, repositories, created_at
-             FROM slug_moves ORDER BY batch, channel_id",
+             FROM slug_moves ORDER BY created_at, batch, channel_id",
             (),
         )
         .await?;
@@ -937,7 +937,7 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
     while let Some(row) = rows.next().await? {
         let steps: String = row.get(9)?;
         found.push(Journaled {
-            batch: row.get(0)?,
+            batch: row.id(0)?,
             channel: row.id(1)?,
             pair: Pair { from: row.get(2)?, to: row.get(3)?, from_repository: row.get(4)?, to_repository: row.get(5)? },
             name: row.get(6)?,
@@ -1001,7 +1001,7 @@ pub async fn tips_for(state: &AppState, channel: &Channel, name: &str, why: Why)
 }
 
 /// The mark of the step `unit` of the batch `batch` (see `journal`), if it has one.
-async fn mark_of(state: &AppState, batch: i64, unit: &str) -> ApiResult<Option<String>> {
+async fn mark_of(state: &AppState, batch: Id, unit: &str) -> ApiResult<Option<String>> {
     let conn = state.db.conn().await;
     let mut rows = conn.query("SELECT mark FROM slug_marks WHERE batch = ?1 AND unit = ?2", (batch, unit)).await?;
     Ok(match rows.next().await? {
@@ -1017,7 +1017,7 @@ async fn mark_of(state: &AppState, batch: i64, unit: &str) -> ApiResult<Option<S
 /// the newest message (`slug_links_done`) and memory, the instructions' text (`slug_marks`, none if there are none, or
 /// they cannot be read, and then nothing in them follows), and each repository's main branch's tip, read before
 /// (`tips`). Answers the batch.
-async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tips) -> ApiResult<i64> {
+async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tips) -> ApiResult<Id> {
     let mut marks = tips.0;
     match crate::instructions::current(&state.layout) {
         Ok(Some(text)) => marks.push(("instructions".to_owned(), text)),
@@ -1034,10 +1034,7 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
                 None => 0,
             })
         };
-        let next = newest("SELECT COALESCE(MAX(batch), 0) + 1 FROM slug_moves").await?;
-        // (Never the number of a batch before, even one done and gone: the other workspaces may keep it in their
-        // `slug_links_done` a while.)
-        let batch = next.max(crate::db::now());
+        let batch = crate::ids::new();
         for m in moves {
             let (to, name) = (m.pair.to.as_str(), m.name.as_str());
             conn.execute("UPDATE channels SET name = ?1, display_name = ?2 WHERE id = ?3", (to, name, m.channel)).await?;
@@ -1051,7 +1048,8 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
             conn.execute("UPDATE repositories SET name = ?1 WHERE channel_id = ?2", (m.pair.to_repository.as_str(), m.channel))
                 .await?;
         }
-        let at = crate::db::now();
+        // (Each batch's moment its own, after the one before's: batches are taken in the order they were written.)
+        let at = crate::db::now().max(newest("SELECT COALESCE(MAX(created_at), 0) + 1 FROM slug_moves").await?);
         for m in moves {
             let values: Vec<turso::Value> = vec![
                 batch.into(),
@@ -1079,7 +1077,7 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
             (state.workspace.id, batch, messages, crate::chat::BEFORE_EVERY),
         )
         .await?;
-        let memories = newest("SELECT COALESCE(MAX(id), 0) FROM memories").await?;
+        let memories = newest("SELECT COALESCE(MAX(created_at), 0) FROM memories").await?;
         conn.execute("INSERT INTO slug_marks (batch, unit, upto) VALUES (?1, 'memories', ?2)", (batch, memories)).await?;
         for (unit, mark) in &marks {
             let sql = "INSERT INTO slug_marks (batch, unit, mark) VALUES (?1, ?2, ?3)";
@@ -1092,7 +1090,7 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
 }
 
 /// Marks the step `step` done for the batch `batch` (only for the channel `channel`, if given), on `conn`.
-async fn mark_on(conn: &turso::Connection, batch: i64, channel: Option<Id>, step: &str) -> turso::Result<()> {
+async fn mark_on(conn: &turso::Connection, batch: Id, channel: Option<Id>, step: &str) -> turso::Result<()> {
     conn.execute(
         "UPDATE slug_moves SET steps = steps || ?3 WHERE batch = ?1 AND (?2 = '' OR channel_id = ?2)",
         (batch, crate::db::key_of(channel), format!("{step}\n")),
@@ -1101,13 +1099,13 @@ async fn mark_on(conn: &turso::Connection, batch: i64, channel: Option<Id>, step
     Ok(())
 }
 
-async fn mark(state: &AppState, batch: i64, channel: Option<Id>, step: &str) -> ApiResult<()> {
+async fn mark(state: &AppState, batch: Id, channel: Option<Id>, step: &str) -> ApiResult<()> {
     Ok(mark_on(&*state.db.conn().await, batch, channel, step).await?)
 }
 
 /// Marks the step `step` for the batch `batch` in place of those of its steps `replaced` says it replaces, so that a
 /// step kept again and again (a failure, a commit made anew) holds one line, whatever the times.
-async fn replace(state: &AppState, batch: i64, replaced: impl Fn(&str) -> bool, step: &str) -> ApiResult<()> {
+async fn replace(state: &AppState, batch: Id, replaced: impl Fn(&str) -> bool, step: &str) -> ApiResult<()> {
     let conn = state.db.conn().await;
     conn.execute("BEGIN", ()).await?;
     let done = async {
@@ -1206,18 +1204,14 @@ const ATTEMPTS: usize = 3;
 /// (Two in tests, which so go through several.)
 pub(crate) const PART: i64 = if cfg!(test) { 2 } else { 2000 };
 
-/// What orders the rows of `table` for its step's parts, never two the same: a message's position (its moment, see
-/// `chat::insert_message`), a memory's id.
-pub(crate) fn order_of(table: &str) -> &'static str {
-    if table == "messages" { "created_at" } else { "id" }
-}
-
-/// Where the part of the rows of `table` (`messages` or `memories`) after `cursor` ends (see `PART`, `order_of`): at
-/// its `PART`th row, or at `upto` before it.
+/// Where the part of the rows of `table` (`messages` or `memories`) after `cursor` ends (see `PART`): at its `PART`th
+/// row, or at `upto` before it. Both are walked by their moments, no two the same (their places in the order they were
+/// written in: see `chat::insert_message`, `memory::insert`).
 pub(crate) async fn part_end(conn: &turso::Connection, table: &str, cursor: i64, upto: i64) -> turso::Result<i64> {
-    let order = order_of(table);
-    let sql =
-        format!("SELECT {order} FROM {table} WHERE {order} > ?1 AND {order} <= ?2 ORDER BY {order} LIMIT 1 OFFSET {}", PART - 1);
+    let sql = format!(
+        "SELECT created_at FROM {table} WHERE created_at > ?1 AND created_at <= ?2 ORDER BY created_at LIMIT 1 OFFSET {}",
+        PART - 1
+    );
     let mut rows = conn.query(&sql, (cursor, upto)).await?;
     Ok(match rows.next().await? {
         Some(row) => row.get(0)?,
@@ -1403,7 +1397,7 @@ async fn take(state: &AppState, moves: &[Journaled], round: &mut Round, start: b
 }
 
 /// The moves of the batch `batch`, as the journal holds them now.
-async fn batch_of(state: &AppState, batch: i64) -> ApiResult<Vec<Journaled>> {
+async fn batch_of(state: &AppState, batch: Id) -> ApiResult<Vec<Journaled>> {
     Ok(journaled(&*state.db.conn().await).await?.into_iter().filter(|m| m.batch == batch).collect())
 }
 
@@ -1527,7 +1521,7 @@ async fn links(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, other: 
 /// they are done (those the server keeps follow then too, their writers' pages told, see `drafts::rewritten`). A
 /// message's edit is Polybius's, in its history (`message_edits`), which leaves it as old as its
 /// author's text for the batches after this one. Answers how many changed, by pair, then or before.
-async fn links_in(other: &AppState, origin: OldId, batch: i64, rewrite: &Rewrite, here: bool, before: i64) -> ApiResult<Vec<i64>> {
+async fn links_in(other: &AppState, origin: Id, batch: Id, rewrite: &Rewrite, here: bool, before: i64) -> ApiResult<Vec<i64>> {
     let reach = message(here);
     let needles: Vec<turso::Value> = rewrite.needles(reach).into_iter().map(turso::Value::from).collect();
     loop {
@@ -1599,9 +1593,9 @@ async fn links_in(other: &AppState, origin: OldId, batch: i64, rewrite: &Rewrite
                 let mut values: Vec<turso::Value> = vec![before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut drafts: Vec<(OldId, Id, Option<Id>, String)> = Vec::new();
+                let mut drafts: Vec<(Id, Id, Option<Id>, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    drafts.push((row.get(0)?, row.id(1)?, row.id_if_any(2)?, row.get(3)?));
+                    drafts.push((row.id(0)?, row.id(1)?, row.id_if_any(2)?, row.get(3)?));
                 }
                 drop(rows);
                 for (user, channel, thread, body) in drafts {
@@ -1662,15 +1656,15 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
             if cursor < end {
                 let sql = format!(
                     "SELECT id, text, COALESCE(summary, '') FROM memories
-                     WHERE id > ?1 AND id <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
+                     WHERE created_at > ?1 AND created_at <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
                     having(&["text", "COALESCE(summary, '')"], 4, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut found: Vec<(OldId, String, String)> = Vec::new();
+                let mut found: Vec<(Id, String, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                    found.push((row.id(0)?, row.get(1)?, row.get(2)?));
                 }
                 drop(rows);
                 let mut counts = vec![0_i64; moves.len()];
@@ -1756,12 +1750,14 @@ async fn instructions(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) 
 /// The marks of the instructions of the batches after the batch `batch` (see `journal`), as they become once the text
 /// `now` is written as `after` (by a rewrite, which keeps every line in its place): a line of theirs `now` still has
 /// becomes what the rewrite made of it, so that what a batch rewrites stays as old as it was for the batches after it.
-async fn carry(conn: &turso::Connection, batch: i64, now: &str, after: &str) -> turso::Result<()> {
+async fn carry(conn: &turso::Connection, batch: Id, now: &str, after: &str) -> turso::Result<()> {
     let (now, after): (Vec<&str>, Vec<&str>) = (now.split_inclusive('\n').collect(), after.split_inclusive('\n').collect());
     let mut later = Vec::new();
-    let mut rows = conn.query("SELECT batch, mark FROM slug_marks WHERE unit = 'instructions' AND batch > ?1", [batch]).await?;
+    let sql = "SELECT batch, mark FROM slug_marks WHERE unit = 'instructions' AND batch IN
+                   (SELECT batch FROM slug_moves WHERE created_at > (SELECT MAX(created_at) FROM slug_moves WHERE batch = ?1))";
+    let mut rows = conn.query(sql, [batch]).await?;
     while let Some(row) = rows.next().await? {
-        later.push((row.get::<i64>(0)?, row.get::<String>(1)?));
+        later.push((row.id(0)?, row.get::<String>(1)?));
     }
     drop(rows);
     for (later, then) in later {
@@ -1808,7 +1804,7 @@ impl Made {
     }
 
     /// Keeps it for the channel `channel` in the journal of the batch `batch`, in place of the one before.
-    async fn keep(&self, state: &AppState, batch: i64, channel: Id) -> ApiResult<()> {
+    async fn keep(&self, state: &AppState, batch: Id, channel: Id) -> ApiResult<()> {
         let prefix = Made::prefix(channel);
         let step = format!("{prefix}{}", serde_json::to_string(self).unwrap_or_default());
         replace(state, batch, |s| s.starts_with(&prefix), &step).await
@@ -1929,7 +1925,7 @@ async fn same_split(state: &AppState, channel: Id, tip: &str, record: &Made, com
 /// What the channel `channel` is told of what its notes did with the batch `batch`, once they did it (see `notes`): the
 /// commit made, if it is on its branch, and the published files left naming the former slugs, by a notice of
 /// Polybius's (none in an archived channel); its publication is told its branch moved.
-async fn told(state: &AppState, batch: i64, channel: &Channel) -> ApiResult<()> {
+async fn told(state: &AppState, batch: Id, channel: &Channel) -> ApiResult<()> {
     let step = format!("told {}", channel.id);
     let moves = batch_of(state, batch).await?;
     let Some(first) = moves.first() else { return Ok(()) };
@@ -2192,7 +2188,7 @@ async fn log_once(state: &AppState, m: &Journaled, name: &str, text: String) -> 
 }
 
 /// The batch `batch` is done: it leaves the journal, and every workspace forgets its links followed it.
-async fn done(state: &AppState, batch: i64) -> ApiResult<()> {
+async fn done(state: &AppState, batch: Id) -> ApiResult<()> {
     for other in workspaces(state) {
         other
             .db
@@ -2565,15 +2561,17 @@ mod tests {
         crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap().body
     }
 
-    async fn remember(state: &AppState, agent: OldId, key: &str, text: &str) {
+    async fn remember(state: &AppState, agent: Id, key: &str, text: &str) {
         state
             .db
             .conn()
             .await
             .execute(
-                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
-                 VALUES (?1, 'fact', ?2, ?3, 'agent', 'active', 0, 0)",
-                (agent, key, text),
+                // (Each its own moment, as `memory::insert` gives it.)
+                "INSERT INTO memories (id, agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?4, ?1, 'fact', ?2, ?3, 'agent', 'active',
+                         COALESCE((SELECT MAX(created_at) FROM memories), 0) + 1, 0)",
+                (agent, key, text, crate::ids::new()),
             )
             .await
             .unwrap();
@@ -3323,12 +3321,12 @@ mod tests {
         assert_eq!(crate::message_edits::count_since(&state.db, first, 0).await.unwrap(), 0);
         let position = crate::chat::position_of(&state.db, first).await.unwrap().unwrap();
         assert!(crate::chat::edited_after(&state.db, shelf.id, None, position, 0).await.unwrap().is_empty());
-        let id: OldId = {
+        let id: Id = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT id, revision, by_polybius FROM memories WHERE key = 'first'", ()).await.unwrap();
             let row = rows.next().await.unwrap().unwrap();
             assert_eq!((row.get::<i64>(1).unwrap(), row.get::<i64>(2).unwrap()), (3, 1));
-            row.get(0).unwrap()
+            row.id(0).unwrap()
         };
         let revisions = crate::memory::history(&state.db, id).await.unwrap();
         let kept: Vec<(&str, bool)> = revisions.iter().map(|r| (r.text.as_str(), r.by_polybius)).collect();
@@ -3566,7 +3564,7 @@ mod tests {
     #[test]
     fn the_log_says_what_has_not_followed_yet() {
         let m = Journaled {
-            batch: 1,
+            batch: crate::ids::new(),
             channel: crate::ids::c(1),
             pair: pair("fixture-old", "fixture-new", "", ""),
             name: "Fixture new".into(),

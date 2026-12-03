@@ -28,7 +28,7 @@
 use std::path::{Path, PathBuf};
 
 use axum::{Json, extract::State};
-use polybius_protocol::{CommitSettings, EditCommits, OldId, RetiredKey, SignUp, User};
+use polybius_protocol::{CommitSettings, EditCommits, Id, RetiredKey, SignUp, User};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
@@ -40,27 +40,27 @@ use crate::{
 };
 
 /// The setting keeping the name on a person's commits (absent: their name shown).
-fn name_key(user: OldId) -> String {
+fn name_key(user: Id) -> String {
     format!("commit_name:{user}")
 }
 
 /// The setting keeping the address on a person's commits (absent: the one Polybius gives them).
-fn email_key(user: OldId) -> String {
+fn email_key(user: Id) -> String {
     format!("commit_email:{user}")
 }
 
 /// The setting saying a person's commits are not signed (`off`; absent: they are).
-fn sign_key(user: OldId) -> String {
+fn sign_key(user: Id) -> String {
     format!("sign_commits:{user}")
 }
 
 /// The setting saying the agents do not commit in a person's name (`off`; absent: they do).
-fn agents_key(user: OldId) -> String {
+fn agents_key(user: Id) -> String {
     format!("agents_commit:{user}")
 }
 
 /// The setting saying the agents do not write messages in a person's name (`off`; absent: they may, when asked).
-fn writes_key(user: OldId) -> String {
+fn writes_key(user: Id) -> String {
     format!("agents_write:{user}")
 }
 
@@ -142,12 +142,12 @@ pub(crate) fn keygen() -> tokio::process::Command {
 }
 
 /// Where someone's private key is.
-pub fn private_key(layout: &Layout, user: OldId) -> PathBuf {
+pub fn private_key(layout: &Layout, user: Id) -> PathBuf {
     layout.signing_keys().join(user.to_string())
 }
 
 /// Where someone's public key is.
-fn public_path(layout: &Layout, user: OldId) -> PathBuf {
+fn public_path(layout: &Layout, user: Id) -> PathBuf {
     layout.signing_keys().join(format!("{user}.pub"))
 }
 
@@ -192,7 +192,7 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 }
 
 /// Someone's public key (`ssh-ed25519 AAAA… polybius signing <username>`), if they have one.
-pub fn public_key(layout: &Layout, user: OldId) -> Option<String> {
+pub fn public_key(layout: &Layout, user: Id) -> Option<String> {
     if !private_key(layout, user).is_file() {
         return None;
     }
@@ -202,7 +202,7 @@ pub fn public_key(layout: &Layout, user: OldId) -> Option<String> {
 }
 
 /// The keys someone rotated away, newest first.
-pub fn retired(layout: &Layout, user: OldId) -> Vec<RetiredKey> {
+pub fn retired(layout: &Layout, user: Id) -> Vec<RetiredKey> {
     let prefix = format!("{user}-");
     let mut found: Vec<RetiredKey> = std::fs::read_dir(retired_folder(layout))
         .into_iter()
@@ -331,7 +331,7 @@ pub async fn allowed_signers(state: &AppState) -> String {
         }
     }
     let history = crate::handle_history::all(&state.accounts).await.unwrap_or_default();
-    let parties: Vec<(OldId, &str)> = users.iter().map(|(_, u)| (u.id, u.username.as_str())).collect();
+    let parties: Vec<(Id, &str)> = users.iter().map(|(_, u)| (u.id, u.username.as_str())).collect();
     let holders = crate::handle_history::Holders::of(&history, &parties);
     // (A time as `ssh-keygen` reads one, in UTC, to the second, as git gives a commit's: both bounds are kept to, so a
     // handle is valid from the first second it was held at its start, and until the last second it named its holder,
@@ -731,7 +731,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&work).unwrap();
         assert!(git(&work, &["init", "--quiet"]).status.success());
         // A commit signed with `whose` key, committed as `handle@host` at `at` (seconds).
-        let commit = |whose: OldId, handle: &str, at: i64, message: &str| {
+        let commit = |whose: Id, handle: &str, at: i64, message: &str| {
             let date = format!("@{at} +0000");
             let out = std::process::Command::new("git")
                 .current_dir(&work)
@@ -803,7 +803,7 @@ pub(crate) mod tests {
         let stamp = |second: i64| jiff::Timestamp::from_second(second).unwrap().strftime("%Y%m%d%H%M%SZ").to_string();
         let after = stamp((taken + 999).div_euclid(1000));
         let text = std::fs::read_to_string(allowed_signers_file(&state.layout)).unwrap();
-        let key_of = |user: OldId| {
+        let key_of = |user: Id| {
             let key = public_key(&state.layout, user).unwrap();
             key.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
         };
@@ -814,9 +814,12 @@ pub(crate) mod tests {
         let bo_s_line = format!("ada@{host} namespaces=\"git\",valid-after=\"{after}\" {bo_key}");
         assert_eq!(lines("ada", &bo_key), [bo_s_line], "{text}");
         let until = stamp((taken - 1).div_euclid(1000));
-        let ada_s_line = format!("ada@{host} namespaces=\"git\",valid-before=\"{until}\" {ada_key}");
+        // (Each held from the second their account was made, the first: the fixture made them at its first moments.)
+        let born = stamp(1);
+        let ada_s_line = format!("ada@{host} namespaces=\"git\",valid-after=\"{born}\",valid-before=\"{until}\" {ada_key}");
         assert_eq!(lines("ada", &ada_key), [ada_s_line], "{text}");
-        assert_eq!(lines("bo", &bo_key), [format!("bo@{host} namespaces=\"git\" {bo_key}")], "{text}");
+        let bo_line = format!("bo@{host} namespaces=\"git\",valid-after=\"{born}\" {bo_key}");
+        assert_eq!(lines("bo", &bo_key), [bo_line], "{text}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

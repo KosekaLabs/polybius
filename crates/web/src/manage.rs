@@ -12,7 +12,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    AgentWork, Channel, ChannelName, EditParty, Event, HeadGrant, Id, NewAgent, OldId, PartyChannels, RemoveAgent,
+    AgentWork, Channel, ChannelName, EditParty, Event, HeadGrant, Id, NewAgent, PartyChannels, RemoveAgent,
     RenameAgent, Role, StoppedWork, User, access::Act,
 };
 use sycamore::prelude::*;
@@ -33,9 +33,9 @@ const WORK_EVERY_MS: u32 = 3_000;
 
 /// The parties listed in a card, in the order they joined: the agents (`Role::Agent`), or the people, heads and members
 /// alike (any other), never `me`, whose profile is their own card.
-pub(crate) fn listed(users: &[User], me: OldId, role: Role) -> Vec<OldId> {
+pub(crate) fn listed(users: &[User], me: Option<Id>, role: Role) -> Vec<Id> {
     let agents = role == Role::Agent;
-    users.iter().filter(|u| u.id != me && u.is_agent == agents && !u.removed).map(|u| u.id).collect()
+    users.iter().filter(|u| Some(u.id) != me && u.is_agent == agents && !u.removed).map(|u| u.id).collect()
 }
 
 /// How many channels a party is in, in words.
@@ -74,9 +74,10 @@ impl Work {
         let work = Self { list: create_signal(Vec::new()), asked: create_signal(0), card: create_node_ref() };
         let agents_busy = create_selector(move || {
             store.statuses.with(|all| {
-                let mut busy: Vec<(OldId, u32)> =
+                let mut busy: Vec<(Id, u32)> =
                     all.values().filter(|s| s.thinking || s.subagents > 0).map(|s| (s.user_id, s.subagents)).collect();
-                busy.sort_unstable();
+                // (In a fixed order, whatever the map's, so that the same work compares the same.)
+                busy.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
                 busy
             })
         });
@@ -115,21 +116,21 @@ impl Work {
     }
 
     /// An agent's work under way (tracked).
-    fn of(self, agent: OldId) -> AgentWork {
+    fn of(self, agent: Id) -> AgentWork {
         self.list
             .with(|all| all.iter().find(|w| w.user_id == agent).cloned())
-            .unwrap_or(AgentWork { user_id: agent, ..AgentWork::default() })
+            .unwrap_or(AgentWork { user_id: agent, places: 0, stopping: 0 })
     }
 }
 
 /// Stops all of an agent's work under way, in every conversation: in how many it stopped something.
-async fn stop_work(agent: OldId) -> Result<u32, api::ApiError> {
+async fn stop_work(agent: Id) -> Result<u32, api::ApiError> {
     api::post::<StoppedWork>(&format!("/api/agents/{agent}/stop"), &()).await.map(|stopped| stopped.places)
 }
 
 /// What an agent has under way, and its Stop: all its work at once, in every conversation, with no question first.
 /// Then a line says what it stopped, until its work begins again.
-fn work_row(store: Store, id: OldId, work: Work) -> View {
+fn work_row(store: Store, id: Id, work: Work) -> View {
     let now = create_selector(move || work.of(id));
     let sending = create_signal(false);
     let result = create_signal(None::<String>);
@@ -198,7 +199,7 @@ fn work_row(store: Store, id: OldId, work: Work) -> View {
 /// A head starts an agent's session anew: its one session goes on whichever place it is asked in, and only this starts
 /// another (it keeps failing, or its conversation is broken). Asked twice, as it cannot be undone: the next request
 /// then begins a new conversation, from the agent's memory and its open requests.
-fn new_session_button(store: Store, id: OldId) -> View {
+fn new_session_button(store: Store, id: Id) -> View {
     let armed = create_signal(false);
     let sending = create_signal(false);
     let done = create_signal(false);
@@ -247,7 +248,7 @@ fn new_session_button(store: Store, id: OldId) -> View {
 /// With several agents, at the top of their card: Stop all agents, each one's work as its own Stop would.
 fn stop_all_row(store: Store, work: Work) -> View {
     let at_work = create_selector(move || {
-        work.list.with(|all| all.iter().filter(|w| w.places > 0).map(|w| w.user_id).collect::<Vec<OldId>>())
+        work.list.with(|all| all.iter().filter(|w| w.places > 0).map(|w| w.user_id).collect::<Vec<Id>>())
     });
     let ending = create_selector(move || work.list.with(|all| all.iter().any(|w| w.stopping > 0)));
     let sending = create_signal(false);
@@ -333,7 +334,7 @@ pub fn parties_card(store: Store) -> View {
     let manages_agents = untrack(|| store.may(Act::ManageAgent));
     let work = Work::follow(store);
     let several = create_selector(move || agents.with(|all| all.len() > 1));
-    let row = move |id: OldId| {
+    let row = move |id: Id| {
         let who = create_selector(move || store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default());
         view! {
             li {
@@ -383,7 +384,7 @@ pub fn parties_card(store: Store) -> View {
 }
 
 /// Opens a party's profile, on its settings.
-pub fn open_settings(store: Store, id: OldId) {
+pub fn open_settings(store: Store, id: Id) {
     crate::parties::open_profile(store, id);
     // (Once the profile is in: its settings are at its end.)
     gloo_timers::callback::Timeout::new(400, move || {
@@ -402,10 +403,10 @@ pub fn open_settings(store: Store, id: OldId) {
 /// name, handle and bio, its work and its Stop, its rights, wake-ups, usage and memory) or a person's (the heads: their
 /// role, their channels and the crowns that make them a lead there, a recovery link). Nothing for anyone else, nor on
 /// one's own profile (one's own settings are one's own).
-pub fn party_settings(store: Store, id: OldId) -> View {
+pub fn party_settings(store: Store, id: Id) -> View {
     let (agent, me) = (store.user(id).is_some_and(|u| u.is_agent), store.me_id());
     let may = untrack(|| if agent { store.may(Act::ManageAgent) } else { store.may(Act::SeeParties) });
-    if !may || id == me {
+    if !may || Some(id) == me {
         return view! {};
     }
     let body = if agent {
@@ -527,7 +528,7 @@ fn new_agent(store: Store) -> View {
 
 /// Removing an agent made in the settings (the heads), once confirmed: its work stops, its messages stay, and its
 /// memory goes with it, or is kept, as chosen.
-fn remove_agent(store: Store, id: OldId) -> View {
+fn remove_agent(store: Store, id: Id) -> View {
     let asking = create_signal(false);
     let erase = create_signal(false);
     let busy = create_signal(false);
@@ -591,7 +592,7 @@ fn remove_agent(store: Store, id: OldId) -> View {
 
 /// One agent: its picture (added, changed or removed), its name, its handle and its bio (one Save), its work under way
 /// with its Stop, what its requests took lately, and its rights.
-fn agent_row(store: Store, id: OldId, work: Work) -> View {
+fn agent_row(store: Store, id: Id, work: Work) -> View {
     let name = create_signal(
         store.users.with_untracked(|all| all.iter().find(|u| u.id == id).map(|u| u.display_name.clone()).unwrap_or_default()),
     );
@@ -826,7 +827,7 @@ fn agent_row(store: Store, id: OldId, work: Work) -> View {
 pub fn agents_server_card(store: Store) -> View {
     let me = store.me_id();
     let agents = create_selector(move || store.users.with(|all| listed(all, me, Role::Agent)));
-    let row = move |id: OldId| {
+    let row = move |id: Id| {
         let gpu = right(
             tr("Graphics cards"),
             tr(
@@ -907,7 +908,7 @@ pub fn agents_server_card(store: Store) -> View {
 /// they are in and those they lead, and their rights.
 /// A person's settings (the heads), in their profile: their channels, as the server lists them, followed as who is in
 /// one's channels, or leads them, changes.
-fn person_settings(store: Store, id: OldId) -> View {
+fn person_settings(store: Store, id: Id) -> View {
     let places = create_signal(None::<Vec<PartyChannels>>);
     // The channels one is in: their pictures show (only to their members), and who is in them changing asks again.
     let mine = create_selector(move || {
@@ -927,10 +928,10 @@ fn person_settings(store: Store, id: OldId) -> View {
 }
 
 /// One's channels, as a person's settings follow them: each one's id, who is in it and who leads it.
-type Mine = Vec<(Id, Vec<OldId>, Vec<OldId>)>;
+type Mine = Vec<(Id, Vec<Id>, Vec<Id>)>;
 
 /// Makes someone a lead of a channel, or no longer, and marks it so in the list (the heads).
-fn set_lead(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: OldId, channel: Id, leads: bool) {
+fn set_lead(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: Id, channel: Id, leads: bool) {
     spawn_local(async move {
         let path = format!("/api/channels/{channel}/leads/{party}");
         let done = if leads { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };
@@ -955,7 +956,7 @@ fn set_lead(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: Old
 }
 
 /// Makes someone a head of the workspace, or no longer (the heads).
-fn set_head(store: Store, id: OldId, head: bool) {
+fn set_head(store: Store, id: Id, head: bool) {
     spawn_local(async move {
         match api::put::<User>(&format!("/api/parties/{id}/head"), &HeadGrant { head }).await {
             Ok(user) => store.apply(Event::UserUpdated(user)),
@@ -966,7 +967,7 @@ fn set_head(store: Store, id: OldId, head: bool) {
 
 /// One person: their picture, name, handle and role (Make head, or Remove head), the channels they are in (each with a
 /// crown that makes them its lead, or no longer, and removable), and their rights.
-fn member_row(store: Store, id: OldId, places: Signal<Option<Vec<PartyChannels>>>, mine: ReadSignal<Mine>) -> View {
+fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, mine: ReadSignal<Mine>) -> View {
     let who = create_selector(move || store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default());
     let head = create_selector(move || store.role_of(id, None) == Some(Role::Head));
     let channels = create_selector(move || {
@@ -1145,7 +1146,7 @@ fn member_row(store: Store, id: OldId, places: Signal<Option<Vec<PartyChannels>>
 }
 
 /// A person's handle, as a head changes it: the same field as an agent's, with its Save.
-fn person_handle(store: Store, id: OldId) -> View {
+fn person_handle(store: Store, id: Id) -> View {
     let saved = create_selector(move || store.user(id).map(|u| u.username).unwrap_or_default());
     let handle = create_signal(saved.get_clone_untracked());
     create_effect(move || {
@@ -1186,9 +1187,9 @@ fn person_handle(store: Store, id: OldId) -> View {
 pub fn admins_card(store: Store) -> View {
     let me = store.me_id();
     let admins = create_selector(move || store.admins.get_clone());
-    let row = move |id: OldId| {
+    let row = move |id: Id| {
         let (name, handle) = store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default();
-        let name_shown = if id == me { trf("{name} (you)", &[("name", &name)]) } else { name };
+        let name_shown = if Some(id) == me { trf("{name} (you)", &[("name", &name)]) } else { name };
         view! {
             li(class="setting-row py-1/2") {
                 span(class="flex min-w-0 items-center gap-1") {
@@ -1229,12 +1230,13 @@ pub fn admins_card(store: Store) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ids::u;
 
-    fn party(id: OldId, role: Role) -> User {
+    fn party(n: i64, role: Role) -> User {
         User {
-            id,
-            username: format!("p{id}"),
-            display_name: format!("P{id}"),
+            id: u(n),
+            username: format!("p{n}"),
+            display_name: format!("P{n}"),
             role,
             is_agent: role == Role::Agent,
             avatar: None,
@@ -1250,14 +1252,14 @@ mod tests {
     fn each_list_holds_its_people_or_its_agents_never_oneself() {
         let users = [party(1, Role::Head), party(2, Role::Member), party(3, Role::Agent), party(4, Role::Head)];
         // The people, heads and members alike, but oneself; the agents apart.
-        assert_eq!(listed(&users, 1, Role::Member), [2, 4]);
-        assert_eq!(listed(&users, 2, Role::Head), [1, 4]);
-        assert_eq!(listed(&users, 1, Role::Agent), [3]);
-        assert!(listed(&[party(1, Role::Head)], 1, Role::Member).is_empty());
+        assert_eq!(listed(&users, Some(u(1)), Role::Member), [u(2), u(4)]);
+        assert_eq!(listed(&users, Some(u(2)), Role::Head), [u(1), u(4)]);
+        assert_eq!(listed(&users, Some(u(1)), Role::Agent), [u(3)]);
+        assert!(listed(&[party(1, Role::Head)], Some(u(1)), Role::Member).is_empty());
         // Several agents, each listed; one a head removed is not.
         let gone = User { removed: true, ..party(6, Role::Agent) };
         let users = [party(1, Role::Head), party(3, Role::Agent), party(5, Role::Agent), gone];
-        assert_eq!(listed(&users, 1, Role::Agent), [3, 5]);
+        assert_eq!(listed(&users, Some(u(1)), Role::Agent), [u(3), u(5)]);
     }
 
     #[test]
