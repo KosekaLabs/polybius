@@ -764,7 +764,13 @@ async fn for_request(
     let in_name = matches!(tool, "post" | "send") && arguments["in_their_name"] == true;
     // (With no one's request to act for: the agent's own rights, where its session is.)
     let on_its_own = || Caller { asker: caller.agent.clone(), request: None, ..caller.clone() };
-    if let Some(id) = arguments.get("for").and_then(Value::as_i64) {
+    let named = match arguments.get("for") {
+        None | Some(Value::Null) => None,
+        Some(given) => Some(given.as_i64().ok_or_else(|| {
+            format!("`for` is the message of a request, as each notice names it (a whole number), not {given}.")
+        })?),
+    };
+    if let Some(id) = named {
         if let Some(found) = open.iter().find(|o| !o.follow_up && o.message == Some(id)) {
             return as_asker_of(state, caller, Some((found.asker, found.place, Some(id)))).await;
         }
@@ -1920,9 +1926,11 @@ pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
 
 /// What the request's `for` is, on every tool that reaches Polybius (see `with_for`).
 const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
-    place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
-    that acts for someone needs it. It names a request still open, or one answered in the last day (to follow it up), \
-    but update, terminal, the server tools, archive, release, location and a message in someone's name need one still open.";
+    place. Without it, the one request open, else the one you work on now while it is open, else your own rights only; \
+    with several people's requests open, a call that acts for someone needs it. It names a request still open, or one \
+    answered in the last day (to follow it up; the one a job or a watch was set for, however long ago, in the turn its \
+    end begins), but update, terminal, the server tools, archive, release, location and a message in someone's name \
+    need one still open.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
@@ -3022,6 +3030,10 @@ pub(crate) mod tests {
         assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
         // A message that is no request of its: refused.
         assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
+        // A `for` that is no whole number is refused, never taken as none.
+        for odd in [json!("102"), json!(102.5), json!([102])] {
+            assert!(call("read", json!({ "for": odd })).await.err().unwrap_or_default().contains("a whole number"), "{odd}");
+        }
         // Answered, a request may still be named, for what follows an answer (its task closed, the log written), but
         // never to write in someone's name, nor for what acts with its asker's rights.
         crate::pending::answered(&state.db, agent.id, &[101]).await;
