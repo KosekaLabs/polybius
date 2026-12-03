@@ -118,10 +118,7 @@ impl KeptTools {
     /// Whether this version lists the session the tools it was started with (see `agent_tools::fingerprint`): one kept
     /// by a version that did not say, or whose tools differ, is not taken back (see `super::adopt`).
     pub fn current(&self) -> bool {
-        let offered = match self.memory {
-            true => crate::agent_tools::Offered::WithMemory,
-            false => crate::agent_tools::Offered::Workspace,
-        };
+        let offered = crate::agent_tools::Offered::from_memory(self.memory);
         self.fingerprint.as_deref() == Some(crate::agent_tools::fingerprint(self.reads_server, offered).as_str())
     }
 }
