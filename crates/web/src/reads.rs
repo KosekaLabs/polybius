@@ -65,7 +65,7 @@ pub fn receipts(
     }
     for readers in under.values_mut() {
         // (Read at the same moment, in a fixed order that means nothing.)
-        readers.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.user_id.as_str().cmp(b.user_id.as_str())));
+        readers.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.user_id.fixed_order(&b.user_id)));
     }
     under
 }

@@ -681,7 +681,7 @@ mod tests {
     }
 
     fn in_listing(mut threads: Vec<(Id, Option<Id>, Id)>) -> Vec<(Id, Option<Id>, Id)> {
-        threads.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        threads.sort_by(|a, b| crate::ids::fixed_order(&a.0, &b.0));
         threads
     }
 

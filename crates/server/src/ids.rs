@@ -79,11 +79,9 @@ pub fn w(n: i64) -> Id {
     Id::of_number(polybius_protocol::Kind::Workspace, n)
 }
 
-/// Two identifiers in a fixed order that means nothing (their text's): to break a tie between records alike in all
-/// that orders them (two made in the same millisecond), the same way each time. Never an order of their own: an
-/// identifier is not a count.
+/// Two identifiers in a fixed order that means nothing (see `Id::fixed_order`), as `sort_by` takes it.
 pub fn fixed_order(a: &Id, b: &Id) -> std::cmp::Ordering {
-    a.as_str().cmp(b.as_str())
+    a.fixed_order(b)
 }
 
 /// `ids` with each identifier once, where it first stands.

@@ -1822,7 +1822,7 @@ async function steps(page) {
 		const made = await page.eval(`(async () => {
 			const send = (method, path, body) => fetch(path, {method, headers: {"content-type": "application/json", "x-polybius": "1"}, body: JSON.stringify(body)}).then((r) => r.ok ? r.json() : Promise.reject(new Error(method + " " + path + ": " + r.status)))
 			for (let i = 1; i <= 51; i++) {
-				const task = await send("POST", "/api/tasks", {channel_id: ${channelId}, title: "Done later " + i})
+				const task = await send("POST", "/api/tasks", {channel_id: ${JSON.stringify(channelId)}, title: "Done later " + i})
 				await send("PATCH", "/api/tasks/" + task.id, {close: "done"})
 			}
 			return true

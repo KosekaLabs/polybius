@@ -83,8 +83,11 @@ pub(crate) fn key_renamed(key: &str) -> Option<String> {
     let renamed = match rest.split_once('@') {
         None => named(rest)?.to_string(),
         Some((channel, place)) => {
+            // (A session's own place was named by identifiers already, a step before (`messages::copies_noted`): only
+            // the channel of its copy is still a number then.)
             let (place_channel, thread) = place.split_once('-')?;
-            format!("{}@{}-{thread}", named(channel)?, named(place_channel)?)
+            let place_channel = named(place_channel).or_else(|| Id::parse(place_channel))?;
+            format!("{}@{place_channel}-{thread}", named(channel)?)
         }
     };
     Some(format!("{prefix}{renamed}"))
@@ -122,6 +125,9 @@ mod tests {
         let thread = Id::of_number(Kind::Message, 9);
         assert_eq!(key_renamed(&format!("agent_copy_for:3@3-{thread}")), Some(format!("agent_copy_for:{0}@{0}-{thread}", c(3))));
         assert_eq!(key_renamed("agent_copy_for:3@3-0"), Some(format!("agent_copy_for:{0}@{0}-0", c(3))));
+        // As the step before leaves it (its place named by identifiers already, its copy's channel by number).
+        let place_named = format!("agent_copy_for:3@{}-{thread}", c(3));
+        assert_eq!(key_renamed(&place_named), Some(format!("agent_copy_for:{0}@{0}-{thread}", c(3))));
         // (Named already, or no channel's: left.)
         for kept in [format!("mirror:{}", c(4)), "mirror_base".to_owned(), "channel_order".to_owned(), "mirror:x1".to_owned()] {
             assert_eq!(key_renamed(&kept), None, "{kept}");

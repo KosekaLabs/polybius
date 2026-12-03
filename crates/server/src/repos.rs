@@ -266,7 +266,7 @@ impl Git {
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut found: Vec<(Id, PathBuf)> =
             paths.iter().filter(|(_, path)| path.is_dir()).map(|(id, path)| (*id, path.clone())).collect();
-        found.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        found.sort_by(|a, b| crate::ids::fixed_order(&a.0, &b.0));
         found
     }
 
