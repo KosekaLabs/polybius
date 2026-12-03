@@ -1874,17 +1874,12 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
 /// tools, or those alone).
 fn listing(reads_server: bool, offered: Offered) -> Value {
     if offered == Offered::MemoryOnly {
-        return json!({ "tools": crate::memory::tools::listing() });
+        let mut tools = crate::memory::tools::listing();
+        with_for(&mut tools);
+        return json!({ "tools": tools });
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
-        // (Every workspace tool may name the request it is for: see `for_request`.)
-        for tool in tools.iter_mut() {
-            tool["inputSchema"]["properties"]["for"] = json!({ "type": "integer", "description": FOR });
-        }
-        // Polybius's own tools for files, commands and the web first, run in the container (see `harness::native::tools`).
-        let own = crate::harness::native::tools::listing();
-        tools.splice(0..0, own);
         tools.push(crate::manual::listing());
         tools.extend(browsing::listing());
         if reads_server {
@@ -1893,8 +1888,21 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
         if offered == Offered::WithMemory {
             tools.extend(crate::memory::tools::listing());
         }
+        with_for(tools);
+        // Polybius's own tools for files, commands and the web first, run in the container (see `harness::native::tools`):
+        // they reach no request, and take no `for`.
+        let own = crate::harness::native::tools::listing();
+        tools.splice(0..0, own);
     }
     listed
+}
+
+/// Gives each of `tools` the request's `for`: every tool that reaches Polybius may name the request it is for (see
+/// `for_request`), as each call of them goes through it.
+fn with_for(tools: &mut [Value]) {
+    for tool in tools {
+        tool["inputSchema"]["properties"]["for"] = json!({ "type": "integer", "description": FOR });
+    }
 }
 
 /// A fingerprint of the tools as the MCP server lists them (`reads_server`, `offered`: see `listing`), their names,
@@ -2879,6 +2887,24 @@ pub(crate) mod tests {
             let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
             let name = tool["name"].as_str().unwrap_or_default();
             assert!(!required.iter().any(|r| r == "for"), "{name} requires the request's `for`");
+        }
+    }
+
+    #[test]
+    fn every_tool_that_reaches_polybius_may_name_its_request() {
+        // (Each call of them goes through `for_request`, which may need the request named: a tool listed without its
+        // `for` could not be called at all with several people's requests open. The container's own tools reach none.)
+        let own: Vec<Value> = crate::harness::native::tools::listing().iter().map(|t| t["name"].clone()).collect();
+        let lists = [listing(true, Offered::WithMemory), listing(false, Offered::Workspace), listing(false, Offered::MemoryOnly)];
+        for listed in &lists {
+            for tool in listed["tools"].as_array().unwrap() {
+                let (name, takes) = (&tool["name"], tool["inputSchema"]["properties"].get("for").is_some());
+                assert_eq!(takes, !own.contains(name), "{name}: its `for`");
+            }
+        }
+        let names = |listed: &Value| listed["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect::<Vec<_>>();
+        for tool in ["remember", "recall", "forget", "memory_core", "server_run", "browser_open", "docs"] {
+            assert!(names(&lists[0]).contains(&json!(tool)), "{tool} is listed");
         }
     }
 
