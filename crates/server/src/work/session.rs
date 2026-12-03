@@ -12,9 +12,9 @@
 //!
 //! Its copies are its own clones of those channels, made from each one's main branch when its process starts and
 //! removed when it closes (their lanes kept for the next, see `lanes`), where its container shows them (see
-//! `super::view`). A session holds a slot while a turn or its background tasks run, and gives it back once idle: a few
-//! at work at once at most (the work on the shared copies takes one too). Their builds take turns in the build slot, and
-//! share each copy's build cache.
+//! `super::view`). A session holds a place among the agents at work while a turn or its background tasks run, and gives
+//! it back once idle (see `places`: as many at once as the admin lets, every one unless a limit is set; the work on the
+//! shared copies takes one too). Their builds take turns in the build slot, and share each copy's build cache.
 //!
 //! What a session is asked stays kept (see `crate::pending`) until its answer is posted. Before a restart, the sessions
 //! finish what they were doing and close (see `super::safe_point`), taking messages as usual meanwhile: each one at work
@@ -855,7 +855,7 @@ async fn send_once(
     if let Some(handle) = ours(at) {
         let mut delivered = deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await;
         if matches!(delivered, Err(Undelivered::Idle)) {
-            match take_slot(job).await {
+            match take_slot(job, true).await {
                 Ok(taken) => slot = Some(taken),
                 Err(who) => return Ok(Sent::Stopped(who)),
             }
@@ -880,7 +880,7 @@ async fn send_once(
         who = job.stopped() => return Ok(Sent::Stopped(who)),
     }
     if slot.is_none() {
-        match take_slot(job).await {
+        match take_slot(job, true).await {
             Ok(taken) => slot = Some(taken),
             Err(who) => return Ok(Sent::Stopped(who)),
         }
@@ -889,12 +889,13 @@ async fn send_once(
     start(state, agent, me, channel, message, asker, again, job, &mut slot).await
 }
 
-/// Waits for a slot; answers who stopped the job, if someone did meanwhile.
-async fn take_slot(job: &Job) -> Result<Slot, String> {
+/// Waits for a place among the agents at work; answers who stopped the job, if someone did meanwhile. While it waits,
+/// the job shows waiting for a place, and for a person's request (`tell`), whoever asked is told why (`Job::queued`).
+async fn take_slot(job: &Job, tell: bool) -> Result<Slot, String> {
     if let Some(slot) = crate::places::try_take() {
         return Ok(slot);
     }
-    job.queued();
+    job.queued(tell);
     tokio::select! {
         slot = crate::places::take() => Ok(slot),
         who = job.stopped() => Err(who),
@@ -1071,7 +1072,8 @@ pub async fn resident_told(
             () = retire(at) => {}
             who = job.stopped() => return Err(format!("{who} stopped it")),
         }
-        let mut slot = match take_slot(&job).await {
+        // (Polybius's own word, a wake-up or something told the agent alone: nothing is said in the place.)
+        let mut slot = match take_slot(&job, false).await {
             Ok(slot) => Some(slot),
             Err(who) => return Err(format!("{who} stopped it")),
         };
@@ -2422,7 +2424,11 @@ impl Task {
                     let mut shared = self.handle.shared();
                     if shared.slot.is_none() && !shared.idle() {
                         shared.slot = Some(slot);
-                        drop(shared);
+                    }
+                    // (Its place held, by this one or one a message brought meanwhile: none of its work waits now.)
+                    let held = shared.slot.is_some();
+                    drop(shared);
+                    if held {
                         for job in jobs.values() {
                             job.started();
                         }
@@ -2610,7 +2616,13 @@ impl Task {
             Job::begin(&self.state, &channel, place, self.me.id, asker)
         });
         if waiting {
-            job.queued();
+            // (Said there only for a person's request open in that place.)
+            let shared = self.handle.shared();
+            let asked = shared.asks.iter().any(|ask| matches!(ask, Ask::Request { place: there, .. } if *there == place));
+            drop(shared);
+            job.queued(asked);
+        } else {
+            job.started();
         }
         Some(job)
     }

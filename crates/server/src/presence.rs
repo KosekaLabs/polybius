@@ -551,7 +551,7 @@ impl Tracker {
             writing_to: None,
             // (Waiting for a place, it is not thinking: it says so.)
             thinking: work.thinking && !work.queued,
-            queued: work.thinking && work.queued,
+            queued: work.queued,
             // (Between its turns, what its jobs in the background do.)
             tool: if work.queued { work.jobs } else if work.thinking { work.tool } else { work.jobs },
             subagents: work.tasks,
@@ -670,6 +670,8 @@ fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
     for (agent, work) in &mut agents {
         let mut its = snapshot.iter().filter(|job| job.user_id == *agent).peekable();
         work.queued = its.peek().is_some() && its.all(|job| job.queued);
+        // (Asked and waiting for a place, it is at work all the same: shown here, waiting, never available.)
+        work.thinking |= work.queued;
     }
     for (agent, doing) in crate::agent_jobs::background(here.id) {
         agents.entry(agent).or_default().jobs = Some(doing);
