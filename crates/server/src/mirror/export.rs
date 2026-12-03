@@ -179,7 +179,7 @@ fn entries(content: &[u8], width: usize) -> Result<Vec<Entry>, String> {
         }
         let mode = String::from_utf8(rest[..space].to_vec()).map_err(|_| unreadable())?;
         let name = rest[space + 1..nul].to_vec();
-        let id: String = rest[nul + 1..nul + 1 + width].iter().map(|b| format!("{b:02x}")).collect();
+        let id = crate::ids::hex(&rest[nul + 1..nul + 1 + width]);
         found.push(Entry { mode, name, id });
         rest = &rest[nul + 1 + width..];
     }

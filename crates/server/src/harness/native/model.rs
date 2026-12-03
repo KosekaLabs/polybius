@@ -827,9 +827,7 @@ fn parsed_input(written: &str) -> Value {
 
 /// An id for an answer (`msg`) or a tool call (`call`) its API gave none to.
 fn new_id(kind: &str) -> String {
-    let mut bytes = [0u8; 12];
-    let _ = getrandom::fill(&mut bytes);
-    format!("{kind}_{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("{kind}_{}", crate::ids::random_hex(12))
 }
 
 // Anthropic's messages.
@@ -2034,6 +2032,8 @@ pub(crate) mod tests {
         let mut stream = AnthropicStream::default();
         assert!(matches!(
             stream.event(&json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "nope" } })),
+            Err(Failure::Final { .. })
+        ));
         let mut stream = ResponsesStream::default();
         assert!(matches!(
             stream.event(&json!({ "type": "error", "code": "rate_limit_exceeded", "message": "slow down" })),
@@ -2048,8 +2048,6 @@ pub(crate) mod tests {
         assert!(matches!(
             stream.event(&json!({ "error": { "code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE" } })),
             Err(Failure::Passing { .. })
-        ));
-            Err(Failure::Final { .. })
         ));
         assert!(overflow("", "Range of input length should be [1, 98304]") && overflow("1261", "Prompt exceeds max length"));
         assert!(!overflow("invalid_request_error", "messages: roles must alternate"));

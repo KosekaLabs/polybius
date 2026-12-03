@@ -72,7 +72,6 @@ use polybius_protocol::{
     words::{Notice, words},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
     AppState,
@@ -1168,7 +1167,7 @@ pub(crate) async fn finish<T>(conn: &turso::Connection, done: turso::Result<T>) 
 
 /// A text's SHA-256, in hexadecimal.
 fn fingerprint(text: &str) -> String {
-    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::ids::sha256_hex(text)
 }
 
 /// Where each line of `text` starts (lines as `split_inclusive('\n')` cuts them), and the line a place in it is in.
