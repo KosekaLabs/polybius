@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use polybius_protocol::OldId;
+use polybius_protocol::Id;
 
 /// BM25's two settings: how fast a word's weight saturates as it repeats, and how much a long document is held back.
 const K1: f64 = 1.2;
@@ -25,12 +25,12 @@ pub fn words(text: &str) -> Vec<String> {
 
 /// The documents matching `query`, best first, each with its score (only those with a word of the query; among equal
 /// scores, the one listed later first, as documents are listed oldest first).
-pub fn rank(query: &str, documents: &[(OldId, String)]) -> Vec<(OldId, f64)> {
+pub fn rank(query: &str, documents: &[(Id, String)]) -> Vec<(Id, f64)> {
     let terms: HashSet<String> = words(query).into_iter().collect();
     if terms.is_empty() || documents.is_empty() {
         return Vec::new();
     }
-    let counted: Vec<(OldId, HashMap<String, usize>, usize)> = documents
+    let counted: Vec<(Id, HashMap<String, usize>, usize)> = documents
         .iter()
         .map(|(id, text)| {
             let words = words(text);
@@ -54,7 +54,7 @@ pub fn rank(query: &str, documents: &[(OldId, String)]) -> Vec<(OldId, f64)> {
             (term, (1.0 + (n - df + 0.5) / (df + 0.5)).ln())
         })
         .collect();
-    let mut scored: Vec<(usize, OldId, f64)> = counted
+    let mut scored: Vec<(usize, Id, f64)> = counted
         .iter()
         .enumerate()
         .filter_map(|(at, (id, counts, length))| {
@@ -94,6 +94,7 @@ pub const CLOSE: f64 = 0.6;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::memory;
 
     #[test]
     fn words_are_lowercase_and_split_on_anything_else() {
@@ -104,27 +105,27 @@ mod tests {
     #[test]
     fn bm25_ranks_the_closest_first_and_rare_words_weigh_more() {
         let documents = vec![
-            (1, "The release goes out on Fridays, after the review.".to_owned()),
-            (2, "Bo prefers French in direct conversations.".to_owned()),
-            (3, "The release notes live in CHANGELOG.md; the release branch is v2.".to_owned()),
-            (4, "Cy draws the icons; the icons are Solar, linear style.".to_owned()),
-            (5, "Lunch is at noon on Fridays.".to_owned()),
+            (memory(1), "The release goes out on Fridays, after the review.".to_owned()),
+            (memory(2), "Bo prefers French in direct conversations.".to_owned()),
+            (memory(3), "The release notes live in CHANGELOG.md; the release branch is v2.".to_owned()),
+            (memory(4), "Cy draws the icons; the icons are Solar, linear style.".to_owned()),
+            (memory(5), "Lunch is at noon on Fridays.".to_owned()),
         ];
         let ranked = rank("release branch", &documents);
-        assert_eq!(ranked.first().map(|r| r.0), Some(3), "both words, one of them rare");
-        assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), [3, 1]);
+        assert_eq!(ranked.first().map(|r| r.0), Some(memory(3)), "both words, one of them rare");
+        assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), [memory(3), memory(1)]);
         // "fridays" is in two documents, "french" in one: the rarer word decides.
-        assert_eq!(rank("French Fridays", &documents).first().map(|r| r.0), Some(2));
+        assert_eq!(rank("French Fridays", &documents).first().map(|r| r.0), Some(memory(2)));
         // A word repeated counts, but saturates.
-        assert_eq!(rank("icons", &documents).first().map(|r| r.0), Some(4));
+        assert_eq!(rank("icons", &documents).first().map(|r| r.0), Some(memory(4)));
         assert!(rank("nothing matches this", &documents).is_empty());
         assert!(rank("", &documents).is_empty());
     }
 
     #[test]
     fn equal_scores_put_the_newest_first() {
-        let documents = vec![(1, "deploy on Friday".to_owned()), (2, "deploy on Friday".to_owned())];
-        assert_eq!(rank("deploy", &documents).iter().map(|r| r.0).collect::<Vec<_>>(), [2, 1]);
+        let documents = vec![(memory(1), "deploy on Friday".to_owned()), (memory(2), "deploy on Friday".to_owned())];
+        assert_eq!(rank("deploy", &documents).iter().map(|r| r.0).collect::<Vec<_>>(), [memory(2), memory(1)]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub mod program;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use polybius_protocol::{Channel, Id, OldId};
+use polybius_protocol::{Channel, Id};
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::Place;
@@ -773,7 +773,7 @@ impl Layout {
     /// The agent's session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace
     /// tools', its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where
     /// the session reaches them. Named after its agent, `session-<agent>` (see `keeper::agent_named`).
-    pub fn session_sockets(&self, agent: OldId) -> PathBuf {
+    pub fn session_sockets(&self, agent: Id) -> PathBuf {
         self.request_sockets().join(format!("session-{agent}"))
     }
 
@@ -868,31 +868,47 @@ pub fn name_copies_by_identifier(channels: &Path) {
     }
 }
 
-/// `name` (a file of `prefix`, then a channel's number, then what follows it: `channel-4`, `4.pub`) with the channel
-/// named by its identifier where it still has the number it had before identifiers (see `renumber`); none if it has
-/// none, or is no such name.
-pub fn channel_file_named_by_identifier(name: &str, prefix: &str) -> Option<String> {
+/// `name` (a file of `prefix`, then the number of a record of `kind`, then what follows it: `channel-4`, `4.pub`) with
+/// the record named by its identifier where it still has the number it had before identifiers (see `renumber`); none if
+/// it has none, or is no such name.
+pub fn file_named_by_identifier(name: &str, prefix: &str, kind: polybius_protocol::Kind) -> Option<String> {
     let rest = name.strip_prefix(prefix)?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     let number: i64 = rest[..digits].parse().ok().filter(|n| *n != 0)?;
-    let id = polybius_protocol::Id::of_number(polybius_protocol::Kind::Channel, number);
+    let id = polybius_protocol::Id::of_number(kind, number);
     Some(format!("{prefix}{id}{}", &rest[digits..]))
 }
 
 /// Gives what the workspace keeps of each channel by its number outside its folder the name of its identifier (see
-/// `channel_file_named_by_identifier`): its picture (`avatars/channel-<n>`), its publication's deploy key and the hosts
+/// `file_named_by_identifier`): its picture (`avatars/channel-<n>`), its publication's deploy key and the hosts
 /// it trusts (`keys/mirror/<n>`, `<n>.pub`, `<n>.known_hosts`), and each agent's lanes kept in it (`agents/<agent>/lanes/<n>`:
 /// its local branches and worktrees' records, see `work::lanes`). A link keeps each old name, for the version before
 /// this one, should the server be rolled back. Run as the server starts; never writes over a file.
 pub fn name_channel_files_by_identifier(layout: &Layout) {
+    use polybius_protocol::Kind::Channel;
     let file = |kind: &std::fs::FileType| kind.is_file();
-    rename_keeping_links(&layout.avatars(), |name| channel_file_named_by_identifier(name, "channel-"), file);
-    rename_keeping_links(&layout.mirror_keys(), |name| channel_file_named_by_identifier(name, ""), file);
+    rename_keeping_links(&layout.avatars(), |name| file_named_by_identifier(name, "channel-", Channel), file);
+    rename_keeping_links(&layout.mirror_keys(), |name| file_named_by_identifier(name, "", Channel), file);
     let Ok(agents) = std::fs::read_dir(layout.agents()) else { return };
     for agent in agents.flatten().filter(|a| a.file_type().is_ok_and(|t| t.is_dir())) {
         let folder = |kind: &std::fs::FileType| kind.is_dir();
-        rename_keeping_links(&agent.path().join("lanes"), |name| channel_file_named_by_identifier(name, ""), folder);
+        rename_keeping_links(&agent.path().join("lanes"), |name| file_named_by_identifier(name, "", Channel), folder);
     }
+}
+
+/// Gives what the installation keeps of each person and agent, and of each workspace, by its number the name of its
+/// identifier (see `file_named_by_identifier`): their pictures (`avatars/<n>` in the data folder), their keys for
+/// signing commits (`keys/signing/<n>`, `<n>.pub`, and those rotated away, `retired/<n>-<when>.pub`), and each
+/// workspace's key for its publications (`keys/mirror/workspace-<n>`). A link keeps each old name, for the version
+/// before this one, should the server be rolled back. Run as the server starts; never writes over a file.
+pub fn name_people_files_by_identifier(layout: &Layout) {
+    use polybius_protocol::Kind::{User, Workspace};
+    let file = |kind: &std::fs::FileType| kind.is_file();
+    rename_keeping_links(&layout.people_avatars(), |name| file_named_by_identifier(name, "", User), file);
+    let signing = layout.signing_keys();
+    rename_keeping_links(&signing, |name| file_named_by_identifier(name, "", User), file);
+    rename_keeping_links(&signing.join("retired"), |name| file_named_by_identifier(name, "", User), file);
+    rename_keeping_links(&layout.mirror_keys(), |name| file_named_by_identifier(name, "workspace-", Workspace), file);
 }
 
 /// Renames each entry of `folder` that `real` takes (never a link) to the name `renamed` gives it, unless something has
@@ -990,16 +1006,18 @@ fn build_folder() -> Option<PathBuf> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use polybius_protocol::ChannelKind;
+    use polybius_protocol::{ChannelKind, Kind};
 
     use super::*;
+    use crate::ids::{m, u};
 
 
 
     /// The channel the tests number `id` (see `ids::c`), named `slug`, of `kind`.
     pub(crate) fn channel(id: i64, slug: &str, kind: ChannelKind) -> Channel {
         let mut channel: Channel = serde_json::from_value(serde_json::json!({
-            "id": crate::ids::c(id), "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
+            "id": crate::ids::c(id), "kind": "channel", "name": slug, "topic": "", "created_by": u(1), "created_at": 0,
+            "members": [],
         }))
         .unwrap();
         channel.kind = kind;
@@ -1043,11 +1061,11 @@ pub(crate) mod tests {
     #[test]
     fn a_channel_s_picture_and_keys_are_named_by_its_identifier() {
         let c4 = crate::ids::c(4);
-        assert_eq!(channel_file_named_by_identifier("channel-4", "channel-"), Some(format!("channel-{c4}")));
-        assert_eq!(channel_file_named_by_identifier("4.known_hosts", ""), Some(format!("{c4}.known_hosts")));
+        assert_eq!(file_named_by_identifier("channel-4", "channel-", Kind::Channel), Some(format!("channel-{c4}")));
+        assert_eq!(file_named_by_identifier("4.known_hosts", "", Kind::Channel), Some(format!("{c4}.known_hosts")));
         for kept in ["channel-0", "workspace-1", &format!("channel-{c4}"), "channel-", ".new-4-77"] {
-            assert_eq!(channel_file_named_by_identifier(kept, "channel-"), None, "{kept}");
-            assert_eq!(channel_file_named_by_identifier(kept, ""), None, "{kept}");
+            assert_eq!(file_named_by_identifier(kept, "channel-", Kind::Channel), None, "{kept}");
+            assert_eq!(file_named_by_identifier(kept, "", Kind::Channel), None, "{kept}");
         }
 
         let data = std::env::temp_dir().join(format!("polybius-channel-files-named-{}", std::process::id()));
@@ -1077,6 +1095,39 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// What the installation keeps of a person or a workspace by its number (a picture, keys) takes its identifier's
+    /// name as the server starts, its old name a link to it, once.
+    #[test]
+    fn a_person_s_picture_and_keys_and_a_workspace_s_key_are_named_by_their_identifiers() {
+        let (ada, here) = (u(1), crate::ids::w(1));
+        let data = std::env::temp_dir().join(format!("polybius-people-files-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let layout = Layout::within(&data);
+        let signing = layout.signing_keys();
+        for folder in [layout.people_avatars(), signing.join("retired"), layout.mirror_keys()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(layout.people_avatars().join("1"), "picture").unwrap();
+        for name in ["1", "1.pub", "allowed_signers"] {
+            std::fs::write(signing.join(name), name).unwrap();
+        }
+        std::fs::write(signing.join("retired/1-1700.pub"), "retired").unwrap();
+        std::fs::write(layout.mirror_keys().join("workspace-1"), "deploy").unwrap();
+        name_people_files_by_identifier(&layout);
+        name_people_files_by_identifier(&layout);
+        assert_eq!(std::fs::read_to_string(layout.people_avatars().join(ada.as_str())).unwrap(), "picture");
+        assert_eq!(std::fs::read_to_string(signing.join(ada.as_str())).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(signing.join(format!("{ada}.pub"))).unwrap(), "1.pub");
+        assert_eq!(std::fs::read_to_string(signing.join(format!("retired/{ada}-1700.pub"))).unwrap(), "retired");
+        assert_eq!(std::fs::read_to_string(layout.mirror_keys().join(format!("workspace-{here}"))).unwrap(), "deploy");
+        // (Each old name a link to it, for the version before this one; what is no one's stays as it is.)
+        for old in [layout.people_avatars().join("1"), signing.join("1.pub"), layout.mirror_keys().join("workspace-1")] {
+            assert!(std::fs::symlink_metadata(&old).unwrap().file_type().is_symlink(), "{}", old.display());
+        }
+        assert!(std::fs::symlink_metadata(signing.join("allowed_signers")).unwrap().file_type().is_file());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// A channel's folder in the workspace's, followed by `rest`: `channels/<folder><rest>`.
     fn c(id: i64, rest: &str) -> String {
         format!("channels/{}{rest}", channel_folder(crate::ids::c(id)))
@@ -1089,7 +1140,7 @@ pub(crate) mod tests {
         let w = |name: &str| data.join("workspaces/atlas").join(name);
         let h = |name: &str| home.join(name);
         let design = channel(7, "design", ChannelKind::Channel);
-        let nine = crate::ids::m(9);
+        let nine = m(9);
         assert_eq!(layout.root(), data.join("workspaces/atlas"));
         for (path, expected) in [
             (layout.lock(), data.join(".lock")),
@@ -1133,7 +1184,7 @@ pub(crate) mod tests {
             (layout.build_slot(), h("build-slot")),
             (layout.build_lock(), h("run/build.lock")),
             (layout.request_sockets(), h("run/agent")),
-            (layout.session_sockets(5), h("run/agent/session-5")),
+            (layout.session_sockets(u(5)), h(&format!("run/agent/session-{}", u(5)))),
             (layout.agent_session(), w("agents/claude/session")),
             (layout.agent_inbox(), w("agents/claude/inbox/session")),
             (layout.job_sockets(), h("run/jobs")),
@@ -1189,7 +1240,7 @@ pub(crate) mod tests {
         let (home, data) = (PathBuf::from("/home/ada/.polybius"), PathBuf::from("/home/ada/polybius"));
         let w = |name: &str| data.join("workspaces/atlas").join(name);
         let design = channel(7, "design", ChannelKind::Channel);
-        let nine = crate::ids::m(9);
+        let nine = m(9);
         let first = Layout::new(&home, &data, "atlas", "claude");
         let aria = first.for_agent(Some("aria"));
         assert_eq!(aria.other_agent(), Some("aria"));

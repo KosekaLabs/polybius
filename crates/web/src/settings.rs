@@ -136,11 +136,12 @@ pub(crate) async fn square_picture(file: &web_sys::File) -> web_sys::Blob {
 }
 
 fn profile(store: Store) -> View {
-    let me = store.me.get_clone_untracked();
-    let id = me.as_ref().map_or(0, |u| u.id);
-    let display_name = create_signal(me.as_ref().map(|u| u.display_name.clone()).unwrap_or_default());
-    let username = create_signal(me.as_ref().map(|u| u.username.clone()).unwrap_or_default());
-    let bio = create_signal(me.as_ref().map(|u| u.bio.clone()).unwrap_or_default());
+    // (Shown once someone is signed in.)
+    let Some(me) = store.me.get_clone_untracked() else { return view! {} };
+    let id = me.id;
+    let display_name = create_signal(me.display_name);
+    let username = create_signal(me.username);
+    let bio = create_signal(me.bio);
     let has_picture = create_selector(move || store.me.with(|m| m.as_ref().is_some_and(|u| u.avatar.is_some())));
     let saved = create_selector(move || {
         store.me.with(|m| m.as_ref().map(|u| (u.display_name.clone(), u.username.clone(), u.bio.clone())))
@@ -997,7 +998,7 @@ fn archive_card(store: Store) -> View {
 /// harness it works through (Polybius's own, with a model of an API: its provider, its key and its model, set up here;
 /// or Claude Code, with a subscription), the model it answers with and how hard it thinks, and whether it can work in
 /// the workspace.
-pub(crate) fn agent_setup(store: Store, id: polybius_protocol::OldId) -> View {
+pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
     let path = move |rest: &str| format!("/api/agents/{id}/{rest}");
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());

@@ -10,7 +10,7 @@ use std::{
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
-    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, OldId, Message,
+    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
     PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, Timestamp, User, Workspace,
     access::{self, Act, Standing},
 };
@@ -105,7 +105,7 @@ pub enum CodeView {
     /// The repository's pull requests, one of them, or one being opened (from a branch, into another, if given).
     Pulls,
     Pull {
-        id: OldId,
+        id: Id,
     },
     NewPull {
         source: Option<String>,
@@ -122,7 +122,7 @@ pub enum CodeView {
     },
     /// A pull request's conflicts being resolved.
     Resolve {
-        id: OldId,
+        id: Id,
     },
 }
 
@@ -349,19 +349,21 @@ pub struct Store {
     /// reads their list again.
     pub terminals_version: Signal<u32>,
     /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
-    pub browser_tabs_version: Signal<(OldId, u32)>,
+    /// The agent whose tabs changed last (none yet), and how many changes there were.
+    pub browser_tabs_version: Signal<(Option<Id>, u32)>,
     /// The calls under way in one's conversations, by conversation (`calls.rs`).
     pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
     /// The call this page is in, if any.
     pub in_call: Signal<Option<crate::calls::InCall>>,
-    /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
-    pub devices_changed: Signal<(OldId, u32)>,
+    /// The person whose devices changed last (none yet), and how many changes there were: what lists their devices
+    /// reads them again.
+    pub devices_changed: Signal<(Option<Id>, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
     pub code_focus: Signal<Option<Id>>,
     /// The comments on lines being written, by pull request.
-    pub review_drafts: Signal<HashMap<OldId, ReviewDraft>>,
+    pub review_drafts: Signal<HashMap<Id, ReviewDraft>>,
     /// What was chosen for each pull request's conflicts.
-    pub resolve_drafts: Signal<HashMap<OldId, ResolveDraft>>,
+    pub resolve_drafts: Signal<HashMap<Id, ResolveDraft>>,
     /// The last change announced in a project folder: the channel and the path.
     pub folder_changed: Signal<Option<(Id, String)>>,
     /// The last note or whiteboard whose text someone saved: the conversation and the path (the list of files is the
@@ -387,9 +389,9 @@ pub struct Store {
     /// The powers the person holds over the server (`access`): admin, may update.
     pub powers: Signal<Powers>,
     /// The admins, as an admin is told them (empty for anyone else).
-    pub admins: Signal<Vec<OldId>>,
+    pub admins: Signal<Vec<Id>>,
     /// Each party's status: whether they are here, what they are doing (never where), an agent's work.
-    pub statuses: Signal<HashMap<OldId, PartyStatus>>,
+    pub statuses: Signal<HashMap<Id, PartyStatus>>,
     /// What people are doing now in the conversations the person is in.
     pub activities: Signal<Vec<PlaceActivity>>,
     /// The drafts the others share live in the conversations the person is in.
@@ -591,10 +593,10 @@ impl Store {
             comments_version: create_signal(0),
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
-            browser_tabs_version: create_signal((0, 0)),
+            browser_tabs_version: create_signal((None, 0)),
             calls: create_signal(HashMap::new()),
             in_call: create_signal(None),
-            devices_changed: create_signal((0, 0)),
+            devices_changed: create_signal((None, 0)),
             code_focus: create_signal(None),
             review_drafts: create_signal(HashMap::new()),
             resolve_drafts: create_signal(HashMap::new()),
@@ -625,11 +627,17 @@ impl Store {
         }
     }
 
-    pub fn me_id(&self) -> OldId {
-        self.me.with(|me| me.as_ref().map_or(0, |u| u.id))
+    /// The person signed in, if anyone is.
+    pub fn me_id(&self) -> Option<Id> {
+        self.me.with(|me| me.as_ref().map(|u| u.id))
     }
 
-    pub fn user(&self, id: OldId) -> Option<User> {
+    /// Whether `id` names the person signed in.
+    pub fn is_me(&self, id: Id) -> bool {
+        self.me_id() == Some(id)
+    }
+
+    pub fn user(&self, id: Id) -> Option<User> {
         self.users.with(|users| users.iter().find(|u| u.id == id).cloned())
     }
 
@@ -653,11 +661,10 @@ impl Store {
         match channel.kind {
             ChannelKind::Channel => channel.shown_name().to_owned(),
             ChannelKind::Direct => {
-                let me = self.me_id();
                 let others: Vec<String> = channel
                     .members
                     .iter()
-                    .filter(|id| **id != me)
+                    .filter(|id| !self.is_me(**id))
                     .filter_map(|id| self.user(*id).map(|u| u.display_name))
                     .collect();
                 if others.is_empty() {
@@ -672,9 +679,8 @@ impl Store {
     }
 
     /// The other person in a direct conversation (none for notes to self).
-    pub fn other_member(&self, channel: &Channel) -> Option<OldId> {
-        let me = self.me_id();
-        channel.members.iter().copied().find(|id| *id != me)
+    pub fn other_member(&self, channel: &Channel) -> Option<Id> {
+        channel.members.iter().copied().find(|id| !self.is_me(*id))
     }
 
     /// Where the person signed in stands: their role in the workspace and their powers (tracked), if anyone is.
@@ -706,7 +712,7 @@ impl Store {
 
     /// The badge `user_id` shows (tracked): in the channel `channel` if given, `Lead` when they lead it, else their
     /// role in the workspace (`access::role_in`).
-    pub fn role_of(&self, user_id: OldId, channel: Option<Id>) -> Option<Role> {
+    pub fn role_of(&self, user_id: Id, channel: Option<Id>) -> Option<Role> {
         let channel = channel.and_then(|id| self.channel(id));
         self.user(user_id).map(|user| access::role_in(&user, channel.as_ref()))
     }
@@ -720,7 +726,7 @@ impl Store {
         }
         let admins = self.admins;
         spawn_local(async move {
-            if let Ok(ids) = api::get::<Vec<OldId>>("/api/admins").await {
+            if let Ok(ids) = api::get::<Vec<Id>>("/api/admins").await {
                 admins.set(ids);
             }
         });
@@ -821,7 +827,7 @@ impl Store {
         let me = workspace.me.id;
         // What this device keeps is the person's in this workspace (its id: a channel's id is only its workspace's).
         let slugs: Vec<&str> = workspace.workspaces.iter().map(|w| w.slug.as_str()).collect();
-        let here = workspace.workspaces.iter().find(|w| w.slug == workspace.slug).map_or(0, |w| w.id);
+        let here = workspace.workspaces.iter().find(|w| w.slug == workspace.slug).map(|w| w.id);
         crate::keep::set_owner(me, here);
         crate::keep::take_in_old(me, &workspace.slug, &slugs);
         self.me.set(Some(workspace.me));
@@ -984,8 +990,7 @@ impl Store {
             if let Ok(marks) = api::get::<Vec<ReadMark>>(&format!("/api/channels/{id}/reads")).await
                 && self.current.get_untracked() == Some(id)
             {
-                let me = self.me_id();
-                for mine in marks.iter().filter(|m| m.user_id == me) {
+                for mine in marks.iter().filter(|m| self.is_me(m.user_id)) {
                     self.standing.update(|s| s.read_to((id, mine.thread_root), mine.message));
                 }
                 self.reads.update(|known| {
@@ -1300,8 +1305,9 @@ impl Store {
     /// Takes in an event from the server.
     pub fn apply(&self, event: Event) {
         // What is unread for the person: someone else's message, the person's own mark (from this device or another).
-        if crate::reads::Standing::moved_by(&event) {
-            let me = self.me_id();
+        if crate::reads::Standing::moved_by(&event)
+            && let Some(me) = self.me_id()
+        {
             let handle = self.me.with_untracked(|me| me.as_ref().map(|u| u.username.clone()).unwrap_or_default());
             let channel = match &event {
                 Event::MessagePosted { message, .. } => Some(message.channel_id),
@@ -1321,7 +1327,7 @@ impl Store {
                 // Its agent answering in a place takes the place's error bar away.
                 let place = (message.channel_id, message.thread_root);
                 // (One's own message seen arriving: the sending keys kept there are done with.)
-                if message.author_id == self.me_id() {
+                if self.is_me(message.author_id) {
                     crate::composer::forget_send_keys(place);
                 }
                 if !message.by_polybius
@@ -1425,7 +1431,7 @@ impl Store {
             Event::FolderChanged { channel_id, path, content: false } => self.folder_changed.set(Some((channel_id, path))),
             Event::FolderChanged { channel_id, path, content: true } => self.note_saved.set(Some((channel_id, path))),
             Event::UserJoined(user) | Event::UserUpdated(user) => {
-                if self.me_id() == user.id {
+                if self.is_me(user.id) {
                     self.me.set(Some(user.clone()));
                 }
                 // Renamed: the messages shown mention them by their new handle (as they read once loaded again).
@@ -1470,7 +1476,7 @@ impl Store {
             }),
             Event::Draft(draft) => {
                 // (The person's own, written on another device of theirs: their box here shows it.)
-                if draft.user_id == self.me_id() {
+                if self.is_me(draft.user_id) {
                     crate::drafts::take_own(*self, &draft);
                 } else {
                     self.shared_drafts.update(|all| {
@@ -1489,7 +1495,7 @@ impl Store {
             }
             Event::DraftTaken { channel_id, thread_root, revision } => crate::drafts::taken((channel_id, thread_root), revision),
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
-                if user_id == self.me_id() {
+                if self.is_me(user_id) {
                     crate::drafts::take_own_ended(*self, (channel_id, thread_root));
                 }
                 self.shared_drafts.update(|all| {
@@ -1505,7 +1511,9 @@ impl Store {
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             // (Heard above, by `waiting::heard` and `tasks::heard`.)
             Event::WaitingChanged | Event::TasksChanged { .. } => {}
-            Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
+            Event::BrowserTabsChanged { agent } => {
+                self.browser_tabs_version.update(|v| *v = (Some(agent), v.1.wrapping_add(1)));
+            }
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),
             Event::CallJoined { channel_id, leg, others } => crate::calls::joined(*self, channel_id, leg, &others),
@@ -1539,7 +1547,7 @@ impl Store {
                 }
             }
             Event::DevicesChanged { user_id } => {
-                self.devices_changed.update(|(who, n)| (*who, *n) = (user_id, n.wrapping_add(1)))
+                self.devices_changed.update(|(who, n)| (*who, *n) = (Some(user_id), n.wrapping_add(1)))
             }
             Event::WorkspacesChanged(list) => {
                 // The workspace this page shows, renamed: its slug follows its name, and so does the page's address.
@@ -1610,7 +1618,7 @@ mod tests {
     use polybius_protocol::AttachmentKind;
 
     use super::*;
-    use crate::test_ids::{c, f};
+    use crate::test_ids::{c, f, u};
 
     fn file(n: i64) -> DraftFile {
         DraftFile::Uploaded(Attachment {
@@ -1641,7 +1649,7 @@ mod tests {
             topic: String::new(),
             members: Vec::new(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
             leads: Vec::new(),
             picture: None,

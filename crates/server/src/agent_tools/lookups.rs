@@ -6,7 +6,7 @@
 //! what it passes on to whoever asks is its own to check.
 
 use polybius_protocol::{
-    Activity, Attachment, Channel, ChannelKind, Id, Kind, Message, OldId, PlaceActivity, Presence, User, WritingTo, access,
+    Activity, Attachment, Channel, ChannelKind, Id, Kind, Message, PlaceActivity, Presence, User, WritingTo, access,
 };
 use serde_json::{Value, json};
 
@@ -106,11 +106,11 @@ pub(super) async fn seen(state: &AppState, caller: &Caller, arguments: &Value) -
 
 /// The files `downloads` is asked about: a file (by its id, or by its name: in the message, if given, else the newest
 /// the agent sent with that name), or the files of a message; each with its message. Only the agent's own.
-async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, OldId, Id)>, String> {
+async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, Id, Id)>, String> {
     let message = id_in(arguments, "message")?;
     let agent = caller.agent.id;
     let not_yours = "You did not send that file: you look up only the files you sent.";
-    let by_id = async |id: Id| -> Result<(Attachment, OldId, Id), String> {
+    let by_id = async |id: Id| -> Result<(Attachment, Id, Id), String> {
         let missing = || format!("There is no file {id} in a message.");
         let (file, uploader, sent) =
             crate::files::attachment_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
@@ -205,7 +205,7 @@ pub(super) async fn downloads(state: &AppState, caller: &Caller, arguments: &Val
                 })
                 .collect()
         };
-        let downloaded: Vec<OldId> =
+        let downloaded: Vec<Id> =
             fetches.iter().filter(|f| f.kind == crate::downloads::Fetch::Download).map(|f| f.user).collect();
         let not_downloaded: Vec<Value> = users
             .iter()
@@ -349,15 +349,14 @@ async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
     let (calls, here) = state.live.calls(|c| (c.of(caller.asker.id), c.count()));
     let on_server: usize = state.install().all().iter().map(|w| w.live.calls(|c| c.count())).sum::<usize>().max(here);
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let handle = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("#{id}"), |u| format!("@{}", u.username));
+    let handle = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("#{id}"), |u| format!("@{}", u.username));
     let mut seen = Vec::new();
     let mut listed = Vec::new();
     for call in calls {
         let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, call.channel_id).await else { continue };
         let place = super::place_name(state, &channel, caller.agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
-        let mut ids: Vec<OldId> = call.legs.iter().map(|l| l.user_id).collect();
-        ids.sort_unstable();
-        ids.dedup();
+        let mut ids: Vec<Id> = call.legs.iter().map(|l| l.user_id).collect();
+        crate::ids::each_once(&mut ids);
         let people: Vec<String> = ids.into_iter().map(handle).collect();
         let mut shown = json!({ "in": place, "people": people, "since": time(call.started_at, false) });
         if !call.ringing.is_empty() {
@@ -373,7 +372,7 @@ async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
 /// Who is writing to the agent now, and where (as the tools name the place, with the thread): a person typing in
 /// their direct conversation with it, or a draft of theirs in a channel that mentions it. What they write stays theirs:
 /// only that they write to it.
-async fn writing_to(state: &AppState, agent: &User) -> Vec<(OldId, String, Option<Id>)> {
+async fn writing_to(state: &AppState, agent: &User) -> Vec<(Id, String, Option<Id>)> {
     let typing: Vec<PlaceActivity> = state
         .live
         .track(|tracker| tracker.activities_for(agent.id))
@@ -600,7 +599,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     // Its one session's requests open, whatever place (each with its message, which a call names as `for`), and the
     // one it works on now.
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let named = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+    let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
     let mut open = Vec::new();
     for pending in crate::pending::of_agent(&state.db, agent).await {
         let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await.ok().flatten();
@@ -742,7 +741,7 @@ pub(super) async fn may(state: &AppState, caller: &Caller, arguments: &Value) ->
         let changes = !person.is_agent && crate::access::may_change_channel(&person, &channel);
         answer["may_change"] = json!({ format!("#{}", channel.name): changes });
     }
-    if let Some(id) = arguments["memory"].as_i64() {
+    if let Some(id) = super::named_in(arguments, "memory", Kind::Memory)? {
         let memory = crate::memory::by_id(&state.db, id).await.map_err(failed)?;
         let Some(memory) = memory.filter(|m| m.agent_id == caller.agent.id) else {
             return Err(format!("You have no memory {id}."));
@@ -846,18 +845,23 @@ pub(super) async fn commits(state: &AppState, arguments: &Value) -> Result<Value
 /// saying for whom its work was; every one kept, where the agent may still look.
 pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let limit = arguments["limit"].as_i64().unwrap_or(NOTICES_DEFAULT).clamp(1, NOTICES_MAX);
+    let wrong = "`since` is a notice's id, or a time such as 2026-11-16 22:50 (UTC).";
     let (after, from) = match &arguments["since"] {
         Value::Null => (None, None),
-        Value::Number(n) => (Some(n.as_i64().ok_or("`since` is a notice's number, or a time.")?), None),
         Value::String(s) if s.trim().is_empty() => (None, None),
-        Value::String(s) => match s.trim().parse::<OldId>() {
-            Ok(number) => (Some(number), None),
-            Err(_) => (
-                None,
-                Some(crate::db::parse_utc(s).ok_or("`since` is a notice's number, or a time such as 2026-11-16 22:50 (UTC).")?),
-            ),
+        Value::String(s) => match crate::db::parse_utc(s) {
+            Some(from) => (None, Some(from)),
+            None => (Some(super::named_in(arguments, "since", Kind::Notice)?.ok_or(wrong)?), None),
         },
-        _ => return Err("`since` is a notice's number, or a time.".into()),
+        Value::Number(_) => (Some(super::named_in(arguments, "since", Kind::Notice)?.ok_or(wrong)?), None),
+        _ => return Err(wrong.into()),
+    };
+    let after = match after {
+        Some(id) => {
+            let at = crate::told::notice_at(state, caller.agent.id, id).await;
+            Some(at.ok_or_else(|| format!("You have no notice {id}."))?)
+        }
+        None => None,
     };
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // (Every one kept that is asked for, a few hundred at most: then those it may show, the newest of them.)
@@ -880,7 +884,7 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
         let Some(said) = said else { continue };
         let asked = users.iter().find(|u| u.id == logged.asker).map(|u| u.display_name.clone());
         listed.push(json!({
-            "number": logged.id,
+            "id": logged.id,
             "time": time(logged.at, false),
             "in": said,
             "thread": logged.place.1,
@@ -894,7 +898,7 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
     let note = match (listed.is_empty(), left_out) {
         (true, _) => "None in that time.".to_owned(),
         (false, 0) => "Oldest first.".to_owned(),
-        (false, n) => format!("Oldest first: {n} older ones left out (`since` a number gives those after it)."),
+        (false, n) => format!("Oldest first: {n} older ones left out (`since` a notice's id gives those after it)."),
     };
     Ok(json!({ "notices": listed, "note": note }))
 }
@@ -930,7 +934,7 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
             }
         };
         let Some(said) = said else { continue };
-        let name = |id: Option<OldId>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
+        let name = |id: Option<Id>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
         let state_now = match request.state.as_str() {
             "pending" => "waiting",
             "allowed" => "approved",
@@ -1041,10 +1045,12 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES ('{}', 4, 'plot.png', 'image/png', 3, 'image', 0),
-                        ('{}', 2, 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
+                 VALUES ('{}', '{u4}', 'plot.png', 'image/png', 3, 'image', 0),
+                        ('{}', '{u2}', 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
                 f(1),
-                f(2)
+                f(2),
+                u2 = crate::ids::u(2),
+                u4 = crate::ids::u(4),
             ))
             .await
             .unwrap();
@@ -1079,7 +1085,9 @@ mod tests {
         );
         assert!(call(&state, &bo, &calls, "downloads", &json!({ "file": 1, "message": bos.id })).await.is_err());
         assert!(call(&state, &bo, &calls, "downloads", &json!({})).await.is_err());
-        state.db.conn().await.execute("INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at) VALUES (?1, 4, 'b.png', 'image/png', 3, 'image', 0)", [f(3)]).await.unwrap();
+        let added = "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at)
+                     VALUES (?1, ?2, 'b.png', 'image/png', 3, 'image', 0)";
+        state.db.conn().await.execute(added, [f(3), crate::ids::u(4)]).await.unwrap();
         let (general, _) =
             crate::chat::post_anchored(&state, c(1), &users[3], say("For Ada.", None, vec![f(3)]), None).await.unwrap();
         assert!(call(&state, &cy, &calls, "downloads", &json!({ "message": general.id })).await.is_ok());
@@ -1171,7 +1179,7 @@ mod tests {
         let all = call(&state, &ada, &calls, "notices", &json!({})).await.unwrap();
         assert_eq!(all["notices"].as_array().unwrap().len(), 3);
         // After a notice, or from a time; the newest few.
-        let first = all["notices"][0]["number"].as_i64().unwrap();
+        let first = all["notices"][0]["id"].as_str().unwrap();
         let got = call(&state, &ada, &calls, "notices", &json!({ "since": first })).await.unwrap();
         assert_eq!(got["notices"].as_array().unwrap().len(), 2);
         let got = call(&state, &ada, &calls, "notices", &json!({ "since": "2999-01-01 00:00" })).await.unwrap();
@@ -1181,7 +1189,8 @@ mod tests {
         assert!(got["note"].as_str().unwrap().contains("2 older ones left out"));
         assert!(call(&state, &ada, &calls, "notices", &json!({ "since": "soon" })).await.is_err());
         // Once the agent is no longer in #team, what was told there is no longer shown.
-        state.db.conn().await.execute(&format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = 4", c(3)), ()).await.unwrap();
+        let gone = "DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2";
+        state.db.conn().await.execute(gone, (c(3), crate::ids::u(4))).await.unwrap();
         let got = call(&state, &bo, &calls, "notices", &json!({})).await.unwrap();
         assert_eq!(got["notices"].as_array().unwrap().len(), 1);
         drop(state);
@@ -1201,8 +1210,9 @@ mod tests {
             .await
             .execute(
                 "INSERT INTO agent_requests (message_id, request_id, tool, action, summary, deciders, state, decided_by,
-                 created_at, decided_at) VALUES (?1, ?1, 'Bash', 'Run a command', 'cargo test', 'members', 'approved', 2, 0, 60000)",
-                [asks.id],
+                 created_at, decided_at)
+                 VALUES (?1, ?1, 'Bash', 'Run a command', 'cargo test', 'members', 'approved', ?2, 0, 60000)",
+                [asks.id, crate::ids::u(2)],
             )
             .await
             .unwrap();

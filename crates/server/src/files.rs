@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Kind, Message, Named, OldId};
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Kind, Message, Named};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
@@ -266,7 +266,7 @@ fn is_svg(head: &[u8]) -> bool {
 /// download. Answers it, not sent yet, or why it could not be stored.
 pub async fn store_from(
     state: &AppState,
-    uploader: OldId,
+    uploader: Id,
     name: &str,
     source: std::fs::File,
     limit: usize,
@@ -414,7 +414,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// Checks, before a message is posted, that its attachments are the uploader's own and not sent yet.
-pub async fn check_unsent(db: &Db, uploader: OldId, attachments: &[Id]) -> ApiResult<()> {
+pub async fn check_unsent(db: &Db, uploader: Id, attachments: &[Id]) -> ApiResult<()> {
     let conn = db.conn().await;
     for id in attachments {
         let mut rows = conn
@@ -428,7 +428,7 @@ pub async fn check_unsent(db: &Db, uploader: OldId, attachments: &[Id]) -> ApiRe
 }
 
 /// The attachments among `ids` that are `uploader`'s own and not sent yet, in the order asked (for a draft).
-pub async fn unsent_of(db: &Db, uploader: OldId, ids: &[Id]) -> ApiResult<Vec<Attachment>> {
+pub async fn unsent_of(db: &Db, uploader: Id, ids: &[Id]) -> ApiResult<Vec<Attachment>> {
     let conn = db.conn().await;
     let mut found = Vec::new();
     for id in ids {
@@ -451,7 +451,7 @@ pub async fn unsent_of(db: &Db, uploader: OldId, ids: &[Id]) -> ApiResult<Vec<At
 
 /// Ties uploaded attachments to the message just posted. Only the uploader's own attachments, not yet sent, are taken;
 /// if one was taken meanwhile (the same file sent twice at once), none stays tied and the caller deletes the message.
-pub async fn link(db: &Db, message_id: Id, uploader: OldId, attachments: &[Id]) -> ApiResult<()> {
+pub async fn link(db: &Db, message_id: Id, uploader: Id, attachments: &[Id]) -> ApiResult<()> {
     let conn = db.conn().await;
     for id in attachments {
         let changed = conn
@@ -654,20 +654,20 @@ pub async fn upload(
 }
 
 /// The attachment `id`, its uploader, and the message it was sent with.
-pub(crate) async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, OldId, Option<Id>)>> {
+pub(crate) async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attachment, Id, Option<Id>)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(format!("SELECT {ATTACHMENT_COLUMNS}, uploader_id, message_id FROM attachments WHERE id = ?1"), [id])
         .await?;
     Ok(match rows.next().await? {
-        Some(row) => Some((attachment_from(&row)?, row.get(7)?, row.id_if_any(8)?)),
+        Some(row) => Some((attachment_from(&row)?, row.id(7)?, row.id_if_any(8)?)),
         None => None,
     })
 }
 
 /// Whether the attachment `id`, not sent yet, is in a draft of `uploader`'s that `reader` sees, in a place `reader` is
 /// in (an agent's draft, or for an agent, a draft its writer shares: see `drafts`).
-pub async fn in_draft_for(state: &AppState, uploader: OldId, id: Id, reader: OldId) -> ApiResult<bool> {
+pub async fn in_draft_for(state: &AppState, uploader: Id, id: Id, reader: Id) -> ApiResult<bool> {
     for channel_id in state.live.drafts(|d| d.showing(uploader, id, reader)) {
         let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
         if channel.is_some_and(|c| c.members.contains(&reader)) {

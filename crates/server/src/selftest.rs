@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::OldId;
+use polybius_protocol::{Id, Kind};
 use tokio::{process::Command, sync::mpsc};
 
 use crate::{
@@ -110,11 +110,11 @@ done
 "#;
 
 /// Who asks the self-test's sessions.
-const ASKER: OldId = 1;
+const ASKER: Id = Id::constant("1whtsi9ed62m"); // u(1)
 
 /// The places its sessions are in, and the agents they are of, one for each step (numbers no channel nor agent has,
 /// past those of tests: an agent has one session).
-const PLACES: std::ops::RangeInclusive<OldId> = 9_000_001..=9_000_007;
+const PLACES: std::ops::RangeInclusive<i64> = 9_000_001..=9_000_007;
 
 /// How long a step waits for what it expects.
 const WAIT: Duration = Duration::from_secs(15);
@@ -128,7 +128,7 @@ pub async fn run(print: impl Fn(&str)) -> Result<(), String> {
     std::fs::write(&script, STAND_IN).map_err(|e| format!("the stand-in could not be written ({e})"))?;
     let test = Test { folder: folder.clone(), script };
     let outcome = test.steps(&print).await;
-    for agent in resident::live_agents().into_iter().filter(|agent| PLACES.contains(agent)) {
+    for agent in resident::live_agents().into_iter().filter(|agent| stands_in(*agent)) {
         resident::stop(agent);
     }
     let _ = std::fs::remove_dir_all(&folder);
@@ -141,7 +141,7 @@ struct Test {
 }
 
 /// A session's happenings, as the self-test follows them.
-struct Events(mpsc::UnboundedReceiver<(OldId, Happening)>);
+struct Events(mpsc::UnboundedReceiver<(Id, Happening)>);
 
 impl Events {
     /// What happens until `wanted` does (it included), within `WAIT`.
@@ -211,8 +211,8 @@ impl Test {
     }
 
     /// A session of the stand-in in `place` (a channel's number, and its agent's), with `limits`.
-    fn spawn(&self, place: OldId, limits: Limits) -> Result<(Seat, Events), String> {
-        let seat = Seat::new((polybius_protocol::Id::of_number(polybius_protocol::Kind::Channel, place), None), place);
+    fn spawn(&self, place: i64, limits: Limits) -> Result<(Seat, Events), String> {
+        let seat = Seat::new((Id::of_number(Kind::Channel, place), None), Id::of_number(Kind::User, place));
         let (sender, events) = mpsc::unbounded_channel();
         resident::spawn(seat.agent, asked(seat), self.command(), protocol(), sender, limits)
             .map_err(|e| format!("the session could not start ({e})"))?;
@@ -319,7 +319,7 @@ impl Test {
     }
 
     async fn restart(&self) -> Result<(), String> {
-        let seat = Seat::new((polybius_protocol::Id::of_number(polybius_protocol::Kind::Channel, 9_000_006), None), 9_000_006);
+        let seat = Seat::new((Id::of_number(Kind::Channel, 9_000_006), None), Id::of_number(Kind::User, 9_000_006));
         let sockets = self.folder.join("sockets");
         std::fs::create_dir_all(&sockets).map_err(|e| e.to_string())?;
         let socket = sockets.join(crate::keeper::SOCKET);
@@ -394,8 +394,8 @@ fn stand_in(seat: Seat) -> Result<crate::work::Queued, String> {
 }
 
 /// Whether `agent` is one of the self-test's stand-ins (see `PLACES`).
-pub(crate) fn stands_in(agent: OldId) -> bool {
-    PLACES.contains(&agent)
+pub(crate) fn stands_in(agent: Id) -> bool {
+    PLACES.into_iter().any(|n| Id::of_number(Kind::User, n) == agent)
 }
 
 #[cfg(test)]

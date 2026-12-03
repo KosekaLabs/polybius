@@ -13,7 +13,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{Id, OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, PatchLine, PullState, Side, User};
+use polybius_protocol::{Id, LineAnchor, LineComment, LineKind, Message, NewAnchor, PatchLine, PullState, Side, User};
 use serde::Deserialize;
 
 use crate::{
@@ -271,7 +271,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     while let Some(row) = rows.next().await? {
         let id = row.id(0)?;
         let anchor = LineAnchor {
-            pull_id: row.get(1)?,
+            pull_id: row.id(1)?,
             path: row.get(2)?,
             side: side_from(&row.get::<String>(3)?),
             line: row.get(4)?,
@@ -313,7 +313,7 @@ pub struct Changes {
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Query(changes): Query<Changes>,
 ) -> ApiResult<Json<Vec<LineComment>>> {
     let (pull, _) = crate::pulls::accessible_pull(&state, id, &me).await?;

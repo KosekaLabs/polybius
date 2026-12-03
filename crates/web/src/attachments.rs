@@ -11,7 +11,7 @@ use std::{
 };
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message, OldId, VOICE_SPEEDS};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, VOICE_SPEEDS};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -402,7 +402,7 @@ pub(crate) fn long_clock_text(seconds: f64) -> String {
 /// It plays in the app's one player (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`:
 /// its message's conversation and author (none in a live draft, where it does not play). Each part says what it is
 /// (`data-part`).
-pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, OldId)>) -> String {
+pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> String {
     use crate::markdown::escape;
     #[allow(clippy::cast_precision_loss)]
     let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0).max(0.0);
@@ -1062,7 +1062,7 @@ fn bar_heights(seed: u64) -> Vec<f64> {
 /// (`voice_chip_html`), the same as one placed in a text, on a line of its own. It plays in the app's one player
 /// (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they last stopped (`channel`
 /// and `author` are its message's). A transcript that arrives (or is corrected) shows in it as it comes.
-pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, OldId), current: ReadSignal<Option<Message>>) -> View {
+pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, Id), current: ReadSignal<Option<Message>>) -> View {
     let player = use_context::<Player>();
     let id = attachment.id;
     player.shown(id, channel);
@@ -1802,12 +1802,13 @@ mod tests {
 
     #[test]
     fn a_voice_message_has_one_element_wherever_it_shows() {
-        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((crate::test_ids::c(7), 8)));
+        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((crate::test_ids::c(7), crate::test_ids::u(8))));
         assert!(
             html.starts_with(&format!(
-                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="{}" data-author="8""#,
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="{}" data-author="{}""#,
                 crate::test_ids::f(9),
-                crate::test_ids::c(7)
+                crate::test_ids::c(7),
+                crate::test_ids::u(8)
             )),
             "{html}"
         );

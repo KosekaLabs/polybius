@@ -26,7 +26,7 @@ use p256::{
     elliptic_curve::sec1::ToEncodedPoint,
 };
 use polybius_protocol::{
-    Channel, ChannelKind, OldId, Message, PushEndpoint, PushKey, PushSubscription, PushTested, User,
+    Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, PushTested, User,
     words::{Language, words},
 };
 use serde_json::json;
@@ -175,7 +175,7 @@ fn client() -> &'static reqwest::Client {
 
 /// Sends `payload` to every device of the people in `user_ids`. A device its push service no longer knows is
 /// forgotten.
-pub async fn send(state: &AppState, user_ids: &[OldId], payload: &serde_json::Value) {
+pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) {
     // (Inert, nothing leaves the server: see `serve`.)
     if crate::inert() {
         return;
@@ -184,7 +184,7 @@ pub async fn send(state: &AppState, user_ids: &[OldId], payload: &serde_json::Va
 }
 
 /// Sends `payload` as `send` does, and says how each device's push service answered.
-async fn send_counted(state: &AppState, user_ids: &[OldId], payload: &serde_json::Value) -> PushTested {
+async fn send_counted(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) -> PushTested {
     let mut tested = PushTested::default();
     let Some(keys) = state.push.as_deref() else { return tested };
     if user_ids.is_empty() {
@@ -271,7 +271,7 @@ fn one_off_key() -> Result<SecretKey> {
     }
 }
 
-async fn subscriptions_of(state: &AppState, user_ids: &[OldId]) -> ApiResult<Vec<PushSubscription>> {
+async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<PushSubscription>> {
     let placeholders = vec!["?"; user_ids.len()].join(", ");
     let conn = state.accounts.conn().await;
     let mut rows = conn
@@ -312,7 +312,7 @@ fn preview(message: &Message, language: &impl Language) -> String {
 /// direct conversation, the other person, for every message, outside threads and in any thread; in a channel, those
 /// the message mentions (`mentions`), outside threads and in a thread alike, and no one else, whoever began the thread
 /// or wrote in it.
-fn concerned(users: &[User], channel: &Channel, message: &Message, author: OldId) -> Vec<OldId> {
+fn concerned(users: &[User], channel: &Channel, message: &Message, author: Id) -> Vec<Id> {
     let people = users.iter().filter(|u| !u.is_agent && u.id != author && channel.members.contains(&u.id));
     let concerned = people.filter(|u| match channel.kind {
         ChannelKind::Direct => true,
@@ -331,7 +331,7 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
     tokio::spawn(async move {
         let Ok(users) = all_users(&state.db).await else { return };
         let present = state.live.present();
-        let recipients: Vec<OldId> =
+        let recipients: Vec<Id> =
             concerned(&users, &channel, &message, author.id).into_iter().filter(|id| !present.contains(id)).collect();
         if recipients.is_empty() {
             return;
@@ -378,8 +378,8 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
 }
 
 /// People by the language they read Polybius in.
-async fn by_language(state: &AppState, people: Vec<OldId>) -> Vec<(Spoken, Vec<OldId>)> {
-    let mut grouped: Vec<(Spoken, Vec<OldId>)> = Vec::new();
+async fn by_language(state: &AppState, people: Vec<Id>) -> Vec<(Spoken, Vec<Id>)> {
+    let mut grouped: Vec<(Spoken, Vec<Id>)> = Vec::new();
     for id in people {
         let language = Spoken::of(&state.accounts, id).await;
         match grouped.iter_mut().find(|(l, _)| *l == language) {
@@ -392,19 +392,19 @@ async fn by_language(state: &AppState, people: Vec<OldId>) -> Vec<(Spoken, Vec<O
 
 /// Tells some people's devices something (a review of their pull request, say), unless Polybius is open in front of
 /// them: `payload` makes what each language says.
-pub fn tell(state: &AppState, recipients: Vec<OldId>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
+pub fn tell(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
     tell_with(state, recipients, true, payload);
 }
 
 /// Tells some people's devices something that must not go unseen (the day's backup failed), even with Polybius open
 /// in front of them.
-pub fn alert(state: &AppState, recipients: Vec<OldId>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
+pub fn alert(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
     tell_with(state, recipients, false, payload);
 }
 
 fn tell_with(
     state: &AppState,
-    recipients: Vec<OldId>,
+    recipients: Vec<Id>,
     unless_present: bool,
     payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static,
 ) {
@@ -414,7 +414,7 @@ fn tell_with(
     let state = state.clone();
     tokio::spawn(async move {
         let present = if unless_present { state.live.present() } else { Default::default() };
-        let recipients: Vec<OldId> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
+        let recipients: Vec<Id> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
         for (language, recipients) in by_language(&state, recipients).await {
             send(&state, &recipients, &payload(&language)).await;
         }
@@ -515,7 +515,8 @@ mod tests {
         use polybius_protocol::words::Notice;
         let message = |notice: Option<Notice>, attachments: serde_json::Value| -> Message {
             serde_json::from_value(serde_json::json!({
-                "id": crate::ids::m(1), "channel_id": crate::ids::c(1), "author_id": 1, "thread_root": null, "body": "Ada stopped Claude before it finished.",
+                "id": crate::ids::m(1), "channel_id": crate::ids::c(1), "author_id": crate::ids::u(1), "thread_root": null,
+                "body": "Ada stopped Claude before it finished.",
                 "created_at": 0, "edited_at": null, "reply_count": 0, "attachments": attachments,
                 "notice": notice,
             }))
@@ -550,13 +551,22 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
-                        ('claude', 'Claude', 'agent', 1, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'cy', 'Cy', 'member', 0, 3),
+                        ('{u4}', 'claude', 'Claude', 'agent', 1, 4);
                  INSERT INTO channels (id, kind, name, created_by, created_at)
-                 VALUES ('{c1}', 'channel', 'general', 1, 0), ('{c2}', 'direct', '', 1, 0);
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'direct', '', '{u1}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c1}', 3, 0), ('{c1}', 4, 0), ('{c2}', 1, 0), ('{c2}', 2, 0);", c1 = c(1), c2 = c(2)),
+                 VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0), ('{c1}', '{u3}', 0), ('{c1}', '{u4}', 0), ('{c2}', '{u1}', 0),
+                        ('{c2}', '{u2}', 0);",
+                    c1 = c(1),
+                    c2 = c(2),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                    u4 = crate::ids::u(4),
+                ),
             )
             .await
             .unwrap();
@@ -592,7 +602,8 @@ mod tests {
         // Never its author, an agent, or someone whose handle only begins the same; nor someone not in the channel.
         let own = Message { body: "@ada @claude @cyril, see above.".into(), ..tagged.clone() };
         assert!(told(&general, &own).is_empty());
-        state.db.conn().await.execute(&format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = 3", c(1)), ()).await.unwrap();
+        let gone = "DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2";
+        state.db.conn().await.execute(gone, (c(1), crate::ids::u(3))).await.unwrap();
         let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         assert_eq!(told(&general, &both), [bo.id]);
         drop(state);

@@ -461,9 +461,12 @@ mod tests {
     async fn the_slugs_a_start_would_move_are_said() {
         let data = older_installation("slugs").await;
         let live = data.join("workspaces/ada/workspace.db");
-        let insert = "INSERT INTO channels (kind, name, display_name, created_by, created_at) VALUES
-                      ('channel', 'fixture-old', 'Fixture new', 1, 0), ('channel', 'fixture-kept-2', 'Fixture kept', 1, 0)";
-        Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute(insert, ()).await.unwrap();
+        // (Its channels named by identifiers, its people still by their numbers.)
+        let insert = "INSERT INTO channels (id, kind, name, display_name, created_by, created_at) VALUES
+                      (?1, 'channel', 'fixture-old', 'Fixture new', 1, 0),
+                      (?2, 'channel', 'fixture-kept-2', 'Fixture kept', 1, 0)";
+        let ids = (crate::ids::new(), crate::ids::new());
+        Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute(insert, ids).await.unwrap();
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();

@@ -16,7 +16,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use polybius_protocol::{
-    Channel, Event, Fault, Id, OldId, User,
+    Channel, Event, Fault, Id, User,
     words::{Notice, phrase},
 };
 use serde::Deserialize;
@@ -96,7 +96,7 @@ pub fn showing_at(state: &AppState, (channel_id, thread_root): (Id, Option<Id>))
 }
 
 /// The place's fault is gone: closed, or `agent` answered there again (none: whoever's it was).
-pub fn clear(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Option<OldId>) {
+pub fn clear(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Option<Id>) {
     let gone = {
         let mut faults = faults();
         let place = (state.layout.root().to_path_buf(), channel.id, thread_root);

@@ -10,7 +10,7 @@
 
 use axum::{Json, extract::State};
 use jiff::tz::TimeZone;
-use polybius_protocol::{OldId, Timestamp, Whereabouts};
+use polybius_protocol::{Id, Timestamp, Whereabouts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -21,7 +21,7 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-fn key(user: OldId) -> String {
+fn key(user: Id) -> String {
     format!("whereabouts:{user}")
 }
 
@@ -46,7 +46,7 @@ pub struct Kept {
 }
 
 /// What is kept of where `user` is.
-pub async fn kept(state: &AppState, user: OldId) -> Kept {
+pub async fn kept(state: &AppState, user: Id) -> Kept {
     let text = crate::db::setting(&state.accounts, &key(user)).await.ok().flatten();
     text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -165,7 +165,7 @@ pub fn in_zone(at: Timestamp, zone: &TimeZone) -> String {
 
 /// What time it is for `user` now, as the `time` tool and a profile say it: their time zone, its offset now, and the
 /// time there; or, when no device of theirs said its zone, that it is not known (and the time in UTC).
-pub async fn time_of(state: &AppState, user: OldId, at: Timestamp) -> Value {
+pub async fn time_of(state: &AppState, user: Id, at: Timestamp) -> Value {
     let kept = kept(state, user).await;
     let utc = in_zone(at, &TimeZone::UTC);
     match kept.time_zone.as_deref().and_then(zone) {
@@ -185,7 +185,7 @@ pub async fn time_of(state: &AppState, user: OldId, at: Timestamp) -> Value {
 
 /// Where `user` is, as the `location` tool says it: their device's place, rounded, and when it said it; or that it is
 /// not known.
-pub async fn place_of(state: &AppState, user: OldId) -> Value {
+pub async fn place_of(state: &AppState, user: Id) -> Value {
     let kept = kept(state, user).await;
     match (kept.latitude, kept.longitude) {
         (Some(latitude), Some(longitude)) => json!({

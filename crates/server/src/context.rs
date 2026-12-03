@@ -35,7 +35,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    ContextWindow, DEFAULT_IDLE_COMPACT, OldId, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,
+    ContextWindow, DEFAULT_IDLE_COMPACT, Id, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,
     MIN_IDLE_COMPACT, User, words::words,
 };
 use serde_json::{Value, json};
@@ -116,12 +116,12 @@ pub fn overflowed(said: &str) -> bool {
 
 // The window.
 
-fn window_key(agent: OldId) -> String {
+fn window_key(agent: Id) -> String {
     format!("agent_context_window_{agent}")
 }
 
 /// The heads' setting for the agent `agent`'s window: a number of tokens, or none for automatic.
-pub async fn setting(state: &AppState, agent: OldId) -> Option<u64> {
+pub async fn setting(state: &AppState, agent: Id) -> Option<u64> {
     let kept = crate::db::setting(&state.db, &window_key(agent)).await.ok().flatten();
     kept.and_then(|k| k.trim().parse::<u64>().ok()).filter(|t| (MIN_CONTEXT_WINDOW..=MAX_CONTEXT_WINDOW).contains(t))
 }
@@ -143,7 +143,7 @@ async fn automatic(state: &AppState, agent: &User) -> u64 {
 }
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     crate::auth::user_by_id(&state.db, id)
         .await?
@@ -155,7 +155,7 @@ async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<ContextWindow>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(ContextWindow { tokens: setting(&state, agent.id).await, automatic: automatic(&state, &agent).await }))
@@ -165,7 +165,7 @@ pub async fn view(
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<ContextWindow>,
 ) -> ApiResult<Json<ContextWindow>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -188,13 +188,13 @@ pub async fn edit(
 
 /// Where the heads' mark is kept for the agent `agent`. (Its key is the one it had as an earlier mark, which meant the
 /// same context: kept as it was.)
-fn mark_key(agent: OldId) -> String {
+fn mark_key(agent: Id) -> String {
     format!("agent_idle_rollover_{agent}")
 }
 
 /// Past how many tokens of context the agent `agent`'s session is compacted: the heads' setting, else
 /// `DEFAULT_IDLE_COMPACT`.
-pub async fn mark(state: &AppState, agent: OldId) -> u64 {
+pub async fn mark(state: &AppState, agent: Id) -> u64 {
     let kept = crate::db::setting(&state.db, &mark_key(agent)).await.ok().flatten();
     kept.and_then(|k| k.trim().parse::<u64>().ok())
         .filter(|t| (MIN_IDLE_COMPACT..=MAX_IDLE_COMPACT).contains(t))
@@ -205,7 +205,7 @@ pub async fn mark(state: &AppState, agent: OldId) -> u64 {
 pub async fn view_mark(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<IdleCompact>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(IdleCompact { tokens: mark(&state, agent.id).await }))
@@ -216,7 +216,7 @@ pub async fn view_mark(
 pub async fn edit_mark(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<IdleCompact>,
 ) -> ApiResult<Json<IdleCompact>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -245,7 +245,7 @@ pub async fn edit_mark(
 pub async fn new_session(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<axum::http::StatusCode> {
     let agent = agent_for(&state, &me, id).await?;
     let own = crate::agents::state_for(&state, agent.id).await;
@@ -276,9 +276,9 @@ struct Session {
     asked_at: Option<u64>,
 }
 
-static SESSIONS: LazyLock<Mutex<HashMap<OldId, Session>>> = LazyLock::new(Default::default);
+static SESSIONS: LazyLock<Mutex<HashMap<Id, Session>>> = LazyLock::new(Default::default);
 
-fn sessions() -> MutexGuard<'static, HashMap<OldId, Session>> {
+fn sessions() -> MutexGuard<'static, HashMap<Id, Session>> {
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -289,7 +289,7 @@ const ASK_AGAIN_AFTER: u64 = 16_000;
 
 /// The agent `agent`'s session starts or resumes, with a harness of `kind`, as its harness's session `session`: the
 /// same session resumed goes on with what was kept of it; another starts anew.
-pub fn began(agent: OldId, session: &str, kind: crate::harness::Kind) {
+pub fn began(agent: Id, session: &str, kind: crate::harness::Kind) {
     let mut all = sessions();
     let kept = all.entry(agent).or_default();
     if kept.id.as_deref() != Some(session) {
@@ -300,19 +300,19 @@ pub fn began(agent: OldId, session: &str, kind: crate::harness::Kind) {
 }
 
 /// The agent `agent`'s session's latest request held `tokens` of context.
-pub fn measured(agent: OldId, tokens: u64) {
+pub fn measured(agent: Id, tokens: u64) {
     sessions().entry(agent).or_default().tokens = Some(tokens);
 }
 
 /// The agent `agent`'s harness said its model's window is `window`.
-pub fn reported(agent: OldId, window: u64) {
+pub fn reported(agent: Id, window: u64) {
     sessions().entry(agent).or_default().reported = Some(window);
 }
 
 /// The agent `agent`'s harness compacted its session's context (`trigger`: `auto` by itself, `manual` as asked), which
 /// held about `before_tokens` tokens, while it worked for `place` (if known): counted, kept in that place's log and the
 /// server's, and measured anew from its next request. Both harnesses' compactions come here.
-pub async fn compacted(state: &AppState, agent: OldId, place: Option<Place>, trigger: &str, before_tokens: u64) {
+pub async fn compacted(state: &AppState, agent: Id, place: Option<Place>, trigger: &str, before_tokens: u64) {
     {
         let mut all = sessions();
         let session = all.entry(agent).or_default();
@@ -354,7 +354,7 @@ pub const FOCUS: &str = "Keep, for the work to go on: every request still open (
 /// A turn of the agent `agent`'s session ended with nothing left running, its agent's mark at `mark`: what to send it
 /// so that it compacts now, if its harness is one Polybius asks to compact and its context was last measured past the
 /// mark (and it was not asked already at about that context). Marks it asked, if so.
-pub fn idle_compaction(agent: OldId, mark: u64) -> Option<String> {
+pub fn idle_compaction(agent: Id, mark: u64) -> Option<String> {
     let mut all = sessions();
     let session = all.get_mut(&agent)?;
     let tokens = session.tokens.filter(|t| *t >= mark)?;
@@ -368,7 +368,7 @@ pub fn idle_compaction(agent: OldId, mark: u64) -> Option<String> {
 
 /// What `idle_compaction` asked of the agent `agent`'s session could not be sent: it may be asked again at its next idle
 /// turn's end.
-pub fn unasked(agent: OldId) {
+pub fn unasked(agent: Id) {
     if let Some(session) = sessions().get_mut(&agent) {
         session.asked_at = None;
     }
@@ -503,7 +503,7 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
     use crate::harness::Kind;
 
     #[test]
@@ -540,7 +540,7 @@ mod tests {
     async fn only_a_head_sets_the_window_and_it_is_checked() {
         let (state, data, users) = crate::agent_tools::tests::workspace("context-window").await;
         let (head, member, agent) = (&users[0], &users[1], &users[3]);
-        let get = |who: &User, id: OldId| view(State(state.clone()), CurrentUser(who.clone()), Path(id));
+        let get = |who: &User, id: Id| view(State(state.clone()), CurrentUser(who.clone()), Path(id));
         let got = get(head, agent.id).await.unwrap().0;
         assert_eq!(got.tokens, None);
         assert!(got.automatic == LONG_WINDOW || got.automatic == DEFAULT_WINDOW);
@@ -606,10 +606,10 @@ mod tests {
     /// compacts at the mark by itself, and is never asked.
     #[test]
     fn an_idle_session_past_its_mark_is_asked_to_compact_once() {
-        let agent = 78_004;
-        measured(78_000, 300_000);
-        assert_eq!(idle_compaction(78_000, 250_000), None, "no harness known: it never began");
-        assert_eq!(idle_compaction(78_003, 250_000), None, "no session kept");
+        let agent = u(78_004);
+        measured(u(78_000), 300_000);
+        assert_eq!(idle_compaction(u(78_000), 250_000), None, "no harness known: it never began");
+        assert_eq!(idle_compaction(u(78_003), 250_000), None, "no session kept");
         began(agent, "c1", Kind::ClaudeCode);
         assert_eq!(idle_compaction(agent, 250_000), None, "not measured");
         measured(agent, 200_000);
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(idle_compaction(agent, 250_000), None, "not measured since it began");
         measured(agent, 280_000);
         assert!(idle_compaction(agent, 250_000).is_some());
-        let native = 78_005;
+        let native = u(78_005);
         began(native, "n1", Kind::Polybius);
         measured(native, 900_000);
         assert_eq!(idle_compaction(native, 250_000), None, "it compacts at the mark by itself");

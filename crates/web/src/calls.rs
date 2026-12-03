@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Call, CallAction, CallSignal, ChannelKind, Id, OldId, Timestamp};
+use polybius_protocol::{Call, CallAction, CallSignal, ChannelKind, Id, Timestamp};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -426,7 +426,7 @@ fn toggles(choices: Choices, size: &'static str, set: impl Fn(Choices) + Copy + 
 struct Tile {
     /// Its leg; none for this page (shown from its own camera).
     leg: Option<u64>,
-    user_id: OldId,
+    user_id: Id,
 }
 
 /// A tile: the page's picture while its camera is on, else its person's, with their name and whether their microphone
@@ -481,7 +481,7 @@ fn panel(store: Store) -> View {
     let now = crate::parties::clock();
     let tiles = create_memo(move || {
         let Some(current) = store.in_call.get() else { return Vec::new() };
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return Vec::new() };
         let mut tiles = vec![Tile { leg: None, user_id: me }];
         let mine = current.leg;
         store.calls.with(|calls| {
@@ -590,10 +590,10 @@ fn panel(store: Store) -> View {
 /// The calls ringing for this person, not the one this page is in: a card for each, to answer or decline.
 fn rings(store: Store) -> View {
     let ringing = create_memo(move || {
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return Vec::new() };
         let here = store.in_call.with(|c| c.map(|c| c.channel_id));
         // (The oldest first, as the calls began.)
-        let mut calls: Vec<(Timestamp, Id, OldId)> = store.calls.with(|calls| {
+        let mut calls: Vec<(Timestamp, Id, Id)> = store.calls.with(|calls| {
             calls
                 .values()
                 .filter(|c| c.ringing.contains(&me) && Some(c.channel_id) != here)
@@ -611,7 +611,7 @@ fn rings(store: Store) -> View {
     on_cleanup(|| {
         let _ = run("ring", &[JsValue::from_bool(false)]);
     });
-    let card = move |(channel_id, caller): (Id, OldId)| {
+    let card = move |(channel_id, caller): (Id, Id)| {
         let name = store.user(caller).map(|u| u.display_name).unwrap_or_default();
         let direct = store.channel(channel_id).is_some_and(|c| c.kind == ChannelKind::Direct);
         let line = if direct {

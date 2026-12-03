@@ -8,7 +8,7 @@ use mabe::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use polybius_protocol::{Id, Kind, Named, OldId, User};
+use polybius_protocol::{Id, Kind, Named, User};
 
 use crate::{AppState, backups, db::RowIds, error::ApiError, layout::Layout};
 
@@ -850,7 +850,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let former = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?.and_then(|c| c.archived_at);
             let back = crate::archive::unarchive(state, &who, id, &[]).await.map_err(said)?;
             let users = crate::auth::all_users(&state.db).await.map_err(said)?;
-            let named = |ids: Vec<OldId>| -> Vec<String> {
+            let named = |ids: Vec<Id>| -> Vec<String> {
                 users.iter().filter(|u| ids.contains(&u.id) && u.id != who.id).map(|u| format!("@{}", u.username)).collect()
             };
             let former = crate::archive::former_members(&state.db, id, former.unwrap_or_default()).await.map_err(said)?;

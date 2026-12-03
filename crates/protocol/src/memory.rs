@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, OldId, Timestamp};
+use crate::{Id, Timestamp};
 
 /// What a memory is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,9 +122,9 @@ impl MemoryStatus {
 /// One memory, as the app shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
-    pub id: OldId,
+    pub id: Id,
     /// The agent whose memory it is.
-    pub agent_id: OldId,
+    pub agent_id: Id,
     pub kind: MemoryKind,
     /// A fact's key, a skill's slug (none for an episode).
     pub key: Option<String>,
@@ -136,7 +136,7 @@ pub struct Memory {
     /// The channel of a channel's memory, the member of a private one.
     pub audience_id: Option<Id>,
     /// Whom it is about, if anyone: they can always see, correct and erase it.
-    pub subject_id: Option<OldId>,
+    pub subject_id: Option<Id>,
     /// When a commitment comes due ("tell Bo when the build passes"), if it is one.
     #[serde(default)]
     pub due_at: Option<Timestamp>,
@@ -145,9 +145,9 @@ pub struct Memory {
     pub source_thread: Option<Id>,
     pub source_message: Option<Id>,
     /// For whom the agent was working when it wrote it.
-    pub asked_by: Option<OldId>,
+    pub asked_by: Option<Id>,
     /// Who wrote its text as it is now: the agent, or a person who corrected it.
-    pub written_by: Option<OldId>,
+    pub written_by: Option<Id>,
     /// Pinned facts are always in the agent's core memory.
     pub pinned: bool,
     pub status: MemoryStatus,
@@ -181,9 +181,9 @@ pub struct MemoryRevision {
     pub text: String,
     #[serde(default)]
     pub summary: Option<String>,
-    pub written_by: Option<OldId>,
+    pub written_by: Option<Id>,
     pub written_at: Timestamp,
-    pub replaced_by: Option<OldId>,
+    pub replaced_by: Option<Id>,
     pub replaced_at: Timestamp,
     #[serde(default)]
     pub reason: Option<String>,
@@ -195,7 +195,7 @@ pub struct MemoryRevision {
 /// How many private memories of a member's an agent has (the heads see the counts, never the memories).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateCount {
-    pub member_id: OldId,
+    pub member_id: Id,
     pub count: u32,
 }
 
@@ -232,7 +232,7 @@ pub struct ForgetMemory {
 /// What `POST /api/agents/{id}/memory/decide` takes: proposals to accept, or to reject (a rejected one is erased).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideMemories {
-    pub ids: Vec<OldId>,
+    pub ids: Vec<Id>,
     pub accept: bool,
 }
 

@@ -30,7 +30,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use polybius_protocol::{Id, 
-    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, OldId, PartyStatus, PlaceActivity, ViewingSignal,
+    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, PartyStatus, PlaceActivity, ViewingSignal,
 };
 use tokio::sync::broadcast;
 
@@ -55,7 +55,7 @@ enum Payload {
 /// What goes out and who may receive it (`None`: everyone signed in), or the one page it is for.
 #[derive(Clone)]
 struct Envelope {
-    audience: Option<Arc<[OldId]>>,
+    audience: Option<Arc<[Id]>>,
     connection: Option<u64>,
     /// A connection it is not for (the page it came from).
     except: Option<u64>,
@@ -65,20 +65,20 @@ struct Envelope {
 /// What one person's connection takes of what goes out: what is meant for them, and a party's status in their terms,
 /// only when it changed for them (so a change they may not see, such as where someone writes, tells them nothing).
 struct Reader {
-    me: OldId,
+    me: Id,
     /// The connection it reads for (none: it takes nothing sent to one page).
     connection: Option<u64>,
     /// The status each party was last told with, here.
-    told: HashMap<OldId, PartyStatus>,
+    told: HashMap<Id, PartyStatus>,
 }
 
 impl Reader {
     #[cfg(test)]
-    fn new(me: OldId) -> Self {
+    fn new(me: Id) -> Self {
         Self { me, connection: None, told: HashMap::new() }
     }
 
-    fn on(me: OldId, connection: u64) -> Self {
+    fn on(me: Id, connection: u64) -> Self {
         Self { me, connection: Some(connection), told: HashMap::new() }
     }
 
@@ -141,7 +141,7 @@ impl Live {
     }
 
     /// The people with Polybius open and visible on some device.
-    pub fn present(&self) -> HashSet<OldId> {
+    pub fn present(&self) -> HashSet<Id> {
         self.track(|tracker| tracker.present())
     }
 
@@ -182,7 +182,7 @@ impl Live {
 
     /// Opens a connection of `me`'s from now on, which takes what goes out as a page's would (for tests).
     #[cfg(test)]
-    pub fn connect_as(&self, me: OldId) -> Connection {
+    pub fn connect_as(&self, me: Id) -> Connection {
         Connection { reader: Reader::new(me), events: self.tx.subscribe() }
     }
 
@@ -200,7 +200,7 @@ impl Live {
 
     /// Sends `event` to the people in `audience` (`None`: everyone). A message posted, edited or deleted is learned
     /// for its author's suggestions first, and a party's handle followed there.
-    pub fn send(&self, audience: Option<Vec<OldId>>, event: Event) {
+    pub fn send(&self, audience: Option<Vec<Id>>, event: Event) {
         if matches!(
             event,
             Event::MessagePosted { .. }
@@ -228,7 +228,7 @@ impl Live {
 
     /// Sends `event` to the people in `audience`, on every page of theirs but the one whose live connection is `except`
     /// (the page it came from).
-    pub fn send_except(&self, audience: Vec<OldId>, except: u64, event: Event) {
+    pub fn send_except(&self, audience: Vec<Id>, except: u64, event: Event) {
         let _ = self.tx.send(Envelope {
             audience: Some(audience.into()),
             connection: None,
@@ -313,7 +313,7 @@ const SILENT_FOR: Duration = Duration::from_secs(95);
 async fn forward(
     socket: WebSocket,
     mut events: broadcast::Receiver<Envelope>,
-    me: OldId,
+    me: Id,
     on: OpenOn,
     state: AppState,
     session: String,
@@ -440,7 +440,7 @@ async fn forward(
 async fn activity(
     state: &AppState,
     connection: u64,
-    me: OldId,
+    me: Id,
     signal: ActivitySignal,
     members: &mut HashMap<Id, (Instant, Audience)>,
 ) -> Changes {
@@ -469,7 +469,7 @@ async fn activity(
 
 /// A conversation's members, and if it is a direct one between `me` and another party, that party: as read in the last
 /// half a minute (kept in `members`), else read again.
-async fn audience_of(state: &AppState, channel_id: Id, me: OldId, members: &mut HashMap<Id, (Instant, Audience)>) -> Audience {
+async fn audience_of(state: &AppState, channel_id: Id, me: Id, members: &mut HashMap<Id, (Instant, Audience)>) -> Audience {
     if let Some((read, audience)) = members.get(&channel_id)
         && read.elapsed() < MEMBERS_KEPT
     {
@@ -494,7 +494,7 @@ pub struct Listener(broadcast::Receiver<Envelope>);
 impl Listener {
     /// The events heard since last asked: each with who may receive it (`None`: everyone). A party's status shows as
     /// everyone is told it, without to whom they write.
-    pub fn drain(&mut self) -> Vec<(Option<Vec<OldId>>, Event)> {
+    pub fn drain(&mut self) -> Vec<(Option<Vec<Id>>, Event)> {
         let mut heard = Vec::new();
         while let Ok(envelope) = self.0.try_recv() {
             let event = match envelope.payload {
@@ -537,9 +537,9 @@ mod tests {
     use crate::ids::c;
     use crate::presence::Party;
 
-    const CY: OldId = 1;
-    const ADA: OldId = 2;
-    const BO: OldId = 3;
+    const CY: Id = Id::constant("1whtsi9ed62m"); // u(1)
+    const ADA: Id = Id::constant("8bha1d9o3190"); // u(2)
+    const BO: Id = Id::constant("i0yofyljcuf5"); // u(3)
 
     /// Cy types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
     fn cy_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
@@ -588,7 +588,7 @@ mod tests {
         let (mut ada, mut bo) = (Reader::new(ADA), Reader::new(BO));
 
         // Cy writes to Ada: she reads he writes to her, Bo that he writes to others.
-        cy_writes(&live, c(10), Some(Party { id: ADA, ..Party::default() }), true);
+        cy_writes(&live, c(10), Some(Party { id: ADA, agent: false, agents: false }), true);
         let began = sent(&mut heard);
         let (to_ada, to_bo) = (read(&mut ada, &began), read(&mut bo, &began));
         assert_eq!(words(&to_ada), [Some(WritingTo::You)]);
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(words(&read(&mut bo, &stopped)), [None]);
 
         // He writes to Bo: Ada hears he writes to another person, Bo that he writes to him.
-        cy_writes(&live, c(12), Some(Party { id: BO, ..Party::default() }), true);
+        cy_writes(&live, c(12), Some(Party { id: BO, agent: false, agents: false }), true);
         let to_bo = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &to_bo)), [Some(WritingTo::Others)]);
         assert_eq!(words(&read(&mut bo, &to_bo)), [Some(WritingTo::You)]);

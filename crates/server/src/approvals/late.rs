@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Id, OldId, User};
+use polybius_protocol::{Id, Kind, Named, User};
 use serde_json::Value;
 
 use super::{PERMISSION, TERMINAL, lowercase_first};
@@ -35,8 +35,8 @@ pub(crate) struct Kept {
     pub decided_by: Option<String>,
     pub decided_at: Option<i64>,
     pub made_at: i64,
-    pub agent: Option<OldId>,
-    pub asked_by: Option<OldId>,
+    pub agent: Option<Id>,
+    pub asked_by: Option<Id>,
     pub asked_in: Id,
     pub asked_thread: Option<Id>,
     pub result: Option<String>,
@@ -44,14 +44,15 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// A terminal's read: which terminal (its id and name), whether it had ended, and how many of its last lines.
-    pub fn terminal(&self) -> Option<(OldId, String, bool, usize)> {
+    pub fn terminal(&self) -> Option<(Id, String, bool, usize)> {
         if self.kind != TERMINAL {
             return None;
         }
         let kept: Value = serde_json::from_str(&self.summary).ok()?;
         let lines = kept["lines"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         let name = kept["session"].as_str().unwrap_or_default().to_owned();
-        Some((kept["id"].as_i64()?, name, kept["ended"].as_bool().unwrap_or(false), lines))
+        let id = serde_json::from_value::<Named>(kept["id"].clone()).ok()?.id(Kind::Terminal);
+        Some((id, name, kept["ended"].as_bool().unwrap_or(false), lines))
     }
 
     /// What it asks, in words, short: `run this command \`cargo test\``.
@@ -100,8 +101,8 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
         decided_by: row.get(5)?,
         decided_at: row.get(6)?,
         made_at: row.get(7)?,
-        agent: row.get(8)?,
-        asked_by: row.get(9)?,
+        agent: row.id_if_any(8)?,
+        asked_by: row.id_if_any(9)?,
         asked_in: row.id(10)?,
         asked_thread: row.id_if_any(11)?,
         result: row.get(12)?,
@@ -119,7 +120,7 @@ pub(super) async fn kept(db: &Db, id: Id) -> ApiResult<Option<Kept>> {
 }
 
 /// `agent`'s requests (`one`: only that one), newest first, `limit` at most.
-pub(crate) async fn of_agent(db: &Db, agent: OldId, one: Option<Id>, limit: i64) -> ApiResult<Vec<Kept>> {
+pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) -> ApiResult<Vec<Kept>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -177,7 +178,7 @@ pub(super) async fn note(state: &AppState, id: Id, decider: &User, said: &str) {
 
 /// A notice of a late decision, as the tests see it: the agent, the place and the words.
 #[cfg(test)]
-pub(crate) type ToldInTests = (OldId, (Id, Option<Id>), String);
+pub(crate) type ToldInTests = (Id, (Id, Option<Id>), String);
 
 /// The notices of late decisions given in the tests, rather than to an agent at work.
 #[cfg(test)]

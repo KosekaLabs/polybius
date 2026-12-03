@@ -9,7 +9,7 @@
 use std::{collections::BTreeMap, fmt::Display, rc::Rc};
 
 use polybius_protocol::{
-    Committed, ConflictFile, FileVersion, OldId, MergePiece, PullConflicts, PullState, PullView, Resolution, ResolvePull, Resolved,
+    Committed, ConflictFile, FileVersion, Id, MergePiece, PullConflicts, PullState, PullView, Resolution, ResolvePull, Resolved,
 };
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -269,7 +269,7 @@ fn focus(node: NodeRef) {
 }
 
 /// `CodeView::Resolve`: a pull request's conflicts, file by file, and the commit that resolves them.
-pub fn resolver(store: Store, id: OldId) -> View {
+pub fn resolver(store: Store, id: Id) -> View {
     let loaded = create_signal(Load::<(Brief, Vec<ConflictFile>, Vec<String>)>::Loading);
     // The commits the conflicts were read at: read again on each push, without rebuilding anything if the conflicts
     // are the same (a push to the target elsewhere).
@@ -332,7 +332,7 @@ pub fn resolver(store: Store, id: OldId) -> View {
 
 fn resolving(
     store: Store,
-    id: OldId,
+    id: Id,
     brief: Brief,
     files: Vec<ConflictFile>,
     notes: Vec<String>,

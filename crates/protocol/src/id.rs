@@ -61,6 +61,25 @@ impl Id {
         Id::made_from(&format!("polybius {} {number}", kind.word()))
     }
 
+    /// The identifier `text` writes, known when the program is built (a fixed one: a placeholder, a test's party):
+    /// `LENGTH` lowercase letters and digits, a letter among them, or the build fails.
+    pub const fn constant(text: &str) -> Id {
+        let bytes = text.as_bytes();
+        assert!(bytes.len() == Id::LENGTH, "an identifier has twelve characters");
+        let mut out = [0_u8; Id::LENGTH];
+        let mut letter = false;
+        let mut i = 0;
+        while i < Id::LENGTH {
+            let b = bytes[i];
+            assert!(b.is_ascii_lowercase() || b.is_ascii_digit(), "an identifier has lowercase letters and digits");
+            letter |= b.is_ascii_lowercase();
+            out[i] = b;
+            i += 1;
+        }
+        assert!(letter, "an identifier has a letter");
+        Id(out)
+    }
+
     /// The identifier written in `text` (letters' case aside), if it is one: `LENGTH` letters and digits, a letter
     /// among them.
     pub fn parse(text: &str) -> Option<Id> {
@@ -173,6 +192,7 @@ pub enum Kind {
     Provider,
     WorkspaceMove,
     SlugBatch,
+    Terminal,
 }
 
 impl Kind {
@@ -193,6 +213,7 @@ impl Kind {
             Kind::Provider => "provider",
             Kind::WorkspaceMove => "workspace move",
             Kind::SlugBatch => "slug batch",
+            Kind::Terminal => "terminal",
         }
     }
 }
@@ -263,6 +284,33 @@ pub fn channel_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Id, D::Erro
 /// A channel or none, as `channel_as_kept` reads it (with `#[serde(default)]`, a record without it has none).
 pub fn channel_if_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Option<Id>, D::Error> {
     Ok(Option::<Named>::deserialize(kept)?.map(|named| named.id(Kind::Channel)))
+}
+
+/// A party as a record kept before people had identifiers may name them, as `channel_as_kept` reads a channel.
+pub fn user_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Id, D::Error> {
+    Ok(Named::deserialize(kept)?.id(Kind::User))
+}
+
+/// A party or none, as `user_as_kept` reads it (with `#[serde(default)]`, a record without it has none).
+pub fn user_if_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Option<Id>, D::Error> {
+    Ok(Option::<Named>::deserialize(kept)?.map(|named| named.id(Kind::User)))
+}
+
+/// Parties, as `user_as_kept` reads each (with `#[serde(default)]`, a record without them has none).
+pub fn users_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Vec<Id>, D::Error> {
+    Ok(Vec::<Named>::deserialize(kept)?.into_iter().map(|named| named.id(Kind::User)).collect())
+}
+
+/// A terminal as a record kept before terminals had identifiers may name it (its number then, the moment it opened),
+/// as `channel_as_kept` reads a channel.
+pub fn terminal_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Id, D::Error> {
+    Ok(Named::deserialize(kept)?.id(Kind::Terminal))
+}
+
+/// The party the tests number `n` (as people were numbered before identifiers).
+#[cfg(test)]
+pub(crate) fn u(n: i64) -> Id {
+    Id::of_number(Kind::User, n)
 }
 
 #[cfg(feature = "turso")]

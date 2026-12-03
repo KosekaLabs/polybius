@@ -30,7 +30,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Channel, Entry, EntryKind, Event, Id, OldId, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon, User};
+use polybius_protocol::{Channel, Entry, EntryKind, Event, Id, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon, User};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 
@@ -300,7 +300,9 @@ struct Draft {
     path: String,
     content: String,
     version: String,
-    user_id: OldId,
+    /// (As a version before people had identifiers wrote it, too.)
+    #[serde(deserialize_with = "polybius_protocol::id::user_as_kept")]
+    user_id: Id,
     author: String,
     address: String,
 }

@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use polybius_protocol::words::words;
-use polybius_protocol::{EditProfile, Event, OldId, LinkGithub, User};
+use polybius_protocol::{EditProfile, Event, Id, LinkGithub, User};
 
 use crate::{
     AppState,
@@ -67,7 +67,7 @@ pub fn clean_display_name(raw: &str) -> ApiResult<String> {
 /// Copies `id`'s account, as the installation's accounts keep it now, into every workspace they are in and tells everyone
 /// there it changed; returns it as the workspace `state` has it. The signers' list follows their handle and address
 /// (see `signing::allowed_signers`).
-pub async fn updated(state: &AppState, id: OldId) -> ApiResult<User> {
+pub async fn updated(state: &AppState, id: Id) -> ApiResult<User> {
     state.install().mirror(id).await?;
     // (A workspace the installation does not serve, the command line's: its own copy too.)
     if state.install().by_id(state.workspace.id).is_none() {
@@ -105,13 +105,13 @@ pub fn clean_bio(raw: &str) -> ApiResult<String> {
 /// The setting keeping the language a person chose for the interface (`EditProfile::language`), absent for the
 /// browser's: kept with the installation's accounts, keyed by the person, as nothing else about the interface follows
 /// a person from device to device (or from workspace to workspace).
-pub fn language_key(user: OldId) -> String {
+pub fn language_key(user: Id) -> String {
     format!("language:{user}")
 }
 
 /// The setting keeping the clock a person reads times on (`EditProfile::clock`: `24` or `12`), absent for their
 /// language's own: kept as the language is.
-pub fn clock_key(user: OldId) -> String {
+pub fn clock_key(user: Id) -> String {
     format!("clock:{user}")
 }
 
@@ -260,7 +260,7 @@ pub async fn unlink_github(State(state): State<AppState>, CurrentUser(me): Curre
 }
 
 /// Where someone's profile picture lives: in the installation's pictures.
-fn avatar_path(state: &AppState, id: OldId) -> std::path::PathBuf {
+fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
     state.layout.people_avatars().join(id.to_string())
 }
 
@@ -292,7 +292,7 @@ pub async fn picture_response(path: &std::path::Path, not_found: impl Fn() -> Ap
 }
 
 /// Sets `id`'s profile picture from a request's body (a PNG, JPEG, GIF or WebP image), and tells everyone.
-pub async fn put_avatar(state: AppState, id: OldId, body: Body) -> ApiResult<Json<User>> {
+pub async fn put_avatar(state: AppState, id: Id, body: Body) -> ApiResult<Json<User>> {
     let temporary = received_picture(&state, body, words("A profile picture")).await?;
     to_completion(async move {
         let _gate = state.writes.lock().await;
@@ -308,7 +308,7 @@ pub async fn put_avatar(state: AppState, id: OldId, body: Body) -> ApiResult<Jso
 }
 
 /// Removes `id`'s profile picture, and tells everyone.
-pub async fn drop_avatar(state: AppState, id: OldId) -> ApiResult<Json<User>> {
+pub async fn drop_avatar(state: AppState, id: Id) -> ApiResult<Json<User>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
         crate::accounts::change(&state.accounts, id, crate::accounts::Change { avatar: Some(None), ..Default::default() })
@@ -331,7 +331,7 @@ pub async fn remove_avatar(State(state): State<AppState>, CurrentUser(me): Curre
 
 /// `GET /api/users/{id}/avatar?v=`: someone's profile picture, for anyone signed in. Its address carries its version,
 /// so it is cached for good.
-pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, Path(id): Path<OldId>) -> ApiResult<Response> {
+pub async fn avatar(State(state): State<AppState>, CurrentUser(_): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
     let not_found = || ApiError::NotFound("This person has no profile picture.".into());
     user_by_id(&state.db, id).await?.and_then(|u| u.avatar).ok_or_else(not_found)?;
     picture_response(&avatar_path(&state, id), not_found).await
@@ -370,12 +370,12 @@ mod tests {
     async fn ones_clock_follows_one_and_only_one() {
         let (state, data, users) = crate::deploy::tests::people("clock").await;
         let (ada, bo) = (&users[0], &users[1]);
-        let current = |id: OldId| {
+        let current = |id: Id| {
             let state = state.clone();
             async move { CurrentUser(user_by_id(&state.db, id).await.unwrap().unwrap()) }
         };
         let with_clock = |code: &str| Json(EditProfile { clock: Some(code.into()), ..EditProfile::default() });
-        let clock_of = |id: OldId| {
+        let clock_of = |id: Id| {
             let state = state.clone();
             async move { crate::chat::workspace(State(state), current(id).await).await.unwrap().0.clock }
         };
@@ -400,12 +400,12 @@ mod tests {
     async fn ones_language_follows_one_and_only_one() {
         let (state, data, users) = crate::deploy::tests::people("language").await;
         let (ada, bo) = (&users[0], &users[1]);
-        let current = |id: OldId| {
+        let current = |id: Id| {
             let state = state.clone();
             async move { CurrentUser(user_by_id(&state.db, id).await.unwrap().unwrap()) }
         };
         let with_language = |code: &str| Json(EditProfile { language: Some(code.into()), ..EditProfile::default() });
-        let language_of = |id: OldId| {
+        let language_of = |id: Id| {
             let state = state.clone();
             async move { crate::chat::workspace(State(state), current(id).await).await.unwrap().0.language }
         };

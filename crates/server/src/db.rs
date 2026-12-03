@@ -1003,6 +1003,10 @@ Retired: agents no longer ask for this, so nothing was done.'
     Step::Prepared(crate::renumber::messages::prepare, crate::renumber::messages::SQL),
     // 58: each channel named by an identifier, the one its folder was named by already: see `renumber::channels`.
     Step::Prepared(crate::renumber::channels::prepare, crate::renumber::channels::SQL),
+    // 59: each person and agent named by an identifier, as the accounts name them, and with them the records still
+    // numbered (memories, jobs, notices, pull requests, the journals' batches and moves); memories kept in the order
+    // they were written by their moments, no two the same: see `renumber::people`.
+    Step::Prepared(crate::renumber::people::prepare, crate::renumber::people::SQL),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
@@ -1314,7 +1318,7 @@ pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::c;
+    use crate::ids::{c, u};
 
     /// What a query counting rows answers.
     async fn count(db: &Db, sql: &str) -> i64 {
@@ -1373,11 +1377,12 @@ mod tests {
         let roles: Vec<_> = people.iter().map(|u| (u.username.as_str(), u.role)).collect();
         assert_eq!(roles, [("ada", polybius_protocol::Role::Head), ("bo", polybius_protocol::Role::Member)]);
         let channel = crate::chat::channel_by_id(&db, c(1)).await.unwrap().unwrap();
-        assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[1, 2][..]));
-        assert_eq!(channel.leads, [1]);
+        assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[u(1), u(2)][..]));
+        assert_eq!(channel.leads, [u(1)]);
         assert_eq!(channel.repository.map(|r| r.name).as_deref(), Some("plans"));
-        assert_eq!((channel.created_by, channel.archived_at), (1, None));
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM repositories WHERE created_by = 1 AND created_at = 3").await, 1);
+        assert_eq!((channel.created_by, channel.archived_at), (u(1), None));
+        let made = format!("SELECT COUNT(*) FROM repositories WHERE created_by = '{}' AND created_at = 3", u(1));
+        assert_eq!(count(&db, &made).await, 1);
         // What went is no longer there, and a repository's name is still its own alone.
         let gone = [
             "SELECT password_hash FROM users",
@@ -1397,8 +1402,8 @@ mod tests {
         for sql in gone {
             assert!(conn.query(sql, ()).await.is_err(), "{sql}");
         }
-        let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (2, 'plans', 1, 4)";
-        assert!(conn.execute(twice, ()).await.is_err());
+        let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (?1, 'plans', ?2, 4)";
+        assert!(conn.execute(twice, (c(2), u(1))).await.is_err());
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);

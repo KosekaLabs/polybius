@@ -2,9 +2,9 @@ Use it for a command that outlasts a turn: a training chain, a long build or tes
 
 `command` is run by bash, in your container as this session runs (the same folders and rights), at the lowest priority. `purpose` says what it is for, in a few words: it is said back when it ends, and in `jobs`. `folder` is where it runs (as your container shows it: `/workspace` if not given). `hours` is how long it may run before it is stopped: 24 by default, 168 (7 days) at most.
 
-Its output, both streams, goes to a log in your home, `~/tmp/jobs/<number>.log`: read it whenever you like. When it ends, Polybius tells your session, in this place, its exit code and the log's last lines, waking it if it is idle.
+Its output, both streams, goes to a log in your home, `~/tmp/jobs/<id>.log`: read it whenever you like. When it ends, Polybius tells your session, in this place, its exit code and the log's last lines, waking it if it is idle.
 
-It answers `job` (its number), `log`, `stops_at` (UTC) and a note. `jobs` lists yours and stops one.
+It answers `job` (its id), `log`, `stops_at` (UTC) and a note. `jobs` lists yours and stops one.
 
 The server is shared: follow the project's rules for the graphics card and its lock, keep builds gentle, and stop a job you no longer need.
 

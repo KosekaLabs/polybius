@@ -18,7 +18,7 @@ use std::{
 
 use gloo_timers::callback::Timeout;
 use polybius_protocol::{
-    Attachment, AttachmentKind, EditMessage, Id, Kind, Message, NewMessage, OldId, Timestamp,
+    Attachment, AttachmentKind, EditMessage, Id, Kind, Message, Named, NewMessage, Timestamp,
     marks::{self, Part},
 };
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,7 @@ fn changed_at(message: &Message) -> Timestamp {
 
 /// Whether a message of one's notes to self is a note: one's own words (not a record or a notice, which do not belong
 /// there and cannot be edited).
-fn is_note(message: &Message, me: OldId) -> bool {
+fn is_note(message: &Message, me: Id) -> bool {
     message.author_id == me
         && message.thread_root.is_none()
         && message.push.is_none()
@@ -117,7 +117,7 @@ fn is_note(message: &Message, me: OldId) -> bool {
 }
 
 /// The notes among the messages loaded, the latest changed first.
-pub fn note_order(messages: &[Message], me: OldId) -> Vec<Id> {
+pub fn note_order(messages: &[Message], me: Id) -> Vec<Id> {
     let mut notes: Vec<(Timestamp, Timestamp, Id)> =
         messages.iter().filter(|m| is_note(m, me)).map(|m| (changed_at(m), m.created_at, m.id)).collect();
     // (Two changed at the same moment: the one posted later first.)
@@ -200,7 +200,7 @@ pub fn notes(store: Store, channel_id: Id) -> View {
 /// The grid of note cards, the latest changed first, and the pill that writes a new one.
 fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy + 'static) -> View {
     let order = create_selector(move || {
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return Vec::new() };
         store.conversation.messages.with(|all| note_order(all, me))
     });
     // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
@@ -474,7 +474,7 @@ fn storage() -> Option<web_sys::Storage> {
 /// Where this device keeps the note being written in a conversation, for the person signed in, in the workspace shown
 /// (`keep::owner`): under a prefix of its own, which nothing else this device keeps moves or forgets.
 fn backup_item(store: Store, channel_id: Id) -> String {
-    let owner = crate::keep::owner().unwrap_or_else(|| store.me_id().to_string());
+    let owner = crate::keep::owner().unwrap_or_else(|| store.me_id().map_or_else(String::new, |me| me.to_string()));
     format!("{BACKUP_PREFIX}{owner}-{channel_id}")
 }
 
@@ -482,14 +482,17 @@ fn backup_item(store: Store, channel_id: Id) -> String {
 const BACKUP_PREFIX: &str = "polybius-self-note-";
 
 /// The key, among `keys`, of the note being written in the conversation `channel_id` that this device kept as an
-/// earlier version did: `polybius-note-<me>-<conversation>`, the conversation by its identifier or its old number, or
-/// the same with the workspace after the person (`owner`), where the keys of drafts took it (`keep::take_in_old`).
-fn earlier_backup_item(keys: impl IntoIterator<Item = String>, me: OldId, owner: &str, channel_id: Id) -> Option<String> {
-    let prefixes = [format!("polybius-note-{me}-"), format!("polybius-note-{owner}-")];
+/// earlier version did: `polybius-note-<me>-<conversation>`, the person by their old number, the conversation by its
+/// identifier or its old number, or the same with the owner in the person's place (`owner`, or as it was named by old
+/// numbers: `keep::names_owner`), where the keys of drafts took it (`keep::take_in_old`).
+fn earlier_backup_item(keys: impl IntoIterator<Item = String>, me: Id, owner: &str, channel_id: Id) -> Option<String> {
     keys.into_iter().find(|key| {
-        prefixes.iter().any(|prefix| {
-            key.strip_prefix(prefix.as_str()).is_some_and(|rest| crate::keep::parse_channel(rest) == Some(channel_id))
-        })
+        let Some((whose, conversation)) = key.strip_prefix("polybius-note-").and_then(|rest| rest.split_once('-')) else {
+            return false;
+        };
+        let mine = crate::keep::names_owner(whose, owner)
+            || matches!(Named::parse(whose), Some(named @ Named::Number(_)) if named.id(Kind::User) == me);
+        mine && crate::keep::parse_channel(conversation) == Some(channel_id)
     })
 }
 
@@ -499,7 +502,8 @@ fn take_in_earlier_backup(store: Store, channel_id: Id) {
     let Some(storage) = storage() else { return };
     let Some(owner) = crate::keep::owner() else { return };
     let keys = (0..storage.length().unwrap_or(0)).filter_map(|index| storage.key(index).ok().flatten());
-    let Some(old) = earlier_backup_item(keys, store.me_id(), &owner, channel_id) else { return };
+    let Some(me) = store.me_id() else { return };
+    let Some(old) = earlier_backup_item(keys, me, &owner, channel_id) else { return };
     let item = backup_item(store, channel_id);
     if let Ok(Some(json)) = storage.get_item(&old)
         && storage.get_item(&item).ok().flatten().is_none()
@@ -1204,7 +1208,7 @@ mod tests {
     use polybius_protocol::{Attachment, marks::mark};
 
     use super::*;
-    use crate::test_ids::{c, f, m};
+    use crate::test_ids::{c, f, m, u, w};
 
     #[test]
     fn a_notes_title_is_its_first_heading() {
@@ -1237,10 +1241,10 @@ mod tests {
         assert_eq!(without_marks("Plain"), "Plain");
     }
 
-    fn message(n: i64, author: OldId, created: Timestamp, edited: Option<Timestamp>) -> Message {
+    fn message(n: i64, author: i64, created: Timestamp, edited: Option<Timestamp>) -> Message {
         serde_json::from_value(serde_json::json!({
-            "id": m(n), "channel_id": c(1), "author_id": author, "thread_root": null, "body": "x", "created_at": created,
-            "edited_at": edited, "reply_count": 0,
+            "id": m(n), "channel_id": c(1), "author_id": u(author), "thread_root": null, "body": "x",
+            "created_at": created, "edited_at": edited, "reply_count": 0,
         }))
         .unwrap()
     }
@@ -1249,8 +1253,8 @@ mod tests {
     fn the_latest_changed_note_comes_first() {
         let messages = [message(1, 2, 10, Some(50)), message(2, 2, 20, None), message(3, 2, 30, None), message(4, 9, 60, None)];
         // (Someone else's message is no note of one's own.)
-        assert_eq!(note_order(&messages, 2), [m(1), m(3), m(2)]);
-        assert!(note_order(&[], 2).is_empty());
+        assert_eq!(note_order(&messages, u(2)), [m(1), m(3), m(2)]);
+        assert!(note_order(&[], u(2)).is_empty());
     }
 
     #[test]
@@ -1303,15 +1307,15 @@ mod tests {
     #[test]
     fn only_ones_own_words_are_notes() {
         let mine = message(1, 2, 10, None);
-        assert!(is_note(&mine, 2));
+        assert!(is_note(&mine, u(2)));
         let mut reply = message(2, 2, 20, None);
         reply.thread_root = Some(m(1));
-        assert!(!is_note(&reply, 2), "replies are not shown in notes");
+        assert!(!is_note(&reply, u(2)), "replies are not shown in notes");
         let mut said = message(3, 2, 30, None);
         said.by_polybius = true;
-        assert!(!is_note(&said, 2), "a notice is no note");
-        assert!(!is_note(&mine, 9));
-        assert_eq!(note_order(&[mine, reply, said], 2), [m(1)]);
+        assert!(!is_note(&said, u(2)), "a notice is no note");
+        assert!(!is_note(&mine, u(9)));
+        assert_eq!(note_order(&[mine, reply, said], u(2)), [m(1)]);
     }
 
     #[test]
@@ -1334,14 +1338,18 @@ mod tests {
         // Kept as an earlier version did, by the conversation's old number or its identifier, before or after the
         // drafts' keys took the workspace in: found, and only for that conversation and that person.
         let keys = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
-        let found = earlier_backup_item(keys(&["polybius-note-5@2-4-0", "polybius-note-6-4", "polybius-note-5-4"]), 5, "5@2", c(4));
+        let ada = crate::keep::owner_of(u(5), w(2));
+        let earlier = keys(&["polybius-note-5@2-4-0", "polybius-note-6-4", "polybius-note-5-4"]);
+        let found = earlier_backup_item(earlier, u(5), &ada, c(4));
         assert_eq!(found.as_deref(), Some("polybius-note-5-4"));
-        let found = earlier_backup_item(keys(&["polybius-note-5@3-4", "polybius-note-5@2-4"]), 5, "5@2", c(4));
+        let found = earlier_backup_item(keys(&["polybius-note-5@3-4", "polybius-note-5@2-4"]), u(5), &ada, c(4));
         assert_eq!(found.as_deref(), Some("polybius-note-5@2-4"), "moved by the drafts' keys, in this workspace only");
-        let by_id = format!("polybius-note-5@2-{}", c(4));
-        assert_eq!(earlier_backup_item([by_id.clone()], 5, "5@2", c(4)), Some(by_id));
-        assert_eq!(earlier_backup_item(keys(&["polybius-note-5-3", "polybius-note-55-4"]), 5, "5@2", c(4)), None);
-        // A note of a repository the drafts' keys keep is no note to self.
-        assert_eq!(earlier_backup_item(keys(&["polybius-note-5@2-/api/channels/4/note?path=a.md"]), 5, "5@2", c(4)), None);
+        let by_id = format!("polybius-note-{ada}-{}", c(4));
+        assert_eq!(earlier_backup_item([by_id.clone()], u(5), &ada, c(4)), Some(by_id));
+        let elsewhere = format!("polybius-note-{}-{}", crate::keep::owner_of(u(5), w(3)), c(4));
+        assert_eq!(earlier_backup_item([elsewhere], u(5), &ada, c(4)), None, "the same person in another workspace");
+        assert_eq!(earlier_backup_item(keys(&["polybius-note-5-3", "polybius-note-55-4"]), u(5), &ada, c(4)), None);
+        let repository = keys(&["polybius-note-5@2-/api/channels/4/note?path=a.md"]);
+        assert_eq!(earlier_backup_item(repository, u(5), &ada, c(4)), None);
     }
 }

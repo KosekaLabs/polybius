@@ -40,7 +40,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, Id, OldId, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
+    Channel, ChannelKind, Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
     access::{self, Act, Standing},
     words::words,
 };
@@ -66,7 +66,7 @@ pub const CLOSED_SHOWN: usize = 50;
 /// Each list's lock, by its workspace and its key (see `changing`).
 static CHANGING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
 
-type Locks = std::collections::HashMap<(OldId, Option<Id>), std::sync::Arc<tokio::sync::Mutex<()>>>;
+type Locks = std::collections::HashMap<(Id, Option<Id>), std::sync::Arc<tokio::sync::Mutex<()>>>;
 
 /// Holds `list` while its ranks change, so two changes of it at once never leave a gap or a rank twice; other lists,
 /// those of other workspaces too, change meanwhile.
@@ -222,15 +222,15 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
         let state: String = row.get(9)?;
         let outcome: Option<String> = row.get(13)?;
         let patched_at: Option<i64> = row.get(18)?;
-        let patch = match patched_at {
-            Some(at) => Some(TaskPatch {
+        let patch = match (patched_at, row.id_if_any(19)?) {
+            (Some(at), Some(by)) => Some(TaskPatch {
                 at,
-                by: row.get::<Option<OldId>>(19)?.unwrap_or_default(),
+                by,
                 landed: row.get(20)?,
                 final_solution: row.get(21)?,
                 agreed_in: row.id_if_any(22)?,
             }),
-            None => None,
+            _ => None,
         };
         found.push(Task {
             id: row.get(0)?,
@@ -238,16 +238,16 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
             rank: u32::try_from(rank).unwrap_or(0),
             title: row.get(3)?,
             text: row.get(4)?,
-            asked_by: row.get(5)?,
-            added_by: row.get(6)?,
+            asked_by: row.id(5)?,
+            added_by: row.id(6)?,
             created_at: row.get(7)?,
             message_id: row.id_if_any(8)?,
             state: state_of(&state),
-            agent_id: row.get(10)?,
+            agent_id: row.id_if_any(10)?,
             waiting_on: row.get(11)?,
             updated_at: row.get(12)?,
             outcome: outcome.map(|o| if o == "dropped" { TaskOutcome::Dropped } else { TaskOutcome::Done }),
-            closed_by: row.get(14)?,
+            closed_by: row.id_if_any(14)?,
             closed_at: row.get(15)?,
             note: row.get(16)?,
             started_at: row.get(17)?,
@@ -616,8 +616,8 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
                         V::Integer(i64::from(rank)),
                         V::Text(title.clone()),
                         V::Text(text.clone()),
-                        V::Integer(person.id),
-                        V::Integer(agent.map_or(person.id, |a| a.id)),
+                        person.id.into(),
+                        agent.map_or(person.id, |a| a.id).into(),
                         V::Integer(at),
                         adding.message.into(),
                         V::Text(id.clone()),
@@ -1064,7 +1064,7 @@ async fn take_out(
                         .into(),
                     vec![
                         V::Text(kept_outcome(outcome).to_owned()),
-                        V::Integer(person.id),
+                        person.id.into(),
                         V::Integer(at),
                         V::Text(note.to_owned()),
                         V::Text(task.id.clone()),
@@ -1227,7 +1227,7 @@ mod tests {
             .db
             .conn()
             .await
-            .execute(&format!("UPDATE members SET role = 'lead' WHERE channel_id = '{}' AND user_id = 2", c(3)), ())
+            .execute("UPDATE members SET role = 'lead' WHERE channel_id = ?1 AND user_id = ?2", (c(3), crate::ids::u(2)))
             .await
             .unwrap();
         let team = list_of(&state.db, Some(c(3))).await.unwrap();
@@ -1431,8 +1431,9 @@ mod tests {
         let conn = state.db.conn().await;
         let okay = crate::ids::new();
         conn.execute(
-            &format!("INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at) VALUES (?2, '{c3}', 2, NULL, 'OK for now.', ?1)", c3 = c(3)),
-            (crate::db::now() + 1, okay),
+            "INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
+             VALUES (?2, ?3, ?4, NULL, 'OK for now.', ?1)",
+            (crate::db::now() + 1, okay, c(3), crate::ids::u(2)),
         )
         .await
         .unwrap();

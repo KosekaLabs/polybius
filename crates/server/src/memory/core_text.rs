@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use polybius_protocol::{
-    Channel, ChannelKind, OldId, User,
+    Channel, ChannelKind, Id, User,
     memory::{Audience, CORE_TOKENS, Memory, MemoryCore, MemoryKind},
 };
 
@@ -50,7 +50,7 @@ pub struct Given<'a> {
 
 /// One line of the core, in its section.
 struct Item {
-    id: OldId,
+    id: Id,
     section: usize,
     line: String,
     /// When it was last written: the oldest facts go first when the core is too long.
@@ -74,13 +74,13 @@ fn one_line(text: &str) -> String {
 }
 
 /// Someone's name, as the core says it.
-fn name_of(users: &[User], id: Option<OldId>) -> Option<String> {
+fn name_of(users: &[User], id: Option<Id>) -> Option<String> {
     let id = id?;
     users.iter().find(|u| u.id == id).map(|u| u.display_name.clone())
 }
 
 /// A fact's line: `- [12] release.day: We release on Fridays. (about Bo) (due …)`.
-fn fact_line(memory: &Memory, users: &[User], asker: OldId) -> String {
+fn fact_line(memory: &Memory, users: &[User], asker: Id) -> String {
     let key = memory.key.as_deref().map(|k| format!("{k}: ")).unwrap_or_default();
     let about = match memory.subject_id {
         Some(subject) if subject != asker => {
@@ -105,9 +105,9 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
     let in_channel = channel.filter(|c| c.kind == ChannelKind::Channel);
     let facts = |m: &&&Memory| m.kind == MemoryKind::Fact;
     let mut items: Vec<Item> = Vec::new();
-    let mut taken: HashSet<OldId> = HashSet::new();
+    let mut taken: HashSet<Id> = HashSet::new();
     let mut hidden = 0_u32;
-    let push = |items: &mut Vec<Item>, taken: &mut HashSet<OldId>, section: usize, memory: &Memory| {
+    let push = |items: &mut Vec<Item>, taken: &mut HashSet<Id>, section: usize, memory: &Memory| {
         if taken.insert(memory.id) {
             let episode = memory.kind == MemoryKind::Episode;
             let line = if episode { episode_line(memory) } else { fact_line(memory, given.users, asker.id) };
@@ -128,7 +128,7 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
         }
     }
     // 3: the asker's own, pinned first, then the newest.
-    let private = |m: &Memory| m.audience == Audience::Member && m.audience_id == Some(crate::ids::person(asker.id));
+    let private = |m: &Memory| m.audience == Audience::Member && m.audience_id == Some(asker.id);
     let mut own: Vec<&&Memory> = recalled.iter().filter(facts).filter(|m| private(m)).collect();
     own.sort_by_key(|m| (!m.pinned, -m.updated_at));
     for memory in own.into_iter().take(OWN_FACTS) {
@@ -165,7 +165,7 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
             .filter(|m| m.kind == MemoryKind::Episode && m.source_channel == Some(channel.id))
             .filter(|m| given.private_shown || !private(m))
             .collect();
-        here.sort_by_key(|m| (m.created_at, m.id));
+        here.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| crate::ids::fixed_order(&a.id, &b.id)));
         let skip = here.len().saturating_sub(EPISODES);
         for memory in here.into_iter().skip(skip) {
             push(&mut items, &mut taken, 5, memory);
@@ -222,7 +222,7 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
             }
         }
         // What `recall` finds besides.
-        let shown: HashSet<OldId> = items.iter().map(|i| i.id).collect();
+        let shown: HashSet<Id> = items.iter().map(|i| i.id).collect();
         let more: Vec<&&Memory> =
             recalled.iter().filter(|m| !shown.contains(&m.id) && (given.private_shown || !private(m))).collect();
         let count = |kind: MemoryKind| more.iter().filter(|m| m.kind == kind).count();
@@ -271,16 +271,16 @@ fn in_words(parts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::c;
+    use crate::ids::{c, memory as memory_id, u};
     use crate::memory::tests::{memory, viewers};
     use polybius_protocol::Role;
 
-    fn person(id: OldId, name: &str) -> User {
+    fn person(n: i64, name: &str) -> User {
         User {
-            id,
+            id: u(n),
             username: name.to_lowercase(),
             display_name: name.to_owned(),
-            role: if id == 1 { Role::Head } else { Role::Member },
+            role: if n == 1 { Role::Head } else { Role::Member },
             is_agent: false,
             avatar: None,
             may_update: false,
@@ -291,7 +291,7 @@ mod tests {
         }
     }
 
-    fn channel(id: polybius_protocol::Id, name: &str, members: &[OldId]) -> Channel {
+    fn channel(id: polybius_protocol::Id, name: &str, members: &[Id]) -> Channel {
         Channel {
             id,
             kind: ChannelKind::Channel,
@@ -300,7 +300,7 @@ mod tests {
             topic: String::new(),
             members: members.to_vec(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
             leads: Vec::new(),
             picture: None,
@@ -313,14 +313,14 @@ mod tests {
     fn the_core_holds_what_is_pinned_the_askers_own_what_is_due_and_the_latest_here() {
         let (_, bo_viewer, _) = viewers();
         let users = [person(1, "Ada"), person(2, "Bo"), person(3, "Cy")];
-        let team = channel(c(3), "team", &[2, 3]);
+        let team = channel(c(3), "team", &[u(2), u(3)]);
         let mut memories = vec![
             Memory { pinned: true, ..memory(1, MemoryKind::Fact, Audience::Workspace, None, "We release on Fridays.") },
             memory(2, MemoryKind::Fact, Audience::Workspace, None, "Not pinned: only recall finds it."),
             Memory { pinned: true, ..memory(3, MemoryKind::Fact, Audience::Channel, Some(c(3)), "Lunch is at noon.") },
             Memory { pinned: true, ..memory(4, MemoryKind::Fact, Audience::Channel, Some(c(2)), "Another channel's.") },
-            memory(5, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(2)), "Bo prefers French."),
-            memory(6, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(3)), "Cy's own: never shown to Bo."),
+            memory(5, MemoryKind::Fact, Audience::Member, Some(u(2)), "Bo prefers French."),
+            memory(6, MemoryKind::Fact, Audience::Member, Some(u(3)), "Cy's own: never shown to Bo."),
             Memory { due_at: Some(500), ..memory(7, MemoryKind::Fact, Audience::Workspace, None, "Tell Bo the build passed.") },
             Memory { pinned: true, ..memory(8, MemoryKind::Fact, Audience::Agent, None, "Build with nice -n 19.") },
             memory(9, MemoryKind::Skill, Audience::Workspace, None, "How to release."),
@@ -341,14 +341,14 @@ mod tests {
             private_shown: true,
         });
         let text = &core.text;
-        assert!(text.contains("[1] k1: We release on Fridays."), "{text}");
-        assert!(!text.contains("[2]"), "not pinned");
-        assert!(text.contains("## #team\n- [3] k3: Lunch is at noon."));
+        assert!(text.contains(&format!("[{}] k1: We release on Fridays.", memory_id(1))), "{text}");
+        assert!(!text.contains(&format!("[{}]", memory_id(2))), "not pinned");
+        assert!(text.contains(&format!("## #team\n- [{}] k3: Lunch is at noon.", memory_id(3))));
         assert!(!text.contains("Another channel's"));
-        assert!(text.contains("## About Bo (private to them)\n- [5] k5: Bo prefers French."));
+        assert!(text.contains(&format!("## About Bo (private to them)\n- [{}] k5: Bo prefers French.", memory_id(5))));
         assert!(!text.contains("Cy's own"), "never another member's private memory");
-        assert!(text.contains("## Due now\n- [7]"));
-        assert!(text.contains("## Your own notes\n- [8]"));
+        assert!(text.contains(&format!("## Due now\n- [{}]", memory_id(7))));
+        assert!(text.contains(&format!("## Your own notes\n- [{}]", memory_id(8))));
         // The last five episodes here, oldest first.
         assert!(!text.contains("Episode 10.") && !text.contains("Episode 11."));
         assert!(text.contains("Episode 12.") && text.contains("Episode 16."));
@@ -378,14 +378,15 @@ mod tests {
         let text = &core.text;
         assert!(text.contains("This is its core for your one session, the same whoever asks and wherever"), "{text}");
         assert!(!text.contains("working for Claude") && !text.contains("work on your own"), "{text}");
-        assert!(text.contains("[1] k1: We release on Fridays.") && text.contains("## Your own notes\n- [8]"), "{text}");
+        assert!(text.contains(&format!("[{}] k1: We release on Fridays.", memory_id(1))), "{text}");
+        assert!(text.contains(&format!("## Your own notes\n- [{}]", memory_id(8))), "{text}");
     }
 
     #[test]
     fn a_preview_for_someone_else_hides_the_askers_private_memories() {
         let (_, bo_viewer, _) = viewers();
         let users = [person(1, "Ada"), person(2, "Bo")];
-        let memories = vec![memory(5, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(2)), "Bo prefers French.")];
+        let memories = vec![memory(5, MemoryKind::Fact, Audience::Member, Some(u(2)), "Bo prefers French.")];
         let core = render(&Given {
             asker: &users[1],
             viewer: &bo_viewer,
@@ -419,8 +420,9 @@ mod tests {
         });
         assert!(tokens(&core.text) <= CORE_TOKENS, "{} tokens", tokens(&core.text));
         assert_eq!(core.tokens as usize, tokens(&core.text));
-        assert!(core.text.contains("[60]"), "the newest stays");
-        assert!(!core.text.contains("[1] "), "the oldest went");
+        let shown = |n: i64| core.text.contains(&format!("[{}]", memory_id(n)));
+        assert!(shown(60), "the newest stays");
+        assert!(!shown(1), "the oldest went");
         assert!(core.text.contains("facts more here."));
     }
 

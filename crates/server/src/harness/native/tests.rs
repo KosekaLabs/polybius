@@ -957,7 +957,7 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     crate::pending::accept(&state.db, m(2), (c(3), Some(m(1))), bo.id, claude.id).await;
     crate::pending::accept(&state.db, m(3), (c(3), Some(m(1))), ada.id, claude.id).await;
     crate::pending::accept(&state.db, m(4), (c(1), None), ada.id, claude.id).await;
-    crate::pending::accept(&state.db, m(5), (c(3), Some(m(1))), ada.id, 99).await;
+    crate::pending::accept(&state.db, m(5), (c(3), Some(m(1))), ada.id, crate::ids::u(99)).await;
     let caller = crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
     let answer = crate::context::requests(&state, &caller).await;
     assert_eq!(answer["ok"], true);
@@ -1103,7 +1103,7 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review").await;
     // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
     // have the same ids, in workspaces of their own.)
-    let agent = 9_931;
+    let agent = crate::ids::u(9_931);
     let seat = agent;
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r1" })).await;
     assert_eq!(gate["ok"], true);
@@ -1134,7 +1134,7 @@ async fn a_review_that_fails_counts_as_no_review() {
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review-failed").await;
     // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
     // have the same ids, in workspaces of their own.)
-    let agent = 9_932;
+    let agent = crate::ids::u(9_932);
     let seat = agent;
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r2" })).await;
     assert_eq!(gate["ok"], true);

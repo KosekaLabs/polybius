@@ -8,7 +8,7 @@
 //!
 //! Kept in the workspace's database (`agent_under_way`, migration 38).
 
-use polybius_protocol::OldId;
+use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -27,14 +27,14 @@ pub struct Subagent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnderWay {
     pub place: Place,
-    pub asker: OldId,
+    pub asker: Id,
     pub since: i64,
     pub subagents: Vec<Subagent>,
 }
 
 /// The agent `agent`'s work in `place` is under way, for `asker` (whom it works for now): kept until it ends. Its
 /// subagents, if kept already, stay.
-pub async fn begin(db: &Db, agent: OldId, place: Place, asker: OldId) {
+pub async fn begin(db: &Db, agent: Id, place: Place, asker: Id) {
     let conn = db.conn().await;
     let kept = conn
         .execute(
@@ -50,7 +50,7 @@ pub async fn begin(db: &Db, agent: OldId, place: Place, asker: OldId) {
 }
 
 /// The subagents the agent `agent`'s work in `place` runs now (as the subagents' ledger has them, see `subagents`).
-pub async fn subagents(db: &Db, agent: OldId, place: Place, running: &[Subagent]) {
+pub async fn subagents(db: &Db, agent: Id, place: Place, running: &[Subagent]) {
     let json = serde_json::to_string(running).unwrap_or_else(|_| "[]".to_owned());
     let conn = db.conn().await;
     let kept = conn
@@ -65,7 +65,7 @@ pub async fn subagents(db: &Db, agent: OldId, place: Place, running: &[Subagent]
 }
 
 /// The agent `agent`'s work in `place` ended as usual: nothing of it is to be carried on.
-pub async fn end(db: &Db, agent: OldId, place: Place) {
+pub async fn end(db: &Db, agent: Id, place: Place) {
     let conn = db.conn().await;
     let gone = conn
         .execute(
@@ -81,7 +81,7 @@ pub async fn end(db: &Db, agent: OldId, place: Place) {
 /// The agent `agent`'s work found under way, taken (the rows go), but in the places `except` takes (its sessions taken
 /// back after the restart, whose work goes on): what a restart, a crash or anything else that stopped the server cut
 /// short, oldest first.
-pub async fn take(db: &Db, agent: OldId, except: impl Fn(Place) -> bool) -> Vec<UnderWay> {
+pub async fn take(db: &Db, agent: Id, except: impl Fn(Place) -> bool) -> Vec<UnderWay> {
     let conn = db.conn().await;
     let read = async {
         let mut found = Vec::new();
@@ -100,7 +100,7 @@ pub async fn take(db: &Db, agent: OldId, except: impl Fn(Place) -> bool) -> Vec<
             let subagents: String = row.get(4)?;
             found.push(UnderWay {
                 place,
-                asker: row.get(2)?,
+                asker: row.id(2)?,
                 since: row.get(3)?,
                 subagents: serde_json::from_str(&subagents).unwrap_or_default(),
             });
@@ -122,7 +122,7 @@ pub async fn take(db: &Db, agent: OldId, except: impl Fn(Place) -> bool) -> Vec<
 }
 
 /// The subagents at work in the agent `agent`'s session now, as the subagents' ledger has them.
-pub fn running_in(agent: OldId) -> Vec<Subagent> {
+pub fn running_in(agent: Id) -> Vec<Subagent> {
     crate::subagents::running_of(agent).into_iter().map(|(description, background)| Subagent { description, background }).collect()
 }
 

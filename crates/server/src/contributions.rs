@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use polybius_protocol::{Id, OldId, Timestamp, User};
+use polybius_protocol::{Id, Timestamp, User};
 
 use crate::{
     AppState,
@@ -77,7 +77,7 @@ pub fn parse(text: &str) -> Vec<Commit> {
 /// address and handle was (the workspace's `Authors`).
 #[derive(Clone, Debug)]
 pub struct Whom {
-    id: OldId,
+    id: Id,
     names: Vec<String>,
     agent: bool,
     authors: Authors,
@@ -121,13 +121,13 @@ pub struct Authors {
     /// Who held each handle when.
     holders: Holders,
     /// The other addresses, in lowercase, each with whose (none: shared).
-    fixed: HashMap<String, Option<OldId>>,
+    fixed: HashMap<String, Option<Id>>,
 }
 
 impl Authors {
     /// The parties `users`, who held the handles `history` says, on a server people open at `public_origin`.
     pub fn of(users: &[User], history: &[Held], public_origin: &str) -> Self {
-        let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+        let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
         let mut authors = Self {
             host: crate::repos::host_of(public_origin).to_lowercase(),
             holders: Holders::of(history, &parties),
@@ -146,7 +146,7 @@ impl Authors {
     }
 
     /// Knows `user` by `address` too (the one they chose for their commits, see `signing`).
-    pub fn add(&mut self, address: &str, user: OldId) {
+    pub fn add(&mut self, address: &str, user: Id) {
         let address = address.trim().to_lowercase();
         if !address.is_empty() {
             self.fixed.entry(address).and_modify(|id| *id = id.filter(|id| *id == user)).or_insert(Some(user));
@@ -189,7 +189,7 @@ impl Authors {
     }
 
     /// The party whose address `address` was at `at` (one at the server's host, as `Holders::named` tells it).
-    pub fn party(&self, address: &str, at: Timestamp) -> Option<OldId> {
+    pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
         let address = address.trim().to_lowercase();
         if let Some(handle) = address.strip_suffix(self.host.as_str()).and_then(|a| a.strip_suffix('@'))
             && self.holders.known(handle)
@@ -201,7 +201,7 @@ impl Authors {
 
     /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last before then if no one took
     /// it in between (see `Holders::named`).
-    pub fn holder(&self, handle: &str, at: Timestamp) -> Option<OldId> {
+    pub fn holder(&self, handle: &str, at: Timestamp) -> Option<Id> {
         self.holders.named(handle.trim().trim_start_matches('@'), at)
     }
 
@@ -289,11 +289,12 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::ids::u;
     use crate::repos::Identity;
 
     fn someone(username: &str, name: &str, agent: bool, github: Option<(&str, i64)>) -> User {
         User {
-            id: 1,
+            id: u(1),
             username: username.into(),
             display_name: name.into(),
             role: if agent { polybius_protocol::Role::Agent } else { polybius_protocol::Role::Member },
@@ -341,8 +342,8 @@ mod tests {
     #[test]
     fn a_person_counts_what_they_wrote_or_asked_for() {
         let ada = someone("ada", "Ada Lovelace", false, Some(("AdaL", 42)));
-        let claude = User { id: 2, ..someone("claude", "Claude", true, None) };
-        let bo = User { id: 3, ..someone("bo", "Bo", false, None) };
+        let claude = User { id: u(2), ..someone("claude", "Claude", true, None) };
+        let bo = User { id: u(3), ..someone("bo", "Bo", false, None) };
         let authors = Authors::of(&[ada.clone(), claude, bo], &[], "https://host.example:3500");
         let ada = Whom::of(&ada, authors);
         // Written by them, before and after they linked GitHub, in either of GitHub's forms.
@@ -360,7 +361,7 @@ mod tests {
 
     #[test]
     fn an_agent_counts_what_it_committed() {
-        let ada = User { id: 2, ..someone("ada", "Ada", false, None) };
+        let ada = User { id: u(2), ..someone("ada", "Ada", false, None) };
         let claude = someone("claude", "Claude", true, None);
         let claude = Whom::of(&claude, Authors::of(&[claude.clone(), ada], &[], "https://host.example"));
         // For someone, and on its own.
@@ -372,7 +373,7 @@ mod tests {
 
     #[test]
     fn a_handle_s_commits_stay_with_whoever_held_it_then() {
-        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
+        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
             user,
             handle: handle.into(),
             since,
@@ -383,25 +384,25 @@ mod tests {
         // The agent Aria (1) was @aria until 1000 s, then @ari; a new agent (2) is @aria from 2000 s. Bo (3) was @bo
         // until 1000 s, then @bob; Cy (4) is @bo from 1500 s.
         let history = [
-            held(1, "aria", 0, Some(1_000_000)),
-            held(1, "ari", 1_000_000, None),
-            held(2, "aria", 2_000_000, None),
-            held(3, "bo", 0, Some(1_000_000)),
-            held(3, "bob", 1_000_000, None),
-            held(4, "bo", 1_500_000, None),
+            held(u(1), "aria", 0, Some(1_000_000)),
+            held(u(1), "ari", 1_000_000, None),
+            held(u(2), "aria", 2_000_000, None),
+            held(u(3), "bo", 0, Some(1_000_000)),
+            held(u(3), "bob", 1_000_000, None),
+            held(u(4), "bo", 1_500_000, None),
         ];
-        let ari = User { id: 1, ..someone("ari", "Aria", true, None) };
-        let aria = User { id: 2, ..someone("aria", "Aria", true, None) };
-        let bob = User { id: 3, ..someone("bob", "Bo", false, None) };
-        let cy = User { id: 4, ..someone("bo", "Cy", false, Some(("cy-gh", 9))) };
+        let ari = User { id: u(1), ..someone("ari", "Aria", true, None) };
+        let aria = User { id: u(2), ..someone("aria", "Aria", true, None) };
+        let bob = User { id: u(3), ..someone("bob", "Bo", false, None) };
+        let cy = User { id: u(4), ..someone("bo", "Cy", false, Some(("cy-gh", 9))) };
         let authors = Authors::of(&[ari.clone(), aria.clone(), bob.clone(), cy.clone()], &history, "https://host.example");
-        assert_eq!(authors.party("Aria@Host.example", 500_000), Some(1));
+        assert_eq!(authors.party("Aria@Host.example", 500_000), Some(u(1)));
         // (Given up, and no one took it before 1500 s: still Aria's, as a session begun before writes it.)
-        assert_eq!(authors.party("aria@host.example", 1_500_000), Some(1));
-        assert_eq!(authors.party("aria@host.example", 2_500_000), Some(2));
-        assert_eq!(authors.party("9+cy-gh@users.noreply.github.com", 0), Some(4));
-        assert_eq!(authors.holder("@bo", 500_000), Some(3));
-        assert_eq!(authors.holder("bo", 1_600_000), Some(4));
+        assert_eq!(authors.party("aria@host.example", 1_500_000), Some(u(1)));
+        assert_eq!(authors.party("aria@host.example", 2_500_000), Some(u(2)));
+        assert_eq!(authors.party("9+cy-gh@users.noreply.github.com", 0), Some(u(4)));
+        assert_eq!(authors.holder("@bo", 500_000), Some(u(3)));
+        assert_eq!(authors.holder("bo", 1_600_000), Some(u(4)));
 
         // In a list of commits: by their author's time for the author, their committer's for the committer.
         let (a, b) = ("a".repeat(40), "b".repeat(40));
@@ -410,8 +411,8 @@ mod tests {
              {b}\x1fCy\x1f1600\x1fAria\x1fbo@host.example\x1faria@host.example\x1f2100\x1fNew\x1e"
         ));
         let named = authors.name(listed);
-        assert_eq!((named[0].author_id, named[0].committer_id), (Some(3), Some(1)));
-        assert_eq!((named[1].author_id, named[1].committer_id), (Some(4), Some(2)));
+        assert_eq!((named[0].author_id, named[0].committer_id), (Some(u(3)), Some(u(1))));
+        assert_eq!((named[1].author_id, named[1].committer_id), (Some(u(4)), Some(u(2))));
 
         // On the calendars.
         let whom = |user: &User| Whom::of(user, authors.clone());
@@ -435,33 +436,33 @@ mod tests {
         // This workspace's agent Aria (1) was made @aria at 1000 s, and is @ari since 3000 s; another workspace's (9)
         // was made @aria at 500 s, under the same handle (each workspace's first agent is made under one), and holds it
         // still.
-        let agent = |user: OldId, workspace: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
-            user,
+        let agent = |user: i64, workspace: i64, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
+            user: u(user),
             handle: handle.into(),
             since,
             until,
             at_creation: handle == "aria",
-            workspace: Some(workspace),
+            workspace: Some(crate::ids::w(workspace)),
         };
         let history = vec![
             agent(1, 1, "aria", 1_000_000, Some(3_000_000)),
             agent(1, 1, "ari", 3_000_000, None),
             agent(9, 2, "aria", 500_000, None),
         ];
-        let aria = User { id: 1, ..someone("ari", "Aria", true, None) };
-        let other = User { id: 9, ..someone("aria", "Aria", true, None) };
+        let aria = User { id: u(1), ..someone("ari", "Aria", true, None) };
+        let other = User { id: u(9), ..someone("aria", "Aria", true, None) };
         let here = Authors::of(std::slice::from_ref(&aria), &history, "https://host.example");
         let there = Authors::of(std::slice::from_ref(&other), &history, "https://host.example");
         let party = |authors: &Authors, at: Timestamp| authors.party("aria@host.example", at);
         // Before Aria was made, though the other workspace's agent held @aria then: Aria's, as the handle its account
         // was made with (the other's row could be held at once).
-        assert_eq!((party(&here, 700_000), party(&there, 700_000)), (Some(1), Some(9)));
+        assert_eq!((party(&here, 700_000), party(&there, 700_000)), (Some(u(1)), Some(u(9))));
         // While both held it, each workspace's its own agent's.
-        assert_eq!((party(&here, 2_000_000), party(&there, 2_000_000)), (Some(1), Some(9)));
+        assert_eq!((party(&here, 2_000_000), party(&there, 2_000_000)), (Some(u(1)), Some(u(9))));
         // Once Aria gave it up, what a session begun before still makes under it is Aria's, in an address as in an
         // `Asked-by:` line: the other workspace's agent holding it takes nothing from it.
-        assert_eq!((party(&here, 4_000_000), party(&there, 4_000_000)), (Some(1), Some(9)));
-        assert_eq!(here.holder("@aria", 4_000_000), Some(1));
+        assert_eq!((party(&here, 4_000_000), party(&there, 4_000_000)), (Some(u(1)), Some(u(9))));
+        assert_eq!(here.holder("@aria", 4_000_000), Some(u(1)));
         let (made_before, given_up) = (
             commit_at(700_000, "aria@host.example", "aria@host.example", &[]),
             commit_at(4_000_000, "aria@host.example", "aria@host.example", &[]),
@@ -476,7 +477,7 @@ mod tests {
         let here = Authors::of(std::slice::from_ref(&aria), &retaken, "https://host.example");
         assert_eq!(
             (party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)),
-            (Some(1), None, Some(1))
+            (Some(u(1)), None, Some(u(1)))
         );
         let taken = commit_at(6_000_000, "aria@host.example", "aria@host.example", &[]);
         assert!(whom(&here).counts(&made_before) && whom(&here).counts(&given_up) && !whom(&here).counts(&taken));
@@ -585,7 +586,7 @@ mod tests {
         git_at(&work, &["commit", "--quiet", "--allow-empty", "-m", "Old, asked\n\nAsked-by: @bo"], c, c, Some(now - 86_300));
 
         // Bo becomes @bob and the agent @cl; a new person takes @bo, a new agent @claude.
-        let rename = |id: OldId, handle: &'static str| {
+        let rename = |id: Id, handle: &'static str| {
             let state = state.clone();
             async move {
                 let change = crate::accounts::Change { username: Some(handle), ..Default::default() };
@@ -623,7 +624,7 @@ mod tests {
         // The list of commits names each one's makers as they were then.
         let listed = state.git.run(&bare, &["log", crate::repos::LOG_FORMAT, "dev"], None, 1 << 20).await.unwrap();
         let named = Authors::load(&state).await.name(crate::repos::parse_commits(&listed.text()));
-        let ids: Vec<(String, Option<OldId>, Option<OldId>)> =
+        let ids: Vec<(String, Option<Id>, Option<Id>)> =
             named.iter().map(|c| (c.summary.clone(), c.author_id, c.committer_id)).collect();
         let expected = [
             ("New, asked", Some(new_claude), None),
@@ -634,7 +635,7 @@ mod tests {
         assert_eq!(ids, expected.map(|(summary, author, committer)| (summary.to_owned(), author, committer)));
 
         // So do the calendars: each commit once, for whoever made it or asked for it then.
-        let counted = |id: OldId| {
+        let counted = |id: Id| {
             let state = state.clone();
             async move {
                 let user = crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();

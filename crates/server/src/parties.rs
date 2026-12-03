@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    ChannelName, EditParty, OldId, PartyChannels, User,
+    ChannelName, EditParty, Id, PartyChannels, User,
     access::{self, Act},
 };
 
@@ -44,7 +44,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
 }
 
 /// The agent `id`, if `me` may change its name and picture: only a head may, and only an agent's.
-async fn agent_to_change(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn agent_to_change(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, Act::ManageAgent)?;
     let party = user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
     if !party.is_agent {
@@ -59,7 +59,7 @@ async fn agent_to_change(state: &AppState, me: &User, id: OldId) -> ApiResult<Us
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<EditParty>,
 ) -> ApiResult<Json<User>> {
     to_completion(async move {
@@ -106,7 +106,7 @@ pub async fn edit(
 pub async fn set_avatar(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     body: Body,
 ) -> ApiResult<Json<User>> {
     agent_to_change(&state, &me, id).await?;
@@ -117,7 +117,7 @@ pub async fn set_avatar(
 pub async fn remove_avatar(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<User>> {
     agent_to_change(&state, &me, id).await?;
     profile::drop_avatar(state, id).await
@@ -129,7 +129,7 @@ mod tests {
 
     use super::*;
 
-    use crate::ids::c;
+    use crate::ids::{c, u};
 
     /// A party as the server reads them for a request.
     async fn as_now(state: &AppState, user: &User) -> CurrentUser {
@@ -184,7 +184,7 @@ mod tests {
             let refused = set_avatar(s(), as_now(&state, ada).await, Path(who.id), picture()).await;
             assert!(matches!(refused, Err(ApiError::BadRequest(_))));
         }
-        assert!(matches!(edit(s(), as_now(&state, ada).await, Path(99), named("Iris")).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(edit(s(), as_now(&state, ada).await, Path(u(99)), named("Iris")).await, Err(ApiError::NotFound(_))));
 
         // The admin writes the agent's bio; a member may not.
         let bio = |text: &str| Json(EditParty { bio: Some(text.into()), ..EditParty::default() });
@@ -210,10 +210,11 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO channels (id, kind, name, topic, created_by, created_at)
-                 VALUES ('{c501}', 'channel', 'design', '', {a}, 0), ('{c502}', 'channel', 'build', '', {a}, 0),
-                        ('{c503}', 'direct', '', '', {b}, 0);
+                 VALUES ('{c501}', 'channel', 'design', '', '{a}', 0), ('{c502}', 'channel', 'build', '', '{a}', 0),
+                        ('{c503}', 'direct', '', '', '{b}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES ('{c501}', {a}, 0), ('{c501}', {b}, 0), ('{c502}', {b}, 0), ('{c502}', {c}, 0), ('{c503}', {b}, 0), ('{c503}', {c}, 0);",
+                 VALUES ('{c501}', '{a}', 0), ('{c501}', '{b}', 0), ('{c502}', '{b}', 0), ('{c502}', '{c}', 0),
+                        ('{c503}', '{b}', 0), ('{c503}', '{c}', 0);",
                 a = ada.id,
                 b = bo.id,
                 c = claude.id, c501 = c(501), c502 = c(502), c503 = c(503)))
@@ -223,7 +224,7 @@ mod tests {
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
 
         let Json(listed) = list(State(state.clone()), as_now(&state, ada).await).await.unwrap();
-        let names = |id: OldId| -> Vec<String> {
+        let names = |id: Id| -> Vec<String> {
             listed.iter().find(|p| p.party == id).unwrap().channels.iter().map(|c| c.name.clone()).collect()
         };
         // Every party, with their channels in name order; the direct conversation is not one.

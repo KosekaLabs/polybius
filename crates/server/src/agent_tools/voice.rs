@@ -1434,8 +1434,8 @@ mod tests {
             .await
             .execute(
                 "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-                 VALUES (?1, ?2, 2, 'voice.webm', 'audio/webm', 10, 'voice', 8000, 'for voice transcription.', 0)",
-                (crate::ids::new(), crate::ids::m(1)),
+                 VALUES (?1, ?2, ?3, 'voice.webm', 'audio/webm', 10, 'voice', 8000, 'for voice transcription.', 0)",
+                (crate::ids::new(), crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
@@ -2670,8 +2670,8 @@ mod tests {
             let id = crate::ids::new();
             conn.execute(
                 "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (?1, ?2, 2, 'empty.wav', 'audio/wav', 44, 'file', 0)",
-                (id, crate::ids::m(1)),
+                 VALUES (?1, ?2, ?3, 'empty.wav', 'audio/wav', 44, 'file', 0)",
+                (id, crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
@@ -2834,8 +2834,8 @@ mod tests {
             let id = crate::ids::new();
             conn.execute(
                 "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (?1, ?2, 2, 'talk.wav', 'audio/wav', 10, 'file', 0)",
-                (id, crate::ids::m(1)),
+                 VALUES (?1, ?2, ?3, 'talk.wav', 'audio/wav', 10, 'file', 0)",
+                (id, crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
@@ -2868,8 +2868,8 @@ mod tests {
             let id = crate::ids::new();
             conn.execute(
                 "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (?1, ?2, 2, 'talk.wav', 'audio/wav', 10, 'file', 0)",
-                (id, crate::ids::m(1)),
+                 VALUES (?1, ?2, ?3, 'talk.wav', 'audio/wav', 10, 'file', 0)",
+                (id, crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();

@@ -6,10 +6,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::ids::{c, f, m};
 
-const ADA: OldId = 1;
-const BO: OldId = 2;
-const CY: OldId = 3;
-const AGENT: OldId = 4;
+const ADA: Id = Id::constant("1whtsi9ed62m"); // u(1)
+const BO: Id = Id::constant("8bha1d9o3190"); // u(2)
+const CY: Id = Id::constant("i0yofyljcuf5"); // u(3)
+const AGENT: Id = Id::constant("5ombsnk6zjkk"); // u(4)
 /// The channels the tests number 10, 11 and 12 (see `c`).
 const TEAM: i64 = 10;
 const DESIGN: i64 = 11;
@@ -17,7 +17,7 @@ const ELSEWHERE: i64 = 12;
 
 /// The message the tests number `n` (posted at the moment `n`: the order of their numbers) of `author`'s in `channel`,
 /// with its voice messages' transcripts.
-fn message(n: i64, author: OldId, channel: Id, body: &str, transcripts: &[&str]) -> Message {
+fn message(n: i64, author: Id, channel: Id, body: &str, transcripts: &[&str]) -> Message {
     let attachments: Vec<Value> = transcripts
         .iter()
         .enumerate()
@@ -60,12 +60,12 @@ fn after(counts: &Counts, channel: Id, text: &str) -> String {
 }
 
 /// What is suggested to `user` after `text` in `channel`, with the drafts `here` and `elsewhere`.
-fn ask(words: &mut Words<'_>, user: OldId, channel: Id, text: &str, here: &[String], elsewhere: &[String]) -> String {
+fn ask(words: &mut Words<'_>, user: Id, channel: Id, text: &str, here: &[String], elsewhere: &[String]) -> String {
     Asked::new(text, here, elsewhere).map_or(String::new(), |asked| words.suggest(user, channel, &asked))
 }
 
 /// Holds `user`'s counts, as a request learning them would.
-fn hold(words: &mut Words<'_>, user: OldId, counts: Counts) {
+fn hold(words: &mut Words<'_>, user: Id, counts: Counts) {
     assert!(words.begin(user).is_some());
     words.hold(user, counts, &HashMap::new());
 }
@@ -373,7 +373,7 @@ fn a_renamed_party_is_mentioned_by_the_handle_it_has_now() {
     let mut learned = Learned::new(HELD_GRAMS);
     let mut w = learned.space(1);
     let handles = HashMap::from([(ADA, "Ada".to_owned()), (CY, "cy".to_owned())]);
-    let user = |id: OldId, username: &str| -> User {
+    let user = |id: Id, username: &str| -> User {
         serde_json::from_value(json!({ "id": id, "username": username, "display_name": username })).unwrap()
     };
     for who in [BO, AGENT] {
@@ -542,7 +542,7 @@ async fn turn(state: &AppState, me: &User, off: bool) -> ApiResult<Suggestions> 
 
 /// Writes into the database, unannounced, a message of `author`'s (a push's record if `push`), with a voice message
 /// whose transcript is `transcript` if given.
-async fn record(state: &AppState, channel: Id, author: OldId, body: &str, push: bool, transcript: Option<&str>) {
+async fn record(state: &AppState, channel: Id, author: Id, body: &str, push: bool, transcript: Option<&str>) {
     let conn = state.db.conn().await;
     let id = crate::ids::new();
     conn.execute(
@@ -564,7 +564,7 @@ async fn record(state: &AppState, channel: Id, author: OldId, body: &str, push: 
 }
 
 /// Bo's counts as held in `state`'s workspace: the messages learned, and the oldest that may be.
-fn held_of(state: &AppState, user: OldId) -> Option<(Vec<Id>, Timestamp)> {
+fn held_of(state: &AppState, user: Id) -> Option<(Vec<Id>, Timestamp)> {
     state.live.words(|w| w.here().held.get(&user).map(|h| (learned_in(&h.counts), h.counts.oldest)))
 }
 
@@ -602,7 +602,7 @@ async fn suggestions_come_from_ones_own_words_place_first() {
     // Bo's drafts elsewhere count.
     let body = "Shall we swim? Shall we swim? Shall we swim?".into();
     let draft = DraftUpdate { body, ..DraftUpdate::empty_in((general, None)) };
-    crate::drafts::take(&state, 1, bo.id, draft, Arc::<[OldId]>::from(vec![ada.id, bo.id, agent.id])).await;
+    crate::drafts::take(&state, 1, bo.id, draft, Arc::<[Id]>::from(vec![ada.id, bo.id, agent.id])).await;
     assert_eq!(ask_api(&state, bo, direct, "Shall we ").await.unwrap(), "go");
     assert_eq!(ask_api(&state, bo, team, "So we sw").await.unwrap(), "im");
     // (The draft in the place asked about is the box itself.)
@@ -701,7 +701,7 @@ async fn the_models_choice_goes_and_ones_own_stays() {
     for key in ["suggestions_on", "suggestions_provider", "suggestions_model"] {
         assert_eq!(setting(&db, key).await.unwrap(), None);
     }
-    assert!(off_for(&db, 2).await);
+    assert!(off_for(&db, crate::ids::u(2)).await);
     drop(db);
     let _ = std::fs::remove_dir_all(&data);
 }

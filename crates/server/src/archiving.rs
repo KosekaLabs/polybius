@@ -14,7 +14,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentArchiving, ArchiveFolder, Channel, OldId, User};
+use polybius_protocol::{AgentArchiving, ArchiveFolder, Channel, Id, User};
 use serde::Serialize;
 
 use crate::{
@@ -201,18 +201,18 @@ pub const TOLD: &str = "\n\nThe heads let you archive: `archive` takes a file or
     the work clearly calls for it; delete only what is not worth keeping, and never archive to get round a rule.";
 
 /// The setting that lets an agent archive (`1`; off until a head turns it on).
-fn agent_key(agent: OldId) -> String {
+fn agent_key(agent: Id) -> String {
     format!("agent_archiving_{agent}")
 }
 
 /// Whether the heads let the agent `agent` archive files and folders (its `archive` tool), for the channels whoever it
 /// works for may change.
-pub async fn agent_may(state: &AppState, agent: OldId) -> bool {
+pub async fn agent_may(state: &AppState, agent: Id) -> bool {
     setting(&state.db, &agent_key(agent)).await.ok().flatten().is_some_and(|on| on.trim() == "1")
 }
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     crate::agents::agent_by_id(state, id).await
 }
@@ -221,7 +221,7 @@ async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
 pub async fn view_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentArchiving>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(AgentArchiving { on: agent_may(&state, agent.id).await }))
@@ -231,7 +231,7 @@ pub async fn view_agent(
 pub async fn edit_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<AgentArchiving>,
 ) -> ApiResult<Json<AgentArchiving>> {
     let agent = agent_for(&state, &me, id).await?;

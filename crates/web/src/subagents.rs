@@ -2,14 +2,14 @@
 //! task is reviewed by a subagent before it is closed), with no upper limit, typed or stepped (`ui::stepper`), saved at
 //! once. The agent is told it at each turn, and Polybius refuses more.
 
-use polybius_protocol::{OldId, MIN_SUBAGENTS, SubagentLimit};
+use polybius_protocol::{Id, MIN_SUBAGENTS, SubagentLimit};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{api, i18n::tr, store::Store};
 
 /// The agent `agent`'s limit, a number that steps by one.
-pub fn limit_stepper(store: Store, agent: OldId) -> View {
+pub fn limit_stepper(store: Store, agent: Id) -> View {
     let max = create_signal(None::<u32>);
     // What the field shows: the limit, or what is being typed until it is saved.
     let typed = create_signal(String::new());

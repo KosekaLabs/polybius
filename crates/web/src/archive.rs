@@ -4,7 +4,7 @@
 //! brings it back in it, as its lead, and whom they choose to invite back of those who were in it (none by default),
 //! or deleted. The server checks all of it.
 
-use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, Id, OldId, Unarchive};
+use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, Id, Unarchive};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -177,10 +177,13 @@ fn bring_back(
 ) -> View {
     let id = entry.channel.id;
     let name = entry.channel.shown_name().to_owned();
-    let me = store.me_id();
-    let former: Vec<OldId> =
-        entry.former_members.iter().map(|f| f.user_id).filter(|user| *user != me && store.user(*user).is_some()).collect();
-    let chosen = create_signal(Vec::<OldId>::new());
+    let former: Vec<Id> = entry
+        .former_members
+        .iter()
+        .map(|f| f.user_id)
+        .filter(|user| !store.is_me(*user) && store.user(*user).is_some())
+        .collect();
+    let chosen = create_signal(Vec::<Id>::new());
     let busy = create_signal(false);
     let everyone = former.clone();
     let all = create_selector(move || !everyone.is_empty() && chosen.with(|c| everyone.iter().all(|u| c.contains(u))));

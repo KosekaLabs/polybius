@@ -10,7 +10,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{DEFAULT_SESSION_HOURS, OldId, MAX_SESSION_HOURS, SessionLimit, User};
+use polybius_protocol::{DEFAULT_SESSION_HOURS, Id, MAX_SESSION_HOURS, SessionLimit, User};
 
 use crate::{
     AppState,
@@ -18,7 +18,7 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-fn key(agent: OldId) -> String {
+fn key(agent: Id) -> String {
     format!("agent_session_limit_{agent}")
 }
 
@@ -39,13 +39,13 @@ fn read(kept: Option<&str>) -> Option<u32> {
 }
 
 /// How many hours each of `agent`'s sessions may run: none for no limit.
-pub async fn hours(state: &AppState, agent: OldId) -> Option<u32> {
+pub async fn hours(state: &AppState, agent: Id) -> Option<u32> {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
     read(kept.as_deref())
 }
 
 /// How long each of `agent`'s sessions may run: none for no limit.
-pub async fn limit(state: &AppState, agent: OldId) -> Option<Duration> {
+pub async fn limit(state: &AppState, agent: Id) -> Option<Duration> {
     hours(state, agent).await.map(of_hours)
 }
 
@@ -76,7 +76,7 @@ pub fn duration_words(duration: Duration) -> polybius_protocol::words::Words {
 }
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     // (Not one a head removed.)
     crate::agents::agent_by_id(state, id).await
@@ -86,7 +86,7 @@ async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
 ) -> ApiResult<Json<SessionLimit>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(SessionLimit { hours: hours(&state, agent.id).await }))
@@ -97,7 +97,7 @@ pub async fn view(
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<Id>,
     Json(form): Json<SessionLimit>,
 ) -> ApiResult<Json<SessionLimit>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -145,7 +145,7 @@ mod tests {
         assert!(
             admin.role == polybius_protocol::Role::Head && member.role == polybius_protocol::Role::Member && agent.is_agent
         );
-        let get = |who: &User, id: OldId| view(State(state.clone()), CurrentUser(who.clone()), Path(id));
+        let get = |who: &User, id: Id| view(State(state.clone()), CurrentUser(who.clone()), Path(id));
         assert_eq!(get(admin, agent.id).await.unwrap().0, SessionLimit { hours: Some(3) });
         assert!(matches!(get(member, agent.id).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(get(admin, member.id).await, Err(ApiError::NotFound(_))));

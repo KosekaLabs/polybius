@@ -14,7 +14,10 @@ async fn workspace(name: &str) -> (AppState, PathBuf, Vec<User>, Channel, String
         .db
         .conn()
         .await
-        .execute("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'site', 1, 0)", [c(1)])
+        .execute(
+            "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'site', ?2, 0)",
+            [c(1), users[0].id],
+        )
         .await
         .unwrap();
     crate::repos::establish(&state, c(1)).await.unwrap();
@@ -141,7 +144,8 @@ async fn aim(state: &AppState, ada: &User, at: &Path) {
 async fn the_copy_leaves_the_notes_out_and_rewrites_addresses() {
     let (state, data, users, channel, host) = workspace("filter").await;
     let ada = &users[0];
-    state.db.conn().await.execute("UPDATE users SET github_login = 'ada-gh', github_id = 7 WHERE id = 1", ()).await.unwrap();
+    let github = "UPDATE users SET github_login = 'ada-gh', github_id = 7 WHERE id = ?1";
+    state.db.conn().await.execute(github, [crate::ids::u(1)]).await.unwrap();
     let work = clone(&state, &data);
     let commits = project(&work, &host);
     push_in(&work, &["dev", "v1", "feature"]);
@@ -234,7 +238,7 @@ async fn what_a_later_internal_names_is_left_out_of_the_commits_before_it_too() 
 async fn the_first_publication_is_confirmed_by_an_admin_then_it_goes_on_by_itself() {
     let (state, data, users, channel, host) = workspace("publish").await;
     let ada = &users[0];
-    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [crate::ids::u(3)]).await.unwrap();
     let cy = &crate::auth::user_by_id(&state.db, users[2].id).await.unwrap().unwrap();
     let work = clone(&state, &data);
     project(&work, &host);
@@ -360,7 +364,8 @@ async fn the_scan_refuses_a_leak_and_the_heads_are_told() {
 async fn twins_of_signed_commits_are_signed_again_and_verify() {
     let (state, data, users, channel, host) = workspace("signed").await;
     let ada = &users[0];
-    state.db.conn().await.execute("UPDATE users SET github_login = 'ada-gh', github_id = 7 WHERE id = 1", ()).await.unwrap();
+    let github = "UPDATE users SET github_login = 'ada-gh', github_id = 7 WHERE id = ?1";
+    state.db.conn().await.execute(github, [crate::ids::u(1)]).await.unwrap();
     let ada = crate::auth::user_by_id(&state.db, ada.id).await.unwrap().unwrap();
     let key = crate::signing::ensure_key(&state, &ada).await.unwrap();
     let address = crate::signing::choices(&state, &ada).await.identity.address;
@@ -421,9 +426,9 @@ async fn what_a_party_made_under_the_handle_their_account_was_made_with_stays_th
         .await
         .execute_batch(&format!(
             "DELETE FROM handle_history;
-             UPDATE users SET created_at = {made} WHERE id IN ({}, {}, {});
-             UPDATE users SET username = 'bob' WHERE id = {};
-             INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('bo', {}, NULL, {});",
+             UPDATE users SET created_at = {made} WHERE id IN ('{}', '{}', '{}');
+             UPDATE users SET username = 'bob' WHERE id = '{}';
+             INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('bo', '{}', NULL, {});",
             ada.id,
             bo.id,
             claude.id,
@@ -517,7 +522,7 @@ async fn a_rule_kept_before_rules_named_their_party_names_whoever_has_the_userna
     };
     write(&state, &settings_key(c(1)), &kept).await.unwrap();
     assert_eq!(name_parties(&state).await.unwrap(), 1);
-    let named: Vec<Option<OldId>> = settings_of(&state, c(1)).await.rewrites.iter().map(|r| r.party).collect();
+    let named: Vec<Option<Id>> = settings_of(&state, c(1)).await.rewrites.iter().map(|r| r.party).collect();
     assert_eq!(named, [Some(ada.id), None, None]);
     // Named once: the next start has nothing more to do.
     assert_eq!(name_parties(&state).await.unwrap(), 0);
@@ -529,7 +534,7 @@ async fn a_rule_kept_before_rules_named_their_party_names_whoever_has_the_userna
 async fn only_heads_set_it_and_a_head_or_an_admin_turns_it_on() {
     let (state, data, users, _, _) = workspace("rights").await;
     let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [crate::ids::u(3)]).await.unwrap();
     let cy = &crate::auth::user_by_id(&state.db, cy.id).await.unwrap().unwrap();
     let github = EditMirror { remote: Some("git@github.com:Org/site.git".into()), ..EditMirror::default() };
     let on = EditMirror { on: Some(true), ..EditMirror::default() };
@@ -570,7 +575,8 @@ async fn only_heads_set_it_and_a_head_or_an_admin_turns_it_on() {
     change(&state, c(1), &head, &on).await.unwrap();
     assert!(settings_of(&state, c(1)).await.on);
     // An admin who is no head still turns it on or off and sees its key, and still sets nothing a head sets.
-    state.db.conn().await.execute("INSERT INTO grants (user_id, power, granted_at) VALUES (2, 'admin', 0)", ()).await.unwrap();
+    let grant = "INSERT INTO grants (user_id, power, granted_at) VALUES (?1, 'admin', 0)";
+    state.db.conn().await.execute(grant, [bo.id]).await.unwrap();
     let admin = standing(&state, bo).await;
     assert!(admin.powers.admin && !admin.head());
     let Json(seen) = view(State(state.clone()), Access { me: bo.clone(), standing: admin }, site()).await.unwrap();
@@ -684,7 +690,7 @@ async fn texts_are_replaced_in_files_and_messages_and_the_unpublished_twins_foll
 async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes() {
     let (state, data, users, channel, host) = workspace("exempt").await;
     let ada = &users[0];
-    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [crate::ids::u(3)]).await.unwrap();
     let work = clone(&state, &data);
     let who = ("Bo", "bo@example.com");
     let token = format!("GITHUB_TOKEN=ghp_{}0123456789", "abcdefghij".repeat(2));
@@ -927,7 +933,10 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
         .db
         .conn()
         .await
-        .execute("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'docs', 1, 0)", [c(2)])
+        .execute(
+            "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'docs', ?2, 0)",
+            [c(2), ada.id],
+        )
         .await
         .unwrap();
     crate::repos::establish(&state, c(2)).await.unwrap();
@@ -1079,7 +1088,7 @@ async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
 async fn the_base_is_the_heads_and_a_head_publishes_by_hand() {
     let (state, data, users, _, host) = workspace("base-rights").await;
     let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = 3", ()).await.unwrap();
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [crate::ids::u(3)]).await.unwrap();
     let cy = &crate::auth::user_by_id(&state.db, cy.id).await.unwrap().unwrap();
     let work = clone(&state, &data);
     project(&work, &host);
@@ -1131,7 +1140,8 @@ async fn the_base_is_the_heads_and_a_head_publishes_by_hand() {
     assert_eq!(seen.channels, [c(1)]);
 
     // An admin who is no head: a channel's publication still (on, off, by hand), never the workspace's base or key.
-    state.db.conn().await.execute("INSERT INTO grants (user_id, power, granted_at) VALUES (2, 'admin', 0)", ()).await.unwrap();
+    let grant = "INSERT INTO grants (user_id, power, granted_at) VALUES (?1, 'admin', 0)";
+    state.db.conn().await.execute(grant, [bo.id]).await.unwrap();
     let admin = standing(&state, bo).await;
     assert!(admin.powers.admin && !admin.head());
     assert!(matches!(base_view(State(state.clone()), as_who(bo).await).await, Err(ApiError::Forbidden(_))));
@@ -1166,9 +1176,9 @@ async fn a_given_repository_dry_run() {
         let id = parts.next().and_then(|i| i.parse::<i64>().ok());
         let conn = state.db.conn().await;
         conn.execute(
-            "INSERT INTO users (username, display_name, role, is_agent, created_at)
-             SELECT ?1, ?1, 'member', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?1)",
-            [username.clone()],
+            "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+             SELECT ?2, ?1, ?1, 'member', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?1)",
+            (username.clone(), crate::ids::new()),
         )
         .await
         .unwrap();

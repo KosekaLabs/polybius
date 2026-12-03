@@ -6,7 +6,7 @@
 //! Code, the usage limits of the Claude account it is signed in with: the 5-hour window and the week's, each with the
 //! share used and when it starts again.
 
-use polybius_protocol::{AgentLimits, AgentUsage, OldId, UsageDay, UsageLimit, UsagePlace};
+use polybius_protocol::{AgentLimits, AgentUsage, Id, UsageDay, UsageLimit, UsagePlace};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -22,7 +22,7 @@ const DAYS: i64 = 7;
 const DAY_MS: i64 = 86_400_000;
 
 /// The agent `agent`'s usage: loading, nothing yet, or its figures, days and places.
-pub fn section(store: Store, agent: OldId) -> View {
+pub fn section(store: Store, agent: Id) -> View {
     let usage = create_signal(None::<AgentUsage>);
     spawn_local(async move {
         match api::get::<AgentUsage>(&format!("/api/agents/{agent}/usage")).await {
@@ -43,7 +43,7 @@ pub fn section(store: Store, agent: OldId) -> View {
 
 /// The usage limits of the agent's Claude account, as Claude Code reports them: nothing for an agent that does not
 /// work through Claude Code (the server refuses), what Claude Code said instead when it reports none.
-fn limits_section(agent: OldId) -> View {
+fn limits_section(agent: Id) -> View {
     let limits = create_signal(None::<Result<AgentLimits, ()>>);
     spawn_local(async move {
         let got = api::get::<AgentLimits>(&format!("/api/agents/{agent}/limits")).await;

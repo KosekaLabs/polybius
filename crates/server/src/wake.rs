@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, OldId, User, WAKE_AWAY_MINUTES};
+use polybius_protocol::{Channel, Id, User, WAKE_AWAY_MINUTES};
 
 use crate::{AppState, db::Db, error::ApiError, jobs::Job, presence::Back, told::Delivered};
 
@@ -39,19 +39,21 @@ pub const TOLD: &str = "\n\nWhen someone comes back online after a while away, P
 /// The setting that keeps since when each person with no page open has had none.
 const OFFLINE: &str = "people_offline_since";
 
-/// Since when each person with no page open has had none, as stored (`presence` keeps it, and stores it as it changes).
-pub async fn offline_stored(db: &Db) -> Vec<(OldId, i64)> {
+/// Since when each person with no page open has had none, as stored (`presence` keeps it, and stores it as it changes;
+/// a version before people had identifiers kept them by their numbers, and may still as it restarts).
+pub async fn offline_stored(db: &Db) -> Vec<(Id, i64)> {
     let kept = crate::db::setting(db, OFFLINE).await.ok().flatten();
     kept.and_then(|json| {
-        serde_json::from_str(&json)
+        serde_json::from_str::<Vec<(polybius_protocol::Named, i64)>>(&json)
             .inspect_err(|e| tracing::warn!("Since when people have been offline cannot be read ({e}): it starts anew"))
             .ok()
     })
+    .map(|kept| kept.into_iter().map(|(who, since)| (who.id(polybius_protocol::Kind::User), since)).collect())
     .unwrap_or_default()
 }
 
 /// Stores since when each person with no page open has had none.
-pub async fn keep_offline(db: &Db, offline: &[(OldId, i64)]) {
+pub async fn keep_offline(db: &Db, offline: &[(Id, i64)]) {
     let Ok(json) = serde_json::to_string(offline) else { return };
     if let Err(e) = crate::db::set_setting(db, OFFLINE, Some(&json)).await {
         tracing::warn!("Could not store since when people have been offline: {e}");
@@ -178,22 +180,34 @@ mod tests {
     use polybius_protocol::Event;
 
     use super::*;
+    use crate::ids::u;
 
     const MINUTE: i64 = 60_000;
 
-    fn back(user: OldId, offline_since: i64, at: i64) -> Back {
+    fn back(user: Id, offline_since: i64, at: i64) -> Back {
         Back { user, at, offline_since }
+    }
+
+    #[tokio::test]
+    async fn since_when_people_were_offline_reads_as_kept_before_people_had_identifiers() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("offline-kept").await;
+        crate::db::set_setting(&state.db, OFFLINE, Some("[[1, 500], [2, 700]]")).await.unwrap();
+        assert_eq!(offline_stored(&state.db).await, [(u(1), 500), (u(2), 700)]);
+        keep_offline(&state.db, &[(u(3), 900)]).await;
+        assert_eq!(offline_stored(&state.db).await, [(u(3), 900)]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
     fn every_real_return_is_told() {
         let now = 1_000 * MINUTE;
         // Offline for two hours: told, however often.
-        assert!(worth_telling(&back(2, now - 120 * MINUTE, now)));
+        assert!(worth_telling(&back(u(2), now - 120 * MINUTE, now)));
         // Offline for five minutes exactly: told; a reload, a moment without a network, a restart: not.
-        assert!(worth_telling(&back(2, now - AWAY, now)));
-        assert!(!worth_telling(&back(2, now - AWAY + 1, now)));
-        assert!(!worth_telling(&back(2, now - 3_000, now)));
+        assert!(worth_telling(&back(u(2), now - AWAY, now)));
+        assert!(!worth_telling(&back(u(2), now - AWAY + 1, now)));
+        assert!(!worth_telling(&back(u(2), now - 3_000, now)));
         assert_eq!(AWAY, 5 * MINUTE);
         assert!(TOLD.contains("comes back online") && TOLD.contains("answer only the word quiet"));
     }

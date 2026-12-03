@@ -50,7 +50,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use polybius_protocol::OldId;
+use polybius_protocol::Id;
 use serde_json::{Value, json};
 
 use crate::{db::Db, providers::Api};
@@ -70,8 +70,8 @@ const PASSED_BACK: [&str; 6] =
 
 /// What a token stands for: whose session, which provider (its address, its API, its key), and which models.
 struct Grant {
-    agent: OldId,
-    provider: OldId,
+    agent: Id,
+    provider: Id,
     api: Api,
     url: String,
     key: Option<String>,
@@ -116,8 +116,8 @@ impl Drop for Pass {
 /// `key`) and its `models` alone; what it uses is counted in `accounts`.
 pub fn issue(
     accounts: &Db,
-    agent: OldId,
-    provider: OldId,
+    agent: Id,
+    provider: Id,
     api: Api,
     url: &str,
     key: Option<String>,
@@ -641,7 +641,8 @@ pub(crate) mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("gateway-redirect").await;
         let (url, reached) = crate::providers::tests::redirecting().await;
         let key = Some("sk-ant-secret-0000a1b2".to_owned());
-        let pass = issue(&state.accounts, users[3].id, 3, Api::Anthropic, &url, key, vec!["claude-x".into()]).unwrap();
+        let models = vec!["claude-x".into()];
+        let pass = issue(&state.accounts, users[3].id, crate::ids::provider(3), Api::Anthropic, &url, key, models).unwrap();
         let request = Request::builder()
             .method(Method::POST)
             .uri("/v1/messages")
@@ -709,7 +710,7 @@ pub(crate) mod tests {
         let (url, seen) = fake_provider().await;
         let at = started();
         let provider = crate::providers::Stored {
-            id: 3,
+            id: crate::ids::provider(3),
             kind: "openai-compatible".into(),
             url,
             sealed: None,
@@ -748,7 +749,7 @@ pub(crate) mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(used, vec![(users[3].id, 3, 1, 42, 7)]);
+        assert_eq!(used, vec![(users[3].id, crate::ids::provider(3), 1, 42, 7)]);
         // Another model is refused, and nothing reaches the provider; so is a request naming none, or another endpoint.
         let other = ask("gpt-huge", &token).await.unwrap();
         assert_eq!(other.status(), 403);
@@ -828,7 +829,7 @@ pub(crate) mod tests {
     }
 
     /// The counts of what the agent used, once they are written (they are written after the answer has gone).
-    async fn counted(accounts: &Db, rows: usize) -> Vec<(OldId, OldId, i64, i64, i64)> {
+    async fn counted(accounts: &Db, rows: usize) -> Vec<(Id, Id, i64, i64, i64)> {
         let mut used = Vec::new();
         for _ in 0..50 {
             used = crate::providers::tests::used(accounts).await;
@@ -848,9 +849,12 @@ pub(crate) mod tests {
         let agent = users[3].id;
         let key = |key: &str| Some(key.to_owned());
         let neon = vec!["gemini-4-neon".into()];
-        let gemini = issue(&state.accounts, agent, 4, Api::Gemini, &url, key("goog-real-0000a1b2"), neon).unwrap();
+        let models = vec!["gpt-5.5".into()];
+        let (gemini_provider, responses_provider) = (crate::ids::provider(4), crate::ids::provider(5));
+        let gemini =
+            issue(&state.accounts, agent, gemini_provider, Api::Gemini, &url, key("goog-real-0000a1b2"), neon).unwrap();
         let responses =
-            issue(&state.accounts, agent, 5, Api::Responses, &url, key("sk-real-0000a1b2"), vec!["gpt-5.5".into()]).unwrap();
+            issue(&state.accounts, agent, responses_provider, Api::Responses, &url, key("sk-real-0000a1b2"), models).unwrap();
         let client = reqwest::Client::new();
         let body = json!({ "contents": [{ "role": "user", "parts": [{ "text": "Hi" }] }] });
         let ask_gemini = |path: &str| {
@@ -903,7 +907,7 @@ pub(crate) mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
         // Each counted from its own API's usage.
         let used = counted(&state.accounts, 2).await;
-        assert_eq!(used, vec![(agent, 4, 1, 1200, 30), (agent, 5, 1, 900, 40)]);
+        assert_eq!(used, vec![(agent, crate::ids::provider(4), 1, 1200, 30), (agent, crate::ids::provider(5), 1, 900, 40)]);
         drop((gemini, responses));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

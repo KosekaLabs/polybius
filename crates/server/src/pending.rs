@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use polybius_protocol::{Id, OldId};
+use polybius_protocol::{Id};
 
 use crate::{
     AppState,
@@ -28,9 +28,9 @@ const KEPT_FOR: i64 = 24 * 60 * 60 * 1000;
 pub struct Pending {
     pub message: Id,
     pub place: Place,
-    pub asker: OldId,
+    pub asker: Id,
     /// The agent's account.
-    pub agent: OldId,
+    pub agent: Id,
     pub at: i64,
 }
 
@@ -45,7 +45,7 @@ fn accepted_at() -> i64 {
 }
 
 /// Keeps a request accepted: the agent `agent` works on (or answers) `message` in `place`, for `asker`.
-pub async fn accept(db: &Db, message: Id, place: Place, asker: OldId, agent: OldId) {
+pub async fn accept(db: &Db, message: Id, place: Place, asker: Id, agent: Id) {
     let at = accepted_at();
     let conn = db.conn().await;
     let kept = conn
@@ -62,7 +62,7 @@ pub async fn accept(db: &Db, message: Id, place: Place, asker: OldId, agent: Old
 
 /// Forgets the agent `agent`'s requests: their answers are posted (or they are dropped). Each is kept a day more as
 /// answered, with its place and asker, through restarts (see `answered_lately`).
-pub async fn answered(db: &Db, agent: OldId, messages: &[Id]) {
+pub async fn answered(db: &Db, agent: Id, messages: &[Id]) {
     let now = crate::db::now();
     let conn = db.conn().await;
     for message in messages {
@@ -103,7 +103,7 @@ pub async fn forget_channel(db: &Db, channel_id: Id) {
 /// Forgets what was asked of the agent `agent` in a channel's places (it was taken out of the channel), open or
 /// answered lately (no call of its may name one any more, see `answered_lately`); what was asked of the others there
 /// stays.
-pub async fn forget_channel_of(db: &Db, agent: OldId, channel_id: Id) {
+pub async fn forget_channel_of(db: &Db, agent: Id, channel_id: Id) {
     let conn = db.conn().await;
     for table in ["agent_pending", "agent_answered"] {
         let sql = format!("DELETE FROM {table} WHERE channel_id = ?1 AND agent_id = ?2");
@@ -127,7 +127,7 @@ pub async fn all(db: &Db) -> Vec<Pending> {
 }
 
 /// The requests kept for the agent `agent`, whatever place, oldest first: those its one session has open.
-pub async fn of_agent(db: &Db, agent: OldId) -> Vec<Pending> {
+pub async fn of_agent(db: &Db, agent: Id) -> Vec<Pending> {
     let conn = db.conn().await;
     let rows = conn
         .query(
@@ -142,7 +142,7 @@ pub async fn of_agent(db: &Db, agent: OldId) -> Vec<Pending> {
 /// The requests the agent `agent` was asked and answered in the last day (kept in the database, so a restart forgets
 /// none), each with its place and asker, and when it was answered: a call may still be `for` one (see
 /// `agent_tools::for_request`).
-pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
+pub async fn answered_lately(db: &Db, agent: Id) -> Vec<(Pending, i64)> {
     let conn = db.conn().await;
     let rows = conn
         .query(
@@ -160,8 +160,8 @@ pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
             let pending = Pending {
                 message: row.id(0)?,
                 place: (row.id(1)?, row.id_if_any(2)?),
-                asker: row.get(3)?,
-                agent: row.get(5)?,
+                asker: row.id(3)?,
+                agent: row.id(5)?,
                 at: row.get(4)?,
             };
             Ok((pending, row.get(6)?))
@@ -178,7 +178,7 @@ pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
 /// the last day: the window in which what follows it up (a job or a watch set for it ending) still does, as its
 /// follow-up (see `agent_jobs::tell`). Past it (or forgotten: its channel left, archived), no longer: a job set again on
 /// each follow-up never keeps it going for ever. Not when it cannot be read.
-pub async fn followed_up(db: &Db, agent: OldId, message: Id) -> bool {
+pub async fn followed_up(db: &Db, agent: Id, message: Id) -> bool {
     let conn = db.conn().await;
     let rows = conn
         .query(
@@ -207,7 +207,7 @@ pub async fn followed_up(db: &Db, agent: OldId, message: Id) -> bool {
 /// Makes the agent `agent`'s request of message `message`, answered, as if answered `by` milliseconds earlier (a test's
 /// request answered hours ago).
 #[cfg(test)]
-pub async fn backdate(db: &Db, agent: OldId, message: Id, by: i64) {
+pub async fn backdate(db: &Db, agent: Id, message: Id, by: i64) {
     let conn = db.conn().await;
     conn.execute(
         "UPDATE agent_answered SET answered_at = answered_at - ?3 WHERE message_id = ?1 AND agent_id = ?2",
@@ -235,8 +235,8 @@ async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
             Ok(Pending {
                 message: row.id(0)?,
                 place: (row.id(1)?, row.id_if_any(2)?),
-                asker: row.get(3)?,
-                agent: row.get(5)?,
+                asker: row.id(3)?,
+                agent: row.id(5)?,
                 at: row.get(4)?,
             })
         };
@@ -325,7 +325,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
 
 
     #[test]
@@ -347,11 +347,14 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{ada}', 'ada', 'Ada', 'head', 0, 0), ('{bo}', 'bo', 'Bo', 'member', 0, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{}', 'channel', 'general', 1, 0);",
-                c(1)
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{general}', 'channel', 'general', '{ada}', 0);",
+                ada = u(1),
+                bo = u(2),
+                general = c(1)
             ))
             .await
             .unwrap();
@@ -359,19 +362,19 @@ mod tests {
         // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
         // millisecond).
         let (thread, direct) = ((c(1), Some(m(10))), (c(2), None));
-        accept(&state.db, m(11), thread, 1, 9).await;
-        accept(&state.db, m(20), direct, 2, 9).await;
-        accept(&state.db, m(12), thread, 2, 9).await;
-        accept(&state.db, m(13), thread, 1, 9).await;
+        accept(&state.db, m(11), thread, u(1), u(9)).await;
+        accept(&state.db, m(20), direct, u(2), u(9)).await;
+        accept(&state.db, m(12), thread, u(2), u(9)).await;
+        accept(&state.db, m(13), thread, u(1), u(9)).await;
         // One kept since long ago.
-        accept(&state.db, m(5), thread, 1, 9).await;
+        accept(&state.db, m(5), thread, u(1), u(9)).await;
         state.db.conn().await.execute("UPDATE agent_pending SET created_at = 0 WHERE message_id = ?1", [m(5)]).await.unwrap();
         let order: Vec<Id> = all(&state.db).await.iter().map(|p| p.message).collect();
         assert_eq!(order[0], m(5));
         assert_eq!(all(&state.db).await.iter().find(|p| p.message == m(20)).unwrap().place, direct);
 
         // One is answered: it is forgotten.
-        answered(&state.db, 9, &[m(12)]).await;
+        answered(&state.db, u(9), &[m(12)]).await;
         let carried = std::sync::Arc::new(Mutex::new(Vec::new()));
         let record = {
             let carried = carried.clone();
@@ -399,13 +402,13 @@ mod tests {
         assert_eq!(*carried.lock().unwrap(), [m(13)]);
 
         // A message asking two agents is kept for each, and each answer forgets only its own.
-        accept(&state.db, m(30), thread, 1, 9).await;
-        accept(&state.db, m(30), thread, 1, 8).await;
-        let asked: Vec<OldId> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
-        assert_eq!(asked, [9, 8], "in the order they were accepted");
-        answered(&state.db, 9, &[m(30)]).await;
-        let asked: Vec<OldId> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
-        assert_eq!(asked, [8]);
+        accept(&state.db, m(30), thread, u(1), u(9)).await;
+        accept(&state.db, m(30), thread, u(1), u(8)).await;
+        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
+        assert_eq!(asked, [u(9), u(8)], "in the order they were accepted");
+        answered(&state.db, u(9), &[m(30)]).await;
+        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
+        assert_eq!(asked, [u(8)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

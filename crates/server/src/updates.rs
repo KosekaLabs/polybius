@@ -53,7 +53,7 @@ use axum::{
     extract::{Path as UrlPath, State},
 };
 use polybius_protocol::{
-    EditUpdates, Event, OldId, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates,
+    EditUpdates, Event, Id, Powers, RunningVersion, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates,
     User,
     access::{self, Act, Standing},
 };
@@ -563,7 +563,7 @@ pub async fn tell_under_way(state: &AppState) {
     for workspace in state.install().all() {
         match crate::auth::all_users(&workspace.db).await {
             Ok(users) => {
-                let told: Vec<OldId> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
+                let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
                 workspace.live.send(Some(told), Event::UpdateUnderWay);
             }
             Err(e) => tracing::warn!("Could not tell who may update that an update started: {e}"),
@@ -593,7 +593,7 @@ async fn check_of(state: &AppState, running: Option<&str>, followed: Option<&str
         for workspace in state.install().all() {
             match crate::auth::all_users(&workspace.db).await {
                 Ok(users) => {
-                    let told: Vec<OldId> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
+                    let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
                     workspace.live.send(Some(told), Event::UpdateAvailable { available: now_something });
                 }
                 Err(e) => tracing::warn!("Could not tell who may update about the check: {e}"),
@@ -1316,7 +1316,7 @@ pub async fn described(state: &AppState) -> ApiResult<String> {
         });
     }
     let users = crate::auth::all_users(&state.db).await?;
-    let admins: Vec<OldId> = crate::access::admins(&state.db).await?.iter().map(|a| a.id).collect();
+    let admins: Vec<Id> = crate::access::admins(&state.db).await?.iter().map(|a| a.id).collect();
     let granted: Vec<String> =
         users.iter().filter(|u| u.may_update && !admins.contains(&u.id)).map(|u| format!("@{}", u.username)).collect();
     lines.push(if granted.is_empty() {
@@ -1347,7 +1347,7 @@ async fn updaters_only(state: &AppState, me: &User) -> ApiResult<()> {
 
 /// Lets a party (a member or an agent) update Polybius, or no longer, as the admin `by` decides (none: the server's
 /// command line); an admin always may. Answers the party as it is now, and tells everyone.
-pub async fn grant(state: &AppState, user_id: OldId, on: bool, by: Option<OldId>) -> ApiResult<User> {
+pub async fn grant(state: &AppState, user_id: Id, on: bool, by: Option<Id>) -> ApiResult<User> {
     let user = crate::auth::user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
@@ -1369,7 +1369,7 @@ pub async fn grant(state: &AppState, user_id: OldId, on: bool, by: Option<OldId>
 pub async fn set_grant(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    UrlPath(id): UrlPath<OldId>,
+    UrlPath(id): UrlPath<Id>,
     Json(form): Json<UpdateGrant>,
 ) -> ApiResult<Json<User>> {
     crate::access::require_of(&state.db, &me, Act::GrantUpdate).await?;
@@ -1429,6 +1429,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
     use crate::deploy::tests::{as_now, one_update_at_a_time, people};
 
     #[test]
@@ -2094,7 +2095,7 @@ mod tests {
         grant(&state, claude.id, true, None).await.unwrap();
         assert!(as_now(&state, claude).await.0.may_update);
         assert!(matches!(grant(&state, ada.id, false, None).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(grant(&state, 99, true, None).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(grant(&state, u(99), true, None).await, Err(ApiError::NotFound(_))));
         // Taken back.
         let Json(taken) =
             set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(false)).await.unwrap();

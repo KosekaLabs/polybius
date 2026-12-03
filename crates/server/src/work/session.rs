@@ -29,7 +29,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, Event, Id, LineAnchor, Message, MessageAt, OldId, User,
+    Channel, Event, Id, LineAnchor, Message, MessageAt, User,
     words::{Words, words},
 };
 use tokio::sync::{mpsc, watch};
@@ -57,7 +57,7 @@ type Slot = tokio::sync::SemaphorePermit<'static>;
 /// What the server keeps of a live session, beside its process.
 struct Handle {
     /// The agent it is the session of (whose limit it has).
-    agent: OldId,
+    agent: Id,
     /// The place its process began in: its own copies and its folder of sockets are named after it, until it closes.
     place: Place,
     /// The workspace it works in (where what it is told of Polybius's own is kept, see `told`).
@@ -111,15 +111,15 @@ impl Handle {
     /// Those its commits may be for (`Copy::askers`): the people whose requests were open in it during the turns since
     /// all its copies held last came in (see `Shared::asked`), whoever has one open now included. Someone whose request
     /// was answered before that is not among them, even if the agent follows it up later.
-    fn askers(&self) -> Vec<OldId> {
+    fn askers(&self) -> Vec<Id> {
         self.asked().into_iter().map(|(id, _)| id).collect()
     }
 
     /// `askers`, each with when their request was last open in it (whoever has one open now: now).
-    fn asked(&self) -> Vec<(OldId, i64)> {
+    fn asked(&self) -> Vec<(Id, i64)> {
         let shared = self.shared();
         let now = crate::db::now();
-        let mut all: Vec<(OldId, i64)> = shared.asked.iter().copied().filter(|(_, at)| now - at < ASKED_FOR).collect();
+        let mut all: Vec<(Id, i64)> = shared.asked.iter().copied().filter(|(_, at)| now - at < ASKED_FOR).collect();
         for id in shared.asks.iter().filter_map(Ask::for_whom) {
             stamp(&mut all, id, now);
         }
@@ -181,7 +181,7 @@ struct Shared {
     /// Whose requests (and follow-ups of their work, and wake-ups: their heads) were open in it since all its copies
     /// held last came in (see `brought_in`), each once, in the order they asked, with when theirs was last written in
     /// (milliseconds): those its commits may be for (see `Handle::askers`), for a day at most (`ASKED_FOR`).
-    asked: Vec<(OldId, i64)>,
+    asked: Vec<(Id, i64)>,
     /// How many of those messages were taken into a turn: the turn's answer goes where they asked.
     taken: usize,
     /// The places whose requests someone stopped while the session worked on others (see `Task::stop_in`): what it
@@ -198,7 +198,7 @@ struct Shared {
 const ASKED_FOR: i64 = 24 * 60 * 60 * 1000;
 
 /// Says that `id`'s request was open in it at `at` (see `Shared::asked`): stamped anew, or added after the others.
-fn stamp(asked: &mut Vec<(OldId, i64)>, id: OldId, at: i64) {
+fn stamp(asked: &mut Vec<(Id, i64)>, id: Id, at: i64) {
     match asked.iter_mut().find(|(whom, _)| *whom == id) {
         Some(entry) => entry.1 = at,
         None => asked.push((id, at)),
@@ -220,7 +220,7 @@ fn add_once<T: PartialEq>(list: &mut Vec<T>, id: T) {
 
 impl Shared {
     /// Whose requests `asks` are (see `asked`), each once.
-    fn asked_in<'a>(asks: impl IntoIterator<Item = &'a Ask>) -> Vec<OldId> {
+    fn asked_in<'a>(asks: impl IntoIterator<Item = &'a Ask>) -> Vec<Id> {
         let mut asked = Vec::new();
         for id in asks.into_iter().filter_map(Ask::for_whom) {
             add_once(&mut asked, id);
@@ -289,7 +289,7 @@ impl Shared {
 enum Ask {
     /// A person's request: its message, where its answer goes (its place, and the line of a pull request's changes it
     /// commented on, if any), and whose it is.
-    Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: OldId },
+    Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: Id },
     /// Polybius's own note, for a place (a restart waits for the session, its limit comes, someone downloaded a file it
     /// sent): what the turn that takes it says goes there.
     Note { place: Place },
@@ -299,10 +299,10 @@ enum Ask {
     /// it works for them, so what it commits may be for them (see `Shared::asked`); while it is open, what follows a
     /// request up (`log`, `task`, the memory, `job`, `watch`) acts for them there, and nothing else does (see
     /// `agent_tools::for_request`).
-    FollowUp { place: Place, asker: OldId, request: Option<Id> },
+    FollowUp { place: Place, asker: Id, request: Option<Id> },
     /// A scheduled wake-up, for the head who set it (`head`), in its place: a note of Polybius's as well, whose turn
     /// acts with that head's rights while it is open (see `waking_for`).
-    WakeUp { place: Place, head: OldId },
+    WakeUp { place: Place, head: Id },
     /// Polybius's last call before a restart.
     LastCall,
 }
@@ -313,7 +313,7 @@ pub(crate) const WAKE_UP: &str = "wake-up";
 /// What Polybius's words of the kind `kind`, for `asker` in `at`'s place, are in `at`'s agent's session: a scheduled
 /// wake-up for the head who set it, or else (a job's end, a memory due, work carried on…) a follow-up of `asker`'s work
 /// (of their request of the message `request`, if any), or a plain note when that work is the agent's own.
-fn told_ask(kind: &str, at: Seat, asker: OldId, request: Option<Id>) -> Ask {
+fn told_ask(kind: &str, at: Seat, asker: Id, request: Option<Id>) -> Ask {
     let place = at.place;
     match kind {
         WAKE_UP => Ask::WakeUp { place, head: asker },
@@ -332,7 +332,7 @@ impl Ask {
         }
     }
 
-    fn asker(&self) -> Option<OldId> {
+    fn asker(&self) -> Option<Id> {
         match self {
             Ask::Request { asker, .. } => Some(*asker),
             _ => None,
@@ -341,7 +341,7 @@ impl Ask {
 
     /// Whom what it asks is for: a request's asker, the person whose work a follow-up carries on, or the head who set a
     /// wake-up.
-    fn for_whom(&self) -> Option<OldId> {
+    fn for_whom(&self) -> Option<Id> {
         match self {
             Ask::Request { asker, .. } | Ask::FollowUp { asker, .. } | Ask::WakeUp { head: asker, .. } => Some(*asker),
             Ask::Note { .. } | Ask::LastCall => None,
@@ -357,7 +357,7 @@ struct Answered {
     /// It took the last call before a restart: it says where the work stands, and the requests run again after it.
     last_call: bool,
     /// Whose requests it answers, each once.
-    askers: Vec<OldId>,
+    askers: Vec<Id>,
 }
 
 /// What a turn's answer answers in one place.
@@ -432,7 +432,7 @@ pub(crate) use queued::Queued;
 /// Writing into an agent's session only as what is written is queued: a `Queued` is made here alone, by `send_asked` as
 /// it queues what it writes (and for the self-test's stand-ins, which no task follows, and the tests).
 mod queued {
-    use super::{ASKED_FOR, Ask, Handle, OldId, Refused, handles, stamp};
+    use super::{ASKED_FOR, Ask, Handle, Id, Refused, handles, stamp};
 
     /// Leave to write into an agent's session (`resident::send`, `tell`, `slip`, `warm`, `compact`): made only as what is
     /// written is queued among what the session is to answer, in the same step (see `Handle::send_asked`), so nothing
@@ -443,7 +443,7 @@ mod queued {
         /// For a session no task follows, so that nothing is queued for it: one of the self-test's stand-ins (see
         /// `selftest`), or in the tests one spawned bare (`Queued::bare`). None for any other agent's, nor while a task
         /// follows it.
-        pub(crate) fn stand_in(agent: OldId) -> Option<Self> {
+        pub(crate) fn stand_in(agent: Id) -> Option<Self> {
             (unfollowed(agent) && !handles().contains_key(&agent)).then_some(Self(()))
         }
 
@@ -456,7 +456,7 @@ mod queued {
         /// Marks `agent`'s session as one a test spawned with no task to follow it, like the self-test's stand-ins (see
         /// `stand_in`), until the guard returned is dropped: what Polybius tells it goes in, queued nowhere.
         #[cfg(test)]
-        pub(crate) fn bare(agent: OldId) -> Bare {
+        pub(crate) fn bare(agent: Id) -> Bare {
             bare_ones().insert(agent);
             Bare(agent)
         }
@@ -464,27 +464,27 @@ mod queued {
 
     /// Whether no task is to follow `agent`'s session: one of the self-test's stand-ins.
     #[cfg(not(test))]
-    fn unfollowed(agent: OldId) -> bool {
+    fn unfollowed(agent: Id) -> bool {
         crate::selftest::stands_in(agent)
     }
 
     /// Whether no task is to follow `agent`'s session: one of the self-test's stand-ins, or one a test spawned bare.
     #[cfg(test)]
-    fn unfollowed(agent: OldId) -> bool {
+    fn unfollowed(agent: Id) -> bool {
         crate::selftest::stands_in(agent) || bare_ones().contains(&agent)
     }
 
     /// The agents whose sessions the tests spawned bare (see `Queued::bare`).
     #[cfg(test)]
-    fn bare_ones() -> std::sync::MutexGuard<'static, std::collections::HashSet<OldId>> {
-        static BARE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<OldId>>> =
+    fn bare_ones() -> std::sync::MutexGuard<'static, std::collections::HashSet<Id>> {
+        static BARE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Id>>> =
             std::sync::LazyLock::new(Default::default);
         BARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A session a test spawned bare, until dropped (see `Queued::bare`).
     #[cfg(test)]
-    pub(crate) struct Bare(OldId);
+    pub(crate) struct Bare(Id);
 
     #[cfg(test)]
     impl Drop for Bare {
@@ -539,19 +539,19 @@ mod queued {
     }
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<OldId, Arc<Handle>>>> = LazyLock::new(Default::default);
+static HANDLES: LazyLock<Mutex<HashMap<Id, Arc<Handle>>>> = LazyLock::new(Default::default);
 /// One message at a time goes into an agent's session, whichever place it comes from, so what it has read is kept in
 /// order; and no process of its session starts while other work of its is under way (other agents' work is their own).
-static PLACES: LazyLock<Mutex<HashMap<OldId, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+static PLACES: LazyLock<Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
 /// What Polybius told every session that its idle ones hear with their next input (see `tell_all`), by agent.
-static WAITING: LazyLock<Mutex<HashMap<OldId, Vec<String>>>> = LazyLock::new(Default::default);
+static WAITING: LazyLock<Mutex<HashMap<Id, Vec<String>>>> = LazyLock::new(Default::default);
 
-fn handles() -> MutexGuard<'static, HashMap<OldId, Arc<Handle>>> {
+fn handles() -> MutexGuard<'static, HashMap<Id, Arc<Handle>>> {
     HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn waiting() -> MutexGuard<'static, HashMap<OldId, Vec<String>>> {
+fn waiting() -> MutexGuard<'static, HashMap<Id, Vec<String>>> {
     WAITING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -597,18 +597,18 @@ pub(super) async fn tell_all(text: &str) -> usize {
 
 /// `tell_all`, for the sessions of the workspace `workspace`'s agents alone (see `workspace_of`; none in the tests, as
 /// `tell_all`): what changed in one workspace (its instructions) is not for the others'.
-pub(super) async fn tell_workspace(workspace: OldId, text: &str) -> usize {
+pub(super) async fn tell_workspace(workspace: Id, text: &str) -> usize {
     tell_among(|at| workspace_of(at) == Some(workspace) && !cfg!(test), text).await
 }
 
 /// `tell_all`, for the agent `agent`'s session alone (none in the tests, as `tell_all`).
-pub(super) async fn tell_one(agent: OldId, text: &str) -> usize {
+pub(super) async fn tell_one(agent: Id, text: &str) -> usize {
     tell_among(|at| at.agent == agent && !cfg!(test), text).await
 }
 
 /// The workspace a session works in: its handle's (an agent belongs to one workspace). None for a session without
 /// one (its task already gone).
-fn workspace_of(at: Seat) -> Option<OldId> {
+fn workspace_of(at: Seat) -> Option<Id> {
     handle(at).map(|handle| handle.state.workspace.id)
 }
 
@@ -642,7 +642,7 @@ async fn tell_among(among: impl Fn(Seat) -> bool, text: &str) -> usize {
 /// set: that turn acts with their rights (see `agent_tools::for_request`). None when no wake-up is open: a turn begun
 /// for a job's end, say, or after the wake-up's turn ended, has no one's rights but those of a request still open; nor
 /// does one set where its work was stopped, or in a channel it was taken out of.
-pub(crate) fn waking_for(agent: OldId) -> Option<(OldId, Place)> {
+pub(crate) fn waking_for(agent: Id) -> Option<(Id, Place)> {
     let handle = handles().get(&agent).cloned()?;
     let shared = handle.shared();
     // (Never where someone stopped its work, nor in a channel the agent was taken out of: see `Shared::out`.)
@@ -658,7 +658,7 @@ pub(crate) struct OpenAsk {
     /// The request's message (for a follow-up, the request it follows up, if known).
     pub message: Option<Id>,
     pub place: Place,
-    pub asker: OldId,
+    pub asker: Id,
     /// A follow-up of the asker's work (a job's end, say), not a request of theirs.
     pub follow_up: bool,
 }
@@ -666,7 +666,7 @@ pub(crate) struct OpenAsk {
 /// What the agent's session was given and has not answered yet, oldest first, that its tools may act for (see
 /// `agent_tools::for_request`): the requests, and the follow-ups of someone's work, outside the places where someone
 /// stopped them and the channels the agent was taken out of. None while no session of its is live: a request accepted but not given to it yet lends nothing.
-pub(crate) fn open_for(agent: OldId) -> Vec<OpenAsk> {
+pub(crate) fn open_for(agent: Id) -> Vec<OpenAsk> {
     let Some(handle) = handles().get(&agent).cloned() else { return Vec::new() };
     let shared = handle.shared();
     let open = |place: &Place| !shared.out(place);
@@ -718,7 +718,7 @@ pub(super) fn place_lock(at: Seat) -> Arc<tokio::sync::Mutex<()>> {
 /// its task has finished with them (its lanes kept, the copies removed): the agent's next process (a message that came
 /// as it closed) waits for it, rather than make its copies ready while the one before is still keeping and removing
 /// its own (their new branches were lost so: the lanes kept from a copy half removed).
-static OWN_COPIES: LazyLock<Mutex<HashMap<OldId, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+static OWN_COPIES: LazyLock<Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
 /// Holds the agent's (`at`'s) own copies for its session, once its process before has finished with them (see
 /// `OWN_COPIES`).
@@ -1373,7 +1373,7 @@ async fn start_with(
 async fn seed(state: &AppState, me: &User) -> String {
     let open = crate::pending::of_agent(&state.db, me.id).await;
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let named = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+    let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
     let listed: Vec<String> = open
         .iter()
         .map(|p| {
@@ -1433,7 +1433,7 @@ pub(super) async fn let_go(channel_id: Id, bring: bool) {
 
 /// Has the agent `agent`'s session let go of its copy of a channel it was taken out of, as `let_go` does, what it holds
 /// there coming in first (onto a branch of its own, see `landing_in`: it is no longer a member). Waits until it has.
-pub(super) async fn let_go_of(agent: OldId, channel_id: Id) {
+pub(super) async fn let_go_of(agent: Id, channel_id: Id) {
     let session: Vec<Arc<Handle>> = handles().get(&agent).cloned().into_iter().collect();
     let_go_in(session, channel_id, true).await;
 }
@@ -1458,7 +1458,7 @@ pub(super) enum Withdrawn {
 /// Has the agent `agent`'s session take what its containers show of `channel`, which it was taken out of, away from
 /// them at once, in order with what brings it back (see `Task::withdraw`). Answers whether its task did, within
 /// `WITHDRAW_WITHIN` (see `Withdrawn`).
-pub(super) async fn withdraw_of(agent: OldId, channel: &Channel) -> Withdrawn {
+pub(super) async fn withdraw_of(agent: Id, channel: &Channel) -> Withdrawn {
     let Some(handle) = handles().get(&agent).cloned() else { return Withdrawn::Nobody };
     let (done, said) = tokio::sync::oneshot::channel();
     if handle.notes.send(Note::Withdraw { channel: Box::new(channel.clone()), done }).is_err() {
@@ -1476,7 +1476,7 @@ pub(super) async fn withdraw_of(agent: OldId, channel: &Channel) -> Withdrawn {
 
 /// What runs the agent `agent`'s jobs from its live session (see `agent_jobs::Jail`), as set now: none with no session,
 /// or none whose container is made.
-pub(super) fn jail_of(agent: OldId) -> Option<std::sync::Arc<crate::agent_jobs::Jail>> {
+pub(super) fn jail_of(agent: Id) -> Option<std::sync::Arc<crate::agent_jobs::Jail>> {
     handles().get(&agent)?.calls.iter().find_map(|calls| calls.jail())
 }
 
@@ -1484,7 +1484,7 @@ pub(super) fn jail_of(agent: OldId) -> Option<std::sync::Arc<crate::agent_jobs::
 /// longer works in, see `withdraw::of_channel`), from outside its task: so a job or a watch it sets from now on never
 /// has them, and one being set meanwhile is taken from them (see `agent_jobs::taken_since`). Done before its
 /// containers are looked at (see `work::withdraw_channel`).
-pub(super) fn narrow_jail_of(agent: OldId, folders: &[PathBuf]) {
+pub(super) fn narrow_jail_of(agent: Id, folders: &[PathBuf]) {
     let Some(handle) = handles().get(&agent).cloned() else { return };
     for calls in &handle.calls {
         calls.narrow_jail(folders);
@@ -1510,7 +1510,7 @@ async fn let_go_in(sessions: Vec<Arc<Handle>>, channel_id: Id, bring: bool) {
 
 /// Closes every live session of the agent `agent` now (it is being removed), each bringing in what it can, and waits
 /// until their tasks have finished.
-pub(super) async fn close_of(agent: OldId) {
+pub(super) async fn close_of(agent: Id) {
     let places: Vec<Seat> = all_seats().into_iter().filter(|at| at.agent == agent).collect();
     futures_util::future::join_all(places.iter().map(|at| close(*at))).await;
 }
@@ -1526,7 +1526,7 @@ pub(super) async fn retire(at: Seat) {
 
 /// The places, among those `among` takes, whose session is at work: a message waiting, a turn, a background task, or
 /// its changes coming in (it holds its slot until they are in).
-pub(super) fn busy(among: fn(OldId) -> bool) -> Vec<Seat> {
+pub(super) fn busy(among: fn(Id) -> bool) -> Vec<Seat> {
     // (A session its keeper holds lives on through a restart: a restart lets it go rather than waits for it.)
     let mut places: Vec<Seat> = live_seats()
         .into_iter()
@@ -1555,7 +1555,7 @@ pub(super) async fn last_call(at: Seat, notice: &str) -> bool {
 }
 
 /// The admin changed how long `agent`'s sessions may run: each of its live sessions has the new limit at once.
-pub(super) fn limit_changed(agent: OldId, limit: Option<Duration>) {
+pub(super) fn limit_changed(agent: Id, limit: Option<Duration>) {
     let places: Vec<Seat> = all_seats().into_iter().filter(|at| at.agent == agent).collect();
     for at in places {
         resident::set_limit(at.agent, limit);
@@ -1707,7 +1707,7 @@ async fn say(at: Seat, text: &str, ask: Ask, turn_only: bool) -> bool {
 }
 
 /// The places, among those `among` takes, with a live session or its task still finishing.
-fn every(among: fn(OldId) -> bool) -> Vec<Seat> {
+fn every(among: fn(Id) -> bool) -> Vec<Seat> {
     let mut places: Vec<Seat> = live_seats().into_iter().filter(|at| among(at.agent)).collect();
     for at in all_seats() {
         if among(at.agent) && !places.contains(&at) {
@@ -1719,7 +1719,7 @@ fn every(among: fn(OldId) -> bool) -> Vec<Seat> {
 
 /// Closes every session (among the places `among` takes) once idle, each bringing its changes in as usual, and waits
 /// until all have, `within` at most: those still open then are stopped.
-pub(super) async fn retire_all(among: fn(OldId) -> bool, within: Duration) {
+pub(super) async fn retire_all(among: fn(Id) -> bool, within: Duration) {
     let places = every(among);
     let retiring = futures_util::future::join_all(places.iter().map(|at| retire(*at)));
     if tokio::time::timeout(within, retiring).await.is_err() {
@@ -1732,7 +1732,7 @@ pub(super) async fn retire_all(among: fn(OldId) -> bool, within: Duration) {
 /// Stops every session (among the places `among` takes) for a restart: each brings in its commits onto the main
 /// branch and what it left uncommitted onto a branch of its own, says so, and keeps what it was asked to run again
 /// after the restart. Waits until all have, `within` at most.
-pub(super) async fn cut_all(among: fn(OldId) -> bool, within: Duration) {
+pub(super) async fn cut_all(among: fn(Id) -> bool, within: Duration) {
     let places = every(among);
     let mut finishing = Vec::new();
     for at in &places {
@@ -1758,7 +1758,7 @@ pub(super) async fn cut_all(among: fn(OldId) -> bool, within: Duration) {
 /// Lets every session its keeper holds go, for a restart (among the places `among` takes): each keeps what the server
 /// back from it takes it again with (see `kept`, `adopt`), and its keeper holds it on as it is, at work or not. Those at
 /// work are told first, into their turn. Waits until all are let go, `within` at most. Answers how many were.
-pub(super) async fn release_all(among: fn(OldId) -> bool, within: Duration, told: &str) -> usize {
+pub(super) async fn release_all(among: fn(Id) -> bool, within: Duration, told: &str) -> usize {
     let places: Vec<Seat> = every(among).into_iter().filter(|at| resident::is_kept(at.agent)).collect();
     // (Queued as it is written, as every other: the record each keeps holds it, for the answer it may get.)
     for at in &places {
@@ -1795,7 +1795,7 @@ pub(crate) fn taken_back(message: Id) -> bool {
 /// back (`said`: what the restart was). One whose keeper is gone (the server's machine restarted, say), or whose tools
 /// changed with the update (see `adopt`), is not: its work is carried on anew (see `under_way`). Answers the places taken
 /// back, by agent.
-pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(OldId, Seat)> {
+pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     let mut adopted = Vec::new();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
@@ -1847,7 +1847,7 @@ pub(crate) enum Membership {
 }
 
 /// Whether the agent `agent` works in the channel `channel_id` (see `Membership`).
-pub(crate) async fn membership(state: &AppState, agent: OldId, channel_id: Id) -> Membership {
+pub(crate) async fn membership(state: &AppState, agent: Id, channel_id: Id) -> Membership {
     match crate::chat::channel_by_id(&state.db, channel_id).await {
         Ok(Some(channel)) if channel.archived_at.is_none() && channel.members.contains(&agent) => Membership::Member,
         Ok(_) => Membership::Out,
@@ -1860,7 +1860,7 @@ pub(crate) async fn membership(state: &AppState, agent: OldId, channel_id: Id) -
 
 /// Whether the agent `agent` is known to work in the channel `channel_id` (see `membership`): what acts there, with
 /// whose rights, asks this, so a channel that could not be looked up lends nothing.
-pub(crate) async fn works_in(state: &AppState, agent: OldId, channel_id: Id) -> bool {
+pub(crate) async fn works_in(state: &AppState, agent: Id, channel_id: Id) -> bool {
     membership(state, agent, channel_id).await == Membership::Member
 }
 
@@ -1875,7 +1875,7 @@ pub(crate) fn not_known_in(channel_id: Id) -> String {
 
 /// Whether the agent `agent` was taken out of the channel `channel_id`, which is still there and not archived (an
 /// archived channel keeps no members: that is not being taken out of it).
-async fn taken_out_of(state: &AppState, agent: OldId, channel_id: Id) -> Option<bool> {
+async fn taken_out_of(state: &AppState, agent: Id, channel_id: Id) -> Option<bool> {
     match crate::chat::channel_by_id(&state.db, channel_id).await {
         Ok(Some(channel)) => Some(channel.archived_at.is_none() && !channel.members.contains(&agent)),
         Ok(None) => Some(false),
@@ -1899,7 +1899,7 @@ pub(crate) fn no_longer_in(channel: &Channel) -> String {
 /// its own (`work::REMOVED`). An archived channel keeps no members: what the agent held there comes in as it lets go
 /// (see `let_go`). None when the channel could not be looked up: its work lands nowhere yet, and stays in its copy until
 /// it can be told where.
-async fn landing_in(state: &AppState, agent: OldId, copy: &Copy, landing: Landing) -> Option<Landing> {
+async fn landing_in(state: &AppState, agent: Id, copy: &Copy, landing: Landing) -> Option<Landing> {
     if !matches!(landing, Landing::Main) {
         return Some(landing);
     }
@@ -1922,7 +1922,7 @@ pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
     let mut folders = Vec::new();
     // (Its agents, those removed too, whose keepers may linger: the workspace's copy keeps only its own parties.)
     let parties = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let agents: std::collections::HashSet<OldId> = parties.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
+    let agents: std::collections::HashSet<Id> = parties.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
     for agent in crate::agents::all(state).await {
         let own = crate::agents::state_for(state, agent.id).await;
         let sockets = own.layout.request_sockets();
@@ -1982,7 +1982,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         false => (focus, focus_channel),
     };
     let harness = crate::harness::driver(state, me.id, &agent).await?;
-    let user = |id: OldId| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
+    let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
     let mut recent = Vec::new();
     for (id, _) in &record.people {
         if let Some(person) = user(*id).await {
@@ -2057,7 +2057,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         .collect();
     // (Those whose requests were open since its copies last came in, in the last day, as kept, and whoever has one open.)
     let taken_at = crate::db::now();
-    let mut asked: Vec<(OldId, i64)> = record
+    let mut asked: Vec<(Id, i64)> = record
         .people
         .iter()
         .copied()
@@ -2175,7 +2175,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
 /// lose nothing at once (see `adopt`).
 async fn kept_jail_now(
     state: &AppState,
-    agent: OldId,
+    agent: Id,
     jail: crate::agent_jobs::Jail,
 ) -> (crate::agent_jobs::Jail, Vec<PathBuf>, bool) {
     let named = state.layout.channels();
@@ -2233,7 +2233,7 @@ async fn kept_jail_now(
 /// between the change and its withdraw, or a withdraw that failed, may have left it there. A container it cannot be
 /// taken from goes, never left with it: its session stopped (made anew without it when it is next asked), its jobs
 /// stopped (see `agent_jobs::withdraw_from_jobs`).
-async fn take_away_kept(agent: OldId, folders: &[PathBuf]) {
+async fn take_away_kept(agent: Id, folders: &[PathBuf]) {
     if folders.is_empty() {
         return;
     }
@@ -2344,7 +2344,7 @@ impl Task {
     /// brought in, and a slot is held while it works.
     async fn follow(
         mut self,
-        mut happenings: mpsc::UnboundedReceiver<(OldId, Happening)>,
+        mut happenings: mpsc::UnboundedReceiver<(Id, Happening)>,
         mut notes: mpsc::UnboundedReceiver<Note>,
         finished: watch::Sender<bool>,
     ) {
@@ -2616,7 +2616,7 @@ impl Task {
     }
 
     /// Whose request in `place` it works on: the first one open there, else whoever it works for now.
-    fn asker_in(&self, place: Place) -> OldId {
+    fn asker_in(&self, place: Place) -> Id {
         let open = self.handle.shared().asks.iter().find(|ask| ask.place() == Some(place)).and_then(Ask::asker);
         open.unwrap_or_else(|| self.handle.asker().id)
     }
@@ -3488,7 +3488,7 @@ impl Task {
 pub(crate) mod tests {
     use super::*;
     use crate::agent_tools::tests::id_of;
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
 
     /// A live session of `agent`'s, begun in `channel`'s place `place`, given what a test opens in it (sent in, its turn
     /// not ended), until dropped.
@@ -3502,17 +3502,17 @@ pub(crate) mod tests {
         }
 
         /// Its scheduled wake-up for `head`, in `place`.
-        pub(crate) fn wake_up(&self, place: Place, head: OldId) {
+        pub(crate) fn wake_up(&self, place: Place, head: Id) {
             self.0.shared().asks.push_back(told_ask(WAKE_UP, Seat::new(place, self.0.agent), head, None));
         }
 
         /// `asker`'s request of the message `message`, in `place`.
-        pub(crate) fn request(&self, message: Id, place: Place, asker: OldId) {
+        pub(crate) fn request(&self, message: Id, place: Place, asker: Id) {
             self.0.shared().asks.push_back(Ask::Request { message, anchor: None, place, asker });
         }
 
         /// A follow-up of `asker`'s work in `place` (of their request of the message `request`, if any).
-        pub(crate) fn follow_up(&self, place: Place, asker: OldId, request: Option<Id>) {
+        pub(crate) fn follow_up(&self, place: Place, asker: Id, request: Option<Id>) {
             self.0.shared().asks.push_back(told_ask("job", Seat::new(place, self.0.agent), asker, request));
         }
 
@@ -3541,7 +3541,7 @@ pub(crate) mod tests {
     /// A request of Ada's (1) in #4, or of Bo's (2) in #5's thread 6: its message, the one numbered `n` before
     /// identifiers.
     fn request(n: i64, anchor: Option<LineAnchor>, bo: bool) -> Ask {
-        let (place, asker) = if bo { ((c(5), Some(m(6))), 2) } else { ((c(4), None), 1) };
+        let (place, asker) = if bo { ((c(5), Some(m(6))), u(2)) } else { ((c(4), None), u(1)) };
         Ask::Request { message: m(n), anchor, place, asker }
     }
 
@@ -3553,7 +3553,7 @@ pub(crate) mod tests {
     #[test]
     fn answers_say_what_they_answer_in_each_place() {
         let line = LineAnchor {
-            pull_id: 1,
+            pull_id: u(1),
             path: "README.md".into(),
             side: polybius_protocol::Side::New,
             line: 3,
@@ -3586,7 +3586,7 @@ pub(crate) mod tests {
             Answered {
                 places: vec![here((c(4), None), None, vec![1, 2]), here((c(7), None), None, vec![]), here((c(5), Some(m(6))), None, vec![3])],
                 last_call: false,
-                askers: vec![1, 2],
+                askers: vec![u(1), u(2)],
             }
         );
         assert!(!shared.running);
@@ -3594,7 +3594,7 @@ pub(crate) mod tests {
         shared.taken = 5;
         assert_eq!(
             shared.answer(),
-            Answered { places: vec![here((c(4), None), Some(line.clone()), vec![4])], last_call: true, askers: vec![1] }
+            Answered { places: vec![here((c(4), None), Some(line.clone()), vec![4])], last_call: true, askers: vec![u(1)] }
         );
         assert!(shared.asks.is_empty());
         // At the session's end, every message left is answered at once; a place stopped meanwhile is set apart only
@@ -3623,7 +3623,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_waits_comes_before_the_next_input_in_order() {
-        let at = Seat::new((c(93_201), None), 93_201_007);
+        let at = Seat::new((c(93_201), None), u(93_201_007));
         assert_eq!(with_waiting(&[], "Ada wrote to you."), "Ada wrote to you.");
         waiting().entry(at.agent).or_default().push("Two.".into());
         // An input that could not carry what it took leaves it for the next one, before what came since.
@@ -3641,14 +3641,14 @@ pub(crate) mod tests {
     /// that what concerns one workspace is told to its sessions alone (see `tell_workspace`).
     #[test]
     fn a_session_without_a_handle_is_in_no_workspace() {
-        assert_eq!(workspace_of(Seat::new((c(5), Some(m(6))), 93_202_902)), None);
-        assert_eq!(workspace_of(Seat::new(crate::jobs::nowhere(), 93_202_903)), None);
+        assert_eq!(workspace_of(Seat::new((c(5), Some(m(6))), u(93_202_902))), None);
+        assert_eq!(workspace_of(Seat::new(crate::jobs::nowhere(), u(93_202_903))), None);
     }
 
     #[tokio::test]
     async fn every_session_is_told_at_once_when_at_work_and_else_with_its_next_input() {
         use crate::resident::tests::{QUICK, fake_claude, folder, next};
-        let place = Seat::new((c(93_202), Some(m(4))), 93_202_047);
+        let place = Seat::new((c(93_202), Some(m(4))), u(93_202_047));
         let ours = move |at: Seat| at.agent == place.agent;
         let input = folder("tell-all").join("input.jsonl");
         let said = || -> Vec<String> {
@@ -3662,7 +3662,8 @@ pub(crate) mod tests {
         // An idle session: nothing goes in now, and no turn begins for it.
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = resident::Limits { idle: Duration::from_secs(20), ..QUICK };
-        resident::spawn_with(place.agent, crate::jobs::Context::new(place.place, 7, None), fake_claude("tell-all"), sender, limits).unwrap();
+        let asked = crate::jobs::Context::new(place.place, u(7), None);
+        resident::spawn_with(place.agent, asked, fake_claude("tell-all"), sender, limits).unwrap();
         resident::send(Queued::for_tests(), place.agent, "hello").await.unwrap();
         while !matches!(next(&mut events).await, Happening::Result { .. }) {}
         assert_eq!(tell_among(ours, &changed).await, 1);
@@ -3956,10 +3957,10 @@ pub(crate) mod tests {
         assert_eq!(taken, [general_data.clone(), team_folder.clone()]);
         assert_eq!(now, jail.without(&[general_data, team_data]));
         assert!(now.hosts().any(|host| *host == general_repository), "the repository it reads stays");
-        // Its containers lose them at once: none here, no session of its live, nothing stopped. (Told by a number no
-        // other test's agent has: what is live, sessions and jobs, is known server-wide by the agent's number, and the
-        // test workspaces number their agents alike.)
-        let apart: OldId = 900_000 + agent.id;
+        // Its containers lose them at once: none here, no session of its live, nothing stopped. (Told by an identifier
+        // no other test's agent has: what is live, sessions and jobs, is known server-wide by the agent's identifier,
+        // and the test workspaces give their agents the same ones.)
+        let apart = Id::made_from(&format!("apart from {}", agent.id));
         take_away_kept(apart, &taken).await;
         assert!(!resident::is_live(apart), "none started");
         // What it may read of the archived channels not to be read (a passing error): its jobs keep none of them (never
@@ -4736,8 +4737,8 @@ pub(crate) mod tests {
         super::super::ready_folders(&state.layout).unwrap();
         let (channel, repo, _, base) = channel_with(&state, "taken-out-lands", &[("a.rs", "fn a() {}\n")]).await;
         let (ada, claude) = (
-            crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap(),
-            crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, u(1)).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap(),
         );
         let _turn = crate::resident::tests::agent_turn(claude.id).await;
         let conn = state.db.conn().await;
@@ -4892,13 +4893,13 @@ pub(crate) mod tests {
     async fn a_session_following_another_in_its_seat_waits_until_it_has_finished_with_its_copies() {
         // (A session that starts while the one before still keeps its lanes and removes its copies: the lanes kept from
         // a copy half removed lost the newest branches.)
-        let at = Seat::new((c(9481), None), 7);
+        let at = Seat::new((c(9481), None), u(7));
         let before = hold_own_copies(at).await;
         let next = tokio::spawn(hold_own_copies(at));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!next.is_finished(), "the next session waits while the one before holds its copies");
         // Another seat (another agent there, or the same agent elsewhere) never waits for it.
-        let other = Seat::new((c(9481), None), 8);
+        let other = Seat::new((c(9481), None), u(8));
         tokio::time::timeout(Duration::from_secs(1), hold_own_copies(other)).await.expect("another seat never waits");
         drop(before);
         let held = tokio::time::timeout(Duration::from_secs(1), next).await.expect("once it has finished, the next goes on");
@@ -5156,11 +5157,11 @@ pub(crate) mod tests {
         handle.shared().brought_in();
         assert_eq!(handle.askers(), [cy.id], "once its work came in, only Cy's, still open");
         // One that could not be sent in was never open; a wake-up's head counts as its asker.
-        let ask = Ask::Request { message: m(3), anchor: None, place: at, asker: 1 };
+        let ask = Ask::Request { message: m(3), anchor: None, place: at, asker: u(1) };
         assert!(handle.send_asked(ask, |_| async { Err(Refused::Gone) }).await.is_err());
         assert_eq!(handle.askers(), [cy.id]);
-        handle.send_asked(Ask::WakeUp { place: at, head: 1 }, |_| async { Ok(()) }).await.unwrap();
-        assert_eq!(handle.askers(), [cy.id, 1]);
+        handle.send_asked(Ask::WakeUp { place: at, head: u(1) }, |_| async { Ok(()) }).await.unwrap();
+        assert_eq!(handle.askers(), [cy.id, u(1)]);
         handle.shared().taken = 2;
         let _ = handle.shared().answer();
         handle.shared().brought_in();
@@ -5195,7 +5196,7 @@ pub(crate) mod tests {
         let ask = Ask::Request { message: m(5), anchor: None, place: at, asker: cy.id };
         handle.send_asked(ask, |_| async { Ok(()) }).await.unwrap();
         assert_eq!(handle.askers(), [bo.id, cy.id]);
-        let asked: Vec<OldId> = handle.shared().asked.iter().map(|(id, _)| *id).collect();
+        let asked: Vec<Id> = handle.shared().asked.iter().map(|(id, _)| *id).collect();
         assert_eq!(asked, [bo.id, cy.id], "the one past its day went before Cy's new one came");
         handle.shared().taken = 1;
         let _ = handle.shared().answer();

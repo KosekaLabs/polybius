@@ -25,7 +25,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{Correction, OldId};
+use polybius_protocol::{Correction, Id};
 
 use super::{Heard, worker::Ask};
 use crate::{
@@ -56,7 +56,7 @@ const WAIT_FOR_PART: Duration = Duration::from_secs(5 * 60);
 
 /// A recording under way.
 struct Live {
-    owner: OldId,
+    owner: Id,
     file: PathBuf,
     size: u64,
     /// The piece expected next, and those come before it.
@@ -83,7 +83,7 @@ fn valid(key: &str) -> bool {
     !key.is_empty() && key.len() <= 40 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn slot(owner: OldId, key: &str) -> String {
+fn slot(owner: Id, key: &str) -> String {
     format!("{owner}-{key}")
 }
 
@@ -192,7 +192,7 @@ pub async fn piece(
 
 /// A copy at `to` of the recording `key` of `owner` as it came live, second by second, if anything came: for a voice
 /// message whose own file reached the server empty or unreadable. Answers its size.
-pub async fn copy_of(owner: OldId, key: &str, to: &std::path::Path) -> Option<u64> {
+pub async fn copy_of(owner: Id, key: &str, to: &std::path::Path) -> Option<u64> {
     if !valid(key) {
         return None;
     }
@@ -306,7 +306,7 @@ fn cut_after(samples: &[f32], rate: u32, done: f64) -> Option<f64> {
 /// or it went amiss (it is transcribed whole then).
 pub async fn finish(
     state: &AppState,
-    owner: OldId,
+    owner: Id,
     key: &str,
     path: &std::path::Path,
     until: tokio::time::Instant,
@@ -358,6 +358,7 @@ fn joined(mut parts: Heard, rest: Result<Heard, String>, corrections: &[Correcti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     // A regression (2026-11-25): a voice message that reached the server empty was refused, and the message box let
     // it go; what had come live is it.
@@ -368,7 +369,7 @@ mod tests {
         let file = dir.join("rec.part");
         std::fs::write(&file, b"OggS and the rest").unwrap();
         let fresh = |file: PathBuf, size: u64| Live {
-            owner: 7,
+            owner: u(7),
             file,
             size,
             next: 3,
@@ -379,16 +380,16 @@ mod tests {
             broken: false,
             touched: Instant::now(),
         };
-        live().insert(slot(7, "rec-copy"), fresh(file.clone(), 17));
-        live().insert(slot(7, "rec-none"), fresh(dir.join("none.part"), 0));
+        live().insert(slot(u(7), "rec-copy"), fresh(file.clone(), 17));
+        live().insert(slot(u(7), "rec-none"), fresh(dir.join("none.part"), 0));
         let to = dir.join("copy");
-        assert_eq!(copy_of(7, "rec-copy", &to).await, Some(17));
+        assert_eq!(copy_of(u(7), "rec-copy", &to).await, Some(17));
         assert_eq!(std::fs::read(&to).unwrap(), b"OggS and the rest");
-        assert_eq!(copy_of(8, "rec-copy", &dir.join("theirs")).await, None, "another's recording");
-        assert_eq!(copy_of(7, "rec-none", &dir.join("none")).await, None, "nothing came");
-        assert_eq!(copy_of(7, "../x", &dir.join("odd")).await, None);
-        live().remove(&slot(7, "rec-copy"));
-        live().remove(&slot(7, "rec-none"));
+        assert_eq!(copy_of(u(8), "rec-copy", &dir.join("theirs")).await, None, "another's recording");
+        assert_eq!(copy_of(u(7), "rec-none", &dir.join("none")).await, None, "nothing came");
+        assert_eq!(copy_of(u(7), "../x", &dir.join("odd")).await, None);
+        live().remove(&slot(u(7), "rec-copy"));
+        live().remove(&slot(u(7), "rec-none"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

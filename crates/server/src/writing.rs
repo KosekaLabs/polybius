@@ -9,7 +9,7 @@
 //! which would read its whole context again for a notice that needs nothing done. With no turn under way there, it is
 //! not told: the message, once sent, is what reaches it.
 
-use polybius_protocol::{Channel, ChannelKind, Id, OldId, User};
+use polybius_protocol::{Channel, ChannelKind, Id, User};
 
 use crate::AppState;
 
@@ -38,14 +38,14 @@ fn words(person: &User, channel: &Channel, from: &str, thread: Option<Id>, at: i
 
 /// `writer`'s draft began in `channel_id` (the thread `thread_root` in it): an agent whose direct conversation it is
 /// is told, if the writer is a person. In the background.
-pub fn began(state: &AppState, writer: OldId, channel_id: Id, thread_root: Option<Id>) {
+pub fn began(state: &AppState, writer: Id, channel_id: Id, thread_root: Option<Id>) {
     let state = state.clone();
     tokio::spawn(async move { tell(&state, writer, channel_id, thread_root, None).await });
 }
 
 /// `writer`'s draft in the channel `channel_id` came to mention the agents `agents` (their ids): each is told, if the
 /// writer is a person. In the background.
-pub fn mentioned(state: &AppState, writer: OldId, channel_id: Id, thread_root: Option<Id>, agents: Vec<OldId>) {
+pub fn mentioned(state: &AppState, writer: Id, channel_id: Id, thread_root: Option<Id>, agents: Vec<Id>) {
     if agents.is_empty() {
         return;
     }
@@ -54,7 +54,7 @@ pub fn mentioned(state: &AppState, writer: OldId, channel_id: Id, thread_root: O
 }
 
 /// The agents among `agents` (all of them: `(id, handle)`) a draft newly mentions, from `before` to `after`.
-pub fn newly_mentioned(agents: &[(OldId, String)], before: &str, after: &str) -> Vec<OldId> {
+pub fn newly_mentioned(agents: &[(Id, String)], before: &str, after: &str) -> Vec<Id> {
     if !after.contains('@') {
         return Vec::new();
     }
@@ -67,7 +67,7 @@ pub fn newly_mentioned(agents: &[(OldId, String)], before: &str, after: &str) ->
 
 /// Tells the agents concerned that `writer` writes to them: the agent of a direct conversation (`only` none), or those
 /// a channel's draft mentions (`only`).
-async fn tell(state: &AppState, writer: OldId, channel_id: Id, thread_root: Option<Id>, only: Option<Vec<OldId>>) {
+async fn tell(state: &AppState, writer: Id, channel_id: Id, thread_root: Option<Id>, only: Option<Vec<Id>>) {
     let Ok(Some(person)) = crate::auth::user_by_id(&state.db, writer).await else { return };
     let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await else { return };
     if person.is_agent || !channel.members.contains(&person.id) {
@@ -96,7 +96,7 @@ async fn tell(state: &AppState, writer: OldId, channel_id: Id, thread_root: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::c;
+    use crate::ids::{c, u};
 
     #[tokio::test]
     async fn the_notice_says_who_writes_where_and_that_it_is_not_sent() {
@@ -120,11 +120,11 @@ mod tests {
 
     #[test]
     fn only_a_new_mention_of_an_agent_tells_it() {
-        let agents = [(9, "claude".to_owned()), (10, "aria".to_owned())];
-        assert_eq!(newly_mentioned(&agents, "", "hello"), Vec::<OldId>::new());
-        assert_eq!(newly_mentioned(&agents, "hello", "hello @claude"), [9]);
-        assert_eq!(newly_mentioned(&agents, "hello @claude", "hello @claude and @aria"), [10]);
-        assert_eq!(newly_mentioned(&agents, "hello @claude and @aria", "hello @claude and @aria!"), Vec::<OldId>::new());
-        assert_eq!(newly_mentioned(&agents, "", "@claudette"), Vec::<OldId>::new());
+        let agents = [(u(9), "claude".to_owned()), (u(10), "aria".to_owned())];
+        assert_eq!(newly_mentioned(&agents, "", "hello"), Vec::<Id>::new());
+        assert_eq!(newly_mentioned(&agents, "hello", "hello @claude"), [u(9)]);
+        assert_eq!(newly_mentioned(&agents, "hello @claude", "hello @claude and @aria"), [u(10)]);
+        assert_eq!(newly_mentioned(&agents, "hello @claude and @aria", "hello @claude and @aria!"), Vec::<Id>::new());
+        assert_eq!(newly_mentioned(&agents, "", "@claudette"), Vec::<Id>::new());
     }
 }

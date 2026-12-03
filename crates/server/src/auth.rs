@@ -11,10 +11,10 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use polybius_protocol::{Event, OldId, Invite, Role, Session, SignUp, User, access::Act};
+use polybius_protocol::{Event, Id, Invite, Role, Session, SignUp, User, access::Act};
 use sha2::{Digest, Sha256};
 
-use crate::{
+use crate::{db::RowIds, 
     AppState,
     db::{Db, now},
     error::{ApiError, ApiResult, to_completion},
@@ -113,7 +113,7 @@ pub(crate) fn session_cookie_now(state: &AppState, token: &str) -> Cookie<'stati
 
 /// Opens a session for `user_id` (in the installation's accounts) and returns the cookie that carries it (named as the
 /// installation names it, marked secure when people open Polybius over HTTPS).
-pub(crate) async fn open_session(state: &AppState, user_id: OldId) -> ApiResult<Cookie<'static>> {
+pub(crate) async fn open_session(state: &AppState, user_id: Id) -> ApiResult<Cookie<'static>> {
     let token = new_token()?;
     let created = now();
     state
@@ -146,7 +146,7 @@ pub fn user_from(row: &turso::Row) -> turso::Result<User> {
         Role::Member
     };
     Ok(User {
-        id: row.get(0)?,
+        id: row.id(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
         role,
@@ -171,14 +171,14 @@ pub async fn user_where(db: &Db, condition: &str, param: impl turso::params::Int
 }
 
 /// One user by id.
-pub async fn user_by_id(db: &Db, id: OldId) -> ApiResult<Option<User>> {
+pub async fn user_by_id(db: &Db, id: Id) -> ApiResult<Option<User>> {
     user_where(db, "id = ?1", id).await
 }
 
 /// Every account, in the order they joined.
 pub async fn all_users(db: &Db) -> ApiResult<Vec<User>> {
     let conn = db.conn().await;
-    let mut rows = conn.query(format!("SELECT {USER_COLUMNS} FROM users ORDER BY id"), ()).await?;
+    let mut rows = conn.query(format!("SELECT {USER_COLUMNS} FROM users ORDER BY created_at, id"), ()).await?;
     let mut users = Vec::new();
     while let Some(row) = rows.next().await? {
         users.push(user_from(&row)?);
@@ -400,7 +400,7 @@ pub async fn startup_invite(state: &AppState) -> ApiResult<Invite> {
 
 /// Creates an invite to the workspace `state` on behalf of `created_by` (none for the one the server makes at its first
 /// start).
-pub async fn create_invite(state: &AppState, created_by: Option<OldId>) -> ApiResult<Invite> {
+pub async fn create_invite(state: &AppState, created_by: Option<Id>) -> ApiResult<Invite> {
     let token = new_token()?;
     let created = now();
     let expires_at = created + INVITE_DAYS * DAY_MS;
@@ -503,9 +503,10 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
-                 VALUES ('{c1}', 'channel', 'design', 'Design', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0);",
-                c1 = crate::ids::c(1)
+                 VALUES ('{c1}', 'channel', 'design', 'Design', '{ada}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{ada}', 0);",
+                c1 = crate::ids::c(1),
+                ada = ada.id,
             ))
             .await
             .unwrap();
@@ -514,7 +515,7 @@ mod tests {
         assert!(bo.role == Role::Member && !bo.may_update);
         assert!(!crate::access::powers(&db, &bo).await.unwrap().admin);
         assert_eq!(user_by_id(&db, bo.id).await.unwrap().as_ref(), Some(&bo));
-        assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = {}", bo.id)).await, 0);
+        assert_eq!(count(&db, &format!("SELECT COUNT(*) FROM members WHERE user_id = '{}'", bo.id)).await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM members").await, 1);
         // An invite makes one account, and a username is one person's.
         let again = create_account(&state, "cy", "Cy", None, &token_hash(&invite.token)).await;
@@ -524,7 +525,7 @@ mod tests {
         assert!(matches!(taken, Err(ApiError::Conflict(_))));
         // The accounts are the installation's: each in it, with their role in the workspace; the invites spent there.
         let in_it = crate::accounts::memberships(&state.accounts, bo.id).await.unwrap();
-        assert_eq!(in_it.iter().map(|(w, role)| (w.id, *role)).collect::<Vec<_>>(), vec![(1, Role::Member)]);
+        assert_eq!(in_it.iter().map(|(w, role)| (w.id, *role)).collect::<Vec<_>>(), vec![(crate::ids::w(1), Role::Member)]);
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM invites WHERE used_by IS NOT NULL").await, 2);
         drop((db, state));
         let _ = std::fs::remove_dir_all(&folder);

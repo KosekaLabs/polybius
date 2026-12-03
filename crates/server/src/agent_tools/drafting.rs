@@ -25,7 +25,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Activity, Attachment, AttachmentKind, Channel, Draft, DraftUpdate, Id, NewMessage, OldId, PlaceActivity, User,
+    Activity, Attachment, AttachmentKind, Channel, Draft, DraftUpdate, Id, NewMessage, PlaceActivity, User,
 };
 use serde_json::{Value, json};
 
@@ -201,7 +201,7 @@ fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> 
 fn typing(
     state: &AppState,
     calls: &Calls,
-    agent: OldId,
+    agent: Id,
     channel: &Channel,
     with: Option<Party>,
     thread_root: Option<Id>,
@@ -227,7 +227,7 @@ fn typing(
 fn change(
     state: &AppState,
     calls: &Calls,
-    agent: OldId,
+    agent: Id,
     channel: &Channel,
     with: Option<Party>,
     thread_root: Option<Id>,
@@ -487,9 +487,9 @@ mod tests {
         call,
         tests::{caller, id_of, workspace},
     };
-    use crate::ids::{c, m};
+    use crate::ids::{c, m, u};
 
-    const AGENT: OldId = 4;
+    const AGENT: Id = Id::constant("5ombsnk6zjkk"); // u(4)
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
 
     /// The agent's folders in a test workspace, as its container shows them: its home, a shared copy and its inbox, and
@@ -513,7 +513,7 @@ mod tests {
     }
 
     /// What the agent began (`true`) or stopped doing, as its places hear it.
-    fn typed(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(Id, Option<Id>, bool)> {
+    fn typed(events: &[(Option<Vec<Id>>, Event)]) -> Vec<(Id, Option<Id>, bool)> {
         events
             .iter()
             .filter_map(|(_, e)| match e {
@@ -531,7 +531,7 @@ mod tests {
     }
 
     fn typing_now(state: &AppState) -> bool {
-        state.live.track(|t| t.status(AGENT, 1, crate::db::now()).activity) == Some(Activity::Typing)
+        state.live.track(|t| t.status(AGENT, u(1), crate::db::now()).activity) == Some(Activity::Typing)
     }
 
     #[test]
@@ -604,16 +604,16 @@ mod tests {
         // To Cy: the direct conversation opens, Cy sees the draft live, and the agent types there and in its status.
         let got = call(&state, &bo, &calls, "draft", &draft("@cy", "Hel")).await.unwrap();
         assert_eq!((got["to"].as_str(), got["characters"].as_i64()), (Some("@cy"), Some(3)));
-        let direct = crate::chat::direct_of(&state.db, AGENT, 3).await.unwrap().unwrap();
+        let direct = crate::chat::direct_of(&state.db, AGENT, u(3)).await.unwrap().unwrap();
         let events = heard.drain();
-        assert!(events.iter().any(|(who, e)| who.as_deref() == Some(&[3][..])
+        assert!(events.iter().any(|(who, e)| who.as_deref() == Some(&[u(3)][..])
             && matches!(e, Event::Draft(d) if d.user_id == AGENT && d.body == "Hel")));
         assert_eq!(typed(&events), [(direct.id, None, true)]);
         assert!(typing_now(&state));
         // Cy sees it write to her; Bo, though he asked, that it writes to others.
         let to_whom = |viewer| state.live.track(|t| t.status(AGENT, viewer, crate::db::now()).writing_to);
-        assert_eq!(to_whom(3), Some(WritingTo::You));
-        assert_eq!(to_whom(2), Some(WritingTo::Others));
+        assert_eq!(to_whom(u(3)), Some(WritingTo::You));
+        assert_eq!(to_whom(u(2)), Some(WritingTo::Others));
         // Added to, replaced; what stands for a file in a person's draft is dropped.
         call(&state, &bo, &calls, "draft", &json!({ "to": "@cy", "text": "lo", "append": true })).await.unwrap();
         let body = |thread| state.live.drafts(|d| d.draft((AGENT, direct.id, thread)).map(|d| d.body));
@@ -652,7 +652,7 @@ mod tests {
         // Nothing to send yet: nothing opened either.
         let none = call(&state, &bo, &calls, "send", &json!({ "to": "@cy" })).await.unwrap_err();
         assert!(none.contains("no draft there"), "{none}");
-        assert!(crate::chat::direct_of(&state.db, AGENT, 3).await.unwrap().is_none());
+        assert!(crate::chat::direct_of(&state.db, AGENT, u(3)).await.unwrap().is_none());
 
         // Written in #team's thread, with an image and a file.
         let here = json!({ "to": "#team", "thread": 2 });
@@ -684,12 +684,12 @@ mod tests {
         let events = heard.drain();
         assert!(events.iter().any(|(_, e)| matches!(e, Event::DraftEnded { posted: Some(id), .. } if *id == message.id)));
         assert_eq!(typed(&events), [(c(3), Some(m(1)), false)]);
-        let asked: i64 = {
+        let asked = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [message.id]).await.unwrap();
-            rows.next().await.unwrap().unwrap().get(0).unwrap()
+            crate::db::RowIds::id(&rows.next().await.unwrap().unwrap(), 0).unwrap()
         };
-        assert_eq!(asked, 2);
+        assert_eq!(asked, crate::ids::u(2));
         assert!(call(&state, &bo, &calls, "send", &here).await.is_err(), "sent once");
 
         // At most 20 files: the one more is refused, and not kept.
@@ -700,8 +700,8 @@ mod tests {
         assert!(full.contains("20 files at most"), "{full}");
         let unsent: i64 = {
             let conn = state.db.conn().await;
-            let mut rows =
-                conn.query("SELECT COUNT(*) FROM attachments WHERE uploader_id = 4 AND message_id IS NULL", ()).await.unwrap();
+            let unsent = "SELECT COUNT(*) FROM attachments WHERE uploader_id = ?1 AND message_id IS NULL";
+            let mut rows = conn.query(unsent, [crate::ids::u(4)]).await.unwrap();
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
         assert_eq!(unsent, 20);
@@ -712,7 +712,7 @@ mod tests {
         }
         let refused = call(&state, &bo, &busy, "send", &json!({ "to": "@cy" })).await.unwrap_err();
         assert!(refused.contains("last minute"), "{refused}");
-        assert!(has_draft(&state, (crate::chat::direct_of(&state.db, AGENT, 3).await.unwrap().unwrap().id, None)));
+        assert!(has_draft(&state, (crate::chat::direct_of(&state.db, AGENT, u(3)).await.unwrap().unwrap().id, None)));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -784,7 +784,8 @@ mod tests {
         assert!(!has_draft(&state, (c(1), None)));
         let kept: i64 = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT COUNT(*) FROM attachments WHERE uploader_id = 4", ()).await.unwrap();
+            let sql = "SELECT COUNT(*) FROM attachments WHERE uploader_id = ?1";
+            let mut rows = conn.query(sql, [crate::ids::u(4)]).await.unwrap();
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
         assert_eq!(kept, 0);
@@ -810,7 +811,7 @@ mod tests {
         call(&state, &bo, &calls, "draft", &json!({ "to": "\u{FF20}cy", "text": "From Bo: lunch at noon?" })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 1, "text": "Noon works." })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Another request's answer" })).await.unwrap();
-        crate::pending::accept(&state.db, m(99), (c(3), None), 3, 0).await;
+        crate::pending::accept(&state.db, m(99), (c(3), None), crate::ids::u(3), crate::ids::u(0)).await;
 
         // A restart: the drafts are read back from the database, their files with them.
         crate::drafts::flush(&state).await;
@@ -906,7 +907,7 @@ mod tests {
             crate::agent_tools::address(&state, &team, Some(m(1)), AGENT).await,
             Some(format!("`to` #team with `thread` \"{}\"", m(1)))
         );
-        let (direct, _) = crate::chat::direct_between(&state, AGENT, 3).await.unwrap();
+        let (direct, _) = crate::chat::direct_between(&state, AGENT, u(3)).await.unwrap();
         assert_eq!(crate::agent_tools::address(&state, &direct, None, AGENT).await.as_deref(), Some("`to` @cy"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

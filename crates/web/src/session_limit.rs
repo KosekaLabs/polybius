@@ -2,7 +2,7 @@
 //! hours, or unlimited, picked from a menu and saved at once. The server applies it at once, to the sessions running
 //! too.
 
-use polybius_protocol::{OldId, SESSION_HOURS, SessionLimit};
+use polybius_protocol::{Id, SESSION_HOURS, SessionLimit};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -28,7 +28,7 @@ fn choices() -> Vec<Choice<Option<u32>>> {
 }
 
 /// The agent `agent`'s session limit, as a menu.
-pub fn limit_menu(store: Store, agent: OldId) -> View {
+pub fn limit_menu(store: Store, agent: Id) -> View {
     let limit = create_signal(None::<SessionLimit>);
     let path = move || format!("/api/agents/{agent}/session-limit");
     spawn_local(async move {

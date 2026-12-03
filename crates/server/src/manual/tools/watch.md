@@ -4,6 +4,6 @@ Use it to wait for something on disk instead of polling it: a run's result file 
 
 Polybius looks every few seconds. A watch fires once: it tells your session, in this place, waking it if idle, and ends. Unfired at its end, it ends too, and you are told. What already holds is said at once (`already`, `watching` false), and nothing is set.
 
-It answers `watch` (its number), `path`, `until`, `ends_at` and a note. `watches` lists yours and stops one.
+It answers `watch` (its id), `path`, `until`, `ends_at` and a note. `watches` lists yours and stops one.
 
 Example: `watch` with `path` "/workspace/data.data/runs/42/result.json" and `note` "run 42's result" → told once the file appears.
