@@ -2025,7 +2025,7 @@ pub(crate) mod tests {
         let long =
             json!({ "type": "invalid_request_error", "message": "prompt is too long: 1050000 tokens > 1000000 maximum" });
         assert!(matches!(stream_failure(&long), Failure::Overflow(_)));
-        // In the events of either API.
+        // In the events of each of the four APIs.
         let mut stream = OpenAiStream::default();
         assert!(matches!(
             stream.event(&json!({ "error": { "message": "Internal error", "type": "server_error" } })),
@@ -2034,6 +2034,21 @@ pub(crate) mod tests {
         let mut stream = AnthropicStream::default();
         assert!(matches!(
             stream.event(&json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "nope" } })),
+        let mut stream = ResponsesStream::default();
+        assert!(matches!(
+            stream.event(&json!({ "type": "error", "code": "rate_limit_exceeded", "message": "slow down" })),
+            Err(Failure::Passing { .. })
+        ));
+        let mut stream = ResponsesStream::default();
+        assert!(matches!(
+            stream.event(&json!({ "type": "response.failed", "response": { "error": { "code": "invalid_prompt", "message": "nope" } } })),
+            Err(Failure::Final { .. })
+        ));
+        let mut stream = GeminiStream::default();
+        assert!(matches!(
+            stream.event(&json!({ "error": { "code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE" } })),
+            Err(Failure::Passing { .. })
+        ));
             Err(Failure::Final { .. })
         ));
         assert!(overflow("", "Range of input length should be [1, 98304]") && overflow("1261", "Prompt exceeds max length"));
