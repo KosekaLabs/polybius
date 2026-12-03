@@ -1644,6 +1644,7 @@ pub async fn at_restart(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
 
     /// The renames that fail, for a test: into `rel` in a folder of the data folder `data` whose name begins with the
     /// given one (`.rolling-back-`, `.rolled-back-`), or in the data folder itself (none given); the first one only, if
@@ -2554,8 +2555,8 @@ pub(crate) mod tests {
             let conn = state.db.conn().await;
             for (edited, rewritten) in [(Some(since + 1), None), (None, Some(since + 1)), (Some(5), Some(5)), (None, None)] {
                 conn.execute(
-                    "INSERT INTO messages (id, channel_id, author_id, body, created_at, edited_at, rewritten_at)
-                     VALUES (?4, 1, ?1, 'Text.', COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1, ?2, ?3)",
+                    &format!("INSERT INTO messages (id, channel_id, author_id, body, created_at, edited_at, rewritten_at)
+                     VALUES (?4, '{c1}', ?1, 'Text.', COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1, ?2, ?3)", c1 = c(1)),
                     (users[0].id, edited, rewritten, crate::ids::new()),
                 )
                 .await

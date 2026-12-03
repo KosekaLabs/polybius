@@ -68,7 +68,7 @@ pub struct MemoryQuery {
     /// `active` (when not given), `proposed`, `forgotten` or `all`.
     pub status: Option<String>,
     /// Only a channel's (with `audience` `channel`).
-    pub channel: Option<OldId>,
+    pub channel: Option<Id>,
     /// Words to search for (best first).
     pub q: Option<String>,
 }
@@ -141,7 +141,8 @@ pub async fn list(
     let memories = super::of_agent(&state.db, agent.id).await?;
     let mut private: Vec<PrivateCount> = Vec::new();
     for memory in memories.iter().filter(|m| m.audience == Audience::Member && m.status != MemoryStatus::Forgotten) {
-        let Some(member) = memory.audience_id.filter(|m| *m != me.id) else { continue };
+        let Some(member) = memory.audience_id.filter(|m| *m != crate::ids::person(me.id)) else { continue };
+        let Some(member) = users.iter().find(|u| crate::ids::person(u.id) == member).map(|u| u.id) else { continue };
         match private.iter_mut().find(|p| p.member_id == member) {
             Some(count) => count.count += 1,
             None => private.push(PrivateCount { member_id: member, count: 1 }),
@@ -169,7 +170,7 @@ pub async fn erase_all(
 /// Where a core preview is for, and for whom.
 #[derive(Debug, Default, Deserialize)]
 pub struct CoreQuery {
-    pub channel: Option<OldId>,
+    pub channel: Option<Id>,
     pub thread: Option<Id>,
     /// The person it would work for (oneself when not given).
     pub asker: Option<OldId>,
@@ -291,7 +292,7 @@ pub async fn decide(
 fn of_me(memories: Vec<Memory>, me: OldId) -> Vec<Memory> {
     memories
         .into_iter()
-        .filter(|m| m.subject_id == Some(me) || (m.audience == Audience::Member && m.audience_id == Some(me)))
+        .filter(|m| m.subject_id == Some(me) || (m.audience == Audience::Member && m.audience_id == Some(crate::ids::person(me))))
         .collect()
 }
 
@@ -330,9 +331,10 @@ pub async fn erase_mine(
 pub async fn of_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<MemoryQuery>,
 ) -> ApiResult<Json<MemoryList>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let channel = crate::chat::channel_by_id(&state.db, id).await?;
     let viewer = Viewer::of(&state.db, &me).await?;
     let Some(channel) = channel.filter(|c| viewer.head || c.members.contains(&me.id)) else {
@@ -445,10 +447,11 @@ pub async fn history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
     use crate::agent_tools::tests::workspace;
     use crate::memory::{New, insert};
 
-    fn new(agent: OldId, audience: Audience, audience_id: Option<OldId>, text: &str) -> New {
+    fn new(agent: OldId, audience: Audience, audience_id: Option<Id>, text: &str) -> New {
         New {
             agent_id: agent,
             kind: MemoryKind::Fact,
@@ -473,12 +476,12 @@ mod tests {
         let (state, _data, users) = workspace("memory-api").await;
         let (ada, bo, cy, agent) = (&users[0], &users[1], &users[2], &users[3]);
         let db = &state.db;
-        let bo_private = insert(db, &new(agent.id, Audience::Member, Some(bo.id), "Bo is moving house.")).await.unwrap();
+        let bo_private = insert(db, &new(agent.id, Audience::Member, Some(crate::ids::person(bo.id)), "Bo is moving house.")).await.unwrap();
         let about_cy =
             insert(db, &New { subject_id: Some(cy.id), ..new(agent.id, Audience::Workspace, None, "Cy draws the icons.") })
                 .await
                 .unwrap();
-        let team = insert(db, &new(agent.id, Audience::Channel, Some(3), "The team ships on Monday.")).await.unwrap();
+        let team = insert(db, &new(agent.id, Audience::Channel, Some(c(3)), "The team ships on Monday.")).await.unwrap();
         let proposal = insert(
             db,
             &New { status: MemoryStatus::Proposed, ..new(agent.id, Audience::Workspace, None, "We moved to Fridays.") },
@@ -537,11 +540,11 @@ mod tests {
         assert!(crate::memory::by_id(db, bo_private.id).await.unwrap().is_none());
         // The channel's memories: its members read them, not a member of another; its lead changes them.
         let of_team =
-            |who: &User| of_channel(State(state.clone()), CurrentUser(who.clone()), Path(3), Query(MemoryQuery::default()));
+            |who: &User| of_channel(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(c(3))), Query(MemoryQuery::default()));
         let cy_sees = of_team(cy).await.unwrap().0;
         assert_eq!(cy_sees.memories.len(), 1);
         assert!(!cy_sees.memories[0].may_edit, "a member reads it, a lead changes it");
-        let design = of_channel(State(state.clone()), CurrentUser(bo.clone()), Path(2), Query(MemoryQuery::default())).await;
+        let design = of_channel(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(c(2))), Query(MemoryQuery::default())).await;
         assert!(matches!(design, Err(ApiError::NotFound(_))));
         // Proposals: a member cannot accept the workspace's; a head can.
         let by_bo = decide(
@@ -571,7 +574,7 @@ mod tests {
     async fn a_heads_preview_of_someone_elses_core_hides_their_private_memories() {
         let (state, _data, users) = workspace("memory-core-preview").await;
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
-        insert(&state.db, &new(agent.id, Audience::Member, Some(bo.id), "Bo is moving house.")).await.unwrap();
+        insert(&state.db, &new(agent.id, Audience::Member, Some(crate::ids::person(bo.id)), "Bo is moving house.")).await.unwrap();
         let preview = |asker: OldId| {
             core(
                 State(state.clone()),

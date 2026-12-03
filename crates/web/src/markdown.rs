@@ -16,14 +16,14 @@ use crate::highlight::{self, Lang};
 
 /// Where a note lives, to resolve its links and images; `None` for a message.
 pub struct NoteContext<'a> {
-    pub channel_id: i64,
+    pub channel_id: Id,
     /// The note's own path, `folder/Note.md`.
     pub path: &'a str,
 }
 
 /// Where a repository's document is (a README, say), to resolve its relative links and images.
 pub struct RepoContext<'a> {
-    pub channel_id: i64,
+    pub channel_id: Id,
     /// The branch, tag or commit shown.
     pub rev: &'a str,
     /// The folder the document is in (empty at the top).
@@ -215,7 +215,7 @@ struct Files<'a> {
     list: Option<&'a [Attachment]>,
     placed: Vec<Id>,
     /// The message's conversation and author, for its voice messages to play (none in a live draft).
-    from: Option<(OldId, OldId)>,
+    from: Option<(Id, OldId)>,
     /// Its voice messages are not placed: it is one voice message alone, which shows as its full player.
     voice_apart: bool,
 }
@@ -551,7 +551,7 @@ pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) ->
 /// its mark is (in a paragraph: in code, a link's words or a picture's description, by its name). Also says which
 /// files it placed: the others show after the text. A voice message placed shows as its pill, which plays (`from`: the
 /// message's conversation and author); a message that is one voice message alone places none (its full player shows).
-pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(OldId, OldId)>) -> (String, Vec<Id>) {
+pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(Id, OldId)>) -> (String, Vec<Id>) {
     let voice_apart = only_voice(source, files);
     let mut files = Files { list: Some(files), placed: Vec::new(), from, voice_apart };
     let html = render_in(source, usernames, Context::Message, &mut files);
@@ -841,14 +841,15 @@ mod tests {
         // In code, by its name and not placed; a voice message as its pill, which plays from its message; one of a
         // file it does not carry shows nothing; placed twice, a file shows once.
         let body = format!("`{}` {} {} {} {}", mark(f(2)), mark(f(3)), mark(f(9)), mark(f(1)), mark(f(1)));
-        let (html, placed) = render_message(&body, &[], &files, Some((7, 8)));
+        let (html, placed) = render_message(&body, &[], &files, Some((crate::test_ids::c(7), 8)));
         assert_eq!(placed, vec![f(3), f(1)]);
         assert!(html.contains("<code>notes.pdf</code>"), "{html}");
         assert_eq!(html.matches(r#"class="file-chip""#).count(), 1);
         assert!(
             html.contains(&format!(
-                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="0" data-channel="7" data-author="8""#,
-                f(3)
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="0" data-channel="{}" data-author="8""#,
+                f(3),
+                crate::test_ids::c(7)
             )),
             "{html}"
         );
@@ -890,7 +891,7 @@ mod tests {
         assert!(html.contains(">example.com/?c=hq&amp;file=x.md</span>"), "{html}");
         // Outside a message, no chips; in a note, `[[#channel/path]]` is a link to it.
         assert!(!render("[[#garden/Base.md]]", &[], None).contains("doc-chip"));
-        let note = NoteContext { channel_id: 1, path: "docs/Plan.md" };
+        let note = NoteContext { channel_id: crate::test_ids::c(1), path: "docs/Plan.md" };
         let html = render("Read [[#hq/Log.md#Today]] and [[Other]].", &[], Some(&note));
         assert!(html.contains(r##"<a href="/?c=hq&amp;file=Log.md#Today">"##), "{html}");
         assert!(html.contains(r##"href="#note:docs/Other.md""##), "{html}");
@@ -1031,7 +1032,7 @@ mod tests {
 
     #[test]
     fn a_readme_keeps_the_text_and_the_images_of_its_html() {
-        let repo = RepoContext { channel_id: 5, rev: "dev", folder: "docs" };
+        let repo = RepoContext { channel_id: crate::test_ids::c(5), rev: "dev", folder: "docs" };
         let html = render_repo(
             "<div align=\"center\"><img src=\"../img/logo.svg\" alt=\"Logo\"> <script>alert(1)</script></div>\n\n\
              <a href=\"https://x\"><img src=\"https://img.shields.io/x\" alt=\"badge\"></a>\n\n\
@@ -1039,7 +1040,7 @@ mod tests {
             &repo,
         );
         assert!(!html.contains("<script>") && !html.contains("<div") && !html.contains("alert"));
-        assert!(html.contains(r#"src="/api/channels/5/repository/blob?rev=dev&amp;path=img/logo.svg""#));
+        assert!(html.contains(&format!(r#"src="/api/channels/{}/repository/blob?rev=dev&amp;path=img/logo.svg""#, repo.channel_id)));
         assert!(!html.contains("shields.io"));
         assert!(html.contains(r##"href="#code:docs/guide.md""##));
         assert!(html.contains(r##"href="#code:src/""##));
@@ -1049,7 +1050,7 @@ mod tests {
 
     #[test]
     fn a_readme_reads_html_blocks_whole() {
-        let repo = RepoContext { channel_id: 5, rev: "dev", folder: "" };
+        let repo = RepoContext { channel_id: crate::test_ids::c(5), rev: "dev", folder: "" };
         let html = render_repo(
             "<!--\n  hidden notes\n-->\n<h1 align=\"center\">\n  Title\n</h1>\n<p>Intro</p>\n<img\n  src=\"docs/shot%201.png?raw=true\"\n  alt=\"Shot\" />\n<style>\nbody { color: red }\n</style>\n\n\
              Mail <security@example.com>, read [the guide](docs/User%20Guide.md), see ![x](img/a.png#gh-dark-mode-only).\n",
@@ -1057,7 +1058,10 @@ mod tests {
         );
         assert!(!html.contains("hidden notes") && !html.contains("&lt;!--") && !html.contains("color: red"));
         assert!(html.contains("Title") && html.contains("<br />") && html.contains("Intro"));
-        assert!(html.contains(r#"src="/api/channels/5/repository/blob?rev=dev&amp;path=docs/shot%201.png""#));
+        assert!(html.contains(&format!(
+            r#"src="/api/channels/{}/repository/blob?rev=dev&amp;path=docs/shot%201.png""#,
+            repo.channel_id
+        )));
         assert!(html.contains(r#"href="mailto:security@example.com""#));
         assert!(html.contains(r##"href="#code:docs/User%20Guide.md""##));
         assert!(html.contains(r#"path=img/a.png""#));
@@ -1065,7 +1069,7 @@ mod tests {
 
     #[test]
     fn wiki_links_resolve_in_the_folder() {
-        let note = NoteContext { channel_id: 1, path: "docs/Plan.md" };
+        let note = NoteContext { channel_id: crate::test_ids::c(1), path: "docs/Plan.md" };
         let html = render("see [[Ideas]], [[../Base|the base]] and [[Board.excalidraw]]", &[], Some(&note));
         assert!(html.contains("#note:docs/Ideas.md"));
         assert!(html.contains("#note:Base.md"));

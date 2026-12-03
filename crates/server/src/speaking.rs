@@ -151,6 +151,7 @@ pub fn with_note(due: &Due, input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn free_text_is_noted_once_for_the_next_input() {
@@ -205,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_draft_left_unsent_is_told_once_as_it_stands() {
-        let at = Seat::new((93_003, None), 7);
+        let at = Seat::new((c(93_003), None), 7);
         // None, or nothing in it: nothing to tell.
         assert!(!draft_to_tell(at, None) && !draft_to_tell(at, Some(" ".into())));
         // Left: told; left again as it was (kept on purpose), not again; changed, told again.
@@ -216,7 +217,7 @@ mod tests {
         assert!(!draft_to_tell(at, None));
         assert!(draft_to_tell(at, Some("Backups: fixed, tested".into())));
         // Each seat apart.
-        assert!(draft_to_tell(Seat::new((93_003, None), 8), Some("Backups: fixed, tested".into())));
+        assert!(draft_to_tell(Seat::new((c(93_003), None), 8), Some("Backups: fixed, tested".into())));
         // Not woken for it: its next input says so, once.
         draft_left(at.agent);
         let said = with_note(&take(at.agent), "Ada wrote to you.");

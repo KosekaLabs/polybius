@@ -1047,8 +1047,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                Folder { name: crate::layout::channel_folder(1), path: cache.clone(), updates: false },
-                Folder { name: crate::layout::channel_folder(1), path: copy.join("target"), updates: false },
+                Folder { name: crate::layout::channel_folder(crate::ids::c(1)), path: cache.clone(), updates: false },
+                Folder { name: crate::layout::channel_folder(crate::ids::c(1)), path: copy.join("target"), updates: false },
             ]
         );
         let policy = Policy { now, unused: 14 * DAY, limit: 100 * GB };

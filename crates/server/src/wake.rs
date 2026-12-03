@@ -213,12 +213,9 @@ mod tests {
     async fn the_agent_is_told_in_their_direct_conversation_for_it_alone() {
         let (state, data, users) = crate::agent_tools::tests::workspace("wake-tell").await;
         let (bo, agent) = (&users[1], &users[3]);
-        // (A place of its own: the jobs and the live sessions are the process's, and other tests work at the same time in
-        // the direct conversation their workspace opens first, channel 5. So its conversation is channel 9401.)
-        let wake_place = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (9400, 'channel', 'wake', 1, 0)";
-        state.db.conn().await.execute(wake_place, ()).await.unwrap();
+        // (A place of its own, as the jobs and the live sessions are the process's: a conversation made now has an
+        // identifier no other test's has.)
         let (direct, _) = crate::chat::direct_between(&state, agent.id, bo.id).await.unwrap();
-        assert_eq!(direct.id, 9401);
         let mut bos_page = state.live.connect_as(bo.id);
         let now = crate::db::now();
         let away = back(bo.id, now - 100 * MINUTE, now);

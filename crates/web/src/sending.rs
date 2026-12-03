@@ -304,7 +304,7 @@ fn bubble(store: Store, id: String) -> View {
 mod tests {
     use super::*;
     use crate::store::Upload;
-    use crate::test_ids::{f, m};
+    use crate::test_ids::{c, f, m};
 
     /// Where a file sits in a draft's text.
     const OBJECT: char = '\u{FFFC}';
@@ -350,8 +350,8 @@ mod tests {
     /// signed in on the page since, in a channel of the same id, nor to the same person in another workspace.
     #[test]
     fn a_message_on_its_way_shows_only_to_its_owner() {
-        let all = vec![leaving("a", (1, None), Vec::new()), leaving("b", (2, None), Vec::new())];
-        let ids = |owner: Option<&str>| shown_in(&all, (1, None), owner).map(|l| l.id.clone()).collect::<Vec<_>>();
+        let all = vec![leaving("a", (c(1), None), Vec::new()), leaving("b", (c(2), None), Vec::new())];
+        let ids = |owner: Option<&str>| shown_in(&all, (c(1), None), owner).map(|l| l.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(Some("5@2")), ["a"]);
         assert!(ids(Some("6@2")).is_empty());
         assert!(ids(Some("5@3")).is_empty());
@@ -361,7 +361,7 @@ mod tests {
     /// A message sent while its file uploads waits for it on its way, never in the box (it used to be refused there).
     #[test]
     fn a_message_goes_once_its_upload_is_in() {
-        let mut all = vec![leaving("a", (1, None), vec![upload("u1")])];
+        let mut all = vec![leaving("a", (c(1), None), vec![upload("u1")])];
         assert!(!may_go(&all, "a", false));
         settle_in(&mut all, "u1", Some(attachment(5)));
         assert!(may_go(&all, "a", false));
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_lost_upload_sends_the_message_back_at_once() {
-        let mut all = vec![leaving("a", (1, None), vec![upload("u1"), upload("u2")])];
+        let mut all = vec![leaving("a", (c(1), None), vec![upload("u1"), upload("u2")])];
         settle_in(&mut all, "u1", None);
         assert!(all[0].lost);
         assert!(may_go(&all, "a", false), "it does not wait for its other file");
@@ -380,9 +380,9 @@ mod tests {
     #[test]
     fn messages_leave_a_place_in_order() {
         let mut all = vec![
-            leaving("a", (1, None), vec![upload("u1")]),
-            leaving("b", (1, None), Vec::new()),
-            leaving("c", (2, None), Vec::new()),
+            leaving("a", (c(1), None), vec![upload("u1")]),
+            leaving("b", (c(1), None), Vec::new()),
+            leaving("c", (c(2), None), Vec::new()),
         ];
         assert!(!may_go(&all, "b", false), "the words wait for the file sent before them");
         assert!(may_go(&all, "b", true), "but not forever");
@@ -394,7 +394,7 @@ mod tests {
 
     fn message(n: i64, author: OldId, body: &str) -> Message {
         serde_json::from_value(serde_json::json!({
-            "id": m(n), "channel_id": 1, "author_id": author, "thread_root": null, "body": body,
+            "id": m(n), "channel_id": c(1), "author_id": author, "thread_root": null, "body": body,
             "created_at": n, "edited_at": null, "reply_count": 0,
         }))
         .unwrap()
@@ -407,7 +407,7 @@ mod tests {
     /// A voice message on its way shows as its pill, uploaded or not, never as a file to download.
     #[test]
     fn a_voice_message_on_its_way_keeps_its_look() {
-        let mut sent = leaving("a", (1, None), vec![DraftFile::Uploaded(voice(5)), upload("u1")]);
+        let mut sent = leaving("a", (c(1), None), vec![DraftFile::Uploaded(voice(5)), upload("u1")]);
         sent.draft.text = format!("Hi {OBJECT} and {OBJECT}");
         let shown = shown_of(&[], &sent);
         assert!(shown.files.is_empty(), "no voice message among the files");
@@ -415,7 +415,7 @@ mod tests {
         assert!(shown.html.contains("voice-chip") || shown.voices.iter().any(|v| v.id == f(5)), "the voice message as a pill");
         assert!(!shown.html.contains("file-chip"), "not as a file: {}", shown.html);
         // Still uploading, or still being recorded: a pill of its length.
-        let mut recording = leaving("b", (1, None), vec![DraftFile::Uploading(Upload { voice_ms: Some(3_000), ..up("u2") })]);
+        let mut recording = leaving("b", (c(1), None), vec![DraftFile::Uploading(Upload { voice_ms: Some(3_000), ..up("u2") })]);
         recording.voice_ms = Some(2_500);
         let shown = shown_of(&[], &recording);
         assert!(shown.uploading.is_empty());
@@ -433,7 +433,7 @@ mod tests {
     /// The answer lost (a phone's connection dying), the message already in the conversation is not sent back.
     #[test]
     fn a_message_the_server_took_is_seen() {
-        let mut sent = leaving("a", (1, None), Vec::new());
+        let mut sent = leaving("a", (c(1), None), Vec::new());
         assert!(!came_through(&[message(11, 7, "Hello")], 7, &sent), "not before it was given to the server");
         sent.body = Some("Hello".into());
         assert!(came_through(&[message(11, 7, "Hello")], 7, &sent));

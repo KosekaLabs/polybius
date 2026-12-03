@@ -10,7 +10,8 @@
 //!
 //! Everything is kept under its owner (`owner`): the person signed in and the workspace shown, since the browser's
 //! storage is the server's, shared by its workspaces, while a channel's id is only its workspace's. What was kept before
-//! the workspace was in the keys is taken in once (`take_in_old`).
+//! the workspace was in the keys is taken in once (`take_in_old`), and what was kept before identifiers, naming a
+//! conversation or a thread by its old number, takes the names it has now (`name_by_identifiers`).
 
 use std::cell::RefCell;
 
@@ -114,6 +115,12 @@ fn takes_old(noted: &str, slug: &str, slugs: &[&str]) -> bool {
 /// shows (one of the person's `slugs`), if it is theirs (`takes_old`): it is kept under the owner now, as if written
 /// here. Nothing kept is lost: what goes to no workspace now waits for the one it goes to.
 pub fn take_in_old(person: OldId, slug: &str, slugs: &[&str]) {
+    take_in_unowned(person, slug, slugs);
+    name_by_identifiers();
+}
+
+/// What `take_in_old` takes in: what was kept before the workspace was in the keys.
+fn take_in_unowned(person: OldId, slug: &str, slugs: &[&str]) {
     let Some(storage) = storage() else { return };
     let Some(noted) = storage.get_item(OLD_OWNER).ok().flatten() else { return };
     if nobody() || !takes_old(&noted, slug, slugs) {
@@ -140,12 +147,70 @@ pub fn take_in_old(person: OldId, slug: &str, slugs: &[&str]) {
     }
 }
 
+/// What follows the owner in a key kept under `prefix`, as it is named now, when it was kept before identifiers and
+/// named a conversation or a thread by its old number then: a draft's or a recording's place (`4-12`), a note's
+/// address (`/api/channels/4/note?path=a.md`).
+fn renamed_rest(prefix: &str, rest: &str) -> Option<String> {
+    let renamed = match prefix {
+        DRAFT_PREFIX | RECORDING_PREFIX => place_name(parse_place(rest)?),
+        NOTE_PREFIX => {
+            let (channel, after) = rest.strip_prefix("/api/channels/")?.split_once('/')?;
+            format!("/api/channels/{}/{after}", parse_channel(channel)?)
+        }
+        _ => return None,
+    };
+    (renamed != rest).then_some(renamed)
+}
+
+/// A key kept under an owner (`5@2`) before identifiers, as it is named now (`renamed_rest`): its prefix, its owner,
+/// what followed the owner then and what follows it now.
+fn renamed_key(key: &str) -> Option<(&'static str, &str, &str, String)> {
+    PREFIXES.iter().find_map(|prefix| {
+        let (owner, rest) = key.strip_prefix(prefix)?.split_once('-')?;
+        if !owner.contains('@') {
+            return None;
+        }
+        Some((*prefix, owner, rest, renamed_rest(prefix, rest)?))
+    })
+}
+
+/// Gives what this device kept before identifiers (anyone's), naming a conversation or a thread by its old number, the
+/// name it has now (`renamed_key`), once: so that it is found, changed and forgotten under that name, as what is kept
+/// now is. A recording's pieces, in IndexedDB, follow its note.
+fn name_by_identifiers() {
+    let Some(storage) = storage() else { return };
+    let mut moved = false;
+    for key in storage_keys() {
+        let Some((prefix, owner, before, now)) = renamed_key(&key) else { continue };
+        let Ok(Some(value)) = storage.get_item(&key) else { continue };
+        // (Kept under both names, the one it has now was written last: it stays.)
+        let renamed = format!("{prefix}{owner}-{now}");
+        let taken = storage.get_item(&renamed).ok().flatten().is_some() || storage.set_item(&renamed, &value).is_ok();
+        if taken {
+            let _ = storage.remove_item(&key);
+        }
+        if prefix == RECORDING_PREFIX {
+            MOVES.with(|moves| moves.borrow_mut().push((format!("{owner}:rec:{before}:"), format!("{owner}:rec:{now}:"))));
+            moved = true;
+        }
+    }
+    if moved && helper().is_some() {
+        ask_moves();
+    }
+}
+
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-/// What this device kept before identifiers names a file or a message by the number it had then: it names the
-/// identifier made from that number (`Id::of_number`) from now on.
+/// A conversation as something kept on this device names it: by its identifier, or, kept before identifiers, by its
+/// old number, which names the identifier made from it (`Id::of_number`).
+pub fn parse_channel(text: &str) -> Option<Id> {
+    Named::parse(text).map(|named| named.id(Kind::Channel))
+}
+
+/// What this device kept before identifiers names a conversation, a message or a file (`kind`) by the number it had
+/// then: it names the identifier made from that number (`Id::of_number`) from now on.
 pub fn upgrade_id(value: &mut serde_json::Value, kind: Kind) {
     if let Some(n) = value.as_i64() {
         *value = serde_json::Value::String(Id::of_number(kind, n).to_string());
@@ -187,15 +252,15 @@ fn place_name(key: DraftKey) -> String {
     }
 }
 
-/// A place from its name in a key; one kept before identifiers names its thread by its old number, which names the
-/// identifier made from it (`Id::of_number`).
+/// A place from its name in a key; one kept before identifiers names its conversation and its thread by their old
+/// numbers, which name the identifiers made from them (`Id::of_number`).
 fn parse_place(name: &str) -> Option<DraftKey> {
     let (channel, thread) = name.split_once('-')?;
     let thread = match Named::parse(thread)? {
         Named::Number(0) => None,
         named => Some(named.id(Kind::Message)),
     };
-    Some((channel.parse().ok()?, thread))
+    Some((parse_channel(channel)?, thread))
 }
 
 /// The browser storage's items whose key starts with `prefix`: what follows the prefix, and the value.
@@ -393,17 +458,26 @@ pub fn left_sending() -> Vec<(DraftKey, Draft)> {
     let mut found = Vec::new();
     for (id, text) in stored_under(&format!("{SENDING_PREFIX}{}-", me())) {
         forget_sending(&id);
-        let upgrade = |kept: &mut serde_json::Value| {
-            if let Some(thread) = kept.get_mut(0).and_then(|key| key.get_mut(1)) {
-                upgrade_id(thread, Kind::Message);
-            }
-            upgrade_draft(kept.get_mut(1));
-        };
-        if let Some(left) = read_kept::<(DraftKey, Draft)>(&text, upgrade) {
+        if let Some(left) = read_sending(&text) {
             found.push(left);
         }
     }
     found
+}
+
+/// A message on its way as kept (`keep_sending`), read; one kept before identifiers names its place's conversation and
+/// thread, and its files, by their old numbers.
+fn read_sending(text: &str) -> Option<(DraftKey, Draft)> {
+    read_kept(text, |kept| {
+        if let Some(key) = kept.get_mut(0) {
+            for (part, kind) in [(0, Kind::Channel), (1, Kind::Message)] {
+                if let Some(id) = key.get_mut(part) {
+                    upgrade_id(id, kind);
+                }
+            }
+        }
+        upgrade_draft(kept.get_mut(1));
+    })
 }
 
 /// A note's text not saved yet, and the version of the note it was written on (none for a note not loaded yet).
@@ -714,6 +788,7 @@ mod tests {
 
     use super::*;
     use crate::store::{DraftFile, Upload};
+    use crate::test_ids::{c, m};
 
     /// The file once numbered `n`, by the identifier made from that number.
     fn file(n: i64) -> DraftFile {
@@ -817,23 +892,27 @@ mod tests {
             Draft { text: "See \u{FFFC}\nAlso \u{FFFC}".into(), files: vec![file(3), file(4)] }
         );
         let (ada_here, ada_there, bo_here) = (owner_of(5, 2), owner_of(5, 3), owner_of(6, 2));
-        assert_eq!(draft_item_of(&ada_here, (4, None)), "polybius-draft-5@2-4-0");
-        assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&ada_there, (4, None)));
-        assert_ne!(draft_item_of(&ada_here, (4, None)), draft_item_of(&bo_here, (4, None)));
+        assert_eq!(draft_item_of(&ada_here, (c(4), None)), format!("polybius-draft-5@2-{}-0", c(4)));
+        assert_ne!(draft_item_of(&ada_here, (c(4), None)), draft_item_of(&ada_there, (c(4), None)));
+        assert_ne!(draft_item_of(&ada_here, (c(4), None)), draft_item_of(&bo_here, (c(4), None)));
         assert_eq!(upload_item_of(&ada_here, "u1"), "5@2:up:u1");
-        assert_eq!(recording_item_of(&ada_here, (4, Some(crate::test_ids::m(12)))), format!("polybius-recording-5@2-4-{}", crate::test_ids::m(12)));
-        assert_eq!(pieces_prefix_of(&ada_here, (4, None), 9), "5@2:rec:4-0:9:");
+        assert_eq!(recording_item_of(&ada_here, (c(4), Some(m(12)))), format!("polybius-recording-5@2-{}-{}", c(4), m(12)));
+        assert_eq!(pieces_prefix_of(&ada_here, (c(4), None), 9), format!("5@2:rec:{}-0:9:", c(4)));
     }
 
     #[test]
     fn places_are_named_and_read_back() {
+        let channel = Id::parse("q8w2e4r6t0yu").unwrap();
         let thread = Id::parse("k3j9x0aq2m7b").unwrap();
-        assert_eq!(place_name((4, None)), "4-0");
-        assert_eq!(place_name((4, Some(thread))), "4-k3j9x0aq2m7b");
-        assert_eq!(parse_place("4-0"), Some((4, None)));
-        assert_eq!(parse_place("4-k3j9x0aq2m7b"), Some((4, Some(thread))));
-        // One kept before identifiers: its thread's old number names the identifier made from it.
-        assert_eq!(parse_place("4-12"), Some((4, Some(Id::of_number(Kind::Message, 12)))));
+        assert_eq!(place_name((channel, None)), "q8w2e4r6t0yu-0");
+        assert_eq!(place_name((channel, Some(thread))), "q8w2e4r6t0yu-k3j9x0aq2m7b");
+        assert_eq!(parse_place("q8w2e4r6t0yu-0"), Some((channel, None)));
+        assert_eq!(parse_place("q8w2e4r6t0yu-k3j9x0aq2m7b"), Some((channel, Some(thread))));
+        // One kept before identifiers: its conversation's and its thread's old numbers name the identifiers made from
+        // them.
+        assert_eq!(parse_place("4-0"), Some((c(4), None)));
+        assert_eq!(parse_place("4-12"), Some((c(4), Some(m(12)))));
+        assert_eq!(parse_place("4-k3j9x0aq2m7b"), Some((c(4), Some(thread))));
         assert_eq!(parse_place("4"), None);
         assert_eq!(parse_place("x-1"), None);
         assert_eq!(parse_place("4-nope"), None);
@@ -873,6 +952,33 @@ mod tests {
         let note = r#"{"id":3,"mime":"audio/webm","ms":1200,"at":5.0,"with":{"text":"","files":[{"Uploaded":{"id":7,
             "name":"7.png","mime":"image/png","size":1,"kind":"image","duration_ms":null,"transcript":null}}]}}"#;
         assert_eq!(read_recording_note(note).and_then(|n| n.with).map(|d| d.files), Some(vec![file(7)]));
+        // A message on its way, in the thread 12 of the conversation 4.
+        let sending = r#"[[4,12],{"text":"Hi \ufffc","files":[{"Uploaded":{"id":7,"name":"7.png","mime":"image/png",
+            "size":1,"kind":"image","duration_ms":null,"transcript":null}}]}]"#;
+        let left = Draft { text: "Hi \u{FFFC}".into(), files: vec![file(7)] };
+        assert_eq!(read_sending(sending), Some(((c(4), Some(m(12))), left.clone())));
+        let now = serde_json::to_string(&((c(4), Some(m(12))), &left)).unwrap();
+        assert_eq!(read_sending(&now), Some(((c(4), Some(m(12))), left)));
+        // The keys that named a conversation or a thread by its old number take the names they have now, once; the
+        // keys of before the workspace was in them wait for `take_in_old`, and what has its name now stays.
+        let renamed = |key: &str| renamed_key(key).map(|(prefix, owner, _, now)| format!("{prefix}{owner}-{now}"));
+        assert_eq!(renamed("polybius-draft-5@2-4-0"), Some(format!("polybius-draft-5@2-{}-0", c(4))));
+        assert_eq!(renamed("polybius-recording-5@2-4-12"), Some(format!("polybius-recording-5@2-{}-{}", c(4), m(12))));
+        assert_eq!(
+            renamed("polybius-note-5@2-/api/channels/4/note?path=a-b.md"),
+            Some(format!("polybius-note-5@2-/api/channels/{}/note?path=a-b.md", c(4)))
+        );
+        assert_eq!(renamed_key("polybius-recording-5@2-4-12").map(|(_, _, before, _)| before), Some("4-12"));
+        let kept_now = [
+            format!("polybius-draft-5@2-{}-0", c(4)),
+            format!("polybius-note-5@2-/api/channels/{}/note?path=a.md", c(4)),
+            "polybius-draft-5-4-0".to_owned(),
+            "polybius-sending-5@2-4-0".to_owned(),
+            "polybius-workspace".to_owned(),
+        ];
+        for key in kept_now {
+            assert_eq!(renamed(&key), None, "{key}");
+        }
     }
 
     #[test]

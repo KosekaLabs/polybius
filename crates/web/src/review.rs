@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use polybius_protocol::{FileChange, Id, OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, NewMessage, PatchLine, Side};
+use polybius_protocol::{FileChange, Id, LineAnchor, LineComment, LineKind, Message, NewAnchor, NewMessage, PatchLine, Side};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -220,7 +220,7 @@ pub fn quote(anchor: &LineAnchor, open: Option<Rc<dyn Fn()>>) -> View {
 #[derive(Clone, Copy)]
 pub struct Review {
     pub store: Store,
-    pub channel: OldId,
+    pub channel: Id,
     /// The pull request's card, whose thread holds the comments.
     pub thread: Id,
     /// The changes shown: where the branches part, and the proposed branch's tip.

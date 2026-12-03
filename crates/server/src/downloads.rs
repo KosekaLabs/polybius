@@ -238,7 +238,7 @@ async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{f, m};
+    use crate::ids::{c, f, m};
 
     #[test]
     fn a_download_is_asked_for_or_a_file_the_page_cannot_show() {
@@ -338,8 +338,8 @@ mod tests {
         }
         let say =
             |attachments| polybius_protocol::NewMessage { body: "Here.".into(), thread_root: None, attachments, anchor: None };
-        crate::chat::post_anchored(&state, 3, agent, say(vec![f(1)]), None).await.unwrap();
-        crate::chat::post_anchored(&state, 3, bo, say(vec![f(2)]), None).await.unwrap();
+        crate::chat::post_anchored(&state, c(3), agent, say(vec![f(1)]), None).await.unwrap();
+        crate::chat::post_anchored(&state, c(3), bo, say(vec![f(2)]), None).await.unwrap();
         let fetch = async |who: &User, id: Id, query: &str, range: Option<&str>| {
             let mut request = Request::builder().uri(format!("/api/files/{id}{query}"));
             if let Some(range) = range {

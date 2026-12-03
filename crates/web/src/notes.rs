@@ -10,7 +10,7 @@ use std::{
 
 use gloo_timers::callback::Timeout;
 use js_sys::{Array, Function, Promise, Reflect};
-use polybius_protocol::{Entry, EntryKind, OldId, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon};
+use polybius_protocol::{Entry, EntryKind, Id, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -346,7 +346,7 @@ enum RowAction {
 }
 
 /// Downloads a file of the tree, or a folder as a ZIP, as a link would.
-fn download(channel_id: Option<OldId>, path: &str, folder: bool) {
+fn download(channel_id: Option<Id>, path: &str, folder: bool) {
     let Some(channel_id) = channel_id else { return };
     let url = if folder {
         format!("/api/channels/{channel_id}/archive?path={}", markdown::encode(path))
@@ -387,7 +387,7 @@ fn confirm(message: &str) -> bool {
 
 /// Reloads the tree of the conversation open. A direct conversation has none: the pane stays made while one is open
 /// (it went back to the chat), and asks for nothing.
-fn load_tree(store: Store, channel_id: OldId) {
+fn load_tree(store: Store, channel_id: Id) {
     if store.channel(channel_id).is_some_and(|c| c.kind == polybius_protocol::ChannelKind::Direct) {
         return;
     }
@@ -1105,7 +1105,7 @@ pub fn Folder() -> View {
 }
 
 /// The icon of a file or a folder (`store.icon_target`), chosen by describing it.
-pub fn entry_icon(store: Store, channel_id: OldId) -> View {
+pub fn entry_icon(store: Store, channel_id: Id) -> View {
     let Some(path) = store.icon_target.get_clone_untracked() else { return view! {} };
     let current = store.tree.with_untracked(|t| t.iter().find(|e| e.path == path).and_then(|e| e.icon.clone()));
     let had = current.is_some();
@@ -1189,7 +1189,7 @@ fn viewer(store: Store) -> View {
     view! { section(class=class) { (pane()) } }
 }
 
-fn file_view(store: Store, channel_id: OldId, path: String) -> View {
+fn file_view(store: Store, channel_id: Id, path: String) -> View {
     let url = format!("/api/channels/{channel_id}/raw?path={}", markdown::encode(&path));
     let download = format!("{url}&download=true");
     let name = name_of(&path).to_owned();
@@ -1262,7 +1262,7 @@ impl Saving {
 /// A note's title is its name (`polybius_protocol::titles`): once one is done editing a note whose `#` title no longer
 /// says its name, the note is renamed to it (the server keeps the title as it moves it), and follows if it is still
 /// open. Nothing when the save was refused, or the title cannot name a file (a `/` in it, say).
-fn follow_title(store: Store, channel_id: OldId, path: &str, saving: &Saving) {
+fn follow_title(store: Store, channel_id: Id, path: &str, saving: &Saving) {
     use polybius_protocol::titles;
     saving.edited.set(false);
     if saving.blocked.get() || !in_notes(path) {
@@ -1358,12 +1358,12 @@ struct TextFile {
     timer: Rc<RefCell<Option<Timeout>>>,
     after: Rc<dyn Fn()>,
     load: Rc<dyn Fn()>,
-    channel_id: OldId,
+    channel_id: Id,
     path: String,
 }
 
 impl TextFile {
-    fn open(store: Store, channel_id: OldId, path: &str) -> Self {
+    fn open(store: Store, channel_id: Id, path: &str) -> Self {
         let content = create_signal(String::new());
         let loaded = create_signal(false);
         let dirty = create_signal(false);
@@ -1452,7 +1452,7 @@ impl TextFile {
                 let version = store.code_version.get();
                 let committed = version != seen_version.replace(version);
                 let here =
-                    |c: &Option<(OldId, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
+                    |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
                 let saved_here = store.folder_changed.with(here) || store.note_saved.with(here);
                 if committed || saved_here {
                     load();
@@ -1572,7 +1572,7 @@ impl TextFile {
 }
 
 /// A note: rendered, or edited in place and saved a second after the last keystroke.
-fn note_view(store: Store, channel_id: OldId, path: String) -> View {
+fn note_view(store: Store, channel_id: Id, path: String) -> View {
     let file = TextFile::open(store, channel_id, &path);
     let (content, loaded) = (file.content, file.loaded);
     let editing = create_signal(false);
@@ -1636,7 +1636,7 @@ fn note_view(store: Store, channel_id: OldId, path: String) -> View {
 /// A page (an HTML file): shown in a frame of its own (`page.rs`: sandboxed, following the theme, reading its channel's
 /// data folder through this page), filling the whole pane. Its code is never shown: agents make and change pages, and
 /// people use them (or download them, from the tree's menu). A change made elsewhere shows at once.
-fn page_view(store: Store, channel_id: OldId, path: String) -> View {
+fn page_view(store: Store, channel_id: Id, path: String) -> View {
     let file = TextFile::open(store, channel_id, &path);
     let (content, loaded) = (file.content, file.loaded);
     let code = create_signal(false);
@@ -1832,7 +1832,7 @@ type Mounted = Option<(JsValue, web_sys::Element, Closure<dyn FnMut(String)>)>;
 /// A whiteboard: Excalidraw mounted in the page. Each change is saved a second later on the version it was drawn on;
 /// when someone else saved the board meanwhile, it reloads with their version (if nothing is unsaved here), and a save
 /// that would overwrite theirs is refused and said.
-fn whiteboard(store: Store, channel_id: OldId, path: String) -> View {
+fn whiteboard(store: Store, channel_id: Id, path: String) -> View {
     let host = create_node_ref();
     let status = create_signal(tr("Loading…"));
     let mounted: Rc<RefCell<Mounted>> = Rc::default();
@@ -1910,7 +1910,7 @@ fn whiteboard(store: Store, channel_id: OldId, path: String) -> View {
             // Saved by someone in the Files pane, or perhaps changed by a commit from elsewhere.
             let version = store.code_version.get();
             let committed = version != seen_version.replace(version);
-            let here = |c: &Option<(OldId, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
+            let here = |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);
             let saved_here = store.folder_changed.with(here) || store.note_saved.with(here);
             if !(committed || saved_here) || mounted.borrow().is_none() {
                 return;

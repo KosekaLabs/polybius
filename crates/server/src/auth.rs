@@ -501,11 +501,12 @@ mod tests {
         // The admin makes a channel: someone invited then joins it only once the admin adds them.
         db.conn()
             .await
-            .execute_batch(
-                "INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                 VALUES ('channel', 'design', 'Design', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0);",
-            )
+            .execute_batch(&format!(
+                "INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'design', 'Design', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0);",
+                c1 = crate::ids::c(1)
+            ))
             .await
             .unwrap();
         let invite = create_invite(&state, Some(ada.id)).await.unwrap();

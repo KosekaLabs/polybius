@@ -22,7 +22,7 @@ use super::{
     run::{Out, run},
 };
 use crate::{
-    ids::m,
+    ids::{c, m},
     harness::{Harness, HarnessEvent, SessionSpec, ToolKind},
     providers::Api,
 };
@@ -410,7 +410,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
     command.env("POLYBIUS_NATIVE_CONFIG", &path);
-    let place: crate::jobs::Place = (91, None);
+    let place: crate::jobs::Place = (c(91), None);
     let seat = crate::jobs::Seat::new(place, users[3].id);
     let _turn = crate::resident::tests::agent_turn(users[3].id).await;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -883,8 +883,8 @@ async fn an_anthropic_conversation_compacted_with_its_cache_and_the_open_request
     let (state, data, users) = crate::agent_tools::tests::workspace("native-compact-anthropic").await;
     let (bo, claude) = (&users[1], &users[3]);
     // Bo asked the agent in #team's thread of message 1: the request is open.
-    crate::pending::accept(&state.db, m(2), (3, Some(m(1))), bo.id, claude.id).await;
-    let caller = crate::agent_tools::Caller { place: Some((3, Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
+    crate::pending::accept(&state.db, m(2), (c(3), Some(m(1))), bo.id, claude.id).await;
+    let caller = crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
     let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
     let folder = folder("compact-anthropic");
     earlier(&folder, 8, 0, 20_000);
@@ -954,11 +954,11 @@ async fn an_anthropic_conversation_compacted_with_its_cache_and_the_open_request
 async fn the_server_lists_the_requests_open_for_a_session() {
     let (state, data, users) = crate::agent_tools::tests::workspace("native-requests").await;
     let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
-    crate::pending::accept(&state.db, m(2), (3, Some(m(1))), bo.id, claude.id).await;
-    crate::pending::accept(&state.db, m(3), (3, Some(m(1))), ada.id, claude.id).await;
-    crate::pending::accept(&state.db, m(4), (1, None), ada.id, claude.id).await;
-    crate::pending::accept(&state.db, m(5), (3, Some(m(1))), ada.id, 99).await;
-    let caller = crate::agent_tools::Caller { place: Some((3, Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
+    crate::pending::accept(&state.db, m(2), (c(3), Some(m(1))), bo.id, claude.id).await;
+    crate::pending::accept(&state.db, m(3), (c(3), Some(m(1))), ada.id, claude.id).await;
+    crate::pending::accept(&state.db, m(4), (c(1), None), ada.id, claude.id).await;
+    crate::pending::accept(&state.db, m(5), (c(3), Some(m(1))), ada.id, 99).await;
+    let caller = crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
     let answer = crate::context::requests(&state, &caller).await;
     assert_eq!(answer["ok"], true);
     // (The agent's one session's, whatever place; never another agent's.)
@@ -976,7 +976,7 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     assert_eq!(over["requests"], answer["requests"]);
     // Answered, a request is no longer open.
     crate::pending::answered(&state.db, claude.id, &[m(2)]).await;
-    let answer = crate::context::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
+    let answer = crate::context::requests(&state, &crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
     assert_eq!(answer["requests"].as_array().unwrap().len(), 2);
     // From wherever the session is asked: the same.
     assert_eq!(crate::context::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], answer["requests"]);

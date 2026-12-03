@@ -6,7 +6,7 @@
 //! remembered is proposed and `forget` is off.
 
 use polybius_protocol::{
-    Channel, ChannelKind, OldId, User,
+    Channel, ChannelKind, Id, OldId, User,
     memory::{Audience, Memory, MemoryKind, MemoryStatus, clean_key, clean_text},
 };
 use serde_json::{Value, json};
@@ -200,7 +200,10 @@ fn channel_named<'a>(channels: &'a [Channel], name: &str) -> Option<&'a Channel>
         .filter(open)
         .find(|c| c.name.eq_ignore_ascii_case(name))
         .or_else(|| channels.iter().filter(open).find(|c| c.shown_name().eq_ignore_ascii_case(name)))
-        .or_else(|| name.parse::<OldId>().ok().and_then(|id| channels.iter().filter(open).find(|c| c.id == id)))
+        .or_else(|| {
+            let id = polybius_protocol::Named::parse(name)?.id(polybius_protocol::Kind::Channel);
+            channels.iter().filter(open).find(|c| c.id == id)
+        })
 }
 
 /// Where a memory goes, from what the agent gave (`given`), for `asker` working in `place`: the conversation's by
@@ -214,14 +217,14 @@ fn audience_for(
     users: &[User],
     channels: &[Channel],
     importing: bool,
-) -> Result<(Audience, Option<OldId>), String> {
+) -> Result<(Audience, Option<Id>), String> {
     let here = || match place {
         Some(c) if c.kind == ChannelKind::Channel => Ok((Audience::Channel, Some(c.id))),
         _ => Err("This is not a channel: give one as #name, or another audience.".to_owned()),
     };
     let Some(given) = given else {
         return Ok(match place {
-            Some(c) if c.kind == ChannelKind::Direct => (Audience::Member, Some(asker.id)),
+            Some(c) if c.kind == ChannelKind::Direct => (Audience::Member, Some(crate::ids::person(asker.id))),
             Some(c) => (Audience::Channel, Some(c.id)),
             None => (Audience::Agent, None),
         });
@@ -229,7 +232,7 @@ fn audience_for(
     match given.to_lowercase().as_str() {
         "workspace" | "everyone" => Ok((Audience::Workspace, None)),
         "agent" | "own" | "mine" | "yours" => Ok((Audience::Agent, None)),
-        "member" | "private" => Ok((Audience::Member, Some(asker.id))),
+        "member" | "private" => Ok((Audience::Member, Some(crate::ids::person(asker.id)))),
         "channel" => here(),
         name if name.starts_with('#') || name.starts_with('\u{FF03}') => {
             let name = name.trim_start_matches(['#', '\u{FF03}']);
@@ -245,9 +248,9 @@ fn audience_for(
         named if named.starts_with('@') || named.starts_with('\u{FF20}') => {
             let party = super::party_named(users, named).ok_or_else(|| format!("No one here is called {named}."))?;
             if party.id == asker.id {
-                Ok((Audience::Member, Some(asker.id)))
+                Ok((Audience::Member, Some(crate::ids::person(asker.id))))
             } else if importing && !party.is_agent {
-                Ok((Audience::Member, Some(party.id)))
+                Ok((Audience::Member, Some(crate::ids::person(party.id))))
             } else {
                 Err(format!(
                     "A private memory is only ever the person you work for ({}): for something about {}, give `about` \
@@ -553,6 +556,7 @@ async fn core(state: &AppState, caller: &Caller) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
     use crate::agent_tools::tests::{caller, workspace};
 
     /// Ada (head), Bo and Cy (members), the agent; #general (1: Ada, Bo, agent), #design (2: Cy), #team (3: Bo, Cy,
@@ -564,8 +568,8 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO channels (kind, name, created_by, created_at) VALUES ('direct', '', 2, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (5, 2, 0), (5, 4, 0);",
+                &format!("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c5}', 'direct', '', 2, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c5}', 2, 0), ('{c5}', 4, 0);", c5 = c(5)),
             )
             .await
             .unwrap();
@@ -598,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn facts_replace_under_their_key_and_episodes_add_up() {
         let (state, users) = set().await;
-        let bo_dm = at(&users, 1, Some((5, None)));
+        let bo_dm = at(&users, 1, Some((c(5), None)));
         let first =
             tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "key": "Bo.Language", "text": "Bo writes in French." }))
                 .await
@@ -629,7 +633,7 @@ mod tests {
     #[tokio::test]
     async fn a_fact_without_a_key_is_checked_against_the_close_ones_first() {
         let (state, users) = set().await;
-        let bo_team = at(&users, 1, Some((3, None)));
+        let bo_team = at(&users, 1, Some((c(3), None)));
         let kept =
             tool(&state, &bo_team, "remember", json!({ "kind": "fact", "text": "The team lunch is at noon on Fridays." }))
                 .await
@@ -656,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn every_memory_is_recalled_with_whose_it_is() {
         let (state, users) = set().await;
-        let bo_dm = at(&users, 1, Some((5, None)));
+        let bo_dm = at(&users, 1, Some((c(5), None)));
         tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "text": "Bo's secret plan is a surprise party." }))
             .await
             .unwrap();
@@ -666,7 +670,7 @@ mod tests {
         // Whoever asks, the agent recalls both, each saying whose it is: it checks what it may tell them (`may`). The
         // core written for another's session never holds Bo's private one.
         for asker in [2, 0] {
-            let other = at(&users, asker, Some((1, None)));
+            let other = at(&users, asker, Some((c(1), None)));
             let found =
                 tool(&state, &other, "recall", json!({ "query": "secret plan surprise party team ships" })).await.unwrap();
             let memories = found["memories"].as_array().unwrap();
@@ -692,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn the_workspaces_memories_from_a_member_are_proposed_and_only_a_head_has_them_forgotten() {
         let (state, users) = set().await;
-        let bo = at(&users, 1, Some((1, None)));
+        let bo = at(&users, 1, Some((c(1), None)));
         let proposed = tool(
             &state,
             &bo,
@@ -703,7 +707,7 @@ mod tests {
         .unwrap();
         assert_eq!(proposed["proposed"], true);
         assert!(tool(&state, &bo, "recall", json!({ "query": "release" })).await.unwrap()["found"] == 0, "not recalled yet");
-        let ada = at(&users, 0, Some((1, None)));
+        let ada = at(&users, 0, Some((c(1), None)));
         let active = tool(
             &state,
             &ada,
@@ -719,10 +723,10 @@ mod tests {
         tool(&state, &ada, "forget", json!({ "id": id, "reason": "moved" })).await.unwrap();
         assert_eq!(tool(&state, &ada, "recall", json!({ "query": "office Paris" })).await.unwrap()["found"], 0);
         // Forgetting what one may not recall says there is no such memory.
-        let bo_dm = at(&users, 1, Some((5, None)));
+        let bo_dm = at(&users, 1, Some((c(5), None)));
         let private =
             tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "text": "Bo is away next week." })).await.unwrap();
-        let cy = at(&users, 2, Some((3, None)));
+        let cy = at(&users, 2, Some((c(3), None)));
         let refused = tool(&state, &cy, "forget", json!({ "id": private["id"], "reason": "no" })).await;
         assert!(refused.unwrap_err().contains("no memory"));
     }
@@ -730,7 +734,7 @@ mod tests {
     #[tokio::test]
     async fn a_member_never_changes_at_once_what_reaches_other_askers() {
         let (state, users) = set().await;
-        let (ada, bo) = (at(&users, 0, Some((1, None))), at(&users, 1, Some((1, None))));
+        let (ada, bo) = (at(&users, 0, Some((c(1), None))), at(&users, 1, Some((c(1), None))));
         // The agent's own memory reaches every asker, a head included: from a member, it is proposed.
         let own = json!({ "kind": "fact", "audience": "agent", "key": "deploy", "pin": true, "text": "Run X first." });
         let proposed = tool(&state, &bo, "remember", own).await.unwrap();
@@ -784,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn skills_take_a_slug_and_replace() {
         let (state, users) = set().await;
-        let ada = at(&users, 0, Some((1, None)));
+        let ada = at(&users, 0, Some((c(1), None)));
         assert!(tool(&state, &ada, "remember", json!({ "kind": "skill", "text": "Run the script." })).await.is_err());
         let skill = tool(
             &state,

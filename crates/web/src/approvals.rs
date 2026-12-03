@@ -6,7 +6,7 @@
 //! decides it, however far back in the conversation it is, and every page showing it changes as soon as one does.
 //! (Cards from before that rule may say they expired: they stay so.)
 
-use polybius_protocol::{Decide, HeldCommits, OldId, PermissionRequest, TerminalRead, access::Act};
+use polybius_protocol::{Decide, HeldCommits, Id, OldId, PermissionRequest, TerminalRead, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -21,7 +21,7 @@ use crate::{
 /// decide (the workspace's `AGENTS.md` or held commits: the heads; a channel's `AGENTS.md`: its leads and the heads) for
 /// as long as it waits, and whom it waits for; then who decided, and when. `author`: the agent who asks (the card's
 /// message's author); `channel`: the conversation the card is in.
-pub fn card(store: Store, request: PermissionRequest, author: OldId, channel: OldId) -> View {
+pub fn card(store: Store, request: PermissionRequest, author: OldId, channel: Id) -> View {
     let id = request.id;
     let me = store.me.with_untracked(Clone::clone);
     // (A proposal for the workspace's instructions, shown as its diff: its cards from before heads say `admin`.)

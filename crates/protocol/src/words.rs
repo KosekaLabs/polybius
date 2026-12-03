@@ -183,6 +183,12 @@ impl From<&String> for Value {
     }
 }
 
+impl From<crate::Id> for Value {
+    fn from(id: crate::Id) -> Self {
+        Value::Text(id.to_string())
+    }
+}
+
 impl From<Words> for Value {
     fn from(words: Words) -> Self {
         Value::Words(Box::new(words))

@@ -136,7 +136,7 @@ mod tests {
             kind: RunningKind::Command,
             id: "b1".into(),
             what: "Run the tests".into(),
-            channel_id: 1,
+            channel_id: crate::test_ids::c(1),
             thread,
             place: place.into(),
             since: 0,

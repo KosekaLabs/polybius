@@ -15,7 +15,7 @@ use axum::{
     http::request::Parts,
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, HeadGrant, OldId, Powers, Role, User,
+    Channel, ChannelKind, Event, HeadGrant, Id, OldId, Powers, Role, User,
     access::{self, Act, Standing},
     words::{Notice, words},
 };
@@ -419,8 +419,9 @@ pub fn may_leave(channel: &Channel, user_id: OldId) -> ApiResult<()> {
 pub async fn grant_lead(
     State(state): State<AppState>,
     access: Access,
-    Path((id, user_id)): Path<(OldId, OldId)>,
+    Path((id, user_id)): Path<(polybius_protocol::Named, OldId)>,
 ) -> ApiResult<Json<Channel>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     change_lead(state, access, id, user_id, true).await
 }
 
@@ -428,12 +429,13 @@ pub async fn grant_lead(
 pub async fn revoke_lead(
     State(state): State<AppState>,
     access: Access,
-    Path((id, user_id)): Path<(OldId, OldId)>,
+    Path((id, user_id)): Path<(polybius_protocol::Named, OldId)>,
 ) -> ApiResult<Json<Channel>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     change_lead(state, access, id, user_id, false).await
 }
 
-async fn change_lead(state: AppState, access: Access, id: OldId, user_id: OldId, on: bool) -> ApiResult<Json<Channel>> {
+async fn change_lead(state: AppState, access: Access, id: Id, user_id: OldId, on: bool) -> ApiResult<Json<Channel>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
         let channel = crate::chat::channel_to_run(&state.db, id, &access).await?;
@@ -483,6 +485,7 @@ pub async fn settle(state: &AppState) -> ApiResult<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
 
     fn grant(user_id: OldId, power: &str, granted_by: Option<OldId>) -> Grant {
         Grant { user_id, power: power.into(), granted_by }
@@ -546,12 +549,12 @@ pub(crate) mod tests {
             let db = db.clone();
             async move { crate::chat::channel_by_id(&db, id).await.unwrap().unwrap() }
         };
-        let design = channel(1).await;
+        let design = channel(c(1)).await;
         let mut leads = design.leads.clone();
         leads.sort_unstable();
         assert_eq!((design.members, leads), (vec![1, 2, 3, 4], vec![1, 2]));
-        assert_eq!(channel(2).await.leads, [1]);
-        let (old, direct) = (channel(3).await, channel(4).await);
+        assert_eq!(channel(c(2)).await.leads, [1]);
+        let (old, direct) = (channel(c(3)).await, channel(c(4)).await);
         assert!(old.members.is_empty() && old.leads.is_empty() && direct.leads.is_empty());
         assert_eq!(direct.members, [1, 4]);
         assert_eq!(admins(&db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
@@ -566,21 +569,22 @@ pub(crate) mod tests {
             let db = db.clone();
             async move { crate::chat::channel_by_id(&db, id).await.unwrap().unwrap() }
         };
-        db.conn().await.execute_batch("UPDATE members SET role = 'member' WHERE channel_id = 2;").await.unwrap();
+        db.conn().await.execute("UPDATE members SET role = 'member' WHERE channel_id = ?1", [c(2)]).await.unwrap();
         settle(&state).await.unwrap();
-        assert_eq!(channel(2).await.leads, [3]);
+        assert_eq!(channel(c(2)).await.leads, [3]);
         db.conn()
             .await
-            .execute_batch(
-                "DELETE FROM members WHERE channel_id = 2 AND user_id = 3; UPDATE members SET role = 'member';
+            .execute_batch(&format!(
+                "DELETE FROM members WHERE channel_id = '{}' AND user_id = 3; UPDATE members SET role = 'member';
                  UPDATE users SET role = 'member' WHERE id = 1;",
-            )
+                c(2)
+            ))
             .await
             .unwrap();
         settle(&state).await.unwrap();
-        assert_eq!(channel(2).await.leads, [1]);
+        assert_eq!(channel(c(2)).await.leads, [1]);
         assert_eq!(heads(&db).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
-        let mut leads = channel(1).await.leads;
+        let mut leads = channel(c(1)).await.leads;
         leads.sort_unstable();
         assert_eq!(leads, [2], "Bo made #design");
         drop((db, state));
@@ -649,13 +653,15 @@ pub(crate) mod tests {
         let plans = make("Plans", vec![bo.id]).await.unwrap();
         let secret = make("Secret", Vec::new()).await.unwrap();
         set_lead(&state, &design, bo.id, true).await.unwrap();
-        let lead = |by: User, id: OldId, user: OldId| {
+        let lead = |by: User, id: Id, user: OldId| {
             let state = state.clone();
-            async move { grant_lead(State(state.clone()), as_access(&state, &by).await, Path((id, user))).await }
+            async move {
+                grant_lead(State(state.clone()), as_access(&state, &by).await, Path((polybius_protocol::Named::Id(id), user))).await
+            }
         };
-        let rename = |by: &User, id: OldId| {
+        let rename = |by: &User, id: Id| {
             let form = Json(polybius_protocol::EditChannel { display_name: Some("Mine".into()), ..Default::default() });
-            crate::chat::edit_channel(State(state.clone()), CurrentUser(by.clone()), Path(id), form)
+            crate::chat::edit_channel(State(state.clone()), CurrentUser(by.clone()), Path(polybius_protocol::Named::Id(id)), form)
         };
         // A lead runs their own channel only: one they are in but do not lead, nothing; one they are not in, not found.
         assert!(lead(bo.clone(), design.id, cy.id).await.is_ok());

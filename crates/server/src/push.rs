@@ -489,6 +489,8 @@ const TEST_DELAY_SECONDS: u64 = 5;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
+    use polybius_protocol::Id;
 
     fn b64(text: &str) -> Vec<u8> {
         URL_SAFE_NO_PAD.decode(text).unwrap()
@@ -513,7 +515,7 @@ mod tests {
         use polybius_protocol::words::Notice;
         let message = |notice: Option<Notice>, attachments: serde_json::Value| -> Message {
             serde_json::from_value(serde_json::json!({
-                "id": crate::ids::m(1), "channel_id": 1, "author_id": 1, "thread_root": null, "body": "Ada stopped Claude before it finished.",
+                "id": crate::ids::m(1), "channel_id": crate::ids::c(1), "author_id": 1, "thread_root": null, "body": "Ada stopped Claude before it finished.",
                 "created_at": 0, "edited_at": null, "reply_count": 0, "attachments": attachments,
                 "notice": notice,
             }))
@@ -548,50 +550,50 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
                         ('claude', 'Claude', 'agent', 1, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at)
-                 VALUES ('channel', 'general', 1, 0), ('direct', '', 1, 0);
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', 1, 0), ('{c2}', 'direct', '', 1, 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0), (1, 4, 0), (2, 1, 0), (2, 2, 0);",
+                 VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c1}', 3, 0), ('{c1}', 4, 0), ('{c2}', 1, 0), ('{c2}', 2, 0);", c1 = c(1), c2 = c(2)),
             )
             .await
             .unwrap();
         let users = all_users(&state.db).await.unwrap();
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let say = async |channel: OldId, who: &User, body: &str, thread_root: Option<polybius_protocol::Id>| {
+        let say = async |channel: Id, who: &User, body: &str, thread_root: Option<polybius_protocol::Id>| {
             let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
             crate::chat::post_as(&state, channel, who, form).await.unwrap()
         };
         let told = |channel: &Channel, message: &Message| concerned(&users, channel, message, message.author_id);
 
         // A direct conversation: every message reaches the other person, outside threads and in a thread.
-        let (first, direct) = say(2, ada, "Look.", None).await;
+        let (first, direct) = say(c(2), ada, "Look.", None).await;
         assert_eq!(told(&direct, &first), [bo.id]);
-        let (reply, _) = say(2, ada, "And this.", Some(first.id)).await;
+        let (reply, _) = say(c(2), ada, "And this.", Some(first.id)).await;
         assert_eq!((reply.thread_root, told(&direct, &reply)), (Some(first.id), vec![bo.id]));
-        let (back, _) = say(2, bo, "Seen.", Some(first.id)).await;
+        let (back, _) = say(c(2), bo, "Seen.", Some(first.id)).await;
         assert_eq!(told(&direct, &back), [ada.id]);
 
         // A channel: a message that mentions no one reaches no one, outside threads...
-        let (asked, general) = say(1, bo, "Lunch?", None).await;
+        let (asked, general) = say(c(1), bo, "Lunch?", None).await;
         assert!(told(&general, &asked).is_empty());
         // ...nor in a thread, not even whoever began it and wrote in it.
-        say(1, bo, "At noon.", Some(asked.id)).await;
-        let (untagged, _) = say(1, ada, "Fine.", Some(asked.id)).await;
+        say(c(1), bo, "At noon.", Some(asked.id)).await;
+        let (untagged, _) = say(c(1), ada, "Fine.", Some(asked.id)).await;
         assert_eq!(untagged.thread_root, Some(asked.id));
         assert!(told(&general, &untagged).is_empty());
         // One that mentions someone reaches them, and them alone, outside threads and in a thread.
-        let (tagged, _) = say(1, ada, "@bo, where?", None).await;
+        let (tagged, _) = say(c(1), ada, "@bo, where?", None).await;
         assert_eq!(told(&general, &tagged), [bo.id]);
-        let (both, _) = say(1, ada, "@bo and @cy?", Some(asked.id)).await;
+        let (both, _) = say(c(1), ada, "@bo and @cy?", Some(asked.id)).await;
         assert_eq!(told(&general, &both), [bo.id, cy.id]);
         // Never its author, an agent, or someone whose handle only begins the same; nor someone not in the channel.
         let own = Message { body: "@ada @claude @cyril, see above.".into(), ..tagged.clone() };
         assert!(told(&general, &own).is_empty());
-        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 1 AND user_id = 3", ()).await.unwrap();
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        state.db.conn().await.execute(&format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = 3", c(1)), ()).await.unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         assert_eq!(told(&general, &both), [bo.id]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

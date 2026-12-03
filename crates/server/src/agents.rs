@@ -1781,6 +1781,7 @@ async fn openai(url: &str, key: Option<&str>, model: &str, system: &str, prompt:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
     use polybius_protocol::ChannelKind;
 
     use crate::providers::Api;
@@ -1799,7 +1800,7 @@ mod tests {
         };
         let message = Message {
             id: crate::ids::m(9),
-            channel_id: 1,
+            channel_id: c(1),
             author_id: 1,
             thread_root: None,
             body: format!("Look at this {} and tell me.", mark(crate::ids::f(1))),
@@ -1831,7 +1832,7 @@ mod tests {
 
     fn channel(kind: ChannelKind, members: Vec<OldId>) -> Channel {
         Channel {
-            id: 1,
+            id: c(1),
             kind,
             name: "general".into(),
             display_name: "General".into(),
@@ -1951,7 +1952,7 @@ mod tests {
         // (The message numbered `n` before identifiers, posted at the moment `n`.)
         let message = |n: i64, edited_at: Option<i64>| Message {
             id: crate::ids::m(n),
-            channel_id: 1,
+            channel_id: c(1),
             author_id: 1,
             thread_root: None,
             body: "Hello".into(),
@@ -2034,7 +2035,7 @@ mod tests {
         assert_eq!(hers.agent_home(), state.layout.root().join("agents/aria/home"));
         assert_ne!(mine.claude_config(), hers.claude_config());
         assert_ne!(mine.agent_session(), hers.agent_session());
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         assert_ne!(mine.copy_of(&general, None), hers.copy_of(&general, None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");
         // Its own choices from the start, not the first agent's, each filled in so it works at once.
@@ -2054,9 +2055,9 @@ mod tests {
         assert!(crate::agent_access::gpu_on(&state, aria.id).await && !crate::agent_access::gpu_on(&state, claude.id).await);
         // Its sessions are its own, in the same place.
         let five = crate::ids::m(5);
-        crate::jobs::keep(&state.db, (1, Some(five)), aria.id, "s-aria", Some(MessageAt { id: five, at: 5 }), 0).await;
-        assert!(crate::jobs::session(&state.db, (1, Some(five)), claude.id).await.is_none());
-        assert_eq!(crate::jobs::session(&state.db, (1, Some(five)), aria.id).await.unwrap().id, "s-aria");
+        crate::jobs::keep(&state.db, (c(1), Some(five)), aria.id, "s-aria", Some(MessageAt { id: five, at: 5 }), 0).await;
+        assert!(crate::jobs::session(&state.db, (c(1), Some(five)), claude.id).await.is_none());
+        assert_eq!(crate::jobs::session(&state.db, (c(1), Some(five)), aria.id).await.unwrap().id, "s-aria");
         // Its memory is its own.
         let memory = crate::memory::New {
             agent_id: aria.id,

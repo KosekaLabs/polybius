@@ -1677,7 +1677,7 @@ pub async fn membership_changed(state: &AppState, user: OldId) {
 /// stays: archived), wherever its process began. Waits until the work there has ended, `within` at most. The agents'
 /// channels are changed by the caller (see `membership_changed`), once the channel's rows say it is archived or gone: a
 /// container made anew earlier would still show it, and nothing would make it anew again.
-pub async fn leave_channel(state: &AppState, channel_id: OldId, members: &[OldId], deleted: bool, who: &str, within: Duration) {
+pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[OldId], deleted: bool, who: &str, within: Duration) {
     if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await {
         let folders = crate::withdraw::of_channel(&state.layout, &channel);
         // (What runs their jobs as it was, for those set before their folder on the server was kept, see
@@ -1721,7 +1721,7 @@ pub async fn leave_channel(state: &AppState, channel_id: OldId, members: &[OldId
 /// `membership_changed`). Waits until its work there has ended, `within` at most. Its tools refuse the channel from the
 /// moment its membership's row is gone. Added back before this runs, it changes nothing; added back while its session
 /// lets go, its copy stays (see `Task::let_go`).
-pub async fn agent_left_channel(state: &AppState, agent: OldId, channel_id: OldId, who: &str, within: Duration) {
+pub async fn agent_left_channel(state: &AppState, agent: OldId, channel_id: Id, who: &str, within: Duration) {
     // (Its membership's row was just removed: unless it is known to be back, its work there stops. Its session keeps its
     // copy until it can tell, see `Task::let_go`.)
     if session::membership(state, agent, channel_id).await == session::Membership::Member {
@@ -1805,18 +1805,18 @@ async fn withdraw_channel(state: &AppState, agent: OldId, channel: &Channel, fol
 /// tests share one server.
 #[cfg(test)]
 pub(crate) mod withdrawn {
-    use super::{AppState, OldId, PathBuf};
+    use super::{AppState, Id, OldId, PathBuf};
 
-    type Taken = (PathBuf, OldId, OldId, Vec<PathBuf>);
+    type Taken = (PathBuf, OldId, Id, Vec<PathBuf>);
 
     static TAKEN: std::sync::Mutex<Vec<Taken>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) fn record(state: &AppState, agent: OldId, channel: OldId, folders: &[PathBuf]) {
+    pub(super) fn record(state: &AppState, agent: OldId, channel: Id, folders: &[PathBuf]) {
         TAKEN.lock().unwrap().push((state.layout.root().to_owned(), agent, channel, folders.to_vec()));
     }
 
     /// The (agent, channel, folders) taken away in the workspace `state`, in order.
-    pub(crate) fn of(state: &AppState) -> Vec<(OldId, OldId, Vec<PathBuf>)> {
+    pub(crate) fn of(state: &AppState) -> Vec<(OldId, Id, Vec<PathBuf>)> {
         let root = state.layout.root();
         TAKEN.lock().unwrap().iter().filter(|t| t.0 == root).map(|t| (t.1, t.2, t.3.clone())).collect()
     }
@@ -1844,10 +1844,12 @@ pub async fn end_agent_work(agent: OldId, who: &str, within: Duration) {
 /// transcripts, and `inbox/<channel>-<thread>`, its messages' files), which hold its messages too. Nothing is followed
 /// through a link an agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (copies, agents, id) = (state.layout.channel_copies(channel), state.layout.agents(), channel.id);
+    let (copies, agents) = (state.layout.channel_copies(channel), state.layout.agents());
+    // (An earlier version named those by the channel's number.)
+    let number = crate::renumber::number_of(&state.db, polybius_protocol::Kind::Channel, channel.id).await;
     let removed = tokio::task::spawn_blocking(move || {
         let mut doomed = vec![copies];
-        doomed.extend(places_of_before(&agents, id));
+        doomed.extend(number.map(|n| places_of_before(&agents, n)).unwrap_or_default());
         let mut whole = true;
         for path in doomed {
             // (A link is removed, never followed; a folder is emptied without following the links in it.)
@@ -1865,20 +1867,21 @@ pub async fn forget_copies(state: &AppState, channel: &Channel) {
     })
     .await;
     if !matches!(removed, Ok(true)) {
-        tracing::error!("The agents' copies of channel {id} could not all be removed");
+        tracing::error!("The agents' copies of channel {} could not all be removed", channel.id);
     }
 }
 
-/// The folders an earlier version's per-place sessions kept for the places of channel `id`, in each agent's folder
-/// under `agents`: `sessions/<id>-<thread>` and `inbox/<id>-<thread>` (never `inbox/session`, the one session's own).
-fn places_of_before(agents: &FsPath, id: OldId) -> Vec<PathBuf> {
+/// The folders an earlier version's per-place sessions kept for the places of the channel numbered `number` then, in
+/// each agent's folder under `agents`: `sessions/<number>-<thread>` and `inbox/<number>-<thread>` (never
+/// `inbox/session`, the one session's own).
+fn places_of_before(agents: &FsPath, number: i64) -> Vec<PathBuf> {
     let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(folder)
             .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
             .unwrap_or_default()
     };
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let prefix = format!("{id}-");
+    let prefix = format!("{number}-");
     let mut found = Vec::new();
     for (_, agent) in entries(agents) {
         if !std::fs::symlink_metadata(&agent).is_ok_and(|m| m.is_dir()) {
@@ -2723,7 +2726,7 @@ fn merged_in_words(subjects: &[String], agent: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::ids::m;
+    use crate::ids::{c, m};
     #[test]
     fn a_deleted_channels_places_of_before_are_found_in_every_agents_folder() {
         let root = std::env::temp_dir().join(format!("polybius-places-before-{}", std::process::id()));
@@ -2860,17 +2863,14 @@ pub(crate) mod tests {
 
     /// A channel (with its admin in it) whose repository holds `files` on dev, a working tree of it, and the commit.
     pub(super) async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
-        let id = {
+        let id = crate::ids::new();
+        {
             let conn = state.db.conn().await;
-            conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
+            conn.execute("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', ?2, 1, 0)", (id, name))
                 .await
                 .unwrap();
-            let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
-            let id: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-            drop(rows);
             conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 1, 0)", [id]).await.unwrap();
-            id
-        };
+        }
         let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
         let repo = state.git.path_of(id);
         state.git.init(&repo, "dev").await.unwrap();
@@ -2967,7 +2967,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_agents_work_lands_on_dev_fast_forward_or_merged_logs_and_all() {
         let (state, data) = landing_workspace("main").await;
-        let place = (1, None);
+        let place = (c(1), None);
         let start = [("Log.md", LOG), ("notes/DevLog.md", LOG), ("a.rs", "fn a() {}\n"), ("b.md", "b\n")];
 
         // Nothing moved on dev: its branch moves forward to the agent's commits.
@@ -3046,7 +3046,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_real_clash_goes_onto_a_branch_said_loudly_and_listed_until_merged() {
         let (state, data) = landing_workspace("clash").await;
-        let (here, elsewhere) = ((1, Some(m(40))), (1, None));
+        let (here, elsewhere) = ((c(1), Some(m(40))), (c(1), None));
         let start = [("Log.md", LOG), ("a.rs", "fn a() {}\n")];
         let (channel, repo, tree, base) = channel_with(&state, "polybius", &start).await;
         let ours = format!("{LOG}\n## Two\n\n- the agent's\n");
@@ -4728,7 +4728,7 @@ pub(crate) mod tests {
             args: Vec::new(),
         };
         let args = |tools: &[crate::tools::Given]| -> Vec<String> {
-            let command = super::contained(FsPath::new("/usr/bin/bwrap"), &launch, &plain, &identity, &[], None, tools, (1, None), false);
+            let command = super::contained(FsPath::new("/usr/bin/bwrap"), &launch, &plain, &identity, &[], None, tools, (c(1), None), false);
             command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let node = crate::tools::given(crate::tools::tool("node").unwrap(), "24.11.1", FsPath::new("/srv/p/tools/node/24.11.1"));
@@ -4807,7 +4807,7 @@ pub(crate) mod tests {
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let bwrap = FsPath::new("/usr/bin/bwrap");
         let plain = plain_view(layout, &[], &[]);
-        let command = contained(bwrap, claude, &plain, &identity, &[], None, (1, None), false);
+        let command = contained(bwrap, claude, &plain, &identity, &[], None, (c(1), None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -4838,7 +4838,7 @@ pub(crate) mod tests {
         assert!(!got.iter().any(|a| a == "--dev-bind" || a.starts_with("/sys")), "{got:?}");
         let gpu: Vec<std::ffi::OsString> =
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"].map(Into::into).to_vec();
-        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, (1, None), false));
+        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, (c(1), None), false));
         let dev = with.windows(2).position(|w| w == ["--dev", "/dev"]).unwrap();
         assert_eq!(
             with[dev + 4..dev + 10],
@@ -4846,7 +4846,7 @@ pub(crate) mod tests {
         );
         assert_eq!(with.len(), got.len() + gpu.len(), "only the cards are added");
         // A channel's data folder, beside its copy: written to, or read only.
-        let channel = |id: OldId, slug: &str| -> Channel {
+        let channel = |id: polybius_protocol::Id, slug: &str| -> Channel {
             serde_json::from_value(serde_json::json!({
                 "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
             }))
@@ -4855,15 +4855,16 @@ pub(crate) mod tests {
         let runs = layout.root().join("channels/engine/data");
         let notes = layout.root().join("channels/design/data");
         let folders = [
-            (channel(7, "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
-            (channel(8, "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
+            (channel(crate::ids::c(7), "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
+            (channel(crate::ids::c(8), "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
         ];
         let shown = plain_view(layout, &[], &folders);
-        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, (1, None), true));
+        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, (c(1), None), true));
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
-        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
-        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), "/workspace/8.data"]), "{with:?}");
-        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", "1-0"]), "the session's name");
+        let (engine, design, session) = (format!("/workspace/{}.data", c(7)), format!("/workspace/{}.data", c(8)), format!("{}-0", c(1)));
+        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), engine.as_str()]), "{with:?}");
+        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), design.as_str()]), "{with:?}");
+        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", session.as_str()]), "the session's name");
     }
 
     #[test]
@@ -4926,7 +4927,7 @@ pub(crate) mod tests {
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =
-            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, &[], (1, None), false);
+            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, &[], (c(1), None), false);
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
@@ -4939,13 +4940,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
+    /// The view of a piece of work in `layout`'s workspace, in the place `(c(1), None)`, with nothing given (for other
     /// modules' tests).
     pub(crate) fn bare_view(layout: &Layout) -> view::View {
         plain_view(layout, &[], &[])
     }
 
-    /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data
+    /// The view of a piece of work in `layout`'s workspace, in the place `(c(1), None)`, with `copies` and the data
     /// folders `data`.
     fn plain_view(layout: &Layout, copies: &[Copy], data: &[(Channel, Mount)]) -> view::View {
         let sessions = layout.agent_session();
@@ -4967,7 +4968,7 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("reading").await;
         let (ours, ..) = channel_with(&state, "ours", &[("a.md", "a\n")]).await;
         let (theirs, ..) = channel_with(&state, "theirs", &[("b.md", "b\n")]).await;
-        let member = |channel: OldId, user: OldId| {
+        let member = |channel: Id, user: OldId| {
             let state = state.clone();
             async move {
                 let conn = state.db.conn().await;
@@ -5359,7 +5360,7 @@ pub(crate) mod tests {
         // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
         let _bare = (Queued::bare(busy), Queued::bare(other));
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(busy, crate::jobs::Context::new((9101, None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
+        resident::spawn_with(busy, crate::jobs::Context::new((c(9101), None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
         resident::send(crate::work::Queued::for_tests(), busy, "go on in the background").await.unwrap();
@@ -5377,7 +5378,7 @@ pub(crate) mod tests {
         assert!(!paused());
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
-        resident::spawn_with(other, crate::jobs::Context::new((9104, None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
+        resident::spawn_with(other, crate::jobs::Context::new((c(9104), None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
         resident::send(crate::work::Queued::for_tests(), other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
@@ -5429,11 +5430,11 @@ pub(crate) mod tests {
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
-        resident::spawn_with(held, crate::jobs::Context::new((9102, None), 7, None), fake_claude("cap"), sender, patient).unwrap();
+        resident::spawn_with(held, crate::jobs::Context::new((c(9102), None), 7, None), fake_claude("cap"), sender, patient).unwrap();
         let (sender, mut deaf_events) = mpsc::unbounded_channel();
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
-        resident::spawn_with(deaf, crate::jobs::Context::new((9103, None), 7, None), never_reads, sender, QUICK).unwrap();
+        resident::spawn_with(deaf, crate::jobs::Context::new((c(9103), None), 7, None), never_reads, sender, QUICK).unwrap();
         resident::send(crate::work::Queued::for_tests(), held, "hold it").await.unwrap();
         resident::send(crate::work::Queued::for_tests(), deaf, "hello").await.unwrap();
         loop {

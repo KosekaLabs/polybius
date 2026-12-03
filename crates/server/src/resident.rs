@@ -1382,7 +1382,7 @@ pub(crate) mod tests {
 
     /// A request of `asker`'s to the agent `agent` (in a place of the agent's own number).
     pub(crate) fn asked(agent: OldId, asker: OldId) -> Context {
-        Context::new((agent, None), asker, None)
+        Context::new((crate::ids::c(agent), None), asker, None)
     }
 
     pub(crate) fn state(agent: OldId) -> Option<State> {

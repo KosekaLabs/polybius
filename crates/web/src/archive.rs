@@ -4,7 +4,7 @@
 //! brings it back in it, as its lead, and whom they choose to invite back of those who were in it (none by default),
 //! or deleted. The server checks all of it.
 
-use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, OldId, Unarchive};
+use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, Id, OldId, Unarchive};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -38,7 +38,7 @@ fn people_in_words(count: usize) -> String {
 /// Deleting a channel, once its name is typed as it is shown: `done` follows a deletion.
 fn delete_confirmation(
     store: Store,
-    id: OldId,
+    id: Id,
     name: String,
     cancel: impl Fn() + Copy + 'static,
     done: impl Fn() + Copy + 'static,
@@ -94,7 +94,7 @@ fn delete_confirmation(
 }
 
 /// Archive (its leads and the heads) and Delete (the heads, `may_delete`), at the end of a channel's settings.
-pub fn channel_actions(store: Store, id: OldId, may_delete: bool) -> View {
+pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
     let deleting = create_signal(false);
     let busy = create_signal(false);
     let name = move || store.channel(id).map(|c| c.shown_name().to_owned()).unwrap_or_default();

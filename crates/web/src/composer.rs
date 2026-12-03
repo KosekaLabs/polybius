@@ -320,7 +320,7 @@ fn role_badge(role: polybius_protocol::access::Role) -> &'static str {
 /// them, the people of a direct conversation). A mention never makes anyone a member (a channel's leads or a head add
 /// them, in its settings), and an agent not in a channel can neither read nor answer there. It all comes from the
 /// workspace the client holds, which lists only the conversations its person is in.
-fn parties(store: Store, channel_id: OldId) -> Vec<Party> {
+fn parties(store: Store, channel_id: Id) -> Vec<Party> {
     let me = store.me_id();
     let Some(members) = store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| c.members.clone())) else {
         return Vec::new();
@@ -407,7 +407,7 @@ pub fn record_with_key(store: Store) {
 /// A conversation shown again in the stage (opened, or come back to from elsewhere): its message box takes the focus,
 /// its caret after its last character or file, so Enter sends what it holds. Not while a dialog is open over it, nor
 /// with the focus already in a field shown (another box, a thread's).
-pub fn focus_shown(store: Store, channel_id: OldId) {
+pub fn focus_shown(store: Store, channel_id: Id) {
     if store.dialog.get_untracked().is_some() {
         return;
     }
@@ -851,7 +851,7 @@ async fn island(store: Store, alive: impl Fn() -> bool) -> Option<(JsValue, js_s
 /// each change, `save` gets it to save, `cancel` hears Escape.
 pub fn edit_box(
     store: Store,
-    channel_id: OldId,
+    channel_id: Id,
     body: &str,
     files: &[Attachment],
     changed: impl Fn(String) + 'static,
@@ -969,7 +969,7 @@ fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<I
 
 /// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
 /// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom).
-fn play_in_box(player: crate::player::Player, channel: OldId, author: OldId, value: &JsValue) {
+fn play_in_box(player: crate::player::Player, channel: Id, author: OldId, value: &JsValue) {
     let Some(file) = from_js::<FileRef>(value) else { return };
     if let (Some(attachment), Some(ms)) = (file.id, file.voice_ms) {
         player.toggle(crate::player::Loaded { attachment, channel, author }, ms);
@@ -1011,7 +1011,7 @@ fn new_send_key() -> String {
 /// it is sent again from the box.
 async fn post(
     store: Store,
-    channel_id: OldId,
+    channel_id: Id,
     thread_root: Option<Id>,
     body: String,
     attachments: Vec<Id>,
@@ -1093,7 +1093,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
 }
 
 /// The composer of a conversation (or of a thread in it, with `thread_root`).
-pub fn composer(store: Store, channel_id: OldId, thread_root: Option<Id>, placeholder: String) -> View {
+pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placeholder: String) -> View {
     let key: DraftKey = (channel_id, thread_root);
     let host = create_node_ref();
     let picker = create_node_ref();

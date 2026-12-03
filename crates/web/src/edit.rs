@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use polybius_protocol::{Committed, FileEdit, OldId, NewCommit, RepositoryView, Tree, UploadedBlob};
+use polybius_protocol::{Committed, FileEdit, Id, NewCommit, RepositoryView, Tree, UploadedBlob};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
@@ -176,7 +176,7 @@ fn commit_box(
 #[allow(clippy::too_many_arguments)]
 fn send(
     store: Store,
-    channel: OldId,
+    channel: Id,
     info: Signal<Load<RepositoryView>>,
     branch: String,
     base: Option<String>,
@@ -284,12 +284,12 @@ fn line_endings(text: &str) -> Result<bool, &'static str> {
 }
 
 /// Where the editor reads a folder of a branch from (it answers the commit the branch is at).
-fn tree_url(channel: OldId, branch: &str, folder: &str) -> String {
+fn tree_url(channel: Id, branch: &str, folder: &str) -> String {
     format!("/api/channels/{channel}/repository/tree?rev={}&path={}", markdown::encode(branch), markdown::encode(folder))
 }
 
 /// The commit a branch is at, read through `folder` (or the top, if that folder is gone).
-async fn tip_of(channel: OldId, branch: &str, folder: &str) -> api::ApiResult<String> {
+async fn tip_of(channel: Id, branch: &str, folder: &str) -> api::ApiResult<String> {
     match api::get::<Tree>(&tree_url(channel, branch, folder)).await {
         Ok(tree) => Ok(tree.commit),
         Err(_) if !folder.is_empty() => api::get::<Tree>(&tree_url(channel, branch, "")).await.map(|t| t.commit),
@@ -301,7 +301,7 @@ async fn tip_of(channel: OldId, branch: &str, folder: &str) -> api::ApiResult<St
 /// person looks elsewhere, until it is committed or cancelled.
 pub(crate) fn editor(
     store: Store,
-    channel: OldId,
+    channel: Id,
     info: Signal<Load<RepositoryView>>,
     branch: String,
     path: Option<String>,
@@ -677,7 +677,7 @@ pub(crate) struct Picked {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn uploads(
     store: Store,
-    channel: OldId,
+    channel: Id,
     info: Signal<Load<RepositoryView>>,
     branch: String,
     tip: ReadSignal<Option<String>>,
@@ -814,7 +814,7 @@ pub(crate) fn picked_from(input: &web_sys::HtmlInputElement, names: &[String]) -
 /// then, `tip`).
 pub(crate) fn deletion(
     store: Store,
-    channel: OldId,
+    channel: Id,
     info: Signal<Load<RepositoryView>>,
     branch: String,
     tip: ReadSignal<Option<String>>,

@@ -23,7 +23,7 @@ use std::{
     sync::LazyLock,
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id, Kind, Named, OldId};
+use polybius_protocol::{Channel, ChannelKind, Id, Kind, Named};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -110,7 +110,7 @@ pub struct Entry {
     pub who: String,
     /// The conversation it happened in, if not the log's own channel: its id.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub channel: Option<OldId>,
+    pub channel: Option<Id>,
     /// The thread in it, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<Id>,
@@ -270,10 +270,9 @@ fn parse(day: &str, text: &str) -> Vec<Entry> {
 
 /// A heading's place: `#polybius (channel 12), thread k3j9x0aq2m7b`, or `thread k3j9x0aq2m7b` alone. A heading written
 /// before identifiers names its thread by its old number (`thread 9`), which names the identifier made from it.
-fn where_of(place: &str) -> (Option<OldId>, Option<Id>, String) {
-    let number = |after: &str| after.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok());
-    let channel = place.split_once("(channel ").and_then(|(_, after)| number(after));
+fn where_of(place: &str) -> (Option<Id>, Option<Id>, String) {
     let named = |after: &str| after.split(|c: char| !c.is_ascii_alphanumeric()).next().and_then(Named::parse);
+    let channel = place.split_once("(channel ").and_then(|(_, after)| named(after)).map(|n| n.id(Kind::Channel));
     let thread = place.split_once("thread ").and_then(|(_, after)| named(after)).map(|n| n.id(Kind::Message));
     let words = place.split_once(" (channel ").map_or("", |(words, _)| words).to_owned();
     (channel, thread, words)
@@ -311,7 +310,7 @@ pub fn valid_day(day: &str) -> bool {
 }
 
 /// The entries of `book` in `span`, oldest first, those about a conversation `visible` refuses left out.
-pub async fn read(state: &AppState, book: &Book, span: &Span<'_>, visible: impl Fn(OldId) -> bool) -> Vec<Entry> {
+pub async fn read(state: &AppState, book: &Book, span: &Span<'_>, visible: impl Fn(Id) -> bool) -> Vec<Entry> {
     let Some(folder) = book.folder(state) else { return Vec::new() };
     let (first, last) = (day_of(span.from), day_of(span.to));
     let mut found: Vec<Entry> = Vec::new();
@@ -350,7 +349,7 @@ mod tests {
         // (Written before identifiers, a thread by its old number: the identifier made from it.)
         assert_eq!((entries[0].channel, entries[0].thread), (None, Some(crate::ids::m(9))));
         assert_eq!(entries[0].text, "It began.\n## 01:02:03 UTC · not · a heading");
-        assert_eq!((entries[1].channel, entries[1].thread, entries[1].place.as_str()), (Some(7), Some(crate::ids::m(3)), "a direct conversation"));
+        assert_eq!((entries[1].channel, entries[1].thread, entries[1].place.as_str()), (Some(crate::ids::c(7)), Some(crate::ids::m(3)), "a direct conversation"));
         assert_eq!(entries[2].thread, Id::parse("k3j9x0aq2m7b"));
         // Written back, a line that looks like a heading stays text.
         assert_eq!(body("a\n## 01:02:03 UTC · x · y"), "a\n\\## 01:02:03 UTC · x · y");

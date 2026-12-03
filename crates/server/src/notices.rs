@@ -233,7 +233,7 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
-    use crate::ids::m;
+    use crate::ids::{c, m};
 
 
     fn said(notice: &Notice, summary: &Summary) -> String {
@@ -370,11 +370,11 @@ mod tests {
         crate::reads::reread(&state.db, agent.id, direct.id, None, crate::db::now()).await;
         assert!(news(&state, agent.id, place, 50).await.unwrap().is_empty());
         // A thread of a channel: several people's messages make one notice, which names the thread to read.
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let (root, _) = crate::chat::post_anchored(&state, 1, bo, say("Logo?", None), None).await.unwrap();
-        crate::chat::post_anchored(&state, 1, bo, say("Round.", Some(root.id)), None).await.unwrap();
-        let (asks, _) = crate::chat::post_anchored(&state, 1, ada, say("@claude which?", Some(root.id)), None).await.unwrap();
-        let told = notice(&state, agent, &general, (1, Some(root.id)), ada, &asks, true).await.unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let (root, _) = crate::chat::post_anchored(&state, c(1), bo, say("Logo?", None), None).await.unwrap();
+        crate::chat::post_anchored(&state, c(1), bo, say("Round.", Some(root.id)), None).await.unwrap();
+        let (asks, _) = crate::chat::post_anchored(&state, c(1), ada, say("@claude which?", Some(root.id)), None).await.unwrap();
+        let told = notice(&state, agent, &general, (c(1), Some(root.id)), ada, &asks, true).await.unwrap();
         let expected = format!(
             "Ada mentioned you in a thread of #general (3 new messages, from Bo and Ada, the last at {}). Read them \
              with your `read` tool: {{\"from\": \"#general\", \"thread\": \"{}\", \"new\": true}}.",
@@ -383,7 +383,7 @@ mod tests {
         );
         assert_eq!(told, expected);
         // Only the newest are given when there are many, and how many were left out is said.
-        let got = news(&state, agent.id, (1, Some(root.id)), 2).await.unwrap();
+        let got = news(&state, agent.id, (c(1), Some(root.id)), 2).await.unwrap();
         assert_eq!((got.messages.len(), got.left_out, got.newest), (2, 1, Some(asks.at())));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

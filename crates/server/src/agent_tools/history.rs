@@ -94,6 +94,8 @@ mod tests {
     use polybius_protocol::{EditMessage, NewMessage};
 
     use super::*;
+
+    use crate::ids::c;
     use crate::{agent_tools::tests::caller, auth::CurrentUser};
 
     #[tokio::test]
@@ -103,7 +105,7 @@ mod tests {
         let say =
             NewMessage { body: "Can you check the build?".into(), thread_root: None, attachments: Vec::new(), anchor: None };
         // In #team (Bo, Cy, the agent).
-        let (posted, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(3), bo, say, None).await.unwrap();
         let ask = async |who: usize, arguments: Value| edits(&state, &caller(&users, who), &arguments).await;
         let never = ask(1, json!({ "message": posted.id })).await.unwrap();
         assert_eq!((never["edits"].as_array().map(Vec::len), never["note"].as_str()), (Some(0), Some("It was never edited.")));
@@ -123,7 +125,7 @@ mod tests {
         assert!(got["how"].as_str().unwrap().contains("[-") && got.get("text").is_none() && got.get("earlier").is_none());
         // Polybius's edit is said as its own, its mentions with their handles.
         let say = NewMessage { body: "@cy, see [[#alpha/a]]".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (linking, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        let (linking, _) = crate::chat::post_anchored(&state, c(3), bo, say, None).await.unwrap();
         {
             let conn = state.db.conn().await;
             let at = crate::db::now();
@@ -140,7 +142,7 @@ mod tests {
         // Wherever the agent is, whoever asks (it checks what it may tell them).
         assert!(ask(0, json!({ "message": posted.id })).await.is_ok());
         let say = NewMessage { body: "In #general.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (general, _) = crate::chat::post_anchored(&state, 1, bo, say, None).await.unwrap();
+        let (general, _) = crate::chat::post_anchored(&state, c(1), bo, say, None).await.unwrap();
         assert!(ask(2, json!({ "message": general.id })).await.is_ok());
         // Bo and Cy's own conversation is never the agent's.
         assert!(ask(1, json!({ "message": 3 })).await.unwrap_err().contains("not yours"));
@@ -155,7 +157,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("edits-read").await;
         let bo = &users[1];
         let say = NewMessage { body: "Meet at noon.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(3), bo, say, None).await.unwrap();
         let read = async |arguments: Value| super::super::read(&state, &caller(&users, 1), &arguments).await.unwrap();
         let first = read(json!({ "from": "#team", "new": true })).await;
         assert!(first["messages"].as_array().unwrap().iter().any(|m| m["text"] == "Meet at noon."));

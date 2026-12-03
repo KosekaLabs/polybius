@@ -135,8 +135,12 @@ async fn a_workspace_from_the_first_schema_migrates_to_the_current_one_with_its_
     assert_eq!(texts(&db, "SELECT username || ' ' || display_name FROM users WHERE id IN (1, 2) ORDER BY id").await, [
         "ada Ada", "bo Bo"
     ]);
-    assert_eq!(texts(&db, "SELECT name || ' · ' || topic FROM channels WHERE id = 1").await, ["design · Shapes and colours"]);
-    assert_eq!(texts(&db, "SELECT user_id FROM members WHERE channel_id = 1 ORDER BY user_id").await, ["1", "2"]);
+    // (Channels named by identifiers since, the ones made from their numbers.)
+    let design = crate::ids::c(1);
+    let sql = format!("SELECT name || ' · ' || topic FROM channels WHERE id = '{design}'");
+    assert_eq!(texts(&db, &sql).await, ["design · Shapes and colours"]);
+    let sql = format!("SELECT user_id FROM members WHERE channel_id = '{design}' ORDER BY user_id");
+    assert_eq!(texts(&db, &sql).await, ["1", "2"]);
     // (Messages named by identifiers since, the ones made from their numbers.)
     let (one, two) = (crate::ids::m(1), crate::ids::m(2));
     let sql = format!(

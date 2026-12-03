@@ -37,7 +37,7 @@ pub(crate) struct Kept {
     pub made_at: i64,
     pub agent: Option<OldId>,
     pub asked_by: Option<OldId>,
-    pub asked_in: OldId,
+    pub asked_in: Id,
     pub asked_thread: Option<Id>,
     pub result: Option<String>,
 }
@@ -87,7 +87,7 @@ fn last_lines(lines: usize) -> String {
 
 /// The columns `Kept` reads, from `agent_requests r` (its first card), its card's message `m` and its decider `u`.
 const KEPT: &str = "SELECT r.request_id, r.kind, r.action, r.summary, r.state, u.display_name, r.decided_at,
-        r.created_at, r.agent_id, r.asked_by, COALESCE(r.asked_in, m.channel_id), r.asked_thread, r.result
+        r.created_at, r.agent_id, r.asked_by, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, r.result
     FROM agent_requests r JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.decided_by";
 
 fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
@@ -102,7 +102,7 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
         made_at: row.get(7)?,
         agent: row.get(8)?,
         asked_by: row.get(9)?,
-        asked_in: row.get(10)?,
+        asked_in: row.id(10)?,
         asked_thread: row.id_if_any(11)?,
         result: row.get(12)?,
     })
@@ -177,7 +177,7 @@ pub(super) async fn note(state: &AppState, id: Id, decider: &User, said: &str) {
 
 /// A notice of a late decision, as the tests see it: the agent, the place and the words.
 #[cfg(test)]
-pub(crate) type ToldInTests = (OldId, (OldId, Option<Id>), String);
+pub(crate) type ToldInTests = (OldId, (Id, Option<Id>), String);
 
 /// The notices of late decisions given in the tests, rather than to an agent at work.
 #[cfg(test)]

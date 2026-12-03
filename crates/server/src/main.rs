@@ -557,6 +557,7 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     // (Its files named as their attachments are, once its database names them so.)
     crate::files::name_files_by_identifier(&files);
     crate::layout::name_copies_by_identifier(&layout.channels());
+    crate::layout::name_channel_files_by_identifier(&layout);
     crate::layout::note_established(&layout).context("Could not note the workspace in the data folder.")?;
     Ok((layout, db))
 }

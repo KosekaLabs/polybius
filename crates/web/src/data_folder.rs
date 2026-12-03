@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use polybius_protocol::{ChannelKind, DataEntry, DataFolder, DataListing, OldId};
+use polybius_protocol::{ChannelKind, DataEntry, DataFolder, DataListing, Id};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -95,7 +95,7 @@ fn open_unlisted(
 /// forgotten, and those still there and not listed yet are asked for in turn.
 fn list(
     store: Store,
-    channel_id: OldId,
+    channel_id: Id,
     listings: Signal<HashMap<String, DataListing>>,
     opened: Signal<HashSet<String>>,
     path: String,
@@ -124,7 +124,7 @@ fn list(
 }
 
 /// Asks what a channel's data folder holds.
-fn ask(store: Store, channel_id: OldId, then: impl FnOnce(DataFolder) + 'static) {
+fn ask(store: Store, channel_id: Id, then: impl FnOnce(DataFolder) + 'static) {
     spawn_local(async move {
         match api::get::<DataFolder>(&format!("/api/channels/{channel_id}/data")).await {
             Ok(folder) => then(folder),
@@ -135,7 +135,7 @@ fn ask(store: Store, channel_id: OldId, then: impl FnOnce(DataFolder) + 'static)
 
 /// The Data card of a channel's settings: what its data folder holds, where it is (for the admin), and a way to its
 /// Files, where it shows.
-pub fn settings_row(store: Store, channel_id: OldId) -> View {
+pub fn settings_row(store: Store, channel_id: Id) -> View {
     let folder = create_signal(None::<DataFolder>);
     ask(store, channel_id, move |got| {
         if folder.is_alive() {
@@ -163,7 +163,7 @@ pub fn settings_row(store: Store, channel_id: OldId) -> View {
 
 /// The Data section of a channel's Files: shown once its data folder holds anything, closed at first. (A direct
 /// conversation has none.)
-pub fn section(store: Store, channel_id: OldId) -> View {
+pub fn section(store: Store, channel_id: Id) -> View {
     if !store.channel(channel_id).is_some_and(|c| c.kind == ChannelKind::Channel) {
         return view! {};
     }

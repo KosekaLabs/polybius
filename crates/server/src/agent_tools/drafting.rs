@@ -241,7 +241,7 @@ fn change(
         // (Its files sit at its end.)
         let body: String = text.chars().chain(std::iter::repeat_n(OBJECT, files.len())).collect();
         let attachments = files.iter().map(|a| a.id).collect();
-        let update = DraftUpdate { channel_id: channel.id, thread_root, body, attachments, ..DraftUpdate::default() };
+        let update = DraftUpdate { thread_root, body, attachments, ..DraftUpdate::empty_in((channel.id, None)) };
         // (An agent's draft shows to everyone in the place.)
         drafts.know_agent(agent);
         let outcome = drafts.update(agent, CONNECTION, update, files, &channel.members, now);
@@ -487,7 +487,7 @@ mod tests {
         call,
         tests::{caller, id_of, workspace},
     };
-    use crate::ids::m;
+    use crate::ids::{c, m};
 
     const AGENT: OldId = 4;
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
@@ -513,7 +513,7 @@ mod tests {
     }
 
     /// What the agent began (`true`) or stopped doing, as its places hear it.
-    fn typed(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Option<Id>, bool)> {
+    fn typed(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(Id, Option<Id>, bool)> {
         events
             .iter()
             .filter_map(|(_, e)| match e {
@@ -628,7 +628,7 @@ mod tests {
         // In a thread of a channel the asker is in.
         let got = call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Yes", "thread": 2 })).await.unwrap();
         assert_eq!(got["thread"], m(1).as_str());
-        assert!(state.live.drafts(|d| d.draft((AGENT, 3, Some(m(1))))).is_some());
+        assert!(state.live.drafts(|d| d.draft((AGENT, c(3), Some(m(1))))).is_some());
         // Emptied, it is gone for everyone, and the agent no longer types there.
         heard.drain();
         let got = call(&state, &bo, &calls, "draft", &draft("@cy", "")).await.unwrap();
@@ -664,14 +664,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got["files"], json!(["plot.png", "notes.txt"]));
-        let draft = state.live.drafts(|d| d.draft((AGENT, 3, Some(m(1))))).unwrap();
+        let draft = state.live.drafts(|d| d.draft((AGENT, c(3), Some(m(1))))).unwrap();
         assert_eq!(draft.body, "Here it is.\u{FFFC}\u{FFFC}");
         assert_eq!(draft.attachments[0].mime, "image/png");
         assert_eq!(draft.attachments[1].kind, AttachmentKind::File);
         // A file it may not attach changes nothing.
         let path = state.layout.database().to_string_lossy().into_owned();
         assert!(call(&state, &bo, &calls, "attach", &json!({ "to": "#team", "thread": 2, "path": path })).await.is_err());
-        assert_eq!(state.live.drafts(|d| d.attachment_ids((AGENT, 3, Some(m(1))))).map(|ids| ids.len()), Some(2));
+        assert_eq!(state.live.drafts(|d| d.attachment_ids((AGENT, c(3), Some(m(1))))).map(|ids| ids.len()), Some(2));
 
         // Sent: a message as the agent with its files, in the thread; the draft is gone; who asked is recorded.
         let mut heard = state.live.listen();
@@ -680,10 +680,10 @@ mod tests {
         assert_eq!((message.author_id, message.body.as_str(), message.thread_root), (AGENT, "Here it is.", Some(m(1))));
         let names: Vec<&str> = message.attachments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["plot.png", "notes.txt"]);
-        assert!(state.live.drafts(|d| d.draft((AGENT, 3, Some(m(1))))).is_none());
+        assert!(state.live.drafts(|d| d.draft((AGENT, c(3), Some(m(1))))).is_none());
         let events = heard.drain();
         assert!(events.iter().any(|(_, e)| matches!(e, Event::DraftEnded { posted: Some(id), .. } if *id == message.id)));
-        assert_eq!(typed(&events), [(3, Some(m(1)), false)]);
+        assert_eq!(typed(&events), [(c(3), Some(m(1)), false)]);
         let asked: i64 = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [message.id]).await.unwrap();
@@ -738,12 +738,12 @@ mod tests {
         // (its status then shows what its turn does).
         let mut heard = state.live.listen();
         sweep(crate::db::now() + lasts);
-        assert_eq!(typed(&heard.drain()), [(1, None, false)]);
+        assert_eq!(typed(&heard.drain()), [(c(1), None, false)]);
         assert!(!typing_now(&state));
-        assert!(has_draft(&state, (1, None)));
+        assert!(has_draft(&state, (c(1), None)));
         // Changed again, it types again.
         call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": ".", "append": true })).await.unwrap();
-        assert_eq!(typed(&heard.drain()), [(1, None, true)]);
+        assert_eq!(typed(&heard.drain()), [(c(1), None, true)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -760,28 +760,28 @@ mod tests {
         // Stopped (or its turn over): it types no more, and its draft stays.
         let mut heard = state.live.listen();
         calls.rest(&state, AGENT);
-        assert_eq!(typed(&heard.drain()), [(1, None, false)]);
+        assert_eq!(typed(&heard.drain()), [(c(1), None, false)]);
         assert!(!typing_now(&state));
-        assert!(has_draft(&state, (1, None)));
+        assert!(has_draft(&state, (c(1), None)));
         // A restart: kept in the database, and read back with its file.
         crate::drafts::flush(&state).await;
         let (stored, _) = crate::drafts::read(&state.db).await;
         assert_eq!(stored.len(), 1);
         let (key, body, files, ..) = &stored[0];
-        assert_eq!((*key, body.as_str(), files.len()), ((AGENT, 1, None), "Half an answer\u{FFFC}", 1));
+        assert_eq!((*key, body.as_str(), files.len()), ((AGENT, c(1), None), "Half an answer\u{FFFC}", 1));
         // What it runs again is told so, with its words and its file (see `a_rerun_goes_on_from_its_drafts`).
         let (asker, agent) = (&users[1], &users[3]);
-        let told = unsent(&state, agent, asker, (1, None), Some(0)).await.unwrap();
+        let told = unsent(&state, agent, asker, (c(1), None), Some(0)).await.unwrap();
         assert!(told.contains("draft of the answer there, not sent yet"), "{told}");
         assert!(told.contains("14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
         let again = crate::work::asking(&asker.display_name, agent, None, true, Some(&told));
         assert!(again.starts_with("Polybius restarted") && again.ends_with(&format!("\n\n{told}")), "{again}");
-        assert!(unsent(&state, agent, asker, (1, None), None).await.unwrap().contains("never sent"));
+        assert!(unsent(&state, agent, asker, (c(1), None), None).await.unwrap().contains("never sent"));
         assert!(!crate::work::asking(&asker.display_name, agent, None, true, None).contains("draft"));
         // Until the agent discards it, its file too.
         let got = call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "discard": true })).await.unwrap();
         assert_eq!(got["draft"], "empty, so gone");
-        assert!(!has_draft(&state, (1, None)));
+        assert!(!has_draft(&state, (c(1), None)));
         let kept: i64 = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT COUNT(*) FROM attachments WHERE uploader_id = 4", ()).await.unwrap();
@@ -810,7 +810,7 @@ mod tests {
         call(&state, &bo, &calls, "draft", &json!({ "to": "\u{FF20}cy", "text": "From Bo: lunch at noon?" })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 1, "text": "Noon works." })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Another request's answer" })).await.unwrap();
-        crate::pending::accept(&state.db, m(99), (3, None), 3, 0).await;
+        crate::pending::accept(&state.db, m(99), (c(3), None), 3, 0).await;
 
         // A restart: the drafts are read back from the database, their files with them.
         crate::drafts::flush(&state).await;
@@ -822,7 +822,7 @@ mod tests {
         });
 
         // Run again, it is told its draft there, word for word with its file, and those it began elsewhere since.
-        let told = unsent(&state, agent, bo_user, (1, None), Some(since)).await.unwrap();
+        let told = unsent(&state, agent, bo_user, (c(1), None), Some(since)).await.unwrap();
         assert!(told.starts_with("Your draft of the answer there, not sent yet"), "{told}");
         assert!(told.contains("It holds 14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
         let noon = format!("\n- `to` #team with `thread` \"{}\": 11 characters, reading:\n> Noon works.", m(1));
@@ -831,12 +831,12 @@ mod tests {
         assert!(told.contains("\n- `to` @cy: 23 characters, reading:\n> From Bo: lunch at noon?"), "{told}");
         // Not the one from before it was asked, nor the one of the other request.
         assert!(!told.contains("older note") && !told.contains("Another request"), "{told}");
-        let for_ada = unsent(&state, agent, ada_user, (1, None), Some(since)).await.unwrap();
+        let for_ada = unsent(&state, agent, ada_user, (c(1), None), Some(since)).await.unwrap();
         assert_eq!(for_ada, told);
         // A new request (after a stop, say) is told only of its draft there; with none, nothing.
-        let next = unsent(&state, agent, bo_user, (1, None), None).await.unwrap();
+        let next = unsent(&state, agent, bo_user, (c(1), None), None).await.unwrap();
         assert!(next.contains("never sent") && !next.contains("elsewhere"), "{next}");
-        assert_eq!(unsent(&state, agent, bo_user, (3, Some(m(2))), None).await, None);
+        assert_eq!(unsent(&state, agent, bo_user, (c(3), Some(m(2))), None).await, None);
 
         // What it goes on with is sent with its file, as it was attached before the restart.
         call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": " and the rest.", "append": true }))
@@ -855,7 +855,7 @@ mod tests {
     fn long_drafts_are_told_by_their_end() {
         let draft = |body: String| Draft {
             user_id: AGENT,
-            channel_id: 1,
+            channel_id: c(1),
             thread_root: None,
             body,
             attachments: Vec::new(),
@@ -877,7 +877,7 @@ mod tests {
     async fn an_answer_sent_here_is_not_posted_again() {
         let (state, data, users) = workspace("twice").await;
         let (calls, bo) = (Calls::default(), caller(&users, 1));
-        let here = (3, Some(m(1)));
+        let here = (c(3), Some(m(1)));
         let said = vec![polybius_protocol::words::words("Claude's commit went onto dev in #team.")];
         let ending = |answer: &str, changes: &[polybius_protocol::words::Words], sent_here| {
             crate::ended::Ending::of(answer.into(), sent_here, None, changes)
@@ -901,7 +901,7 @@ mod tests {
         // The next turn starts afresh.
         assert!(!calls.wrote().contains(&here));
         // Where it answers, as the tools name it.
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
         assert_eq!(
             crate::agent_tools::address(&state, &team, Some(m(1)), AGENT).await,
             Some(format!("`to` #team with `thread` \"{}\"", m(1)))

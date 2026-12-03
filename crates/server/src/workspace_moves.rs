@@ -387,9 +387,9 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut values: Vec<turso::Value> = vec![m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut drafts: Vec<(OldId, OldId, Option<Id>, String)> = Vec::new();
+                        let mut drafts: Vec<(OldId, Id, Option<Id>, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
-                            drafts.push((row.get(0)?, row.get(1)?, row.id_if_any(2)?, row.get(3)?));
+                            drafts.push((row.get(0)?, row.id(1)?, row.id_if_any(2)?, row.get(3)?));
                         }
                         drop(rows);
                         for (user, channel, thread, body) in drafts {
@@ -467,6 +467,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
 
     /// The moves whose next part fails, as a crash would leave it (taken back whole), once each time listed.
     static CRASH: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
@@ -494,8 +495,8 @@ pub(crate) mod tests {
         let conn = state.db.conn().await;
         let id = crate::ids::new();
         let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at)
-                   VALUES (?1, 1, ?2, ?3, MAX(?4, COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1))";
-        conn.execute(sql, (id, author, body, at)).await.unwrap();
+                   VALUES (?1, ?5, ?2, ?3, MAX(?4, COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1))";
+        conn.execute(sql, (id, author, body, at, c(1))).await.unwrap();
         id
     }
 
@@ -568,8 +569,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
             conn.execute(
-                "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                 VALUES (?1, 1, '', '/?w=second', 0, 0)",
+                &format!("INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
+                 VALUES (?1, '{c1}', '', '/?w=second', 0, 0)", c1 = c(1)),
                 [two.ada.id],
             )
             .await
@@ -667,10 +668,10 @@ pub(crate) mod tests {
         let third = two.install.by_id(row.id).unwrap();
         let theirs = {
             let conn = third.db.conn().await;
-            let sql = "INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                       VALUES ('channel', 'general', 'General', ?1, 0)";
-            conn.execute(sql, [two.ada.id]).await.unwrap();
-            let channel = conn.last_insert_rowid();
+            let channel = crate::ids::new();
+            let sql = "INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                       VALUES (?2, 'channel', 'general', 'General', ?1, 0)";
+            conn.execute(sql, (two.ada.id, channel)).await.unwrap();
             let id = crate::ids::new();
             let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, ?1, ?2, 'Read /?w=second', 1)";
             conn.execute(sql, (channel, two.ada.id, id)).await.unwrap();
@@ -693,13 +694,13 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                 VALUES (?1, 1, '', 'See /?w=second', 0, 0)",
+                &format!("INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
+                 VALUES (?1, '{c1}', '', 'See /?w=second', 0, 0)", c1 = c(1)),
                 [ada],
             )
             .await
             .unwrap();
-        let kept = vec![((ada, 1, None), "See /?w=second".to_owned(), Vec::new(), 0, 0, vec![ada])];
+        let kept = vec![((ada, c(1), None), "See /?w=second".to_owned(), Vec::new(), 0, 0, vec![ada])];
         first.live.drafts(|d| d.restore(kept, Vec::new()));
         let mut page = first.live.connect_as(ada);
         crate::workspaces::follow_name(second, "Atlas").await.unwrap();
@@ -713,7 +714,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(told, ["See /?w=atlas"]);
-        assert_eq!(first.live.drafts(|d| d.body((ada, 1, None))).as_deref(), Some("See /?w=atlas"));
+        assert_eq!(first.live.drafts(|d| d.body((ada, c(1), None))).as_deref(), Some("See /?w=atlas"));
         // (Written so in its turn: the server's copy never puts the address of before back.)
         crate::drafts::flush(first).await;
         let conn = first.db.conn().await;

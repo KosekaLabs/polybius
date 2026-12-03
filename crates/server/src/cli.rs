@@ -8,9 +8,9 @@ use mabe::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use polybius_protocol::{OldId, User};
+use polybius_protocol::{Id, Kind, Named, OldId, User};
 
-use crate::{AppState, backups, error::ApiError, layout::Layout};
+use crate::{AppState, backups, db::RowIds, error::ApiError, layout::Layout};
 
 pub(crate) const HELP: &str = "\
 Polybius: a team's conversations, notes and files, on one server.
@@ -59,15 +59,15 @@ Commands:
   workspace head USERNAME      Makes a person a head of the workspace (someone with an account in another
                                workspace joins it so).
   workspace unhead USERNAME    Takes that back (never from the last head).
-  channels                     Lists the channels, with their numbers.
-  channel archive CHANNEL      Archives a channel (by number or name): it keeps everything, but everyone is taken out
-                               of it and no one sees it listed. Who was in it is kept.
+  channels                     Lists the channels, with their identifiers.
+  channel archive CHANNEL      Archives a channel (by identifier or name): it keeps everything, but everyone is taken
+                               out of it and no one sees it listed. Who was in it is kept.
   channel unarchive CHANNEL    Brings an archived channel back, with only the first head in it, as its lead: the
                                others are invited back from its settings.
   channel delete CHANNEL [--yes]
                                Deletes a channel for good: its messages, files and repository (asked first, unless
                                --yes). The backups made before still hold it.
-  import CHANNEL PATH          Brings a project into a channel (by number or name; a name no channel has makes the
+  import CHANNEL PATH          Brings a project into a channel (by identifier or name; a name no channel has makes the
                                channel): a git repository's folder or a bundle file (`git bundle create x.bundle
                                --all`), with its history and branches, or a plain folder's files. Imported again,
                                the channel's branches follow the project.
@@ -813,14 +813,14 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let mut rows = conn
                 .query(
                     "SELECT c.id, c.name, (SELECT COUNT(*) FROM members m WHERE m.channel_id = c.id), c.archived_at
-                     FROM channels c WHERE c.kind = 'channel' ORDER BY c.id",
+                     FROM channels c WHERE c.kind = 'channel' ORDER BY c.created_at, c.id",
                     (),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
             let mut lines = Vec::new();
             while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-                let (id, name, members, archived): (i64, String, i64, Option<i64>) = (
+                let (id, name, members, archived): (String, String, i64, Option<i64>) = (
                     row.get(0).map_err(|e| e.to_string())?,
                     row.get(1).map_err(|e| e.to_string())?,
                     row.get(2).map_err(|e| e.to_string())?,
@@ -831,7 +831,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
                     (None, 1) => "1 member".to_owned(),
                     (None, n) => format!("{n} members"),
                 };
-                lines.push(format!("{id:>4}  {name}  ({people})"));
+                lines.push(format!("{id}  {name}  ({people})"));
             }
             Ok(if lines.is_empty() { "No channel yet.".into() } else { lines.join("\n") })
         }
@@ -1080,25 +1080,28 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
     }
 }
 
-/// The channel a command names, by number or name; a name no channel has makes one, by `who` (if given). Answers
-/// whether it was made.
-async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::result::Result<(OldId, bool), String> {
-    if let Ok(id) = named.parse::<OldId>() {
+/// The channel a command names, by its identifier, the number it had, or its name; a name no channel has makes one, by
+/// `who` (if given). Answers whether it was made.
+async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::result::Result<(Id, bool), String> {
+    if let Some(given) = Named::parse(named) {
+        let id = given.id(Kind::Channel);
         let channel = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?;
-        return match channel {
-            Some(channel) if channel.kind == polybius_protocol::ChannelKind::Channel => Ok((id, false)),
-            _ => Err(format!("There is no channel {id}: see `polybius channels`.")),
-        };
+        match channel {
+            Some(channel) if channel.kind == polybius_protocol::ChannelKind::Channel => return Ok((id, false)),
+            // (A name may look like an identifier: it is looked for as a name then.)
+            _ if matches!(given, Named::Id(_)) => {}
+            _ => return Err(format!("There is no channel {named}: see `polybius channels`.")),
+        }
     }
-    let found: Vec<OldId> = {
+    let found: Vec<Id> = {
         let conn = state.db.conn().await;
         let mut rows = conn
-            .query("SELECT id FROM channels WHERE kind = 'channel' AND name = ?1 COLLATE NOCASE ORDER BY id", [named])
+            .query("SELECT id FROM channels WHERE kind = 'channel' AND name = ?1 COLLATE NOCASE ORDER BY created_at, id", [named])
             .await
             .map_err(|e| e.to_string())?;
         let mut found = Vec::new();
         while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-            found.push(row.get(0).map_err(|e| e.to_string())?);
+            found.push(row.id(0).map_err(|e| e.to_string())?);
         }
         found
     };
@@ -1109,7 +1112,7 @@ async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::
             let channel = crate::chat::make_channel(state, who, named, "", None, Vec::new()).await.map_err(said)?;
             Ok((channel.id, true))
         }
-        _ => Err(format!("Several channels are called {named}: give its number (see `polybius channels`).")),
+        _ => Err(format!("Several channels are called {named}: give its ID (see `polybius channels`).")),
     }
 }
 

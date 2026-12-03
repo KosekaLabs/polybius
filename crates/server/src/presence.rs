@@ -559,7 +559,7 @@ impl Tracker {
         let mut list: Vec<PlaceActivity> =
             self.doing.iter().filter(|(_, d)| d.audience.contains(&user)).map(|(a, _)| *a).collect();
         // (In a steady order: a thread's identifier says nothing of when it began.)
-        let key = |a: &PlaceActivity| (a.channel_id, a.thread_root.map(|t| t.to_string()), a.user_id, a.activity);
+        let key = |a: &PlaceActivity| (a.channel_id.to_string(), a.thread_root.map(|t| t.to_string()), a.user_id, a.activity);
         list.sort_by_cached_key(key);
         list
     }
@@ -681,7 +681,7 @@ pub(crate) fn at_work_among(
         *seats.entry(seat).or_default() |= !waiting;
     }
     let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
-    seats.sort_by_cached_key(|(seat, _)| (seat.place.0, seat.place.1.map(|t| t.to_string()), seat.agent));
+    seats.sort_by_cached_key(|(seat, _)| (seat.place.0.to_string(), seat.place.1.map(|t| t.to_string()), seat.agent));
     let mut agents: HashMap<OldId, AtWork> = HashMap::new();
     // (Its subagents counted once, however many places it works in.)
     let mut counted: HashSet<OldId> = HashSet::new();
@@ -851,6 +851,8 @@ mod tests {
     use polybius_protocol::Activity;
 
     use super::*;
+    use polybius_protocol::Id;
+    use crate::ids::c;
 
     const CY: OldId = 1;
     const ADA: OldId = 2;
@@ -858,7 +860,7 @@ mod tests {
     const BO: OldId = 4;
     const ROBOT: OldId = 5;
 
-    fn typing(user: OldId, channel_id: OldId) -> PlaceActivity {
+    fn typing(user: OldId, channel_id: Id) -> PlaceActivity {
         PlaceActivity { channel_id, thread_root: None, user_id: user, activity: Activity::Typing }
     }
 
@@ -871,7 +873,7 @@ mod tests {
         // In the other workspace: Cy's page open, writing, and an agent at work.
         let mut there = Tracker::default();
         there.connect(1, CY, Device::Laptop, 1_000);
-        writes(&mut there, CY, 10, Some(person(ADA)), true);
+        writes(&mut there, CY, c(10), Some(person(ADA)), true);
         there.agents(HashMap::from([(40, AtWork { thinking: true, ..AtWork::default() })]), 1_000);
         let connected = there.connected();
         assert_eq!(connected, HashSet::from([CY, 40]));
@@ -1135,16 +1137,16 @@ mod tests {
     fn typing_lapses_unless_renewed() {
         let mut tracker = Tracker::default();
         tracker.connect(1, CY, Device::Laptop, 0);
-        let began = tracker.activity(typing(CY, 7), true, members(), 1_000);
+        let began = tracker.activity(typing(CY, c(7)), true, members(), 1_000);
         assert_eq!(began.activities.len(), 1);
         assert!(began.activities[0].1);
         assert_eq!(&*began.activities[0].2, &[CY, ADA]);
         assert_eq!(began.statuses[0].shown.activity, Some(Activity::Typing));
-        assert_eq!(tracker.activities_for(ADA), vec![typing(CY, 7)]);
+        assert_eq!(tracker.activities_for(ADA), vec![typing(CY, c(7))]);
         assert!(tracker.activities_for(AGENT).is_empty());
 
         // Renewed, it says nothing new and lasts on.
-        assert_eq!(tracker.activity(typing(CY, 7), true, members(), 6_000), Changes::default());
+        assert_eq!(tracker.activity(typing(CY, c(7)), true, members(), 6_000), Changes::default());
         assert_eq!(tracker.sweep(1_000 + ACTIVITY_LASTS), Changes::default());
         // Not renewed, it lapses: its members hear it ended, and everyone that it did.
         let lapsed = tracker.sweep(6_000 + ACTIVITY_LASTS);
@@ -1154,18 +1156,18 @@ mod tests {
         assert!(tracker.activities_for(ADA).is_empty());
 
         // Ended by the client, it ends at once; ending it again says nothing.
-        tracker.activity(typing(CY, 7), true, members(), 20_000);
-        let ended = tracker.activity(typing(CY, 7), false, members(), 21_000);
+        tracker.activity(typing(CY, c(7)), true, members(), 20_000);
+        let ended = tracker.activity(typing(CY, c(7)), false, members(), 21_000);
         assert_eq!(ended.activities.len(), 1);
-        assert_eq!(tracker.activity(typing(CY, 7), false, members(), 22_000), Changes::default());
+        assert_eq!(tracker.activity(typing(CY, c(7)), false, members(), 22_000), Changes::default());
     }
 
     #[test]
     fn what_shows_first_and_what_leaving_ends() {
         let mut tracker = Tracker::default();
         tracker.connect(1, CY, Device::Laptop, 0);
-        tracker.activity(typing(CY, 7), true, members(), 1_000);
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 8) };
+        tracker.activity(typing(CY, c(7)), true, members(), 1_000);
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, c(8)) };
         let changes = tracker.activity(recording, true, members(), 1_000);
         assert_eq!(changes.statuses[0].shown.activity, Some(Activity::Recording));
         // Leaving ends all they were doing.
@@ -1314,7 +1316,7 @@ mod tests {
         assert_eq!(tracker.status(AGENT, CY, 1_000).last_online, Some(500));
         // Writing through its draft as its turn ends: online while it shows.
         tracker.agents(at_work(true, 0), 1_000);
-        tracker.activity(typing(AGENT, 7), true, members(), 1_500);
+        tracker.activity(typing(AGENT, c(7)), true, members(), 1_500);
         let turn_over = tracker.agents(HashMap::new(), 2_000);
         assert_eq!(turn_over.statuses[0].shown.presence, Presence::Online);
         assert!(turn_over.left.is_empty());
@@ -1326,8 +1328,8 @@ mod tests {
 
         // Writing that ends before its turn does: last online as the turn ended.
         tracker.agents(at_work(true, 0), 20_000);
-        tracker.activity(typing(AGENT, 7), true, members(), 21_000);
-        tracker.activity(typing(AGENT, 7), false, members(), 22_000);
+        tracker.activity(typing(AGENT, c(7)), true, members(), 21_000);
+        tracker.activity(typing(AGENT, c(7)), false, members(), 22_000);
         assert_eq!(tracker.agents(HashMap::new(), 25_000).left, vec![(AGENT, 25_000)]);
     }
 
@@ -1338,8 +1340,8 @@ mod tests {
         let reading = HashMap::from([(AGENT, AtWork { thinking: true, tool: Some(ToolUse::Reading), ..AtWork::default() })]);
         tracker.agents(reading, 1_000);
         // Its draft changed, twice: writing shows first, as long after the last change as a person's.
-        tracker.activity_for(typing(AGENT, 7), true, members(), 2_000, lasts);
-        tracker.activity_for(typing(AGENT, 7), true, members(), 3_000, lasts);
+        tracker.activity_for(typing(AGENT, c(7)), true, members(), 2_000, lasts);
+        tracker.activity_for(typing(AGENT, c(7)), true, members(), 3_000, lasts);
         assert_eq!(tracker.status(AGENT, CY, 3_000).activity, Some(Activity::Typing));
         assert!(tracker.sweep(2_000 + lasts).statuses.is_empty());
         // Untouched since, it lapses while its turn goes on: what its turn does shows again.
@@ -1407,7 +1409,7 @@ mod tests {
     }
 
     fn conversation(kind: &str, members: &[OldId]) -> Channel {
-        let channel = serde_json::json!({ "id": 7, "kind": kind, "name": "", "topic": "", "members": members });
+        let channel = serde_json::json!({ "id": crate::ids::c(7), "kind": kind, "name": "", "topic": "", "members": members });
         serde_json::from_value(channel).unwrap()
     }
 
@@ -1427,7 +1429,7 @@ mod tests {
     }
 
     /// Typing in place `channel_id`, with its other party if it is a direct conversation.
-    fn writes(tracker: &mut Tracker, user: OldId, channel_id: OldId, with: Option<Party>, active: bool) -> Changes {
+    fn writes(tracker: &mut Tracker, user: OldId, channel_id: Id, with: Option<Party>, active: bool) -> Changes {
         let audience = Audience { members: Arc::from(vec![user]), with };
         tracker.activity(typing(user, channel_id), active, audience, 1_000)
     }
@@ -1443,7 +1445,7 @@ mod tests {
         assert_eq!(words(&tracker, CY, ADA), None);
 
         // Cy writes to Ada: Ada is written to, everyone else sees him write to others.
-        let changes = writes(&mut tracker, CY, 10, Some(person(ADA)), true);
+        let changes = writes(&mut tracker, CY, c(10), Some(person(ADA)), true);
         assert_eq!(changes.statuses[0].seen_by(ADA).writing_to, Some(WritingTo::You));
         assert_eq!(changes.statuses[0].seen_by(BO).writing_to, Some(WritingTo::Others));
         // (What everyone is told the same way never says to whom.)
@@ -1451,34 +1453,34 @@ mod tests {
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::Others));
 
         // And to the agent at once: Ada still first, the agent written to, the others see him write to an agent.
-        writes(&mut tracker, CY, 11, Some(agent(AGENT)), true);
+        writes(&mut tracker, CY, c(11), Some(agent(AGENT)), true);
         assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::You));
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
 
         // In a channel only: a channel, for all.
-        writes(&mut tracker, CY, 10, None, false);
-        writes(&mut tracker, CY, 11, None, false);
-        let changes = writes(&mut tracker, CY, 12, None, true);
+        writes(&mut tracker, CY, c(10), None, false);
+        writes(&mut tracker, CY, c(11), None, false);
+        let changes = writes(&mut tracker, CY, c(12), None, true);
         for viewer in [ADA, AGENT, BO] {
             assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Channel));
         }
         // Recording somewhere shows before writing, and says for whom it records, not to whom he writes: here, in a
         // channel.
-        writes(&mut tracker, CY, 10, Some(person(ADA)), true);
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 13) };
+        writes(&mut tracker, CY, c(10), Some(person(ADA)), true);
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, c(13)) };
         tracker.activity(recording, true, members(), 1_000);
         assert_eq!(tracker.status(CY, ADA, 1_000).activity, Some(Activity::Recording));
         assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::Channel));
         // Recording for an agent, or attaching a file for it: for an agent, as writing to it.
         tracker.activity(recording, false, members(), 1_000);
         let for_agent = Audience { members: Arc::from(vec![CY, AGENT]), with: Some(agent(AGENT)) };
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 11) };
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, c(11)) };
         tracker.activity(recording, true, for_agent.clone(), 1_000);
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
         tracker.activity(recording, false, for_agent.clone(), 1_000);
-        let attaching = PlaceActivity { activity: Activity::Attaching, ..typing(CY, 11) };
+        let attaching = PlaceActivity { activity: Activity::Attaching, ..typing(CY, c(11)) };
         tracker.activity(attaching, true, for_agent, 1_000);
         assert_eq!(tracker.status(CY, BO, 1_000).activity, Some(Activity::Attaching));
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
@@ -1488,12 +1490,12 @@ mod tests {
     fn an_agent_writes_through_its_draft_like_anyone() {
         let mut tracker = Tracker::default();
         // To another agent: huddling for people, written to for that agent.
-        writes(&mut tracker, AGENT, 20, Some(fellow(ROBOT)), true);
+        writes(&mut tracker, AGENT, c(20), Some(fellow(ROBOT)), true);
         assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agents));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::You));
         // To Cy instead: written to for him, to others for Ada and the other agent.
-        writes(&mut tracker, AGENT, 20, None, false);
-        writes(&mut tracker, AGENT, 21, Some(person(CY)), true);
+        writes(&mut tracker, AGENT, c(20), None, false);
+        writes(&mut tracker, AGENT, c(21), Some(person(CY)), true);
         assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::You));
         assert_eq!(words(&tracker, AGENT, ADA), Some(WritingTo::Others));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::Others));
@@ -1503,11 +1505,11 @@ mod tests {
     fn moving_elsewhere_is_a_change_to_tell() {
         // Writing to Ada, then to Bo as well, then to Bo only: writing all along, but Ada and Bo each see it change.
         let mut tracker = Tracker::default();
-        writes(&mut tracker, CY, 10, Some(person(ADA)), true);
-        let changes = writes(&mut tracker, CY, 14, Some(person(BO)), true);
+        writes(&mut tracker, CY, c(10), Some(person(ADA)), true);
+        let changes = writes(&mut tracker, CY, c(14), Some(person(BO)), true);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].seen_by(BO).writing_to, Some(WritingTo::You));
-        let changes = writes(&mut tracker, CY, 10, None, false);
+        let changes = writes(&mut tracker, CY, c(10), None, false);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].shown.activity, Some(Activity::Typing));
         assert_eq!(changes.statuses[0].seen_by(ADA).writing_to, Some(WritingTo::Others));

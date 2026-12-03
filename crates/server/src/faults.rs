@@ -60,7 +60,7 @@ pub fn split(notice: &Notice) -> (Notice, Notice) {
 }
 
 /// A place in a workspace (its folder: one server may hold several, as the tests do), a channel and a thread in it.
-type Place = (std::path::PathBuf, OldId, Option<Id>);
+type Place = (std::path::PathBuf, Id, Option<Id>);
 
 /// The fault showing in each place, until it is closed or the agent answers there again. (Kept in memory: a restart
 /// clears the bars, never the log.)
@@ -91,7 +91,7 @@ pub async fn report(state: &AppState, channel: &Channel, agent: &User, thread_ro
 
 /// The fault showing in a place (a channel, or a thread in it), if any.
 #[cfg(test)]
-pub fn showing_at(state: &AppState, (channel_id, thread_root): (OldId, Option<Id>)) -> Option<Fault> {
+pub fn showing_at(state: &AppState, (channel_id, thread_root): (Id, Option<Id>)) -> Option<Fault> {
     faults().get(&(state.layout.root().to_path_buf(), channel_id, thread_root)).cloned()
 }
 
@@ -164,9 +164,10 @@ pub struct InThread {
 pub async fn close(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(channel_id): Path<OldId>,
+    Path(channel_id): Path<polybius_protocol::Named>,
     Query(place): Query<InThread>,
 ) -> ApiResult<Json<()>> {
+    let channel_id = channel_id.id(polybius_protocol::Kind::Channel);
     let channel = crate::chat::accessible_channel(&state.db, channel_id, &me).await?;
     clear(&state, &channel, place.thread, None);
     Ok(Json(()))

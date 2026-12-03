@@ -2,7 +2,7 @@
 //! of them, or only those picked. It reads them only (their repositories, read only, and their messages), never
 //! changes them. Each change is saved at once, and applies from the agent's next piece of work.
 
-use polybius_protocol::{ArchivedAccess, ArchivedChannel, ArchivedReading, OldId};
+use polybius_protocol::{ArchivedAccess, ArchivedChannel, ArchivedReading, Id, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -62,7 +62,7 @@ pub fn section(store: Store, agent: OldId) -> View {
         Segment::new(ArchivedReading::Only, tr("Only these")),
     ];
     let choice = segmented(segments, move || reads.get(), pick, "glass-chip", tr("Archived channels it reads"));
-    let toggle = move |channel: OldId| {
+    let toggle = move |channel: Id| {
         if let Some(mut changed) = access.get_clone_untracked() {
             if changed.channels.contains(&channel) {
                 changed.channels.retain(|c| *c != channel);

@@ -30,7 +30,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Channel, Entry, EntryKind, Event, OldId, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon, User};
+use polybius_protocol::{Channel, Entry, EntryKind, Event, Id, OldId, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon, User};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 
@@ -115,7 +115,7 @@ fn folders_of(path: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The conversation (if one may reach it) and its repository, made if it is not there yet.
-async fn files_of(state: &AppState, id: OldId, me: &User) -> ApiResult<(Channel, PathBuf)> {
+async fn files_of(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, PathBuf)> {
     let channel = accessible_channel(&state.db, id, me).await?;
     if channel.kind == polybius_protocol::ChannelKind::Direct {
         return Err(ApiError::NotFound("A direct conversation has no files.".into()));
@@ -179,7 +179,7 @@ async fn item(git: &Git, repo: &FsPath, commit: Option<&str>, path: &str) -> Api
 }
 
 /// The repository's lock (no other change to it meanwhile), waited for at most a little while.
-async fn locked(state: &AppState, id: OldId) -> ApiResult<OwnedMutexGuard<()>> {
+async fn locked(state: &AppState, id: Id) -> ApiResult<OwnedMutexGuard<()>> {
     let lock = state.git.push_lock(id);
     tokio::time::timeout(Duration::from_secs(30), lock.lock_owned())
         .await
@@ -380,7 +380,7 @@ async fn commit_draft(
 
 /// The text of the file `path` on the channel `id`'s main branch, as committed: none if it is not there (or the
 /// repository is empty, or does not exist yet), or is not a file of text.
-pub(crate) async fn committed_text(state: &AppState, id: OldId, path: &str) -> ApiResult<Option<String>> {
+pub(crate) async fn committed_text(state: &AppState, id: Id, path: &str) -> ApiResult<Option<String>> {
     let repo = state.git.path_of(id);
     if !repo.exists() {
         return Ok(None);
@@ -408,7 +408,7 @@ async fn text_at(git: &Git, repo: &FsPath, commit: Option<&str>, path: &str) -> 
 /// Answers what `make` answered, with the commit when one was made.
 pub(crate) async fn rewrite_text<T, E>(
     state: &AppState,
-    id: OldId,
+    id: Id,
     path: &str,
     message: &str,
     identity: &Identity,
@@ -439,7 +439,7 @@ pub(crate) async fn rewrite_text<T, E>(
 
 /// Commits every draft of a conversation's repository, each by its author: before anything else is committed there
 /// (the caller holds the repository's lock), so nothing written is lost or overwritten.
-pub async fn flush_drafts(state: &AppState, id: OldId, repo: &FsPath) -> ApiResult<()> {
+pub async fn flush_drafts(state: &AppState, id: Id, repo: &FsPath) -> ApiResult<()> {
     let drafts = all_drafts(repo).await;
     if drafts.is_empty() {
         return Ok(());
@@ -459,7 +459,7 @@ pub async fn flush_drafts(state: &AppState, id: OldId, repo: &FsPath) -> ApiResu
 }
 
 /// Commits the draft of `path`, once the file has been quiet a while, if it is still the one at `version`.
-fn commit_when_quiet(state: AppState, id: OldId, path: String, version: String) {
+fn commit_when_quiet(state: AppState, id: Id, path: String, version: String) {
     tokio::spawn(async move {
         tokio::time::sleep(QUIET).await;
         let Ok(_lock) = locked(&state, id).await else { return };
@@ -558,8 +558,9 @@ fn internal(what: &str, error: &std::io::Error) -> ApiError {
 pub async fn tree(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<Vec<Entry>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
     let found = items(&state.git, &repo, tip.as_deref()).await?;
@@ -598,9 +599,10 @@ pub async fn tree(
 pub async fn read_note(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Json<NoteContent>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     if !opens_as_text(&path) {
@@ -629,10 +631,11 @@ pub async fn read_note(
 pub async fn save_note(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
     Json(form): Json<SaveNote>,
 ) -> ApiResult<Json<NoteContent>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&query.path)?;
@@ -707,9 +710,10 @@ pub async fn save_note(
 pub async fn create_folder(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<NewFolder>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&form.path)?;
@@ -734,9 +738,10 @@ pub async fn create_folder(
 pub async fn move_entry(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<MoveEntry>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let (from, to) = (clean_path(&form.from)?, clean_path(&form.to)?);
@@ -830,9 +835,10 @@ async fn retitled(git: &Git, repo: &FsPath, object: &str, name: &str) -> ApiResu
 pub async fn delete_entry(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&query.path)?;
@@ -871,9 +877,10 @@ pub async fn delete_entry(
 pub async fn archive_entry(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Json<polybius_protocol::Archived>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let kept = archive_path(&state, &channel, &repo, &query.path, &me, None).await?;
@@ -949,9 +956,10 @@ pub async fn archive_path(
 pub async fn raw(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Response> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
@@ -992,9 +1000,10 @@ pub async fn raw(
 pub async fn archive(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Response> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
@@ -1026,10 +1035,11 @@ const ARCHIVE_MOST: usize = 4 * crate::files::MAX_UPLOAD;
 pub async fn upload_raw(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
     body: Body,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     // Streamed beside the repository under a name of its own, then written into it by git (and removed).
@@ -1070,9 +1080,10 @@ pub async fn upload_raw(
 pub async fn set_icon(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<SetIcon>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&form.path)?;
@@ -1121,7 +1132,7 @@ type Walked = (Vec<(String, PathBuf)>, Vec<String>);
 /// The files of a folder on the server (`polybius import` of a project that is not a git repository; hidden ones left
 /// out), committed to a channel's main branch as one commit by `who`, and said in the channel. A path the channel has
 /// already refuses it. Answers how many files came in.
-pub async fn bring_in_files(state: &AppState, id: OldId, folder: &FsPath, who: &User) -> ApiResult<usize> {
+pub async fn bring_in_files(state: &AppState, id: Id, folder: &FsPath, who: &User) -> ApiResult<usize> {
     let repo = state.git.path_of(id);
     let (files, folders) = tokio::task::spawn_blocking({
         let folder = folder.to_path_buf();
@@ -1230,6 +1241,7 @@ fn walk_folder(root: &FsPath) -> std::io::Result<Walked> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn paths_are_checked() {
@@ -1306,7 +1318,7 @@ mod tests {
     async fn a_note_renamed_takes_its_name_as_its_title() {
         let (state, _data, users) = crate::agent_tools::tests::workspace("note-title").await;
         let ada = &users[0];
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         crate::repos::establish(&state, general.id).await.unwrap();
         let repo = state.git.path_of(general.id);
         let seeded = [(".polybius/Plan.md", "---\ntags: [a]\n---\n# Plan\n\nText\n"), ("notes/Plan.md", "# Plan\n")];
@@ -1321,7 +1333,7 @@ mod tests {
         commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, "Seed", &identity).await.unwrap();
         let rename = |from: &str, to: &str| {
             let form = MoveEntry { from: from.to_owned(), to: to.to_owned(), before: None };
-            move_entry(State(state.clone()), CurrentUser(ada.clone()), Path(general.id), Json(form))
+            move_entry(State(state.clone()), CurrentUser(ada.clone()), Path(polybius_protocol::Named::Id(general.id)), Json(form))
         };
 
         // A note renamed: its title follows, in the same commit, its front matter and text kept.
@@ -1337,7 +1349,7 @@ mod tests {
     async fn a_path_archived_is_kept_whole_outside_then_taken_out_of_the_repository() {
         let (state, data, users) = crate::agent_tools::tests::workspace("archive-path").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         crate::repos::establish(&state, general.id).await.unwrap();
         let repo = state.git.path_of(general.id);
         // Four files, one of them in a folder inside another.

@@ -91,7 +91,7 @@ pub async fn answered(db: &Db, agent: OldId, messages: &[Id]) {
 
 /// Forgets every request kept in a channel's places: the channel is archived or deleted, so none runs again there, and
 /// none answered there lately may be named by a call any more (see `answered_lately`).
-pub async fn forget_channel(db: &Db, channel_id: OldId) {
+pub async fn forget_channel(db: &Db, channel_id: Id) {
     let conn = db.conn().await;
     for table in ["agent_pending", "agent_answered"] {
         if let Err(e) = conn.execute(&format!("DELETE FROM {table} WHERE channel_id = ?1"), [channel_id]).await {
@@ -103,7 +103,7 @@ pub async fn forget_channel(db: &Db, channel_id: OldId) {
 /// Forgets what was asked of the agent `agent` in a channel's places (it was taken out of the channel), open or
 /// answered lately (no call of its may name one any more, see `answered_lately`); what was asked of the others there
 /// stays.
-pub async fn forget_channel_of(db: &Db, agent: OldId, channel_id: OldId) {
+pub async fn forget_channel_of(db: &Db, agent: OldId, channel_id: Id) {
     let conn = db.conn().await;
     for table in ["agent_pending", "agent_answered"] {
         let sql = format!("DELETE FROM {table} WHERE channel_id = ?1 AND agent_id = ?2");
@@ -159,7 +159,7 @@ pub async fn answered_lately(db: &Db, agent: OldId) -> Vec<(Pending, i64)> {
         let read = || -> Result<(Pending, i64), turso::Error> {
             let pending = Pending {
                 message: row.id(0)?,
-                place: (row.get(1)?, row.id_if_any(2)?),
+                place: (row.id(1)?, row.id_if_any(2)?),
                 asker: row.get(3)?,
                 agent: row.get(5)?,
                 at: row.get(4)?,
@@ -234,7 +234,7 @@ async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
         let read = || -> Result<Pending, turso::Error> {
             Ok(Pending {
                 message: row.id(0)?,
-                place: (row.get(1)?, row.id_if_any(2)?),
+                place: (row.id(1)?, row.id_if_any(2)?),
                 asker: row.get(3)?,
                 agent: row.get(5)?,
                 at: row.get(4)?,
@@ -325,7 +325,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::m;
+    use crate::ids::{c, m};
 
 
     #[test]
@@ -346,18 +346,19 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
+            .execute_batch(&format!(
                 "INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);",
-            )
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{}', 'channel', 'general', 1, 0);",
+                c(1)
+            ))
             .await
             .unwrap();
         crate::accounts::take_in(&state).await.unwrap();
         // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
         // millisecond).
-        let (thread, direct) = ((1, Some(m(10))), (2, None));
+        let (thread, direct) = ((c(1), Some(m(10))), (c(2), None));
         accept(&state.db, m(11), thread, 1, 9).await;
         accept(&state.db, m(20), direct, 2, 9).await;
         accept(&state.db, m(12), thread, 2, 9).await;

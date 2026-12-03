@@ -199,7 +199,7 @@ fn safe_name(attachment: &Attachment) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{f, m};
+    use crate::ids::{c, f, m};
 
 
 
@@ -237,7 +237,7 @@ mod tests {
         let data = &Layout::within("/data");
         let message = |n: i64, attachments: Vec<Attachment>| Message {
             id: m(n),
-            channel_id: 1,
+            channel_id: c(1),
             author_id: 1,
             thread_root: None,
             body: String::new(),
@@ -286,7 +286,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("polybius-inbox-{}", std::process::id()));
         let message = Message {
             id: m(3),
-            channel_id: 4,
+            channel_id: c(4),
             author_id: 1,
             thread_root: Some(m(9)),
             body: String::new(),

@@ -32,7 +32,7 @@ async fn list_named(state: &AppState, given: &str) -> Result<List, String> {
     }
     match target(state, given).await? {
         Target::Channel(channel) if channel.kind == polybius_protocol::ChannelKind::Channel => {
-            tasks::list_of(&state.db, channel.id).await.map_err(said)
+            tasks::list_of(&state.db, Some(channel.id)).await.map_err(said)
         }
         _ => Err("A list of tasks is a channel's (`#name`) or the workspace's (`workspace`): a direct conversation's \
                   requests go into the workspace's (which everyone sees), or into the channel they are about."
@@ -78,7 +78,7 @@ async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(
     let no_id = "Give the task's ID (`task`), as `tasks` shows it: letters and digits, never its rank.";
     let seen = async |id: &str| -> Result<Option<(Task, List)>, String> {
         let Some(task) = tasks::task(&state.db, id).await.map_err(said)? else { return Ok(None) };
-        let Ok(list) = tasks::list_of(&state.db, task.channel_id.unwrap_or(0)).await else { return Ok(None) };
+        let Ok(list) = tasks::list_of(&state.db, task.channel_id).await else { return Ok(None) };
         Ok(tasks::may_see(&caller.asker, &list).then_some((task, list)))
     };
     let id = match named(&args["task"]) {

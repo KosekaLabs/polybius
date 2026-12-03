@@ -317,7 +317,10 @@ mod tests {
     use polybius_protocol::{EditMessage, NewMessage};
 
     use super::*;
-    use crate::{auth::CurrentUser, ids::m};
+    use crate::{
+        auth::CurrentUser,
+        ids::{c, m},
+    };
 
     fn burst(before: &str, last_at: i64) -> Burst {
         Burst { edits: 1, last_at, before: before.into(), asked: false }
@@ -359,7 +362,7 @@ mod tests {
         );
         assert!(told.starts_with(&expected), "{told}");
         assert!(told.ends_with("otherwise answer only the word quiet, and nothing is posted."), "{told}");
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
         let reply = Message { thread_root: Some(m(1)), ..message.clone() };
         let several = Burst { edits: 3, ..burst("", message.created_at + 40_000) };
         let joined = words(ada, &team, "#team", &reply, &several, true);
@@ -389,7 +392,7 @@ mod tests {
             id = message.id
         );
         assert!(told.starts_with(&expected), "{told}");
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
         let reply = Message { thread_root: Some(m(1)), ..message.clone() };
         let joined = transcript_words(ada, &team, "#team", &reply, true);
         assert!(joined.starts_with("Polybius tells you, for you alone (no one sees this): "), "{joined}");
@@ -440,36 +443,38 @@ mod tests {
         assert_eq!(told(ada, &asks, "Deploy the labs site.", &[]).await, Some((direct.id, None)));
 
         // A mention in #general (Ada, Bo, the agent), before the edit or after it: told in its thread.
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let (mention, _) =
-            crate::chat::post_anchored(&state, 1, bo, say("@claude look at the logo", None), None).await.unwrap();
+            crate::chat::post_anchored(&state, c(1), bo, say("@claude look at the logo", None), None).await.unwrap();
         read_all(&general, None, &mention).await;
         pause().await;
         edit(bo, mention.id, "look at the logo").await;
-        assert_eq!(told(bo, &mention, "@claude look at the logo", &[]).await, Some((1, Some(mention.id))));
+        assert_eq!(told(bo, &mention, "@claude look at the logo", &[]).await, Some((c(1), Some(mention.id))));
         // An unrelated message in a channel: not told, though read.
-        let (plain, _) = crate::chat::post_anchored(&state, 1, bo, say("Lunch at noon.", None), None).await.unwrap();
+        let (plain, _) = crate::chat::post_anchored(&state, c(1), bo, say("Lunch at noon.", None), None).await.unwrap();
         read_all(&general, None, &plain).await;
         pause().await;
         edit(bo, plain.id, "Lunch at one.").await;
         assert_eq!(told(bo, &plain, "Lunch at noon.", &[]).await, None);
         // Unless the agent works on Bo's request in a place showing it: told there. Someone else's work is not Bo's.
-        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((1, Some(plain.id)), bo.id)]).await, Some((1, Some(plain.id))));
-        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((1, None), ada.id)]).await, None);
-        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((1, Some(m(99))), bo.id)]).await, None);
+        let working = [((c(1), Some(plain.id)), bo.id)];
+        assert_eq!(told(bo, &plain, "Lunch at noon.", &working).await, Some((c(1), Some(plain.id))));
+        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((c(1), None), ada.id)]).await, None);
+        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((c(1), Some(m(99))), bo.id)]).await, None);
         // A reply in a thread where it works for Bo.
         let (reply, _) =
-            crate::chat::post_anchored(&state, 1, bo, say("Round, I think.", Some(mention.id)), None).await.unwrap();
+            crate::chat::post_anchored(&state, c(1), bo, say("Round, I think.", Some(mention.id)), None).await.unwrap();
         read_all(&general, Some(mention.id), &reply).await;
         pause().await;
         edit(bo, reply.id, "Square, I think.").await;
         assert_eq!(told(bo, &reply, "Round, I think.", &[]).await, None);
-        assert_eq!(told(bo, &reply, "Round, I think.", &[((1, Some(mention.id)), bo.id)]).await, Some((1, Some(mention.id))));
+        let working = [((c(1), Some(mention.id)), bo.id)];
+        assert_eq!(told(bo, &reply, "Round, I think.", &working).await, Some((c(1), Some(mention.id))));
 
         // A conversation the agent is not in (Bo and Cy's): never.
-        let between = crate::chat::channel_by_id(&state.db, 4).await.unwrap().unwrap();
+        let between = crate::chat::channel_by_id(&state.db, c(4)).await.unwrap().unwrap();
         let theirs = crate::chat::message_by_id(&state.db, m(3)).await.unwrap().unwrap();
-        assert_eq!(addressed(&between, &theirs, "@claude", agent.id, "claude", bo.id, &[((4, None), bo.id)]), None);
+        assert_eq!(addressed(&between, &theirs, "@claude", agent.id, "claude", bo.id, &[((c(4), None), bo.id)]), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

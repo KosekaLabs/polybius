@@ -13,19 +13,27 @@
 
 use polybius_protocol::{Id, Kind};
 
+pub(crate) mod channels;
 pub(crate) mod messages;
 
-/// A column that names a record of `kind` by its number.
+/// A column that names a record of `kind` by its number: in every row, or only in the rows `only` (a condition on
+/// the row) takes, where a column names records of several kinds (one `Column` for each).
 #[derive(Clone, Copy, Debug)]
 pub struct Column {
     pub table: &'static str,
     pub column: &'static str,
     pub kind: Kind,
+    pub only: Option<&'static str>,
 }
 
 /// A column naming a record of `kind`.
 pub const fn column(table: &'static str, column: &'static str, kind: Kind) -> Column {
-    Column { table, column, kind }
+    Column { table, column, kind, only: None }
+}
+
+/// A column naming a record of `kind` in the rows `only` takes (see `Column`).
+pub const fn column_where(table: &'static str, column: &'static str, kind: Kind, only: &'static str) -> Column {
+    Column { table, column, kind, only: Some(only) }
 }
 
 /// Keeps in `legacy_ids` the identifier of every number found in `columns` (none: `NULL`, and `0` where it meant none).
@@ -39,9 +47,10 @@ pub async fn record(conn: &turso::Connection, columns: &[Column]) -> turso::Resu
     for at in columns {
         let mut numbers = Vec::new();
         let sql = format!(
-            "SELECT DISTINCT {c} FROM {t} WHERE typeof({c}) = 'integer' AND {c} <> 0",
+            "SELECT DISTINCT {c} FROM {t} WHERE typeof({c}) = 'integer' AND {c} <> 0 AND ({only})",
             c = quoted(at.column),
-            t = quoted(at.table)
+            t = quoted(at.table),
+            only = at.only.unwrap_or("1")
         );
         let mut rows = conn.query(sql, ()).await?;
         while let Some(row) = rows.next().await? {
@@ -60,13 +69,23 @@ pub async fn record(conn: &turso::Connection, columns: &[Column]) -> turso::Resu
     Ok(())
 }
 
+/// The number `id` (of `kind`) had before records of its kind had identifiers, if it had one (`legacy_ids`): for
+/// what an earlier version named by that number and is still found by it (a folder, a log's line).
+pub async fn number_of(db: &crate::db::Db, kind: Kind, id: Id) -> Option<i64> {
+    let conn = db.conn().await;
+    let mut rows =
+        conn.query("SELECT number FROM legacy_ids WHERE kind = ?1 AND id = ?2", (kind.word(), id)).await.ok()?;
+    rows.next().await.ok()??.get(0).ok()
+}
+
 /// Makes `table` again with each of `columns` (all of this table's) as text: its numbers replaced by their identifiers
 /// (kept by `record` first), `0` by `''`, `NULL` left; its key, if one of them, a text one; its indexes made again; its
 /// counter (a key the database numbered) gone with it, or, where its own key stays numbered (a memory's, holding a
 /// message's number besides), kept as it was: the highest number it ever gave, so that none is given twice, even one
 /// whose row was deleted since.
 pub async fn rebuild(conn: &turso::Connection, table: &str, columns: &[Column]) -> turso::Result<()> {
-    let names: Vec<&str> = columns.iter().filter(|c| c.table == table).map(|c| c.column).collect();
+    let mut names: Vec<&str> = columns.iter().filter(|c| c.table == table).map(|c| c.column).collect();
+    names.dedup();
     let created = one_text(conn, "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", table).await?;
     let next = format!("{table}_next");
     let made = schema_with_text(&created, &next, &names)
@@ -86,15 +105,24 @@ pub async fn rebuild(conn: &turso::Connection, table: &str, columns: &[Column]) 
     drop(rows);
     let values: Vec<String> = all
         .iter()
-        .map(|name| match columns.iter().find(|c| c.table == table && c.column == name) {
-            Some(c) => format!(
-                "CASE WHEN {c} IS NULL THEN NULL WHEN {c} = 0 THEN '' \
-                 ELSE (SELECT id FROM legacy_ids WHERE kind = '{kind}' AND number = {t}.{c}) END",
-                c = quoted(name),
-                t = quoted(table),
-                kind = c.kind.word()
-            ),
-            None => quoted(name),
+        .map(|name| {
+            let named: Vec<&Column> = columns.iter().filter(|c| c.table == table && c.column == name).collect();
+            if named.is_empty() {
+                return quoted(name);
+            }
+            let kinds: String = named
+                .iter()
+                .map(|c| {
+                    format!(
+                        " WHEN {only} THEN (SELECT id FROM legacy_ids WHERE kind = '{kind}' AND number = {t}.{c})",
+                        only = c.only.unwrap_or("1"),
+                        c = quoted(name),
+                        t = quoted(table),
+                        kind = c.kind.word()
+                    )
+                })
+                .collect();
+            format!("CASE WHEN {c} IS NULL THEN NULL WHEN {c} = 0 THEN ''{kinds} ELSE '' END", c = quoted(name))
         })
         .collect();
     let list = all.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(", ");

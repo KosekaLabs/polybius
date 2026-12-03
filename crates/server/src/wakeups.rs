@@ -108,7 +108,9 @@ async fn take_updated_from(state: &AppState, agent: OldId) -> Option<(crate::job
     let kept = crate::db::setting(&state.db, &key).await.ok().flatten()?;
     let _ = crate::db::set_setting(&state.db, &key, None).await;
     let mut parts = kept.split(' ');
-    let (channel, thread, asker) = (parts.next()?.parse().ok()?, parts.next()?, parts.next()?.parse().ok()?);
+    let (channel, thread, asker) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+    // (Its channel by its identifier, or, kept by the version before identifiers as it restarted, by its number.)
+    let channel = Named::parse(channel)?.id(Kind::Channel);
     let thread = match thread {
         "0" => None,
         // (Its first message's identifier, or, kept before identifiers, its number.)
@@ -125,10 +127,10 @@ pub(crate) fn place_key(agent: OldId) -> String {
 
 /// Where the agent's wake-ups' thread is, as kept (`place_key`): its conversation and its first message, if one was made
 /// (kept by its identifier, or, before identifiers, by its number).
-pub(crate) async fn thread_kept(state: &AppState, agent: OldId) -> ApiResult<Option<(OldId, Id)>> {
+pub(crate) async fn thread_kept(state: &AppState, agent: OldId) -> ApiResult<Option<(Id, Id)>> {
     Ok(crate::db::setting(&state.db, &place_key(agent)).await?.and_then(|place| {
         let (channel_id, root) = place.split_once(' ')?;
-        Some((channel_id.parse::<OldId>().ok()?, Named::parse(root)?.id(Kind::Message)))
+        Some((Named::parse(channel_id)?.id(Kind::Channel), Named::parse(root)?.id(Kind::Message)))
     }))
 }
 
@@ -586,7 +588,7 @@ pub fn opening_words(agent: &str, head: &str, minutes: i64) -> polybius_protocol
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::m;
+    use crate::ids::{c, m};
 
 
     #[test]
@@ -719,11 +721,15 @@ mod tests {
         let (state, data, users) = crate::deploy::tests::people("wakeups-updated").await;
         let (ada, claude) = (&users[0], &users[3]);
         assert_eq!(take_updated_from(&state, claude.id).await, None);
-        updated_from(&state, claude.id, (5, Some(m(9))), ada.id).await;
-        assert_eq!(take_updated_from(&state, claude.id).await, Some(((5, Some(m(9))), ada.id)));
+        updated_from(&state, claude.id, (c(5), Some(m(9))), ada.id).await;
+        assert_eq!(take_updated_from(&state, claude.id).await, Some(((c(5), Some(m(9))), ada.id)));
         assert_eq!(take_updated_from(&state, claude.id).await, None, "woken there once");
-        updated_from(&state, claude.id, (5, None), ada.id).await;
-        assert_eq!(take_updated_from(&state, claude.id).await, Some(((5, None), ada.id)));
+        updated_from(&state, claude.id, (c(5), None), ada.id).await;
+        assert_eq!(take_updated_from(&state, claude.id).await, Some(((c(5), None), ada.id)));
+        // (As the version before identifiers kept it, restarting into this one: its channel and thread by number.)
+        let key = updated_from_key(claude.id);
+        crate::db::set_setting(&state.db, &key, Some(&format!("5 9 {}", ada.id))).await.unwrap();
+        assert_eq!(take_updated_from(&state, claude.id).await, Some(((c(5), Some(m(9))), ada.id)));
         let words = updated_words("10:11", "updated to dev · abc1234 by Ada");
         assert!(words.starts_with("Polybius is back at 10:11 UTC from the update you started here"), "{words}");
         assert!(words.contains("carry on at once"));
@@ -760,14 +766,14 @@ mod tests {
         // (Its next one is overdue: it comes after the grace, as the rhythm kept says.)
         assert_eq!(until_next_wake(last_wake(&state, claude.id).await, now(), period(60)), WAKE_GRACE);
         // Where its work was cut short, or where it started the update, it carries on: there only.
-        crate::under_way::begin(&state.db, claude.id, (5, None), ada.id).await;
-        updated_from(&state, claude.id, (5, Some(m(9))), ada.id).await;
+        crate::under_way::begin(&state.db, claude.id, (c(5), None), ada.id).await;
+        updated_from(&state, claude.id, (c(5), Some(m(9))), ada.id).await;
         let carried = carry_on_after(&state, claude, "updated to dev · abc1234 by Ada").await;
-        assert_eq!(carried, [(5, None), (5, Some(m(9)))]);
+        assert_eq!(carried, [(c(5), None), (c(5), Some(m(9)))]);
         assert_eq!(crate::db::setting(&state.db, &place_key(claude.id)).await.unwrap(), None);
         // What it is told where a restart did cut its work short.
         let cut = crate::under_way::UnderWay {
-            place: (5, None),
+            place: (c(5), None),
             asker: ada.id,
             since: 1_700_000_000_000,
             subagents: vec![crate::under_way::Subagent { description: "Run the tests".into(), background: true }],

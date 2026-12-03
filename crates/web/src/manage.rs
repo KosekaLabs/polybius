@@ -12,7 +12,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    AgentWork, Channel, ChannelName, EditParty, Event, HeadGrant, OldId, NewAgent, PartyChannels, RemoveAgent,
+    AgentWork, Channel, ChannelName, EditParty, Event, HeadGrant, Id, NewAgent, OldId, PartyChannels, RemoveAgent,
     RenameAgent, Role, StoppedWork, User, access::Act,
 };
 use sycamore::prelude::*;
@@ -927,10 +927,10 @@ fn person_settings(store: Store, id: OldId) -> View {
 }
 
 /// One's channels, as a person's settings follow them: each one's id, who is in it and who leads it.
-type Mine = Vec<(OldId, Vec<OldId>, Vec<OldId>)>;
+type Mine = Vec<(Id, Vec<OldId>, Vec<OldId>)>;
 
 /// Makes someone a lead of a channel, or no longer, and marks it so in the list (the heads).
-fn set_lead(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: OldId, channel: OldId, leads: bool) {
+fn set_lead(store: Store, places: Signal<Option<Vec<PartyChannels>>>, party: OldId, channel: Id, leads: bool) {
     spawn_local(async move {
         let path = format!("/api/channels/{channel}/leads/{party}");
         let done = if leads { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };

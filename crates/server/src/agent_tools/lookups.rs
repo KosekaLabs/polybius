@@ -492,7 +492,7 @@ async fn commits_shown(state: &AppState, user: &User, theirs: &[&Channel], now: 
     let hosted: Vec<&Channel> = theirs.iter().copied().filter(|c| c.repository.is_some()).collect();
     let whom = crate::contributions::Whom::load(state, user).await;
     let from = now - CALENDAR_DAYS * DAY;
-    let ids: Vec<OldId> = hosted.iter().map(|c| c.id).collect();
+    let ids: Vec<Id> = hosted.iter().map(|c| c.id).collect();
     let all = crate::contributions::commits(state, &whom, &ids, from).await;
     let mut by_project = Vec::new();
     for channel in &hosted {
@@ -862,7 +862,7 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // (Every one kept that is asked for, a few hundred at most: then those it may show, the newest of them.)
     let kept = crate::told::logged(state, caller.agent.id, after, from, crate::told::KEPT).await;
-    let mut places: std::collections::HashMap<OldId, Option<String>> = std::collections::HashMap::new();
+    let mut places: std::collections::HashMap<Id, Option<String>> = std::collections::HashMap::new();
     let mut listed = Vec::new();
     for logged in &kept {
         let said = match places.get(&logged.place.0) {
@@ -911,7 +911,7 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // (A few hundred at most: then those it may show, the newest of them.)
     let kept = crate::approvals::of_agent(&state.db, caller.agent.id, one, 500).await.map_err(failed)?;
-    let mut places: std::collections::HashMap<OldId, Option<String>> = std::collections::HashMap::new();
+    let mut places: std::collections::HashMap<Id, Option<String>> = std::collections::HashMap::new();
     let mut listed = Vec::new();
     for request in &kept {
         if open && request.state != "pending" {
@@ -981,7 +981,7 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
-    use crate::ids::{f, m};
+    use crate::ids::{c, f, m};
     use crate::agent_tools::{
         Calls, call,
         tests::{at, caller, workspace},
@@ -1001,7 +1001,7 @@ mod tests {
         let (state, data, users) = workspace("seen").await;
         let calls = Calls::default();
         let (ada, bo, cy) = (caller(&users, 0), caller(&users, 1), caller(&users, 2));
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
         // Bo's "Lunch?" (1), Cy's answer in its thread (2): Cy has read the thread, so Bo's message too; the agent not.
         crate::reads::mark(&state, users[2].id, &team, Some(m(1)), at(2)).await;
         let got = call(&state, &bo, &calls, "seen", &json!({ "message": 1 })).await.unwrap();
@@ -1012,13 +1012,13 @@ mod tests {
         let got = call(&state, &bo, &calls, "seen", &json!({ "message": 2 })).await.unwrap();
         assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec![] as Vec<&str>, vec!["bo", "claude"]));
         // A mark in the conversation outside threads does not read a reply; at or past a message there, it does.
-        let (later, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Noon?", None, vec![]), None).await.unwrap();
+        let (later, _) = crate::chat::post_anchored(&state, c(3), &users[1], say("Noon?", None, vec![]), None).await.unwrap();
         crate::reads::mark(&state, users[3].id, &team, None, later.at()).await;
         let got = call(&state, &cy, &calls, "seen", &json!({ "message": later.id })).await.unwrap();
         assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec!["claude"], vec!["cy"]));
         // Anywhere the agent is, whoever asks (it checks what it may tell them); never into others' conversation.
         assert!(call(&state, &ada, &calls, "seen", &json!({ "message": 1 })).await.is_ok());
-        let (general, _) = crate::chat::post_anchored(&state, 1, &users[0], say("Hi.", None, vec![]), None).await.unwrap();
+        let (general, _) = crate::chat::post_anchored(&state, c(1), &users[0], say("Hi.", None, vec![]), None).await.unwrap();
         assert!(call(&state, &cy, &calls, "seen", &json!({ "message": general.id })).await.is_ok());
         let refused = call(&state, &ada, &calls, "seen", &json!({ "message": 3 })).await.unwrap_err();
         assert!(refused.contains("not yours"), "{refused}");
@@ -1048,8 +1048,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        let (sent, _) = crate::chat::post_anchored(&state, 3, &users[3], say("The plot.", None, vec![f(1)]), None).await.unwrap();
-        let (bos, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Mine.", None, vec![f(2)]), None).await.unwrap();
+        let (sent, _) = crate::chat::post_anchored(&state, c(3), &users[3], say("The plot.", None, vec![f(1)]), None).await.unwrap();
+        let (bos, _) = crate::chat::post_anchored(&state, c(3), &users[1], say("Mine.", None, vec![f(2)]), None).await.unwrap();
         let now = crate::db::now();
         record(&state.db, f(1), users[1].id, Fetch::View, now).await.unwrap();
         record(&state.db, f(1), users[1].id, Fetch::Download, now + 1_000).await.unwrap();
@@ -1081,7 +1081,7 @@ mod tests {
         assert!(call(&state, &bo, &calls, "downloads", &json!({})).await.is_err());
         state.db.conn().await.execute("INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at) VALUES (?1, 4, 'b.png', 'image/png', 3, 'image', 0)", [f(3)]).await.unwrap();
         let (general, _) =
-            crate::chat::post_anchored(&state, 1, &users[3], say("For Ada.", None, vec![f(3)]), None).await.unwrap();
+            crate::chat::post_anchored(&state, c(1), &users[3], say("For Ada.", None, vec![f(3)]), None).await.unwrap();
         assert!(call(&state, &cy, &calls, "downloads", &json!({ "message": general.id })).await.is_ok());
         // A message deleted takes who fetched its files with it.
         crate::files::delete_for(&state.db, &state.layout.files(), &[sent.id]).await.unwrap();
@@ -1099,11 +1099,11 @@ mod tests {
         let got = call(&state, &bo, &calls, "presence", &json!({})).await.unwrap();
         assert_eq!((got.get("calls"), got.get("calls_elsewhere")), (None, None));
         // A call in #team (Bo's), Bo and Cy in it; another in #design (Cy's alone).
-        let team = crate::calls::Place { channel_id: 3, direct: false, members: vec![b, c, users[3].id], people: vec![b, c] };
-        let design = crate::calls::Place { channel_id: 2, direct: false, members: vec![c], people: vec![c] };
+        let team = crate::calls::Place { channel_id: crate::ids::c(3), direct: false, members: vec![b, c, users[3].id], people: vec![b, c] };
+        let design = crate::calls::Place { channel_id: crate::ids::c(2), direct: false, members: vec![c], people: vec![c] };
         state.live.calls(|calls| {
             calls.start(&team, b, 1, false, 0);
-            calls.join(3, c, 2, false);
+            calls.join(crate::ids::c(3), c, 2, false);
             calls.start(&design, c, 3, false, 0);
         });
         let got = call(&state, &bo, &calls, "presence", &json!({})).await.unwrap();
@@ -1135,8 +1135,8 @@ mod tests {
         // Its session, its process starting: from when its work began, with the admin's limit and its subagents.
         let got = call(&state, &bo, &calls, "session", &json!({})).await.unwrap();
         assert_eq!((got.get("kind"), got["limit"].as_str(), got.get("started")), (None, Some("3 hours"), None));
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
-        let place = (3, None);
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
+        let place = (c(3), None);
         let job = crate::jobs::Job::begin(&state, &team, place, users[3].id, users[1].id);
         let working = crate::agent_tools::Caller { place: Some(place), ..bo.clone() };
         let got = call(&state, &working, &calls, "session", &json!({})).await.unwrap();
@@ -1158,9 +1158,9 @@ mod tests {
         let (ada, bo) = (caller(&users, 0), caller(&users, 1));
         let agent = users[3].id;
         let (direct, _) = crate::chat::direct_between(&state, agent, users[2].id).await.unwrap();
-        crate::told::log(&state, agent, users[1].id, (3, None), "message", "Bo wrote to you in #team.").await;
+        crate::told::log(&state, agent, users[1].id, (c(3), None), "message", "Bo wrote to you in #team.").await;
         crate::told::log(&state, agent, users[2].id, (direct.id, None), "told", "Cy came back online.").await;
-        crate::told::log(&state, agent, users[1].id, (3, Some(m(1))), "note", "Your session reaches its limit.").await;
+        crate::told::log(&state, agent, users[1].id, (c(3), Some(m(1))), "note", "Your session reaches its limit.").await;
         // Every one, whoever asks, each saying for whom its work was.
         let got = call(&state, &bo, &calls, "notices", &json!({})).await.unwrap();
         let words: Vec<&str> = got["notices"].as_array().unwrap().iter().map(|n| n["words"].as_str().unwrap()).collect();
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(got["note"].as_str().unwrap().contains("2 older ones left out"));
         assert!(call(&state, &ada, &calls, "notices", &json!({ "since": "soon" })).await.is_err());
         // Once the agent is no longer in #team, what was told there is no longer shown.
-        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = 3 AND user_id = 4", ()).await.unwrap();
+        state.db.conn().await.execute(&format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = 4", c(3)), ()).await.unwrap();
         let got = call(&state, &bo, &calls, "notices", &json!({})).await.unwrap();
         assert_eq!(got["notices"].as_array().unwrap().len(), 1);
         drop(state);
@@ -1192,7 +1192,7 @@ mod tests {
     async fn read_shows_a_card_and_how_it_was_decided() {
         let (state, data, users) = workspace("read-card").await;
         let (asks, _) =
-            crate::chat::post_anchored(&state, 3, &users[3], say("Claude asks to run a command.", None, vec![]), None)
+            crate::chat::post_anchored(&state, c(3), &users[3], say("Claude asks to run a command.", None, vec![]), None)
                 .await
                 .unwrap();
         state
@@ -1258,8 +1258,8 @@ mod tests {
         state.accounts.conn().await.execute(invited, (state.workspace.id, ada.id, bo.id)).await.unwrap();
         let hour = now - now % 3_600_000 - 3_600_000;
         let connected =
-            "INSERT INTO connected_time (user_id, start, channel_id, device, ms) VALUES (?1, ?2, 3, 'phone', 120000)";
-        state.db.conn().await.execute(connected, (bo.id, hour)).await.unwrap();
+            "INSERT INTO connected_time (user_id, start, channel_id, device, ms) VALUES (?1, ?2, ?3, 'phone', 120000)";
+        state.db.conn().await.execute(connected, (bo.id, hour, crate::ids::c(3))).await.unwrap();
 
         // Cy asks: Bo's whole profile, #general included though Cy is not in it.
         let got = call(&state, &caller(&users, 2), &calls, "profile", &json!({ "party": "@bo" })).await.unwrap();

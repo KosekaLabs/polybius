@@ -8,7 +8,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, OldId, ImportRepository, Push, RefUpdate, RepositoryView,
+    ChangeKind, CommitDetail, CommitPage, CommitSummary, FileChange, Id, ImportRepository, OldId, Push, RefUpdate, RepositoryView,
     Tree, TreeEntry, TreeEntryKind,
 };
 use sycamore::prelude::*;
@@ -105,7 +105,7 @@ pub(crate) fn when(at: i64) -> String {
     }
 }
 
-pub(crate) fn blob_url(channel: OldId, rev: &str, path: &str) -> String {
+pub(crate) fn blob_url(channel: Id, rev: &str, path: &str) -> String {
     crate::api::ws_path(&format!(
         "/api/channels/{channel}/repository/blob?rev={}&path={}",
         markdown::encode(rev),
@@ -114,7 +114,7 @@ pub(crate) fn blob_url(channel: OldId, rev: &str, path: &str) -> String {
 }
 
 /// A file of the repository to download (one file: a repository is never copied whole).
-fn download_url(channel: OldId, rev: &str, path: &str) -> String {
+fn download_url(channel: Id, rev: &str, path: &str) -> String {
     format!("{}&download=true", blob_url(channel, rev, path))
 }
 
@@ -304,7 +304,7 @@ enum Shape {
 /// The conversation's repository, inside the Files pane's content: a code file, a folder of any branch, the history,
 /// a commit, the pull requests.
 pub fn repository(store: Store) -> View {
-    let channel = store.current.get_untracked().unwrap_or_default();
+    let Some(channel) = store.current.get_untracked() else { return view! {} };
     let repository = create_selector(move || store.channel(channel).and_then(|c| c.repository));
     let info = create_signal(Load::<RepositoryView>::Loading);
     // A note saves as one types: the repository is read again once this channel's files have been quiet a while, so
@@ -387,7 +387,7 @@ fn notice(title: &'static str, text: &str) -> View {
     }
 }
 
-fn empty(store: Store, channel: OldId, info: Signal<Load<RepositoryView>>) -> View {
+fn empty(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View {
     // Its first file is written from here, or a project kept elsewhere is brought in, once. It goes on the branch HEAD
     // names, the repository's main branch.
     let writing = create_selector(move || store.code.with(|v| matches!(v, CodeView::Edit { .. })));
@@ -430,7 +430,7 @@ fn empty(store: Store, channel: OldId, info: Signal<Load<RepositoryView>>) -> Vi
 
 /// A project kept elsewhere (on GitHub, say), brought into the empty repository once: its branches and tags with their
 /// history, from its HTTPS address, with a token if it is private (used for this import only, never kept).
-pub(crate) fn import_form(store: Store, channel: OldId, info: Option<Signal<Load<RepositoryView>>>) -> View {
+pub(crate) fn import_form(store: Store, channel: Id, info: Option<Signal<Load<RepositoryView>>>) -> View {
     let url = create_signal(String::new());
     let token = create_signal(String::new());
     let busy = create_signal(false);
@@ -489,7 +489,7 @@ pub(crate) fn import_form(store: Store, channel: OldId, info: Option<Signal<Load
     }
 }
 
-fn browser(store: Store, channel: OldId, info: Signal<Load<RepositoryView>>) -> View {
+fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> View {
     let refs = create_selector(move || {
         info.with(|i| match i {
             Load::Ready(v) => (
@@ -791,7 +791,7 @@ struct Place {
     branch: Option<String>,
 }
 
-fn folder(store: Store, channel: OldId, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
+fn folder(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
     let Place { rev, tip, branch } = place;
     let tree = create_signal(Load::<Tree>::Loading);
     let readme = create_signal(None::<String>);
@@ -939,7 +939,7 @@ enum Content {
     Binary,
 }
 
-fn file(store: Store, channel: OldId, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
+fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
     let Place { rev, tip, branch } = place;
     let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let crumbs = breadcrumb(store, &name, &path);
@@ -1099,7 +1099,7 @@ fn source(text: &str, lang: Option<Lang>) -> View {
     }
 }
 
-fn history(store: Store, channel: OldId, rev: String) -> View {
+fn history(store: Store, channel: Id, rev: String) -> View {
     let commits = create_signal(Vec::<CommitSummary>::new());
     let more = create_signal(false);
     let state = create_signal(Load::<()>::Loading);
@@ -1158,7 +1158,7 @@ fn history(store: Store, channel: OldId, rev: String) -> View {
     }
 }
 
-fn commit(store: Store, channel: OldId, id: String) -> View {
+fn commit(store: Store, channel: Id, id: String) -> View {
     let detail = create_signal(Load::<CommitDetail>::Loading);
     {
         let id = id.clone();
