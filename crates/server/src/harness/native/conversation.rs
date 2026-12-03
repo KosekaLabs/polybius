@@ -45,7 +45,7 @@ pub struct Message {
 impl Message {
     /// A message of the people's, of one text.
     pub fn user(text: impl Into<String>) -> Message {
-        Message { role: Role::User, content: vec![Block::Text { text: text.into(), seal: None }] }
+        Message { role: Role::User, content: vec![Block::text(text)] }
     }
 
     /// Its text, its blocks of text joined.
@@ -127,6 +127,11 @@ pub enum Block {
 }
 
 impl Block {
+    /// A text as the harness or most APIs give it: no seal (see `Block::Text`).
+    pub fn text(text: impl Into<String>) -> Block {
+        Block::Text { text: text.into(), seal: None }
+    }
+
     /// A tool use as the harness or most APIs name it: no seal, and an id any model takes back (see `Block::ToolUse`).
     pub fn tool_use(id: impl Into<String>, name: impl Into<String>, input: Value) -> Block {
         Block::ToolUse { id: id.into(), name: name.into(), input, seal: None, named_by: None }
@@ -495,7 +500,7 @@ mod tests {
         let mut conversation = Conversation::new(path.clone());
         conversation.push(Message::user("One."));
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"message\":{\"role\":7}}\n").unwrap();
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Two.".into(), seal: None }] });
+        conversation.push(Message { role: Role::Assistant, content: vec![Block::text("Two.")] });
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"not json\n").unwrap();
         let mut loaded = Conversation::load(path.clone()).unwrap();
         assert_eq!(loaded.messages.len(), 2, "what can be read is loaded");
@@ -548,7 +553,7 @@ mod tests {
         broken.push(Message::user("A."));
         broken.push(asked.clone());
         broken.push(Message::user("Meanwhile."));
-        broken.push(Message { role: Role::Assistant, content: vec![Block::Text { text: "Ok.".into(), seal: None }] });
+        broken.push(Message { role: Role::Assistant, content: vec![Block::text("Ok.")] });
         broken.push(Message {
             role: Role::User,
             content: vec![Block::ToolResult { id: "stray".into(), text: "x".into(), is_error: false, images: Vec::new() }],
@@ -558,7 +563,7 @@ mod tests {
         let mended = Conversation::load(middle.clone()).unwrap();
         let Block::ToolResult { id, text, .. } = &mended.messages[2].content[0] else { panic!("{:?}", mended.messages) };
         assert_eq!((id.as_str(), text.as_str()), ("t1", INTERRUPTED));
-        assert_eq!(mended.messages[2].content[1], Block::Text { text: "Meanwhile.".into(), seal: None });
+        assert_eq!(mended.messages[2].content[1], Block::text("Meanwhile."));
         assert_eq!(mended.messages.len(), 5, "the stray result's message is gone");
         let text = std::fs::read_to_string(&middle).unwrap();
         assert_eq!(text.lines().count(), lines + 1);
@@ -585,7 +590,7 @@ mod tests {
         let mut conversation = Conversation::new(path.clone());
         for n in 0..4 {
             conversation.push(Message::user(format!("Request {n}.")));
-            let done = Block::Text { text: format!("Done {n}."), seal: None };
+            let done = Block::text(format!("Done {n}."));
             conversation.push(Message { role: Role::Assistant, content: vec![done] });
         }
         conversation.set_todos(json!([{ "content": "Ship", "status": "pending" }]));
