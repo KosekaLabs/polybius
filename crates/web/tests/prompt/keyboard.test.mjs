@@ -19,9 +19,8 @@ const NAMES = [
 	"nextLayer",
 	"stripOf",
 	"stripRows",
-	"favouritesOf",
-	"readUsed",
-	"noteUse",
+	"categoryAt",
+	"columnToward",
 	"tonesOf",
 	"DEFAULTS",
 ]
@@ -153,7 +152,8 @@ test("Shift and delete sit above the sections' keys, in the corners of a bottom 
 
 test("the symbols give what code and chat need, and each section leads back", () => {
 	const symbols = letters(K.rowsOf("qwerty", "symbols")).join("")
-	for (const char of "-/:;()$&@\".,?!'[]#%*+=<>~_`") assert.ok(symbols.includes(char), char)
+	// (The first page, as the strip opens: what chat, Markdown and code need most.)
+	for (const char of ".,?!'\"-/:;()@&$#%*_`") assert.ok(symbols.includes(char), char)
 	assert.ok(letters(K.rowsOf("azerty", "symbols")).join("").includes("€"))
 	assert.equal(K.nextLayer("symbols", "letters"), "symbols")
 	assert.equal(K.nextLayer("symbols", "symbols"), "letters")
@@ -162,18 +162,31 @@ test("the symbols give what code and chat need, and each section leads back", ()
 	assert.equal(K.nextLayer("symbols", "emoji"), "symbols")
 })
 
-test("the symbols' strip: every symbol once, never a letter, in a loop of whole pages", () => {
+test("the characters' strip: every character once, never a letter the letters have, in categories", () => {
 	for (const layout of ["qwerty", "azerty"]) {
-		const columns = plain(K.stripOf(layout, "symbols"))
-		assert.equal(columns.length % 10, 0, "whole pages of ten columns")
-		const all = columns.flat()
-		assert.equal(new Set(all).size, all.length, `${layout}: no symbol twice`)
+		const columns = K.stripOf(layout, "symbols")
+		const all = plain(columns).flat()
+		assert.equal(new Set(all).size, all.length, `${layout}: no character twice`)
 		for (const value of all) {
 			assert.equal([...value].length, 1, `${value}: one character`)
-			assert.ok(!/\p{L}/u.test(value), `${value}: no letter among the symbols`)
+			assert.ok(!/[A-Za-z]/.test(value), `${value}: a letter the letters have`)
 		}
-		// What a phone's keyboard lacks is there, on its own key: the caret first.
-		for (const value of "^{}\\|`<>~€£¥°§±×÷≠≤≥←→…«»") assert.ok(all.includes(value), `${layout}: ${value}`)
+		// What a phone's keyboard lacks is there, on its own key: the caret first; accented letters too.
+		for (const value of "^{}\\|`<>~€£¥°§±×÷≠≤≥←→…«»éèçœß") assert.ok(all.includes(value), `${layout}: ${value}`)
+		// Its categories, in order, each where its characters begin.
+		const categories = plain(columns.categories)
+		assert.deepEqual(
+			categories.map((c) => c.name),
+			["Punctuation", "Maths", "Arrows", "Currencies", "Accented letters", "Signs"]
+		)
+		assert.equal(categories[0].at, 0)
+		const begins = (name, value) => {
+			const at = categories.find((c) => c.name === name).at
+			assert.ok(plain(columns[at]).includes(value), `${name} begins with ${value}: ${plain(columns[at])}`)
+		}
+		begins("Arrows", "←")
+		begins("Accented letters", "à")
+		begins("Maths", "±")
 	}
 	// AZERTY's first page has the euro and the typographic apostrophe where QWERTY has the dollar and the straight one.
 	const first = (layout) => plain(K.stripRows(K.stripOf(layout, "symbols"))).flat().join("")
@@ -182,35 +195,24 @@ test("the symbols' strip: every symbol once, never a letter, in a loop of whole 
 	// The ten columns from anywhere, wrapping around the end.
 	const columns = K.stripOf("qwerty", "symbols")
 	const rows = plain(K.stripRows(columns, columns.length - 2))
-	assert.deepEqual(rows[0].slice(2, 4), ["-", "/"], "past the end, the start again")
+	assert.deepEqual(rows[0].slice(2, 4), [".", ","], "past the end, the start again")
 	assert.deepEqual(plain(K.stripRows(columns, -columns.length)), plain(K.stripRows(columns, 0)))
 })
 
-test("the seven keys between Shift and delete: the most used, the most used first, then the section's own", () => {
-	assert.deepEqual(plain(K.favouritesOf("qwerty", "symbols", null)), [".", ",", "?", "!", "'", "_", "`"])
-	assert.deepEqual(plain(K.favouritesOf("azerty", "symbols", null)), [".", ",", "?", "!", "’", "_", "`"])
-	assert.equal(plain(K.favouritesOf("qwerty", "emoji", null)).length, 7)
-	let used = K.readUsed(null)
-	const type = (layer, value, at) => (used = K.noteUse(used, layer, value, at))
-	type("symbols", "^", 1)
-	type("symbols", "^", 2)
-	type("symbols", "{", 3)
-	type("symbols", "}", 4)
-	type("symbols", ".", 5)
-	// Two carets first; then the three typed once, the latest first; then the defaults not already there.
-	assert.deepEqual(plain(K.favouritesOf("qwerty", "symbols", used)), ["^", ".", "}", "{", ",", "?", "!"])
-	// Kept and read back; what is not a count is passed over.
-	const kept = JSON.parse(JSON.stringify(used))
-	kept.symbols.x = {n: "lots"}
-	kept.emoji = "oops"
-	const back = K.readUsed(JSON.stringify(kept))
-	assert.deepEqual(plain(K.favouritesOf("qwerty", "symbols", back)), ["^", ".", "}", "{", ",", "?", "!"])
-	assert.deepEqual(plain(back.emoji), {})
-	assert.deepEqual(plain(K.readUsed("not json")), {symbols: {}, emoji: {}})
-	// Only so many kept: the least used go.
-	for (let at = 0; at < 100; at++) type("emoji", String.fromCodePoint(0x1f600 + at), 10 + at)
-	assert.ok(Object.keys(plain(used.emoji)).length <= 60)
-	assert.equal(Object.keys(plain(used.symbols)).length, 4, "each section counted apart")
+test("the category a strip stands in, and the nearest way to one", () => {
+	const columns = K.stripOf("qwerty", "symbols")
+	const {categories} = columns
+	const maths = categories.find((c) => c.name === "Maths").at
+	assert.equal(K.categoryAt(columns, 0), 0)
+	assert.equal(K.categoryAt(columns, maths - 1), 0, "the column before Maths: still Punctuation")
+	assert.equal(K.categoryAt(columns, maths), 1)
+	assert.equal(K.categoryAt(columns, columns.length + maths), 1, "the strip loops")
+	assert.equal(K.categoryAt(columns, -1), categories.length - 1, "before its start, its last category")
+	// To a category: the nearest place its first column stands at, never the long way round.
+	assert.equal(K.columnToward(columns, 0, maths), maths)
+	const last = categories.at(-1).at
+	assert.equal(K.columnToward(columns, 0, last), last - columns.length, "back past the start, the shorter way")
+	assert.equal(K.columnToward(columns, columns.length * 3 + 2, maths), columns.length * 3 + maths)
 })
 
 test("an emoji's skin tones, and the whole set of emoji", () => {
@@ -228,7 +230,13 @@ test("an emoji's skin tones, and the whole set of emoji", () => {
 	for (const emoji of tonable) assert.ok(list.includes(emoji), emoji)
 	assert.equal(list[0], "😀", "smileys first")
 	for (const emoji of ["😂", "❤️", "👍", "🙏", "😭", "🔥", "🎉"]) assert.ok(list.includes(emoji), emoji)
-	for (const emoji of plain(K.favouritesOf("qwerty", "emoji", null))) assert.ok(list.includes(emoji), emoji)
+	// Unicode's groups: where each begins, in order, the first at the start; smileys first, flags last.
+	const groups = JSON.parse(/export const GROUPS = (.*)/.exec(data)[1])
+	assert.deepEqual(groups[0], ["Smileys & Emotion", 0])
+	assert.equal(groups.at(-1)[0], "Flags")
+	assert.equal(groups.length, 9)
+	for (const [index, [, from]] of groups.entries()) if (index) assert.ok(from > groups[index - 1][1], "in order")
+	assert.equal(list[groups.find(([name]) => name === "Flags")[1]], "🏁", "the flags begin with the chequered one")
 })
 
 test("a letter held offers its accents, in capitals with Shift", () => {
@@ -526,8 +534,13 @@ function stripShown() {
 	const shownAt = (k) => column(k)?.childNodes.map((key) => key.firstChild.textContent)
 	return {el, track, column, shownAt}
 }
-const favourites = () =>
-	keys.childNodes[2].childNodes.filter((key) => key.dataset.kind === "char").map((key) => key.firstChild.textContent)
+// The categories between Shift and delete: each its label and its face; and those lit.
+const categories = () =>
+	keys.childNodes[2].childNodes
+		.filter((key) => key.dataset.kind === "category")
+		.map((key) => ({label: key.getAttribute("aria-label"), face: key.firstChild.textContent}))
+const lit = () =>
+	keys.childNodes[2].childNodes.filter((key) => key.dataset.kind === "category" && key.hasAttribute("data-on")).map((key) => key.getAttribute("aria-label"))
 // A finger on the strip's key `key`, at (x, 120), slid through `xs` (one move every `step` ms) and let go a `step` later
 // (slowly, by default: it does not coast).
 let slidAt = 100_000
@@ -551,32 +564,32 @@ test("the symbols' two rows under the digits slide sideways together, in a loop,
 	assert.equal(keys.dataset.layer, "symbols")
 	const {track, shownAt} = stripShown()
 	assert.equal(keys.childNodes[0].childNodes.map((key) => key.firstChild.textContent).join(""), "1234567890", "the digits stay")
-	assert.deepEqual(shownAt(0), ["-", "["], "a column: a symbol over another")
-	assert.deepEqual(shownAt(9), ['"', "~"])
+	assert.deepEqual(shownAt(0), [".", "("], "a column: a symbol over another")
+	assert.deepEqual(shownAt(9), [";", "`"])
 	assert.equal(track.style.transform, "translateX(0.0000%)")
 	const before = state.text
 	// Slid left by a column and a little: it follows the finger, then settles on the nearest whole column.
 	slide(keyOf("-"), 100, [90, 80, 60, 50])
 	assert.equal(state.text, before, "nothing typed")
 	assert.equal(track.style.transform, "translateX(-10.0000%)", "one column on")
-	assert.deepEqual(shownAt(10), ["^", "?"], "the next page's first column came in at the right")
+	assert.deepEqual(shownAt(10), ["[", "+"], "the next page's first column came in at the right")
 	// A key tapped there types its symbol.
-	tap("^")
-	assert.equal(state.text, `${before}^`)
+	tap("[")
+	assert.equal(state.text, `${before}[`)
 	// Slid right by two columns: before the start, the end (a loop).
 	slide(keyOf("/"), 100, [110, 150, 172])
 	assert.equal(track.style.transform, "translateX(10.0000%)")
-	assert.deepEqual(shownAt(-1), ["¬", "※"], "the strip's last column")
+	assert.deepEqual(shownAt(-1), ["♣", "◊"], "the strip's last column")
 	// Not far enough sideways (a tap that rolls a little) types its key and slides nothing.
 	slide(keyOf("/"), 100, [104])
-	assert.equal(state.text, `${before}^/`)
+	assert.equal(state.text, `${before}[,`)
 	assert.equal(track.style.transform, "translateX(10.0000%)")
 	// A flick coasts on many columns, and stops on a whole one.
 	slide(keyOf("/"), 300, [290, 260, 200], {step: 10})
 	const moved = -Number(/translateX\((-?[\d.]+)%\)/.exec(track.style.transform)[1]) / 10
 	assert.ok(moved > 10, `coasted to column ${moved}`)
 	assert.equal(moved, Math.round(moved), "on a whole column")
-	assert.equal(state.text, `${before}^/`, "nothing typed")
+	assert.equal(state.text, `${before}[,`, "nothing typed")
 	// Down, it neither slides nor takes the keyboard with it.
 	const id = pointer++
 	const stood = track.style.transform
@@ -590,42 +603,42 @@ test("the symbols' two rows under the digits slide sideways together, in a loop,
 	state.caret = before.length
 })
 
-test("between Shift and delete, the most used symbols, changed only when the section opens again", () => {
+test("between Shift and delete, the characters' categories: a tap brings the strip there, the one it stands in lit", () => {
 	assert.equal(keys.dataset.layer, "symbols")
-	// (As they stood when the section opened: the symbol typed in an earlier test, then the defaults.)
-	const opened = favourites()
-	assert.deepEqual(opened, ["#", ".", ",", "?", "!", "'", "_"])
-	const {track} = stripShown()
-	const [one, other] = track.childNodes.map((column) => column.childNodes[0].firstChild.textContent)
-	for (let at = 0; at < 3; at++) tap(one)
-	tap(other)
-	assert.deepEqual(favourites(), opened, "unchanged while the section shows")
-	tap("Symbols")
-	tap("Symbols")
-	assert.deepEqual(favourites().slice(0, 2), [one, other], "the most used first, then the latest")
-	assert.equal(favourites().length, 7)
-	// The digits do not count.
-	tap("1")
-	tap("1")
-	tap("Symbols")
-	tap("Symbols")
-	assert.ok(!favourites().includes("1"))
+	const shown = categories()
+	assert.deepEqual(shown.map((c) => c.label), ["Punctuation", "Maths", "Arrows", "Currencies", "Accented letters", "Signs"])
+	const {shownAt, track} = stripShown()
+	// (Where the strip stands, in columns: its track's move.)
+	const standing = () => Math.round(-parseFloat(/translateX\((-?[\d.]+)%\)/.exec(track.style.transform)[1]) / 10)
+	// (Brought back to its start: where an earlier test left it.)
+	clock.at(200_000)
+	tap("Punctuation")
+	clock.at(201_000)
+	flush()
+	assert.deepEqual(lit(), ["Punctuation"], "the strip's first category lit")
+	clock.at(202_000)
+	tap("Arrows")
+	clock.at(203_000)
+	flush()
+	clock.at(null)
+	assert.equal(shownAt(standing())[0], "←", "the arrows shown first")
+	assert.deepEqual(lit(), ["Arrows"])
+	assert.equal(keyOf("Arrows").getAttribute("aria-pressed"), "true")
+	// A tap types nothing.
+	assert.ok(!state.text.endsWith("Arrows"))
 	tap("Symbols")
 	assert.equal(keys.dataset.layer, "letters")
 })
 
-test("the emoji: a strip of them, the most used between Shift and delete", () => {
+test("the emoji: a strip of them, Unicode's groups between Shift and delete", () => {
 	tap("Emoji")
 	const {shownAt} = stripShown()
+	assert.ok(categories().length >= 1, "a category at least, before the whole set comes")
+	assert.equal(categories()[0].label, "Smileys & Emotion")
+	assert.equal(categories()[0].face, "😀")
 	assert.deepEqual(shownAt(0), ["😀", "😂"], "column by column")
-	const first = favourites()
-	assert.equal(first.length, 7)
 	tap("😎")
-	tap("😎")
-	tap("Emoji")
-	tap("Emoji")
-	assert.equal(favourites()[0], "😎")
-	assert.ok(state.text.endsWith("😎😎"))
+	assert.ok(state.text.endsWith("😎"))
 	tap("Emoji")
 })
 

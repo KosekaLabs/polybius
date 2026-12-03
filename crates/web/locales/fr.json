@@ -2440,5 +2440,19 @@
 	"Hide the browser": "Masquer le navigateur",
 	"Show the browser": "Afficher le navigateur",
 	"Browser": "Navigateur",
-	"Tabs": "Onglets"
+	"Tabs": "Onglets",
+	"Punctuation": "Ponctuation",
+	"Maths": "Maths",
+	"Arrows": "Flèches",
+	"Currencies": "Monnaies",
+	"Accented letters": "Lettres accentuées",
+	"Signs": "Signes",
+	"Smileys & Emotion": "Smileys et émotions",
+	"People & Body": "Personnes et corps",
+	"Animals & Nature": "Animaux et nature",
+	"Food & Drink": "Nourriture et boissons",
+	"Travel & Places": "Voyages et lieux",
+	"Activities": "Activités",
+	"Objects": "Objets",
+	"Flags": "Drapeaux"
 }
