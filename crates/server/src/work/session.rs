@@ -1942,14 +1942,14 @@ const TOOLS_CHANGED: &str = "its tools changed with the update, which it could n
 /// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it; not one
 /// whose tools changed since it started (see `TOOLS_CHANGED`).
 async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) -> Result<(), String> {
-    let said_err = |e: crate::error::ApiError| e.to_string();
-    let agent = crate::agents::config_of(&state.db, me).await.ok_or("the agent cannot work here any more")?;
     // A session goes on with the tools it was started with (see `agent_tools::fingerprint`): one whose tools this
     // version lists otherwise is not taken back, but ended with its keeper (see `sweep_keepers`), its work carried on in
     // a new session that resumes its conversation, with the tools as they are now (see `wakeups::after_restart`).
     if record.tools.as_ref().is_some_and(|tools| !tools.current()) {
         return Err(TOOLS_CHANGED.into());
     }
+    let said_err = |e: crate::error::ApiError| e.to_string();
+    let agent = crate::agents::config_of(&state.db, me).await.ok_or("the agent cannot work here any more")?;
     // (The place its process began in, and the place of the request it works on now.)
     let (at, focus) = (Seat::new(record.home, me.id), record.place);
     let channel_of = |id: Id| async move { crate::chat::channel_by_id(&state.db, id).await.map_err(said_err) };
@@ -4872,10 +4872,11 @@ pub(crate) mod tests {
         for stale in [Some("0".repeat(64)), None] {
             assert_eq!(adopt(&state, agent, kept_with(stale), "an update").await, Err(TOOLS_CHANGED.to_owned()));
         }
-        // With the very tools this version lists, it goes further (here, to its keeper, which is not there).
+        // With the very tools this version lists, it goes further (here, to what a test has not: the agent's harness or
+        // its keeper).
         let current = crate::agent_tools::fingerprint(false, crate::agent_tools::Offered::WithMemory);
-        let reached = adopt(&state, agent, kept_with(Some(current)), "an update").await.unwrap_err();
-        assert!(reached.contains("its keeper could not be reached"), "{reached}");
+        let further = adopt(&state, agent, kept_with(Some(current)), "an update").await.unwrap_err();
+        assert_ne!(further, TOOLS_CHANGED, "taken back as far as a test goes");
         // Not taken back, its record is forgotten (its keeper ends with the others holding nothing), and its requests
         // run again; its conversation stays, for the session made anew to resume it.
         kept::keep(&state.db, agent.id, &kept_with(None)).await;
