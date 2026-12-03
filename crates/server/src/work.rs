@@ -143,10 +143,10 @@ pub const RUNNABLE: &str = "A command you cannot run yourself (it needs the serv
 /// One piece of work at a time on the shared copies: the server is small, and a build takes all it can.
 static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// How many pieces of work may be under way at once: the resident sessions at work (each in copies of its own), and
-/// the one piece of work on the shared copies, if any. Their builds take turns in the build slot.
-const SLOTS: u32 = 3;
-static AT_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SLOTS as usize);
+/// The places of the pieces of work under way at once: the resident sessions at work (each in copies of its own), and
+/// the one piece of work on the shared copies, if any. No limit: every agent asked works at once (their builds take
+/// turns in the build slot).
+static AT_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(tokio::sync::Semaphore::MAX_PERMITS);
 
 /// A slot, if one is free.
 fn try_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
