@@ -1523,6 +1523,11 @@ fn conversation_header(store: Store) -> View {
                             } else {
                                 view! {}
                             })
+                            // An agent's browser, left of the toggle, while it has tabs one may watch.
+                            (match profile_of.filter(|u| store.user(*u).is_some_and(|u| u.is_agent)) {
+                                Some(agent) => crate::browser_tabs::header_button(store, agent),
+                                None => view! {},
+                            })
                             (toggle)
                         }
                     }
@@ -1699,6 +1704,21 @@ pub fn Conversation() -> View {
         })
     };
 
+    // The agent of a direct conversation with one: its browser may float in the stage (`browser_tabs::stage_window`).
+    let agent = create_selector(move || {
+        store
+            .current
+            .get()
+            .and_then(|id| store.channel(id))
+            .filter(|c| c.kind == ChannelKind::Direct)
+            .and_then(|c| store.other_member(&c))
+            .filter(|u| store.user(*u).is_some_and(|u| u.is_agent))
+    });
+    let browser = move || match agent.get() {
+        Some(agent) => untrack(|| crate::browser_tabs::stage_window(store, agent)),
+        None => view! {},
+    };
+
     view! {
         section(class="conversation-stage relative h-full min-w-0") {
             // (Messages, a profile and a channel's details scroll under the header and over the message box through
@@ -1710,6 +1730,7 @@ pub fn Conversation() -> View {
             div(class=move || if unread_elsewhere(store) { "unread-glow on" } else { "unread-glow" }, aria-hidden="true")
             (conversation_header(store))
             (body())
+            (browser)
         }
     }
 }

@@ -399,6 +399,18 @@
 		border-radius: var(--radius);
 	}
 
+	/* An agent's browser, floating in the stage over the conversation or the profile (browser_tabs.rs, `stage_window`):
+	   below the header, whole above it, down to the stage's foot, with the sidebar's margins around it. */
+	.browser-window {
+		position: absolute;
+		z-index: 25;
+		top: var(--header-height, 64px);
+		bottom: calc(var(--space) + var(--safe-bottom, 0px));
+		left: var(--edge-left, var(--space));
+		right: var(--edge-right, var(--space));
+		overflow: hidden;
+	}
+
 	.sidebar-pane {
 		position: absolute;
 		top: var(--top-edge);
