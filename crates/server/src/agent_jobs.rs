@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Id, Named, OldId, User};
+use polybius_protocol::{Id, OldId, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
