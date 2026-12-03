@@ -123,6 +123,7 @@ fn history(store: Store, past: Vec<PastSearch>, again: impl Fn(String) + Copy + 
             let (id, query) = (p.id, p.query);
             let chosen = query.clone();
             let label = trf("Forget “{words}”", &[("words", &query)]);
+            let tip = label.clone();
             view! {
                 div(class="search-past") {
                     button(r#type="button", class="search-row", on:click=move |_| again(chosen.clone())) {
@@ -132,21 +133,22 @@ fn history(store: Store, past: Vec<PastSearch>, again: impl Fn(String) + Copy + 
                     button(
                         r#type="button",
                         class="btn btn-icon btn-small search-forget",
-                        aria-label=label.clone(),
-                        title=label,
+                        aria-label=label,
+                        title=tip,
                         on:click=move |_| forget_search(store, Some(id)),
                     ) { (icon("close", "h-4 w-4")) }
                 }
             }
         })
         .collect::<Vec<_>>();
+    let rows = View::from(rows);
     view! {
         section(class="search-section") {
             div(class="flex items-center justify-between gap-1 px-1") {
                 h2(class="section-label") { (tr("Recent searches")) }
                 button(r#type="button", class="btn btn-small", on:click=move |_| forget_search(store, None)) { (tr("Clear")) }
             }
-            div(class="space-y-1/5") { (View::from(rows)) }
+            div(class="space-y-1/5") { (rows) }
         }
     }
 }

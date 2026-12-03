@@ -191,7 +191,10 @@ pub fn stage_window(store: Store, agent: Id) -> View {
                 }
                 let segments = list
                     .into_iter()
-                    .map(|t| crate::ui::Segment::new(t.id, view! { (t.name.clone()) }).named(t.name.clone()).with_tip(t.url.clone()))
+                    .map(|t| {
+                        let name = t.name.clone();
+                        crate::ui::Segment::new(t.id, view! { (name.clone()) }).named(t.name).with_tip(t.url)
+                    })
                     .collect();
                 crate::ui::segmented(segments, move || shown.get(), move |id| picked.set(Some(id)), "glass-chip max-w-full", tr("Tabs"))
             };

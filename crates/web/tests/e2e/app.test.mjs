@@ -31,6 +31,10 @@ const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
 // The other people, and the sign-up's passkey, stay in Chromium.
 const ENGINE = process.env.POLYBIUS_E2E_ENGINE || "chromium"
 const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E_ONLY) : null
+// The comparison with the live version (`tools/speed-vs-live.sh`): each speed step measures once, on both builds
+// alike, and holds no budget (a try measured again only when it is over budget would favour the slower build); a try
+// that breaks (something never showed) is made again, as it says nothing of speed.
+const COMPARING = !!process.env.POLYBIUS_E2E_COMPARE
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
@@ -52,6 +56,8 @@ let site = ""
 let unready = false
 const cleanups = []
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+// The median of `times`.
+const median = (times) => [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
 
 // ---- What it runs on ------------------------------------------------------------------------------------------------
 
@@ -298,7 +304,7 @@ function panicsIn(said) {
 // A headless browser has no mouse, so it says it cannot hover (`(hover: none)`): the page's own rules for devices that
 // hover are made to apply, and those for devices that cannot are set aside, as on a computer with a mouse (until the page
 // is loaded again). The page's real rules, not a stand-in: what hovering costs is measured on them.
-const HOVERING = `(() => { if (window.e2eHovering) return true; window.e2eHovering = true
+const HOVERING = `(() => {
 	const all = (rules) => [...rules].flatMap((r) => (r.cssRules ? [r, ...all(r.cssRules)] : [r]))
 	for (const sheet of document.styleSheets) {
 		let rules
@@ -1495,12 +1501,13 @@ async function steps(page) {
 
 	// (On a computer, a voice message started with the record key, from anywhere on the page, is picked in the box
 	// while it records and stays picked once it is in: Delete throws it away at once.)
+	// The record key (AltGr) tapped once: pressed, then let go.
+	const tap = async () => {
+		await page.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+		await sleep(40)
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+	}
 	await test(page, "the record key records a voice message, picked from start to end", async () => {
-		const tap = async () => {
-			await page.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
-			await sleep(40)
-			await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
-		}
 		// (The focus elsewhere: on the conversation.)
 		await page.eval(`document.activeElement?.blur()`)
 		await tap()
@@ -1518,13 +1525,17 @@ async function steps(page) {
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
 	})
 
-	// Marks the element `selector` shown whose words (or label) are `words` as `data-e2e="name"`, to click it.
+	// Marks the element `selector` shown whose words (or label) are `words` (the first shown, with `words` null) as
+	// `data-e2e="name"`, to click it: the one marked so before loses its mark.
 	const mark = (selector, words, name) =>
 		page.until(
 			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
-				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
-				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
-			`"${words}" to show`
+				const words = ${JSON.stringify(words)}
+				const e = words === null ? shown[0] : shown.find((e) => e.textContent.trim() === words) || shown.find((e) => e.getAttribute("aria-label") === words);
+				if (!e) return null
+				for (const old of document.querySelectorAll('[data-e2e="${name}"]')) old.removeAttribute("data-e2e")
+				e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			words === null ? `${selector} to show` : `"${words}" to show`
 		)
 
 	// Whether a heading of the page reads `words`.
@@ -1977,7 +1988,6 @@ async function steps(page) {
 		await page.until(`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("59: "))`, "the messages shown")
 		await page.click(".pbx-editor")
 		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
-		const median = (times) => [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
 		const keys = async (key, code, keyCode, text) => {
 			const times = []
 			for (let k = 0; k < 15; k++) {
@@ -2059,7 +2069,7 @@ async function steps(page) {
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
 			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
 			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms} erasing=${erasing}`)
-			if (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
+			if (COMPARING || (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0)) break
 			if (attempt === 3) assert.fail(`the app is slow: ${said}`)
 		}
 		// The letters typed to measure go, so the next steps find the box empty (it keeps a draft through a reload).
@@ -2071,46 +2081,56 @@ async function steps(page) {
 	})
 
 	// The app reacts quickly: what a person does shows on screen within a budget, from the input to the frame that
-	// shows it (timed in the page: from just before the input, each frame looks whether it shows yet), the median of
-	// several tries: a message, a pill and a button hovered; the header's toggle pressed (the press itself, apart from
+	// shows it (timed in the page: from the moment of the event the page answers, as the page took it in, to the frame
+	// after the one that drew the change, so that its drawing is counted whole), the median of several tries: a message, a pill and a button hovered; the header's toggle pressed (the press itself, apart from
 	// its pill's slide); a view brought into the stage (a channel to one's notes to self, the conversation to the profile,
 	// the Repo, About); and the controls: the record button and the record key's double tap to the recording shown, the
 	// sidebar's + to its dialog, a switch of the settings, a button of theirs (the mode, which draws the whole app
 	// again), a menu opened. As in the step before, a slow moment of a busy machine is measured again (three times at
-	// most) before it fails, the budgets hold on this machine's software drawing (WebKit's its own), and what guards
+	// most) before it fails, as is a try that broke (something never showed), the budgets hold on this machine's software drawing (WebKit's its own), and what guards
 	// each engine against slowing down is the comparison with the live version, in all three
 	// (`tools/speed-vs-live.sh`).
 	await test(page, "the app reacts quickly: hovering, toggles, views and controls", async () => {
-		const median = (times) => [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
 		// Whether one of what `selector` finds shows: laid out, and not in a view kept hidden.
 		const seen = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].some((e) => e.getClientRects().length > 0 && !e.closest("[inert]"))`
-		// The first of what `selector` finds that shows, marked `data-e2e="<name>"`.
-		const marked = (selector, name) =>
-			page.until(
-				`(() => { const e = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
-					if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
-				`${selector} to show`
-			)
 		const at = (name) => `[data-e2e="${name}"]`
 		// From now, each frame looks whether each of `shown` (name: a page expression) is true yet; for each, once it is,
-		// the time from now to the end of the frame that drew it (a frame's callbacks run before it is drawn).
-		const timing = (shown) =>
-			page.eval(`(() => { const t0 = performance.now(), took = (window.e2eTook = {})
+		// the time from the input to the frame after the one that drew it (a frame's callbacks run before it is drawn:
+		// the next one's, once it is drawn and composed). The input's moment is the event's own (`start`, its type: the
+		// event the page answers, a hover's move, a click, a key let go), taken as the page takes it in, the last one
+		// before the change showed: the test's own round trips to send the input are not counted. A change that shows
+		// before any such event, or a look that breaks, says so.
+		const timing = (shown, start) =>
+			page.eval(`(() => { let t0 = null; const took = (window.e2eTook = {}), began = performance.now()
+				const input = (e) => { t0 = e.timeStamp }
+				addEventListener(${JSON.stringify(start)}, input, {capture: true})
 				const left = new Map([${Object.entries(shown).map(([name, is]) => `[${JSON.stringify(name)}, () => (${is})]`).join(", ")}])
 				const look = () => {
-					for (const [name, is] of left) if (is()) { left.delete(name); setTimeout(() => (took[name] = performance.now() - t0), 0) }
-					if (left.size && performance.now() - t0 < 10000) requestAnimationFrame(look)
-					else for (const name of left.keys()) took[name] = -1
+					for (const [name, is] of left) {
+						let yes
+						try { yes = is() } catch (e) { left.delete(name); took[name] = "could not be looked at: " + e.message; continue }
+						if (!yes) continue
+						left.delete(name)
+						if (t0 === null) { took[name] = "showed before the input"; continue }
+						const from = t0
+						requestAnimationFrame(() => (took[name] = performance.now() - from))
+					}
+					if (left.size && performance.now() - began < 10000) return requestAnimationFrame(look)
+					removeEventListener(${JSON.stringify(start)}, input, {capture: true})
+					for (const name of left.keys()) took[name] = -1
 				}
 				requestAnimationFrame(look); return true })()`)
-		// The mouse at the middle of the element `selector`, moved there (`move`) or clicked, as raw input: what is timed
-		// is the page's answer, not the wait for the element to stand still (`still`, done before).
+		// The mouse at the middle of the element `selector`, moved there or clicked (`click`), as raw input: what is
+		// timed is the page's answer to the move or the click, not the wait for the element to stand still (`still`,
+		// done before).
 		const pointer = async (selector, click) => {
 			const box = await page.still(selector)
-			return async () => {
+			const go = async () => {
 				for (const type of click ? ["mouseMoved", "mousePressed", "mouseReleased"] : ["mouseMoved"])
 					await page.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: click ? "left" : "none", clickCount: click ? 1 : 0})
 			}
+			go.start = click ? "click" : "mousemove"
+			return go
 		}
 		// The median times, over `tries`, from `act` to the frame that shows each of `shown`; after each try, `back`
 		// undoes it, and the next waits until `gone` says it is undone (and its transitions are over: `rest`). `ready`,
@@ -2122,10 +2142,11 @@ async function steps(page) {
 				if (ready) await ready()
 				const go = await act()
 				for (const [name, is] of Object.entries(shown)) assert.ok(!(await page.eval(is)), `${what}: ${name} showed before the input`)
-				await timing(shown)
+				await timing(shown, go.start)
 				await go()
 				const took = await page.until(`(() => { const t = window.e2eTook; return ${JSON.stringify(names)}.every((n) => n in t) ? t : null })()`, what)
 				for (const name of names) {
+					if (typeof took[name] === "string") assert.fail(`${what}: ${name} ${took[name]}`)
 					// (What was under the pointer then, to see where it went.)
 					if (!(took[name] >= 0)) {
 						const under = await page.eval(`[...document.querySelectorAll(":hover")].map((e) => e.tagName.toLowerCase() + (e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).join(".") : "")).join(" > ")`)
@@ -2147,11 +2168,13 @@ async function steps(page) {
 		// The pointer away, over a word of the sidebar that shows nothing under it.
 		const away = await pointer(".side-heading .section-label", false)
 		const pressed = (selector) => `document.querySelector(${JSON.stringify(selector)})?.getAttribute("aria-pressed") === "true"`
-		const tap = async () => {
-			await page.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
-			await sleep(40)
-			await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+		// The record key tapped twice, as one input: timed from the second tap let go, which the box answers.
+		const tappedTwice = async () => {
+			await tap()
+			await sleep(120)
+			await tap()
 		}
+		tappedTwice.start = "keyup"
 		// The box emptied of what a try left in it (a voice message recorded).
 		const emptied = async () => {
 			await page.until(`!document.querySelector(".pbx-rec-chip")`, "the recording over")
@@ -2176,128 +2199,139 @@ async function steps(page) {
 		const budgetOf = (name) => BUDGET[name.split("-")[0] === "view" ? "view" : name.split("-")[0]]
 		let said = ""
 		for (let attempt = 1; attempt <= 3; attempt++) {
-			if (ENGINE === "webkit") await quiet()
-			await backToChannel()
 			const ms = {}
-			// Hovered: a message (its tools come), one's own pill, the sidebar's + (their light).
-			await page.eval(`(() => { const all = [...document.querySelectorAll(".msg")].filter((m) => m.getClientRects().length && !m.closest("[inert]")); all[Math.floor(all.length / 2)].setAttribute("data-e2e", "reacts-msg"); return true })()`)
-			await marked(".side-foot .row-pill", "reacts-pill")
-			await marked('button[aria-label="New conversation"]', "reacts-button")
-			await away()
-			await rest()
-			// (Its light: its colours, of its ground and of its words.)
-			const light = (name) => `(() => { const s = getComputedStyle(document.querySelector('${at(`reacts-${name}`)}')); return s.backgroundColor + " " + s.color })()`
-			await page.eval(`window.e2eRest = {pill: ${light("pill")}, button: ${light("button")}}`)
-			const tools = `getComputedStyle(document.querySelector('${at("reacts-msg")} > .msg-actions')).opacity`
-			Object.assign(ms, await reaction("a message hovered", {act: () => pointer(at("reacts-msg"), false), shown: {"hover-message": `${tools} !== "0"`}, back: away, gone: `${tools} === "0"`}))
-			for (const [name, what] of [["pill", "one's own pill hovered"], ["button", "a button hovered"]]) {
-				Object.assign(ms, await reaction(what, {act: () => pointer(at(`reacts-${name}`), false), shown: {[`hover-${name}`]: `${light(name)} !== window.e2eRest.${name}`}, back: away, gone: `${light(name)} === window.e2eRest.${name}`}))
-			}
-			// The channel's Repo and About, from its conversation.
-			for (const [pane, view] of [["Repo", seen('button[aria-label="New note"]')], ["About", seen(".details-stage")]]) {
-				const segment = `.segment[aria-label="${pane}"]`
-				Object.assign(ms, await reaction(`the ${pane} brought in`, {
-					act: () => pointer(segment, true),
-					shown: {[`view-${pane.toLowerCase()}`]: `${pressed(segment)} && ${view}`},
+			try {
+				if (ENGINE === "webkit") await quiet()
+				// (Again at each try: a stylesheet loaded since takes it too.)
+				await page.eval(HOVERING)
+				await backToChannel()
+				// Hovered: a message (its tools come), one's own pill, the sidebar's + (their light).
+				await page.eval(`(() => { for (const old of document.querySelectorAll('[data-e2e="reacts-msg"]')) old.removeAttribute("data-e2e"); const all = [...document.querySelectorAll(".msg")].filter((m) => m.getClientRects().length && !m.closest("[inert]")); all[Math.floor(all.length / 2)].setAttribute("data-e2e", "reacts-msg"); return true })()`)
+				await mark(".side-foot .row-pill", null, "reacts-pill")
+				await mark('button[aria-label="New conversation"]', null, "reacts-button")
+				await away()
+				await rest()
+				// (Its light: its colours, of its ground and of its words.)
+				const light = (name) => `(() => { const s = getComputedStyle(document.querySelector('${at(`reacts-${name}`)}')); return s.backgroundColor + " " + s.color })()`
+				await page.eval(`window.e2eRest = {pill: ${light("pill")}, button: ${light("button")}}`)
+				const tools = `getComputedStyle(document.querySelector('${at("reacts-msg")} > .msg-actions')).opacity`
+				Object.assign(ms, await reaction("a message hovered", {act: () => pointer(at("reacts-msg"), false), shown: {"hover-message": `${tools} !== "0"`}, back: away, gone: `${tools} === "0"`}))
+				for (const [name, what] of [["pill", "one's own pill hovered"], ["button", "a button hovered"]]) {
+					Object.assign(ms, await reaction(what, {act: () => pointer(at(`reacts-${name}`), false), shown: {[`hover-${name}`]: `${light(name)} !== window.e2eRest.${name}`}, back: away, gone: `${light(name)} === window.e2eRest.${name}`}))
+				}
+				// The channel's Repo and About, from its conversation.
+				for (const [pane, view] of [["Repo", seen('button[aria-label="New note"]')], ["About", seen(".details-stage")]]) {
+					const segment = `.segment[aria-label="${pane}"]`
+					Object.assign(ms, await reaction(`the ${pane} brought in`, {
+						act: () => pointer(segment, true),
+						shown: {[`toggle-${pane.toLowerCase()}`]: pressed(segment), [`view-${pane.toLowerCase()}`]: `${pressed(segment)} && ${view}`},
+						back: () => page.click('.segment[aria-label="Chat"]'),
+						gone: `${pressed('.segment[aria-label="Chat"]')} && !(${view}) && ${seen(".pbx-editor")}`,
+					}))
+				}
+				// From the channel to one's notes to self (a party's conversation: one's own), and back: drawn once its pill and
+				// its header say so, and its conversation has taken the channel's place.
+				const notes = `${seen('.side-foot .row-pill[aria-current="page"]')} && ${seen('.segment[aria-label="Your profile"]')}`
+				const notesDrawn = `${notes} && ${seen(".pbx-editor")} && !${seen(at("reacts-msg"))}`
+				Object.assign(ms, await reaction("one's notes to self brought in", {act: () => pointer(".side-foot .row-pill", true), shown: {"view-party": notesDrawn}, back: backToChannel, gone: inTheChannel}))
+				// In them, the header's toggle to the profile: the press, and the profile drawn.
+				await page.click(".side-foot .row-pill")
+				await page.until(notes, "one's notes to self")
+				await rest()
+				const profile = '.segment[aria-label="Your profile"]'
+				Object.assign(ms, await reaction("the profile brought in", {
+					act: () => pointer(profile, true),
+					shown: {"toggle-profile": pressed(profile), "view-profile": seen(".profile-stage:not(.details-stage)")},
 					back: () => page.click('.segment[aria-label="Chat"]'),
-					gone: `${pressed('.segment[aria-label="Chat"]')} && !(${view}) && ${seen(".pbx-editor")}`,
+					gone: `${pressed('.segment[aria-label="Chat"]')} && !(${seen(".profile-stage")})`,
 				}))
-			}
-			// From the channel to one's notes to self (a party's conversation: one's own), and back.
-			const notes = `${seen('.side-foot .row-pill[aria-current="page"]')} && ${seen('.segment[aria-label="Your profile"]')}`
-			Object.assign(ms, await reaction("one's notes to self brought in", {act: () => pointer(".side-foot .row-pill", true), shown: {"view-party": notes}, back: backToChannel, gone: inTheChannel}))
-			// In them, the header's toggle to the profile: the press, and the profile drawn.
-			await page.click(".side-foot .row-pill")
-			await page.until(notes, "one's notes to self")
-			await rest()
-			const profile = '.segment[aria-label="Your profile"]'
-			Object.assign(ms, await reaction("the profile brought in", {
-				act: () => pointer(profile, true),
-				shown: {toggle: pressed(profile), "view-profile": seen(".profile-stage:not(.details-stage)")},
-				back: () => page.click('.segment[aria-label="Chat"]'),
-				gone: `${pressed('.segment[aria-label="Chat"]')} && !(${seen(".profile-stage")})`,
-			}))
-			await backToChannel()
-			// The record button and the record key (tapped twice): the recording shown.
-			const recording = `!!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`
-			const stopped = async () => {
-				await page.click(".pbx-rec:not([hidden]), .pbx-record")
-				await emptied()
-			}
-			Object.assign(ms, await reaction("the record button", {act: () => pointer(".pbx-record", true), shown: {"record-button": recording}, back: stopped, gone: boxEmpty, tries: 5}))
-			Object.assign(ms, await reaction("the record key", {
-				// (Taps further apart than a double tap's, 400 ms, never count with those before them.)
-				ready: async () => {
-					await page.eval(`document.activeElement?.blur()`)
-					await sleep(500)
-					await tap()
-					await sleep(120)
-				},
-				act: async () => tap,
-				shown: {"record-key": `!!document.querySelector(".pbx-editor .pbx-rec-chip")`},
-				back: async () => {
-					await sleep(500)
-					await tap()
+				await backToChannel()
+				// The record button and the record key (tapped twice): the recording shown.
+				const recording = `!!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`
+				const stopped = async () => {
+					await page.click(".pbx-rec:not([hidden]), .pbx-record")
 					await emptied()
-				},
-				gone: boxEmpty,
-				tries: 5,
-			}))
-			// The sidebar's + : its dialog.
-			Object.assign(ms, await reaction("the sidebar's +", {
-				act: () => pointer('button[aria-label="New conversation"]', true),
-				shown: {plus: seen("[role=dialog]")},
-				back: () => page.key("Escape", "Escape", 27),
-				gone: `!document.querySelector("[role=dialog]")`,
-			}))
-			// The settings: a switch (it says the server's answer), the mode (the whole app drawn again), a menu.
-			await mark("button", "Settings", "reacts-settings")
-			await page.click(at("reacts-settings"))
-			await page.until(heading("Settings"), "the settings")
-			await rest()
-			const suggestions = '[role=switch][aria-label="Suggestions"]'
-			const checked = `document.querySelector('${suggestions}')?.getAttribute("aria-checked")`
-			Object.assign(ms, await reaction("a switch of the settings", {
-				act: () => pointer(suggestions, true),
-				shown: {switch: `${checked} === "false"`},
-				back: () => page.click(suggestions),
-				gone: `${checked} === "true"`,
-			}))
-			const was = await page.eval(`document.documentElement.getAttribute("data-mode")`)
-			const [mode, other] = was === "dark" ? ["Light", "Dark"] : ["Dark", "Light"]
-			await mark("button, [role=radio], [role=tab]", mode, "reacts-mode")
-			await mark("button, [role=radio], [role=tab]", other, "reacts-mode-back")
-			const before = await page.eval(`[...document.querySelectorAll(".segment[aria-pressed=true]")].find((s) => s.closest("[role=group]")?.contains(document.querySelector('${at("reacts-mode")}')))?.textContent.trim() || null`)
-			Object.assign(ms, await reaction("a button of the settings", {
-				act: () => pointer(at("reacts-mode"), true),
-				shown: {mode: `document.documentElement.getAttribute("data-mode") === "${mode.toLowerCase()}"`},
-				back: () => page.click(at("reacts-mode-back")),
-				gone: `document.documentElement.getAttribute("data-mode") === "${other.toLowerCase()}"`,
-			}))
-			// (The mode it had: one the device follows, if it was.)
-			if (before && before !== other) {
-				await mark("button, [role=radio], [role=tab]", before, "reacts-mode-was")
-				await page.click(at("reacts-mode-was"))
+				}
+				Object.assign(ms, await reaction("the record button", {act: () => pointer(".pbx-record", true), shown: {"record-button": recording}, back: stopped, gone: boxEmpty, tries: 5}))
+				Object.assign(ms, await reaction("the record key", {
+					// (Taps further apart than a double tap's, 400 ms, never count with those before them.)
+					ready: async () => {
+						await page.eval(`document.activeElement?.blur()`)
+						await sleep(500)
+					},
+					act: async () => tappedTwice,
+					shown: {"record-key": `!!document.querySelector(".pbx-editor .pbx-rec-chip")`},
+					back: async () => {
+						await sleep(500)
+						await tap()
+						await emptied()
+					},
+					gone: boxEmpty,
+					tries: 5,
+				}))
+				// The sidebar's + : its dialog.
+				Object.assign(ms, await reaction("the sidebar's +", {
+					act: () => pointer('button[aria-label="New conversation"]', true),
+					shown: {plus: seen("[role=dialog]")},
+					back: () => page.key("Escape", "Escape", 27),
+					gone: `!document.querySelector("[role=dialog]")`,
+				}))
+				// The settings: a switch (it shows what the server keeps, never a choice not saved: its time is what a person waits
+				// for, the server's answer included), the mode (the whole app drawn again), a menu.
+				await mark("button", "Settings", "reacts-settings")
+				await page.click(at("reacts-settings"))
+				await page.until(heading("Settings"), "the settings")
+				await rest()
+				const suggestions = '[role=switch][aria-label="Suggestions"]'
+				const checked = `document.querySelector('${suggestions}')?.getAttribute("aria-checked")`
+				Object.assign(ms, await reaction("a switch of the settings", {
+					act: () => pointer(suggestions, true),
+					shown: {switch: `${checked} === "false"`},
+					back: () => page.click(suggestions),
+					gone: `${checked} === "true"`,
+				}))
+				const was = await page.eval(`document.documentElement.getAttribute("data-mode")`)
+				const [mode, other] = was === "dark" ? ["Light", "Dark"] : ["Dark", "Light"]
+				await mark("button, [role=radio], [role=tab]", mode, "reacts-mode")
+				await mark("button, [role=radio], [role=tab]", other, "reacts-mode-back")
+				const before = await page.eval(`[...document.querySelectorAll(".segment[aria-pressed=true]")].find((s) => s.closest("[role=group]")?.contains(document.querySelector('${at("reacts-mode")}')))?.textContent.trim() || null`)
+				Object.assign(ms, await reaction("a button of the settings", {
+					act: () => pointer(at("reacts-mode"), true),
+					shown: {mode: `document.documentElement.getAttribute("data-mode") === "${mode.toLowerCase()}"`},
+					back: () => page.click(at("reacts-mode-back")),
+					gone: `document.documentElement.getAttribute("data-mode") === "${other.toLowerCase()}"`,
+				}))
+				// (The mode it had: one the device follows, if it was.)
+				if (before && before !== other) {
+					await mark("button, [role=radio], [role=tab]", before, "reacts-mode-was")
+					await page.click(at("reacts-mode-was"))
+				}
+				await page.until(
+					`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
+						if (!pill) return null; pill.setAttribute("data-e2e", "reacts-menu"); return true })()`,
+					"the Language menu"
+				)
+				Object.assign(ms, await reaction("a menu opened", {
+					act: () => pointer(at("reacts-menu"), true),
+					shown: {menu: seen(".menu-list")},
+					back: () => page.key("Escape", "Escape", 27),
+					gone: `!document.querySelector(".menu-list")`,
+				}))
+				await backToChannel()
+			} catch (e) {
+				// (A try that broke says nothing of speed: made again, from the channel, with nothing left open.)
+				if (attempt === 3) throw e
+				console.log(`  a try broke, made again: ${e.message.split("\n")[0]}`)
+				await page.key("Escape", "Escape", 27)
+				continue
 			}
-			await page.until(
-				`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
-					if (!pill) return null; pill.setAttribute("data-e2e", "reacts-menu"); return true })()`,
-				"the Language menu"
-			)
-			Object.assign(ms, await reaction("a menu opened", {
-				act: () => pointer(at("reacts-menu"), true),
-				shown: {menu: seen(".menu-list")},
-				back: () => page.key("Escape", "Escape", 27),
-				gone: `!document.querySelector(".menu-list")`,
-			}))
-			await backToChannel()
 
 			const over = Object.entries(ms).filter(([name, took]) => took > budgetOf(name))
 			said = Object.entries(ms).map(([name, took]) => `${name} ${took} ms (${budgetOf(name)})`).join(", ")
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE}`}: ${said}`)
 			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
 			console.log(`  speed: ${Object.entries(ms).map(([name, took]) => `${name}=${took}`).join(" ")}`)
-			if (!over.length) break
+			if (COMPARING || !over.length) break
 			if (attempt === 3) assert.fail(`the app reacts slowly: ${over.map(([name, took]) => `${name} ${took} ms (budget ${budgetOf(name)})`).join(", ")}`)
 		}
 	})
