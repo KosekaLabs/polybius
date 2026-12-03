@@ -743,6 +743,13 @@ mod tests {
         asked.queued(true);
         asked.started();
         asked.queued(true);
+        // (Said by a task of its own: waited for, then said no more.)
+        for _ in 0..100 {
+            if said().await > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(said().await, 1);
         drop((told, asked));
