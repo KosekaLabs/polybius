@@ -1,6 +1,6 @@
 # Server settings
 
-The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, transcription, the tools, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
+The server's settings, for its admins (and, for a few cards, whoever an admin lets): updates, workspaces, admins, backups, the archive, build folders, the agents at work at once, transcription, the tools, the address, what agents reach of the server, and the error log. They are cards in the Server view, beside its resources and terminals. Most have a command of `polybius` on the server that does the same (`cli`).
 
 ## Where they are
 
@@ -53,6 +53,13 @@ Only Polybius's own build folders: the agent's builds and the updates'. Whole pi
 - **Keep each folder under**: over it, what was used least recently goes first.
 - **Clean by itself**: once a day at a quiet moment, and after each update.
 - **Clean now**. Cleaning the updates' folder makes the next update take longer.
+
+## Agents at work
+
+How many agents may be at work at once on the server, all its workspaces together. Admins only.
+
+- **Agents at work at once**: **Unlimited** (the default), or a number. It applies as it is picked, with no restart. Lowered, it stops no work under way: an agent asked while as many are at work waits for a place, shows **Waiting for a place…** (never Thinking…), and Polybius says in the conversation why it waits; it starts as soon as one of them is done.
+- It says how many agents are at work now.
 
 ## Transcription
 

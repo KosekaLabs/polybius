@@ -91,7 +91,7 @@ fn folder_row(folder: &BuildFolder) -> View {
 }
 
 /// A setting's row: its name, what it does, and its control.
-fn setting(name: &'static str, what: &'static str, control: View) -> View {
+pub(crate) fn setting(name: &'static str, what: &'static str, control: View) -> View {
     view! {
         li(class="setting-row py-1/2") {
             span {

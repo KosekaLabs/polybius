@@ -8,7 +8,7 @@
 //! is stopped, and the next one waits until fewer are at work. While one waits, its agent shows waiting for a place,
 //! never thinking, and whoever asked is told why (`work::session`).
 
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use axum::{Json, extract::State};
 use polybius_protocol::{AgentsAtOnce, EditAgentsAtOnce, MAX_AGENTS_AT_ONCE, access::Act};
@@ -24,67 +24,95 @@ use crate::{
 /// The setting's key: the limit, absent for none.
 const LIMIT: &str = "agents_at_once";
 
-/// How many places there are (none: no limit), and how many are taken.
-#[derive(Default)]
+/// How many places there are (none: no limit), how many are taken, and who waits to be told one may be free.
 struct Places {
+    counts: Mutex<Counts>,
+    /// Told whenever a place may have become free: one given back, or the limit changed.
+    freed: Notify,
+}
+
+#[derive(Default)]
+struct Counts {
     limit: Option<usize>,
     taken: usize,
 }
 
-static PLACES: Mutex<Places> = Mutex::new(Places { limit: None, taken: 0 });
-/// Told whenever a place may have become free: one given back, or the limit changed.
-static FREED: LazyLock<Notify> = LazyLock::new(Notify::new);
+/// The server's places, one set for all its workspaces.
+static PLACES: Places = Places::new();
 
-fn places() -> MutexGuard<'static, Places> {
-    PLACES.lock().unwrap_or_else(PoisonError::into_inner)
+impl Places {
+    const fn new() -> Self {
+        Self { counts: Mutex::new(Counts { limit: None, taken: 0 }), freed: Notify::const_new() }
+    }
+
+    fn counts(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_take(&'static self) -> Option<Place> {
+        let mut counts = self.counts();
+        if counts.limit.is_some_and(|limit| counts.taken >= limit) {
+            return None;
+        }
+        counts.taken += 1;
+        Some(Place(self))
+    }
+
+    async fn take(&'static self) -> Place {
+        loop {
+            // (Listening before looking, so that a place freed between the two is not missed.)
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Some(place) = self.try_take() {
+                return place;
+            }
+            freed.await;
+        }
+    }
+
+    fn set_limit(&self, limit: Option<usize>) {
+        self.counts().limit = limit;
+        self.freed.notify_waiters();
+    }
 }
 
 /// A place among the agents at work, held while its piece of work runs and given back as it is dropped.
-#[derive(Debug)]
-pub struct Place(());
+pub struct Place(&'static Places);
+
+impl std::fmt::Debug for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Place")
+    }
+}
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut places = places();
-        places.taken = places.taken.saturating_sub(1);
-        drop(places);
-        FREED.notify_waiters();
+        let mut counts = self.0.counts();
+        counts.taken = counts.taken.saturating_sub(1);
+        drop(counts);
+        self.0.freed.notify_waiters();
     }
 }
 
 /// A place, if one is free.
 pub fn try_take() -> Option<Place> {
-    let mut places = places();
-    if places.limit.is_some_and(|limit| places.taken >= limit) {
-        return None;
-    }
-    places.taken += 1;
-    Some(Place(()))
+    PLACES.try_take()
 }
 
 /// A place, once one is free (cancel-safe: dropped while it waits, it takes none).
 pub async fn take() -> Place {
-    loop {
-        // (Listening before looking, so that a place freed between the two is not missed.)
-        let freed = FREED.notified();
-        tokio::pin!(freed);
-        freed.as_mut().enable();
-        if let Some(place) = try_take() {
-            return place;
-        }
-        freed.await;
-    }
+    PLACES.take().await
 }
 
 /// How many places are taken now.
 pub fn at_work() -> usize {
-    places().taken
+    PLACES.counts().taken
 }
 
 /// Sets the limit (none: no limit), at once: the work waiting for a place takes those it frees.
 fn set_limit(limit: Option<usize>) {
-    places().limit = limit;
-    FREED.notify_waiters();
+    PLACES.set_limit(limit);
 }
 
 /// The limit as kept in the settings (none, or one out of bounds: no limit).
@@ -144,49 +172,56 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// The places are the server's, one set for all: the tests that change them take turns.
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// A set of places of its own, apart from the server's (which other tests take).
+    fn places() -> &'static Places {
+        Box::leak(Box::new(Places::new()))
+    }
+
+    fn taken(places: &Places) -> usize {
+        places.counts().taken
+    }
 
     #[tokio::test]
     async fn no_limit_unless_set_and_a_new_one_applies_at_once() {
-        let _turn = TURN.lock().await;
-        set_limit(None);
-        let many: Vec<Place> = (0..50).map(|_| try_take().expect("no limit")).collect();
+        let places = places();
+        let many: Vec<Place> = (0..50).map(|_| places.try_take().expect("no limit")).collect();
         // Lowered under what is at work: nothing is stopped, the next one waits.
-        set_limit(Some(2));
-        assert!(try_take().is_none());
-        let waiting = tokio::spawn(take());
+        places.set_limit(Some(2));
+        assert!(places.try_take().is_none());
+        assert_eq!(taken(places), 50);
+        let waiting = tokio::spawn(places.take());
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished());
-        // Raised again (or taken away), the work waiting starts at once, nothing given back.
-        set_limit(None);
+        // Taken away, the work waiting starts at once, nothing given back.
+        places.set_limit(None);
         let started = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("it starts").unwrap();
+        assert_eq!(taken(places), 51);
         drop((many, started));
-        set_limit(None);
+        assert_eq!(taken(places), 0);
     }
 
     #[tokio::test]
     async fn a_place_given_back_lets_the_next_one_start() {
-        let _turn = TURN.lock().await;
-        set_limit(None);
-        let before = at_work();
-        set_limit(Some(before + 1));
-        let held = try_take().expect("one free");
-        assert!(try_take().is_none());
-        let waiting = tokio::spawn(take());
+        let places = places();
+        places.set_limit(Some(1));
+        let held = places.try_take().expect("one free");
+        assert!(places.try_take().is_none());
+        let waiting = tokio::spawn(places.take());
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished());
         drop(held);
         let next = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("it starts").unwrap();
-        assert_eq!(at_work(), before + 1);
+        assert_eq!(taken(places), 1);
         drop(next);
-        assert_eq!(at_work(), before);
         // A wait given up takes nothing.
-        let held = try_take().expect("one free");
-        let given_up = tokio::time::timeout(Duration::from_millis(20), take()).await;
-        assert!(given_up.is_err());
+        let held = places.try_take().expect("one free");
+        assert!(tokio::time::timeout(Duration::from_millis(20), places.take()).await.is_err());
         drop(held);
-        assert_eq!(at_work(), before);
-        set_limit(None);
+        assert_eq!(taken(places), 0);
+        // Raised, one more starts at once.
+        let first = places.try_take().expect("one free");
+        places.set_limit(Some(2));
+        let second = places.try_take().expect("raised");
+        drop((first, second));
     }
 }

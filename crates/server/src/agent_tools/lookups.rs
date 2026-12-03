@@ -247,6 +247,7 @@ fn doing(status: &polybius_protocol::PartyStatus) -> Option<String> {
         (Some(Activity::Attaching), _) => "attaching a file",
         // (The kind of tool an agent uses, in a word: `reading`, `executing`…)
         (None, Some(tool)) => tool.as_str(),
+        (None, None) if status.queued => "waiting for a place (as many agents are at work as the server allows)",
         (None, None) if status.thinking => "thinking",
         (None, None) => return None,
     };

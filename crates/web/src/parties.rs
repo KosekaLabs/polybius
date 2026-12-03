@@ -207,13 +207,14 @@ fn tool_words(tool: ToolUse) -> &'static str {
 }
 
 /// What an agent is doing, in a word, as it goes on (`Thinking…`): while a tool use of its own is under way, its kind
-/// (`Reading…`, `Executing…`), else thinking while a turn of its
-/// runs; between its turns, a job of its in the background (`Building…`, `Running…`). None while it rests, or while
+/// (`Reading…`, `Executing…`), else waiting for a place among the agents at work while as many work as the server
+/// allows, else thinking while a turn of its runs; between its turns, a job of its in the background (`Building…`, `Running…`). None while it rests, or while
 /// only its subagents work (their count shows apart).
 pub fn agent_state(status: Option<&PartyStatus>) -> Option<&'static str> {
     let status = status?;
     match status.tool {
         Some(tool) => Some(tool_words(tool)),
+        None if status.queued => Some(tr("Waiting for a place…")),
         None if status.thinking => Some(tr("Thinking…")),
         None => None,
     }
@@ -965,6 +966,9 @@ mod tests {
     fn an_agent_thinks_or_uses_tools() {
         let thinking = PartyStatus { thinking: true, ..PartyStatus::of(u(1)) };
         assert_eq!(agent_state(Some(&thinking)), Some("Thinking…"));
+        // Waiting for a place among the agents at work: it says so, never thinking.
+        let queued = PartyStatus { queued: true, ..PartyStatus::of(u(1)) };
+        assert_eq!(agent_state(Some(&queued)), Some("Waiting for a place…"));
         // A tool use of its own under way: its kind, in a word.
         let using = |tool| PartyStatus { thinking: true, tool: Some(tool), ..PartyStatus::of(u(1)) };
         let words = [
