@@ -182,6 +182,13 @@ pub enum Offered {
     MemoryOnly,
 }
 
+impl Offered {
+    /// The tools of a piece of work, with the memory tools if its agent's memory is Polybius's (`memory`).
+    pub fn from_memory(memory: bool) -> Self {
+        if memory { Offered::WithMemory } else { Offered::Workspace }
+    }
+}
+
 /// What the calls of a piece of work share: when its latest messages were posted or sent, for the limit; where it
 /// wrote them, for its turn's answer; and where it is typing.
 #[derive(Default)]
@@ -387,7 +394,7 @@ impl Tools {
 
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
     pub fn remembering(mut self, on: bool) -> Self {
-        self.offered = if on { Offered::WithMemory } else { Offered::Workspace };
+        self.offered = Offered::from_memory(on);
         self
     }
 
