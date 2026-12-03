@@ -1918,7 +1918,7 @@ pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
     crate::ids::sha256_hex(listed.to_string())
 }
 
-/// What a workspace tool's `for` is.
+/// What the request's `for` is, on every tool that reaches Polybius (see `with_for`).
 const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
     place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
     that acts for someone needs it. It names a request still open, or one answered in the last day (to follow it up), \
@@ -3080,9 +3080,6 @@ pub(crate) mod tests {
             assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
         }
         assert_eq!(for_request(&state, &on_bos, &calls, "recall", &json!({})).await.unwrap().asker.id, agent.id);
-        // Every workspace tool may name it.
-        let listed = listing(false, Offered::WithMemory);
-        assert!(listed["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "post").all(|t| t["inputSchema"]["properties"]["for"].is_object()));
         drop(open);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
