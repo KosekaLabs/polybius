@@ -41,14 +41,14 @@ fn audience_words(store: Store, memory: &Memory) -> String {
             Some(channel) => format!("#{}", channel.shown_name()),
             None => tr("A channel").to_owned(),
         },
-        Audience::Member => match memory.audience_id {
-            Some(id) if id == store.me_id() => tr("Private to you").to_owned(),
-            Some(id) => match store.user(id) {
+        Audience::Member => {
+            let member = memory.audience_id.and_then(|id| store.user(id));
+            match member {
+                Some(user) if store.is_me(user.id) => tr("Private to you").to_owned(),
                 Some(user) => trf("Private to {name}", &[("name", &user.display_name)]),
                 None => tr("Private to someone gone").to_owned(),
-            },
-            None => tr("Private to someone gone").to_owned(),
-        },
+            }
+        }
     }
 }
 
@@ -232,7 +232,7 @@ fn row(store: Store, memory: Memory, changed: Signal<u32>) -> View {
     let audience = audience_words(store, &memory);
     tags.push(view! { span { (audience) } });
     if let Some(user) = memory.subject_id.and_then(|s| store.user(s)) {
-        let about = if user.id == store.me_id() {
+        let about = if store.is_me(user.id) {
             tr("About you").to_owned()
         } else {
             trf("About {name}", &[("name", &user.display_name)])
@@ -699,7 +699,8 @@ fn browse(store: Store, agent: Id) -> View {
 /// private memories show only when it is oneself.
 fn core_preview(store: Store, agent: Id) -> View {
     let channel = create_signal(None::<Id>);
-    let asker = create_signal(store.me_id());
+    let Some(me) = store.me_id() else { return view! {} };
+    let asker = create_signal(me);
     let core = create_signal(None::<MemoryCore>);
     let shown = create_signal(false);
     create_effect(move || {
@@ -940,13 +941,14 @@ mod tests {
 
     #[test]
     fn a_browse_asks_for_what_it_shows() {
-        assert_eq!(browse_path(4, None, Showing::Everything, ""), "/api/agents/4/memory?status=active");
+        let agent = polybius_protocol::testing::u(4);
+        assert_eq!(browse_path(agent, None, Showing::Everything, ""), format!("/api/agents/{agent}/memory?status=active"));
         assert_eq!(
-            browse_path(4, Some(MemoryKind::Fact), Showing::Channels, " release day "),
-            "/api/agents/4/memory?status=active&audience=channel&kind=fact&q=release%20day"
+            browse_path(agent, Some(MemoryKind::Fact), Showing::Channels, " release day "),
+            format!("/api/agents/{agent}/memory?status=active&audience=channel&kind=fact&q=release%20day")
         );
-        assert_eq!(browse_path(4, None, Showing::Proposed, ""), "/api/agents/4/memory?status=proposed");
-        assert_eq!(browse_path(4, None, Showing::Forgotten, ""), "/api/agents/4/memory?status=forgotten");
+        assert_eq!(browse_path(agent, None, Showing::Proposed, ""), format!("/api/agents/{agent}/memory?status=proposed"));
+        assert_eq!(browse_path(agent, None, Showing::Forgotten, ""), format!("/api/agents/{agent}/memory?status=forgotten"));
     }
 
     #[test]

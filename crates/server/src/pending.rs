@@ -11,9 +11,13 @@ use std::{
     },
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::{Id};
 
-use crate::{AppState, db::Db, jobs::Place};
+use crate::{
+    AppState,
+    db::{Db, RowIds},
+    jobs::Place,
+};
 
 /// How long a request is kept to run again: one older than that (the server was down that long) is dropped.
 const KEPT_FOR: i64 = 24 * 60 * 60 * 1000;
@@ -48,7 +52,7 @@ pub async fn accept(db: &Db, message: Id, place: Place, asker: Id, agent: Id) {
         .execute(
             "INSERT OR REPLACE INTO agent_pending (message_id, agent_id, channel_id, thread_root, asked_by, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (message, agent, place.0, place.1.unwrap_or(0), asker, at),
+            (message, agent, place.0, crate::db::key_of(place.1), asker, at),
         )
         .await;
     if let Err(e) = kept {
@@ -115,7 +119,7 @@ pub async fn all(db: &Db) -> Vec<Pending> {
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
-             ORDER BY created_at, message_id, agent_id",
+             ORDER BY created_at, agent_id",
             (),
         )
         .await;
@@ -128,7 +132,7 @@ pub async fn of_agent(db: &Db, agent: Id) -> Vec<Pending> {
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id FROM agent_pending
-             WHERE agent_id = ?1 ORDER BY created_at, message_id",
+             WHERE agent_id = ?1 ORDER BY created_at",
             [agent],
         )
         .await;
@@ -143,7 +147,7 @@ pub async fn answered_lately(db: &Db, agent: Id) -> Vec<(Pending, i64)> {
     let rows = conn
         .query(
             "SELECT message_id, channel_id, thread_root, asked_by, created_at, agent_id, answered_at FROM agent_answered
-             WHERE agent_id = ?1 AND answered_at >= ?2 ORDER BY answered_at, message_id",
+             WHERE agent_id = ?1 AND answered_at >= ?2 ORDER BY answered_at, created_at",
             (agent, crate::db::now() - ANSWERED_FOR),
         )
         .await;
@@ -153,12 +157,11 @@ pub async fn answered_lately(db: &Db, agent: Id) -> Vec<(Pending, i64)> {
     };
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> Result<(Pending, i64), turso::Error> {
-            let thread: Id = row.get(2)?;
             let pending = Pending {
-                message: row.get(0)?,
-                place: (row.get(1)?, (thread != 0).then_some(thread)),
-                asker: row.get(3)?,
-                agent: row.get(5)?,
+                message: row.id(0)?,
+                place: (row.id(1)?, row.id_if_any(2)?),
+                asker: row.id(3)?,
+                agent: row.id(5)?,
                 at: row.get(4)?,
             };
             Ok((pending, row.get(6)?))
@@ -229,12 +232,11 @@ async fn read_rows(rows: Result<turso::Rows, turso::Error>) -> Vec<Pending> {
     let mut kept = Vec::new();
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> Result<Pending, turso::Error> {
-            let thread: Id = row.get(2)?;
             Ok(Pending {
-                message: row.get(0)?,
-                place: (row.get(1)?, (thread != 0).then_some(thread)),
-                asker: row.get(3)?,
-                agent: row.get(5)?,
+                message: row.id(0)?,
+                place: (row.id(1)?, row.id_if_any(2)?),
+                asker: row.id(3)?,
+                agent: row.id(5)?,
                 at: row.get(4)?,
             })
         };
@@ -323,6 +325,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, m, u};
+
 
     #[test]
     fn requests_are_stamped_in_the_order_they_are_accepted() {
@@ -342,31 +346,35 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{ada}', 'ada', 'Ada', 'head', 0, 0), ('{bo}', 'bo', 'Bo', 'member', 0, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);",
-            )
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{general}', 'channel', 'general', '{ada}', 0);",
+                ada = u(1),
+                bo = u(2),
+                general = c(1)
+            ))
             .await
             .unwrap();
         crate::accounts::take_in(&state).await.unwrap();
         // Three requests in a thread and one in a direct conversation, accepted in this order (kept so even within one
         // millisecond).
-        let (thread, direct) = ((1, Some(10)), (2, None));
-        accept(&state.db, 11, thread, 1, 9).await;
-        accept(&state.db, 20, direct, 2, 9).await;
-        accept(&state.db, 12, thread, 2, 9).await;
-        accept(&state.db, 13, thread, 1, 9).await;
+        let (thread, direct) = ((c(1), Some(m(10))), (c(2), None));
+        accept(&state.db, m(11), thread, u(1), u(9)).await;
+        accept(&state.db, m(20), direct, u(2), u(9)).await;
+        accept(&state.db, m(12), thread, u(2), u(9)).await;
+        accept(&state.db, m(13), thread, u(1), u(9)).await;
         // One kept since long ago.
-        accept(&state.db, 5, thread, 1, 9).await;
-        state.db.conn().await.execute("UPDATE agent_pending SET created_at = 0 WHERE message_id = 5", ()).await.unwrap();
+        accept(&state.db, m(5), thread, u(1), u(9)).await;
+        state.db.conn().await.execute("UPDATE agent_pending SET created_at = 0 WHERE message_id = ?1", [m(5)]).await.unwrap();
         let order: Vec<Id> = all(&state.db).await.iter().map(|p| p.message).collect();
-        assert_eq!(order[0], 5);
-        assert_eq!(all(&state.db).await.iter().find(|p| p.message == 20).unwrap().place, direct);
+        assert_eq!(order[0], m(5));
+        assert_eq!(all(&state.db).await.iter().find(|p| p.message == m(20)).unwrap().place, direct);
 
         // One is answered: it is forgotten.
-        answered(&state.db, 9, &[12]).await;
+        answered(&state.db, u(9), &[m(12)]).await;
         let carried = std::sync::Arc::new(Mutex::new(Vec::new()));
         let record = {
             let carried = carried.clone();
@@ -382,25 +390,25 @@ mod tests {
         run_again(&state, None, record.clone()).await;
         let seen = carried.lock().unwrap().clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
-        let in_thread: Vec<Id> = seen.iter().copied().filter(|m| *m != 20).collect();
-        assert_eq!(in_thread, [11, 13], "each place's requests in order");
+        let in_thread: Vec<Id> = seen.iter().copied().filter(|message| *message != m(20)).collect();
+        assert_eq!(in_thread, [m(11), m(13)], "each place's requests in order");
         // The one too old is dropped; the others stay kept until their answers are posted.
         let left: Vec<Id> = all(&state.db).await.iter().map(|p| p.message).collect();
-        assert_eq!(left, [11, 20, 13]);
+        assert_eq!(left, [m(11), m(20), m(13)]);
 
         // A restart that did not happen runs again only what it set aside.
         carried.lock().unwrap().clear();
-        run_again(&state, Some(vec![13]), record).await;
-        assert_eq!(*carried.lock().unwrap(), [13]);
+        run_again(&state, Some(vec![m(13)]), record).await;
+        assert_eq!(*carried.lock().unwrap(), [m(13)]);
 
         // A message asking two agents is kept for each, and each answer forgets only its own.
-        accept(&state.db, 30, thread, 1, 9).await;
-        accept(&state.db, 30, thread, 1, 8).await;
-        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == 30).map(|p| p.agent).collect();
-        assert_eq!(asked, [9, 8], "in the order they were accepted");
-        answered(&state.db, 9, &[30]).await;
-        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == 30).map(|p| p.agent).collect();
-        assert_eq!(asked, [8]);
+        accept(&state.db, m(30), thread, u(1), u(9)).await;
+        accept(&state.db, m(30), thread, u(1), u(8)).await;
+        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
+        assert_eq!(asked, [u(9), u(8)], "in the order they were accepted");
+        answered(&state.db, u(9), &[m(30)]).await;
+        let asked: Vec<Id> = all(&state.db).await.iter().filter(|p| p.message == m(30)).map(|p| p.agent).collect();
+        assert_eq!(asked, [u(8)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -39,7 +39,7 @@
 
 use polybius_protocol::words::words;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{
         LazyLock, Mutex, PoisonError,
@@ -1132,7 +1132,7 @@ async fn release_target(state: &AppState, repository: &str, follow: &Follow, run
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
 /// asked for. Its commits come in when its turn ends; the update then starts from them, so an agent updates to its own
 /// fresh work without a second session waiting for it to land.
-static AFTER_TURN: LazyLock<Mutex<BTreeMap<crate::jobs::Seat, (User, User)>>> = LazyLock::new(Mutex::default);
+static AFTER_TURN: LazyLock<Mutex<HashMap<crate::jobs::Seat, (User, User)>>> = LazyLock::new(Mutex::default);
 
 /// Asks for an update once the turn at `seat` ends and its changes are in.
 pub fn after_turn(seat: crate::jobs::Seat, agent: User, asker: User) {
@@ -1429,6 +1429,7 @@ pub async fn roll_back(state: &AppState, who: &User) -> ApiResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
     use crate::deploy::tests::{as_now, one_update_at_a_time, people};
 
     #[test]
@@ -2094,7 +2095,7 @@ mod tests {
         grant(&state, claude.id, true, None).await.unwrap();
         assert!(as_now(&state, claude).await.0.may_update);
         assert!(matches!(grant(&state, ada.id, false, None).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(grant(&state, 99, true, None).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(grant(&state, u(99), true, None).await, Err(ApiError::NotFound(_))));
         // Taken back.
         let Json(taken) =
             set_grant(State(state.clone()), as_now(&state, ada).await, UrlPath(bo.id), form(false)).await.unwrap();

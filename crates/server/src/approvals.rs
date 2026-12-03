@@ -46,7 +46,7 @@ use serde_json::Value;
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult, to_completion},
 };
 
@@ -368,14 +368,14 @@ pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, St
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT request_id, state, summary FROM agent_requests WHERE kind IN (?1, ?2) AND message_id = request_id
-             ORDER BY request_id",
+            "SELECT r.request_id, r.state, r.summary FROM agent_requests r JOIN messages m ON m.id = r.message_id
+             WHERE r.kind IN (?1, ?2) AND r.message_id = r.request_id ORDER BY m.created_at",
             [AUTHORSHIP, CHANNEL_COMMITS],
         )
         .await?;
     let mut cards = Vec::new();
     while let Some(row) = rows.next().await? {
-        cards.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        cards.push((row.id(0)?, row.get(1)?, row.get(2)?));
     }
     Ok(cards)
 }
@@ -406,12 +406,8 @@ async fn record(
         let conn = state.db.conn().await;
         let created = now();
         let polybius = card.by_polybius.then_some(crate::chat::BY_POLYBIUS);
-        conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at, push) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            (channel.id, agent.id, thread_root, body.as_str(), created, polybius),
-        )
-        .await?;
-        let message_id = conn.last_insert_rowid();
+        let row = crate::chat::NewRow { thread_root, push: polybius, ..crate::chat::NewRow::new(channel.id, agent.id, &body) };
+        let message_id = crate::chat::insert_message(&conn, row).await?;
         let request_id = of.unwrap_or(message_id);
         conn.execute(
             "INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
@@ -512,7 +508,7 @@ async fn retell(state: &AppState, id: Id) {
         };
         let mut cards = Vec::new();
         while let Ok(Some(row)) = rows.next().await {
-            if let Ok(card) = row.get(0) {
+            if let Ok(card) = row.id(0) {
                 cards.push(card);
             }
         }
@@ -546,7 +542,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let message_id: Id = row.get(0)?;
+        let message_id = row.id(0)?;
         let summary: String = row.get(4)?;
         let kind: String = row.get(9)?;
         // (A terminal's read keeps which terminal, how much and why, together: the card shows each. Held commits keep
@@ -566,7 +562,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
             (summary, None, None)
         };
         let request = PermissionRequest {
-            id: row.get(1)?,
+            id: row.id(1)?,
             tool: row.get(2)?,
             action: row.get(3)?,
             summary,
@@ -609,7 +605,7 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
             )
             .await?;
         let Some(row) = rows.next().await? else { return Err(not_found()) };
-        (row.get::<Id>(0)?, row.get::<String>(1)?)
+        (row.id(0)?, row.get::<String>(1)?)
     };
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
     let member = channel.as_ref().is_some_and(|c| c.members.contains(&me.id));
@@ -665,20 +661,21 @@ pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Me
         return Ok(Vec::new());
     }
     let standing = crate::access::standing(&state.db, me).await?;
-    // Each open request's cards: (request, card, its conversation, kind), oldest request first.
+    // Each open request's cards: (request, card, its conversation, kind), oldest request first (by its first card),
+    // each request's in the order they were posted.
     let cards: Vec<(Id, Id, Id, String)> = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
                 "SELECT r.request_id, r.message_id, m.channel_id, r.kind FROM agent_requests r
-                 JOIN messages m ON m.id = r.message_id WHERE r.state = 'pending'
-                 ORDER BY r.request_id, r.message_id",
+                 JOIN messages m ON m.id = r.message_id JOIN messages first ON first.id = r.request_id
+                 WHERE r.state = 'pending' ORDER BY first.created_at, m.created_at",
                 (),
             )
             .await?;
         let mut cards = Vec::new();
         while let Some(row) = rows.next().await? {
-            cards.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+            cards.push((row.id(0)?, row.id(1)?, row.id(2)?, row.get(3)?));
         }
         cards
     };
@@ -745,7 +742,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT p.base, p.content, r.state, COALESCE(r.asked_in, m.channel_id), r.asked_thread, m.author_id
+                "SELECT p.base, p.content, r.state, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, m.author_id
                  FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
                  JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
                 [id],
@@ -754,7 +751,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.get::<Id>(3)?, row.get::<Option<Id>>(4)?, row.get::<Id>(5)?)
+        (base, content, row.get::<String>(2)?, row.id(3)?, row.id_if_any(4)?, row.id(5)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -866,7 +863,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.get::<Id>(3)?, row.get::<Id>(4)?)
+        (base, content, row.get::<String>(2)?, row.id(3)?, row.id(4)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -1054,6 +1051,12 @@ pub(crate) static CARDS_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, m, u};
+
+    /// The newest message in the conversation `channel`.
+    async fn newest_in(state: &AppState, channel: Id) -> Message {
+        crate::chat::messages_in(&state.db, channel, None, Some(1)).await.unwrap().remove(0)
+    }
 
     /// A workspace in `data` (made anew, or opened again: `fresh`) with Ada (a head and an admin), Bo (a member) and
     /// the agent Claude, all three in #general.
@@ -1069,18 +1072,25 @@ mod tests {
                 .conn()
                 .await
                 .execute_batch(
-                    "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                     VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0),
-                            ('claude', 'Claude', 'agent', 1, 0);
+                    &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                     VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                            ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                      INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                     INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                     INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
+                     INSERT INTO channels (id, kind, name, created_by, created_at)
+                     VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                     INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                                 ('{c1}', '{u3}', 0);",
+                        c1 = c(1),
+                        u1 = crate::ids::u(1),
+                        u2 = crate::ids::u(2),
+                        u3 = crate::ids::u(3),
+                    ),
                 )
                 .await
                 .unwrap();
         }
         let users = crate::auth::all_users(&state.db).await.unwrap();
-        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         (state, users[0].clone(), users[1].clone(), users[2].clone(), channel)
     }
 
@@ -1096,17 +1106,23 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 2, 0), (1, 3, 0);",
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u2}', 0), ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                ),
             )
             .await
             .unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
-        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
         let waiting_ids = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
@@ -1122,7 +1138,7 @@ mod tests {
         assert_eq!(shown.len(), 1, "{shown:?}");
         let card = crate::chat::message_by_id(&state.db, shown[0]).await.unwrap().unwrap();
         assert_eq!(card.permission.as_ref().map(|p| p.id), Some(held));
-        assert_ne!(card.channel_id, 1, "the copy in the head's own conversation, which the head is in");
+        assert_ne!(card.channel_id, c(1), "the copy in the head's own conversation, which the head is in");
         assert!(waiting_ids(&bo).await.is_empty());
         assert!(waiting_ids(&claude).await.is_empty());
         assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
@@ -1150,17 +1166,24 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                ),
             )
             .await
             .unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
-        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
         let proposed = |base: &'static str, content: &'static str| {
             let (state, place) = (state.clone(), place.clone());
@@ -1197,17 +1220,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "Be kind.\n");
         assert!(matches!(decide_as(&ada, id, false).await, Err(ApiError::Conflict(_))));
         // The conversation heard the approval, and the agent is told where it proposed it, for whom it worked.
-        let said = crate::chat::message_by_id(&state.db, id + 1).await.unwrap().unwrap();
+        let said = newest_in(&state, c(1)).await;
         assert_eq!(said.body, "AGENTS.md updated, approved by Ada.");
         let told_of = |id: Id| {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
-                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request)).unwrap()
+                let told = crate::told::logged(&state, u(3), None, None, 50).await;
+                told.into_iter().find(|n| n.words.contains(&request)).unwrap()
             }
         };
         let told = told_of(id).await;
-        assert_eq!((told.place, told.asker), ((1, None), bo.id));
+        assert_eq!((told.place, told.asker), ((c(1), None), bo.id));
         assert_eq!(
             told.words,
             format!(
@@ -1221,7 +1245,7 @@ mod tests {
         assert_eq!((state_of(stale).await.as_str(), read().as_str()), ("outdated", "Be kind.\nBe brief.\n"));
         let told = late::told_in_tests().iter().find(|(_, _, said)| said.contains(&format!("(request {stale})"))).cloned();
         let (agent, place, said) = told.expect("the agent is told");
-        assert_eq!((agent, place), (claude.id, (1, None)));
+        assert_eq!((agent, place), (claude.id, (c(1), None)));
         assert!(said.starts_with("Ada approved your proposal for the workspace's AGENTS.md"), "{said}");
         // One made on the version before, apart from the change since, is merged into the file as it is now.
         let apart = proposed("Be kind.\n", "Hello.\nBe kind.\n").await;
@@ -1255,14 +1279,14 @@ mod tests {
         let mut rows = conn
             .query(
                 "SELECT m.id, m.channel_id, m.body FROM agent_requests r JOIN messages m ON m.id = r.message_id
-                 WHERE r.request_id = ?1 ORDER BY m.id",
+                 WHERE r.request_id = ?1 ORDER BY m.created_at",
                 [id],
             )
             .await
             .unwrap();
         let mut found = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
-            found.push((row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap()));
+            found.push((row.id(0).unwrap(), row.id(1).unwrap(), row.get(2).unwrap()));
         }
         found
     }
@@ -1281,17 +1305,25 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0),
-                        ('cy', 'Cy', 'head', 0, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 3, 0);",
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3),
+                        ('{u4}', 'cy', 'Cy', 'head', 0, 4);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                    u4 = crate::ids::u(4),
+                ),
             )
             .await
             .unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let place = Place { channel: general, thread_root: None, asker: bo.clone(), agent: claude.clone() };
         let diff = crate::instructions::diff("Be kind.\n", "Be kind.\nBe brief.\n");
         let id = propose(&state, &place, &diff, Some("Be kind.\n"), "Be kind.\nBe brief.\n").await.unwrap();
@@ -1339,21 +1371,29 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0),
-                        ('cy', 'Cy', 'member', 0, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at)
-                 VALUES ('channel', 'general', 1, 0), ('channel', 'engine', 2, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3),
+                        ('{u4}', 'cy', 'Cy', 'member', 0, 4);
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'channel', 'engine', '{u2}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at, role)
-                 VALUES (1, 1, 0, 'lead'), (1, 4, 0, 'member'), (1, 3, 0, 'member'),
-                        (2, 2, 0, 'lead'), (2, 4, 0, 'member'), (2, 3, 0, 'member');",
+                 VALUES ('{c1}', '{u1}', 0, 'lead'), ('{c1}', '{u4}', 0, 'member'), ('{c1}', '{u3}', 0, 'member'),
+                        ('{c2}', '{u2}', 0, 'lead'), ('{c2}', '{u4}', 0, 'member'), ('{c2}', '{u3}', 0, 'member');",
+                    c1 = c(1),
+                    c2 = c(2),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                    u3 = crate::ids::u(3),
+                    u4 = crate::ids::u(4),
+                ),
             )
             .await
             .unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let engine = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let engine = crate::chat::channel_by_id(&state.db, c(2)).await.unwrap().unwrap();
         crate::repos::establish(&state, engine.id).await.unwrap();
         assert_eq!(crate::folders::committed_text(&state, engine.id, "AGENTS.md").await.unwrap(), None);
         // Asked by Cy in #general, for #engine's AGENTS.md.
@@ -1395,13 +1435,13 @@ mod tests {
         let repo = state.git.path_of(engine.id);
         let log = state.git.run(&repo, &["log", "-1", "--format=%an%n%B", "HEAD"], None, 4096).await.unwrap().text();
         assert!(log.starts_with("Bo\nUpdate AGENTS.md\n\nProposed by Claude, approved by Bo."), "{log}");
-        let said = crate::chat::message_by_id(&state.db, id + 1).await.unwrap().unwrap();
+        let said = newest_in(&state, engine.id).await;
         assert_eq!((said.channel_id, said.body.as_str()), (engine.id, "AGENTS.md updated, approved by Bo."));
         // The agent is told where it was asked, for whom.
         let request = format!("(request {id})");
         let logged = crate::told::logged(&state, claude.id, None, None, 50).await;
         let told = logged.into_iter().find(|n| n.words.contains(&request)).unwrap();
-        assert_eq!((told.place, told.asker), ((1, None), cy.id));
+        assert_eq!((told.place, told.asker), ((c(1), None), cy.id));
         assert!(told.words.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.words);
 
         // The head, who is not in the channel, decides one too: merged with what changed since.
@@ -1439,18 +1479,24 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
+            .execute_batch(&format!(
                 "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
-                     (10, 1, 3, 'may I run this command?', 0), (11, 1, 3, 'may I read a terminal?', 0),
-                     (12, 1, 3, 'may I edit this file?', 0);
+                     ('{ten}', '{c1}', '{k}', 'may I run this command?', 1),
+                     ('{eleven}', '{c1}', '{k}', 'may I read a terminal?', 2),
+                     ('{twelve}', '{c1}', '{k}', 'may I edit this file?', 3);
                  INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at)
-                 VALUES (10, 10, 'permission', 'Bash', 'Run this command', 'ls', 'members', 'pending', 0),
-                        (11, 11, 'terminal', 'terminal', 'Read a terminal on the server', '{}', 'admin', 'pending', 0),
-                        (12, 12, 'permission', 'Edit', 'Edit this file', 'a.rs', 'members', 'allowed', 0);
+                 VALUES ('{ten}', '{ten}', 'permission', 'Bash', 'Run this command', 'ls', 'members', 'pending', 0),
+                        ('{eleven}', '{eleven}', 'terminal', 'terminal', 'Read a terminal on the server', '{{}}', 'admin', 'pending', 0),
+                        ('{twelve}', '{twelve}', 'permission', 'Edit', 'Edit this file', 'a.rs', 'members', 'allowed', 0);
                  INSERT OR REPLACE INTO settings (key, value) VALUES ('agent_approvals', 'heads'),
-                     ('agent_reads_own_channels', '0'), ('agent_harness_4', '{\"effort\":\"high\",\"permissions\":\"plan\"}'),
-                     ('agent_harness_5', '{\"model\":\"m\"}');",
-            )
+                     ('agent_reads_own_channels', '0'), ('agent_harness_4', '{{\"effort\":\"high\",\"permissions\":\"plan\"}}'),
+                     ('agent_harness_5', '{{\"model\":\"m\"}}');",
+                ten = m(10),
+                eleven = m(11),
+                twelve = m(12),
+                c1 = c(1),
+                k = claude.id,
+            ))
             .await
             .unwrap();
         // The migration that retired them, run on what was there before it.
@@ -1469,19 +1515,19 @@ mod tests {
         ] {
             assert_eq!(crate::db::setting(&state.db, key).await.unwrap().as_deref(), value, "{key}");
         }
-        for id in [10, 11] {
+        for id in [m(10), m(11)] {
             assert_eq!(recorded(&state.db, id).await.unwrap().unwrap().0, "outdated");
             let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
             assert!(card.body.ends_with("Retired: agents no longer ask for this, so nothing was done."), "{}", card.body);
             assert!(matches!(decide_with(&state, &ada, id, true).await, Err(ApiError::Conflict(_))));
         }
         // What was decided stays as it was decided.
-        assert_eq!(recorded(&state.db, 12).await.unwrap().unwrap().0, "allowed");
-        assert!(crate::chat::message_by_id(&state.db, 12).await.unwrap().unwrap().body.ends_with("edit this file?"));
+        assert_eq!(recorded(&state.db, m(12)).await.unwrap().unwrap().0, "allowed");
+        assert!(crate::chat::message_by_id(&state.db, m(12)).await.unwrap().unwrap().body.ends_with("edit this file?"));
         // Nobody waits for them, and nobody decides them, a member or the agent least of all.
         assert!(waiting_for(&state, &ada).await.unwrap().is_empty());
-        assert!(matches!(decide_with(&state, &bo, 10, true).await, Err(ApiError::Conflict(_))));
-        assert!(matches!(decide_with(&state, &claude, 10, true).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(decide_with(&state, &bo, m(10), true).await, Err(ApiError::Conflict(_))));
+        assert!(matches!(decide_with(&state, &claude, m(10), true).await, Err(ApiError::Forbidden(_))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

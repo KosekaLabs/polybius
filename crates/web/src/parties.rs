@@ -445,7 +445,7 @@ pub fn direct_with(store: Store, user_id: Id) -> Option<Id> {
             .find(|c| {
                 c.kind == ChannelKind::Direct
                     && c.members.contains(&user_id)
-                    && c.members.iter().all(|m| *m == me || *m == user_id)
+                    && c.members.iter().all(|m| Some(*m) == me || *m == user_id)
             })
             .map(|c| c.id)
     })
@@ -606,12 +606,15 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
 }
 
 /// The parties the sidebar lists, as its PARTIES title counts them: everyone in the workspace but oneself (whose own
-/// element sits apart, at the sidebar's bottom), the agents first, then people by name.
-fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
-    let mut list: Vec<(bool, String, Id)> =
-        users.iter().filter(|u| u.id != me && !u.removed).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect();
-    list.sort();
-    list.into_iter().map(|(_, _, id)| id).collect()
+/// element sits apart, at the sidebar's bottom), the agents first, then people by name (by handle, for the same name).
+fn listed_parties(users: &[polybius_protocol::User], me: Option<Id>) -> Vec<Id> {
+    let mut list: Vec<(bool, String, &str, Id)> = users
+        .iter()
+        .filter(|u| Some(u.id) != me && !u.removed)
+        .map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.username.as_str(), u.id))
+        .collect();
+    list.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
+    list.into_iter().map(|(_, _, _, id)| id).collect()
 }
 
 /// The sidebar's parties, everyone but oneself: the agents first, then the people by name; and a + to start a
@@ -651,14 +654,17 @@ pub fn new_conversation(store: Store) -> View {
         let me = store.me_id();
         let q = query.with(|q| q.trim().to_lowercase());
         store.users.with(|us| {
-            let mut list: Vec<(u8, String, Id)> = us
+            let mut list: Vec<(u8, String, &str, Id)> = us
                 .iter()
                 .filter(|u| !u.removed)
                 .filter(|u| q.is_empty() || u.display_name.to_lowercase().contains(&q) || u.username.contains(&q))
-                .map(|u| (if u.id == me { 2 } else { u8::from(!u.is_agent) }, u.display_name.to_lowercase(), u.id))
+                .map(|u| {
+                    let rank = if Some(u.id) == me { 2 } else { u8::from(!u.is_agent) };
+                    (rank, u.display_name.to_lowercase(), u.username.as_str(), u.id)
+                })
                 .collect();
-            list.sort();
-            list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
+            list.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
+            list.into_iter().map(|(_, _, _, id)| id).collect::<Vec<_>>()
         })
     });
     let start = move |user_id: Id| {
@@ -698,7 +704,7 @@ pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
         let drafting = store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, thread_root, me));
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
             all.iter()
-                .filter(|a| a.channel_id == channel_id && a.thread_root == thread_root && a.user_id != me)
+                .filter(|a| a.channel_id == channel_id && a.thread_root == thread_root && Some(a.user_id) != me)
                 .filter(|a| !drafting.contains(&a.user_id))
                 .map(|a| (a.user_id, a.activity))
                 .collect()
@@ -726,12 +732,13 @@ pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::u;
 
     const MINUTE: f64 = 60_000.0;
 
-    fn party(id: Id, name: &str, agent: bool) -> polybius_protocol::User {
+    fn party(n: i64, name: &str, agent: bool) -> polybius_protocol::User {
         serde_json::from_value(serde_json::json!({
-            "id": id, "username": name.to_lowercase(), "display_name": name, "is_agent": agent,
+            "id": u(n), "username": name.to_lowercase(), "display_name": name, "is_agent": agent,
         }))
         .unwrap()
     }
@@ -740,19 +747,19 @@ mod tests {
     fn the_parties_title_counts_everyone_listed_but_oneself() {
         let users = [party(1, "Cy", false), party(2, "Ada", false), party(3, "Eve", true), party(4, "bo", false)];
         // Seen by Cy: the agent first, then people by name; Cy's own element is apart, at the sidebar's bottom.
-        assert_eq!(listed_parties(&users, 1), [3, 2, 4]);
-        assert_eq!(listed_parties(&users, 1).len(), 3);
+        assert_eq!(listed_parties(&users, Some(u(1))), [u(3), u(2), u(4)]);
+        assert_eq!(listed_parties(&users, Some(u(1))).len(), 3);
         // Someone joining counts at once; alone in a workspace, no one is listed.
         let mut more = users.to_vec();
         more.push(party(5, "Di", false));
-        assert_eq!(listed_parties(&more, 1).len(), 4);
-        assert!(listed_parties(&users[..1], 1).is_empty());
+        assert_eq!(listed_parties(&more, Some(u(1))).len(), 4);
+        assert!(listed_parties(&users[..1], Some(u(1))).is_empty());
         // Several agents, by name before the people; one removed is no longer a party.
         more.push(party(6, "Aria", true));
         let mut gone = party(7, "Zed", true);
         gone.removed = true;
         more.push(gone);
-        assert_eq!(listed_parties(&more, 1), [6, 3, 2, 4, 5]);
+        assert_eq!(listed_parties(&more, Some(u(1))), [u(6), u(3), u(2), u(4), u(5)]);
     }
 
     /// A moment some minutes before `now`.
@@ -810,11 +817,10 @@ mod tests {
     fn presence_in_words() {
         let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
         let status = |presence, last_active, last_online| PartyStatus {
-            user_id: 1,
             presence,
             last_active,
             last_online,
-            ..PartyStatus::default()
+            ..PartyStatus::of(u(1))
         };
         assert_eq!(presence_words(Some(&status(Presence::Online, None, Some(0))), now, 0), "Online");
         let idle = status(Presence::Idle, Some(before(now, 12.0)), Some(0));
@@ -827,7 +833,7 @@ mod tests {
         let ready = PartyStatus { ready: true, ..offline };
         assert_eq!(presence_words(Some(&ready), now, 0), "Available");
         let elsewhere =
-            PartyStatus { presence: Presence::Offline, elsewhere: true, last_online: Some(1), ..PartyStatus::default() };
+            PartyStatus { presence: Presence::Offline, elsewhere: true, last_online: Some(1), ..PartyStatus::of(u(1)) };
         assert_eq!(presence_words(Some(&elsewhere), now, 0), "In another workspace");
     }
 
@@ -836,30 +842,30 @@ mod tests {
         let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
         let line = |status: &PartyStatus| line_under_name(Some(status), now, 0);
         // What someone does comes first, for a person or an agent writing through a draft.
-        let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::default() };
+        let typing = PartyStatus { activity: Some(Activity::Typing), ..PartyStatus::of(u(1)) };
         assert_eq!(line(&typing), "Writing…");
-        let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::default() };
+        let attaching = PartyStatus { activity: Some(Activity::Attaching), ..PartyStatus::of(u(1)) };
         assert_eq!(line(&attaching), "Attaching…");
-        let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::default() };
+        let drafting = PartyStatus { activity: Some(Activity::Typing), thinking: true, ..PartyStatus::of(u(1)) };
         assert_eq!(line(&drafting), "Writing…");
         // Then what an agent's own turn does.
-        let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::default() };
+        let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::of(u(1)) };
         assert_eq!(line(&thinking), "Thinking…");
         // Else the presence, the same for a person or an agent: an agent whose subagents alone work is online, then
         // idle; at rest, like someone offline.
-        let online = PartyStatus { presence: Presence::Online, subagents: 2, ..PartyStatus::default() };
+        let online = PartyStatus { presence: Presence::Online, subagents: 2, ..PartyStatus::of(u(1)) };
         assert_eq!(line(&online), "Online");
         let idle = PartyStatus { presence: Presence::Idle, last_active: Some(before(now, 125.0)), ..online.clone() };
         assert_eq!(line(&idle), "Idle for 2 h");
-        let at_rest = PartyStatus { last_online: Some(before(now, 3.0 * 60.0)), ..PartyStatus::default() };
+        let at_rest = PartyStatus { last_online: Some(before(now, 3.0 * 60.0)), ..PartyStatus::of(u(1)) };
         assert_eq!(line(&at_rest), "Last online 3 h ago");
-        assert_eq!(line(&PartyStatus::default()), "Offline");
+        assert_eq!(line(&PartyStatus::of(u(1))), "Offline");
         assert_eq!(line_under_name(None, now, 0), "Offline");
     }
 
     #[test]
     fn writing_in_words_by_to_whom() {
-        let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::default() };
+        let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::of(u(1)) };
         let line = |status: &PartyStatus| line_under_name(Some(status), 0.0, 0);
         // To the one looking, to an agent, anything else.
         assert_eq!(line(&writes(Some(WritingTo::You))), "Writing…");
@@ -890,13 +896,13 @@ mod tests {
         let now = 1_000.0 * 24.0 * 60.0 * MINUTE;
         let line = |status: &PartyStatus| line_in_header(Some(status), "ada", now, 0);
         // What they do, alone, word for word as their entry says it: to the one looking, elsewhere, an agent's own work.
-        let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::default() };
+        let writes = |writing_to| PartyStatus { activity: Some(Activity::Typing), writing_to, ..PartyStatus::of(u(1)) };
         assert_eq!(line(&writes(Some(WritingTo::You))), "Writing…");
         assert_eq!(line(&writes(Some(WritingTo::Others))), "Chatting…");
         assert_eq!(line(&writes(Some(WritingTo::Agent))), "Grinding…");
-        let recording = PartyStatus { activity: Some(Activity::Recording), ..PartyStatus::default() };
+        let recording = PartyStatus { activity: Some(Activity::Recording), ..PartyStatus::of(u(1)) };
         assert_eq!(line(&recording), "Recording…");
-        let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::default() };
+        let thinking = PartyStatus { presence: Presence::Online, thinking: true, ..PartyStatus::of(u(1)) };
         assert_eq!(line(&thinking), "Thinking…");
         let tools = PartyStatus { tool: Some(ToolUse::Executing), ..thinking.clone() };
         assert_eq!(line(&tools), "Executing…");
@@ -905,11 +911,11 @@ mod tests {
             assert_eq!(doing_words(Some(&status)).as_deref(), Some(line(&status).as_str()));
         }
         // Else their handle, then their presence as their entry says it, for a person or an agent.
-        let online = PartyStatus { presence: Presence::Online, subagents: 2, ..PartyStatus::default() };
+        let online = PartyStatus { presence: Presence::Online, subagents: 2, ..PartyStatus::of(u(1)) };
         assert_eq!(line(&online), "@ada · Online");
-        let idle = PartyStatus { presence: Presence::Idle, last_active: Some(before(now, 5.0)), ..PartyStatus::default() };
+        let idle = PartyStatus { presence: Presence::Idle, last_active: Some(before(now, 5.0)), ..PartyStatus::of(u(1)) };
         assert_eq!(line(&idle), "@ada · Idle for 5 min");
-        let gone = PartyStatus { last_online: Some(before(now, 125.0)), ..PartyStatus::default() };
+        let gone = PartyStatus { last_online: Some(before(now, 125.0)), ..PartyStatus::of(u(1)) };
         assert_eq!(line(&gone), "@ada · Last online 2 h ago");
         assert_eq!(line_in_header(None, "ada", now, 0), "@ada · Offline");
         assert_eq!(doing_words(Some(&online)), None);
@@ -919,10 +925,10 @@ mod tests {
     #[test]
     fn what_others_do_shows_above_the_bubble_but_in_a_direct_conversation() {
         assert!(shown_above_bubble(ChannelKind::Channel, None));
-        assert!(shown_above_bubble(ChannelKind::Channel, Some(7)));
+        assert!(shown_above_bubble(ChannelKind::Channel, Some(polybius_protocol::testing::m(7))));
         // A direct conversation's header says it; its thread's pane, which may cover the header, still does.
         assert!(!shown_above_bubble(ChannelKind::Direct, None));
-        assert!(shown_above_bubble(ChannelKind::Direct, Some(7)));
+        assert!(shown_above_bubble(ChannelKind::Direct, Some(polybius_protocol::testing::m(7))));
     }
 
     fn on(devices: &[(Device, &str)]) -> Vec<OnDevice> {
@@ -957,10 +963,10 @@ mod tests {
 
     #[test]
     fn an_agent_thinks_or_uses_tools() {
-        let thinking = PartyStatus { thinking: true, ..PartyStatus::default() };
+        let thinking = PartyStatus { thinking: true, ..PartyStatus::of(u(1)) };
         assert_eq!(agent_state(Some(&thinking)), Some("Thinking…"));
         // A tool use of its own under way: its kind, in a word.
-        let using = |tool| PartyStatus { thinking: true, tool: Some(tool), ..PartyStatus::default() };
+        let using = |tool| PartyStatus { thinking: true, tool: Some(tool), ..PartyStatus::of(u(1)) };
         let words = [
             (ToolUse::Reading, "Reading…"),
             (ToolUse::Editing, "Editing…"),
@@ -986,9 +992,9 @@ mod tests {
             PartyStatus { activity: Some(Activity::Typing), writing_to: Some(WritingTo::Others), ..using(ToolUse::Reading) };
         assert_eq!(doing_words(Some(&drafting)).as_deref(), Some("Chatting…"));
         // Its subagents alone at work leave it at rest: their count shows apart.
-        let tasks = PartyStatus { subagents: 2, ..PartyStatus::default() };
+        let tasks = PartyStatus { subagents: 2, ..PartyStatus::of(u(1)) };
         assert_eq!(agent_state(Some(&tasks)), None);
-        assert_eq!(agent_state(Some(&PartyStatus::default())), None);
+        assert_eq!(agent_state(Some(&PartyStatus::of(u(1)))), None);
         assert_eq!(agent_state(None), None);
         assert_eq!(subagents_words(0), "No subagent at work");
         assert_eq!(subagents_words(1), "1 subagent at work");

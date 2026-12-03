@@ -94,6 +94,8 @@ mod tests {
     use polybius_protocol::{EditMessage, NewMessage};
 
     use super::*;
+
+    use crate::ids::c;
     use crate::{agent_tools::tests::caller, auth::CurrentUser};
 
     #[tokio::test]
@@ -103,14 +105,14 @@ mod tests {
         let say =
             NewMessage { body: "Can you check the build?".into(), thread_root: None, attachments: Vec::new(), anchor: None };
         // In #team (Bo, Cy, the agent).
-        let (posted, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(3), bo, say, None).await.unwrap();
         let ask = async |who: usize, arguments: Value| edits(&state, &caller(&users, who), &arguments).await;
         let never = ask(1, json!({ "message": posted.id })).await.unwrap();
         assert_eq!((never["edits"].as_array().map(Vec::len), never["note"].as_str()), (Some(0), Some("It was never edited.")));
         for body in ["Can you fix the build?", "Can you fix the build on dev?"] {
             let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ =
-                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
+                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(posted.id)), form).await.unwrap();
         }
         let got = ask(1, json!({ "message": posted.id })).await.unwrap();
         let changed: Vec<&str> = got["edits"].as_array().unwrap().iter().map(|e| e["changed"].as_str().unwrap()).collect();
@@ -123,7 +125,7 @@ mod tests {
         assert!(got["how"].as_str().unwrap().contains("[-") && got.get("text").is_none() && got.get("earlier").is_none());
         // Polybius's edit is said as its own, its mentions with their handles.
         let say = NewMessage { body: "@cy, see [[#alpha/a]]".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (linking, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        let (linking, _) = crate::chat::post_anchored(&state, c(3), bo, say, None).await.unwrap();
         {
             let conn = state.db.conn().await;
             let at = crate::db::now();
@@ -140,7 +142,7 @@ mod tests {
         // Wherever the agent is, whoever asks (it checks what it may tell them).
         assert!(ask(0, json!({ "message": posted.id })).await.is_ok());
         let say = NewMessage { body: "In #general.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (general, _) = crate::chat::post_anchored(&state, 1, bo, say, None).await.unwrap();
+        let (general, _) = crate::chat::post_anchored(&state, c(1), bo, say, None).await.unwrap();
         assert!(ask(2, json!({ "message": general.id })).await.is_ok());
         // Bo and Cy's own conversation is never the agent's.
         assert!(ask(1, json!({ "message": 3 })).await.unwrap_err().contains("not yours"));
@@ -155,7 +157,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("edits-read").await;
         let bo = &users[1];
         let say = NewMessage { body: "Meet at noon.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 3, bo, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(3), bo, say, None).await.unwrap();
         let read = async |arguments: Value| super::super::read(&state, &caller(&users, 1), &arguments).await.unwrap();
         let first = read(json!({ "from": "#team", "new": true })).await;
         assert!(first["messages"].as_array().unwrap().iter().any(|m| m["text"] == "Meet at noon."));
@@ -163,12 +165,12 @@ mod tests {
         for body in ["Meet at one.", "Meet at one, in the hall."] {
             let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ =
-                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
+                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(posted.id)), form).await.unwrap();
         }
         // What it read and was edited since: how many times, and where to see what changed, not the text again.
         let got = read(json!({ "from": "#team", "new": true })).await;
         let shown = &got["messages"][0];
-        assert_eq!((shown["id"].as_i64(), shown["edits_since_you_read"].as_i64()), (Some(posted.id), Some(2)));
+        assert_eq!((shown["id"].as_str(), shown["edits_since_you_read"].as_i64()), (Some(posted.id.as_str()), Some(2)));
         assert_eq!((shown["edited_since_you_read"].as_bool(), shown["author"].as_str()), (Some(true), Some("Bo")));
         assert!(shown.get("text").is_none(), "{shown}");
         assert!(shown["note"].as_str().unwrap().starts_with("Edited 2 times since you read it: `edits` shows what changed"));
@@ -176,12 +178,12 @@ mod tests {
         let again = read(json!({ "from": "#team", "new": true })).await;
         assert!(again["messages"].as_array().unwrap().is_empty());
         let latest = read(json!({ "from": "#team" })).await;
-        let latest = latest["messages"].as_array().unwrap().iter().find(|m| m["id"] == posted.id).unwrap().clone();
+        let latest = latest["messages"].as_array().unwrap().iter().find(|m| m["id"] == posted.id.as_str()).unwrap().clone();
         assert_eq!((latest["text"].as_str(), latest["edits"].as_i64()), (Some("Meet at one, in the hall."), Some(2)));
         // Edited again: `whole` gives the text as it is now, with the mark that it was edited since.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let form = Json(EditMessage { body: "Meet at two.".into(), attachments: Vec::new(), remove: Vec::new() });
-        let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
+        let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(posted.id)), form).await.unwrap();
         let got = read(json!({ "from": "#team", "new": true, "whole": true })).await;
         let shown = &got["messages"][0];
         assert_eq!((shown["text"].as_str(), shown["edited_since_you_read"].as_bool()), (Some("Meet at two."), Some(true)));

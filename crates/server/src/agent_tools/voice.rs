@@ -1424,7 +1424,7 @@ mod tests {
         assert!(again(json!({ "message": 1, "from": 60, "to": "0:30" })).await.unwrap_err().contains("after `from`"));
         assert!(again(json!({ "message": 1, "file": "talk.mp4" })).await.unwrap_err().contains("holds no file"));
         assert!(again(json!({ "path": "../../etc/passwd" })).await.is_err());
-        assert!(again(json!({ "message": 99 })).await.unwrap_err().contains("no message 99"));
+        assert!(again(json!({ "message": 99 })).await.unwrap_err().contains(&format!("no message {}", crate::ids::m(99))));
         // Never where the agent may not look (a conversation between two others).
         assert!(again(json!({ "message": 3 })).await.is_err());
         assert!(again(json!({ "message": 1 })).await.unwrap_err().contains("holds no voice message"));
@@ -1433,9 +1433,9 @@ mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-                 VALUES (1, 2, 'voice.webm', 'audio/webm', 10, 'voice', 8000, 'for voice transcription.', 0)",
-                (),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+                 VALUES (?1, ?2, ?3, 'voice.webm', 'audio/webm', 10, 'voice', 8000, 'for voice transcription.', 0)",
+                (crate::ids::new(), crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
@@ -2667,14 +2667,15 @@ mod tests {
         let (state, data, users) = workspace("transcribe-empty").await;
         let id = {
             let conn = state.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (1, 2, 'empty.wav', 'audio/wav', 44, 'file', 0)",
-                (),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES (?1, ?2, ?3, 'empty.wav', 'audio/wav', 44, 'file', 0)",
+                (id, crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
         std::fs::write(crate::files::file_path(&state.layout.files(), id), wav(0.0)).unwrap();
         let _stand_in = crate::transcribe::StandIn::run(&state, r#"{"words":[],"speech":0.0}"#, 0, "*nothing*").await;
@@ -2830,14 +2831,15 @@ mod tests {
         // A file of two seconds of sound, as a message's (Bo's to see), which the model hears slowly.
         let id = {
             let conn = state.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (1, 2, 'talk.wav', 'audio/wav', 10, 'file', 0)",
-                (),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES (?1, ?2, ?3, 'talk.wav', 'audio/wav', 10, 'file', 0)",
+                (id, crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
         std::fs::write(crate::files::file_path(&state.layout.files(), id), wav(2.0)).unwrap();
         let _stand_in = crate::transcribe::StandIn::run(&state, r#"{"words":[],"speech":0.0}"#, 30, "*").await;
@@ -2863,14 +2865,15 @@ mod tests {
         let (state, data, users) = workspace("transcribe-half-closed").await;
         let id = {
             let conn = state.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (1, 2, 'talk.wav', 'audio/wav', 10, 'file', 0)",
-                (),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES (?1, ?2, ?3, 'talk.wav', 'audio/wav', 10, 'file', 0)",
+                (id, crate::ids::m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
         std::fs::write(crate::files::file_path(&state.layout.files(), id), wav(2.0)).unwrap();
         let heard = r#"{"words":[{"from":0.2,"to":0.8,"text":"Heard."}],"speech":0.6}"#;

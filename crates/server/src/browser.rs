@@ -56,16 +56,18 @@ const ANSWER_WAIT: Duration = Duration::from_secs(40);
 const PAGE_SCRIPT: &str = include_str!("browser/page.js");
 
 /// A tab, as kept: whose it is, its name if its agent gave it one, where it was last, and the agents it is shared with.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Tab {
     pub id: u32,
+    /// (Its parties as tabs kept before people had identifiers name them, too.)
+    #[serde(deserialize_with = "polybius_protocol::id::user_as_kept")]
     pub owner: Id,
     #[serde(default)]
     pub name: Option<String>,
     pub url: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "polybius_protocol::id::users_as_kept")]
     pub shared: Vec<Id>,
     /// When it was opened and last used (Unix milliseconds).
     #[serde(default)]
@@ -73,7 +75,7 @@ pub struct Tab {
     #[serde(default)]
     pub used: i64,
     /// The person the agent opened it for (whose request it was working on): they may watch it, as the heads may.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "polybius_protocol::id::user_if_kept")]
     pub opened_for: Option<Id>,
     /// The browser's target and session for it while it is open there, in which run of the browser.
     #[serde(skip)]
@@ -88,6 +90,23 @@ struct Live {
 }
 
 impl Tab {
+    /// A tab of `owner`'s at `url`, never used, for the tests.
+    #[cfg(test)]
+    pub fn bare(id: u32, owner: Id, url: &str) -> Tab {
+        Tab {
+            id,
+            owner,
+            name: None,
+            url: url.into(),
+            title: String::new(),
+            shared: vec![],
+            opened: 0,
+            used: 0,
+            opened_for: None,
+            live: None,
+        }
+    }
+
     /// Whether `agent` may use it: its own, or shared with it.
     pub fn reaches(&self, agent: Id) -> bool {
         self.owner == agent || self.shared.contains(&agent)
@@ -1226,6 +1245,7 @@ fn reset_for_tests(browser: &mut Browser) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     #[test]
     fn a_picture_never_leaves_part_of_the_page_out_silently() {
@@ -1253,15 +1273,15 @@ mod tests {
 
     #[test]
     fn a_tab_reads_by_its_name_else_its_title_else_its_address() {
-        let mut tab = Tab { id: 1, owner: 7, url: "https://example.com".into(), ..Tab::default() };
+        let mut tab = Tab::bare(1, u(7), "https://example.com");
         assert_eq!(tab.shown_name(), "https://example.com");
         tab.title = "Example".into();
         assert_eq!(tab.shown_name(), "Example");
         tab.name = Some("Docs".into());
         assert_eq!(tab.shown_name(), "Docs");
-        assert!(tab.reaches(7) && !tab.reaches(8));
-        tab.shared.push(8);
-        assert!(tab.reaches(8));
+        assert!(tab.reaches(u(7)) && !tab.reaches(u(8)));
+        tab.shared.push(u(8));
+        assert!(tab.reaches(u(8)));
     }
 
     #[test]
@@ -1278,9 +1298,9 @@ mod tests {
         let url = std::env::var("POLYBIUS_BROWSER_PAGE").unwrap_or_else(|_| "https://example.com".into());
         let data = std::env::temp_dir().join(format!("polybius-browser-web-{}", std::process::id()));
         let layout = Layout::within(data.clone());
-        let page = open(&layout, 1, None, &url, None, None).await.unwrap();
+        let page = open(&layout, u(1), None, &url, None, None).await.unwrap();
         println!("{}", serde_json::to_string_pretty(&page).unwrap());
-        let shot = screenshot(&layout, 1, page["tab"].as_u64().unwrap() as u32, false).await.unwrap();
+        let shot = screenshot(&layout, u(1), page["tab"].as_u64().unwrap() as u32, false).await.unwrap();
         std::fs::write(
             std::env::temp_dir().join("polybius-browser-shot.jpg"),
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, shot.data).unwrap(),
@@ -1303,37 +1323,37 @@ mod tests {
             <label>Name <input name=n></label><button type=button onclick=\"document.title='clicked '+document.querySelector('input').value\">Go</button></form>\
             <img alt='a dot' width=40 height=40 src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='>";
         // (A `data:` address is no web page: opened through the browser directly for the test.)
-        let opened = open(&layout, 1, Some(9), "about:blank", None, Some("Test".into())).await.unwrap();
+        let opened = open(&layout, u(1), Some(u(9)), "about:blank", None, Some("Test".into())).await.unwrap();
         let id = opened["tab"].as_u64().unwrap() as u32;
-        let (engine, session, _) = live_tab(&layout, 1, id).await.unwrap();
+        let (engine, session, _) = live_tab(&layout, u(1), id).await.unwrap();
         let mut events = engine.events.subscribe();
         engine.send(Some(&session), "Page.navigate", json!({ "url": page })).await.unwrap();
         wait_for(&mut events, &session, "Page.loadEventFired", LOAD_WAIT).await;
-        let read = read(&layout, 1, id, 0).await.unwrap();
+        let read = read(&layout, u(1), id, 0).await.unwrap();
         let text = read["text"].as_str().unwrap().to_owned();
         assert!(text.contains("# Hello"), "{text}");
         assert!(text.contains("[1 field (text) \"Name\": ]"), "{text}");
         assert!(text.contains("[2 button: Go]"), "{text}");
         assert!(text.contains("[image 3: a dot]"), "{text}");
-        let typed = type_in(&layout, 1, id, 1, "Ada", false, false).await.unwrap();
+        let typed = type_in(&layout, u(1), id, 1, "Ada", false, false).await.unwrap();
         assert!(typed["text"].as_str().unwrap().contains("Name\": Ada]"), "{typed}");
-        let clicked = click(&layout, 1, id, 2).await.unwrap();
+        let clicked = click(&layout, u(1), id, 2).await.unwrap();
         assert_eq!(clicked["title"], "clicked Ada");
-        let shot = screenshot(&layout, 1, id, false).await.unwrap();
+        let shot = screenshot(&layout, u(1), id, false).await.unwrap();
         assert!(shot.data.len() > 1000 && (shot.width, shot.height) == (WIDTH, HEIGHT));
-        assert!(image(&layout, 1, id, 3).await.is_ok());
-        assert!(click(&layout, 1, id, 99).await.unwrap_err().contains("no element 99"));
+        assert!(image(&layout, u(1), id, 3).await.is_ok());
+        assert!(click(&layout, u(1), id, 99).await.unwrap_err().contains("no element 99"));
         // Watched: the tab, its latest actions and a picture first, then each action (and picture) as it comes.
         let mut watching = watch(&layout, id).await.unwrap();
         match &watching.opening[0] {
             BrowserWatch::Opening { tab, actions } => {
-                assert_eq!((tab.opened_for, tab.name.as_str()), (Some(9), "Test"));
+                assert_eq!((tab.opened_for, tab.name.as_str()), (Some(u(9)), "Test"));
                 assert!(actions.iter().any(|a| a.kind == BrowserActionKind::Typed && a.text == "Ada" && a.x.is_some()));
             }
             other => panic!("{other:?}"),
         }
         assert!(watching.opening.iter().any(|w| matches!(w, BrowserWatch::Frame { .. })));
-        press(&layout, 1, id, "Tab").await.unwrap();
+        press(&layout, u(1), id, "Tab").await.unwrap();
         let mut heard = String::new();
         while let Ok(Ok(said)) = tokio::time::timeout(Duration::from_secs(3), watching.said.recv()).await {
             heard.push_str(&said);
@@ -1345,20 +1365,20 @@ mod tests {
         assert!(heard.contains("\"type\":\"frame\""), "no picture drawn");
         drop(watching);
         // Its own, named; shared with another agent, who sees it, and closes it for itself only.
-        assert_eq!(tabs(&layout, 1).await[0].shown_name(), "Test");
-        assert!(tabs(&layout, 2).await.is_empty());
-        share(&layout, 1, id, 2, false).await.unwrap();
-        assert_eq!(tabs(&layout, 2).await.len(), 1);
-        assert!(share(&layout, 2, id, 3, false).await.is_err());
-        assert!(matches!(close(&layout, 2, id).await, Ok(Reach::Shared)));
-        assert!(tabs(&layout, 2).await.is_empty() && tabs(&layout, 1).await.len() == 1);
-        rename(&layout, 1, id, None).await.unwrap();
-        assert_eq!(tabs(&layout, 1).await[0].shown_name(), "clicked Ada");
+        assert_eq!(tabs(&layout, u(1)).await[0].shown_name(), "Test");
+        assert!(tabs(&layout, u(2)).await.is_empty());
+        share(&layout, u(1), id, u(2), false).await.unwrap();
+        assert_eq!(tabs(&layout, u(2)).await.len(), 1);
+        assert!(share(&layout, u(2), id, u(3), false).await.is_err());
+        assert!(matches!(close(&layout, u(2), id).await, Ok(Reach::Shared)));
+        assert!(tabs(&layout, u(2)).await.is_empty() && tabs(&layout, u(1)).await.len() == 1);
+        rename(&layout, u(1), id, None).await.unwrap();
+        assert_eq!(tabs(&layout, u(1)).await[0].shown_name(), "clicked Ada");
         // Kept on the disk, with no trace of the browser's run.
         let kept: Value = serde_json::from_slice(&std::fs::read(layout.browser_tabs()).unwrap()).unwrap();
         assert_eq!(kept["tabs"][0]["title"], "clicked Ada");
-        assert!(matches!(close(&layout, 1, id).await, Ok(Reach::Own)));
-        assert!(tabs(&layout, 1).await.is_empty());
+        assert!(matches!(close(&layout, u(1), id).await, Ok(Reach::Own)));
+        assert!(tabs(&layout, u(1)).await.is_empty());
         reset_for_tests(&mut *BROWSER.lock().await);
         let _ = std::fs::remove_dir_all(&data);
     }

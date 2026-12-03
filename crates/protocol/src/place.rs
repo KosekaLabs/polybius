@@ -17,6 +17,12 @@ pub fn shows(place: Place, id: Id, written: Place) -> bool {
     place.0 == written.0 && (place.1 == written.1 || (written.1.is_none() && place.1 == Some(id)))
 }
 
+/// Two places in a fixed order, to list places the same way every time: by conversation, then the conversation outside
+/// threads before its threads, then by thread (each by its identifier's text: an order that means nothing more).
+pub fn listing_order(a: &Place, b: &Place) -> std::cmp::Ordering {
+    (a.0.as_str(), a.1.as_ref().map(Id::as_str)).cmp(&(b.0.as_str(), b.1.as_ref().map(Id::as_str)))
+}
+
 impl Message {
     /// The place it was written in.
     pub fn place(&self) -> Place {
@@ -69,16 +75,18 @@ mod tests {
 
     #[test]
     fn a_thread_shows_its_first_message_and_its_replies() {
+        use crate::testing::{c, m};
+        let (c1, c2) = (c(1), c(2));
         // Outside threads: the conversation's messages that are no reply.
-        assert!(shows((1, None), 3, (1, None)));
-        assert!(!shows((1, None), 2, (1, Some(1))));
-        assert!(!shows((1, None), 3, (2, None)));
+        assert!(shows((c1, None), m(3), (c1, None)));
+        assert!(!shows((c1, None), m(2), (c1, Some(m(1)))));
+        assert!(!shows((c1, None), m(3), (c2, None)));
         // A thread: its first message and its replies, nothing else.
-        assert!(shows((1, Some(1)), 1, (1, None)));
-        assert!(shows((1, Some(1)), 2, (1, Some(1))));
-        assert!(!shows((1, Some(1)), 3, (1, None)));
-        assert!(!shows((1, Some(1)), 5, (1, Some(3))));
-        assert!(!shows((2, Some(1)), 1, (1, None)));
+        assert!(shows((c1, Some(m(1))), m(1), (c1, None)));
+        assert!(shows((c1, Some(m(1))), m(2), (c1, Some(m(1)))));
+        assert!(!shows((c1, Some(m(1))), m(3), (c1, None)));
+        assert!(!shows((c1, Some(m(1))), m(5), (c1, Some(m(3)))));
+        assert!(!shows((c2, Some(m(1))), m(1), (c1, None)));
     }
 
     #[test]

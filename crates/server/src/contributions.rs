@@ -289,11 +289,12 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::ids::u;
     use crate::repos::Identity;
 
     fn someone(username: &str, name: &str, agent: bool, github: Option<(&str, i64)>) -> User {
         User {
-            id: 1,
+            id: u(1),
             username: username.into(),
             display_name: name.into(),
             role: if agent { polybius_protocol::Role::Agent } else { polybius_protocol::Role::Member },
@@ -341,8 +342,8 @@ mod tests {
     #[test]
     fn a_person_counts_what_they_wrote_or_asked_for() {
         let ada = someone("ada", "Ada Lovelace", false, Some(("AdaL", 42)));
-        let claude = User { id: 2, ..someone("claude", "Claude", true, None) };
-        let bo = User { id: 3, ..someone("bo", "Bo", false, None) };
+        let claude = User { id: u(2), ..someone("claude", "Claude", true, None) };
+        let bo = User { id: u(3), ..someone("bo", "Bo", false, None) };
         let authors = Authors::of(&[ada.clone(), claude, bo], &[], "https://host.example:3500");
         let ada = Whom::of(&ada, authors);
         // Written by them, before and after they linked GitHub, in either of GitHub's forms.
@@ -360,7 +361,7 @@ mod tests {
 
     #[test]
     fn an_agent_counts_what_it_committed() {
-        let ada = User { id: 2, ..someone("ada", "Ada", false, None) };
+        let ada = User { id: u(2), ..someone("ada", "Ada", false, None) };
         let claude = someone("claude", "Claude", true, None);
         let claude = Whom::of(&claude, Authors::of(&[claude.clone(), ada], &[], "https://host.example"));
         // For someone, and on its own.
@@ -383,25 +384,25 @@ mod tests {
         // The agent Aria (1) was @aria until 1000 s, then @ari; a new agent (2) is @aria from 2000 s. Bo (3) was @bo
         // until 1000 s, then @bob; Cy (4) is @bo from 1500 s.
         let history = [
-            held(1, "aria", 0, Some(1_000_000)),
-            held(1, "ari", 1_000_000, None),
-            held(2, "aria", 2_000_000, None),
-            held(3, "bo", 0, Some(1_000_000)),
-            held(3, "bob", 1_000_000, None),
-            held(4, "bo", 1_500_000, None),
+            held(u(1), "aria", 0, Some(1_000_000)),
+            held(u(1), "ari", 1_000_000, None),
+            held(u(2), "aria", 2_000_000, None),
+            held(u(3), "bo", 0, Some(1_000_000)),
+            held(u(3), "bob", 1_000_000, None),
+            held(u(4), "bo", 1_500_000, None),
         ];
-        let ari = User { id: 1, ..someone("ari", "Aria", true, None) };
-        let aria = User { id: 2, ..someone("aria", "Aria", true, None) };
-        let bob = User { id: 3, ..someone("bob", "Bo", false, None) };
-        let cy = User { id: 4, ..someone("bo", "Cy", false, Some(("cy-gh", 9))) };
+        let ari = User { id: u(1), ..someone("ari", "Aria", true, None) };
+        let aria = User { id: u(2), ..someone("aria", "Aria", true, None) };
+        let bob = User { id: u(3), ..someone("bob", "Bo", false, None) };
+        let cy = User { id: u(4), ..someone("bo", "Cy", false, Some(("cy-gh", 9))) };
         let authors = Authors::of(&[ari.clone(), aria.clone(), bob.clone(), cy.clone()], &history, "https://host.example");
-        assert_eq!(authors.party("Aria@Host.example", 500_000), Some(1));
+        assert_eq!(authors.party("Aria@Host.example", 500_000), Some(u(1)));
         // (Given up, and no one took it before 1500 s: still Aria's, as a session begun before writes it.)
-        assert_eq!(authors.party("aria@host.example", 1_500_000), Some(1));
-        assert_eq!(authors.party("aria@host.example", 2_500_000), Some(2));
-        assert_eq!(authors.party("9+cy-gh@users.noreply.github.com", 0), Some(4));
-        assert_eq!(authors.holder("@bo", 500_000), Some(3));
-        assert_eq!(authors.holder("bo", 1_600_000), Some(4));
+        assert_eq!(authors.party("aria@host.example", 1_500_000), Some(u(1)));
+        assert_eq!(authors.party("aria@host.example", 2_500_000), Some(u(2)));
+        assert_eq!(authors.party("9+cy-gh@users.noreply.github.com", 0), Some(u(4)));
+        assert_eq!(authors.holder("@bo", 500_000), Some(u(3)));
+        assert_eq!(authors.holder("bo", 1_600_000), Some(u(4)));
 
         // In a list of commits: by their author's time for the author, their committer's for the committer.
         let (a, b) = ("a".repeat(40), "b".repeat(40));
@@ -410,8 +411,8 @@ mod tests {
              {b}\x1fCy\x1f1600\x1fAria\x1fbo@host.example\x1faria@host.example\x1f2100\x1fNew\x1e"
         ));
         let named = authors.name(listed);
-        assert_eq!((named[0].author_id, named[0].committer_id), (Some(3), Some(1)));
-        assert_eq!((named[1].author_id, named[1].committer_id), (Some(4), Some(2)));
+        assert_eq!((named[0].author_id, named[0].committer_id), (Some(u(3)), Some(u(1))));
+        assert_eq!((named[1].author_id, named[1].committer_id), (Some(u(4)), Some(u(2))));
 
         // On the calendars.
         let whom = |user: &User| Whom::of(user, authors.clone());
@@ -435,33 +436,33 @@ mod tests {
         // This workspace's agent Aria (1) was made @aria at 1000 s, and is @ari since 3000 s; another workspace's (9)
         // was made @aria at 500 s, under the same handle (each workspace's first agent is made under one), and holds it
         // still.
-        let agent = |user: Id, workspace: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
-            user,
+        let agent = |user: i64, workspace: i64, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
+            user: u(user),
             handle: handle.into(),
             since,
             until,
             at_creation: handle == "aria",
-            workspace: Some(workspace),
+            workspace: Some(crate::ids::w(workspace)),
         };
         let history = vec![
             agent(1, 1, "aria", 1_000_000, Some(3_000_000)),
             agent(1, 1, "ari", 3_000_000, None),
             agent(9, 2, "aria", 500_000, None),
         ];
-        let aria = User { id: 1, ..someone("ari", "Aria", true, None) };
-        let other = User { id: 9, ..someone("aria", "Aria", true, None) };
+        let aria = User { id: u(1), ..someone("ari", "Aria", true, None) };
+        let other = User { id: u(9), ..someone("aria", "Aria", true, None) };
         let here = Authors::of(std::slice::from_ref(&aria), &history, "https://host.example");
         let there = Authors::of(std::slice::from_ref(&other), &history, "https://host.example");
         let party = |authors: &Authors, at: Timestamp| authors.party("aria@host.example", at);
         // Before Aria was made, though the other workspace's agent held @aria then: Aria's, as the handle its account
         // was made with (the other's row could be held at once).
-        assert_eq!((party(&here, 700_000), party(&there, 700_000)), (Some(1), Some(9)));
+        assert_eq!((party(&here, 700_000), party(&there, 700_000)), (Some(u(1)), Some(u(9))));
         // While both held it, each workspace's its own agent's.
-        assert_eq!((party(&here, 2_000_000), party(&there, 2_000_000)), (Some(1), Some(9)));
+        assert_eq!((party(&here, 2_000_000), party(&there, 2_000_000)), (Some(u(1)), Some(u(9))));
         // Once Aria gave it up, what a session begun before still makes under it is Aria's, in an address as in an
         // `Asked-by:` line: the other workspace's agent holding it takes nothing from it.
-        assert_eq!((party(&here, 4_000_000), party(&there, 4_000_000)), (Some(1), Some(9)));
-        assert_eq!(here.holder("@aria", 4_000_000), Some(1));
+        assert_eq!((party(&here, 4_000_000), party(&there, 4_000_000)), (Some(u(1)), Some(u(9))));
+        assert_eq!(here.holder("@aria", 4_000_000), Some(u(1)));
         let (made_before, given_up) = (
             commit_at(700_000, "aria@host.example", "aria@host.example", &[]),
             commit_at(4_000_000, "aria@host.example", "aria@host.example", &[]),
@@ -476,7 +477,7 @@ mod tests {
         let here = Authors::of(std::slice::from_ref(&aria), &retaken, "https://host.example");
         assert_eq!(
             (party(&here, 4_000_000), party(&here, 6_000_000), here.holder("aria", 4_000_000)),
-            (Some(1), None, Some(1))
+            (Some(u(1)), None, Some(u(1)))
         );
         let taken = commit_at(6_000_000, "aria@host.example", "aria@host.example", &[]);
         assert!(whom(&here).counts(&made_before) && whom(&here).counts(&given_up) && !whom(&here).counts(&taken));
@@ -531,7 +532,7 @@ mod tests {
         git(&work, &["commit", "--quiet", "--allow-empty", "-m", "Bo's"], bo_at, bo_at);
         git(&work, &["merge", "--quiet", "--no-ff", "-m", "Merge", "side"], ada_at, ada_at);
         // Hosted twice (a second project holds the same history): each commit still counts once.
-        for channel in [601, 602] {
+        for channel in [crate::ids::c(601), crate::ids::c(602)] {
             let bare = state.git.path_of(channel);
             let out =
                 std::process::Command::new("git").args(["clone", "--quiet", "--bare"]).arg(&work).arg(&bare).output().unwrap();
@@ -540,16 +541,16 @@ mod tests {
 
         let ada_whom = Whom::load(&state, ada).await;
         let claude_whom = Whom::load(&state, claude).await;
-        assert_eq!(commits(&state, &ada_whom, &[601, 602], 0).await.len(), 2);
-        assert_eq!(commits(&state, &claude_whom, &[601, 602], 0).await.len(), 1);
-        assert_eq!(commits(&state, &Whom::load(&state, &users[1]).await, &[601], 0).await.len(), 1);
+        assert_eq!(commits(&state, &ada_whom, &[crate::ids::c(601), crate::ids::c(602)], 0).await.len(), 2);
+        assert_eq!(commits(&state, &claude_whom, &[crate::ids::c(601), crate::ids::c(602)], 0).await.len(), 1);
+        assert_eq!(commits(&state, &Whom::load(&state, &users[1]).await, &[crate::ids::c(601)], 0).await.len(), 1);
         // A channel with no repository has none; nothing before `from` counts.
-        assert!(commits(&state, &ada_whom, &[603], 0).await.is_empty());
-        assert!(commits(&state, &ada_whom, &[601], crate::db::now() + 86_400_000).await.is_empty());
+        assert!(commits(&state, &ada_whom, &[crate::ids::c(603)], 0).await.is_empty());
+        assert!(commits(&state, &ada_whom, &[crate::ids::c(601)], crate::db::now() + 86_400_000).await.is_empty());
 
         // The head moves: the repository is read again.
         git(&work, &["commit", "--quiet", "--allow-empty", "-m", "Ada's again"], ada_at, ada_at);
-        let bare = state.git.path_of(601);
+        let bare = state.git.path_of(crate::ids::c(601));
         let out = std::process::Command::new("git")
             .current_dir(&bare)
             .args(["fetch", "--quiet"])
@@ -558,8 +559,8 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(commits(&state, &ada_whom, &[601], 0).await.len(), 3);
-        assert_eq!(commits(&state, &ada_whom, &[601, 602], 0).await.len(), 3);
+        assert_eq!(commits(&state, &ada_whom, &[crate::ids::c(601)], 0).await.len(), 3);
+        assert_eq!(commits(&state, &ada_whom, &[crate::ids::c(601), crate::ids::c(602)], 0).await.len(), 3);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -615,7 +616,7 @@ mod tests {
         // In a day: the same again by the new @claude and the new @bo, under the same addresses and handle.
         git_at(&work, &["commit", "--quiet", "--allow-empty", "-m", "New"], b, c, Some(now + 86_400));
         git_at(&work, &["commit", "--quiet", "--allow-empty", "-m", "New, asked\n\nAsked-by: @bo"], c, c, Some(now + 86_500));
-        let bare = state.git.path_of(611);
+        let bare = state.git.path_of(crate::ids::c(611));
         let out =
             std::process::Command::new("git").args(["clone", "--quiet", "--bare"]).arg(&work).arg(&bare).output().unwrap();
         assert!(out.status.success());
@@ -638,7 +639,7 @@ mod tests {
             let state = state.clone();
             async move {
                 let user = crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
-                commits(&state, &Whom::load(&state, &user).await, &[611], 0).await
+                commits(&state, &Whom::load(&state, &user).await, &[crate::ids::c(611)], 0).await
             }
         };
         let (old, new) = ([(now - 86_400) * 1000, (now - 86_300) * 1000], [(now + 86_400) * 1000, (now + 86_500) * 1000]);

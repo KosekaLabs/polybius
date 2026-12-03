@@ -31,11 +31,11 @@ use std::{
     sync::{Arc, atomic::AtomicU32},
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::{Id};
 
 use crate::{
     AppState,
-    db::Db,
+    db::{Db, RowIds},
     error::ApiResult,
     slugs::{Readdress, part_end},
     workspaces::Installation,
@@ -69,7 +69,7 @@ impl Default for Moves {
 /// A workspace's move in the journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Move {
-    id: i64,
+    id: Id,
     workspace: Id,
     from: String,
     to: String,
@@ -80,29 +80,23 @@ struct Move {
 /// Every move in the journal, oldest first.
 async fn journaled(accounts: &Db) -> turso::Result<Vec<Move>> {
     let conn = accounts.conn().await;
-    let sql = "SELECT id, workspace_id, from_slug, to_slug, created_at FROM workspace_moves ORDER BY id";
+    let sql = "SELECT id, workspace_id, from_slug, to_slug, created_at FROM workspace_moves ORDER BY created_at, id";
     let mut rows = conn.query(sql, ()).await?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
-        let (id, workspace, from, to, created_at) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let (id, workspace, from, to, created_at) = (row.id(0)?, row.id(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
         found.push(Move { id, workspace, from, to, created_at });
     }
     Ok(found)
 }
 
 /// Writes the workspace `workspace`'s move from the slug `from` to `to` in the journal, on `conn` (the accounts'), in
-/// the transaction its new slug is written in. Its number is never one a move had before, even one done and gone: a
-/// workspace may keep how far that one went a while (see `done`).
+/// the transaction its new slug is written in, at a moment of its own after the one before's: moves follow in the
+/// order they were written.
 pub(crate) async fn journal(conn: &turso::Connection, workspace: Id, from: &str, to: &str) -> turso::Result<()> {
-    let at = crate::db::now();
-    let mut rows = conn.query("SELECT COALESCE(MAX(id), 0) + 1 FROM workspace_moves", ()).await?;
-    let next: i64 = match rows.next().await? {
-        Some(row) => row.get(0)?,
-        None => 1,
-    };
-    drop(rows);
-    let sql = "INSERT INTO workspace_moves (id, workspace_id, from_slug, to_slug, created_at) VALUES (?1, ?2, ?3, ?4, ?5)";
-    conn.execute(sql, (next.max(at), workspace, from, to, at)).await?;
+    let sql = "INSERT INTO workspace_moves (id, workspace_id, from_slug, to_slug, created_at)
+               VALUES (?1, ?2, ?3, ?4, MAX(?5, COALESCE((SELECT MAX(created_at) FROM workspace_moves), 0) + 1))";
+    conn.execute(sql, (crate::ids::new(), workspace, from, to, crate::db::now())).await?;
     Ok(())
 }
 
@@ -277,7 +271,7 @@ async fn done(install: &Installation, served: &[AppState], m: &Move) -> ApiResul
         let mut rows = conn.query("SELECT move_id FROM workspace_links_done", ()).await?;
         let mut gone = Vec::new();
         while let Some(row) = rows.next().await? {
-            let id: i64 = row.get(0)?;
+            let id = row.id(0)?;
             if !left.iter().any(|m| m.id == id) {
                 gone.push(id);
             }
@@ -320,7 +314,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
         conn.execute("BEGIN", ()).await?;
         let step = async {
             let newest = async |table: &str| -> turso::Result<i64> {
-                let mut rows = conn.query(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"), ()).await?;
+                let mut rows = conn.query(&format!("SELECT COALESCE(MAX(created_at), 0) FROM {table}"), ()).await?;
                 Ok(match rows.next().await? {
                     Some(row) => row.get(0)?,
                     None => 0,
@@ -346,9 +340,10 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                 Some(p) => p,
                 None => {
                     let (upto, memories_upto) = (newest("messages").await?, newest("memories").await?);
-                    let sql = "INSERT INTO workspace_links_done (move_id, upto, memories_upto) VALUES (?1, ?2, ?3)";
-                    conn.execute(sql, (m.id, upto, memories_upto)).await?;
-                    Progress { upto, cursor: 0, memories_upto, memories_cursor: 0, messages: 0, memories: 0, stage: 0 }
+                    let cursor = crate::chat::BEFORE_EVERY;
+                    let sql = "INSERT INTO workspace_links_done (move_id, upto, memories_upto, cursor) VALUES (?1, ?2, ?3, ?4)";
+                    conn.execute(sql, (m.id, upto, memories_upto, cursor)).await?;
+                    Progress { upto, cursor, memories_upto, memories_cursor: 0, messages: 0, memories: 0, stage: 0 }
                 }
             };
             let at = crate::db::now();
@@ -357,7 +352,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                     let end = part_end(&conn, "messages", p.cursor, p.upto).await?;
                     if p.cursor < end {
                         let sql = format!(
-                            "SELECT id, body FROM messages WHERE id > ?1 AND id <= ?2 AND created_at <= ?3
+                            "SELECT id, body FROM messages WHERE created_at > ?1 AND created_at <= ?2 AND created_at <= ?3
                              AND (edited_at IS NULL OR edited_at < ?3) AND ({})",
                             having(&["body"], 4, needles.len())
                         );
@@ -366,7 +361,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
                         let mut found: Vec<(Id, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
-                            found.push((row.get(0)?, row.get(1)?));
+                            found.push((row.id(0)?, row.get(1)?));
                         }
                         drop(rows);
                         for (id, body) in found {
@@ -385,20 +380,20 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut values: Vec<turso::Value> = vec![m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut drafts: Vec<(Id, Id, Id, String)> = Vec::new();
+                        let mut drafts: Vec<(Id, Id, Option<Id>, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
-                            drafts.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+                            drafts.push((row.id(0)?, row.id(1)?, row.id_if_any(2)?, row.get(3)?));
                         }
                         drop(rows);
                         for (user, channel, thread, body) in drafts {
                             let Some(body) = readdress.apply(&body) else { continue };
                             conn.execute(
                                 "UPDATE drafts SET body = ?1 WHERE user_id = ?2 AND channel_id = ?3 AND thread_root = ?4",
-                                (body.as_str(), user, channel, thread),
+                                (body.as_str(), user, channel, crate::db::key_of(thread)),
                             )
                             .await?;
                             p.messages += 1;
-                            drafted.push((user, channel, (thread != 0).then_some(thread)));
+                            drafted.push((user, channel, thread));
                         }
                         p.stage = 1;
                     }
@@ -408,7 +403,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                     if p.memories_cursor < end {
                         let sql = format!(
                             "SELECT id, text, COALESCE(summary, '') FROM memories
-                             WHERE id > ?1 AND id <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
+                             WHERE created_at > ?1 AND created_at <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
                             having(&["text", "COALESCE(summary, '')"], 4, needles.len())
                         );
                         let mut values: Vec<turso::Value> = vec![p.memories_cursor.into(), end.into(), m.created_at.into()];
@@ -416,7 +411,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
                         let mut found: Vec<(Id, String, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
-                            found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                            found.push((row.id(0)?, row.get(1)?, row.get(2)?));
                         }
                         drop(rows);
                         for (id, text, summary) in found {
@@ -465,11 +460,12 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
 
     /// The moves whose next part fails, as a crash would leave it (taken back whole), once each time listed.
-    static CRASH: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+    static CRASH: std::sync::Mutex<Vec<Id>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) fn crash_after_part(id: i64) -> turso::Result<()> {
+    pub(super) fn crash_after_part(id: Id) -> turso::Result<()> {
         let mut listed = CRASH.lock().unwrap();
         match listed.iter().position(|m| *m == id) {
             Some(k) => {
@@ -481,15 +477,20 @@ pub(crate) mod tests {
     }
 
     /// The move under way of the workspace `workspace`, in the journal.
-    async fn under_way(install: &Installation, workspace: Id) -> Vec<i64> {
+    async fn under_way(install: &Installation, workspace: Id) -> Vec<Id> {
         journaled(&install.accounts).await.unwrap().into_iter().filter(|m| m.workspace == workspace).map(|m| m.id).collect()
     }
 
+    /// A message in #1, posted at `at` (or just after the newest, as no two share a moment).
+    /// Posts `body` as from `author` in #1, at `at` or just after the newest message if that is not later (never at 0,
+    /// before every message: see `chat::BEFORE_EVERY`).
     async fn post(state: &AppState, author: Id, body: &str, at: i64) -> Id {
         let conn = state.db.conn().await;
-        let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, ?3)";
-        conn.execute(sql, (author, body, at)).await.unwrap();
-        conn.last_insert_rowid()
+        let id = crate::ids::new();
+        let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+                   VALUES (?1, ?5, ?2, ?3, MAX(?4, COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1))";
+        conn.execute(sql, (id, author, body, at, c(1))).await.unwrap();
+        id
     }
 
     async fn body(state: &AppState, id: Id) -> String {
@@ -554,15 +555,15 @@ pub(crate) mod tests {
         {
             let conn = first.db.conn().await;
             conn.execute(
-                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
-                 VALUES (?1, 'fact', 'lab', 'The lab: ?file=a&w=second', 'agent', 'active', 5, 5)",
-                [two.ada.id],
+                "INSERT INTO memories (id, agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?2, ?1, 'fact', 'lab', 'The lab: ?file=a&w=second', 'agent', 'active', 5, 5)",
+                [two.ada.id, crate::ids::new()],
             )
             .await
             .unwrap();
             conn.execute(
-                "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                 VALUES (?1, 1, 0, '/?w=second', 0, 0)",
+                &format!("INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
+                 VALUES (?1, '{c1}', '', '/?w=second', 0, 0)", c1 = c(1)),
                 [two.ada.id],
             )
             .await
@@ -628,18 +629,18 @@ pub(crate) mod tests {
         let (first, second) = (&two.first, &two.second);
         // The third: its row, archived, and its database, with a message naming the second by its slug.
         let row = {
-            let conn = two.install.accounts.conn().await;
-            conn.execute(
-                "INSERT INTO workspaces (slug, name, folder, id_base, created_at, archived_at)
-                 VALUES ('third', 'Third', 'third', 0, 0, 0)",
-                (),
-            )
-            .await
-            .unwrap();
-            let id = conn.last_insert_rowid();
-            let id_base = (id - 1) * crate::accounts::ID_SPAN;
-            conn.execute("UPDATE workspaces SET id_base = ?1 WHERE id = ?2", (id_base, id)).await.unwrap();
-            drop(conn);
+            let id = crate::ids::new();
+            two.install
+                .accounts
+                .conn()
+                .await
+                .execute(
+                    "INSERT INTO workspaces (id, slug, name, folder, created_at, archived_at)
+                     VALUES (?1, 'third', 'Third', 'third', 0, 0)",
+                    [id],
+                )
+                .await
+                .unwrap();
             crate::accounts::workspaces(&two.install.accounts).await.unwrap().into_iter().find(|r| r.id == id).unwrap()
         };
         let layout = crate::workspaces::layout_for(&first.layout, &row).unwrap();
@@ -660,13 +661,14 @@ pub(crate) mod tests {
         let third = two.install.by_id(row.id).unwrap();
         let theirs = {
             let conn = third.db.conn().await;
-            let sql = "INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                       VALUES ('channel', 'general', 'General', ?1, 0)";
-            conn.execute(sql, [two.ada.id]).await.unwrap();
-            let channel = conn.last_insert_rowid();
-            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (?1, ?2, 'Read /?w=second', 0)";
-            conn.execute(sql, (channel, two.ada.id)).await.unwrap();
-            conn.last_insert_rowid()
+            let channel = crate::ids::new();
+            let sql = "INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                       VALUES (?2, 'channel', 'general', 'General', ?1, 0)";
+            conn.execute(sql, (two.ada.id, channel)).await.unwrap();
+            let id = crate::ids::new();
+            let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, ?1, ?2, 'Read /?w=second', 1)";
+            conn.execute(sql, (channel, two.ada.id, id)).await.unwrap();
+            id
         };
         spawn(&two.install);
         idle(&two.install).await;
@@ -685,13 +687,13 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                 VALUES (?1, 1, 0, 'See /?w=second', 0, 0)",
+                &format!("INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
+                 VALUES (?1, '{c1}', '', 'See /?w=second', 0, 0)", c1 = c(1)),
                 [ada],
             )
             .await
             .unwrap();
-        let kept = vec![((ada, 1, None), "See /?w=second".to_owned(), Vec::new(), 0, 0, vec![ada])];
+        let kept = vec![((ada, c(1), None), "See /?w=second".to_owned(), Vec::new(), 0, 0, vec![ada])];
         first.live.drafts(|d| d.restore(kept, Vec::new()));
         let mut page = first.live.connect_as(ada);
         crate::workspaces::follow_name(second, "Atlas").await.unwrap();
@@ -705,7 +707,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(told, ["See /?w=atlas"]);
-        assert_eq!(first.live.drafts(|d| d.body((ada, 1, None))).as_deref(), Some("See /?w=atlas"));
+        assert_eq!(first.live.drafts(|d| d.body((ada, c(1), None))).as_deref(), Some("See /?w=atlas"));
         // (Written so in its turn: the server's copy never puts the address of before back.)
         crate::drafts::flush(first).await;
         let conn = first.db.conn().await;

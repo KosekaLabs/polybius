@@ -150,6 +150,7 @@ async fn watch(socket: WebSocket, state: AppState, session: String, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     #[test]
     fn the_heads_and_the_one_it_was_opened_for_watch_a_tab() {
@@ -166,11 +167,11 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let tab = Tab { id: 1, owner: 9, opened_for: Some(2), ..Tab::default() };
-        assert!(may_watch(&person(1, Role::Head), &tab));
-        assert!(may_watch(&person(2, Role::Member), &tab));
-        assert!(!may_watch(&person(3, Role::Member), &tab));
-        let mut agent = person(4, Role::Member);
+        let tab = Tab { opened_for: Some(u(2)), ..Tab::bare(1, u(9), "") };
+        assert!(may_watch(&person(u(1), Role::Head), &tab));
+        assert!(may_watch(&person(u(2), Role::Member), &tab));
+        assert!(!may_watch(&person(u(3), Role::Member), &tab));
+        let mut agent = person(u(4), Role::Member);
         agent.is_agent = true;
         assert!(!may_watch(&agent, &tab));
     }

@@ -150,8 +150,8 @@ fn transcript_words(author: &User, channel: &Channel, from: &str, message: &Mess
         (ChannelKind::Channel, Some(_)) => format!("in a thread of {from}"),
     };
     let how = match message.thread_root {
-        Some(root) => format!("{{\"from\": \"{from}\", \"thread\": {root}, \"before\": {}, \"limit\": 1}}", message.id + 1),
-        None => format!("{{\"from\": \"{from}\", \"before\": {}, \"limit\": 1}}", message.id + 1),
+        Some(root) => format!("{{\"from\": \"{from}\", \"thread\": \"{root}\", \"through\": \"{}\", \"limit\": 1}}", message.id),
+        None => format!("{{\"from\": \"{from}\", \"through\": \"{}\", \"limit\": 1}}", message.id),
     };
     let said = format!(
         "The transcript of {name}'s voice message {id} {place} is in now; it was not yet when you read it. Read the \
@@ -262,7 +262,7 @@ async fn read_before(state: &AppState, agent: Id, message: &Message, last_at: i6
     let mut read = false;
     for (channel_id, thread_root) in message.places() {
         if let Some((mark, read_at)) = crate::reads::last_read(&state.db, agent, channel_id, thread_root).await?
-            && mark >= message.id
+            && mark.at >= message.created_at
         {
             if read_at >= last_at {
                 return Ok(false);
@@ -292,7 +292,7 @@ fn words(editor: &User, channel: &Channel, from: &str, message: &Message, burst:
     let after = super::after_posting(burst.last_at - message.created_at);
     let said = format!(
         "{name} edited message {id} {place} {times}, {after} after it was posted; you had read it before. Your `edits` \
-         tool shows what changed ({{\"message\": {id}}}): read that rather than the whole message again.",
+         tool shows what changed ({{\"message\": \"{id}\"}}): read that rather than the whole message again.",
         id = message.id
     );
     if joined {
@@ -317,7 +317,10 @@ mod tests {
     use polybius_protocol::{EditMessage, NewMessage};
 
     use super::*;
-    use crate::auth::CurrentUser;
+    use crate::{
+        auth::CurrentUser,
+        ids::{c, m},
+    };
 
     fn burst(before: &str, last_at: i64) -> Burst {
         Burst { edits: 1, last_at, before: before.into(), asked: false }
@@ -326,17 +329,17 @@ mod tests {
     #[test]
     fn edits_close_together_make_one_notice() {
         let mut open = HashMap::new();
-        assert!(gather(&mut open, 7, 1_000, "First.", false));
-        assert!(!gather(&mut open, 7, 5_000, "Second.", false));
-        assert!(!gather(&mut open, 7, 9_000, "Third.", true));
+        assert!(gather(&mut open, m(7), 1_000, "First.", false));
+        assert!(!gather(&mut open, m(7), 5_000, "Second.", false));
+        assert!(!gather(&mut open, m(7), 9_000, "Third.", true));
         // Another message has a window of its own.
-        assert!(gather(&mut open, 8, 2_000, "Other.", false));
-        let seven = open.remove(&7).unwrap();
+        assert!(gather(&mut open, m(8), 2_000, "Other.", false));
+        let seven = open.remove(&m(7)).unwrap();
         assert_eq!(seven, Burst { edits: 3, last_at: 9_000, before: "First.".into(), asked: true });
-        assert_eq!(open[&8].edits, 1);
+        assert_eq!(open[&m(8)].edits, 1);
         // Once the window closed (its notice gone), the next edit opens another.
-        assert!(gather(&mut open, 7, 40_000, "Fourth.", false));
-        assert_eq!(open[&7].edits, 1);
+        assert!(gather(&mut open, m(7), 40_000, "Fourth.", false));
+        assert_eq!(open[&m(7)].edits, 1);
         assert_eq!(BURST, Duration::from_secs(30));
     }
 
@@ -351,7 +354,7 @@ mod tests {
         let told = words(ada, &direct, "@ada", &message, &burst("", at), false);
         let expected = format!(
             "Ada edited message {} in your direct conversation at {}, 4 min after it was posted; you had read it \
-             before. Your `edits` tool shows what changed ({{\"message\": {}}}): read that rather than the whole \
+             before. Your `edits` tool shows what changed ({{\"message\": \"{}\"}}): read that rather than the whole \
              message again. Polybius tells you so here, for you alone",
             message.id,
             crate::notices::clock(at),
@@ -359,8 +362,8 @@ mod tests {
         );
         assert!(told.starts_with(&expected), "{told}");
         assert!(told.ends_with("otherwise answer only the word quiet, and nothing is posted."), "{told}");
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
-        let reply = Message { thread_root: Some(1), ..message.clone() };
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
+        let reply = Message { thread_root: Some(m(1)), ..message.clone() };
         let several = Burst { edits: 3, ..burst("", message.created_at + 40_000) };
         let joined = words(ada, &team, "#team", &reply, &several, true);
         let expected = format!(
@@ -385,16 +388,15 @@ mod tests {
         let told = transcript_words(ada, &direct, "@ada", &message, false);
         let expected = format!(
             "The transcript of Ada's voice message {id} in your direct conversation is in now; it was not yet when you \
-             read it. Read the message again with your `read` tool ({{\"from\": \"@ada\", \"before\": {}, \"limit\": 1}}).",
-            message.id + 1,
+             read it. Read the message again with your `read` tool ({{\"from\": \"@ada\", \"through\": \"{id}\", \"limit\": 1}}).",
             id = message.id
         );
         assert!(told.starts_with(&expected), "{told}");
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
-        let reply = Message { thread_root: Some(1), ..message.clone() };
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
+        let reply = Message { thread_root: Some(m(1)), ..message.clone() };
         let joined = transcript_words(ada, &team, "#team", &reply, true);
         assert!(joined.starts_with("Polybius tells you, for you alone (no one sees this): "), "{joined}");
-        assert!(joined.contains("in a thread of #team") && joined.contains("\"thread\": 1"), "{joined}");
+        assert!(joined.contains("in a thread of #team") && joined.contains(&format!("\"thread\": \"{}\"", m(1))), "{joined}");
         assert!(TRANSCRIBED.contains("no transcript yet") && TRANSCRIBED.contains("`read`"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -408,10 +410,10 @@ mod tests {
             |body: &str, thread_root| NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
         let edit = async |who: &User, id: Id, body: &str| {
             let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
-            let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(who.clone()), Path(id), form).await.unwrap();
+            let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(id)), form).await.unwrap();
         };
-        let read_all = async |channel: &Channel, thread_root: Option<Id>, up_to: Id| {
-            crate::reads::mark(&state, agent.id, channel, thread_root, up_to).await;
+        let read_all = async |channel: &Channel, thread_root: Option<Id>, up_to: &Message| {
+            crate::reads::mark(&state, agent.id, channel, thread_root, up_to.at()).await;
         };
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(5));
         let told = async |who: &User, message: &Message, before: &str, work: &[(Place, Id)]| {
@@ -425,7 +427,7 @@ mod tests {
         let (asks, _) = crate::chat::post_anchored(&state, direct.id, ada, say("Deploy the site.", None), None).await.unwrap();
         edit(ada, asks.id, "Deploy the site, please.").await;
         assert_eq!(told(ada, &asks, "Deploy the site.", &[]).await, None, "never read: it reads it as it is now");
-        read_all(&direct, None, asks.id).await;
+        read_all(&direct, None, &asks).await;
         pause().await;
         edit(ada, asks.id, "Deploy the labs site.").await;
         assert_eq!(told(ada, &asks, "Deploy the site, please.", &[]).await, Some((direct.id, None)));
@@ -441,36 +443,38 @@ mod tests {
         assert_eq!(told(ada, &asks, "Deploy the labs site.", &[]).await, Some((direct.id, None)));
 
         // A mention in #general (Ada, Bo, the agent), before the edit or after it: told in its thread.
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let (mention, _) =
-            crate::chat::post_anchored(&state, 1, bo, say("@claude look at the logo", None), None).await.unwrap();
-        read_all(&general, None, mention.id).await;
+            crate::chat::post_anchored(&state, c(1), bo, say("@claude look at the logo", None), None).await.unwrap();
+        read_all(&general, None, &mention).await;
         pause().await;
         edit(bo, mention.id, "look at the logo").await;
-        assert_eq!(told(bo, &mention, "@claude look at the logo", &[]).await, Some((1, Some(mention.id))));
+        assert_eq!(told(bo, &mention, "@claude look at the logo", &[]).await, Some((c(1), Some(mention.id))));
         // An unrelated message in a channel: not told, though read.
-        let (plain, _) = crate::chat::post_anchored(&state, 1, bo, say("Lunch at noon.", None), None).await.unwrap();
-        read_all(&general, None, plain.id).await;
+        let (plain, _) = crate::chat::post_anchored(&state, c(1), bo, say("Lunch at noon.", None), None).await.unwrap();
+        read_all(&general, None, &plain).await;
         pause().await;
         edit(bo, plain.id, "Lunch at one.").await;
         assert_eq!(told(bo, &plain, "Lunch at noon.", &[]).await, None);
         // Unless the agent works on Bo's request in a place showing it: told there. Someone else's work is not Bo's.
-        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((1, Some(plain.id)), bo.id)]).await, Some((1, Some(plain.id))));
-        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((1, None), ada.id)]).await, None);
-        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((1, Some(99)), bo.id)]).await, None);
+        let working = [((c(1), Some(plain.id)), bo.id)];
+        assert_eq!(told(bo, &plain, "Lunch at noon.", &working).await, Some((c(1), Some(plain.id))));
+        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((c(1), None), ada.id)]).await, None);
+        assert_eq!(told(bo, &plain, "Lunch at noon.", &[((c(1), Some(m(99))), bo.id)]).await, None);
         // A reply in a thread where it works for Bo.
         let (reply, _) =
-            crate::chat::post_anchored(&state, 1, bo, say("Round, I think.", Some(mention.id)), None).await.unwrap();
-        read_all(&general, Some(mention.id), reply.id).await;
+            crate::chat::post_anchored(&state, c(1), bo, say("Round, I think.", Some(mention.id)), None).await.unwrap();
+        read_all(&general, Some(mention.id), &reply).await;
         pause().await;
         edit(bo, reply.id, "Square, I think.").await;
         assert_eq!(told(bo, &reply, "Round, I think.", &[]).await, None);
-        assert_eq!(told(bo, &reply, "Round, I think.", &[((1, Some(mention.id)), bo.id)]).await, Some((1, Some(mention.id))));
+        let working = [((c(1), Some(mention.id)), bo.id)];
+        assert_eq!(told(bo, &reply, "Round, I think.", &working).await, Some((c(1), Some(mention.id))));
 
         // A conversation the agent is not in (Bo and Cy's): never.
-        let between = crate::chat::channel_by_id(&state.db, 4).await.unwrap().unwrap();
-        let theirs = crate::chat::message_by_id(&state.db, 3).await.unwrap().unwrap();
-        assert_eq!(addressed(&between, &theirs, "@claude", agent.id, "claude", bo.id, &[((4, None), bo.id)]), None);
+        let between = crate::chat::channel_by_id(&state.db, c(4)).await.unwrap().unwrap();
+        let theirs = crate::chat::message_by_id(&state.db, m(3)).await.unwrap().unwrap();
+        assert_eq!(addressed(&between, &theirs, "@claude", agent.id, "claude", bo.id, &[((c(4), None), bo.id)]), None);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

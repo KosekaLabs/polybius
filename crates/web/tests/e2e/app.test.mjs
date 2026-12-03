@@ -1788,6 +1788,30 @@ async function steps(page) {
 		await page.until(`!${told}`, "the notice closed")
 	})
 
+	// The page opened from a notification tapped (`/?open=<conversation>&thread=<thread>`, the address the service
+	// worker opens): the conversation comes up with its thread open, and the address keeps only the workspace.
+	await test(page, "the page opened from a notification shows its conversation with its thread open", async () => {
+		const root = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "A thread a notification opens", thread_root: null})
+		assert.ok(root.status < 300 && root.said?.id, `the thread's first message was not posted (${root.status})`)
+		const reply = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "The reply notified", thread_root: root.said.id})
+		assert.ok(reply.status < 300, `the reply was not posted (${reply.status})`)
+		const address = new URL(await page.eval(`location.href`))
+		address.searchParams.set("open", channelId)
+		address.searchParams.set("thread", root.said.id)
+		await page.eval(`window.e2eOld = true`)
+		await page.send("Page.navigate", {url: address.href})
+		await page.until(`!window.e2eOld && document.readyState === "complete"`, "the page opened from the notification", LOAD_MS)
+		await page.until(
+			`[...document.querySelectorAll(".thread-pane .msg")].some((m) => m.textContent.includes("The reply notified"))`,
+			"the thread the notification named, open",
+			LOAD_MS
+		)
+		const kept = await page.eval(`[...new URLSearchParams(location.search).keys()].join(",")`)
+		assert.ok(!/open|thread/.test(kept), `the notification's address stayed (${kept})`)
+		await page.click('.thread-pane button[aria-label="Close the thread"]')
+		await page.until(`!document.querySelector(".thread-pane")`, "the thread closed")
+	})
+
 	// A link to a task done long ago, before the latest a list shows as done (50): the Tasks unfold what was done with
 	// it among them, in its place by when it was done, lit up.
 	await test(page, "a link to a task done before the latest shown opens the Tasks on it, among them", async () => {
@@ -1798,7 +1822,7 @@ async function steps(page) {
 		const made = await page.eval(`(async () => {
 			const send = (method, path, body) => fetch(path, {method, headers: {"content-type": "application/json", "x-polybius": "1"}, body: JSON.stringify(body)}).then((r) => r.ok ? r.json() : Promise.reject(new Error(method + " " + path + ": " + r.status)))
 			for (let i = 1; i <= 51; i++) {
-				const task = await send("POST", "/api/tasks", {channel_id: ${channelId}, title: "Done later " + i})
+				const task = await send("POST", "/api/tasks", {channel_id: ${JSON.stringify(channelId)}, title: "Done later " + i})
 				await send("PATCH", "/api/tasks/" + task.id, {close: "done"})
 			}
 			return true
@@ -2247,7 +2271,7 @@ async function steps(page) {
 		await page.until(`!!${planText}`, "the note's text to edit")
 		await page.eval(`(() => { const t = ${planText}; t.focus(); t.setSelectionRange(t.value.length, t.value.length) })()`)
 		try {
-			await refusing([{method: "PUT", path: apiPath("channels/\\d+/note")}])
+			await refusing([{method: "PUT", path: apiPath("channels/[a-z0-9]+/note")}])
 			await page.send("Input.insertText", {text: `\n\n${words}`})
 			await signInAgain()
 			// (Signed in again on the page, the note shows again as it was; loaded again, the conversation may show

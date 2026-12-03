@@ -87,6 +87,7 @@ mod providers;
 mod pulls;
 mod push;
 mod reads;
+mod renumber;
 mod releases;
 mod repos;
 mod resident;
@@ -553,6 +554,11 @@ pub async fn open_database(layout: Layout) -> Result<(Layout, Db)> {
     }
     let db_path = layout.database().to_string_lossy().into_owned();
     let db = Db::open(&db_path).await?;
+    // (Its files named as their attachments are, once its database names them so.)
+    crate::files::name_files_by_identifier(&files);
+    crate::layout::name_copies_by_identifier(&layout.channels());
+    crate::layout::name_channel_files_by_identifier(&layout);
+    crate::layout::name_people_files_by_identifier(&layout);
     crate::layout::note_established(&layout).context("Could not note the workspace in the data folder.")?;
     Ok((layout, db))
 }
@@ -567,9 +573,7 @@ pub async fn open_in(
     row: &accounts::WorkspaceRow,
 ) -> Result<AppState> {
     let accounts = install.accounts.clone();
-    // Its own ids from its own range (a workspace made after the first), and its copy of its parties and of the
-    // server's powers, as the accounts keep them.
-    accounts::seed_ids(&db, row.id_base).await.context("Could not give the workspace its ids.")?;
+    // Its copy of its parties and of the server's powers, as the accounts keep them.
     accounts::mirror_parties(&accounts, &db, row.id, None).await.context("Could not copy the workspace's parties.")?;
     accounts::mirror_grants(&accounts, &db).await.context("Could not copy the server's powers.")?;
     // The address people open, with the port chosen (the origin checked against keeps the port the server started

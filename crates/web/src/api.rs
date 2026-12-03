@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use gloo_net::http::{Method, Request, RequestBuilder, Response};
-use polybius_protocol::Problem;
+use polybius_protocol::{Id, Problem};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::i18n::{tr, trf};
@@ -309,7 +309,7 @@ pub async fn upload(
 }
 
 /// Adds a file to a conversation's project folder.
-pub async fn upload_to_folder(channel_id: i64, path: &str, blob: &web_sys::Blob) -> ApiResult<()> {
+pub async fn upload_to_folder(channel_id: Id, path: &str, blob: &web_sys::Blob) -> ApiResult<()> {
     let url = format!("/api/channels/{channel_id}/raw?path={}", crate::markdown::encode(path));
     let request = Request::post(&ws_path(&url))
         .header(FROM_POLYBIUS.0, FROM_POLYBIUS.1)

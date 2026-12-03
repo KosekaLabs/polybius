@@ -17,7 +17,7 @@ use crate::{
     AppState,
     auth::{CurrentUser, user_by_id},
     contributions::{self, Whom},
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
     screentime::{self, DAY, HOUR, MINUTE},
 };
@@ -50,17 +50,18 @@ pub fn shared_projects<'a>(channels: &'a [Channel], viewer: &User, party: Id) ->
 }
 
 /// The conversations whose time `viewer` may see of `party`: those both are in (channels and direct conversations
-/// alike), and time in none (0). A head sees every one.
-async fn shared_places(db: &Db, viewer: &User, party: Id) -> ApiResult<HashSet<Id>> {
+/// alike), and time in none (`None`). A head sees every one.
+async fn shared_places(db: &Db, viewer: &User, party: Id) -> ApiResult<HashSet<Option<Id>>> {
     let conn = db.conn().await;
-    let mut places = if crate::access::reaches_every_channel(viewer) {
+    let places = if crate::access::reaches_every_channel(viewer) {
         ids(&conn, "SELECT id FROM channels", ()).await?
     } else {
         let theirs = ids(&conn, "SELECT channel_id FROM members WHERE user_id = ?1", [party]).await?;
         let mine = ids(&conn, "SELECT channel_id FROM members WHERE user_id = ?1", [viewer.id]).await?;
         theirs.intersection(&mine).copied().collect()
     };
-    places.insert(0);
+    let mut places: HashSet<Option<Id>> = places.into_iter().map(Some).collect();
+    places.insert(None);
     Ok(places)
 }
 
@@ -69,7 +70,7 @@ async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams
     let mut rows = conn.query(sql, params).await?;
     let mut ids = HashSet::new();
     while let Some(row) = rows.next().await? {
-        ids.insert(row.get::<Id>(0)?);
+        ids.insert(row.id(0)?);
     }
     Ok(ids)
 }
@@ -78,8 +79,8 @@ async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams
 /// conversation, kind of device, milliseconds): only those of the conversations `seen` keeps, by quarter of an hour (by
 /// the hour, for a period over 35 days), and by kind of device.
 pub fn time_connected(
-    buckets: &[(Timestamp, Id, String, i64)],
-    seen: impl Fn(Id) -> bool,
+    buckets: &[(Timestamp, Option<Id>, String, i64)],
+    seen: impl Fn(Option<Id>) -> bool,
     (from, to): (Timestamp, Timestamp),
     since: Option<Timestamp>,
     first: Option<Timestamp>,
@@ -213,6 +214,7 @@ async fn shared_workspaces(state: &AppState, me: &User, party: Id) -> ApiResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     const T: Timestamp = 1_800_000_000_000 - 1_800_000_000_000 % (60 * MINUTE);
 
@@ -222,26 +224,26 @@ mod tests {
         let bucket = |start, channel, device: &str, ms| (start, channel, device.to_owned(), ms);
         let buckets = [
             // Two minutes of one quarter, and one of the next.
-            bucket(now - DAY, 10, "laptop", 60_000),
-            bucket(now - DAY + MINUTE, 0, "phone", 30_000),
-            bucket(now - DAY + QUARTER, 10, "desktop", 15_000),
+            bucket(now - DAY, Some(c(10)), "laptop", 60_000),
+            bucket(now - DAY + MINUTE, None, "phone", 30_000),
+            bucket(now - DAY + QUARTER, Some(c(10)), "desktop", 15_000),
             // In a conversation the viewer does not share.
-            bucket(now - DAY, 11, "phone", 60_000),
+            bucket(now - DAY, Some(c(11)), "phone", 60_000),
             // An hour folded long ago.
-            bucket(now - 30 * DAY - 2 * HOUR, 10, "laptop", 600_000),
+            bucket(now - 30 * DAY - 2 * HOUR, Some(c(10)), "laptop", 600_000),
             // Before the period.
-            bucket(now - 32 * DAY, 10, "laptop", 600_000),
+            bucket(now - 32 * DAY, Some(c(10)), "laptop", 600_000),
             // An agent's, on no device.
-            bucket(now - 2 * DAY, 10, "", 5_000),
+            bucket(now - 2 * DAY, Some(c(10)), "", 5_000),
         ];
         let week = (now - 7 * DAY, now);
-        let time = time_connected(&buckets, |c| c != 11, week, Some(T), Some(T + DAY));
+        let time = time_connected(&buckets, |shown| shown != Some(c(11)), week, Some(T), Some(T + DAY));
         let quarter = |at: Timestamp| at - at.rem_euclid(QUARTER);
         assert_eq!((time.since, time.first, time.from, time.to, time.step), (Some(T), Some(T + DAY), week.0, now, QUARTER));
         assert_eq!(time.buckets, [(quarter(now - 2 * DAY), 5), (quarter(now - DAY), 90), (quarter(now - DAY + QUARTER), 15)]);
         assert_eq!((time.phone, time.laptop, time.desktop), (30, 60, 15));
         // A longer period, by the hour: the folded hour is in it, what came before is not.
-        let long = time_connected(&buckets, |c| c != 11, (now - 31 * DAY, now + 5 * DAY), None, None);
+        let long = time_connected(&buckets, |shown| shown != Some(c(11)), (now - 31 * DAY, now + 5 * DAY), None, None);
         let hour = |at: Timestamp| at - at.rem_euclid(HOUR);
         assert_eq!(long.step, HOUR);
         assert_eq!(long.buckets, [(hour(now - 30 * DAY - 2 * HOUR), 600), (hour(now - 2 * DAY), 5), (hour(now - DAY), 105)]);
@@ -257,7 +259,7 @@ mod tests {
             topic: String::new(),
             members: members.to_vec(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: repository.then(|| polybius_protocol::Repository { name: format!("c{id}") }),
             leads: Vec::new(),
             picture: None,
@@ -271,6 +273,7 @@ mod tests {
         let (state, data, users) = crate::deploy::tests::people("profiles").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
         let (a, b, c, k) = (ada.id, bo.id, cy.id, claude.id);
+        let p = crate::ids::c;
         // Projects: 701 (Bo, Cy, Claude), 702 (Bo, Claude), 703 (Ada, Cy); 704 is a channel without a repository; 705
         // a direct conversation between Bo and Cy.
         state
@@ -279,14 +282,20 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO channels (id, kind, name, topic, created_by, created_at)
-                 VALUES (701, 'channel', 'one', '', {a}, 0), (702, 'channel', 'two', '', {a}, 0),
-                        (703, 'channel', 'three', '', {a}, 0), (704, 'channel', 'chat', '', {a}, 0),
-                        (705, 'direct', '', '', {b}, 0);
+                 VALUES ('{p1}', 'channel', 'one', '', '{a}', 0), ('{p2}', 'channel', 'two', '', '{a}', 0),
+                        ('{p3}', 'channel', 'three', '', '{a}', 0), ('{p4}', 'channel', 'chat', '', '{a}', 0),
+                        ('{p5}', 'direct', '', '', '{b}', 0);
                  INSERT INTO repositories (channel_id, name, created_by, created_at)
-                 VALUES (701, 'one', {a}, 0), (702, 'two', {a}, 0), (703, 'three', {a}, 0);
+                 VALUES ('{p1}', 'one', '{a}', 0), ('{p2}', 'two', '{a}', 0), ('{p3}', 'three', '{a}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES (701, {b}, 0), (701, {c}, 0), (701, {k}, 0), (702, {b}, 0), (702, {k}, 0),
-                        (703, {a}, 0), (703, {c}, 0), (704, {b}, 0), (704, {c}, 0), (705, {b}, 0), (705, {c}, 0);"
+                 VALUES ('{p1}', '{b}', 0), ('{p1}', '{c}', 0), ('{p1}', '{k}', 0), ('{p2}', '{b}', 0), ('{p2}', '{k}', 0),
+                        ('{p3}', '{a}', 0), ('{p3}', '{c}', 0), ('{p4}', '{b}', 0), ('{p4}', '{c}', 0), ('{p5}', '{b}', 0),
+                        ('{p5}', '{c}', 0);",
+                p1 = p(701),
+                p2 = p(702),
+                p3 = p(703),
+                p4 = p(704),
+                p5 = p(705),
             ))
             .await
             .unwrap();
@@ -296,11 +305,11 @@ mod tests {
         screentime::store(
             &state.db,
             &[
-                (bucket(c, 701, "desktop"), 60_000),
-                (bucket(c, 703, "laptop"), 120_000),
-                (bucket(c, 704, "phone"), 30_000),
-                (bucket(c, 705, "phone"), 240_000),
-                (bucket(c, 0, "phone"), 6_000),
+                (bucket(c, Some(p(701)), "desktop"), 60_000),
+                (bucket(c, Some(p(703)), "laptop"), 120_000),
+                (bucket(c, Some(p(704)), "phone"), 30_000),
+                (bucket(c, Some(p(705)), "phone"), 240_000),
+                (bucket(c, None, "phone"), 6_000),
             ],
         )
         .await;
@@ -320,7 +329,7 @@ mod tests {
 
         // Bo sees Cy's one shared project, and the time in what they share: 701, 704, their direct conversation, none.
         let seen = ask(bo, c, None).await.unwrap();
-        assert_eq!(ids(&seen), [701]);
+        assert_eq!(ids(&seen), [p(701)]);
         let time_seen = time_of(bo, c, day.0, day.1).await.unwrap();
         assert_eq!(seconds(&time_seen), 60 + 30 + 240 + 6);
         assert_eq!((time_seen.phone, time_seen.laptop, time_seen.desktop), (276, 0, 60));
@@ -329,24 +338,24 @@ mod tests {
         assert_eq!(seconds(&time_of(bo, c, now - 3 * DAY, now - 2 * DAY).await.unwrap()), 0);
         assert!(matches!(time_of(bo, c, now, now).await, Err(ApiError::BadRequest(_))));
         // One project: only its commits; time is not about projects.
-        let one = ask(bo, c, Some(701)).await.unwrap();
-        assert_eq!(one.project, Some(701));
+        let one = ask(bo, c, Some(p(701))).await.unwrap();
+        assert_eq!(one.project, Some(p(701)));
         // A project not shared, or not a project, is refused.
-        for refused in [703, 704, 705, 999] {
+        for refused in [p(703), p(704), p(705), p(999)] {
             assert!(matches!(ask(bo, c, Some(refused)).await, Err(ApiError::NotFound(_))), "{refused}");
         }
         // The admin sees every project of Cy's and all their time, though in none of Cy's but one.
         let admin = ask(ada, c, None).await.unwrap();
-        assert_eq!(ids(&admin), [701, 703]);
+        assert_eq!(ids(&admin), [p(701), p(703)]);
         assert_eq!(seconds(&time_of(ada, c, day.0, day.1).await.unwrap()), 60 + 120 + 30 + 240 + 6);
         // Claude shares with Cy only 701.
         assert_eq!(seconds(&time_of(claude, c, day.0, day.1).await.unwrap()), 60 + 6);
-        assert!(ask(ada, c, Some(701)).await.is_ok());
+        assert!(ask(ada, c, Some(p(701))).await.is_ok());
         // Cy sees their own; Claude sees what it shares with Bo.
-        assert_eq!(ids(&ask(cy, c, None).await.unwrap()), [701, 703]);
-        assert_eq!(ids(&ask(claude, b, None).await.unwrap()), [701, 702]);
+        assert_eq!(ids(&ask(cy, c, None).await.unwrap()), [p(701), p(703)]);
+        assert_eq!(ids(&ask(claude, b, None).await.unwrap()), [p(701), p(702)]);
         // No such party.
-        assert!(matches!(ask(bo, 999, None).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(ask(bo, u(999), None).await, Err(ApiError::NotFound(_))));
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -354,7 +363,7 @@ mod tests {
 
     #[test]
     fn projects_need_both_or_a_head() {
-        let channels = [channel(1, &[2, 3], true), channel(2, &[2], true), channel(3, &[2, 3], false)];
+        let channels = [channel(c(1), &[u(2), u(3)], true), channel(c(2), &[u(2)], true), channel(c(3), &[u(2), u(3)], false)];
         let viewer = |id, head| User {
             id,
             username: String::new(),
@@ -369,8 +378,8 @@ mod tests {
             removed: false,
         };
         let ids = |list: Vec<&Channel>| list.iter().map(|c| c.id).collect::<Vec<_>>();
-        assert_eq!(ids(shared_projects(&channels, &viewer(3, false), 2)), [1]);
-        assert_eq!(ids(shared_projects(&channels, &viewer(4, false), 2)), Vec::<Id>::new());
-        assert_eq!(ids(shared_projects(&channels, &viewer(4, true), 2)), [1, 2]);
+        assert_eq!(ids(shared_projects(&channels, &viewer(u(3), false), u(2))), [c(1)]);
+        assert_eq!(ids(shared_projects(&channels, &viewer(u(4), false), u(2))), Vec::<Id>::new());
+        assert_eq!(ids(shared_projects(&channels, &viewer(u(4), true), u(2))), [c(1), c(2)]);
     }
 }

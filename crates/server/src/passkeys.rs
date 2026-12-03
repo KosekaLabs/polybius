@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     AppState,
     auth::{CurrentUser, new_token, token_hash},
-    db::now,
+    db::{RowIds, now},
     error::{ApiError, ApiResult, to_completion},
 };
 
@@ -396,7 +396,7 @@ async fn kept(state: &AppState, id: &str) -> ApiResult<Option<Kept>> {
     let Some(row) = rows.next().await? else { return Ok(None) };
     let cose: String = row.get(1)?;
     Ok(Some(Kept {
-        user: row.get(0)?,
+        user: row.id(0)?,
         cose: URL_SAFE_NO_PAD.decode(cose).map_err(|_| ApiError::Internal)?,
         sign_count: u32::try_from(row.get::<i64>(2)?).unwrap_or(0),
     }))
@@ -667,7 +667,7 @@ async fn recovery_user(state: &AppState, token: &str) -> ApiResult<Option<Id>> {
             (token_hash(token.trim()), now()),
         )
         .await?;
-    Ok(rows.next().await?.map(|row| row.get::<Id>(0)).transpose()?)
+    Ok(rows.next().await?.map(|row| row.id(0)).transpose()?)
 }
 
 /// `GET /api/passkeys/recover/{token}`: whose account a recovery link is for, and whether it can still be used.

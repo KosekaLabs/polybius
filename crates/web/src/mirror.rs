@@ -996,7 +996,8 @@ mod tests {
         );
         assert_eq!(rewrites_text(&rewrites[..2]), "*@host.example github\nteam@* noreply@example.org");
         // A line left as it was shown names whom it did; one changed, whoever has the username now (found by the server).
-        let shown = |to: &str| AddressRewrite { from: "ada@old.example".into(), to: to.into(), party: Some(1) };
+        let shown =
+            |to: &str| AddressRewrite { from: "ada@old.example".into(), to: to.into(), party: Some(polybius_protocol::testing::u(1)) };
         let given = rewrites_of("ada@old.example github:adele\nbo@old.example github:bo", &[shown("github:adele")]);
         assert_eq!(given[0], shown("github:adele"));
         assert_eq!(given[1].party, None);

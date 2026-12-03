@@ -123,7 +123,7 @@ pub struct Powers {
 }
 
 /// Where a party stands: who they are, their role in the workspace and their powers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Standing {
     pub id: Id,
     pub role: Role,
@@ -351,6 +351,7 @@ pub fn role_in(user: &User, channel: Option<&Channel>) -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::u;
 
     fn party(id: Id, role: Role) -> User {
         User {
@@ -370,14 +371,14 @@ mod tests {
 
     fn channel(members: &[Id], leads: &[Id]) -> Channel {
         Channel {
-            id: 9,
+            id: crate::testing::c(9),
             kind: ChannelKind::Channel,
             name: "plans".into(),
             display_name: "Plans".into(),
             topic: String::new(),
             members: members.to_vec(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
             leads: leads.to_vec(),
             picture: None,
@@ -444,25 +445,25 @@ mod tests {
         let admin = Powers { admin: true, ..Powers::default() };
         // A head is no admin, a member who is an admin is one: roles and powers are apart. (But for publishing a
         // channel's code, which a head does in their workspace as an admin does.)
-        let head = Standing::new(&party(1, Role::Head), Powers::default());
-        let member_admin = Standing::new(&party(2, Role::Member), admin);
-        let member = Standing::new(&party(6, Role::Member), Powers::default());
+        let head = Standing::new(&party(u(1), Role::Head), Powers::default());
+        let member_admin = Standing::new(&party(u(2), Role::Member), admin);
+        let member = Standing::new(&party(u(6), Role::Member), Powers::default());
         for act in INSTALLATION {
             assert_eq!(may(&head, act, None), act == Act::AllowMirror, "{act:?}");
             assert!(may(&member_admin, act, None), "{act:?}");
             assert!(!may(&member, act, None), "{act:?}");
         }
         // Updating takes its own grant; watching the server is an admin's alone.
-        let updater = Standing::new(&party(3, Role::Member), Powers { may_update: true, ..Powers::default() });
+        let updater = Standing::new(&party(u(3), Role::Member), Powers { may_update: true, ..Powers::default() });
         assert!(may(&updater, Act::Update, None) && !may(&updater, Act::ChangeUpdateSource, None));
         assert!(!may(&updater, Act::GrantUpdate, None) && !may(&updater, Act::WatchServer, None));
     }
 
     #[test]
     fn the_workspace_takes_a_head() {
-        let head = Standing::of(&party(1, Role::Head));
-        let member = Standing::of(&party(2, Role::Member));
-        let admin = Standing::new(&party(3, Role::Member), Powers { admin: true, ..Powers::default() });
+        let head = Standing::of(&party(u(1), Role::Head));
+        let member = Standing::of(&party(u(2), Role::Member));
+        let admin = Standing::new(&party(u(3), Role::Member), Powers { admin: true, ..Powers::default() });
         for act in WORKSPACE {
             assert!(may(&head, act, None), "{act:?}");
             assert!(!may(&member, act, None), "{act:?}");
@@ -472,13 +473,13 @@ mod tests {
 
     #[test]
     fn a_channel_takes_one_of_its_leads_or_a_head() {
-        let plans = channel(&[1, 2, 3, 4], &[2]);
-        let head = Standing::of(&party(1, Role::Head));
-        let lead = Standing::of(&party(2, Role::Member));
-        let member = Standing::of(&party(3, Role::Member));
-        let agent = Standing::new(&party(4, Role::Agent), Powers { admin: true, ..Powers::default() });
-        let mut elsewhere = channel(&[1, 2, 3], &[3]);
-        elsewhere.id = 10;
+        let plans = channel(&[u(1), u(2), u(3), u(4)], &[u(2)]);
+        let head = Standing::of(&party(u(1), Role::Head));
+        let lead = Standing::of(&party(u(2), Role::Member));
+        let member = Standing::of(&party(u(3), Role::Member));
+        let agent = Standing::new(&party(u(4), Role::Agent), Powers { admin: true, ..Powers::default() });
+        let mut elsewhere = channel(&[u(1), u(2), u(3)], &[u(3)]);
+        elsewhere.id = crate::testing::c(10);
         for act in CHANNEL {
             assert!(may(&head, act, Some(&plans)) && may(&head, act, Some(&elsewhere)), "{act:?}");
             assert!(may(&lead, act, Some(&plans)), "{act:?}");
@@ -489,7 +490,7 @@ mod tests {
             assert!(!may(&agent, act, Some(&plans)), "{act:?}");
         }
         let mut left = plans.clone();
-        left.members.retain(|m| *m != 2);
+        left.members.retain(|m| *m != u(2));
         assert!(!may(&lead, Act::EditChannel, Some(&left)));
         let mut direct = plans.clone();
         direct.kind = ChannelKind::Direct;
@@ -499,14 +500,14 @@ mod tests {
     #[test]
     fn an_agent_only_updates_when_granted() {
         let agent = Standing::new(
-            &party(4, Role::Agent),
+            &party(u(4), Role::Agent),
             Powers { admin: true, may_update: true },
         );
         for act in INSTALLATION.into_iter().chain(WORKSPACE).chain(CHANNEL) {
             assert_eq!(may(&agent, act, None), matches!(act, Act::Update), "{act:?}");
         }
         // Even marked a head, an agent stands as one.
-        let marked = party(5, Role::Head);
+        let marked = party(u(5), Role::Head);
         let mut marked = marked;
         marked.is_agent = true;
         assert!(!may(&Standing::of(&marked), Act::EditWorkspace, None));
@@ -514,32 +515,33 @@ mod tests {
 
     #[test]
     fn the_badge_is_lead_then_head_then_the_rest() {
-        let plans = channel(&[1, 2, 3, 4], &[2, 4]);
-        assert_eq!(role_in(&party(1, Role::Head), Some(&plans)), Role::Head);
-        assert_eq!(role_in(&party(1, Role::Head), None), Role::Head);
-        assert_eq!(role_in(&party(2, Role::Member), Some(&plans)), Role::Lead);
-        assert_eq!(role_in(&party(2, Role::Member), None), Role::Member);
-        assert_eq!(role_in(&party(3, Role::Member), Some(&plans)), Role::Member);
-        assert_eq!(role_in(&party(4, Role::Agent), Some(&plans)), Role::Agent);
-        let led_by_head = channel(&[1], &[1]);
-        assert_eq!(role_in(&party(1, Role::Head), Some(&led_by_head)), Role::Lead);
+        let plans = channel(&[u(1), u(2), u(3), u(4)], &[u(2), u(4)]);
+        assert_eq!(role_in(&party(u(1), Role::Head), Some(&plans)), Role::Head);
+        assert_eq!(role_in(&party(u(1), Role::Head), None), Role::Head);
+        assert_eq!(role_in(&party(u(2), Role::Member), Some(&plans)), Role::Lead);
+        assert_eq!(role_in(&party(u(2), Role::Member), None), Role::Member);
+        assert_eq!(role_in(&party(u(3), Role::Member), Some(&plans)), Role::Member);
+        assert_eq!(role_in(&party(u(4), Role::Agent), Some(&plans)), Role::Agent);
+        let led_by_head = channel(&[u(1)], &[u(1)]);
+        assert_eq!(role_in(&party(u(1), Role::Head), Some(&led_by_head)), Role::Lead);
         // No one shows as a workspace's lead, whatever was kept.
-        assert_eq!(role_in(&party(6, Role::Lead), None), Role::Member);
+        assert_eq!(role_in(&party(u(6), Role::Lead), None), Role::Member);
     }
 
     #[test]
     fn a_party_says_its_role_and_a_session_its_powers() {
-        let sent = serde_json::to_value(party(1, Role::Head)).unwrap();
+        let sent = serde_json::to_value(party(u(1), Role::Head)).unwrap();
         assert_eq!(sent["role"].as_str(), Some("head"));
-        assert_eq!(serde_json::from_value::<User>(sent).unwrap(), party(1, Role::Head));
+        assert_eq!(serde_json::from_value::<User>(sent).unwrap(), party(u(1), Role::Head));
         // A session says who it is and its powers side by side.
         let session = crate::Session {
-            me: party(1, Role::Head),
+            me: party(u(1), Role::Head),
             powers: Powers { admin: true, ..Powers::default() },
             workspaces: Vec::new(),
         };
         let said = serde_json::to_value(&session).unwrap();
-        assert_eq!((said["username"].as_str(), said["powers"]["admin"].as_bool()), (Some("u1"), Some(true)));
+        let handle = format!("u{}", u(1));
+        assert_eq!((said["username"].as_str(), said["powers"]["admin"].as_bool()), (Some(handle.as_str()), Some(true)));
         assert_eq!(serde_json::from_value::<crate::Session>(said).unwrap(), session);
     }
 

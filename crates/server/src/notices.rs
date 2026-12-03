@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use polybius_protocol::{Channel, ChannelKind, Id, Message, User};
+use polybius_protocol::{Channel, ChannelKind, Id, Message, MessageAt, User};
 
 use crate::{AppState, jobs::Place};
 
@@ -26,7 +26,7 @@ pub struct News {
     /// How many messages after its mark were left out, older than those given.
     pub left_out: usize,
     /// The newest message after its mark: where its mark goes once it has read them.
-    pub newest: Option<Id>,
+    pub newest: Option<MessageAt>,
 }
 
 impl News {
@@ -40,7 +40,8 @@ impl News {
 pub async fn news(state: &AppState, reader: Id, (channel_id, thread_root): Place, limit: i64) -> Result<News, String> {
     let failed = |e: crate::error::ApiError| format!("Polybius could not read it ({e}).");
     let read = crate::reads::last_read(&state.db, reader, channel_id, thread_root).await.map_err(failed)?;
-    let (mark, read_at) = read.unwrap_or((0, 0));
+    // (Never read: from the first.)
+    let (mark, read_at) = read.map_or((0, 0), |(mark, at)| (mark.at, at));
     let after = crate::chat::messages_after(&state.db, channel_id, thread_root, mark, limit).await.map_err(failed)?;
     let all = crate::chat::senders_after(&state.db, channel_id, thread_root, mark).await.map_err(failed)?.len();
     let mut messages = match read {
@@ -48,7 +49,7 @@ pub async fn news(state: &AppState, reader: Id, (channel_id, thread_root): Place
         None => Vec::new(),
     };
     let edited = messages.iter().map(|m| m.id).collect();
-    let newest = after.last().map(|m| m.id);
+    let newest = after.last().map(Message::at);
     let left_out = all.saturating_sub(after.len());
     messages.extend(after);
     Ok(News { messages, edited, left_out, newest })
@@ -120,7 +121,7 @@ pub(crate) async fn writer(state: &AppState, asker: &User, request: &Message) ->
 async fn summary(state: &AppState, reader: Id, (channel_id, thread_root): Place) -> Result<Summary, String> {
     let failed = |e: crate::error::ApiError| format!("What is new in channel {channel_id} could not be read: {e}");
     let read = crate::reads::last_read(&state.db, reader, channel_id, thread_root).await.map_err(failed)?;
-    let (mark, read_at) = read.unwrap_or((0, 0));
+    let (mark, read_at) = read.map_or((0, 0), |(mark, at)| (mark.at, at));
     let senders = crate::chat::senders_after(&state.db, channel_id, thread_root, mark).await.map_err(failed)?;
     let others: Vec<(Id, Id, i64)> = senders
         .into_iter()
@@ -194,7 +195,7 @@ impl Notice<'_> {
                 what.push_str(&format!(" from {device}"));
             }
         }
-        let thread = self.thread.map(|t| format!(", \"thread\": {t}")).unwrap_or_default();
+        let thread = self.thread.map(|t| format!(", \"thread\": \"{t}\"")).unwrap_or_default();
         let from = serde_json::to_string(self.from).unwrap_or_default();
         let read = if what.is_empty() {
             what = format!("message {}, which you have read already", self.request);
@@ -232,6 +233,8 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
+    use crate::ids::{c, m};
+
 
     fn said(notice: &Notice, summary: &Summary) -> String {
         notice.in_words(summary, &|at| format!("{}:00 UTC", at))
@@ -255,7 +258,7 @@ mod tests {
             whereabouts: "wrote to you in your direct conversation",
             from: "@ada",
             thread: None,
-            request: 812,
+            request: m(812),
             hint: false,
         };
         assert_eq!(
@@ -267,23 +270,29 @@ mod tests {
             who: "Bo",
             whereabouts: "mentioned you in a thread of #design",
             from: "#design",
-            thread: Some(123),
-            request: 130,
+            thread: Some(m(123)),
+            request: m(130),
             hint: false,
         };
         assert_eq!(
             said(&thread, &summary(1, &["Bo"], 0)),
-            "Bo mentioned you in a thread of #design (1 new message, the last at 18:00 UTC). Read it with your `read` \
-             tool: {\"from\": \"#design\", \"thread\": 123, \"new\": true}."
+            format!(
+                "Bo mentioned you in a thread of #design (1 new message, the last at 18:00 UTC). Read it with your \
+                 `read` tool: {{\"from\": \"#design\", \"thread\": \"{}\", \"new\": true}}.",
+                m(123)
+            )
         );
         // Several people, edits, a new session: one notice says it all.
         let several = said(&Notice { hint: true, ..thread }, &summary(3, &["Cy", "Bo", "Ada"], 1));
         assert_eq!(
             several,
-            "Bo mentioned you in a thread of #design (3 new messages and 1 message you had read, edited since, from \
-             Cy, Bo and Ada, the last at 18:00 UTC). Read them with your `read` tool: {\"from\": \"#design\", \
-             \"thread\": 123, \"new\": true}. Your session is new: if you need what came before here, read it too \
-             (`new` false, and `before` to page back)."
+            format!(
+                "Bo mentioned you in a thread of #design (3 new messages and 1 message you had read, edited since, \
+                 from Cy, Bo and Ada, the last at 18:00 UTC). Read them with your `read` tool: {{\"from\": \
+                 \"#design\", \"thread\": \"{}\", \"new\": true}}. Your session is new: if you need what came \
+                 before here, read it too (`new` false, and `before` to page back).",
+                m(123)
+            )
         );
         // The device the last was sent from, when known.
         let from_phone = Summary { newest_from: Some("iPhone, a phone".into()), ..summary(2, &["Ada"], 0) };
@@ -291,13 +300,19 @@ mod tests {
         // Only an edit; or nothing new left (it read it already, with `read`).
         assert_eq!(
             said(&thread, &summary(0, &[], 2)),
-            "Bo mentioned you in a thread of #design (2 messages you had read, edited since). Read them with your \
-             `read` tool: {\"from\": \"#design\", \"thread\": 123, \"new\": true}."
+            format!(
+                "Bo mentioned you in a thread of #design (2 messages you had read, edited since). Read them with your \
+                 `read` tool: {{\"from\": \"#design\", \"thread\": \"{}\", \"new\": true}}.",
+                m(123)
+            )
         );
         assert_eq!(
             said(&direct, &summary(0, &[], 0)),
-            "Ada wrote to you in your direct conversation (message 812, which you have read already). Read it again \
-             with your `read` tool if you need to: {\"from\": \"@ada\"}."
+            format!(
+                "Ada wrote to you in your direct conversation (message {}, which you have read already). Read it again \
+                 with your `read` tool if you need to: {{\"from\": \"@ada\"}}.",
+                m(812)
+            )
         );
         assert_eq!(listed(&["A".into(), "B".into()]), "A and B");
     }
@@ -321,8 +336,8 @@ mod tests {
         assert!(crate::reads::last_read(&state.db, agent.id, direct.id, None).await.unwrap().is_none());
         let got = news(&state, agent.id, place, 50).await.unwrap();
         let texts: Vec<&str> = got.messages.iter().map(|m| m.body.as_str()).collect();
-        assert_eq!((texts, got.newest, got.left_out), (vec!["First.", "Second."], Some(second.id), 0));
-        crate::reads::mark(&state, agent.id, &direct, None, second.id).await;
+        assert_eq!((texts, got.newest, got.left_out), (vec!["First.", "Second."], Some(second.at()), 0));
+        crate::reads::mark(&state, agent.id, &direct, None, second.at()).await;
         assert!(news(&state, agent.id, place, 50).await.unwrap().is_empty());
         let told = notice(&state, agent, &direct, place, ada, &second, true).await.unwrap();
         assert!(told.contains("(message ") && told.contains("which you have read already"), "{told}");
@@ -355,21 +370,21 @@ mod tests {
         crate::reads::reread(&state.db, agent.id, direct.id, None, crate::db::now()).await;
         assert!(news(&state, agent.id, place, 50).await.unwrap().is_empty());
         // A thread of a channel: several people's messages make one notice, which names the thread to read.
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let (root, _) = crate::chat::post_anchored(&state, 1, bo, say("Logo?", None), None).await.unwrap();
-        crate::chat::post_anchored(&state, 1, bo, say("Round.", Some(root.id)), None).await.unwrap();
-        let (asks, _) = crate::chat::post_anchored(&state, 1, ada, say("@claude which?", Some(root.id)), None).await.unwrap();
-        let told = notice(&state, agent, &general, (1, Some(root.id)), ada, &asks, true).await.unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let (root, _) = crate::chat::post_anchored(&state, c(1), bo, say("Logo?", None), None).await.unwrap();
+        crate::chat::post_anchored(&state, c(1), bo, say("Round.", Some(root.id)), None).await.unwrap();
+        let (asks, _) = crate::chat::post_anchored(&state, c(1), ada, say("@claude which?", Some(root.id)), None).await.unwrap();
+        let told = notice(&state, agent, &general, (c(1), Some(root.id)), ada, &asks, true).await.unwrap();
         let expected = format!(
             "Ada mentioned you in a thread of #general (3 new messages, from Bo and Ada, the last at {}). Read them \
-             with your `read` tool: {{\"from\": \"#general\", \"thread\": {}, \"new\": true}}.",
+             with your `read` tool: {{\"from\": \"#general\", \"thread\": \"{}\", \"new\": true}}.",
             clock(asks.created_at),
             root.id
         );
         assert_eq!(told, expected);
         // Only the newest are given when there are many, and how many were left out is said.
-        let got = news(&state, agent.id, (1, Some(root.id)), 2).await.unwrap();
-        assert_eq!((got.messages.len(), got.left_out, got.newest), (2, 1, Some(asks.id)));
+        let got = news(&state, agent.id, (c(1), Some(root.id)), 2).await.unwrap();
+        assert_eq!((got.messages.len(), got.left_out, got.newest), (2, 1, Some(asks.at())));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

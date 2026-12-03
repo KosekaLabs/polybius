@@ -177,9 +177,12 @@ fn bring_back(
 ) -> View {
     let id = entry.channel.id;
     let name = entry.channel.shown_name().to_owned();
-    let me = store.me_id();
-    let former: Vec<Id> =
-        entry.former_members.iter().map(|f| f.user_id).filter(|user| *user != me && store.user(*user).is_some()).collect();
+    let former: Vec<Id> = entry
+        .former_members
+        .iter()
+        .map(|f| f.user_id)
+        .filter(|user| !store.is_me(*user) && store.user(*user).is_some())
+        .collect();
     let chosen = create_signal(Vec::<Id>::new());
     let busy = create_signal(false);
     let everyone = former.clone();

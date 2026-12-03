@@ -83,7 +83,7 @@ pub struct Finished {
     pub began: i64,
     pub description: String,
     /// The task it reviewed (its identifier).
-    pub reviewed: Option<String>,
+    pub reviewed: Option<Id>,
 }
 
 /// How many of an agent's finished subagents are kept.
@@ -259,7 +259,7 @@ pub fn restore(agent: Id, kept: &Value) {
         let Some(began) = finished["began"].as_i64() else { continue };
         let description = finished["description"].as_str().unwrap_or_default().to_owned();
         let id = finished["id"].as_str().unwrap_or_default().to_owned();
-        let reviewed = finished["reviewed"].as_str().map(str::to_owned);
+        let reviewed = finished["reviewed"].as_str().and_then(Id::parse);
         ledger.keep_finished(Finished { agent, id, began, description, reviewed });
     }
     for kept in uses.into_iter().flatten() {
@@ -300,22 +300,22 @@ pub fn ended(agent: Id) {
 /// counted for this one from now on (see `unreview` should the task not close after all), which the caller writes into
 /// the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there is
 /// none.
-pub fn review_for(agent: Id, since: i64, task: &str) -> Option<Finished> {
+pub fn review_for(agent: Id, since: i64, task: Id) -> Option<Finished> {
     let mut ledger = ledger();
     let found = ledger
         .finished
         .get_mut(&agent)?
         .iter_mut()
         .rev()
-        .find(|f| f.began >= since && f.reviewed.as_deref().is_none_or(|t| t == task))?;
-    found.reviewed = Some(task.to_owned());
+        .find(|f| f.began >= since && f.reviewed.is_none_or(|t| t == task))?;
+    found.reviewed = Some(task);
     Some(found.clone())
 }
 
 /// The task `task` did not close after all: the review counted for it may count for it, or another, again.
-pub fn unreview(agent: Id, task: &str) {
+pub fn unreview(agent: Id, task: Id) {
     let mut ledger = ledger();
-    for finished in ledger.finished.get_mut(&agent).into_iter().flatten().filter(|f| f.reviewed.as_deref() == Some(task)) {
+    for finished in ledger.finished.get_mut(&agent).into_iter().flatten().filter(|f| f.reviewed == Some(task)) {
         finished.reviewed = None;
     }
 }
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn a_session_s_background_tasks_are_kept_with_when_each_began() {
         use crate::harness::BackgroundTask;
-        let seat: Id = 88_002;
+        let seat: Id = u(88_002);
         let task = |id: &str, kind: &str| BackgroundTask { id: id.into(), kind: kind.into(), description: id.into() };
         took(seat, &HarnessEvent::Tasks(vec![task("b1", "local_bash")]));
         let first = tasks_of(seat);
@@ -487,6 +487,8 @@ mod tests {
     }
 
     use super::*;
+
+    use crate::ids::{c, u};
     use crate::error::ApiError;
 
     impl Ledger {
@@ -527,7 +529,7 @@ mod tests {
     #[test]
     fn subagents_are_let_in_up_to_the_limit_and_counted_until_they_end() {
         let mut ledger = Ledger::default();
-        let here: Id = 7;
+        let here: Id = u(7);
         // Three asked for at once, with a limit of two: the first two are let in, the third refused.
         ledger.saw(here, &uses(&["a", "b", "c"]));
         assert_eq!(ledger.at_work(None, None), 0);
@@ -582,16 +584,16 @@ mod tests {
         );
         assert_eq!(ledger.at_work(None, None), 1);
         // Each agent's limit counts its own, another agent's in the same place apart.
-        let there: Id = 8;
+        let there: Id = u(8);
         ledger.uses.insert("g".into(), (there, Stage::Running));
-        assert_eq!((ledger.at_work(None, Some(7)), ledger.at_work(None, Some(8))), (1, 1));
+        assert_eq!((ledger.at_work(None, Some(u(7))), ledger.at_work(None, Some(u(8)))), (1, 1));
         assert_eq!(ledger.at_work(None, None), 2);
     }
 
     #[test]
     fn only_a_subagent_that_ran_to_its_end_without_error_is_kept_finished() {
         let mut ledger = Ledger::default();
-        let here: Id = 7;
+        let here: Id = u(7);
         let failed = |id: &str| {
             json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [
                 { "type": "tool_result", "tool_use_id": id, "content": "API Error", "is_error": true }
@@ -602,7 +604,7 @@ mod tests {
                 r#"{{"type":"system","subtype":"task_started","task_id":"{task}","tool_use_id":"{id}","task_type":"local_agent","is_backgrounded":true}}"#
             ))
         };
-        let kept = |ledger: &Ledger| ledger.finished.get(&7).map_or(0, std::collections::VecDeque::len);
+        let kept = |ledger: &Ledger| ledger.finished.get(&u(7)).map_or(0, std::collections::VecDeque::len);
         // (All for the same thing, begun in one message, in the same millisecond: each is told by its own id.)
         let uses = |ids: &[&str]| {
             let blocks: Vec<Value> = ids
@@ -641,8 +643,8 @@ mod tests {
 
     #[test]
     fn the_sidebar_counts_subagents_only() {
-        let place: Id = 9_903_001;
-        let other: Id = 9_903_002;
+        let place: Id = u(9_903_001);
+        let other: Id = u(9_903_002);
         let started = |task: &str, id: &str, kind: &str| {
             json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": id, "task_type": kind,
                     "is_backgrounded": true })
@@ -718,19 +720,21 @@ mod tests {
         ended(seat);
         // The one that ran to its end counts as a review since it began (a task's, see `tasks`), for one task; the one
         // cut with its session does not.
-        assert!(review_for(seat, crate::db::now() + 60_000, "task1").is_none());
-        assert!(review_for(seat, 0, "task1").is_some());
-        assert!(review_for(seat, 0, "task1").is_some(), "the same task may ask again");
-        assert!(review_for(seat, 0, "task2").is_none(), "counted for one task only");
-        unreview(claude.id, "task1");
-        assert!(review_for(seat, 0, "task2").is_some(), "free again once its task did not close");
+        let [task1, task2, task3, task4] =
+            ["task00000001", "task00000002", "task00000003", "task00000004"].map(Id::constant);
+        assert!(review_for(seat, crate::db::now() + 60_000, task1).is_none());
+        assert!(review_for(seat, 0, task1).is_some());
+        assert!(review_for(seat, 0, task1).is_some(), "the same task may ask again");
+        assert!(review_for(seat, 0, task2).is_none(), "counted for one task only");
+        unreview(claude.id, task1);
+        assert!(review_for(seat, 0, task2).is_some(), "free again once its task did not close");
         // Kept through a restart with its session's subagents.
         let kept = snapshot(seat);
         ledger().finished.remove(&claude.id);
-        assert!(review_for(seat, 0, "task2").is_none());
+        assert!(review_for(seat, 0, task2).is_none());
         restore(seat, &kept);
-        assert_eq!(review_for(seat, 0, "task2").map(|f| f.reviewed), Some(Some("task2".to_owned())));
-        assert!(review_for(seat, 0, "task3").is_none());
+        assert_eq!(review_for(seat, 0, task2).map(|f| f.reviewed), Some(Some(task2)));
+        assert!(review_for(seat, 0, task3).is_none());
         // Several sessions' come back one after the other: they are kept by when each began, the latest begun counted
         // first, the earliest dropped first.
         let other = claude.id;
@@ -741,7 +745,7 @@ mod tests {
         restore(seat, &earlier);
         let began: Vec<i64> = ledger().finished[&claude.id].iter().map(|f| f.began).collect();
         assert_eq!(began, [10, 20, 30]);
-        assert_eq!(review_for(other, 0, "task4").map(|f| f.description), Some("later".into()));
+        assert_eq!(review_for(other, 0, task4).map(|f| f.description), Some("later".into()));
         for n in 0..FINISHED_KEPT {
             finished(other, 100 + i64::try_from(n).unwrap(), "more");
         }
@@ -763,7 +767,7 @@ mod tests {
             asker: ada.clone(),
             agent: claude.clone(),
             folders: crate::agent_tools::Folders::default(),
-            place: Some((9_902, None)),
+            place: Some((c(9_902), None)),
             request: None,
         };
         let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();

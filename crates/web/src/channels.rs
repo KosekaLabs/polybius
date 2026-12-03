@@ -156,10 +156,9 @@ fn new_channel(store: Store) -> View {
     let invited = create_signal(Vec::<Id>::new());
     let versioning = create_signal(Versioning::default());
     let busy = create_signal(false);
-    let me = store.me_id();
     let others: Vec<View> = store
         .users
-        .with_untracked(|us| us.iter().filter(|u| u.id != me).map(|u| u.id).collect::<Vec<_>>())
+        .with_untracked(|us| us.iter().filter(|u| !store.is_me(u.id)).map(|u| u.id).collect::<Vec<_>>())
         .into_iter()
         .map(|id| {
             person_pill(
@@ -330,7 +329,7 @@ fn leads_section(store: Store, id: Id) -> View {
                         let name = store.user(user).map(|u| u.display_name).unwrap_or_default();
                         let label = trf("{name} leads the channel", &[("name", &name)]);
                         let switch = crate::ui::switch(move || on.get(), move |leads| set_lead(store, id, user, leads), label);
-                        let shown = if user == me { trf("{name} (you)", &[("name", &name)]) } else { name };
+                        let shown = if Some(user) == me { trf("{name} (you)", &[("name", &name)]) } else { name };
                         view! {
                             li(class="flex items-center gap-1 py-1/2") {
                                 (face(store, user, "h-8 w-8 text-[11px]"))
@@ -439,7 +438,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
             store.may(Act::DeleteChannel),
         )
     });
-    let i_am_head = untrack(|| store.role_of(me, None) == Some(Role::Head));
+    let i_am_head = untrack(|| me.and_then(|me| store.role_of(me, None)) == Some(Role::Head));
     let creator = channel.created_by;
 
     let save = move |e: web_sys::SubmitEvent| {
@@ -475,7 +474,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
         });
     };
     let remove = move |user_id: Id| {
-        let leaving = user_id == me;
+        let leaving = Some(user_id) == me;
         let question = if leaving {
             tr("Leave this channel? You will need someone in it to invite you back.")
         } else {
@@ -622,13 +621,13 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
                             } else {
                                 format!("@{username}")
                             };
-                            let display = if user == me { trf("{name} (you)", &[("name", &display)]) } else { display };
+                            let display = if Some(user) == me { trf("{name} (you)", &[("name", &display)]) } else { display };
                             let picture = face(store, user, "h-8 w-8 text-[11px]");
                             let tag = role_tag_in(store, user, Some(id));
                             // (Its last lead stays until someone else leads it; only a head takes a head out.)
                             let last_lead = move || leads.with(|l| l.as_slice() == [user]);
                             let head = store.role_of(user, None) == Some(Role::Head);
-                            let stays = move || last_lead() || (user != me && head && !i_am_head);
+                            let stays = move || last_lead() || (Some(user) != me && head && !i_am_head);
                             view! {
                                 div(class="menu-item") {
                                     (picture)
@@ -641,7 +640,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
                                     }
                                     (if stays() {
                                         view! {}
-                                    } else if user == me {
+                                    } else if Some(user) == me {
                                         view! { button(r#type="button", class="btn btn-small btn-danger", on:click=move |_| remove(user)) { (tr("Leave")) } }
                                     } else if may_remove {
                                         view! {

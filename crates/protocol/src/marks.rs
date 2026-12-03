@@ -1,6 +1,6 @@
 //! Where a message's files sit in its text. A file placed in the text as it was written ("look at this [picture] and
 //! tell me…") leaves a mark there in the message's body: U+FFFC (the object replacement character), the attachment's
-//! id in ASCII digits, and U+FFFC again (`\u{FFFC}42\u{FFFC}`). Markdown gives the character no meaning, nobody types
+//! identifier, and U+FFFC again (`\u{FFFC}k3j9x0aq2m7b\u{FFFC}`). Markdown gives the character no meaning, nobody types
 //! it (the message box drops it from what is typed or pasted), and a mark names its file, so the server checks every
 //! mark against the message's own attachments and keeps each one once (a voice message too, where it was recorded:
 //! its pill plays there). Clients show a file where its mark is; a message without marks (older ones, and those posted
@@ -14,9 +14,6 @@ use crate::Id;
 /// The character that opens and closes a mark (and, in a draft, stands for each file).
 pub const OBJECT: char = '\u{FFFC}';
 
-/// The most digits a mark's id has (any `Id` above zero fits).
-const MAX_DIGITS: usize = 18;
-
 /// What a message's body is made of: text, and the marks of the files placed in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part<'a> {
@@ -29,15 +26,15 @@ pub fn mark(id: Id) -> String {
     format!("{OBJECT}{id}{OBJECT}")
 }
 
-/// The mark starting `rest` (which starts with `OBJECT`), if one does: its id and its length in bytes.
+/// The mark starting `rest` (which starts with `OBJECT`), if one does: its identifier and its length in bytes.
 fn mark_at(rest: &str) -> Option<(Id, usize)> {
     let inner = rest.strip_prefix(OBJECT)?;
-    let digits = inner.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 || digits > MAX_DIGITS || !inner[digits..].starts_with(OBJECT) {
+    let named = inner.get(..Id::LENGTH)?;
+    if !inner[Id::LENGTH..].starts_with(OBJECT) {
         return None;
     }
-    let id: Id = inner[..digits].parse().ok()?;
-    (id > 0).then_some((id, 2 * OBJECT.len_utf8() + digits))
+    let id = Id::parse(named).filter(|id| id.as_str() == named)?;
+    Some((id, 2 * OBJECT.len_utf8() + Id::LENGTH))
 }
 
 /// A body cut into its text and its marks, in order. A U+FFFC that starts no mark is left out.
@@ -141,40 +138,45 @@ pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::f;
 
     #[test]
     fn a_file_left_out_keeps_the_words_apart() {
         let text = format!("hello{OBJECT}world, then {OBJECT} and{OBJECT}");
         assert_eq!(marks_from_places(&text, &[None, None, None]), "hello world, then  and");
-        assert_eq!(marks_from_places(&text, &[Some(7), None, None]), format!("hello{}world, then  and", mark(7)));
+        assert_eq!(marks_from_places(&text, &[Some(f(7)), None, None]), format!("hello{}world, then  and", mark(f(7))));
     }
 
     #[test]
     fn marks_round_trip() {
-        let body = format!("Look at {} and tell me.", mark(42));
-        assert_eq!(parts(&body), vec![Part::Text("Look at "), Part::File(42), Part::Text(" and tell me.")]);
-        assert_eq!(placed(&body), vec![42]);
-        assert_eq!(replace(&body, |id| Some(format!("[{id}]"))), "Look at [42] and tell me.");
+        let body = format!("Look at {} and tell me.", mark(f(42)));
+        assert_eq!(parts(&body), vec![Part::Text("Look at "), Part::File(f(42)), Part::Text(" and tell me.")]);
+        assert_eq!(placed(&body), vec![f(42)]);
+        assert_eq!(replace(&body, |id| Some(format!("[{id}]"))), format!("Look at [{}] and tell me.", f(42)));
     }
 
     #[test]
     fn marks_side_by_side_and_at_the_ends() {
-        let body = format!("{}{} two {}", mark(1), mark(22), mark(333));
-        assert_eq!(parts(&body), vec![Part::File(1), Part::File(22), Part::Text(" two "), Part::File(333)]);
+        let body = format!("{}{} two {}", mark(f(1)), mark(f(22)), mark(f(333)));
+        assert_eq!(parts(&body), vec![Part::File(f(1)), Part::File(f(22)), Part::Text(" two "), Part::File(f(333))]);
     }
 
     #[test]
     fn a_stray_object_character_is_no_text() {
-        // Alone, before a mark, without its closing character, empty, with no digits or too many.
+        // Alone, before a mark, without its closing character, empty, a number (marks before identifiers), uppercase,
+        // or too long.
+        let seven = mark(f(7));
         assert_eq!(parts("a\u{FFFC}b"), vec![Part::Text("a"), Part::Text("b")]);
-        assert_eq!(parts("\u{FFFC}\u{FFFC}7\u{FFFC}"), vec![Part::File(7)]);
+        assert_eq!(parts(&format!("\u{FFFC}{seven}")), vec![Part::File(f(7))]);
         assert_eq!(parts("\u{FFFC}12 apples"), vec![Part::Text("12 apples")]);
         assert_eq!(replace("\u{FFFC}\u{FFFC}x", |_| None), "x");
         assert_eq!(replace("\u{FFFC}0\u{FFFC}", |_| Some("!".into())), "0");
-        let long = format!("\u{FFFC}{}\u{FFFC}", "9".repeat(19));
+        assert_eq!(replace("\u{FFFC}42\u{FFFC}", |_| Some("!".into())), "42");
+        assert!(placed(&seven.to_uppercase()).is_empty());
+        let long = format!("\u{FFFC}{}a\u{FFFC}", f(7));
         assert!(placed(&long).is_empty());
-        // Digits after a mark stay text.
-        assert_eq!(parts(&format!("{}5", mark(4))), vec![Part::File(4), Part::Text("5")]);
+        // What follows a mark stays text.
+        assert_eq!(parts(&format!("{}5", mark(f(4)))), vec![Part::File(f(4)), Part::Text("5")]);
     }
 
     #[test]
@@ -186,16 +188,16 @@ mod tests {
 
     #[test]
     fn cleaning_keeps_each_placeable_mark_once() {
-        let body = format!("{} {} {} {}\u{FFFC}", mark(1), mark(2), mark(1), mark(9));
-        assert_eq!(clean(&body, |id| id != 9), format!("{} {}  ", mark(1), mark(2)));
+        let body = format!("{} {} {} {}\u{FFFC}", mark(f(1)), mark(f(2)), mark(f(1)), mark(f(9)));
+        assert_eq!(clean(&body, |id| id != f(9)), format!("{} {}  ", mark(f(1)), mark(f(2))));
     }
 
     #[test]
     fn a_drafts_places_become_marks() {
         let text = "Look \u{FFFC} and \u{FFFC}\u{FFFC} or \u{FFFC}";
-        let files = [Some(5), None, Some(5), Some(8)];
-        assert_eq!(marks_from_places(text, &files), format!("Look {} and  or {}", mark(5), mark(8)));
+        let files = [Some(f(5)), None, Some(f(5)), Some(f(8))];
+        assert_eq!(marks_from_places(text, &files), format!("Look {} and  or {}", mark(f(5)), mark(f(8))));
         // Characters past the files go.
-        assert_eq!(marks_from_places("a\u{FFFC}b\u{FFFC}", &[Some(3)]), format!("a{}b", mark(3)));
+        assert_eq!(marks_from_places("a\u{FFFC}b\u{FFFC}", &[Some(f(3))]), format!("a{}b", mark(f(3))));
     }
 }

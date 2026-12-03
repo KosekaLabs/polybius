@@ -62,7 +62,7 @@ pub struct AddressRewrite {
     /// names them through their renames (shown by their username now), never whoever takes the one they gave up. None
     /// for any other target, and for a username no one had then: it names whoever has that username now, and the
     /// server names them by their id at its next start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::id::user_if_kept")]
     pub party: Option<Id>,
 }
 
@@ -402,6 +402,7 @@ pub enum MirrorBaseCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::u;
 
     #[test]
     fn a_rewrite_kept_before_rewrites_named_their_party_is_read() {
@@ -409,7 +410,7 @@ mod tests {
         assert_eq!(kept, AddressRewrite { from: "*@old.example".into(), to: "github:ada".into(), party: None });
         // Written again, it is as it was.
         assert_eq!(serde_json::to_string(&kept).unwrap(), r#"{"from":"*@old.example","to":"github:ada"}"#);
-        let named = AddressRewrite { party: Some(7), ..kept };
+        let named = AddressRewrite { party: Some(u(7)), ..kept };
         assert_eq!(serde_json::from_str::<AddressRewrite>(&serde_json::to_string(&named).unwrap()).unwrap(), named);
     }
 
@@ -447,7 +448,7 @@ mod tests {
             on: false,
         };
         let mut mirror = Mirror {
-            channel_id: 1,
+            channel_id: crate::testing::c(1),
             settings: settings.clone(),
             defaults: settings,
             base: None,

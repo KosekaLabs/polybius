@@ -95,3 +95,7 @@ web-sys = { version = "0.3.107", features = [
   "AbortController",
   "AbortSignal",
 ] }
+
+[dev-dependencies]
+# The identifiers tests name records by, shared with the server's tests.
+polybius-protocol = { workspace = true, features = ["testing"] }

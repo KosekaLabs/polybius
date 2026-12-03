@@ -12,12 +12,12 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::{Json, extract::State};
-use polybius_protocol::{ChannelOrder, Event, Id, User};
+use polybius_protocol::{ChannelOrder, Event, Id, Kind, Named, User};
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, set_setting, setting},
+    db::{Db, RowIds, set_setting, setting},
     error::{ApiError, ApiResult, to_completion},
 };
 
@@ -28,9 +28,10 @@ const SETTING: &str = "channel_order";
 /// never lose one another.
 static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The ids a kept order lists, in order (anything else in it is skipped).
+/// The channels a kept order lists, in order, by their identifiers or the numbers they had (anything else in it is
+/// skipped).
 fn parse(raw: &str) -> Vec<Id> {
-    raw.split(',').filter_map(|id| id.trim().parse().ok()).collect()
+    raw.split(',').filter_map(|id| Named::parse(id.trim())).map(|named| named.id(Kind::Channel)).collect()
 }
 
 /// An order as it is kept.
@@ -68,7 +69,7 @@ async fn by_name(db: &Db) -> ApiResult<Vec<Id>> {
         .await?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await? {
-        ids.push(row.get(0)?);
+        ids.push(row.id(0)?);
     }
     Ok(ids)
 }
@@ -85,7 +86,7 @@ async fn memberships(db: &Db) -> ApiResult<HashMap<Id, HashSet<Id>>> {
     let mut rows = conn.query("SELECT user_id, channel_id FROM members", ()).await?;
     let mut all: HashMap<Id, HashSet<Id>> = HashMap::new();
     while let Some(row) = rows.next().await? {
-        all.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        all.entry(row.id(0)?).or_default().insert(row.id(1)?);
     }
     Ok(all)
 }
@@ -186,20 +187,23 @@ mod tests {
 
     #[test]
     fn a_kept_order_places_the_channels_and_the_others_follow_by_name() {
+        use crate::ids::c;
         // Nothing kept: by name.
-        assert_eq!(arrange(&[], &[3, 1, 2]), [3, 1, 2]);
+        assert_eq!(arrange(&[], &[c(3), c(1), c(2)]), [c(3), c(1), c(2)]);
         // A channel gone, one twice, one not kept yet.
-        assert_eq!(arrange(&[2, 9, 3, 2], &[3, 1, 2]), [2, 3, 1]);
-        assert_eq!(parse(" 4,x,5,,6 "), [4, 5, 6]);
-        assert_eq!(format(&[4, 5, 6]), "4,5,6");
+        assert_eq!(arrange(&[c(2), c(9), c(3), c(2)], &[c(3), c(1), c(2)]), [c(2), c(3), c(1)]);
+        // Kept as the numbers they had, or as their identifiers.
+        assert_eq!(parse(&format!(" 4,x,{},,6 ", c(5))), [c(4), c(5), c(6)]);
+        assert_eq!(format(&[c(4), c(5), c(6)]), format!("{},{},{}", c(4), c(5), c(6)));
     }
 
     #[test]
     fn channels_moved_take_the_places_they_held() {
-        assert_eq!(merge(&[1, 2, 3, 4], &[3, 1, 2, 4]), [3, 1, 2, 4]);
+        use crate::ids::c;
+        assert_eq!(merge(&[c(1), c(2), c(3), c(4)], &[c(3), c(1), c(2), c(4)]), [c(3), c(1), c(2), c(4)]);
         // The admin is not in 2 and 4: they stay where they were.
-        assert_eq!(merge(&[1, 2, 3, 4, 5], &[5, 3, 1]), [5, 2, 3, 4, 1]);
-        assert_eq!(merge(&[1, 2, 3], &[]), [1, 2, 3]);
+        assert_eq!(merge(&[c(1), c(2), c(3), c(4), c(5)], &[c(5), c(3), c(1)]), [c(5), c(2), c(3), c(4), c(1)]);
+        assert_eq!(merge(&[c(1), c(2), c(3)], &[]), [c(1), c(2), c(3)]);
     }
 
     /// What each party heard of the order, by whom.
@@ -228,7 +232,7 @@ mod tests {
 
         // Only the admin sets it, with channels there are, each once.
         assert!(matches!(reorder(&state, bo, &[alpha, zed]).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(reorder(&state, ada, &[alpha, 999]).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(reorder(&state, ada, &[alpha, crate::ids::c(999)]).await, Err(ApiError::BadRequest(_))));
         assert!(matches!(reorder(&state, ada, &[alpha, alpha]).await, Err(ApiError::BadRequest(_))));
         let mut events = state.live.listen();
         assert_eq!(reorder(&state, ada, &[mid, zed, alpha]).await.unwrap(), [mid, zed, alpha]);
@@ -270,10 +274,14 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                 VALUES ('channel', 'web', 'Web', 1, 0), ('channel', 'apps', 'Apps', 1, 0), ('direct', '', '', 1, 0);",
-            )
+            .execute_batch(&format!(
+                "INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                 VALUES ('{}', 'channel', 'web', 'Web', 1, 0), ('{}', 'channel', 'apps', 'Apps', 1, 0),
+                        ('{}', 'direct', '', '', 1, 0);",
+                crate::ids::c(1),
+                crate::ids::c(2),
+                crate::ids::c(3),
+            ))
             .await
             .unwrap();
         let ids = by_name(&state.db).await.unwrap();

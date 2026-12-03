@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{PERMISSION, TERMINAL, lowercase_first};
 use crate::{
     AppState,
-    db::Db,
+    db::{Db, RowIds},
     error::ApiResult,
 };
 
@@ -51,7 +51,8 @@ impl Kept {
         let kept: Value = serde_json::from_str(&self.summary).ok()?;
         let lines = kept["lines"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         let name = kept["session"].as_str().unwrap_or_default().to_owned();
-        Some((kept["id"].as_i64()?, name, kept["ended"].as_bool().unwrap_or(false), lines))
+        let id = polybius_protocol::id::terminal_as_kept(kept["id"].clone()).ok()?;
+        Some((id, name, kept["ended"].as_bool().unwrap_or(false), lines))
     }
 
     /// What it asks, in words, short: `run this command \`cargo test\``.
@@ -87,12 +88,12 @@ fn last_lines(lines: usize) -> String {
 
 /// The columns `Kept` reads, from `agent_requests r` (its first card), its card's message `m` and its decider `u`.
 const KEPT: &str = "SELECT r.request_id, r.kind, r.action, r.summary, r.state, u.display_name, r.decided_at,
-        r.created_at, r.agent_id, r.asked_by, COALESCE(r.asked_in, m.channel_id), r.asked_thread, r.result
+        r.created_at, r.agent_id, r.asked_by, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, r.result
     FROM agent_requests r JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.decided_by";
 
 fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
     Ok(Kept {
-        id: row.get(0)?,
+        id: row.id(0)?,
         kind: row.get(1)?,
         action: row.get(2)?,
         summary: row.get(3)?,
@@ -100,10 +101,10 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
         decided_by: row.get(5)?,
         decided_at: row.get(6)?,
         made_at: row.get(7)?,
-        agent: row.get(8)?,
-        asked_by: row.get(9)?,
-        asked_in: row.get(10)?,
-        asked_thread: row.get(11)?,
+        agent: row.id_if_any(8)?,
+        asked_by: row.id_if_any(9)?,
+        asked_in: row.id(10)?,
+        asked_thread: row.id_if_any(11)?,
         result: row.get(12)?,
     })
 }
@@ -124,10 +125,10 @@ pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) ->
     let mut rows = conn
         .query(
             format!(
-                "{KEPT} WHERE r.message_id = r.request_id AND r.agent_id = ?1 AND (?2 = 0 OR r.request_id = ?2)
-                 ORDER BY r.request_id DESC LIMIT ?3"
+                "{KEPT} WHERE r.message_id = r.request_id AND r.agent_id = ?1 AND (?2 = '' OR r.request_id = ?2)
+                 ORDER BY m.created_at DESC LIMIT ?3"
             ),
-            (agent, one.unwrap_or(0), limit),
+            (agent, crate::db::key_of(one), limit),
         )
         .await?;
     let mut found = Vec::new();

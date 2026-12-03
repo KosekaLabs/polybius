@@ -463,14 +463,15 @@ mod tests {
         assert_eq!(day_words(&busy), "93 % from the cache · 35K written · 412 requests · 200K by subagents");
         let place = UsagePlace {
             place: "@ada".to_owned(),
-            thread_root: Some(7),
+            channel_id: polybius_protocol::testing::c(3),
+            thread_root: Some(polybius_protocol::testing::m(7)),
             requests: 1,
             read: 1_900_000,
             written: 60_000,
-            ..UsagePlace::default()
+            subagent_tokens: 0,
         };
         assert_eq!(place_name(&place), "@ada, in a thread");
         assert_eq!(place_words(&place), "1.9M read · 60K written · 1 request");
-        assert_eq!(place_name(&UsagePlace { place: "#design".to_owned(), ..UsagePlace::default() }), "#design");
+        assert_eq!(place_name(&UsagePlace { place: "#design".to_owned(), thread_root: None, ..place }), "#design");
     }
 }

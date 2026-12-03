@@ -300,6 +300,8 @@ struct Draft {
     path: String,
     content: String,
     version: String,
+    /// (As a version before people had identifiers wrote it, too.)
+    #[serde(deserialize_with = "polybius_protocol::id::user_as_kept")]
     user_id: Id,
     author: String,
     address: String,
@@ -558,8 +560,9 @@ fn internal(what: &str, error: &std::io::Error) -> ApiError {
 pub async fn tree(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<Vec<Entry>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
     let found = items(&state.git, &repo, tip.as_deref()).await?;
@@ -598,9 +601,10 @@ pub async fn tree(
 pub async fn read_note(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Json<NoteContent>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     if !opens_as_text(&path) {
@@ -629,10 +633,11 @@ pub async fn read_note(
 pub async fn save_note(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
     Json(form): Json<SaveNote>,
 ) -> ApiResult<Json<NoteContent>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&query.path)?;
@@ -707,9 +712,10 @@ pub async fn save_note(
 pub async fn create_folder(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<NewFolder>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&form.path)?;
@@ -734,9 +740,10 @@ pub async fn create_folder(
 pub async fn move_entry(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<MoveEntry>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let (from, to) = (clean_path(&form.from)?, clean_path(&form.to)?);
@@ -830,9 +837,10 @@ async fn retitled(git: &Git, repo: &FsPath, object: &str, name: &str) -> ApiResu
 pub async fn delete_entry(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&query.path)?;
@@ -871,9 +879,10 @@ pub async fn delete_entry(
 pub async fn archive_entry(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Json<polybius_protocol::Archived>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let kept = archive_path(&state, &channel, &repo, &query.path, &me, None).await?;
@@ -949,9 +958,10 @@ pub async fn archive_path(
 pub async fn raw(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Response> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
@@ -992,9 +1002,10 @@ pub async fn raw(
 pub async fn archive(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
 ) -> ApiResult<Response> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     let (_, tip) = main_branch(&state.git, &repo).await?;
@@ -1026,10 +1037,11 @@ const ARCHIVE_MOST: usize = 4 * crate::files::MAX_UPLOAD;
 pub async fn upload_raw(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<PathQuery>,
     body: Body,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repo) = files_of(&state, id, &me).await?;
     let path = clean_path(&query.path)?;
     // Streamed beside the repository under a name of its own, then written into it by git (and removed).
@@ -1070,9 +1082,10 @@ pub async fn upload_raw(
 pub async fn set_icon(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<SetIcon>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (channel, repo) = files_of(&state, id, &me).await?;
         let path = clean_path(&form.path)?;
@@ -1230,6 +1243,7 @@ fn walk_folder(root: &FsPath) -> std::io::Result<Walked> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn paths_are_checked() {
@@ -1306,7 +1320,7 @@ mod tests {
     async fn a_note_renamed_takes_its_name_as_its_title() {
         let (state, _data, users) = crate::agent_tools::tests::workspace("note-title").await;
         let ada = &users[0];
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         crate::repos::establish(&state, general.id).await.unwrap();
         let repo = state.git.path_of(general.id);
         let seeded = [(".polybius/Plan.md", "---\ntags: [a]\n---\n# Plan\n\nText\n"), ("notes/Plan.md", "# Plan\n")];
@@ -1321,7 +1335,7 @@ mod tests {
         commit_change(&state.git, &repo, &branch, tip.as_deref(), &[], &added, "Seed", &identity).await.unwrap();
         let rename = |from: &str, to: &str| {
             let form = MoveEntry { from: from.to_owned(), to: to.to_owned(), before: None };
-            move_entry(State(state.clone()), CurrentUser(ada.clone()), Path(general.id), Json(form))
+            move_entry(State(state.clone()), CurrentUser(ada.clone()), Path(polybius_protocol::Named::Id(general.id)), Json(form))
         };
 
         // A note renamed: its title follows, in the same commit, its front matter and text kept.
@@ -1337,7 +1351,7 @@ mod tests {
     async fn a_path_archived_is_kept_whole_outside_then_taken_out_of_the_repository() {
         let (state, data, users) = crate::agent_tools::tests::workspace("archive-path").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         crate::repos::establish(&state, general.id).await.unwrap();
         let repo = state.git.path_of(general.id);
         // Four files, one of them in a folder inside another.

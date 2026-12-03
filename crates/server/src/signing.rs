@@ -814,9 +814,12 @@ pub(crate) mod tests {
         let bo_s_line = format!("ada@{host} namespaces=\"git\",valid-after=\"{after}\" {bo_key}");
         assert_eq!(lines("ada", &bo_key), [bo_s_line], "{text}");
         let until = stamp((taken - 1).div_euclid(1000));
-        let ada_s_line = format!("ada@{host} namespaces=\"git\",valid-before=\"{until}\" {ada_key}");
+        // (Each held from the second their account was made, the first: the fixture made them at its first moments.)
+        let born = stamp(1);
+        let ada_s_line = format!("ada@{host} namespaces=\"git\",valid-after=\"{born}\",valid-before=\"{until}\" {ada_key}");
         assert_eq!(lines("ada", &ada_key), [ada_s_line], "{text}");
-        assert_eq!(lines("bo", &bo_key), [format!("bo@{host} namespaces=\"git\" {bo_key}")], "{text}");
+        let bo_line = format!("bo@{host} namespaces=\"git\",valid-after=\"{born}\" {bo_key}");
+        assert_eq!(lines("bo", &bo_key), [bo_line], "{text}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

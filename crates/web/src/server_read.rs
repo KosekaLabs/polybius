@@ -223,7 +223,9 @@ mod tests {
             tool: tool.into(),
             arguments: arguments.into(),
             outcome: "ok".into(),
-            ..ServerCall::default()
+            at: 0,
+            asked_by: polybius_protocol::testing::u(1),
+            bytes: 0,
         };
         assert_eq!(shown_call(&call("server_run", "journalctl -n 50")), "journalctl -n 50");
         assert_eq!(shown_call(&call("server_read", "/var/log/syslog offset=10")), "read /var/log/syslog offset=10");

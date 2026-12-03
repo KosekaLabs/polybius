@@ -515,11 +515,12 @@ mod tests {
         }
         assert_eq!(Reading::named("read"), Some(Reading::Read));
         assert_eq!(Reading::named("write"), None);
+        let channel = polybius_protocol::testing::c(2);
         assert_eq!(
-            Reading::Read.url(2, "audit/loop runs/curve.json"),
-            format!("/api/channels/2/data/file?path=audit/loop%20runs/curve.json&largest={READ_LARGEST}")
+            Reading::Read.url(channel, "audit/loop runs/curve.json"),
+            format!("/api/channels/{channel}/data/file?path=audit/loop%20runs/curve.json&largest={READ_LARGEST}")
         );
-        assert_eq!(Reading::List.url(2, ""), "/api/channels/2/data/list?path=");
+        assert_eq!(Reading::List.url(channel, ""), format!("/api/channels/{channel}/data/list?path="));
     }
 
     #[test]

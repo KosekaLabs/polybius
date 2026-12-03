@@ -7,6 +7,36 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use mabe::{Context, Result};
 use tokio::sync::{Mutex, MutexGuard};
 
+/// Reading a record's identifier from a row: kept as text (see `polybius_protocol::Id`).
+pub trait RowIds {
+    /// The identifier in column `column`.
+    fn id(&self, column: usize) -> turso::Result<polybius_protocol::Id>;
+    /// The identifier in column `column`, if there is one there (`NULL` or empty: none).
+    fn id_if_any(&self, column: usize) -> turso::Result<Option<polybius_protocol::Id>>;
+}
+
+impl RowIds for turso::Row {
+    fn id(&self, column: usize) -> turso::Result<polybius_protocol::Id> {
+        self.id_if_any(column)?.ok_or_else(|| turso::Error::ConversionFailure(format!("no identifier in column {column}")))
+    }
+
+    fn id_if_any(&self, column: usize) -> turso::Result<Option<polybius_protocol::Id>> {
+        match self.get::<Option<String>>(column)? {
+            None => Ok(None),
+            Some(text) if text.is_empty() => Ok(None),
+            Some(text) => {
+                text.parse().map(Some).map_err(|e: polybius_protocol::NotAnId| turso::Error::ConversionFailure(e.to_string()))
+            }
+        }
+    }
+}
+
+/// An identifier where a key cannot hold `NULL` (a place's thread: none for the conversation outside threads): `''`
+/// for none (`RowIds::id_if_any` reads it back as none).
+pub fn key_of(id: Option<polybius_protocol::Id>) -> turso::Value {
+    turso::Value::Text(id.map(|id| id.to_string()).unwrap_or_default())
+}
+
 /// One step of a database's schema (`MIGRATIONS`, `accounts::ACCOUNT_MIGRATIONS`), run in a transaction of its own.
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
@@ -968,6 +998,15 @@ Retired: agents no longer ask for this, so nothing was done.'
     "),
     // 56: each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
     Step::Prepared(task_ids, TASK_IDS),
+    // 57: each message and each file named by an identifier, never by a number; messages kept in the order they were
+    // posted by their moments, no two the same: see `renumber::messages`.
+    Step::Prepared(crate::renumber::messages::prepare, crate::renumber::messages::SQL),
+    // 58: each channel named by an identifier, the one its folder was named by already: see `renumber::channels`.
+    Step::Prepared(crate::renumber::channels::prepare, crate::renumber::channels::SQL),
+    // 59: each person and agent named by an identifier, as the accounts name them, and with them the records still
+    // numbered (memories, jobs, notices, pull requests, the journals' batches and moves); memories kept in the order
+    // they were written by their moments, no two the same: see `renumber::people`.
+    Step::Prepared(crate::renumber::people::prepare, crate::renumber::people::SQL),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
@@ -1276,15 +1315,90 @@ pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::erro
     Ok(())
 }
 
+/// Every column of the database `db` that may hold a record's number rather than its identifier (see the tests that
+/// guard the schemas): a primary key or a column naming a record (`id`, `…_id`, `…_by`) declared `INTEGER`, as
+/// `table.column`, and each table that still counts its rows (`AUTOINCREMENT`), as `table` alone.
+#[cfg(test)]
+pub(crate) async fn numbered_columns(db: &Db) -> Vec<String> {
+    let conn = db.conn().await;
+    let mut tables = Vec::new();
+    let sql = "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    let mut rows = conn.query(sql, ()).await.unwrap();
+    while let Some(row) = rows.next().await.unwrap() {
+        tables.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
+    }
+    drop(rows);
+    let mut found = Vec::new();
+    for (table, made) in tables {
+        if made.to_uppercase().contains("AUTOINCREMENT") {
+            found.push(table.clone());
+        }
+        let sql = format!("SELECT name, type, pk FROM pragma_table_info('{table}')");
+        let mut rows = conn.query(&sql, ()).await.unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            let (name, kind, pk) = (row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap(), row.get::<i64>(2).unwrap());
+            let names = name == "id" || name.ends_with("_id") || name.ends_with("_by");
+            if kind.eq_ignore_ascii_case("INTEGER") && (names || pk > 0) {
+                found.push(format!("{table}.{name}"));
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     /// What a query counting rows answers.
     async fn count(db: &Db, sql: &str) -> i64 {
         let conn = db.conn().await;
         let mut rows = conn.query(sql, ()).await.unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    /// No record of a workspace is named by a number once it is migrated: no key, and no column naming a record, is
+    /// an integer, and no table counts its rows. What is listed holds no record's name: a day or a moment a row is of,
+    /// a version within its record (a memory's revision, a message's edit), someone else's number (GitHub's), or the old
+    /// numbers kept to say which identifier replaced each.
+    #[tokio::test]
+    async fn no_record_of_a_workspace_is_named_by_a_number() {
+        let folder = std::env::temp_dir().join(format!("polybius-numbered-columns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
+        let found = numbered_columns(&db).await;
+        let named_by_no_record = [
+            "agent_usage.day",
+            "connected_time.start",
+            "former_members.archived_at",
+            "legacy_ids.number",
+            "memory_revisions.revision",
+            "message_edits.n",
+            "task_numbers.number",
+            "users.github_id",
+        ];
+        assert_eq!(found, named_by_no_record);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn an_identifier_is_kept_as_text_and_read_back() {
+        let db = turso::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE t (n INTEGER, id TEXT)", ()).await.unwrap();
+        let id = crate::ids::new();
+        conn.execute("INSERT INTO t VALUES (1, ?1), (2, NULL), (3, ''), (4, 'not one')", [id]).await.unwrap();
+        let mut rows = conn.query("SELECT id FROM t ORDER BY n", ()).await.unwrap();
+        let mut read = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            read.push((row.id_if_any(0).ok().flatten(), row.id(0).is_ok()));
+        }
+        assert_eq!(read, [(Some(id), true), (None, false), (None, false), (None, false)]);
+        let mut rows = conn.query("SELECT id FROM t WHERE n = 4", ()).await.unwrap();
+        assert!(rows.next().await.unwrap().unwrap().id_if_any(0).is_err(), "what is not one is refused");
     }
 
     #[tokio::test]
@@ -1319,12 +1433,13 @@ mod tests {
         let people = crate::auth::all_users(&db).await.unwrap();
         let roles: Vec<_> = people.iter().map(|u| (u.username.as_str(), u.role)).collect();
         assert_eq!(roles, [("ada", polybius_protocol::Role::Head), ("bo", polybius_protocol::Role::Member)]);
-        let channel = crate::chat::channel_by_id(&db, 1).await.unwrap().unwrap();
-        assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[1, 2][..]));
-        assert_eq!(channel.leads, [1]);
+        let channel = crate::chat::channel_by_id(&db, c(1)).await.unwrap().unwrap();
+        assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[u(1), u(2)][..]));
+        assert_eq!(channel.leads, [u(1)]);
         assert_eq!(channel.repository.map(|r| r.name).as_deref(), Some("plans"));
-        assert_eq!((channel.created_by, channel.archived_at), (1, None));
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM repositories WHERE created_by = 1 AND created_at = 3").await, 1);
+        assert_eq!((channel.created_by, channel.archived_at), (u(1), None));
+        let made = format!("SELECT COUNT(*) FROM repositories WHERE created_by = '{}' AND created_at = 3", u(1));
+        assert_eq!(count(&db, &made).await, 1);
         // What went is no longer there, and a repository's name is still its own alone.
         let gone = [
             "SELECT password_hash FROM users",
@@ -1344,8 +1459,8 @@ mod tests {
         for sql in gone {
             assert!(conn.query(sql, ()).await.is_err(), "{sql}");
         }
-        let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (2, 'plans', 1, 4)";
-        assert!(conn.execute(twice, ()).await.is_err());
+        let twice = "INSERT INTO repositories (channel_id, name, created_by, created_at) VALUES (?1, 'plans', ?2, 4)";
+        assert!(conn.execute(twice, (c(2), u(1))).await.is_err());
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
@@ -1387,7 +1502,8 @@ mod tests {
         }
         let rehearsed = Db::rehearse(&copy.to_string_lossy(), MIGRATIONS).await.unwrap();
         assert_eq!((rehearsed.before, rehearsed.after), (version - 1, MIGRATIONS.len()));
-        let db = Db::open(&path).await.unwrap();
+        // (Read as the step left it: the sessions kept through a restart go at a later one, `renumber::messages`.)
+        let db = Db::open_before(&path, version + 1).await.unwrap();
         let named = async |db: &Db| {
             let conn = db.conn().await;
             let mut rows = conn.query("SELECT id, title FROM tasks ORDER BY created_at", ()).await.unwrap();
@@ -1403,8 +1519,13 @@ mod tests {
         assert_eq!(titles, ["A team lunch", "The search", "The header"]);
         assert!(tasks.iter().all(|(id, _)| crate::ids::is_id(id)), "{tasks:?}");
         assert!(tasks[0].0 != tasks[1].0 && tasks[1].0 != tasks[2].0 && tasks[0].0 != tasks[2].0);
-        let header = crate::tasks::task(&db, &tasks[2].0).await.unwrap().unwrap();
-        assert_eq!((header.title.as_str(), header.channel_id, header.closed_at), ("The header", Some(3), Some(40)));
+        // (Its channel still by its number: channels are named by identifiers at a later step, `renumber::channels`.)
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT title, channel_id, closed_at FROM tasks WHERE id = ?1", [tasks[2].0.as_str()]).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let header: (String, i64, Option<i64>) = (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap());
+        drop((row, rows, conn));
+        assert_eq!(header, ("The header".to_owned(), 3, Some(40)));
         // No number is left, nor its counter, nor what the step made on its way.
         assert_eq!(count(&db, "SELECT COUNT(*) FROM tasks WHERE typeof(id) <> 'text'").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'tasks'").await, 0);
@@ -1428,10 +1549,11 @@ mod tests {
         assert_eq!(record["subagents"]["finished"][0]["reviewed"], tasks[1].0.as_str());
         assert!(record["subagents"]["finished"][1]["reviewed"].is_null());
         assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session WHERE agent_id = 5 AND record = '[1, 2]'").await, 1);
-        // Opened again, every task keeps its identifier.
+        // Opened again, through every step, every task keeps its identifier.
         drop(db);
         let db = Db::open(&path).await.unwrap();
         assert_eq!(named(&db).await, tasks);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session").await, 0);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }

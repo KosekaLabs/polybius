@@ -312,8 +312,9 @@ pub struct DataQuery {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<DataFolder>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, folder) = data_of(&state, id, &me).await?;
     let exists = there(&folder);
     let (size, files) = if exists { measured(folder.clone()).await } else { (0, 0) };
@@ -327,9 +328,10 @@ pub async fn view(
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<DataQuery>,
 ) -> ApiResult<Json<DataListing>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, folder) = data_of(&state, id, &me).await?;
     let parts = parts_of(&query.path)?;
     if parts.is_empty() && !there(&folder) {
@@ -344,9 +346,10 @@ pub async fn list(
 pub async fn file(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(query): Query<DataQuery>,
 ) -> ApiResult<Response> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, folder) = data_of(&state, id, &me).await?;
     let mut parts = parts_of(&query.path)?;
     let name = parts.pop().ok_or_else(|| ApiError::NotFound("Name a file of the data folder.".into()))?;
@@ -400,6 +403,7 @@ pub async fn file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     /// A data folder to read, `folder`: folders and files, a link to a folder outside (in `root`) and one to a file
     /// outside.
@@ -425,7 +429,7 @@ mod tests {
         let own = root.join("channels").join(crate::layout::channel_folder(general.id));
         assert_eq!(state.layout.channel(&general), Some(own.clone()));
         assert_eq!(state.layout.channel_data(&general), Some(own.join("data")));
-        let direct = crate::chat::channel_by_id(&state.db, 4).await.unwrap().unwrap();
+        let direct = crate::chat::channel_by_id(&state.db, c(4)).await.unwrap().unwrap();
         assert_eq!(state.layout.channel_data(&direct), None, "a direct conversation has none");
         // Whatever it is called: its folder never moves.
         let renamed = Channel { name: "../up".into(), display_name: "Up".into(), ..general.clone() };
@@ -516,15 +520,15 @@ mod tests {
     async fn a_channels_people_read_its_data_and_download_its_files() {
         let (state, data, users) = crate::agent_tools::tests::workspace("data-routes").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let get = |who: &User| view(State(state.clone()), CurrentUser(who.clone()), Path(general.id));
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let get = |who: &User| view(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(general.id)));
         let list_at = |who: &User, path: &str| {
             let query = Query(DataQuery { path: path.to_owned(), largest: None });
-            list(State(state.clone()), CurrentUser(who.clone()), Path(general.id), query)
+            list(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(general.id)), query)
         };
         let download_at_most = |who: &User, path: &str, largest: Option<u64>| {
             let query = Query(DataQuery { path: path.to_owned(), largest });
-            file(State(state.clone()), CurrentUser(who.clone()), Path(general.id), query)
+            file(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(general.id)), query)
         };
         let download = |who: &User, path: &str| download_at_most(who, path, None);
         // Not there yet: nothing in it, and nothing to list.

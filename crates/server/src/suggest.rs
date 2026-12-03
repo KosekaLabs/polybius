@@ -28,7 +28,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Bound,
     sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -38,13 +38,15 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{EditSuggestions, Event, Id, Message, SuggestFor, Suggestion, Suggestions, words::words};
+use polybius_protocol::{
+    EditSuggestions, Event, Id, Message, SuggestFor, Suggestion, Suggestions, Timestamp, words::words,
+};
 use unicode_normalization::{IsNormalized, UnicodeNormalization, char::is_combining_mark, is_nfc_quick};
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, set_setting, setting},
+    db::{Db, RowIds, set_setting, setting},
     error::{ApiError, ApiResult},
     live::Live,
 };
@@ -109,9 +111,10 @@ pub async fn edit(
 pub async fn suggest(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<SuggestFor>,
 ) -> ApiResult<Json<Suggestion>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let nothing = || Ok(Json(Suggestion::default()));
     if me.is_agent {
         return nothing();
@@ -192,9 +195,11 @@ fn tail(text: &str, max: usize) -> String {
 // ---------------------------------------------------------------------------------------------------------------------
 // What is learned from.
 
-/// A message the person wrote, as learned: its id, its place, its thread, and its words.
+/// A message the person wrote, as learned: its id, its moment (its position among messages), its place, its thread,
+/// and its words.
 struct Written {
     id: Id,
+    at: Timestamp,
     channel_id: Id,
     thread_root: Option<Id>,
     text: String,
@@ -244,34 +249,40 @@ async fn learn(db: &Db, user: Id, limits: Limits) -> ApiResult<(Vec<Written>, bo
     let batch_size = i64::try_from(limits.batch).unwrap_or(i64::MAX);
     let mut written = Vec::new();
     let mut words = 0;
-    let mut before = Id::MAX;
+    let mut before = Timestamp::MAX;
     loop {
         let conn = db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT m.id, m.channel_id, m.thread_root, m.body FROM messages m
-                 WHERE m.author_id = ?1 AND m.id < ?2 AND m.push IS NULL AND m.via_agent IS NULL
+                "SELECT m.id, m.created_at, m.channel_id, m.thread_root, m.body FROM messages m
+                 WHERE m.author_id = ?1 AND m.created_at < ?2 AND m.push IS NULL AND m.via_agent IS NULL
                    AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.message_id = m.id)
-                 ORDER BY m.id DESC LIMIT ?3",
+                 ORDER BY m.created_at DESC LIMIT ?3",
                 (user, before, batch_size),
             )
             .await?;
         let mut batch = Vec::new();
         while let Some(row) = rows.next().await? {
-            batch.push(Written { id: row.get(0)?, channel_id: row.get(1)?, thread_root: row.get(2)?, text: row.get(3)? });
+            batch.push(Written {
+                id: row.id(0)?,
+                at: row.get(1)?,
+                channel_id: row.id(2)?,
+                thread_root: row.id_if_any(3)?,
+                text: row.get(4)?,
+            });
         }
         drop(rows);
-        let Some(last) = batch.last().map(|w| w.id) else { break };
+        let Some(last) = batch.last().map(|w| w.at) else { break };
         let mut transcripts: HashMap<Id, Vec<String>> = HashMap::new();
         let mut rows = conn
             .query(
                 "SELECT a.message_id, a.transcript FROM attachments a JOIN messages m ON m.id = a.message_id
-                 WHERE m.author_id = ?1 AND m.id < ?2 AND m.id >= ?3 AND a.transcript IS NOT NULL",
+                 WHERE m.author_id = ?1 AND m.created_at < ?2 AND m.created_at >= ?3 AND a.transcript IS NOT NULL",
                 (user, before, last),
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            transcripts.entry(row.get(0)?).or_default().push(row.get(1)?);
+            transcripts.entry(row.id(0)?).or_default().push(row.get(1)?);
         }
         drop(rows);
         drop(conn);
@@ -494,8 +505,10 @@ struct Form {
     elsewhere: u32,
 }
 
-/// What was learned of one message: its place, its thread, and its words (each a word and the form it had).
+/// What was learned of one message: its moment, its place, its thread, and its words (each a word and the form it
+/// had).
 struct Learnt {
+    at: Timestamp,
     place: u32,
     thread: Option<Id>,
     words: Box<[(Key, u16)]>,
@@ -532,16 +545,18 @@ struct Counts {
     gathered: Option<Vec<Gram>>,
     /// Each conversation's number in `grams`.
     places: HashMap<Id, u32>,
-    /// The messages learned, by id: the oldest first.
-    learned: BTreeMap<Id, Learnt>,
+    /// The messages learned, by id.
+    learned: HashMap<Id, Learnt>,
+    /// The same, by their moments: the oldest first.
+    order: BTreeMap<Timestamp, Id>,
     /// The replies learned, by the first message of their thread.
-    replies: BTreeSet<(Id, Id)>,
+    replies: HashMap<Id, HashSet<Id>>,
     /// How many words were learned.
     tokens: usize,
     /// How many words it learns at most: past them, the oldest messages are let go.
     limit: usize,
-    /// The messages before it are not learned (the oldest were let go, or never read); 0: all are.
-    oldest: Id,
+    /// The messages posted before this moment are not learned (the oldest were let go, or never read); 0: all are.
+    oldest: Timestamp,
     /// How the person begins a sentence: with a capital, or not.
     starts: (u32, u32),
 }
@@ -558,8 +573,9 @@ impl Counts {
             grams: BTreeMap::new(),
             gathered: None,
             places: HashMap::new(),
-            learned: BTreeMap::new(),
-            replies: BTreeSet::new(),
+            learned: HashMap::new(),
+            order: BTreeMap::new(),
+            replies: HashMap::new(),
             tokens: 0,
             limit,
             oldest: 0,
@@ -577,8 +593,8 @@ impl Counts {
         let mut counts = Self { gathered: Some(Vec::new()), ..Self::new(limit) };
         let mut last = None;
         for message in written {
-            counts.learn(message.id, message.channel_id, message.thread_root, &message.text);
-            last = Some(message.id);
+            counts.learn(&message);
+            last = Some(message.at);
         }
         // (Sorted, then counted in one pass: much quicker than one by one into the tree.)
         let mut gathered = counts.gathered.take().unwrap_or_default();
@@ -657,9 +673,10 @@ impl Counts {
         *self.places.entry(channel_id).or_insert(next)
     }
 
-    /// Counts the message `id` (or counts it anew, as it is now), then lets go of the oldest past the limit.
-    fn learn(&mut self, id: Id, channel_id: Id, thread: Option<Id>, text: &str) {
-        if id < self.oldest {
+    /// Counts the message `message` (or counts it anew, as it is now), then lets go of the oldest past the limit.
+    fn learn(&mut self, message: &Written) {
+        let &Written { id, at, channel_id, thread_root: thread, ref text } = message;
+        if at < self.oldest {
             return;
         }
         self.unlearn(id);
@@ -676,9 +693,10 @@ impl Counts {
         self.count(place, &words, true);
         self.tokens += words.len();
         if let Some(root) = thread {
-            self.replies.insert((root, id));
+            self.replies.entry(root).or_default().insert(id);
         }
-        self.learned.insert(id, Learnt { place, thread, words });
+        self.learned.insert(id, Learnt { at, place, thread, words });
+        self.order.insert(at, id);
         // (While first learned, all at once at the end: the runs are not counted yet.)
         if self.gathered.is_none() {
             self.trim();
@@ -689,9 +707,11 @@ impl Counts {
     /// are not learned from then on.
     fn trim(&mut self) {
         while self.tokens > self.limit {
-            let Some((id, learnt)) = self.learned.pop_first() else { break };
-            self.uncount(id, learnt);
-            self.oldest = self.oldest.max(id + 1);
+            let Some((at, id)) = self.order.pop_first() else { break };
+            if let Some(learnt) = self.learned.remove(&id) {
+                self.uncount(id, learnt);
+            }
+            self.oldest = self.oldest.max(at + 1);
         }
     }
 
@@ -699,8 +719,7 @@ impl Counts {
     /// message).
     fn forget(&mut self, id: Id) {
         self.unlearn(id);
-        let replies: Vec<Id> = self.replies.range((id, Id::MIN)..=(id, Id::MAX)).map(|(_, reply)| *reply).collect();
-        for reply in replies {
+        for reply in self.replies.remove(&id).unwrap_or_default() {
             self.unlearn(reply);
         }
     }
@@ -708,6 +727,7 @@ impl Counts {
     /// Takes the message `id` alone out of the counts.
     fn unlearn(&mut self, id: Id) {
         if let Some(learnt) = self.learned.remove(&id) {
+            self.order.remove(&learnt.at);
             self.uncount(id, learnt);
         }
     }
@@ -716,8 +736,13 @@ impl Counts {
     fn uncount(&mut self, id: Id, learnt: Learnt) {
         self.count(learnt.place, &learnt.words, false);
         self.tokens -= learnt.words.len();
-        if let Some(root) = learnt.thread {
-            self.replies.remove(&(root, id));
+        if let Some(root) = learnt.thread
+            && let Some(replies) = self.replies.get_mut(&root)
+        {
+            replies.remove(&id);
+            if replies.is_empty() {
+                self.replies.remove(&root);
+            }
         }
     }
 
@@ -733,7 +758,7 @@ impl Counts {
     /// Takes in a change heard while it was learned.
     fn apply(&mut self, change: Change) {
         match change {
-            Change::Learn(message) => self.learn(message.id, message.channel_id, message.thread_root, &message.text),
+            Change::Learn(message) => self.learn(&message),
             Change::Unlearn(id) => self.unlearn(id),
             Change::Forget(id) => self.forget(id),
             Change::ForgetPlace(channel_id) => self.forget_place(channel_id),
@@ -1228,7 +1253,13 @@ impl Words<'_> {
                 let user = message.author_id;
                 let change = if own_words(message) {
                     let text = said(&message.body, message.attachments.iter().filter_map(|a| a.transcript.as_deref()));
-                    Change::Learn(Written { id: message.id, channel_id: message.channel_id, thread_root: message.thread_root, text })
+                    Change::Learn(Written {
+                        id: message.id,
+                        at: message.created_at,
+                        channel_id: message.channel_id,
+                        thread_root: message.thread_root,
+                        text,
+                    })
                 } else {
                     Change::Unlearn(message.id)
                 };

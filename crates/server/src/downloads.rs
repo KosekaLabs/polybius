@@ -16,7 +16,7 @@
 
 use polybius_protocol::{Attachment, Channel, Id, Message, User};
 
-use crate::{
+use crate::{db::RowIds, 
     AppState,
     db::Db,
     error::{ApiError, ApiResult},
@@ -152,7 +152,7 @@ pub(crate) async fn fetches(db: &Db, attachment: Id) -> ApiResult<Vec<Fetched>> 
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
         let kind = if row.get::<String>(1)? == "download" { Fetch::Download } else { Fetch::View };
-        found.push(Fetched { user: row.get(0)?, kind, first_at: row.get(2)?, last_at: row.get(3)?, times: row.get(4)? });
+        found.push(Fetched { user: row.id(0)?, kind, first_at: row.get(2)?, last_at: row.get(3)?, times: row.get(4)? });
     }
     Ok(found)
 }
@@ -190,7 +190,7 @@ fn words(person: &User, file: &str, message: Id, here: bool, from: &str, at: i64
         "{name} downloaded {file}, which you sent {sent} (message {message}), at {at}.",
         at = crate::notices::clock(at)
     );
-    let lookup = format!("Your `downloads` tool looks it up again: {{\"message\": {message}}}.");
+    let lookup = format!("Your `downloads` tool looks it up again: {{\"message\": \"{message}\"}}.");
     if joined {
         return format!(
             "Polybius tells you, for you alone (no one sees this): {said} Carry on with your work, and act on it only if \
@@ -238,6 +238,7 @@ async fn tell(state: &AppState, agent: &User, person: &User, file: &Attachment, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, f, m, u};
 
     #[test]
     fn a_download_is_asked_for_or_a_file_the_page_cannot_show() {
@@ -256,7 +257,7 @@ mod tests {
     #[test]
     fn the_notice_says_who_what_where_and_when() {
         let ada = User {
-            id: 1,
+            id: u(1),
             username: "ada".into(),
             display_name: "Ada".into(),
             role: polybius_protocol::Role::Head,
@@ -269,17 +270,18 @@ mod tests {
             removed: false,
         };
         let at = crate::db::now();
-        let told = words(&ada, "plot.png", 1234, true, "#general", at, false);
+        let sent = m(1234);
+        let told = words(&ada, "plot.png", sent, true, "#general", at, false);
         let expected = format!(
-            "Ada downloaded plot.png, which you sent here (message 1234), at {}. Polybius tells you so here, for you \
+            "Ada downloaded plot.png, which you sent here (message {sent}), at {}. Polybius tells you so here, for you \
              alone: no one sees it.",
             crate::notices::clock(at)
         );
         assert!(told.starts_with(&expected), "{told}");
-        assert!(told.contains("answer only quiet") && told.ends_with("{\"message\": 1234}."), "{told}");
-        let elsewhere = words(&ada, "plot.png", 1234, false, "#general", at, false);
+        assert!(told.contains("answer only quiet") && told.ends_with(&format!("{{\"message\": \"{sent}\"}}.")), "{told}");
+        let elsewhere = words(&ada, "plot.png", sent, false, "#general", at, false);
         assert!(elsewhere.contains("which you sent in #general") && elsewhere.contains("direct conversation with Ada"));
-        let joined = words(&ada, "plot.png", 1234, true, "#general", at, true);
+        let joined = words(&ada, "plot.png", sent, true, "#general", at, true);
         assert!(joined.starts_with("Polybius tells you, for you alone") && joined.contains("Carry on with your work"));
         assert!(TOLD.contains("downloads a file you sent"));
     }
@@ -290,13 +292,13 @@ mod tests {
         let bo = users[1].id;
         let now = crate::db::now();
         // A first view, again at once (counted once), then a minute later (twice).
-        assert!(record(&state.db, 7, bo, Fetch::View, now).await.unwrap());
-        assert!(!record(&state.db, 7, bo, Fetch::View, now + 1_000).await.unwrap());
-        assert!(!record(&state.db, 7, bo, Fetch::View, now + 61_000).await.unwrap());
+        assert!(record(&state.db, f(7), bo, Fetch::View, now).await.unwrap());
+        assert!(!record(&state.db, f(7), bo, Fetch::View, now + 1_000).await.unwrap());
+        assert!(!record(&state.db, f(7), bo, Fetch::View, now + 61_000).await.unwrap());
         // The first download is the first of its kind, whatever views came before.
-        assert!(record(&state.db, 7, bo, Fetch::Download, now + 70_000).await.unwrap());
-        assert!(!record(&state.db, 7, bo, Fetch::Download, now + 80_000).await.unwrap());
-        let got = fetches(&state.db, 7).await.unwrap();
+        assert!(record(&state.db, f(7), bo, Fetch::Download, now + 70_000).await.unwrap());
+        assert!(!record(&state.db, f(7), bo, Fetch::Download, now + 80_000).await.unwrap());
+        let got = fetches(&state.db, f(7)).await.unwrap();
         assert_eq!(
             got,
             [
@@ -304,7 +306,7 @@ mod tests {
                 Fetched { user: bo, kind: Fetch::Download, first_at: now + 70_000, last_at: now + 80_000, times: 1 },
             ]
         );
-        assert!(fetches(&state.db, 8).await.unwrap().is_empty());
+        assert!(fetches(&state.db, f(8)).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -322,27 +324,32 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
-                 VALUES (4, 'plot.png', 'image/png', 3, 'image', 0), (2, 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
-            )
+            .execute_batch(&format!(
+                "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES ('{}', '{u4}', 'plot.png', 'image/png', 3, 'image', 0),
+                        ('{}', '{u2}', 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
+                f(1),
+                f(2),
+                u2 = crate::ids::u(2),
+                u4 = crate::ids::u(4),
+            ))
             .await
             .unwrap();
         std::fs::create_dir_all(state.layout.files()).unwrap();
-        for id in [1, 2] {
+        for id in [f(1), f(2)] {
             std::fs::write(crate::files::file_path(&state.layout.files(), id), "png").unwrap();
         }
         let say =
             |attachments| polybius_protocol::NewMessage { body: "Here.".into(), thread_root: None, attachments, anchor: None };
-        crate::chat::post_anchored(&state, 3, agent, say(vec![1]), None).await.unwrap();
-        crate::chat::post_anchored(&state, 3, bo, say(vec![2]), None).await.unwrap();
+        crate::chat::post_anchored(&state, c(3), agent, say(vec![f(1)]), None).await.unwrap();
+        crate::chat::post_anchored(&state, c(3), bo, say(vec![f(2)]), None).await.unwrap();
         let fetch = async |who: &User, id: Id, query: &str, range: Option<&str>| {
             let mut request = Request::builder().uri(format!("/api/files/{id}{query}"));
             if let Some(range) = range {
                 request = request.header("range", range);
             }
             let request = request.body(Body::empty()).unwrap();
-            let response = crate::files::serve(State(state.clone()), crate::auth::CurrentUser(who.clone()), Path(id), request)
+            let response = crate::files::serve(State(state.clone()), crate::auth::CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(id)), request)
                 .await
                 .unwrap();
             let disposition = response.headers()["content-disposition"].to_str().unwrap().to_owned();
@@ -350,15 +357,15 @@ mod tests {
             disposition
         };
         // Shown in place: a view; asked for as a download: a download, served as one.
-        assert!(fetch(bo, 1, "", None).await.starts_with("inline"));
-        assert!(fetch(bo, 1, "?download=1", None).await.starts_with("attachment"));
+        assert!(fetch(bo, f(1), "", None).await.starts_with("inline"));
+        assert!(fetch(bo, f(1), "?download=1", None).await.starts_with("attachment"));
         // An audio player's later pieces, the agent's own fetch, Bo's file: not kept.
-        fetch(cy, 1, "", Some("bytes=100-")).await;
-        fetch(agent, 1, "?download=1", None).await;
-        fetch(cy, 2, "?download=1", None).await;
-        let kept: Vec<(Id, Fetch)> = fetches(&state.db, 1).await.unwrap().iter().map(|f| (f.user, f.kind)).collect();
+        fetch(cy, f(1), "", Some("bytes=100-")).await;
+        fetch(agent, f(1), "?download=1", None).await;
+        fetch(cy, f(2), "?download=1", None).await;
+        let kept: Vec<(Id, Fetch)> = fetches(&state.db, f(1)).await.unwrap().iter().map(|f| (f.user, f.kind)).collect();
         assert_eq!(kept, [(bo.id, Fetch::View), (bo.id, Fetch::Download)]);
-        assert!(fetches(&state.db, 2).await.unwrap().is_empty());
+        assert!(fetches(&state.db, f(2)).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

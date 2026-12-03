@@ -18,7 +18,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{CommitSummary, Committed, FileEdit, Id, NewCommit, UploadedBlob};
+use polybius_protocol::{CommitSummary, Committed, FileEdit, NewCommit, UploadedBlob};
 
 use crate::{
     AppState,
@@ -41,9 +41,10 @@ const MAX_NAME: usize = 255;
 pub async fn upload(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     body: Body,
 ) -> ApiResult<(StatusCode, Json<UploadedBlob>)> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, _, repo) = hosted(&state, id, &me).await?;
     // Streamed to a file beside the repository's objects (removed once git has read it), never held in memory.
     let (_, temporary) = crate::files::store_body(body, &repo.join(crate::files::temporary_name("upload")), MAX_BLOB).await?;
@@ -79,9 +80,10 @@ impl Edit {
 pub async fn commit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<NewCommit>,
 ) -> ApiResult<(StatusCode, Json<Committed>)> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         hosted(&state, id, &me).await?;
         let message = clean_message(&form.message)?;

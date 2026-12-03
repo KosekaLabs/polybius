@@ -35,7 +35,7 @@ async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
 /// What `agent` runs now, oldest first, each with its conversation named.
 async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
     // (Its session's commands, shown where it works now.)
-    let at = crate::resident::focus(agent).map_or((0, None), |focus| focus.place);
+    let at = crate::resident::focus(agent).map_or(crate::jobs::NOWHERE, |focus| focus.place);
     let commands = crate::subagents::tasks_of(agent).into_iter().filter(|(task, _)| task.kind != "local_agent").map(
         |(task, since)| Running {
             kind: RunningKind::Command,
@@ -88,11 +88,12 @@ pub async fn stop(
     let place = (form.channel_id, form.thread);
     match form.kind {
         RunningKind::Job => {
-            let number = form.id.parse::<i64>().map_err(|_| ApiError::NotFound("It no longer runs.".into()))?;
-            if !crate::agent_jobs::stop_job(agent.id, number, &me.display_name).await {
+            let job = polybius_protocol::Named::parse(&form.id).map(|named| named.id(polybius_protocol::Kind::Job));
+            let job = job.ok_or_else(|| ApiError::NotFound("It no longer runs.".into()))?;
+            if !crate::agent_jobs::stop_job(agent.id, job, &me.display_name).await {
                 return Err(ApiError::NotFound("It no longer runs.".into()));
             }
-            tracing::info!("{} stopped job {number} of {}", me.username, agent.username);
+            tracing::info!("{} stopped job {job} of {}", me.username, agent.username);
         }
         RunningKind::Command => {
             let live = crate::subagents::tasks_of(agent.id)
@@ -181,6 +182,7 @@ fn end(processes: Vec<i32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn a_command_s_processes_are_found_by_its_output_with_their_descendants() {
@@ -223,9 +225,9 @@ mod tests {
         let Json(listed) = view(State(state.clone()), me(ada), Path(claude.id)).await.unwrap();
         let command = listed.iter().find(|r| r.id == "bz9").unwrap();
         // (Its session's, shown where it works now: no session lives here, so nowhere.)
-        assert_eq!((command.kind, command.what.as_str(), command.channel_id), (RunningKind::Command, "Run the tests", 0));
+        assert_eq!((command.kind, command.what.as_str(), command.channel_id), (RunningKind::Command, "Run the tests", crate::jobs::NOWHERE.0));
         // A command whose processes are not on this machine, and one that does not run, are not found.
-        let form = |kind, id: &str| StopRunning { kind, id: id.into(), channel_id: 9_921, thread: None };
+        let form = |kind, id: &str| StopRunning { kind, id: id.into(), channel_id: c(9_921), thread: None };
         let gone = stop(State(state.clone()), me(ada), Path(claude.id), Json(form(RunningKind::Command, "bz9"))).await;
         assert!(matches!(gone, Err(ApiError::NotFound(_))));
         let other = stop(State(state.clone()), me(ada), Path(claude.id), Json(form(RunningKind::Command, "nope"))).await;

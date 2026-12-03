@@ -9,7 +9,7 @@
 //! run of spaces and line breaks, a file's mark (see `marks`), or any other character alone. So a delta says whole
 //! words, and never cuts a file's mark.
 
-use polybius_protocol::marks::OBJECT;
+use polybius_protocol::{Id, marks::OBJECT};
 use serde_json::Value;
 
 /// How many words changed, at most, are looked for one by one. Past that (a message written anew), what differs is
@@ -17,8 +17,6 @@ use serde_json::Value;
 const MOST_CHANGES: usize = 1_000;
 /// How much unchanged text `shown` keeps around a change, in characters, about.
 const CONTEXT: usize = 30;
-/// The most digits a file's mark has (as `marks` reads them).
-const MARK_DIGITS: usize = 18;
 
 /// One step of a delta.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,11 +283,13 @@ fn kind(c: char) -> Kind {
     }
 }
 
-/// The length in bytes of the file's mark starting `rest`, if one does.
+/// The length in bytes of the file's mark starting `rest`, if one does (as `marks` reads them: an attachment's
+/// identifier between two `OBJECT`s).
 fn mark_length(rest: &str) -> Option<usize> {
     let inner = rest.strip_prefix(OBJECT)?;
-    let digits = inner.bytes().take_while(u8::is_ascii_digit).count();
-    (digits > 0 && digits <= MARK_DIGITS && inner[digits..].starts_with(OBJECT)).then(|| 2 * OBJECT.len_utf8() + digits)
+    let named = inner.get(..Id::LENGTH)?;
+    let id = Id::parse(named).filter(|id| id.as_str() == named);
+    (id.is_some() && inner[Id::LENGTH..].starts_with(OBJECT)).then(|| 2 * OBJECT.len_utf8() + Id::LENGTH)
 }
 
 /// A text cut into the words a delta is found by (see the module's doc); they make the text again, end to end.
@@ -402,10 +402,11 @@ mod tests {
 
     #[test]
     fn words_make_the_text_again() {
-        let text = "Hello, world!  It's 3 o'clock\n\n— see \u{FFFC}12\u{FFFC}and \u{FFFC}x snake_case";
-        let cut = words(text);
+        let mark = polybius_protocol::marks::mark(crate::ids::f(12));
+        let text = format!("Hello, world!  It's 3 o'clock\n\n— see {mark}and \u{FFFC}x snake_case");
+        let cut = words(&text);
         assert_eq!(cut.concat(), text);
-        assert!(cut.contains(&"\u{FFFC}12\u{FFFC}") && cut.contains(&"snake_case") && cut.contains(&"\n\n"));
+        assert!(cut.contains(&mark.as_str()) && cut.contains(&"snake_case") && cut.contains(&"\n\n"));
         assert!(cut.contains(&"\u{FFFC}"), "a lone object character is a character of its own: {cut:?}");
         assert!(words("").is_empty());
     }
@@ -438,8 +439,9 @@ mod tests {
             checked("Café ☕ ok", "Café 🍵 ok"),
             vec![Step::Keep(5), Step::Drop(1), Step::Put("🍵".into()), Step::Keep(3)]
         );
-        let delta = checked("see \u{FFFC}12\u{FFFC} here", "see \u{FFFC}13\u{FFFC} here");
-        assert_eq!(delta[1], Step::Drop(4));
+        let mark = |n| polybius_protocol::marks::mark(crate::ids::f(n));
+        let delta = checked(&format!("see {} here", mark(12)), &format!("see {} here", mark(13)));
+        assert_eq!(delta[1], Step::Drop(14));
     }
 
     #[test]
@@ -456,7 +458,7 @@ mod tests {
             "émojis 🎉🎉 and ünïcödé ✓",
             "a b c d e f g h i j k l m n o p",
             "p o n m l k j i h g f e d c b a",
-            "\u{FFFC}7\u{FFFC} the file, then \u{FFFC}8\u{FFFC}",
+            "\u{FFFC}k3j9x0aq2m7b\u{FFFC} the file, then \u{FFFC}a8b8c8d8e8f8\u{FFFC}",
         ];
         for before in texts {
             for after in texts {

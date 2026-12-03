@@ -151,10 +151,11 @@ pub fn with_note(due: &Due, input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     #[test]
     fn free_text_is_noted_once_for_the_next_input() {
-        let at: Id = 93_001_057;
+        let at = u(93_001_057);
         // Nothing, or only quiet: no text outside a tool call, nothing to note.
         for said in ["", "  ", "quiet", "Quiet.", "**quiet**"] {
             turn_ended(at, said);
@@ -174,13 +175,13 @@ mod tests {
         assert!(take(at).any() && !take(at).any());
         // Each agent's session apart.
         turn_ended(at, "Here.");
-        assert!(!take(93_001_058).any() && take(at).any());
+        assert!(!take(u(93_001_058)).any() && take(at).any());
         assert!(NOTE.starts_with("Your last turn ended with text written outside a tool call; nobody saw it."));
     }
 
     #[test]
     fn changes_committed_for_it_are_said_once_with_their_channels() {
-        let at: Id = 93_002_057;
+        let at = u(93_002_057);
         swept(at, "engine");
         swept(at, "docs");
         swept(at, "engine");
@@ -205,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_draft_left_unsent_is_told_once_as_it_stands() {
-        let at = Seat::new((93_003, None), 7);
+        let at = Seat::new((c(93_003), None), u(7));
         // None, or nothing in it: nothing to tell.
         assert!(!draft_to_tell(at, None) && !draft_to_tell(at, Some(" ".into())));
         // Left: told; left again as it was (kept on purpose), not again; changed, told again.
@@ -216,7 +217,7 @@ mod tests {
         assert!(!draft_to_tell(at, None));
         assert!(draft_to_tell(at, Some("Backups: fixed, tested".into())));
         // Each seat apart.
-        assert!(draft_to_tell(Seat::new((93_003, None), 8), Some("Backups: fixed, tested".into())));
+        assert!(draft_to_tell(Seat::new((c(93_003), None), u(8)), Some("Backups: fixed, tested".into())));
         // Not woken for it: its next input says so, once.
         draft_left(at.agent);
         let said = with_note(&take(at.agent), "Ada wrote to you.");

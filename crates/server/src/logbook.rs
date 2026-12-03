@@ -12,7 +12,7 @@
 //! ```text
 //! # #polybius, 2026-11-22 (UTC)
 //!
-//! ## 12:04:31 UTC · work · Monday · thread 3301
+//! ## 12:04:31 UTC · work · Monday · thread k3j9x0aq2m7b
 //! Claude began work for Ada.
 //! ```
 //!
@@ -23,7 +23,7 @@ use std::{
     sync::LazyLock,
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id};
+use polybius_protocol::{Channel, ChannelKind, Id, Kind, Named};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -145,7 +145,7 @@ impl Entry {
         self
     }
 
-    /// Its heading in its day file, after the `## `: `12:04:31 UTC · work · Monday · #polybius (channel 12), thread 9`.
+    /// Its heading in its day file, after the `## `: `12:04:31 UTC · work · Monday · #polybius (channel 12), thread k3j9x0aq2m7b`.
     fn heading(&self, book: &Book) -> String {
         let clock = crate::db::utc(self.at).split_once(' ').map(|(_, c)| c.to_owned()).unwrap_or_default();
         let who = self.who.replace(['\n', '·'], " ");
@@ -268,11 +268,12 @@ fn parse(day: &str, text: &str) -> Vec<Entry> {
     entries
 }
 
-/// A heading's place: `#polybius (channel 12), thread 9`, or `thread 9` alone.
+/// A heading's place: `#polybius (channel 12), thread k3j9x0aq2m7b`, or `thread k3j9x0aq2m7b` alone. A heading written
+/// before identifiers names its thread by its old number (`thread 9`), which names the identifier made from it.
 fn where_of(place: &str) -> (Option<Id>, Option<Id>, String) {
-    let number = |after: &str| after.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok());
-    let channel = place.split_once("(channel ").and_then(|(_, after)| number(after));
-    let thread = place.split_once("thread ").and_then(|(_, after)| number(after));
+    let named = |after: &str| after.split(|c: char| !c.is_ascii_alphanumeric()).next().and_then(Named::parse);
+    let channel = place.split_once("(channel ").and_then(|(_, after)| named(after)).map(|n| n.id(Kind::Channel));
+    let thread = place.split_once("thread ").and_then(|(_, after)| named(after)).map(|n| n.id(Kind::Message));
     let words = place.split_once(" (channel ").map_or("", |(words, _)| words).to_owned();
     (channel, thread, words)
 }
@@ -339,15 +340,17 @@ mod tests {
     fn a_day_file_reads_back_its_entries() {
         let text = "# #polybius, 2026-11-22 (UTC)\n\n## 12:04:31 UTC · work · Monday · thread 9\nIt began.\n\\## 01:02:03 UTC · \
                     not · a heading\n\n## 13:00:00 UTC · error · Claude · a direct conversation (channel 7), thread 3\nIt \
-                    failed.\n\n";
+                    failed.\n\n## 14:00:00 UTC · work · Monday · thread k3j9x0aq2m7b\nIt ended.\n";
         let entries = parse("2026-11-22", text);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         let midnight = crate::db::parse_utc("2026-11-22").unwrap();
         assert_eq!(entries[0].at, midnight + (12 * 3600 + 4 * 60 + 31) * 1000);
         assert_eq!((entries[0].kind.as_str(), entries[0].who.as_str()), ("work", "Monday"));
-        assert_eq!((entries[0].channel, entries[0].thread), (None, Some(9)));
+        // (Written before identifiers, a thread by its old number: the identifier made from it.)
+        assert_eq!((entries[0].channel, entries[0].thread), (None, Some(crate::ids::m(9))));
         assert_eq!(entries[0].text, "It began.\n## 01:02:03 UTC · not · a heading");
-        assert_eq!((entries[1].channel, entries[1].thread, entries[1].place.as_str()), (Some(7), Some(3), "a direct conversation"));
+        assert_eq!((entries[1].channel, entries[1].thread, entries[1].place.as_str()), (Some(crate::ids::c(7)), Some(crate::ids::m(3)), "a direct conversation"));
+        assert_eq!(entries[2].thread, Id::parse("k3j9x0aq2m7b"));
         // Written back, a line that looks like a heading stays text.
         assert_eq!(body("a\n## 01:02:03 UTC · x · y"), "a\n\\## 01:02:03 UTC · x · y");
         assert!(valid_day("2026-11-22") && !valid_day("2026-11-2") && !valid_day("../secret.md"));

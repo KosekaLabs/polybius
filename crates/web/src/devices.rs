@@ -119,7 +119,7 @@ fn watch(store: Store, user_id: Id) -> (Signal<Option<Vec<KnownDevice>>>, Signal
     };
     let changed = create_selector(move || {
         let (who, count) = store.devices_changed.get();
-        if who == user_id { count } else { 0 }
+        if who == Some(user_id) { count } else { 0 }
     });
     let here = create_selector(move || {
         store.statuses.with(|all| all.get(&user_id).map(|s| (s.presence, s.on.clone())).unwrap_or_default())
@@ -543,7 +543,7 @@ fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id, 
 
 /// One's devices, in the settings: each browser one uses Polybius in, to rename, to say which kind it is, or to forget.
 pub fn devices_card(store: Store) -> View {
-    let me = store.me_id();
+    let Some(me) = store.me_id() else { return view! {} };
     let (devices, problem) = watch(store, me);
     let now = clock();
     // (Rebuilt only when which devices there are changes, so a name being typed stays.)

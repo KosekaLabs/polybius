@@ -13,12 +13,12 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{AttachmentKind, Id, VoicePosition};
+use polybius_protocol::{AttachmentKind, Id, Kind, Named, VoicePosition};
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
     files::file_path,
     transcribe::Heard,
@@ -120,11 +120,11 @@ async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
     let unmeasured: Vec<(Id, Option<i64>)> = {
         let conn = state.db.conn().await;
         let mut rows = conn
-            .query("SELECT id, duration_ms FROM attachments WHERE kind = 'voice' AND length_measured = 0 ORDER BY id", ())
+            .query("SELECT id, duration_ms FROM attachments WHERE kind = 'voice' AND length_measured = 0 ORDER BY created_at", ())
             .await?;
         let mut list = Vec::new();
         while let Some(row) = rows.next().await? {
-            list.push((row.get(0)?, row.get(1)?));
+            list.push((row.id(0)?, row.get(1)?));
         }
         list
     };
@@ -154,10 +154,10 @@ async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
     let unread: Vec<(Id, String)> = {
         let conn = state.db.conn().await;
         let mut rows =
-            conn.query("SELECT id, name FROM attachments WHERE kind = 'file' AND length_measured = 0 ORDER BY id", ()).await?;
+            conn.query("SELECT id, name FROM attachments WHERE kind = 'file' AND length_measured = 0 ORDER BY created_at", ()).await?;
         let mut list = Vec::new();
         while let Some(row) = rows.next().await? {
-            list.push((row.get(0)?, row.get(1)?));
+            list.push((row.id(0)?, row.get(1)?));
         }
         list
     };
@@ -240,9 +240,10 @@ async fn keep_position(db: &Db, user_id: Id, attachment_id: Id, position_ms: i64
 pub async fn set_position(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     Json(form): Json<VoicePosition>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
     let (attachment, _, message) = crate::files::attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     crate::chat::accessible_message(&state.db, message.ok_or_else(not_found)?, &me).await?;
@@ -261,13 +262,13 @@ async fn positions_in(db: &Db, user_id: Id, channel_id: Id) -> ApiResult<Vec<Voi
             "SELECT p.attachment_id, p.position_ms FROM voice_positions p
              JOIN attachments a ON a.id = p.attachment_id
              JOIN messages m ON m.id = a.message_id
-             WHERE p.user_id = ?1 AND m.channel_id = ?2 ORDER BY p.attachment_id",
+             WHERE p.user_id = ?1 AND m.channel_id = ?2 ORDER BY a.created_at",
             (user_id, channel_id),
         )
         .await?;
     let mut positions = Vec::new();
     while let Some(row) = rows.next().await? {
-        positions.push(VoicePosition { attachment_id: row.get(0)?, position_ms: row.get(1)? });
+        positions.push(VoicePosition { attachment_id: row.id_if_any(0)?, position_ms: row.get(1)? });
     }
     Ok(positions)
 }
@@ -276,8 +277,9 @@ async fn positions_in(db: &Db, user_id: Id, channel_id: Id) -> ApiResult<Vec<Voi
 pub async fn positions(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<Vec<VoicePosition>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     crate::chat::accessible_channel(&state.db, id, &me).await?;
     Ok(Json(positions_in(&state.db, me.id, id).await?))
 }
@@ -287,15 +289,17 @@ mod tests {
     use polybius_protocol::User;
 
     use super::*;
+    use crate::db::RowIds;
+    use crate::ids::{c, f, m, u};
 
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
     fn a_live_transcription_amiss_is_transcribed_whole() {
         let words = vec![crate::transcribe::Word { from: 0.0, to: 1.0, text: "Hi.".into() }];
         let heard = Heard { words, speech: 1.0, from: 0.0, to: 1.2 };
-        assert_eq!(kept_live(1, Some(Ok(heard.clone()))), Some(heard));
-        assert_eq!(kept_live(1, Some(Err("nothing heard".into()))), None);
-        assert_eq!(kept_live(1, None), None);
+        assert_eq!(kept_live(f(1), Some(Ok(heard.clone()))), Some(heard));
+        assert_eq!(kept_live(f(1), Some(Err("nothing heard".into()))), None);
+        assert_eq!(kept_live(f(1), None), None);
     }
 
     #[tokio::test]
@@ -314,11 +318,11 @@ mod tests {
         assert!(cut.is_err());
         assert!(crate::transcribe::StandIn::ended(worker).await);
         // Ada's voice message (attachment 1) is transcribed in the background as ever, by the model loaded again.
-        transcribe_later(state.clone(), 1, None);
+        transcribe_later(state.clone(), f(1), None);
         let mut kept = None;
         // (Ten seconds at most, for a loaded machine.)
         for _ in 0..200 {
-            let (attachment, _, _) = crate::files::attachment_by_id(&state.db, 1).await.unwrap().unwrap();
+            let (attachment, _, _) = crate::files::attachment_by_id(&state.db, f(1)).await.unwrap().unwrap();
             kept = attachment.transcript.filter(|t| !t.is_empty());
             if kept.is_some() {
                 break;
@@ -341,21 +345,37 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0);
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'cy', 'Cy', 'member', 0, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at)
-                 VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (2, 3, 0);
-                 INSERT INTO messages (channel_id, author_id, thread_root, body, created_at)
-                 VALUES (1, 1, NULL, '', 0), (1, 2, NULL, 'Here.', 1000), (2, 3, NULL, '', 0), (1, 2, 1, '', 2000);
-                 INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, created_at)
-                 VALUES (1, 1, 'voice.webm', 'audio/webm', 9, 'voice', 120000, 0),
-                        (2, 2, 'notes.pdf', 'application/pdf', 9, 'file', NULL, 0),
-                        (3, 3, 'voice.webm', 'audio/webm', 9, 'voice', 5000, 0),
-                        (4, 2, 'voice.webm', 'audio/webm', 9, 'voice', 8000, 0);",
-            )
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'channel', 'design', '{u3}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c2}', '{u3}', 0);
+                 INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
+                 VALUES ('{m1}', '{c1}', '{u1}', NULL, '', 1), ('{m2}', '{c1}', '{u2}', NULL, 'Here.', 1000),
+                        ('{m3}', '{c2}', '{u3}', NULL, '', 500), ('{m4}', '{c1}', '{u2}', '{m1}', '', 2000);
+                 INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, created_at)
+                 VALUES ('{f1}', '{m1}', '{u1}', 'voice.webm', 'audio/webm', 9, 'voice', 120000, 0),
+                        ('{f2}', '{m2}', '{u2}', 'notes.pdf', 'application/pdf', 9, 'file', NULL, 1),
+                        ('{f3}', '{m3}', '{u3}', 'voice.webm', 'audio/webm', 9, 'voice', 5000, 2),
+                        ('{f4}', '{m4}', '{u2}', 'voice.webm', 'audio/webm', 9, 'voice', 8000, 3);",
+                c1 = c(1),
+                c2 = c(2),
+                m1 = m(1),
+                m2 = m(2),
+                m3 = m(3),
+                m4 = m(4),
+                f1 = f(1),
+                f2 = f(2),
+                f3 = f(3),
+                f4 = f(4),
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
+            ))
             .await
             .unwrap();
         crate::accounts::take_in(&state).await.unwrap();
@@ -364,13 +384,13 @@ mod tests {
     }
 
     async fn set(state: &AppState, who: &User, attachment: Id, position_ms: i64) -> ApiResult<StatusCode> {
-        let form = VoicePosition { attachment_id: 0, position_ms };
-        set_position(State(state.clone()), CurrentUser(who.clone()), Path(attachment), Json(form)).await
+        let form = VoicePosition { attachment_id: None, position_ms };
+        set_position(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(attachment)), Json(form)).await
     }
 
     async fn listed(state: &AppState, who: &User, channel: Id) -> ApiResult<Vec<(Id, i64)>> {
-        let Json(list) = positions(State(state.clone()), CurrentUser(who.clone()), Path(channel)).await?;
-        Ok(list.into_iter().map(|p| (p.attachment_id, p.position_ms)).collect())
+        let Json(list) = positions(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(channel))).await?;
+        Ok(list.into_iter().map(|p| (p.attachment_id.expect("each listed with its voice message"), p.position_ms)).collect())
     }
 
     #[tokio::test]
@@ -378,21 +398,21 @@ mod tests {
         let (state, data, users) = workspace("own").await;
         let (ada, bo) = (&users[0], &users[1]);
 
-        assert_eq!(set(&state, bo, 1, 62_000).await.unwrap(), StatusCode::NO_CONTENT);
-        set(&state, bo, 4, 3_000).await.unwrap();
-        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(1, 62_000), (4, 3_000)]);
+        assert_eq!(set(&state, bo, f(1), 62_000).await.unwrap(), StatusCode::NO_CONTENT);
+        set(&state, bo, f(4), 3_000).await.unwrap();
+        assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(1), 62_000), (f(4), 3_000)]);
         // Ada's are her own.
-        assert!(listed(&state, ada, 1).await.unwrap().is_empty());
-        set(&state, ada, 1, 1_000).await.unwrap();
-        assert_eq!(listed(&state, ada, 1).await.unwrap(), [(1, 1_000)]);
+        assert!(listed(&state, ada, c(1)).await.unwrap().is_empty());
+        set(&state, ada, f(1), 1_000).await.unwrap();
+        assert_eq!(listed(&state, ada, c(1)).await.unwrap(), [(f(1), 1_000)]);
 
         // A later place replaces the earlier; back to the start (or before it), it is forgotten.
-        set(&state, bo, 1, 90_000).await.unwrap();
-        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(1, 90_000), (4, 3_000)]);
-        set(&state, bo, 1, 0).await.unwrap();
-        set(&state, bo, 4, -5).await.unwrap();
-        assert!(listed(&state, bo, 1).await.unwrap().is_empty());
-        assert_eq!(listed(&state, ada, 1).await.unwrap(), [(1, 1_000)]);
+        set(&state, bo, f(1), 90_000).await.unwrap();
+        assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(1), 90_000), (f(4), 3_000)]);
+        set(&state, bo, f(1), 0).await.unwrap();
+        set(&state, bo, f(4), -5).await.unwrap();
+        assert!(listed(&state, bo, c(1)).await.unwrap().is_empty());
+        assert_eq!(listed(&state, ada, c(1)).await.unwrap(), [(f(1), 1_000)]);
         let _ = std::fs::remove_dir_all(data);
     }
 
@@ -406,25 +426,29 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-                 VALUES (NULL, 2, 'voice.webm', 'audio/webm', 9, 'voice', 3000, 'helo there', 0);",
+                &format!(
+                    "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+                     VALUES ('{}', NULL, '{u2}', 'voice.webm', 'audio/webm', 9, 'voice', 3000, 'helo there', 4);",
+                    f(5),
+                    u2 = crate::ids::u(2),
+                ),
             )
             .await
             .unwrap();
         let correct = |who: &User, id: Id, text: &str| {
             let form = polybius_protocol::EditTranscript { transcript: text.to_owned() };
-            crate::files::edit_transcript(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(form))
+            crate::files::edit_transcript(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(id)), Json(form))
         };
-        let Json(corrected) = correct(bo, 5, "  hello there ").await.unwrap();
-        assert_eq!(corrected.id, 5);
+        let Json(corrected) = correct(bo, f(5), "  hello there ").await.unwrap();
+        assert_eq!(corrected.id, f(5));
         assert_eq!(corrected.transcript.as_deref(), Some("hello there"));
         // Nobody else's, not even a head's.
-        assert!(matches!(correct(ada, 5, "x").await, Err(ApiError::NotFound(_))));
+        assert!(matches!(correct(ada, f(5), "x").await, Err(ApiError::NotFound(_))));
         // Sent, it stays as it was sent: its sender's (Ada's 1), whoever asks.
-        assert!(matches!(correct(ada, 1, "x").await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(correct(bo, 4, "x").await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(correct(ada, f(1), "x").await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(correct(bo, f(4), "x").await, Err(ApiError::Forbidden(_))));
         // A file has none.
-        assert!(matches!(correct(bo, 2, "x").await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(correct(bo, f(2), "x").await, Err(ApiError::BadRequest(_))));
         let _ = std::fs::remove_dir_all(data);
     }
 
@@ -434,14 +458,14 @@ mod tests {
         let (bo, cy) = (&users[1], &users[2]);
 
         // Not in #general: neither its voice messages nor its list.
-        assert!(matches!(set(&state, cy, 1, 1_000).await, Err(ApiError::NotFound(_))));
-        assert!(matches!(listed(&state, cy, 1).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(set(&state, cy, f(1), 1_000).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(listed(&state, cy, c(1)).await, Err(ApiError::NotFound(_))));
         // A file has no place, and an attachment that does not exist neither.
-        assert!(matches!(set(&state, bo, 2, 1_000).await, Err(ApiError::BadRequest(_))));
-        assert!(matches!(set(&state, bo, 99, 1_000).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(set(&state, bo, f(2), 1_000).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(set(&state, bo, f(99), 1_000).await, Err(ApiError::NotFound(_))));
         // Each conversation lists its own.
-        set(&state, cy, 3, 2_000).await.unwrap();
-        assert_eq!(listed(&state, cy, 2).await.unwrap(), [(3, 2_000)]);
+        set(&state, cy, f(3), 2_000).await.unwrap();
+        assert_eq!(listed(&state, cy, c(2)).await.unwrap(), [(f(3), 2_000)]);
         let _ = std::fs::remove_dir_all(data);
     }
 
@@ -449,13 +473,13 @@ mod tests {
     async fn a_deleted_message_takes_its_places_with_it() {
         let (state, data, users) = workspace("deleted").await;
         let (ada, bo) = (&users[0], &users[1]);
-        set(&state, ada, 1, 1_000).await.unwrap();
-        set(&state, bo, 1, 2_000).await.unwrap();
-        set(&state, bo, 4, 3_000).await.unwrap();
+        set(&state, ada, f(1), 1_000).await.unwrap();
+        set(&state, bo, f(1), 2_000).await.unwrap();
+        set(&state, bo, f(4), 3_000).await.unwrap();
 
-        crate::files::delete_for(&state.db, &state.layout.files(), &[1]).await.unwrap();
-        assert!(listed(&state, ada, 1).await.unwrap().is_empty());
-        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(4, 3_000)]);
+        crate::files::delete_for(&state.db, &state.layout.files(), &[m(1)]).await.unwrap();
+        assert!(listed(&state, ada, c(1)).await.unwrap().is_empty());
+        assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(4), 3_000)]);
         let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM voice_positions", ()).await.unwrap();
         let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(count, 1);
@@ -479,26 +503,26 @@ mod tests {
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&(samples * 2).to_le_bytes());
         wav.extend((0..samples).flat_map(|i| if i % 2 == 0 { 100_i16 } else { -100 }.to_le_bytes()));
-        std::fs::write(file_path(&state.layout.files(), 1), wav).unwrap();
+        std::fs::write(file_path(&state.layout.files(), f(1)), wav).unwrap();
 
         measure_unmeasured(&state).await.unwrap();
         let lengths = || async {
             let conn = state.db.conn().await;
             let mut rows = conn
-                .query("SELECT id, duration_ms, length_measured FROM attachments WHERE kind = 'voice' ORDER BY id", ())
+                .query("SELECT id, duration_ms, length_measured FROM attachments WHERE kind = 'voice' ORDER BY created_at", ())
                 .await
                 .unwrap();
             let mut all = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
-                all.push((row.get::<Id>(0).unwrap(), row.get::<Option<i64>>(1).unwrap(), row.get::<i64>(2).unwrap()));
+                all.push((row.id(0).unwrap(), row.get::<Option<i64>>(1).unwrap(), row.get::<i64>(2).unwrap()));
             }
             all
         };
         // Measured, corrected; unreadable, kept as it was; each measured once.
-        assert_eq!(lengths().await, [(1, Some(1_500), 1), (3, Some(5_000), 1), (4, Some(8_000), 1)]);
-        state.db.conn().await.execute("UPDATE attachments SET duration_ms = 7 WHERE id = 1", ()).await.unwrap();
+        assert_eq!(lengths().await, [(f(1), Some(1_500), 1), (f(3), Some(5_000), 1), (f(4), Some(8_000), 1)]);
+        state.db.conn().await.execute("UPDATE attachments SET duration_ms = 7 WHERE id = ?1", [f(1)]).await.unwrap();
         measure_unmeasured(&state).await.unwrap();
-        assert_eq!(lengths().await[0], (1, Some(7), 1));
+        assert_eq!(lengths().await[0], (f(1), Some(7), 1));
         let _ = std::fs::remove_dir_all(data);
     }
 }

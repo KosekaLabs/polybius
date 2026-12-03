@@ -49,7 +49,7 @@
 
 use polybius_protocol::words::words;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{HashMap, VecDeque},
     ffi::{CStr, OsString},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -75,7 +75,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use polybius_protocol::{
-    Event, Id, RunCommand, TerminalSession,
+    Event, Id, Kind, Named, RunCommand, TerminalSession,
     access::{self, Act, Standing},
 };
 use tokio::{
@@ -663,6 +663,8 @@ fn shown_folder(folder: &FsPath, home: &FsPath) -> String {
 /// One terminal: a shell in a pseudo-terminal, and what it printed.
 struct Terminal {
     id: Id,
+    /// When it opened: never the same moment for two (see `Terminals::next`), and the order terminals are listed in.
+    opened: i64,
     number: usize,
     /// The shell's process, which leads its process group and its session.
     pid: i32,
@@ -887,6 +889,8 @@ async fn write_input(master: Arc<AsyncFd<OwnedFd>>, mut input: mpsc::Receiver<Ve
 /// deletes it.
 struct Ended {
     id: Id,
+    /// When it opened (see `Terminal::opened`).
+    opened: i64,
     number: usize,
     /// What it printed last, from a line on (as a viewer is shown it).
     bytes: Vec<u8>,
@@ -902,6 +906,7 @@ impl Ended {
     fn of(terminal: &Terminal, at: i64) -> Self {
         Self {
             id: terminal.id,
+            opened: terminal.opened,
             number: terminal.number,
             bytes: lock(&terminal.screen).scrollback.contents(),
             ended_at: at,
@@ -928,7 +933,14 @@ impl Ended {
 
     /// What is written of it on disk, beside its scrollback.
     fn on_disk(&self) -> Saved {
-        Saved { id: self.id, number: self.number, ended_at: Some(self.ended_at), saved_at: now(), used: self.used }
+        Saved {
+            id: self.id,
+            opened: self.opened,
+            number: self.number,
+            ended_at: Some(self.ended_at),
+            saved_at: now(),
+            used: self.used,
+        }
     }
 }
 
@@ -938,10 +950,15 @@ enum Kept {
     Ended(Arc<Ended>),
 }
 
-/// What is known of a terminal kept on disk (`<id>.json`, beside its scrollback in `<id>.bytes`).
+/// What is known of a terminal kept on disk (`<id>.json`, beside its scrollback in `<id>.bytes`). One kept before
+/// terminals had identifiers is named by its number, the moment it opened (see `read_terminals`).
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Saved {
+    #[serde(deserialize_with = "polybius_protocol::id::terminal_as_kept")]
     id: Id,
+    /// When it opened (see `Terminal::opened`): its number, for one kept before identifiers.
+    #[serde(default)]
+    opened: i64,
     number: usize,
     /// When it ended, if it had when it was written (else it was open, and ended with the server that wrote it, at
     /// the latest when it wrote it).
@@ -985,7 +1002,9 @@ fn write_terminal(folder: &FsPath, saved: &Saved, bytes: &[u8]) -> io::Result<()
 }
 
 /// The terminals kept in `folder`, in the order they opened, each with its scrollback. What is there and is no whole
-/// terminal's (a file half-written, a scrollback alone, what cannot be read) is removed.
+/// terminal's (a file half-written, a scrollback alone, what cannot be read) is removed. One kept before terminals
+/// had identifiers (`<number>.json`, its number the moment it opened) is named by the identifier its number gives it,
+/// its files renamed.
 fn read_terminals(folder: &FsPath) -> Vec<(Saved, Vec<u8>)> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let mut found = Vec::new();
@@ -995,13 +1014,26 @@ fn read_terminals(folder: &FsPath) -> Vec<(Saved, Vec<u8>)> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".part") {
             let _ = std::fs::remove_file(&path);
-        } else if let Some(id) = name.strip_suffix(".bytes").and_then(|n| n.parse::<Id>().ok()) {
-            scrollbacks.push(id);
-        } else if let Some(id) = name.strip_suffix(".json").and_then(|n| n.parse::<Id>().ok()) {
-            let (_, scrollback) = files(folder, id);
+        } else if let Some(named) = name.strip_suffix(".bytes").and_then(Named::parse) {
+            scrollbacks.push((named.id(Kind::Terminal), path));
+        } else if let Some(named) = name.strip_suffix(".json").and_then(Named::parse) {
+            let id = named.id(Kind::Terminal);
+            let scrollback = folder.join(name.replace(".json", ".bytes"));
             let saved = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).filter(|s| s.id == id);
             match (saved, std::fs::read(&scrollback)) {
-                (Some(saved), Ok(bytes)) => found.push((saved, bytes)),
+                (Some(mut saved), Ok(bytes)) => {
+                    if let Named::Number(opened) = named {
+                        saved.opened = opened;
+                        let renamed = write_terminal(folder, &saved, &bytes);
+                        if let Err(e) = renamed {
+                            tracing::error!("Could not name a kept terminal ({}) by its identifier: {e}", path.display());
+                            continue;
+                        }
+                        let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(&scrollback);
+                    }
+                    found.push((saved, bytes));
+                }
                 _ => {
                     tracing::warn!("A kept terminal could not be read ({}): removed.", path.display());
                     let _ = std::fs::remove_file(&path);
@@ -1010,20 +1042,20 @@ fn read_terminals(folder: &FsPath) -> Vec<(Saved, Vec<u8>)> {
             }
         }
     }
-    for id in scrollbacks {
+    for (id, path) in scrollbacks {
         if !found.iter().any(|(saved, _)| saved.id == id) {
-            let _ = std::fs::remove_file(files(folder, id).1);
+            let _ = std::fs::remove_file(path);
         }
     }
-    found.sort_by_key(|(saved, _)| saved.id);
+    found.sort_by_key(|(saved, _)| saved.opened);
     found
 }
 
 /// Drops the oldest ended terminals beyond `MAX_ENDED` (by when they ended): answers their ids.
-fn trim(ended: &mut BTreeMap<Id, Arc<Ended>>) -> Vec<Id> {
+fn trim(ended: &mut HashMap<Id, Arc<Ended>>) -> Vec<Id> {
     let mut dropped = Vec::new();
     while ended.len() > MAX_ENDED {
-        let Some(oldest) = ended.values().min_by_key(|e| (e.ended_at, e.id)).map(|e| e.id) else { break };
+        let Some(oldest) = ended.values().min_by_key(|e| (e.ended_at, e.opened)).map(|e| e.id) else { break };
         ended.remove(&oldest);
         dropped.push(oldest);
     }
@@ -1031,7 +1063,7 @@ fn trim(ended: &mut BTreeMap<Id, Arc<Ended>>) -> Vec<Id> {
 }
 
 /// The smallest terminal number neither an open terminal nor an ended one has (so no two kept share a name).
-fn free_number(open: &BTreeMap<Id, Arc<Terminal>>, ended: &BTreeMap<Id, Arc<Ended>>) -> usize {
+fn free_number(open: &HashMap<Id, Arc<Terminal>>, ended: &HashMap<Id, Arc<Ended>>) -> usize {
     let taken = |n: usize| open.values().any(|t| t.number == n) || ended.values().any(|e| e.number == n);
     (1..).find(|n| !taken(*n)).unwrap_or(1)
 }
@@ -1040,13 +1072,14 @@ fn free_number(open: &BTreeMap<Id, Arc<Terminal>>, ended: &BTreeMap<Id, Arc<Ende
 pub struct Terminals {
     enabled: bool,
     shell: Shell,
-    open: Mutex<BTreeMap<Id, Arc<Terminal>>>,
+    open: Mutex<HashMap<Id, Arc<Terminal>>>,
     /// The terminals whose shell ended, kept until an admin deletes them. (When both are locked, `open` is first.)
-    ended: Mutex<BTreeMap<Id, Arc<Ended>>>,
+    ended: Mutex<HashMap<Id, Arc<Ended>>>,
     /// Where they are kept on disk, once the server says (none: nothing is written).
     folder: OnceLock<PathBuf>,
     /// Held while a terminal's files are written or removed, one at a time (before either list is locked).
     disk: Mutex<()>,
+    /// The moment the next terminal opens at (see `Terminal::opened`).
     next: AtomicI64,
     /// Says that one opened, or closed or ended (`forward` tells the admin).
     changes: broadcast::Sender<()>,
@@ -1054,8 +1087,7 @@ pub struct Terminals {
 
 impl Terminals {
     fn new(enabled: bool, shell: Shell) -> Self {
-        // Ids count from the time, so a terminal's id is never one from before a restart (a page still showing that one
-        // would take the new one for it).
+        // (Moments count from the time, so a terminal never opens before one kept from before a restart.)
         Self {
             enabled,
             shell,
@@ -1095,14 +1127,14 @@ impl Terminals {
     fn list(&self) -> Vec<TerminalSession> {
         let open = lock(&self.open);
         let ended = lock(&self.ended);
-        let mut all: Vec<TerminalSession> = open
+        let mut all: Vec<(i64, TerminalSession)> = open
             .values()
             .filter(|t| !t.closing())
-            .map(|t| t.summary())
-            .chain(ended.values().filter(|e| !open.contains_key(&e.id)).map(|e| e.summary()))
+            .map(|t| (t.opened, t.summary()))
+            .chain(ended.values().filter(|e| !open.contains_key(&e.id)).map(|e| (e.opened, e.summary())))
             .collect();
-        all.sort_by_key(|t| t.id);
-        all
+        all.sort_by_key(|(opened, _)| *opened);
+        all.into_iter().map(|(_, session)| session).collect()
     }
 
     /// Opens a terminal, for `by` (named in the log).
@@ -1127,7 +1159,8 @@ impl Terminals {
         })?);
         let (input, typed) = mpsc::channel(1024);
         let terminal = Arc::new(Terminal {
-            id: self.next.fetch_add(1, Ordering::Relaxed),
+            id: crate::ids::new(),
+            opened: self.next.fetch_add(1, Ordering::Relaxed),
             number,
             pid,
             master: Arc::clone(&master),
@@ -1216,9 +1249,10 @@ impl Terminals {
                 let taken = |n: usize| open.values().any(|t| t.number == n) || ended.values().any(|e| e.number == n);
                 let number = if saved.number > 0 && !taken(saved.number) { saved.number } else { free_number(&open, &ended) };
                 bytes.drain(..bytes.len().saturating_sub(SCROLLBACK));
-                self.next.fetch_max(saved.id + 1, Ordering::Relaxed);
+                self.next.fetch_max(saved.opened + 1, Ordering::Relaxed);
                 let terminal = Ended {
                     id: saved.id,
+                    opened: saved.opened,
                     number,
                     bytes,
                     ended_at: saved.ended_at.unwrap_or(saved.saved_at),
@@ -1257,7 +1291,14 @@ impl Terminals {
                 }
                 (at, screen.scrollback.contents())
             };
-            let saved = Saved { id: terminal.id, number: terminal.number, ended_at: None, saved_at: now(), used };
+            let saved = Saved {
+                id: terminal.id,
+                opened: terminal.opened,
+                number: terminal.number,
+                ended_at: None,
+                saved_at: now(),
+                used,
+            };
             if self.write(&saved, &bytes) {
                 *lock(&terminal.saved) = Some(now_at);
             }
@@ -1335,6 +1376,7 @@ pub struct Picked {
 /// A terminal as the agent picks it.
 struct Row {
     id: Id,
+    opened: i64,
     number: usize,
     used: i64,
     ended_at: Option<i64>,
@@ -1379,15 +1421,16 @@ impl Terminals {
         let mut rows: Vec<Row> = open
             .values()
             .filter(|t| !t.closing())
-            .map(|t| Row { id: t.id, number: t.number, used: t.used.load(Ordering::Relaxed), ended_at: None })
+            .map(|t| Row { id: t.id, opened: t.opened, number: t.number, used: t.used.load(Ordering::Relaxed), ended_at: None })
             .chain(ended.values().filter(|e| !open.contains_key(&e.id)).map(|e| Row {
                 id: e.id,
+                opened: e.opened,
                 number: e.number,
                 used: e.used,
                 ended_at: Some(e.ended_at),
             }))
             .collect();
-        rows.sort_by_key(|r| r.id);
+        rows.sort_by_key(|r| r.opened);
         rows
     }
 
@@ -1400,12 +1443,14 @@ impl Terminals {
         }
         let named = named.map(str::trim).filter(|n| !n.is_empty());
         let found = match named {
-            None => rows.iter().max_by_key(|r| (r.used, r.id)),
+            None => rows.iter().max_by_key(|r| (r.used, r.opened)),
             Some(named) => {
                 let named = named.strip_suffix("(ended)").map_or(named, str::trim_end);
                 let number = named.parse::<i64>().ok();
+                // (By its identifier, or by the number that named it before identifiers.)
+                let id = Named::parse(named).map(|named| named.id(Kind::Terminal));
                 rows.iter()
-                    .find(|r| Some(r.id) == number)
+                    .find(|r| Some(r.id) == id)
                     .or_else(|| rows.iter().find(|r| r.name().eq_ignore_ascii_case(named)))
                     .or_else(|| rows.iter().find(|r| number.is_some_and(|n| usize::try_from(n).ok() == Some(r.number))))
             }
@@ -2060,7 +2105,7 @@ mod tests {
         let (replay, ended, _) = terminal.watch();
         assert!(String::from_utf8_lossy(&replay).contains("typed-42") && ended);
         // A terminal hung up (its shell ended otherwise) is kept too; the next takes the first name no kept one has.
-        let second = terminals.get(terminal.id + 1).unwrap();
+        let second = terminals.get(listed[1].id).unwrap();
         second.hang_up();
         terminals.ended_for_tests(second.id).await;
         let mut many: Vec<_> = (0..MAX_TERMINALS).map(|_| terminals.open("ada").unwrap()).collect();
@@ -2427,10 +2472,13 @@ mod tests {
         terminals.close_for_tests(open).await;
     }
 
-    /// An ended terminal, as kept: number `n`, ended at `at`.
-    fn ended_terminal(id: Id, n: usize, at: i64) -> Arc<Ended> {
+    /// An ended terminal, as kept: the `n`th opened (`crate::ids::terminal(n)`, opened at `n`), number `n`, ended at
+    /// `at`.
+    fn ended_terminal(n: usize, at: i64) -> Arc<Ended> {
+        let opened = i64::try_from(n).unwrap();
         Arc::new(Ended {
-            id,
+            id: crate::ids::terminal(opened),
+            opened,
             number: n,
             bytes: format!("output of {n}\r\n").into_bytes(),
             ended_at: at,
@@ -2441,11 +2489,11 @@ mod tests {
 
     #[test]
     fn at_most_so_many_ended_terminals_are_kept_the_oldest_ended_going_first() {
-        let mut ended = BTreeMap::new();
+        let mut ended = HashMap::new();
         // (Ended in another order than they opened.)
         for n in 1..=MAX_ENDED + 3 {
-            let id = Id::try_from(n).unwrap();
-            ended.insert(id, ended_terminal(id, n, if n == 1 { 10_000 } else { 100 + id }));
+            let terminal = ended_terminal(n, if n == 1 { 10_000 } else { 100 + i64::try_from(n).unwrap() });
+            ended.insert(terminal.id, terminal);
             let dropped = trim(&mut ended);
             assert!(ended.len() <= MAX_ENDED);
             if n <= MAX_ENDED {
@@ -2454,7 +2502,8 @@ mod tests {
         }
         // Opened first, but ended last: kept. The three that ended first went.
         assert_eq!(ended.len(), MAX_ENDED);
-        assert!(ended.contains_key(&1) && !ended.contains_key(&2) && !ended.contains_key(&4) && ended.contains_key(&5));
+        let kept = |n| ended.contains_key(&crate::ids::terminal(n));
+        assert!(kept(1) && !kept(2) && !kept(4) && kept(5));
     }
 
     /// A folder of its own for a test.
@@ -2516,7 +2565,9 @@ mod tests {
         assert_eq!(restarted.pick(None).unwrap().id, gone);
         // A new one takes a new id and a name none kept has.
         let new = restarted.open("ada").unwrap();
-        assert!(new.id > gone && new.name() == "Terminal 3");
+        let before = restarted.rows().iter().filter(|r| r.id != new.id).map(|r| r.opened).max().unwrap();
+        assert!(new.id != gone && new.opened > before);
+        assert_eq!(new.name(), "Terminal 3");
         restarted.close_for_tests(new.id).await;
         // Deleted, its files go too.
         assert_eq!(restarted.close(open), Some(("Terminal 1".to_owned(), false)));
@@ -2541,8 +2592,8 @@ mod tests {
         {
             let mut ended = lock(&before.ended);
             for n in 1..=count {
-                let id = Id::try_from(n).unwrap();
-                ended.insert(id, ended_terminal(id, n, 1_000 + id));
+                let terminal = ended_terminal(n, 1_000 + i64::try_from(n).unwrap());
+                ended.insert(terminal.id, terminal);
             }
         }
         before.save();
@@ -2554,7 +2605,8 @@ mod tests {
         assert_eq!((names[0].as_str(), names[MAX_ENDED - 1].as_str()), ("Terminal 3", "Terminal 18"));
         // The two that ended first went, files and all.
         assert_eq!(std::fs::read_dir(&kept).unwrap().count(), MAX_ENDED * 2);
-        assert!(!files(&kept, 1).0.exists() && !files(&kept, 2).1.exists() && files(&kept, 3).0.exists());
+        let file = |n: i64| files(&kept, crate::ids::terminal(n));
+        assert!(!file(1).0.exists() && !file(2).1.exists() && file(3).0.exists());
         let _ = std::fs::remove_dir_all(&kept);
     }
 
@@ -2616,11 +2668,15 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';",
-            )
+                u1 = crate::ids::u(1),
+                u2 = crate::ids::u(2),
+                u3 = crate::ids::u(3),
+            ))
             .await
             .unwrap();
         crate::accounts::take_in(&state).await.unwrap();
@@ -2631,10 +2687,13 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
-                 VALUES ('{}', 1, 0, {far}), ('{}', 2, 0, {far}), ('{}', 3, 0, {far});",
+                 VALUES ('{}', '{u1}', 0, {far}), ('{}', '{u2}', 0, {far}), ('{}', '{u3}', 0, {far});",
                 crate::auth::token_hash("tok-ada"),
                 crate::auth::token_hash("tok-bo"),
                 crate::auth::token_hash("tok-claude"),
+                u1 = crate::ids::u(1),
+                u2 = crate::ids::u(2),
+                u3 = crate::ids::u(3),
             ))
             .await
             .unwrap();

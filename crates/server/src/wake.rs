@@ -39,14 +39,16 @@ pub const TOLD: &str = "\n\nWhen someone comes back online after a while away, P
 /// The setting that keeps since when each person with no page open has had none.
 const OFFLINE: &str = "people_offline_since";
 
-/// Since when each person with no page open has had none, as stored (`presence` keeps it, and stores it as it changes).
+/// Since when each person with no page open has had none, as stored (`presence` keeps it, and stores it as it changes;
+/// a version before people had identifiers kept them by their numbers, and may still as it restarts).
 pub async fn offline_stored(db: &Db) -> Vec<(Id, i64)> {
     let kept = crate::db::setting(db, OFFLINE).await.ok().flatten();
     kept.and_then(|json| {
-        serde_json::from_str(&json)
+        serde_json::from_str::<Vec<(polybius_protocol::Named, i64)>>(&json)
             .inspect_err(|e| tracing::warn!("Since when people have been offline cannot be read ({e}): it starts anew"))
             .ok()
     })
+    .map(|kept| kept.into_iter().map(|(who, since)| (who.id(polybius_protocol::Kind::User), since)).collect())
     .unwrap_or_default()
 }
 
@@ -178,6 +180,7 @@ mod tests {
     use polybius_protocol::Event;
 
     use super::*;
+    use crate::ids::u;
 
     const MINUTE: i64 = 60_000;
 
@@ -185,15 +188,26 @@ mod tests {
         Back { user, at, offline_since }
     }
 
+    #[tokio::test]
+    async fn since_when_people_were_offline_reads_as_kept_before_people_had_identifiers() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("offline-kept").await;
+        crate::db::set_setting(&state.db, OFFLINE, Some("[[1, 500], [2, 700]]")).await.unwrap();
+        assert_eq!(offline_stored(&state.db).await, [(u(1), 500), (u(2), 700)]);
+        keep_offline(&state.db, &[(u(3), 900)]).await;
+        assert_eq!(offline_stored(&state.db).await, [(u(3), 900)]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn every_real_return_is_told() {
         let now = 1_000 * MINUTE;
         // Offline for two hours: told, however often.
-        assert!(worth_telling(&back(2, now - 120 * MINUTE, now)));
+        assert!(worth_telling(&back(u(2), now - 120 * MINUTE, now)));
         // Offline for five minutes exactly: told; a reload, a moment without a network, a restart: not.
-        assert!(worth_telling(&back(2, now - AWAY, now)));
-        assert!(!worth_telling(&back(2, now - AWAY + 1, now)));
-        assert!(!worth_telling(&back(2, now - 3_000, now)));
+        assert!(worth_telling(&back(u(2), now - AWAY, now)));
+        assert!(!worth_telling(&back(u(2), now - AWAY + 1, now)));
+        assert!(!worth_telling(&back(u(2), now - 3_000, now)));
         assert_eq!(AWAY, 5 * MINUTE);
         assert!(TOLD.contains("comes back online") && TOLD.contains("answer only the word quiet"));
     }
@@ -213,12 +227,9 @@ mod tests {
     async fn the_agent_is_told_in_their_direct_conversation_for_it_alone() {
         let (state, data, users) = crate::agent_tools::tests::workspace("wake-tell").await;
         let (bo, agent) = (&users[1], &users[3]);
-        // (A place of its own: the jobs and the live sessions are the process's, and other tests work at the same time in
-        // the direct conversation their workspace opens first, channel 5. So its conversation is channel 9401.)
-        let wake_place = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (9400, 'channel', 'wake', 1, 0)";
-        state.db.conn().await.execute(wake_place, ()).await.unwrap();
+        // (A place of its own, as the jobs and the live sessions are the process's: a conversation made now has an
+        // identifier no other test's has.)
         let (direct, _) = crate::chat::direct_between(&state, agent.id, bo.id).await.unwrap();
-        assert_eq!(direct.id, 9401);
         let mut bos_page = state.live.connect_as(bo.id);
         let now = crate::db::now();
         let away = back(bo.id, now - 100 * MINUTE, now);

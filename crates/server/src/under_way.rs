@@ -11,7 +11,10 @@
 use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
 
-use crate::{db::Db, jobs::Place};
+use crate::{
+    db::{Db, RowIds},
+    jobs::Place,
+};
 
 /// A subagent the work runs: what it was started for, and whether it runs in the background.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +41,7 @@ pub async fn begin(db: &Db, agent: Id, place: Place, asker: Id) {
             "INSERT INTO agent_under_way (agent_id, channel_id, thread_root, asker_id, since, subagents)
              VALUES (?1, ?2, ?3, ?4, ?5, '[]')
              ON CONFLICT (agent_id, channel_id, thread_root) DO UPDATE SET asker_id = excluded.asker_id",
-            (agent, place.0, place.1.unwrap_or(0), asker, crate::db::now()),
+            (agent, place.0, crate::db::key_of(place.1), asker, crate::db::now()),
         )
         .await;
     if let Err(e) = kept {
@@ -53,7 +56,7 @@ pub async fn subagents(db: &Db, agent: Id, place: Place, running: &[Subagent]) {
     let kept = conn
         .execute(
             "UPDATE agent_under_way SET subagents = ?4 WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-            (agent, place.0, place.1.unwrap_or(0), json.as_str()),
+            (agent, place.0, crate::db::key_of(place.1), json.as_str()),
         )
         .await;
     if let Err(e) = kept {
@@ -67,7 +70,7 @@ pub async fn end(db: &Db, agent: Id, place: Place) {
     let gone = conn
         .execute(
             "DELETE FROM agent_under_way WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-            (agent, place.0, place.1.unwrap_or(0)),
+            (agent, place.0, crate::db::key_of(place.1)),
         )
         .await;
     if let Err(e) = gone {
@@ -90,15 +93,14 @@ pub async fn take(db: &Db, agent: Id, except: impl Fn(Place) -> bool) -> Vec<Und
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let thread: Id = row.get(1)?;
-            let place: Place = (row.get(0)?, (thread != 0).then_some(thread));
+            let place: Place = (row.id(0)?, row.id_if_any(1)?);
             if except(place) {
                 continue;
             }
             let subagents: String = row.get(4)?;
             found.push(UnderWay {
                 place,
-                asker: row.get(2)?,
+                asker: row.id(2)?,
                 since: row.get(3)?,
                 subagents: serde_json::from_str(&subagents).unwrap_or_default(),
             });
@@ -107,7 +109,7 @@ pub async fn take(db: &Db, agent: Id, except: impl Fn(Place) -> bool) -> Vec<Und
         for taken in &found {
             conn.execute(
                 "DELETE FROM agent_under_way WHERE agent_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-                (agent, taken.place.0, taken.place.1.unwrap_or(0)),
+                (agent, taken.place.0, crate::db::key_of(taken.place.1)),
             )
             .await?;
         }
@@ -127,12 +129,13 @@ pub fn running_in(agent: Id) -> Vec<Subagent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[tokio::test]
     async fn work_under_way_is_kept_until_it_ends_and_taken_once() {
         let (state, data, users) = crate::agent_tools::tests::workspace("under-way").await;
         let (ada, bo, agent) = (users[0].id, users[1].id, users[3].id);
-        let (here, there) = ((5, None), (6, Some(60)));
+        let (here, there) = ((c(5), None), (c(6), Some(crate::ids::m(60))));
         begin(&state.db, agent, here, ada).await;
         begin(&state.db, agent, there, ada).await;
         let running = [Subagent { description: "Run the tests".into(), background: true }];
@@ -142,8 +145,8 @@ mod tests {
         // One ended as usual.
         end(&state.db, agent, here).await;
         // (Not where its session was taken back after the restart: its work goes on.)
-        begin(&state.db, agent, (8, None), ada).await;
-        let found = take(&state.db, agent, |place| place == (8, None)).await;
+        begin(&state.db, agent, (c(8), None), ada).await;
+        let found = take(&state.db, agent, |place| place == (c(8), None)).await;
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].place, found[0].asker, found[0].subagents.as_slice()), (there, bo, &running[..]));
         assert!(take(&state.db, agent, |_| true).await.is_empty(), "taken once, and kept where the work goes on");

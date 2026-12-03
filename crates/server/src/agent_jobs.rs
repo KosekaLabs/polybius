@@ -31,11 +31,11 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{Id, Kind, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{AppState, agent_tools::Caller, jobs::Place};
+use crate::{AppState, agent_tools::Caller, db::RowIds, jobs::Place};
 
 /// The script a job's container runs: in its folder (`$1`), its output to its log (`$2`), its command (`$3`) through
 /// bash if there is one, at the lowest priority.
@@ -266,7 +266,7 @@ impl Spec {
 /// A job or a watch, as kept.
 #[derive(Clone, Debug)]
 struct Standing {
-    id: i64,
+    id: Id,
     agent: Id,
     place: Place,
     asker: Id,
@@ -315,7 +315,7 @@ pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
 /// `taken_back`.)
 pub async fn withdraw_from_jobs(agent: Id, folders: &[PathBuf], why: &str) -> usize {
     taken_back().await;
-    let jobs: Vec<(i64, Option<crate::processes::Held>)> = live()
+    let jobs: Vec<(Id, Option<crate::processes::Held>)> = live()
         .iter()
         .filter(|((of, _), _)| *of == agent)
         .filter_map(|((_, id), job)| Some((*id, job.input.as_ref()?.process())))
@@ -350,7 +350,7 @@ struct Live {
     seen: Option<Option<Stamp>>,
 }
 
-static LIVE: LazyLock<Mutex<HashMap<(Id, i64), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static LIVE: LazyLock<Mutex<HashMap<(Id, Id), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// How many workspaces' jobs, open as the server started, are still being taken back (see `start`).
 static TAKING_BACK: LazyLock<tokio::sync::watch::Sender<usize>> = LazyLock::new(|| tokio::sync::watch::Sender::new(0));
@@ -381,27 +381,28 @@ pub async fn taken_back() {
 /// How long a job's keeper is waited for, as the job is followed (see `join_job`).
 const REACH: Duration = Duration::from_secs(10);
 
-fn live() -> MutexGuard<'static, HashMap<(Id, i64), Live>> {
+fn live() -> MutexGuard<'static, HashMap<(Id, Id), Live>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Kept in the database.
 
-async fn insert(state: &AppState, caller: &Caller, place: Place, spec: &Spec, ends_at: i64) -> Result<i64, String> {
+async fn insert(state: &AppState, caller: &Caller, place: Place, spec: &Spec, ends_at: i64) -> Result<Id, String> {
     let json = serde_json::to_string(spec).map_err(|e| e.to_string())?;
     let conn = state.db.conn().await;
     let (agent, asker, request) = (caller.agent.id, caller.asker.id, caller.request);
+    let id = crate::ids::new();
     conn.execute(
-        "INSERT INTO agent_jobs (agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, request_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        (agent, place.0, place.1.unwrap_or(0), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at, request),
+        "INSERT INTO agent_jobs (id, agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, request_id)
+         VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (agent, place.0, crate::db::key_of(place.1), asker, spec.kind(), json.as_str(), crate::db::now(), ends_at, request, id),
     )
     .await
     .map_err(|e| format!("Polybius could not keep it ({e})."))?;
-    Ok(conn.last_insert_rowid())
+    Ok(id)
 }
 
-async fn rewrite(state: &AppState, id: i64, spec: &Spec) {
+async fn rewrite(state: &AppState, id: Id, spec: &Spec) {
     let Ok(json) = serde_json::to_string(spec) else { return };
     let conn = state.db.conn().await;
     if let Err(e) = conn.execute("UPDATE agent_jobs SET spec = ?1 WHERE id = ?2", (json.as_str(), id)).await {
@@ -409,7 +410,7 @@ async fn rewrite(state: &AppState, id: i64, spec: &Spec) {
     }
 }
 
-async fn end_row(state: &AppState, id: i64, outcome: &str) {
+async fn end_row(state: &AppState, id: Id, outcome: &str) {
     let conn = state.db.conn().await;
     let ended =
         conn.execute("UPDATE agent_jobs SET ended_at = ?1, outcome = ?2 WHERE id = ?3", (crate::db::now(), outcome, id)).await;
@@ -423,7 +424,7 @@ async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing
     let conn = state.db.conn().await;
     let sql = format!(
         "SELECT id, agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, ended_at, outcome,
-         request_id FROM agent_jobs WHERE {filter} ORDER BY id"
+         request_id FROM agent_jobs WHERE {filter} ORDER BY started_at, id"
     );
     let read = async {
         let mut found = Vec::new();
@@ -435,13 +436,12 @@ async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing
             let kind: String = row.get(5)?;
             let spec: String = row.get(6)?;
             let Some(spec) = Spec::read(&kind, &spec) else { continue };
-            let thread: Id = row.get(3)?;
             found.push(Standing {
-                id: row.get(0)?,
-                agent: row.get(1)?,
-                place: (row.get(2)?, (thread != 0).then_some(thread)),
-                asker: row.get(4)?,
-                request: row.get(11)?,
+                id: row.id(0)?,
+                agent: row.id(1)?,
+                place: (row.id(2)?, row.id_if_any(3)?),
+                asker: row.id(4)?,
+                request: row.id_if_any(11)?,
                 spec,
                 started_at: row.get(7)?,
                 ends_at: row.get(8)?,
@@ -583,7 +583,7 @@ fn channels_on(state: &AppState) -> Vec<PathBuf> {
 /// A job just begun (its id `id`) whose jail lost `taken` meanwhile (see `taken_since`): stopped if it works in what
 /// was taken, else what was taken is taken from its container too; and stopped as well if that cannot be done (its
 /// keeper not held, or the withdraw failed), never left with it. Stopped, it is an error for the agent.
-async fn settle_job(agent: Id, id: i64, taken: &[PathBuf]) -> Result<(), String> {
+async fn settle_job(agent: Id, id: Id, taken: &[PathBuf]) -> Result<(), String> {
     if taken.is_empty() {
         return Ok(());
     }
@@ -698,7 +698,7 @@ pub(crate) async fn job(
 }
 
 /// Starts job `id`'s keeper, its log's folder made: `spec` gets its log and socket.
-async fn start_job(state: &AppState, jail: &Jail, agent: Id, id: i64, spec: &mut JobSpec) -> Result<(), String> {
+async fn start_job(state: &AppState, jail: &Jail, agent: Id, id: Id, spec: &mut JobSpec) -> Result<(), String> {
     let log = jail.home.join("tmp").join("jobs").join(format!("{id}.log"));
     let (log_host, log_root) = jail.host_of(&log).ok_or("your files are not in your container")?;
     let logs = log_host.parent().ok_or("no folder for its log")?;
@@ -734,7 +734,7 @@ async fn follow_job(state: &AppState, standing: Standing) {
 
 /// Makes a job live, its keeper followed from now on until the job ends, within `REACH`: answers the job's key when its
 /// keeper could not be reached (it is live, without a way to its keeper, to be told as lost: see `finish`).
-async fn join_job(state: &AppState, standing: Standing) -> Option<(Id, i64)> {
+async fn join_job(state: &AppState, standing: Standing) -> Option<(Id, Id)> {
     let Spec::Job(spec) = &standing.spec else { return None };
     let key = (standing.agent, standing.id);
     let link = tokio::time::timeout(REACH, crate::keeper::Link::connect(&spec.socket)).await;
@@ -790,7 +790,7 @@ enum Ending {
 }
 
 /// Job `key` ended: it is marked so, and its session told.
-async fn finish(key: (Id, i64), ending: Ending) {
+async fn finish(key: (Id, Id), ending: Ending) {
     let Some(live) = live().remove(&key) else { return };
     let Live { state, standing, stopping, .. } = live;
     let Spec::Job(spec) = &standing.spec else { return };
@@ -1012,7 +1012,7 @@ fn poll_watches() {
 }
 
 /// A watch as the loop looks at it: its key, its spec, its path as last looked at, and when it ends.
-type Looked = ((Id, i64), WatchSpec, Option<Option<Stamp>>, i64);
+type Looked = ((Id, Id), WatchSpec, Option<Option<Stamp>>, i64);
 
 async fn look_at_watches() {
     let watches: Vec<Looked> = live()
@@ -1066,8 +1066,7 @@ async fn look_at_watches() {
 /// `jobs`: the agent's jobs, running and those ended in the last day; or stops one (`stop`).
 pub(crate) async fn jobs(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let agent = caller.agent.id;
-    if let Some(id) = arguments.get("stop").filter(|s| !s.is_null()) {
-        let id = id.as_i64().ok_or("`stop` is a job's number.")?;
+    if let Some(id) = crate::agent_tools::named_in(arguments, "stop", Kind::Job)? {
         let input = {
             let mut live = live();
             let job = live.get_mut(&(agent, id)).filter(|l| matches!(l.standing.spec, Spec::Job(_)));
@@ -1114,8 +1113,8 @@ pub(crate) async fn jobs(state: &AppState, caller: &Caller, arguments: &Value) -
 /// `watches`: the agent's watches, waiting and those ended in the last day; or stops one (`stop`).
 pub(crate) async fn watches(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let agent = caller.agent.id;
-    if let Some(id) = arguments.get("stop").filter(|s| !s.is_null()) {
-        let id = id.as_i64().ok_or("`stop` is a watch's number.")?;
+    // (A watch is kept as a job is, and its id of the same kind.)
+    if let Some(id) = crate::agent_tools::named_in(arguments, "stop", Kind::Job)? {
         let removed = {
             let mut live = live();
             match live.get(&(agent, id)) {
@@ -1162,9 +1161,9 @@ pub(crate) async fn watches(state: &AppState, caller: &Caller, arguments: &Value
     Ok(json!({ "watches": listed }))
 }
 
-/// `agent`'s jobs running now, for a head's view of what it runs (see `running`): each one's number, what it is for
+/// `agent`'s jobs running now, for a head's view of what it runs (see `running`): each one's id, what it is for
 /// (its command when it said nothing), where it was started and when.
-pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
+pub fn running_jobs(agent: Id) -> Vec<(Id, String, Place, i64)> {
     live()
         .values()
         .filter(|l| l.standing.agent == agent)
@@ -1235,7 +1234,7 @@ pub fn builds(command: &str) -> bool {
 
 /// A head (`who`) stops `agent`'s job `id`: its end is told to the agent quietly, as when it stops one itself. Whether
 /// it ran.
-pub async fn stop_job(agent: Id, id: i64, who: &str) -> bool {
+pub async fn stop_job(agent: Id, id: Id, who: &str) -> bool {
     let input = {
         let mut live = live();
         let Some(job) = live.get_mut(&(agent, id)).filter(|l| matches!(l.standing.spec, Spec::Job(_))) else { return false };
@@ -1270,7 +1269,7 @@ fn stop_where(agent: Id, which: impl Fn(&Standing) -> bool, why: &str) -> usize 
     let mut ended = Vec::new();
     {
         let mut live = live();
-        let keys: Vec<(Id, i64)> =
+        let keys: Vec<(Id, Id)> =
             live.iter().filter(|((a, _), l)| *a == agent && which(&l.standing)).map(|(key, _)| *key).collect();
         for key in keys {
             let Some(l) = live.get_mut(&key) else { continue };
@@ -1340,11 +1339,14 @@ fn purpose_in(arguments: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, m, u};
 
     #[test]
     fn a_job_is_for_what_its_purpose_says() {
         assert_eq!(purpose_in(&json!({ "purpose": " the tests ", "for": 12 })), "the tests");
         assert_eq!(purpose_in(&json!({ "for": 12 })), "", "a number names a request, not a purpose");
+        assert_eq!(purpose_in(&json!({ "for": "12" })), "", "nor does a number written as text");
+        assert_eq!(purpose_in(&json!({ "for": m(12) })), "", "nor an id");
         assert_eq!(purpose_in(&json!({ "purpose": "x".repeat(TEXT_AT_MOST + 5) })).len(), TEXT_AT_MOST);
     }
 
@@ -1359,19 +1361,23 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('kit', 'Kit', 'agent', 1, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0);",
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'kit', 'Kit', 'agent', 1, 2);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0);",
+                    c1 = c(1),
+                    u1 = u(1),
+                    u2 = u(2),
+                ),
             )
             .await
             .unwrap();
         let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
-        let (ada, kit) = (user(1).await, user(2).await);
+        let (ada, kit) = (user(u(1)).await, user(u(2)).await);
         assert_eq!((ada.username.as_str(), kit.username.as_str()), ("ada", "kit"));
-        let place = (1, Some(40));
+        let place = (c(1), Some(m(40)));
         let standing = |request| Standing {
-            id: 1,
+            id: crate::ids::new(),
             agent: kit.id,
             place,
             asker: ada.id,
@@ -1396,33 +1402,33 @@ mod tests {
         let (asker, request, text) = told(None).await;
         assert_eq!((asker.id, request, text.as_str()), (ada.id, None, "It ended."));
         // Set for a request still open: it follows it up, for its asker.
-        crate::pending::accept(&state.db, 41, place, ada.id, kit.id).await;
-        let (asker, request, text) = told(Some(41)).await;
-        assert_eq!((asker.id, request), (ada.id, Some(41)));
-        assert!(text.contains("names it with `for` (41)"), "{text}");
+        crate::pending::accept(&state.db, m(41), place, ada.id, kit.id).await;
+        let (asker, request, text) = told(Some(m(41))).await;
+        assert_eq!((asker.id, request), (ada.id, Some(m(41))));
+        assert!(text.contains(&format!("names it with `for` ({})", m(41))), "{text}");
         // Answered within the day: still.
-        crate::pending::answered(&state.db, kit.id, &[41]).await;
-        assert!(crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (asker, request, _) = told(Some(41)).await;
-        assert_eq!((asker.id, request), (ada.id, Some(41)));
+        crate::pending::answered(&state.db, kit.id, &[m(41)]).await;
+        assert!(crate::pending::followed_up(&state.db, kit.id, m(41)).await);
+        let (asker, request, _) = told(Some(m(41))).await;
+        assert_eq!((asker.id, request), (ada.id, Some(m(41))));
         // Answered more than a day ago: a plain notice, the agent's own (`told_ask` makes it a note), its request named
         // only as what it was set for.
-        crate::pending::backdate(&state.db, kit.id, 41, 25 * 3_600_000).await;
-        assert!(!crate::pending::followed_up(&state.db, kit.id, 41).await);
-        let (asker, request, text) = told(Some(41)).await;
+        crate::pending::backdate(&state.db, kit.id, m(41), 25 * 3_600_000).await;
+        assert!(!crate::pending::followed_up(&state.db, kit.id, m(41)).await);
+        let (asker, request, text) = told(Some(m(41))).await;
         assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer open nor answered in the last day"), "{text}");
         assert!(!text.contains("names it with `for`"), "{text}");
         // A request never kept (forgotten with its channel): the same.
-        assert!(!crate::pending::followed_up(&state.db, kit.id, 99).await);
-        assert_eq!(told(Some(99)).await.1, None);
+        assert!(!crate::pending::followed_up(&state.db, kit.id, m(99)).await);
+        assert_eq!(told(Some(m(99))).await.1, None);
         // Its asker gone: the agent's own too.
-        let gone = Standing { asker: 99, ..standing(None) };
+        let gone = Standing { asker: u(99), ..standing(None) };
         let (asker, request, text) = as_told(&state, &kit, &gone, "It ended.".into()).await;
         assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer in the workspace"), "{text}");
         // Its asker taken out of the channel it was set in: the agent's own.
-        let out = "DELETE FROM members WHERE channel_id = 1 AND user_id = ?1";
+        let out = &format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = ?1", c(1));
         state.db.conn().await.execute(out, [ada.id]).await.unwrap();
         let (asker, request, text) = told(None).await;
         assert_eq!((asker.id, request), (kit.id, None));
@@ -1430,7 +1436,7 @@ mod tests {
         // The agent taken out of it: only its short words, as its own notice, nothing of what it did or saw there.
         state.db.conn().await.execute(out, [kit.id]).await.unwrap();
         let ended = Told { text: "It ended. Its log ends with: what the channel holds".into(), short: "It ended.".into() };
-        tell(&state, &standing(Some(41)), ended, "watch", true).await;
+        tell(&state, &standing(Some(m(41))), ended, "watch", true).await;
         let notice = crate::told::logged(&state, kit.id, None, None, 1).await.pop().unwrap();
         assert_eq!((notice.asker, notice.place, notice.kind.as_str()), (kit.id, place, "told"));
         assert!(notice.words.starts_with("It ended. It was set in #general, which you no longer work in"), "{}", notice.words);
@@ -1610,7 +1616,7 @@ mod tests {
         };
         let (state, data, users) = workspace("agent-jobs").await;
         // (Set for a request of Ada's: its end follows it up.)
-        let here = Caller { place: Some((1, None)), request: Some(77), ..caller(&users, 0) };
+        let here = Caller { place: Some((c(1), None)), request: Some(m(77)), ..caller(&users, 0) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         // No container, no jobs.
@@ -1623,12 +1629,12 @@ mod tests {
         assert!(run(&calls, "job", json!({ "command": "true", "purpose": "x", "folder": "/etc" })).await.is_err());
         let started = run(&calls, "job", json!({ "command": "pwd; echo done; exit 4", "purpose": "a test", "folder": root })).await;
         let started = started.unwrap();
-        let id = started["job"].as_i64().unwrap();
+        let id = started["job"].as_str().unwrap().parse::<Id>().unwrap();
         assert_eq!(started["log"], json!(root.join(format!("home/tmp/jobs/{id}.log"))));
-        let ended = async |id: i64| {
+        let ended = async |id: Id| {
             for _ in 0..100 {
                 let listed = run(&calls, "jobs", json!({})).await.unwrap();
-                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned().unwrap();
+                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id.as_str()).cloned().unwrap();
                 if job["state"] != "running" {
                     return job;
                 }
@@ -1639,42 +1645,42 @@ mod tests {
         let job = ended(id).await;
         assert_eq!(job["state"], "ended with exit code 4", "{job}");
         let kept = rows(&state, "id = ?1", Some(id)).await;
-        assert_eq!(kept.iter().map(|s| s.request).collect::<Vec<_>>(), [Some(77)]);
+        assert_eq!(kept.iter().map(|s| s.request).collect::<Vec<_>>(), [Some(m(77))]);
         let log = std::fs::read_to_string(root.join(format!("home/tmp/jobs/{id}.log"))).unwrap();
         assert_eq!(log, format!("{}\ndone\n", root.display()));
         // One stopped: it says so; and its keeper's folder is gone.
         let long = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "a long one" })).await;
-        let long = long.unwrap()["job"].as_i64().unwrap();
-        assert!(runs_from(here.agent.id, (1, None)), "a job runs from here");
-        assert!(!runs_from(here.agent.id, (2, None)) && !runs_from(users[0].id, (1, None)));
+        let long = long.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
+        assert!(runs_from(here.agent.id, (c(1), None)), "a job runs from here");
+        assert!(!runs_from(here.agent.id, (c(2), None)) && !runs_from(users[0].id, (c(1), None)));
         assert!(run(&calls, "jobs", json!({ "stop": 999 })).await.is_err());
         run(&calls, "jobs", json!({ "stop": long })).await.unwrap();
         assert_eq!(ended(long).await["state"], "was stopped: you stopped it");
-        assert!(!runs_from(here.agent.id, (1, None)), "no job runs from here any more");
+        assert!(!runs_from(here.agent.id, (c(1), None)), "no job runs from here any more");
         assert!(!state.layout.job_sockets().join(format!("job-{}-{long}", users[3].id)).exists());
         // Taken out of a channel: a job working in its folder stops, wherever it was set; one elsewhere goes on.
         let channel = root.join("channel");
         std::fs::create_dir_all(&channel).unwrap();
         let inside = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "in it", "folder": channel })).await;
-        let inside = inside.unwrap()["job"].as_i64().unwrap();
+        let inside = inside.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         let elsewhere = json!({ "command": "sleep 600", "purpose": "elsewhere", "folder": root.join("home") });
         let outside = run(&calls, "job", elsewhere).await;
-        let outside = outside.unwrap()["job"].as_i64().unwrap();
-        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
+        let outside = outside.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
+        assert_eq!(stop_in(here.agent.id, c(99), std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
         assert_eq!(ended(inside).await["state"], "was stopped: Ada took you out of #garden");
         // One set before its folder on the server was kept: worked out through its session's jail.
         let before = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "from before", "folder": channel })).await;
-        let before = before.unwrap()["job"].as_i64().unwrap();
+        let before = before.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         if let Some(Live { standing: Standing { spec: Spec::Job(job), .. }, .. }) = live().get_mut(&(here.agent.id, before)) {
             job.folder_host = None;
         }
         let (folders, why) = (std::slice::from_ref(&channel), "Ada took you out of #garden");
-        assert_eq!(stop_in(here.agent.id, 99, folders, None, why), 0, "no jail: told only by where it was set");
-        assert_eq!(stop_in(here.agent.id, 99, folders, Some(&bare(&root)), why), 1);
+        assert_eq!(stop_in(here.agent.id, c(99), folders, None, why), 0, "no jail: told only by where it was set");
+        assert_eq!(stop_in(here.agent.id, c(99), folders, Some(&bare(&root)), why), 1);
         assert_eq!(ended(before).await["state"], "was stopped: Ada took you out of #garden");
         calls.set_jail(Some(bare(&root)));
         let listed = run(&calls, "jobs", json!({})).await.unwrap();
-        let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside).cloned().unwrap();
+        let other = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == outside.as_str()).cloned().unwrap();
         assert_eq!(other["state"], "running", "the other goes on");
         run(&calls, "jobs", json!({ "stop": outside })).await.unwrap();
         ended(outside).await;
@@ -1687,18 +1693,15 @@ mod tests {
             Calls, call,
             tests::{caller, workspace},
         };
-        // (Apart from the test above, which this one would overflow the stack of: its jobs numbered apart too.)
         let (state, data, users) = workspace("agent-jobs-taken").await;
-        let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 2000)";
-        state.db.conn().await.execute(apart, ()).await.unwrap();
         // (From #team, for Bo: the test above tells whether a job runs from #general.)
-        let here = Caller { place: Some((3, None)), ..caller(&users, 1) };
+        let here = Caller { place: Some((c(3), None)), ..caller(&users, 1) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
-        let ended = async |id: i64| {
+        let ended = async |id: Id| {
             for _ in 0..100 {
                 let listed = run(&calls, "jobs", json!({})).await.unwrap();
-                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned().unwrap();
+                let job = listed["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id.as_str()).cloned().unwrap();
                 if job["state"] != "running" {
                     return job;
                 }
@@ -1722,18 +1725,18 @@ mod tests {
         assert_eq!(taken_since(&read, &calls, &channels), std::slice::from_ref(&channel));
         assert!(taken_since(&read, &calls, &[data.join("channels")]).is_empty(), "only what lies in a channel's folder");
         let caught = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "as it is taken", "folder": channel })).await;
-        let caught = caught.unwrap()["job"].as_i64().unwrap();
+        let caught = caught.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         let refused = settle_job(here.agent.id, caught, std::slice::from_ref(&channel)).await.unwrap_err();
         assert!(refused.contains("taken from your container as it began"), "{refused}");
         assert!(ended(caught).await["state"].as_str().unwrap().contains("taken from your container as it began"));
         let spared = json!({ "command": "sleep 600", "purpose": "beside it", "folder": root.join("home") });
-        let spared = run(&calls, "job", spared).await.unwrap()["job"].as_i64().unwrap();
+        let spared = run(&calls, "job", spared).await.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         assert_eq!(settle_job(here.agent.id, spared, std::slice::from_ref(&channel)).await, Ok(()));
         run(&calls, "jobs", json!({ "stop": spared })).await.unwrap();
         ended(spared).await;
         // One whose container what was taken cannot be taken from (its keeper not held): stopped, never left with it.
         let unheld = json!({ "command": "sleep 600", "purpose": "unheld", "folder": root.join("home") });
-        let unheld = run(&calls, "job", unheld).await.unwrap()["job"].as_i64().unwrap();
+        let unheld = run(&calls, "job", unheld).await.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         if let Some(job) = live().get_mut(&(here.agent.id, unheld)) {
             job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
         }
@@ -1743,9 +1746,9 @@ mod tests {
         // Taken from all its jobs' containers at once (a session taken back after a restart): one whose keeper is not
         // held is stopped, the others go on.
         let held = json!({ "command": "sleep 600", "purpose": "held", "folder": root.join("home") });
-        let held = run(&calls, "job", held).await.unwrap()["job"].as_i64().unwrap();
+        let held = run(&calls, "job", held).await.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         let lost = json!({ "command": "sleep 600", "purpose": "lost", "folder": root.join("home") });
-        let lost = run(&calls, "job", lost).await.unwrap()["job"].as_i64().unwrap();
+        let lost = run(&calls, "job", lost).await.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         if let Some(job) = live().get_mut(&(here.agent.id, lost)) {
             job.input = job.input.as_ref().map(crate::keeper::Input::unheld);
         }
@@ -1757,7 +1760,7 @@ mod tests {
         // As the server starts: what is taken from the jobs waits until every job open then is taken back, and reaches
         // one taken back meanwhile (here, one whose keeper is not held, stopped).
         let late = json!({ "command": "sleep 600", "purpose": "taken back late", "folder": root.join("home") });
-        let late = run(&calls, "job", late).await.unwrap()["job"].as_i64().unwrap();
+        let late = run(&calls, "job", late).await.unwrap()["job"].as_str().unwrap().parse::<Id>().unwrap();
         let away = live().remove(&(here.agent.id, late)).unwrap();
         let taking = TakingBack::begin();
         let agent = here.agent.id;
@@ -1780,11 +1783,7 @@ mod tests {
             tests::{caller, workspace},
         };
         let (state, data, users) = workspace("agent-watches").await;
-        // (What goes on is known by its agent and its number, server-wide, and two test workspaces number both alike:
-        // this one's watches are numbered apart from the jobs of the test above.)
-        let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 1000)";
-        state.db.conn().await.execute(apart, ()).await.unwrap();
-        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let here = Caller { place: Some((c(1), None)), ..caller(&users, 0) };
         let calls = Calls::default();
         let root = data.join("jail");
         std::fs::create_dir_all(root.join("home")).unwrap();
@@ -1798,10 +1797,10 @@ mod tests {
         assert_eq!(gone["watching"], false, "{gone}");
         let set = run("watch", json!({ "path": out, "note": "the runner's answer" })).await.unwrap();
         assert_eq!(set["until"], "appears", "{set}");
-        let id = set["watch"].as_i64().unwrap();
+        let id = set["watch"].as_str().unwrap().parse::<Id>().unwrap();
         let listed = run("watches", json!({})).await.unwrap();
         let watch = &listed["watches"][0];
-        assert_eq!((watch["watch"].as_i64(), watch["state"].as_str()), (Some(id), Some("waiting")), "{listed}");
+        assert_eq!((watch["watch"].as_str(), watch["state"].as_str()), (Some(id.as_str()), Some("waiting")), "{listed}");
         assert_eq!(watch["note"], "the runner's answer");
         run("watches", json!({ "stop": id })).await.unwrap();
         assert!(run("watches", json!({ "stop": id })).await.is_err());
@@ -1809,13 +1808,15 @@ mod tests {
         // Taken out of a channel: a watch looking in its folder ends, wherever it was set; one elsewhere goes on.
         let channel = root.join("channel");
         std::fs::create_dir_all(&channel).unwrap();
-        let inside = run("watch", json!({ "path": channel.join("out.json") })).await.unwrap()["watch"].as_i64().unwrap();
-        let outside = run("watch", json!({ "path": root.join("kept.json") })).await.unwrap()["watch"].as_i64().unwrap();
-        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
-        let state_of = async |id: i64| {
+        let set = async |path: PathBuf| -> Id {
+            run("watch", json!({ "path": path })).await.unwrap()["watch"].as_str().unwrap().parse().unwrap()
+        };
+        let (inside, outside) = (set(channel.join("out.json")).await, set(root.join("kept.json")).await);
+        assert_eq!(stop_in(here.agent.id, c(99), std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
+        let state_of = async |id: Id| {
             for _ in 0..100 {
                 let listed = run("watches", json!({})).await.unwrap();
-                let watch = listed["watches"].as_array().unwrap().iter().find(|w| w["watch"] == id).cloned().unwrap();
+                let watch = listed["watches"].as_array().unwrap().iter().find(|w| w["watch"] == id.as_str()).cloned().unwrap();
                 if watch["state"] != "waiting" || id == outside {
                     return watch["state"].as_str().unwrap().to_owned();
                 }

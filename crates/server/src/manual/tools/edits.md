@@ -4,4 +4,4 @@ Use it when a notice says a message addressed to you, which you had read, was ed
 
 Only a message the person you work for can see too. A message edited only before Polybius kept edits has no history: read it whole. `read` shows a message you had read and that was edited since as how many times it was, with this tool's arguments.
 
-Example: `edits` with `message` 4657 → `{"edits": [{"edit": 1, "after_posting": "2 minutes", "changed": "lunch at [-noon-]{+one+}"}]}`: the time changed, so move what you planned.
+Example: `edits` with `message` "q7c2m9x4ka1b" → `{"edits": [{"edit": 1, "after_posting": "2 minutes", "changed": "lunch at [-noon-]{+one+}"}]}`: the time changed, so move what you planned.

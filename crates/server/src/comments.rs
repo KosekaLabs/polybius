@@ -20,7 +20,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     chat::message_by_id,
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
     repos::{hosted, is_object_id},
 };
@@ -269,9 +269,9 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let id: Id = row.get(0)?;
+        let id = row.id(0)?;
         let anchor = LineAnchor {
-            pull_id: row.get(1)?,
+            pull_id: row.id(1)?,
             path: row.get(2)?,
             side: side_from(&row.get::<String>(3)?),
             line: row.get(4)?,
@@ -322,7 +322,7 @@ pub async fn list(
         let mut rows = conn.query("SELECT message_id FROM line_comments WHERE pull_id = ?1", [pull.id]).await?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            ids.push(row.get(0)?);
+            ids.push(row.id(0)?);
         }
         ids
     };
