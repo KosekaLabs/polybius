@@ -267,10 +267,21 @@ pub async fn task(db: &Db, id: &str) -> ApiResult<Option<Task>> {
     Ok(select(db, "id = ?1", [id]).await?.pop())
 }
 
-/// A task as it is cited, in the log and by the agents' tools: its identifier, as a link that opens it in the app's
-/// Tasks (`/?t=<id>`), always said with its rank in its list and its title.
+/// A task's identifier, as a link that opens it in the app's Tasks (`/?t=<id>`): never said alone, but with its rank
+/// in its list and its title (see `cite`), or, in its list's log, with what changed (its rank before and after).
 pub fn link(id: &str) -> String {
     format!("[{id}](/?t={id})")
+}
+
+/// A task as it is cited, to the agents and in the logs: its identifier as a link, its rank in its list (or how it
+/// left it: done, dropped) and its title (`[k3j9x0aq2m7b](/?t=k3j9x0aq2m7b), rank 2 in #team: The search`).
+pub fn cite(task: &Task, list: &List) -> String {
+    let place = match task.outcome {
+        None => format!("rank {} in {}", task.rank, list.name()),
+        Some(TaskOutcome::Done) => format!("done, in {}", list.name()),
+        Some(TaskOutcome::Dropped) => format!("dropped, in {}", list.name()),
+    };
+    format!("{}, {place}: {}", link(&task.id), task.title)
 }
 
 /// The identifier that replaced the task number `number`, from before tasks had identifiers (see `cite_old_numbers`),
@@ -286,7 +297,7 @@ pub async fn renumbered(db: &Db, number: i64) -> ApiResult<Option<String>> {
 
 /// Writes in each list's log, once, which identifier replaced each of its tasks' numbers from before tasks had
 /// identifiers (kept by that migration in `task_numbers`, see `db::TASK_IDS`): one entry per list, each number with
-/// the task's identifier as a link and its title, so that a number past messages, logs or memories cite can be traced.
+/// the task cited (see `cite`), so that a number past messages, logs or memories cite can be traced.
 /// A list's numbers are marked written once its entry is, so no later start writes them again, and one whose log could
 /// not be written is tried again at the next start. An archived channel's wait for it to be live again; a channel that
 /// is gone has no log, and its numbers are marked written without one. The numbers stay, for the agents' `task` tool
@@ -307,7 +318,12 @@ async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
                 continue;
             }
         };
-        let lines = cited.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>();
+        let mut lines = Vec::new();
+        for (number, id) in &cited {
+            if let Some(task) = task(&state.db, id).await? {
+                lines.push(format!("- task {number} is now {}", cite(&task, &list)));
+            }
+        }
         let said = format!(
             "Tasks are named by an ID now, never by a number. The numbers this list's tasks had, which earlier messages, \
              logs and memories cite, and the ID of each:\n{}",
@@ -332,23 +348,21 @@ enum Citing {
     Gone,
 }
 
-/// Each list's old numbers not written yet in its log, by the list's key, each with the line it is said in, and what a
-/// start does with them.
+/// Each list's old numbers not written yet in its log, by the list's key, each with the identifier of the task that
+/// had it, and what a start does with them.
 async fn uncited(db: &Db) -> ApiResult<Vec<(Citing, Vec<(i64, String)>)>> {
     let mut by_list: std::collections::BTreeMap<Id, Vec<(i64, String)>> = std::collections::BTreeMap::new();
     {
         let conn = db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT n.number, n.id, t.channel_id, t.title FROM task_numbers n JOIN tasks t ON t.id = n.id
+                "SELECT n.number, n.id, t.channel_id FROM task_numbers n JOIN tasks t ON t.id = n.id
                  WHERE n.logged = 0 ORDER BY n.number",
                 (),
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let (number, id, title): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(3)?);
-            let line = format!("- task {number} is now {}: {title}", link(&id));
-            by_list.entry(row.get(2)?).or_default().push((number, line));
+            by_list.entry(row.get(2)?).or_default().push((row.get(0)?, row.get(1)?));
         }
     }
     let mut found = Vec::new();
@@ -461,14 +475,7 @@ pub async fn told(state: &AppState, me: &User, asker: &User) -> String {
                 String::new()
             };
             let patched = if task.patch.is_some() { ", patched for now" } else { "" };
-            mine.push(format!(
-                "task {} in {} (rank {}, {}{waiting}{patched}): {}",
-                link(&task.id),
-                list.name(),
-                task.rank,
-                task.state.as_str(),
-                task.title
-            ));
+            mine.push(format!("{} ({}{waiting}{patched})", cite(&task, list), task.state.as_str()));
         }
     }
     if !mine.is_empty() {
@@ -1401,7 +1408,7 @@ mod tests {
         // Each request then tells Claude to put it in a list, names the task it took up, and counts what is open.
         let said = told(&state, &users[3], &users[1]).await;
         assert!(said.contains("put this request into its list with `task`"));
-        assert!(said.contains(&format!("Yours taken up: task [{id}](/?t={id}) in #team (rank 2, under way): The search.")));
+        assert!(said.contains(&format!("Yours taken up: [{id}](/?t={id}), rank 2 in #team: The search (under way).")));
         assert!(said.contains("Open, in the lists Bo sees: #team 2."));
         // A temporary solution: only with Bo's agreement, in a message of Bo's; the task stays in its list.
         let patch = json!({ "action": "patch", "task": id, "note": "The box, without suggestions.", "final": "Suggestions as one types." });
@@ -1427,7 +1434,7 @@ mod tests {
         let patched = task(agreed).await.unwrap();
         assert_eq!(patched["task"]["patch"]["final"], "Suggestions as one types.");
         assert_eq!((patched["task"]["state"].as_str(), patched["open_in_list"].as_i64()), (Some("under way"), Some(2)));
-        assert!(told(&state, &users[3], &users[1]).await.contains("under way, patched for now): The search"));
+        assert!(told(&state, &users[3], &users[1]).await.contains("rank 2 in #team: The search (under way, patched for now)"));
         // Done needs a note, then a subagent's review since it began, then what the review found.
         let done = json!({ "action": "done", "task": id, "note": "In 1a2b3c4.", "review": "All tests pass." });
         assert!(task(json!({ "action": "done", "task": id })).await.unwrap_err().contains("Say what landed"));
@@ -1506,10 +1513,11 @@ mod tests {
             let read = crate::logbook::read(&state, book, &span, |_| true).await;
             read.into_iter().filter(|e| e.who == "Polybius").map(|e| e.text).collect::<Vec<_>>()
         };
-        // One entry in each list's log, for its own tasks: each old number, and the task's ID as a link.
+        // One entry in each list's log, for its own tasks: each old number, and the task cited as the tools cite it.
         let in_team = by_polybius(&team.book()).await;
         assert_eq!(in_team.len(), 1, "{in_team:?}");
-        assert!(in_team[0].contains(&format!("- task 31 is now [{0}](/?t={0}): The search", search.id)), "{in_team:?}");
+        let cited = format!("- task 31 is now [{0}](/?t={0}), rank 1 in #team: The search", search.id);
+        assert!(in_team[0].contains(&cited), "{in_team:?}");
         assert!(!in_team[0].contains("task 12") && !in_team[0].contains("task 40"));
         let in_workspace = by_polybius(&Book::Workspace).await;
         assert!(in_workspace.len() == 1 && in_workspace[0].contains(&format!("- task 12 is now [{0}](/?t={0})", lunch.id)));

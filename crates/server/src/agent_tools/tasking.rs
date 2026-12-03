@@ -92,7 +92,7 @@ async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(
                  one you mean: a number is never a rank, so \"task {number}\" never names the task at rank {number} of a \
                  list. A task is named by its ID only: give this one's (`task`: \"{id}\") if it is the one, or read the \
                  list with `tasks` and give the ID of the task you mean.",
-                cited(&task, &list)
+                tasks::cite(&task, &list)
             ));
         }
     };
@@ -116,17 +116,6 @@ async fn handles(state: &AppState) -> Result<HashMap<Id, String>, String> {
     Ok(users.into_iter().map(|u: User| (u.id, format!("@{}", u.username))).collect())
 }
 
-/// How a task is cited to people (see `tasks::link`): its ID as a link, its rank in its list (or how it left it) and
-/// its title.
-fn cited(task: &Task, list: &List) -> String {
-    let place = match task.outcome {
-        None => format!("rank {} in {}", task.rank, list.name()),
-        Some(TaskOutcome::Done) => format!("done, in {}", list.name()),
-        Some(TaskOutcome::Dropped) => format!("dropped, in {}", list.name()),
-    };
-    format!("{}, {place}: {}", tasks::link(&task.id), task.title)
-}
-
 /// A task as the tools show it (its text cut short in a list, unless `whole`).
 fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Value {
     let name = |id: Id| who.get(&id).cloned().unwrap_or_else(|| "someone no longer here".to_owned());
@@ -137,7 +126,7 @@ fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Va
     }
     let mut shown = json!({
         "task": task.id,
-        "cite": cited(task, list),
+        "cite": tasks::cite(task, list),
         "list": list.name(),
         "title": task.title,
         "asked_by": name(task.asked_by),
@@ -302,7 +291,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
         "task": shown(&task, &list, &who, false),
         "list": list.name(),
         "open_in_list": open.len(),
-        "first": open.first().map(|t| json!({ "task": t.id, "rank": t.rank, "title": t.title, "cite": cited(t, &list) })),
+        "first": open.first().map(|t| json!({ "task": t.id, "rank": t.rank, "title": t.title, "cite": tasks::cite(t, &list) })),
     }))
 }
 
