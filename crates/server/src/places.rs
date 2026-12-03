@@ -8,11 +8,14 @@
 //! is stopped, and the next one waits until fewer are at work. While one waits, its agent shows waiting for a place,
 //! never thinking, and whoever asked is told why (`work::session`).
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use axum::{Json, extract::State};
 use polybius_protocol::{AgentsAtOnce, EditAgentsAtOnce, MAX_AGENTS_AT_ONCE, access::Act};
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 use crate::{
     AppState,
@@ -24,56 +27,108 @@ use crate::{
 /// The setting's key: the limit, absent for none.
 const LIMIT: &str = "agents_at_once";
 
-/// How many places there are (none: no limit), how many are taken, and who waits to be told one may be free.
+/// How many places there are (none: no limit), how many are taken, and the work waiting for one, first come first
+/// served: a place given back goes to the one that waited longest, never to work that comes after it.
 struct Places {
     counts: Mutex<Counts>,
-    /// Told whenever a place may have become free: one given back, or the limit changed.
-    freed: Notify,
 }
 
-#[derive(Default)]
 struct Counts {
     limit: Option<usize>,
     taken: usize,
+    /// Those waiting, the longest first: each told when a place was taken for it.
+    waiting: VecDeque<oneshot::Sender<()>>,
 }
 
 /// The server's places, one set for all its workspaces.
 static PLACES: Places = Places::new();
 
+impl Counts {
+    fn room(&self) -> bool {
+        self.limit.is_none_or(|limit| self.taken < limit)
+    }
+
+    /// Places taken for those waiting, the longest first, while there is room (one gone meanwhile is passed over).
+    fn hand_out(&mut self) {
+        while self.room() {
+            let Some(next) = self.waiting.pop_front() else { return };
+            self.taken += 1;
+            if next.send(()).is_err() {
+                self.taken -= 1;
+            }
+        }
+    }
+}
+
 impl Places {
     const fn new() -> Self {
-        Self { counts: Mutex::new(Counts { limit: None, taken: 0 }), freed: Notify::const_new() }
+        Self { counts: Mutex::new(Counts { limit: None, taken: 0, waiting: VecDeque::new() }) }
     }
 
     fn counts(&self) -> MutexGuard<'_, Counts> {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A place, if one is free and nothing waits for one already.
     fn try_take(&'static self) -> Option<Place> {
         let mut counts = self.counts();
-        if counts.limit.is_some_and(|limit| counts.taken >= limit) {
+        if !counts.room() || !counts.waiting.is_empty() {
             return None;
         }
         counts.taken += 1;
         Some(Place(self))
     }
 
+    /// A place, once it comes to this one's turn (cancel-safe: dropped while it waits, it takes none, and a place taken
+    /// for it in the meantime is given back).
     async fn take(&'static self) -> Place {
-        loop {
-            // (Listening before looking, so that a place freed between the two is not missed.)
-            let freed = self.freed.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if let Some(place) = self.try_take() {
-                return place;
+        let told = {
+            let mut counts = self.counts();
+            if counts.room() && counts.waiting.is_empty() {
+                counts.taken += 1;
+                return Place(self);
             }
-            freed.await;
+            let (tell, told) = oneshot::channel();
+            counts.waiting.push_back(tell);
+            told
+        };
+        let mut turn = Turn { places: self, told };
+        match (&mut turn.told).await {
+            // (Received, it is no longer there for `Turn`'s drop to give back.)
+            Ok(()) => Place(self),
+            // (Never: those waiting are only ever told, or passed over once gone.)
+            Err(_) => std::future::pending().await,
         }
     }
 
+    /// One place given back: to the one that waited longest, if any.
+    fn give_back(&self) {
+        let mut counts = self.counts();
+        counts.taken = counts.taken.saturating_sub(1);
+        counts.hand_out();
+    }
+
     fn set_limit(&self, limit: Option<usize>) {
-        self.counts().limit = limit;
-        self.freed.notify_waiters();
+        let mut counts = self.counts();
+        counts.limit = limit;
+        counts.hand_out();
+    }
+}
+
+/// A wait for a place, until its turn: dropped before its place came, it takes none; dropped once a place was taken for
+/// it but before it was handed over, it gives that place back.
+struct Turn {
+    places: &'static Places,
+    told: oneshot::Receiver<()>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // (Closed first: no place is taken for it from now on; then one taken already, if any, goes back.)
+        self.told.close();
+        if self.told.try_recv().is_ok() {
+            self.places.give_back();
+        }
     }
 }
 
@@ -88,10 +143,7 @@ impl std::fmt::Debug for Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut counts = self.0.counts();
-        counts.taken = counts.taken.saturating_sub(1);
-        drop(counts);
-        self.0.freed.notify_waiters();
+        self.0.give_back();
     }
 }
 
@@ -198,6 +250,37 @@ mod tests {
         let started = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("it starts").unwrap();
         assert_eq!(taken(places), 51);
         drop((many, started));
+        assert_eq!(taken(places), 0);
+    }
+
+    #[tokio::test]
+    async fn first_come_first_served_and_a_wait_given_up_keeps_nothing() {
+        let places = places();
+        places.set_limit(Some(1));
+        let held = places.try_take().expect("one free");
+        let mut first = Box::pin(places.take());
+        let mut second = Box::pin(places.take());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        // While some wait, nothing comes before them.
+        assert!(places.try_take().is_none());
+        // Given back, the place goes to the one that waited longest.
+        drop(held);
+        assert_eq!(taken(places), 1);
+        assert!(futures_util::poll!(&mut second).is_pending(), "the second before the first");
+        let got = match futures_util::poll!(&mut first) {
+            std::task::Poll::Ready(place) => place,
+            std::task::Poll::Pending => panic!("the first waited longest"),
+        };
+        // A place taken for a wait given up before it was handed over goes back, and on to the next.
+        let mut third = Box::pin(places.take());
+        assert!(futures_util::poll!(&mut third).is_pending());
+        drop(got);
+        assert_eq!(taken(places), 1, "taken for the second");
+        drop(second);
+        assert_eq!(taken(places), 1, "given back, then taken for the third");
+        assert!(futures_util::poll!(&mut third).is_ready());
+        drop(third);
         assert_eq!(taken(places), 0);
     }
 

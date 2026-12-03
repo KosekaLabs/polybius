@@ -2464,6 +2464,6 @@
 	"{n} agent at work now.": "{n} agent au travail en ce moment.",
 	"{n} agents at work now.": "{n} agents au travail en ce moment.",
 	"choose how many agents may be at work at once": "choisir combien d’agents peuvent travailler en même temps",
-	"{agent} waits for a place: {count} agents are at work, as many as the server's settings let work at once. It starts as soon as one of them is done.": "{agent} attend une place : {count} agents sont au travail, autant que les réglages du serveur en laissent travailler en même temps. Il commence dès que l’un d’eux a fini.",
-	"The limit is a number from 1 to {max}, or none.": "La limite est un nombre de 1 à {max}, ou aucune."
+	"The limit is a number from 1 to {max}, or none.": "La limite est un nombre de 1 à {max}, ou aucune.",
+	"{agent} waits for a place: as many agents are at work as the server's settings let work at once. It starts as soon as one of them is done.": "{agent} attend une place : autant d’agents sont au travail que les réglages du serveur en laissent travailler en même temps. Il commence dès que l’un d’eux a fini."
 }

@@ -15,6 +15,9 @@ use crate::{
     store::Store,
 };
 
+/// How often how many agents are at work is read again while the card shows (milliseconds).
+const AT_WORK_EVERY_MS: u32 = 10_000;
+
 /// What its menu offers: Unlimited, then each number, with the one set now among them if it is not one of them (set
 /// elsewhere).
 fn offered(now: Option<u32>) -> Vec<Option<u32>> {
@@ -37,27 +40,46 @@ fn limit_in_words(limit: Option<u32>) -> String {
 /// The card (the admins only).
 pub fn places_card(store: Store) -> View {
     let info = create_signal(None::<AgentsAtOnce>);
+    // (Each answer applied only if nothing was picked since it was asked: a late one never undoes a later pick.)
+    let asked = create_signal(0_u32);
+    let read = move || {
+        let question = asked.get_untracked();
+        spawn_local(async move {
+            match api::get::<AgentsAtOnce>("/api/agents/at-once").await {
+                Ok(got) if info.is_alive() && asked.get_untracked() == question => info.set(Some(got)),
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    read();
+    // How many are at work now, read again now and then while the card shows.
     spawn_local(async move {
-        match api::get::<AgentsAtOnce>("/api/agents/at-once").await {
-            Ok(got) if info.is_alive() => info.set(Some(got)),
-            Ok(_) => {}
-            Err(e) => store.fail(e),
+        loop {
+            gloo_timers::future::TimeoutFuture::new(AT_WORK_EVERY_MS).await;
+            if !info.is_alive() {
+                return;
+            }
+            read();
         }
     });
     let limit = create_selector(move || info.with(|i| i.map(|i| i.limit)));
-    // Shown at once, saved; the server's answer (or, if it refuses, what it keeps) follows.
+    // Shown at once, saved; the server's answer follows (refused, what it keeps is read again).
     let pick = move |value: Option<u32>| {
         let Some(before) = info.get_untracked().filter(|i| i.limit != value) else { return };
+        let question = asked.get_untracked().wrapping_add(1);
+        asked.set(question);
         info.set(Some(AgentsAtOnce { limit: value, ..before }));
         spawn_local(async move {
-            match api::put::<AgentsAtOnce>("/api/agents/at-once", &EditAgentsAtOnce { limit: value }).await {
-                Ok(saved) if info.is_alive() => info.set(Some(saved)),
-                Ok(_) => {}
+            let answer = api::put::<AgentsAtOnce>("/api/agents/at-once", &EditAgentsAtOnce { limit: value }).await;
+            if !info.is_alive() || asked.get_untracked() != question {
+                return;
+            }
+            match answer {
+                Ok(saved) => info.set(Some(saved)),
                 Err(e) => {
                     store.fail(e);
-                    if info.is_alive() {
-                        info.set(Some(before));
-                    }
+                    read();
                 }
             }
         });
