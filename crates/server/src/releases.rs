@@ -326,8 +326,7 @@ async fn download(client: &reqwest::Client, url: &str, to: &Path, most: u64) -> 
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| format!("{}: {e}", to.display()))?;
     }
     tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| format!("{}: {e}", to.display()))?;
-    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok((to.to_owned(), hex))
+    Ok((to.to_owned(), crate::ids::hex(&hash.finalize())))
 }
 
 #[cfg(test)]
@@ -350,7 +349,7 @@ pub(crate) mod tests {
 
         /// The signature file of an archive's bytes, for the release `tag`, named `archive`.
         pub(crate) fn sign(&self, tag: &str, archive: &str, bytes: &[u8]) -> Vec<u8> {
-            let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+            let sha = crate::ids::sha256_hex(bytes);
             format!("{}\n", STANDARD.encode(self.0.sign(statement(tag, archive, &sha).as_bytes()))).into_bytes()
         }
     }
@@ -420,7 +419,7 @@ pub(crate) mod tests {
         let ada = Signer::new();
         let (tag, archive) = ("v1-alameda.0", "polybius-v1-alameda.0-x86_64-unknown-linux-musl.tar.gz");
         let signature = String::from_utf8(ada.sign(tag, archive, b"the archive")).unwrap();
-        let sha: String = Sha256::digest(b"the archive").iter().map(|b| format!("{b:02x}")).collect();
+        let sha = crate::ids::sha256_hex(b"the archive");
         assert_eq!(
             statement(tag, archive, &sha),
             format!("polybius release\ntag {tag}\narchive {archive}\nsha256 {sha}\n")

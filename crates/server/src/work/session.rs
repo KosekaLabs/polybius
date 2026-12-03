@@ -1794,8 +1794,9 @@ pub(crate) fn taken_back(message: Id) -> bool {
 
 /// Takes back every session the workspace's agents' keepers held through a restart (see `kept`), before anything else
 /// runs again: each goes on as it was, at work or not, with its subagents and background tasks, told that Polybius is
-/// back (`said`: what the restart was). One whose keeper is gone (the server's machine restarted, say) is not: its work
-/// is carried on anew (see `under_way`). Answers the places taken back, by agent.
+/// back (`said`: what the restart was). One whose keeper is gone (the server's machine restarted, say), or whose tools
+/// changed with the update (see `adopt`), is not: its work is carried on anew (see `under_way`). Answers the places taken
+/// back, by agent.
 pub(crate) async fn adopt_all(state: &AppState, said: &str) -> Vec<(Id, Seat)> {
     let mut adopted = Vec::new();
     for agent in crate::agents::all(state).await {
@@ -1934,8 +1935,19 @@ pub(crate) async fn sweep_keepers(state: &AppState) -> usize {
     folders.iter().map(|sockets| crate::keeper::sweep(sockets, &agents, &keep)).sum()
 }
 
-/// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it.
+/// Why a kept session is not taken back when its tools changed (see `adopt`).
+const TOOLS_CHANGED: &str = "its tools changed with the update, which it could not see: it ends, and its conversation goes \
+    on in a new session with the tools as they are now";
+
+/// Takes back the agent `me`'s session in `at` that its keeper held through a restart, as `record` kept it; not one
+/// whose tools changed since it started (see `TOOLS_CHANGED`).
 async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) -> Result<(), String> {
+    // A session goes on with the tools it was started with (see `agent_tools::fingerprint`): one whose tools this
+    // version lists otherwise is not taken back, but ended with its keeper (see `sweep_keepers`), its work carried on in
+    // a new session that resumes its conversation, with the tools as they are now (see `wakeups::after_restart`).
+    if record.tools.as_ref().is_some_and(|tools| !tools.current()) {
+        return Err(TOOLS_CHANGED.into());
+    }
     let said_err = |e: crate::error::ApiError| e.to_string();
     let agent = crate::agents::config_of(&state.db, me).await.ok_or("the agent cannot work here any more")?;
     // (The place its process began in, and the place of the request it works on now.)
@@ -2912,6 +2924,7 @@ impl Task {
                 reads_server: tools.reads_server(),
                 memory: tools.remembers(),
                 jail: tools.jail(),
+                fingerprint: Some(tools.fingerprint()),
             }),
             under_way: !self.under_way_in.is_empty(),
             under_way_in: self.under_way_in.iter().copied().collect(),
@@ -4831,6 +4844,46 @@ pub(crate) mod tests {
         assert_eq!(posted().await, before, "nothing said");
         // Again (another restart), nothing is left.
         assert!(adopt_all(&state, "an update").await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_kept_session_whose_tools_changed_is_not_taken_back_and_its_conversation_goes_on_anew() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-kept-tools").await;
+        let (bo, agent) = (&users[1], &users[3]);
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        crate::jobs::keep_agent_session(&state.db, agent.id, "its-conversation").await;
+        let socket = root.join("keeper").join("one.sock");
+        std::fs::create_dir_all(root.join("keeper")).unwrap();
+        let kept_with = |fingerprint: Option<String>| {
+            let mut record = kept::tests::a_record(&socket.to_string_lossy(), bo.id, bo.id);
+            record.version = crate::deploy::COMMIT.map(str::to_owned);
+            record.tools = Some(kept::KeptTools {
+                folders: crate::agent_tools::Folders::default(),
+                reads_server: false,
+                memory: true,
+                jail: None,
+                fingerprint,
+            });
+            record
+        };
+        // Started with tools an update changed since, or kept by a version that did not say which: not taken back.
+        for stale in [Some("0".repeat(64)), None] {
+            assert_eq!(adopt(&state, agent, kept_with(stale), "an update").await, Err(TOOLS_CHANGED.to_owned()));
+        }
+        // With the very tools this version lists, it goes further (here, to what a test has not: the agent's harness or
+        // its keeper).
+        let current = crate::agent_tools::fingerprint(false, crate::agent_tools::Offered::WithMemory);
+        let further = adopt(&state, agent, kept_with(Some(current)), "an update").await.unwrap_err();
+        assert_ne!(further, TOOLS_CHANGED, "taken back as far as a test goes");
+        // Not taken back, its record is forgotten (its keeper ends with the others holding nothing), and its requests
+        // run again; its conversation stays, for the session made anew to resume it.
+        kept::keep(&state.db, agent.id, &kept_with(None)).await;
+        assert!(adopt_all(&state, "an update").await.is_empty());
+        assert!(kept::take(&state.db, agent.id).await.is_none());
+        assert!(!taken_back(12));
+        assert_eq!(crate::jobs::agent_session(&state.db, agent.id).await.as_deref(), Some("its-conversation"));
         drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }

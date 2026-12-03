@@ -407,6 +407,12 @@ pub struct Store {
     pub tasks: Signal<Vec<Task>>,
     /// Counts each time the tasks were read again (a list's closed ones read again too, where they show).
     pub tasks_changed: Signal<u64>,
+    /// The task a link led to (`tasks::go_to`), until the Tasks show it: its list's card shows (its closed tasks
+    /// unfolded, with it among them, if it is one), and it comes into view, lit up.
+    pub task_target: Signal<Option<crate::tasks::Target>>,
+    /// The closed task the latest link led to (`tasks::go_to`): kept among its list's closed ones in the Tasks, even when
+    /// it closed before the latest, until they are folded or another link is followed.
+    pub task_pin: Signal<Option<Task>>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
     /// follows the one under way.
     pub updates_started: Signal<u32>,
@@ -607,6 +613,8 @@ impl Store {
             waiting: create_signal(Vec::new()),
             tasks: create_signal(Vec::new()),
             tasks_changed: create_signal(0),
+            task_target: create_signal(None),
+            task_pin: create_signal(None),
             faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
@@ -855,6 +863,10 @@ impl Store {
         let message = crate::doc_links::message_in_address();
         if let Some(at) = message {
             self.go_to_message(at);
+        }
+        // A link to a task: the Tasks, on it, over the conversation open last time.
+        if let Some(task) = crate::doc_links::task_in_address() {
+            crate::tasks::go_to(*self, task);
         }
         // A link to a channel's document opened the app: the document, in its channel's files (or, outside the channel,
         // a word that there is no access, over the conversation open last time).

@@ -9,6 +9,10 @@
 //!
 //! Only those in the channel see its documents: anyone else (or a channel that is not there) is told they have no
 //! access, and shown nothing of it.
+//!
+//! Links to a message (`/?m=<id>`) and to a task (`/?t=<id>`, by its identifier) are followed here too, from a message,
+//! a note or a log, or as the page's own address: the message shows in its conversation (`Store::go_to_message`), the
+//! task in the Tasks (`tasks::go_to`).
 
 use std::cell::RefCell;
 
@@ -26,6 +30,9 @@ const OPEN_DOC_EVENT: &str = "polybius-open-doc";
 
 /// The event a followed link sends to go to a message (its id).
 const OPEN_MESSAGE_EVENT: &str = "polybius-open-message";
+
+/// The event a followed link sends to go to a task (its identifier).
+const OPEN_TASK_EVENT: &str = "polybius-open-task";
 
 /// A document of a channel, as a link names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,22 +121,26 @@ fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A document's address, as a link or the page's own address has it: on this server (`origin`, when written out in
-/// full) or relative (`/?…`, `?…`), with `c` and `file` in its query, `w` if it names the workspace, and its fragment
-/// the heading.
-pub fn parse_address(url: &str, origin: Option<&str>) -> Option<DocLink> {
+/// The query of an address of the app, as a link or the page's own address has it, and its fragment: on this server
+/// (`origin`, when written out in full) or relative (`/?…`, `?…`).
+fn query_of<'a>(url: &'a str, origin: Option<&str>) -> Option<(&'a str, Option<&'a str>)> {
     let url = url.trim();
     let rest = match origin.filter(|o| !o.is_empty()).and_then(|o| url.strip_prefix(o)) {
         Some(rest) => rest,
         None if url.starts_with('/') || url.starts_with('?') => url,
         None => return None,
     };
-    let rest = rest.strip_prefix('/').unwrap_or(rest);
-    let query = rest.strip_prefix('?')?;
-    let (query, fragment) = match query.split_once('#') {
+    let query = rest.strip_prefix('/').unwrap_or(rest).strip_prefix('?')?;
+    Some(match query.split_once('#') {
         Some((query, fragment)) => (query, Some(fragment)),
         None => (query, None),
-    };
+    })
+}
+
+/// A document's address, as a link or the page's own address has it (see `query_of`), with `c` and `file` in its
+/// query, `w` if it names the workspace, and its fragment the heading.
+pub fn parse_address(url: &str, origin: Option<&str>) -> Option<DocLink> {
+    let (query, fragment) = query_of(url, origin)?;
     let (mut workspace, mut channel, mut path) = (None, None, None);
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -167,27 +178,47 @@ pub fn from_href(href: &str) -> Option<DocLink> {
     parse_address(href, origin().as_deref())
 }
 
-/// A message's address, as a link or the page's own address has it (`/?m=<id>`, `w` if it names the workspace), on
-/// this server (`origin`, when written out in full) or relative: the workspace it names, and the message.
-pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::Id)> {
-    let url = url.trim();
-    let rest = match origin.filter(|o| !o.is_empty()).and_then(|o| url.strip_prefix(o)) {
-        Some(rest) => rest,
-        None if url.starts_with('/') || url.starts_with('?') => url,
-        None => return None,
-    };
-    let query = rest.strip_prefix('/').unwrap_or(rest).strip_prefix('?')?;
-    let query = query.split_once('#').map_or(query, |(query, _)| query);
-    let (mut workspace, mut message) = (None, None);
+/// What an address of the app (see `query_of`) names by `name` in its query (`m` a message, `t` a task), and the
+/// workspace it names (`w`), if any.
+fn named_in(url: &str, origin: Option<&str>, name: &str) -> Option<(Option<String>, String)> {
+    let (query, _) = query_of(url, origin)?;
+    let (mut workspace, mut named) = (None, None);
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
             "w" => workspace = Some(decode(value)).filter(|v| !v.is_empty()),
-            "m" => message = value.parse::<polybius_protocol::Id>().ok().filter(|id| *id > 0),
+            key if key == name => named = Some(decode(value)),
             _ => {}
         }
     }
-    Some((workspace, message?))
+    Some((workspace, named?))
+}
+
+/// A message's address, as a link or the page's own address has it (`/?m=<id>`, `w` if it names the workspace), on
+/// this server (`origin`, when written out in full) or relative: the workspace it names, and the message.
+pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::Id)> {
+    let (workspace, message) = named_in(url, origin, "m")?;
+    let message = message.parse::<polybius_protocol::Id>().ok().filter(|id| *id > 0)?;
+    Some((workspace, message))
+}
+
+/// A task's address, as a link or the page's own address has it (`/?t=<id>`, `w` if it names the workspace), on this
+/// server (`origin`, when written out in full) or relative: the workspace it names, and the task's identifier (letters
+/// and digits, in any case, as the server takes it: answered in lowercase).
+pub fn parse_task_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, String)> {
+    let (workspace, task) = named_in(url, origin, "t")?;
+    let task = task.to_ascii_lowercase();
+    let fine = (1..=32).contains(&task.len()) && task.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    fine.then_some((workspace, task))
+}
+
+/// An address relative to the server (`message_address`, `task_address`) written out in full, to paste anywhere (as it
+/// is, while the page does not know its origin yet).
+pub fn absolute(address: &str) -> String {
+    match origin() {
+        Some(origin) => format!("{origin}{address}"),
+        None => address.to_owned(),
+    }
 }
 
 /// A message's address, relative to the server: `/?w=<workspace>&m=<id>` (the workspace the page shows).
@@ -198,10 +229,31 @@ pub fn message_address(id: polybius_protocol::Id) -> String {
     }
 }
 
+/// A task's address, relative to the server: `/?w=<workspace>&t=<id>` (the workspace the page shows).
+pub fn task_address(id: &str) -> String {
+    match crate::api::workspace() {
+        Some(workspace) => format!("/?w={}&t={id}", encode(&workspace)),
+        None => format!("/?t={id}"),
+    }
+}
+
 /// Follows a link to a message clicked anywhere (`notes::follow_link`): its conversation shows it here (in another
 /// workspace, the page goes there); with Ctrl or ⌘, in a new tab.
 pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
     let Some((workspace, id)) = parse_message_address(href, origin().as_deref()) else { return false };
+    follow_named(href, e, workspace, OPEN_MESSAGE_EVENT, &JsValue::from_f64(id as f64))
+}
+
+/// Follows a link to a task clicked anywhere (`notes::follow_link`): the Tasks show it here (in another workspace, the
+/// page goes there); with Ctrl or ⌘, in a new tab.
+pub fn follow_task(href: &str, e: &web_sys::MouseEvent) -> bool {
+    let Some((workspace, id)) = parse_task_address(href, origin().as_deref()) else { return false };
+    follow_named(href, e, workspace, OPEN_TASK_EVENT, &JsValue::from_str(&id))
+}
+
+/// Follows a link to what an address names (a message, a task), once found to be one: in a new tab with Ctrl or ⌘; in
+/// another workspace, the page goes there; here, `event` tells the page, with `detail`.
+fn follow_named(href: &str, e: &web_sys::MouseEvent, workspace: Option<String>, event: &str, detail: &JsValue) -> bool {
     let Some(window) = web_sys::window() else { return true };
     if e.ctrl_key() || e.meta_key() {
         let _ = window.open_with_url_and_target_and_features(href, "_blank", "noopener");
@@ -212,8 +264,8 @@ pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
         return true;
     }
     let init = web_sys::CustomEventInit::new();
-    init.set_detail(&JsValue::from_f64(id as f64));
-    if let Ok(event) = web_sys::CustomEvent::new_with_event_init_dict(OPEN_MESSAGE_EVENT, &init) {
+    init.set_detail(detail);
+    if let Ok(event) = web_sys::CustomEvent::new_with_event_init_dict(event, &init) {
         let _ = window.dispatch_event(&event);
     }
     true
@@ -222,17 +274,30 @@ pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
 /// The message named in the page's address (`?m=…`), if any, taken out of it (the workspace stays named): shown once
 /// the workspace is in.
 pub fn message_in_address() -> Option<polybius_protocol::Id> {
-    let window = web_sys::window()?;
-    let (_, id) = parse_message_address(&window.location().search().ok()?, None)?;
+    let (_, id) = parse_message_address(&web_sys::window()?.location().search().ok()?, None)?;
+    forget_in_address("m");
+    Some(id)
+}
+
+/// The task named in the page's address (`?t=…`), if any, taken out of it (the workspace stays named): shown once the
+/// workspace is in.
+pub fn task_in_address() -> Option<String> {
+    let (_, id) = parse_task_address(&web_sys::window()?.location().search().ok()?, None)?;
+    forget_in_address("t");
+    Some(id)
+}
+
+/// Takes `name` out of the page's address, leaving the rest.
+fn forget_in_address(name: &str) {
+    let Some(window) = web_sys::window() else { return };
     if let Ok(href) = window.location().href()
         && let Ok(url) = web_sys::Url::new(&href)
     {
-        url.search_params().delete("m");
+        url.search_params().delete(name);
         if let Ok(history) = window.history() {
             let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url.href()));
         }
     }
-    Some(id)
 }
 
 /// What a document is, by its name: its icon.
@@ -327,6 +392,12 @@ pub fn listen(store: Store) {
     });
     let _ = window.add_event_listener_with_callback(OPEN_MESSAGE_EVENT, on_message.as_ref().unchecked_ref());
     on_message.forget(); // lives as long as the page
+    let on_task = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
+        let Some(id) = e.detail().as_string() else { return };
+        crate::tasks::go_to(store, id);
+    });
+    let _ = window.add_event_listener_with_callback(OPEN_TASK_EVENT, on_task.as_ref().unchecked_ref());
+    on_task.forget(); // lives as long as the page
 }
 
 /// A document's link followed: in another workspace, the page goes there (and opens it); here, it opens.
@@ -396,9 +467,7 @@ fn look_for_heading(store: Store, path: String, wanted: String, tries: u32) {
         };
         let options = web_sys::ScrollIntoViewOptions::new();
         options.set_block(web_sys::ScrollLogicalPosition::Start);
-        let reduced = web_sys::window()
-            .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
-            .is_some_and(|q| q.matches());
+        let reduced = crate::ui::reduced_motion();
         options.set_behavior(if reduced { web_sys::ScrollBehavior::Auto } else { web_sys::ScrollBehavior::Smooth });
         element.scroll_into_view_with_scroll_into_view_options(&options);
     })
@@ -468,6 +537,23 @@ mod tests {
         assert_eq!(parse_message_address("/?m=nope", None), None);
         assert_eq!(parse_message_address("/?c=hq&file=Base.md", None), None);
         assert_eq!(parse_message_address("/?m=0", None), None);
+        assert_eq!(parse_message_address("/?t=k3j9x0aq2m7b", None), None);
+    }
+
+    #[test]
+    fn a_task_s_address_names_it_by_its_identifier_on_this_server_only() {
+        let origin = Some("https://polybius.example");
+        let (here, in_team) = (Some((None, "k3j9x0aq2m7b".into())), Some((Some("team".into()), "k3j9x0aq2m7b".into())));
+        assert_eq!(parse_task_address("/?t=k3j9x0aq2m7b", None), here);
+        assert_eq!(parse_task_address("?w=team&t=k3j9x0aq2m7b", None), in_team);
+        assert_eq!(parse_task_address("https://polybius.example/?t=k3j9x0aq2m7b#x", origin), here);
+        assert_eq!(parse_task_address("https://elsewhere.example/?t=k3j9x0aq2m7b", origin), None);
+        // In any case, as the server takes it.
+        assert_eq!(parse_task_address("/?t=K3J9x0AQ2M7B", None), here);
+        assert_eq!(parse_task_address("https://polybius.example/?w=team&t=K3J9X0AQ2M7B", origin), in_team);
+        for not_one in ["/?t=", "/?t=É3J9", "/?t=a%20b", "/?t=a-b", "/?m=4942", "/?c=hq&file=Base.md", "t=k3j9x0aq2m7b"] {
+            assert_eq!(parse_task_address(not_one, None), None, "{not_one}");
+        }
     }
 
     #[test]

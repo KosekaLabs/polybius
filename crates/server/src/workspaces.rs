@@ -353,8 +353,9 @@ pub async fn start_all(install: &Installation) {
 }
 
 /// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
-/// their names, its scheduled wake-ups, who is here, the time spent, the drafts. (The agent's requests still waiting
-/// wait on, through restarts.) Its data is converted already (see `start_all`, and `create` for a new one).
+/// their names, the tasks' old numbers in their lists' logs (once), its scheduled wake-ups, who is here, the time spent,
+/// the drafts. (The agent's requests still waiting wait on, through restarts.) Its data is converted already (see
+/// `start_all`, and `create` for a new one).
 pub async fn start(state: &AppState) {
     #[cfg(test)]
     tests::starting(state).await;
@@ -367,6 +368,8 @@ pub async fn start(state: &AppState) {
     if settled > 0 {
         tracing::info!("{settled} channels' slugs were brought in line with their names");
     }
+    // (Once, after the tasks were given identifiers: which numbers they replace, in each list's log.)
+    crate::tasks::cite_old_numbers(state).await;
     crate::wakeups::start(state);
     crate::due::start(state);
     crate::agent_jobs::start(state);
@@ -399,7 +402,7 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
     let rows = accounts::workspaces(&install.accounts).await?;
     let slug = free_slug(&rows, name, None)?;
     let folder = loop {
-        let folder = crate::layout::random_folder();
+        let folder = crate::ids::random();
         if !rows.iter().any(|w| w.folder == folder) && crate::layout::empty_or_absent(&workspaces.join(&folder)) {
             break folder;
         }
@@ -882,7 +885,7 @@ pub(crate) mod tests {
         assert!(two.lab > accounts::ID_SPAN && two.file > accounts::ID_SPAN);
         // (Its folder named by an identifier, drawn as it was made.)
         let folder = two.second.layout.workspace().to_owned();
-        assert!(crate::layout::is_folder_id(&folder) && rows[1].folder == folder);
+        assert!(crate::ids::is_id(&folder) && rows[1].folder == folder);
         assert_eq!(two.second.layout.root(), two.root.join("data/workspaces").join(&folder));
         assert!(two.second.layout.database().is_file());
         assert_eq!(crate::space::space(&two.second.db).await.unwrap().name, "Second");

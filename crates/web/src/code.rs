@@ -169,6 +169,52 @@ pub fn copy(store: Store, text: String, copied: &'static str) {
     });
 }
 
+/// How long a check stands in place of a copy button's icon once it copied, in milliseconds (`copy_shown`).
+const COPIED_MS: u32 = 1_500;
+
+/// Copies text, and says so by a check in place of its button's icon for a moment (`shown`, true meanwhile), then does
+/// `after`; or says that the browser would not copy it.
+pub fn copy_shown(store: Store, text: String, shown: Signal<bool>, after: impl FnOnce() + 'static) {
+    copy_then(text, move |done| {
+        if !done {
+            store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
+            return;
+        }
+        if !shown.is_alive() {
+            return;
+        }
+        shown.set(true);
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(COPIED_MS).await;
+            if shown.is_alive() {
+                shown.set(false);
+            }
+            after();
+        });
+    });
+}
+
+/// A pill showing `label` and the icon `glyph` (its classes: `class`, `.sha` and those of its place), as a commit's id
+/// and a task's are: pressed, it copies what `text` gives and says so as `copy_shown` does, a check in place of its icon
+/// and its title (`title`) saying it is done (`done`) meanwhile.
+pub fn copy_pill(
+    store: Store,
+    class: &'static str,
+    label: String,
+    glyph: &'static str,
+    title: &'static str,
+    done: &'static str,
+    text: impl Fn() -> String + 'static,
+) -> View {
+    let shown = create_signal(false);
+    let said = move || if shown.get() { done } else { title };
+    view! {
+        button(r#type="button", class=class, title=said, aria-label=said, on:click=move |_| copy_shown(store, text(), shown, || {})) {
+            (label) (if shown.get() { icon("check-circle", "h-3 w-3") } else { icon(glyph, "h-3 w-3") })
+        }
+    }
+}
+
 /// Copies text, then tells `said` whether it was.
 pub fn copy_then(text: String, said: impl FnOnce(bool) + 'static) {
     let Some(window) = web_sys::window() else { return said(false) };
@@ -1200,15 +1246,14 @@ fn commit_body(store: Store, commit: CommitDetail) -> View {
     };
     let files = commit.files.into_iter().map(file_change).collect::<Vec<_>>();
     let summary = commit.summary;
+    let id_pill = copy_pill(store, "sha", sha, "copy", tr("Copy the commit's id"), tr("Copied"), move || id.clone());
     view! {
         div(class="space-y-1") {
             h2(class="text-lg font-semibold leading-snug tracking-tight") { (summary) }
             (message)
             div(class="flex flex-wrap items-center gap-x-1 gap-y-1/2") {
                 (meta)
-                button(r#type="button", class="sha", title=tr("Copy the commit's id"), on:click=move |_| copy(store, id.clone(), tr("The commit's id was copied."))) {
-                    (sha) (icon("copy", "h-3 w-3"))
-                }
+                (id_pill)
                 (parents_view)
             }
         }

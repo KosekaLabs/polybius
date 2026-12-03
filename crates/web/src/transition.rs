@@ -151,7 +151,7 @@ pub fn run(kind: Kind, change: impl FnOnce() + 'static) {
     let start = js_sys::Reflect::get(&document, &JsValue::from_str("startViewTransition"))
         .ok()
         .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-    let reduced = window.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|q| q.matches());
+    let reduced = crate::ui::reduced_motion();
     let Some(start) = start.filter(|_| wanted(kind, true, document.hidden(), reduced)) else {
         change();
         return;

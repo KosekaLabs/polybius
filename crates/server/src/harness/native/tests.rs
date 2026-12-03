@@ -16,12 +16,15 @@ use super::{
     Config, Native, WorkspaceSocket, compact,
     conversation::{Block, Conversation, Message, Role},
     model::{
-        Api, Endpoint,
-        tests::{fake_model, openai_events},
+        Endpoint,
+        tests::{fake_model, gemini_chunks, openai_events, responses_events},
     },
     run::{Out, run},
 };
-use crate::harness::{Harness, HarnessEvent, SessionSpec, ToolKind};
+use crate::{
+    harness::{Harness, HarnessEvent, SessionSpec, ToolKind},
+    providers::Api,
+};
 
 /// One of Polybius's own tools, by the name its model calls it.
 fn own(tool: &str) -> String {
@@ -83,6 +86,7 @@ fn config(folder: &Path, url: &str, resuming: bool) -> Config {
             api: Api::OpenAi,
             model: "kimi-k3.1-pro".into(),
             effort: Some("high".into()),
+            efforts: vec!["low".into(), "high".into(), "max".into()],
             window: Some(1_048_576),
             reasoning_field: Some("reasoning_content".into()),
             ..Endpoint::default()
@@ -168,6 +172,108 @@ async fn a_turn_runs_its_tools_and_says_it_as_claude_code_would() {
     lost.session = "s-none".into();
     let events = once(lost, "x").await.events();
     assert_eq!(events, [HarnessEvent::Result { text: "No conversation found with session ID: s-none".into(), is_error: true }]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// OpenAI's Responses, end to end: a tool call run, and on the next request its output given back by the call's id,
+/// after the call and the reasoning sealed as it came; what it took counted as for any API.
+#[tokio::test]
+async fn a_responses_turn_gives_back_its_calls_output_and_its_sealed_reasoning() {
+    let folder = folder("turn-responses");
+    let answers = vec![
+        Ok(responses_events("I look.", &[("call_9", own("shell").as_str(), json!({ "command": "echo hi" }))], None)),
+        Ok(responses_events("It says hi.", &[], None)),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let mut through = config(&folder, &url, false);
+    if let Some(endpoint) = &mut through.endpoint {
+        endpoint.api = Api::Responses;
+        endpoint.thinking = Some("summarized".into());
+        endpoint.reasoning_field = None;
+    }
+    let events = once(through, "Say hi.").await.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "It says hi.".into(), is_error: false }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.cache_read == 1000 && s.output == 30)));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    let input = asked[1].1["input"].as_array().unwrap().clone();
+    assert_eq!(input.len(), 5, "{input:?}");
+    assert_eq!(input[0], json!({ "role": "user", "content": [{ "type": "input_text", "text": "Say hi." }] }));
+    let summary = json!([{ "type": "summary_text", "text": "Let me see.\n\nThen act." }]);
+    assert_eq!(input[1], json!({ "type": "reasoning", "summary": summary, "encrypted_content": "sealed==" }));
+    assert_eq!(input[2]["content"][0]["text"], "I look.");
+    assert_eq!((input[3]["type"].as_str(), input[3]["call_id"].as_str()), (Some("function_call"), Some("call_9")));
+    assert_eq!((input[4]["type"].as_str(), input[4]["call_id"].as_str()), (Some("function_call_output"), Some("call_9")));
+    assert!(input[4]["output"].as_str().unwrap().contains("hi"), "{}", input[4]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Gemini's API, end to end: a tool call run, and on the next request the call given back with its id and the seal
+/// Gemini put on it, and its result as a `functionResponse` by the call's name and id.
+#[tokio::test]
+async fn a_gemini_turn_gives_back_its_calls_seal_and_its_result() {
+    let folder = folder("turn-gemini");
+    let shell = own("shell");
+    let answers = vec![
+        Ok(gemini_chunks("I look.", &[("fc_9", shell.as_str(), json!({ "command": "echo hi" }))], "STOP")),
+        Ok(gemini_chunks("It says hi.", &[], "STOP")),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let mut through = config(&folder, &url, false);
+    if let Some(endpoint) = &mut through.endpoint {
+        endpoint.api = Api::Gemini;
+        endpoint.thinking = Some("level".into());
+        endpoint.reasoning_field = None;
+    }
+    let events = once(through, "Say hi.").await.events();
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "It says hi.".into(), is_error: false }));
+    assert!(events.iter().any(|e| matches!(e, HarnessEvent::Spent(s) if s.cache_read == 1000 && s.output == 30)));
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].0["x-asked"], "/v1/models/kimi-k3.1-pro:streamGenerateContent?alt=sse");
+    let contents = asked[1].1["contents"].as_array().unwrap().clone();
+    assert_eq!(contents.len(), 3, "{contents:?}");
+    assert_eq!(contents[0], json!({ "role": "user", "parts": [{ "text": "Say hi." }] }));
+    assert_eq!(
+        contents[1],
+        json!({ "role": "model", "parts": [
+            { "text": "I look." },
+            {
+                "functionCall": { "id": "fc_9", "name": shell, "args": { "command": "echo hi" } },
+                "thoughtSignature": "sig-gemini==",
+            },
+        ] })
+    );
+    let answered = &contents[2]["parts"][0]["functionResponse"];
+    assert_eq!((answered["id"].as_str(), answered["name"].as_str()), (Some("fc_9"), Some(shell.as_str())));
+    assert!(answered["response"]["content"].as_str().unwrap().contains("hi"), "{answered}");
+    assert_eq!(asked[1].1["generationConfig"]["thinkingConfig"], json!({ "includeThoughts": true, "thinkingLevel": "high" }));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
+async fn a_tool_call_gemini_wrote_ill_is_asked_again_once() {
+    let folder = folder("slip");
+    let ill = || Ok(gemini_chunks("", &[("", "Read", json!({}))], "MALFORMED_FUNCTION_CALL"));
+    let answers = vec![ill(), Ok(gemini_chunks("Done.", &[], "STOP")), ill(), ill(), Ok(gemini_chunks("Never.", &[], "STOP"))];
+    let (url, seen) = fake_model(answers).await;
+    let through = |resuming| {
+        let mut config = config(&folder, &url, resuming);
+        if let Some(endpoint) = &mut config.endpoint {
+            endpoint.api = Api::Gemini;
+            endpoint.reasoning_field = None;
+        }
+        config
+    };
+    // Written ill once: asked again, at once.
+    let written = once(through(false), "Hi.").await;
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Done.".into(), is_error: false }));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // Twice: the turn ends with why, not asked a third time.
+    let written = once(through(true), "Again.").await;
+    let Some(HarnessEvent::Result { text, is_error: true }) = written.events().last().cloned() else { panic!() };
+    assert!(text.contains("MALFORMED_FUNCTION_CALL"), "{text}");
+    assert_eq!(seen.lock().unwrap().len(), 4);
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -410,10 +516,12 @@ fn earlier(folder: &Path, turns: usize, asked: usize, result: usize) -> PathBuf 
         conversation.push(Message::user(format!("Request {n}: {}", "r".repeat(asked))));
         let id = format!("call_{n}");
         let input = json!({ "command": "ls" });
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.clone(), name: own("shell"), input }] });
+        let asked = Block::tool_use(id.clone(), own("shell"), input);
+        conversation.push(Message { role: Role::Assistant, content: vec![asked] });
         let text = "x".repeat(result);
         conversation.push(Message { role: Role::User, content: vec![Block::ToolResult { id, text, is_error: false, images: Vec::new() }] });
-        conversation.push(Message { role: Role::Assistant, content: vec![Block::Text { text: format!("Done {n}.") }] });
+        let done = Block::text(format!("Done {n}."));
+        conversation.push(Message { role: Role::Assistant, content: vec![done] });
     }
     path
 }
@@ -556,6 +664,31 @@ async fn a_conversation_past_its_mark_is_summarised_with_its_cache_and_goes_on()
 }
 
 #[tokio::test]
+async fn a_summary_refused_in_place_is_asked_of_the_conversation_written_out() {
+    let folder = folder("compact-refused");
+    // Past the mark, the summary asked with the conversation as it is is refused (a 400: a model that does not take
+    // it so): it is asked of the conversation written out, and the conversation goes on from it.
+    earlier(&folder, 12, 0, 20_000);
+    let answers = vec![
+        Err(400),
+        Ok(unmeasured(openai_events("Earlier work, summarised.", &[]))),
+        Ok(unmeasured(openai_events("Going on.", &[]))),
+    ];
+    let (url, seen) = fake_model(answers).await;
+    let written = once(marked(&folder, &url, 50_000), "Go on.").await;
+    let asked = seen.lock().unwrap().clone();
+    assert_eq!((asked.len(), in_place(&asked)), (3, 1));
+    assert_eq!(asked[0].1["tool_choice"], "none");
+    let summarising = &asked[1].1;
+    assert!(summarising.get("tools").is_none());
+    assert_eq!(summarising["messages"][0]["content"], compact::SYSTEM);
+    let going_on = asked[2].1["messages"].as_array().unwrap();
+    assert!(going_on[1]["content"].as_str().unwrap().starts_with("<summary>\nEarlier work, summarised.\n</summary>"));
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "Going on.".into(), is_error: false }));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test]
 async fn a_conversation_that_no_longer_fits_is_summarised_written_out() {
     let folder = folder("compact-written");
     // Twenty turns of about 5 000 tokens each, more than a window of 100 000 leaves room for a summary beside: the
@@ -636,9 +769,10 @@ async fn a_conversation_compacted_is_not_compacted_again_at_the_next_step() {
 async fn a_compaction_that_fails_at_the_mark_ends_nothing_and_is_tried_again() {
     let folder = folder("compact-failed");
     earlier(&folder, 8, 0, 20_000);
-    // The summary's request is refused: the request goes as it is, and Polybius is told it failed; at the next step,
-    // the compaction is tried again, and done.
+    // The summary's request is refused, in place and written out: the request goes as it is, and Polybius is told it
+    // failed; at the next step, the compaction is tried again, and done.
     let answers = vec![
+        Err(400),
         Err(400),
         Ok(unmeasured(openai_events("", &[("call_t", own("todo_write").as_str(), json!({ "todos": [{ "content": "Go", "status": "in_progress" }] }))]))),
         Ok(unmeasured(openai_events("Summarised.", &[]))),
@@ -652,9 +786,10 @@ async fn a_compaction_that_fails_at_the_mark_ends_nothing_and_is_tried_again() {
     let done = events.iter().position(|e| matches!(e, HarnessEvent::Compacted { .. })).expect("done at the next step");
     assert!(failed < done);
     let asked = seen.lock().unwrap().clone();
-    assert_eq!((asked.len(), in_place(&asked)), (4, 2));
+    assert_eq!((asked.len(), in_place(&asked)), (5, 2));
+    assert!(asked[1].1.get("tools").is_none(), "asked written out after it was refused in place");
     // The request after the failure went uncompacted: the whole conversation.
-    assert!(asked[1].1["messages"].as_array().unwrap().len() > 30);
+    assert!(asked[2].1["messages"].as_array().unwrap().len() > 30);
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -967,7 +1102,7 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     for event in &events {
         crate::subagents::took(seat, event);
     }
-    let review = crate::subagents::review_for(seat, 0, 7).expect("counted as a review");
+    let review = crate::subagents::review_for(seat, 0, "k3j9x0aq2m7b").expect("counted as a review");
     assert_eq!(review.description, "Review the change");
     crate::subagents::ended(seat);
     drop(state);
@@ -998,7 +1133,7 @@ async fn a_review_that_fails_counts_as_no_review() {
     for event in &events {
         crate::subagents::took(seat, event);
     }
-    assert_eq!(crate::subagents::review_for(seat, 0, 7), None, "a failed review is no review");
+    assert_eq!(crate::subagents::review_for(seat, 0, "k3j9x0aq2m7b"), None, "a failed review is no review");
     // Nor does it hold a seat against the limit any more.
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r3" })).await;
     assert_eq!(gate["ok"], true);

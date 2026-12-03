@@ -15,9 +15,9 @@
 //! which workspace and which program's folder are its own (see `Recorded`).
 //!
 //! A workspace's folder and a channel's are named by an identifier of twelve lowercase letters and digits that never
-//! changes (`random_folder`, `channel_folder`), whatever the workspace or the channel is called and however often it is
-//! renamed: names and slugs live only in the database, and nothing on disk moves when they change. No one is ever
-//! shown these identifiers.
+//! changes (`ids`: drawn for a workspace as it is made, `channel_folder` for a channel), whatever the workspace or the
+//! channel is called and however often it is renamed: names and slugs live only in the database, and nothing on disk
+//! moves when they change. No one is ever shown these identifiers.
 //!
 //! A data folder's layout is found from what is in it (`Layout::found_in`).
 
@@ -28,7 +28,6 @@ use std::sync::OnceLock;
 
 use polybius_protocol::{Channel, Id};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::jobs::Place;
 
@@ -47,10 +46,6 @@ const VERSION_SINGLE: u32 = 2;
 const VERSION_INSTALLED: u32 = 3;
 /// The workspace's folder name in a test's layout and the self-test's (`Layout::within`).
 const TEST_WORKSPACE: &str = "main";
-/// The characters a folder's identifier is made of.
-const FOLDER_CHARS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-/// How many characters a folder's identifier has.
-const FOLDER_LENGTH: usize = 12;
 /// The agent's folder name when nothing names it (its username's default, see `agents::USERNAME`).
 const DEFAULT_AGENT: &str = "claude";
 
@@ -129,33 +124,10 @@ impl From<Recorded> for OnDisk {
     }
 }
 
-/// A new workspace's folder name: twelve lowercase letters and digits drawn at random, kept in the accounts (its row's
-/// `folder`) and never changed.
-pub fn random_folder() -> String {
-    let mut bytes = [0_u8; FOLDER_LENGTH];
-    if getrandom::fill(&mut bytes).is_err() {
-        // (No randomness from the system: the moment and the process's number, hashed, are as unlikely to meet.)
-        let seed = format!("{}:{}:{:?}", std::process::id(), crate::db::now(), std::time::Instant::now());
-        bytes.copy_from_slice(&Sha256::digest(seed.as_bytes())[..FOLDER_LENGTH]);
-    }
-    folder_name_of(&bytes)
-}
-
-/// A channel's folder name: twelve lowercase letters and digits made from its number (unique in the installation, never
-/// given again), so it never changes and nothing needs to keep it.
+/// A channel's folder name: an identifier made from its number (unique in the installation, never given again, see
+/// `ids`), so it never changes and nothing needs to keep it.
 pub fn channel_folder(id: Id) -> String {
-    folder_name_of(&Sha256::digest(format!("polybius channel {id}").as_bytes())[..FOLDER_LENGTH])
-}
-
-/// Twelve bytes as a folder's identifier.
-fn folder_name_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| char::from(FOLDER_CHARS[usize::from(*b) % FOLDER_CHARS.len()])).collect()
-}
-
-/// Whether a folder's name is such an identifier.
-#[cfg(test)]
-pub fn is_folder_id(name: &str) -> bool {
-    name.len() == FOLDER_LENGTH && name.bytes().all(|b| FOLDER_CHARS.contains(&b))
+    crate::ids::made_from(&format!("polybius channel {id}"))
 }
 
 /// The agent's folder name: its username (`POLYBIUS_AGENT_USERNAME`), if it can name a folder, else `claude`.
@@ -238,8 +210,8 @@ impl Layout {
     /// - a `layout.json`: what it records;
     /// - a `workspaces/` folder holding one workspace (restored from a backup, say, without its `layout.json`): that
     ///   workspace, and its one agent;
-    /// - anything else (a new workspace): a new folder for the workspace (`random_folder`), and the agent named as a new
-    ///   one is (`POLYBIUS_AGENT_USERNAME`).
+    /// - anything else (a new workspace): a new folder for the workspace (an identifier drawn now, `ids::random`), and
+    ///   the agent named as a new one is (`POLYBIUS_AGENT_USERNAME`).
     ///
     /// In the last two, the installation's roots are those given (`program::roots_given`), else all in `.polybius` in
     /// the data folder (a development checkout).
@@ -267,7 +239,7 @@ impl Layout {
             let agent = only(data.join("workspaces").join(&workspace).join("agents")).unwrap_or_else(default_agent);
             return Self::with_roots(roots, data, &workspace, &agent);
         }
-        Self::with_roots(roots, data, &random_folder(), &default_agent())
+        Self::with_roots(roots, data, &crate::ids::random(), &default_agent())
     }
 
     /// The same layout with its folders made absolute and their links resolved where they are there, so the paths
@@ -1145,7 +1117,7 @@ pub(crate) mod tests {
         let new = root.join("new");
         let found = Layout::found_with(new.clone(), home.clone());
         assert_eq!((found.home(), found.data()), (root.join("home").as_path(), new.as_path()));
-        assert!(is_folder_id(found.workspace()) && found.first_agent() == default_agent());
+        assert!(crate::ids::is_id(found.workspace()) && found.first_agent() == default_agent());
         // One with something else in it (its lock, say): a new one all the same.
         let other = root.join("other");
         std::fs::create_dir_all(&other).unwrap();
@@ -1300,13 +1272,8 @@ pub(crate) mod tests {
         // A channel's: from its number alone, the same each time, another for another channel.
         assert_eq!(channel_folder(7), channel_folder(7));
         assert_ne!(channel_folder(7), channel_folder(8));
-        // A workspace's: drawn anew each time.
-        assert_ne!(random_folder(), random_folder());
-        for name in [channel_folder(7), channel_folder(1 << 40), random_folder()] {
-            assert!(is_folder_id(&name), "{name}");
-        }
-        for name in ["design", "acme-labs", "ABCDEFGHIJKL", "abcdefghijk", "abcdefghijk-"] {
-            assert!(!is_folder_id(name), "{name}");
+        for name in [channel_folder(7), channel_folder(1 << 40)] {
+            assert!(crate::ids::is_id(&name), "{name}");
         }
     }
 }

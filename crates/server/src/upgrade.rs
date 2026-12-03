@@ -97,7 +97,7 @@ async fn fill_empty_tables(db: &Db, seed: i64) -> usize {
 
 /// Migrates the database at `path` from its version `from` to the last of `migrations`, one step at a time, filling
 /// its empty tables before each step (see `fill_empty_tables`). Answers it, migrated.
-async fn migrate_used(path: &str, migrations: &'static [&'static str], from: usize) -> Db {
+async fn migrate_used(path: &str, migrations: &'static [crate::db::Step], from: usize) -> Db {
     let mut filled = 0;
     for version in from..migrations.len() {
         let db = Db::open_with_before(path, migrations, version + 1).await.unwrap();

@@ -40,17 +40,63 @@ async fn list_named(state: &AppState, given: &str) -> Result<List, String> {
     }
 }
 
-/// The task a tool names by its number, with its list, if the person the agent works for sees it.
-async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(Task, List), String> {
-    let Some(id) = args["task"].as_i64() else {
-        return Err("Give the task's number (`task`), as `tasks` shows it.".into());
-    };
-    let found = tasks::task(&state.db, id).await.map_err(said)?;
-    let Some(task) = found else { return Err(format!("There is no task {id}.")) };
-    let list = tasks::list_of(&state.db, task.channel_id.unwrap_or(0)).await.map_err(said)?;
-    if !tasks::may_see(&caller.asker, &list) {
-        return Err(format!("{} cannot see task {id}'s list, so neither can you for them.", caller.asker.display_name));
+/// How a tool names a task (`task`).
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    /// By its identifier (lowercase).
+    Id(String),
+    /// By a number: never a task's name, but maybe one it had before tasks had identifiers (see `tasks::renumbered`).
+    Number(i64),
+}
+
+/// What `given` names: a task's identifier, in any case, or a link to it (`/?t=<id>`, as `cite` gives it, or the whole
+/// address), as the identifier; digits alone (`31`, `#31`), or a number, as a number. Nothing, if it is empty.
+fn named(given: &Value) -> Option<Named> {
+    if let Some(number) = given.as_i64() {
+        return Some(Named::Number(number));
     }
+    let given = given.as_str()?.trim();
+    let alphanumeric = |c: char| c.is_ascii_alphanumeric();
+    let link = given.match_indices("t=").find(|(at, _)| matches!(given[..*at].chars().last(), Some('?' | '&')));
+    let name = match link {
+        Some((at, _)) => given[at + 2..].split(|c: char| !alphanumeric(c)).next().unwrap_or_default(),
+        None => given.trim_matches(|c: char| !alphanumeric(c)),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(match name.parse::<i64>() {
+        Ok(number) => Named::Number(number),
+        Err(_) => Named::Id(name.to_ascii_lowercase()),
+    })
+}
+
+/// The task a tool names by its identifier, with its list, if the person the agent works for sees it: one they do not
+/// see is answered as one there is not, as the web's route does. A number is refused: if a task had it before tasks had
+/// identifiers (and they see it), citing that task whole, so an agent that meant a rank sees it is another task.
+async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(Task, List), String> {
+    let no_id = "Give the task's ID (`task`), as `tasks` shows it: letters and digits, never its rank.";
+    let seen = async |id: &str| -> Result<Option<(Task, List)>, String> {
+        let Some(task) = tasks::task(&state.db, id).await.map_err(said)? else { return Ok(None) };
+        let Ok(list) = tasks::list_of(&state.db, task.channel_id.unwrap_or(0)).await else { return Ok(None) };
+        Ok(tasks::may_see(&caller.asker, &list).then_some((task, list)))
+    };
+    let id = match named(&args["task"]) {
+        None => return Err(no_id.into()),
+        Some(Named::Id(id)) => id,
+        Some(Named::Number(number)) => {
+            let Some(id) = tasks::renumbered(&state.db, number).await.map_err(said)? else { return Err(no_id.into()) };
+            let Some((task, list)) = seen(&id).await? else { return Err(no_id.into()) };
+            return Err(format!(
+                "Task {number} is now {}. That is the task numbered {number} before tasks had IDs, which may not be the \
+                 one you mean: a number is never a rank, so \"task {number}\" never names the task at rank {number} of a \
+                 list. A task is named by its ID only: give this one's (`task`: \"{id}\") if it is the one, or read the \
+                 list with `tasks` and give the ID of the task you mean.",
+                tasks::cite(&task, &list)
+            ));
+        }
+    };
+    let Some((task, list)) = seen(&id).await? else { return Err(format!("There is no task {id}.")) };
     of_its_channel(state, caller, &list).await?;
     Ok((task, list))
 }
@@ -80,6 +126,7 @@ fn shown(task: &Task, list: &List, who: &HashMap<Id, String>, whole: bool) -> Va
     }
     let mut shown = json!({
         "task": task.id,
+        "cite": tasks::cite(task, list),
         "list": list.name(),
         "title": task.title,
         "asked_by": name(task.asked_by),
@@ -244,7 +291,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
         "task": shown(&task, &list, &who, false),
         "list": list.name(),
         "open_in_list": open.len(),
-        "first": open.first().map(|t| json!({ "task": t.id, "title": t.title })),
+        "first": open.first().map(|t| json!({ "task": t.id, "rank": t.rank, "title": t.title, "cite": tasks::cite(t, &list) })),
     }))
 }
 
@@ -286,4 +333,32 @@ pub async fn tasks(state: &AppState, caller: &Caller, args: &Value) -> Result<Va
         }));
     }
     Ok(json!({ "closed": closed, "lists": shown_lists }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Named, named};
+
+    #[test]
+    fn a_task_is_named_by_its_identifier_in_any_case_or_its_link_and_a_number_is_said_as_one() {
+        let id = || Some(Named::Id("k3j9x0aq2m7b".to_owned()));
+        for given in [
+            "k3j9x0aq2m7b",
+            " K3J9X0AQ2M7B ",
+            "`k3j9x0aq2m7b`",
+            "/?t=k3j9x0aq2m7b",
+            "[k3j9x0aq2m7b](/?t=k3j9x0aq2m7b), rank 2 in #team: The search",
+            "https://polybius.example/?w=team&t=K3J9X0AQ2M7B#top",
+        ] {
+            assert_eq!(named(&json!(given)), id(), "{given}");
+        }
+        for (given, number) in [(json!(31), 31), (json!("31"), 31), (json!("#31"), 31), (json!("/?t=7"), 7)] {
+            assert_eq!(named(&given), Some(Named::Number(number)), "{given}");
+        }
+        for nothing in [json!(""), json!("  "), json!(null), json!(true), json!("/?t=")] {
+            assert_eq!(named(&nothing), None, "{nothing}");
+        }
+    }
 }

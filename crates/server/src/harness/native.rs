@@ -1,7 +1,8 @@
 //! Polybius's own harness ("Polybius"): an agent works through a model of an API (OpenCode Zen, Anthropic, OpenAI or
-//! any server compatible with OpenAI's) rather than a subscription's harness. Its harness is this very program, run in
-//! the agent's container as `polybius agent run CONFIG` (`run`), which speaks Claude Code's stream-json, so Polybius
-//! reads it with Claude Code's own protocol (`claude_code::stream`), and everything above the harness works the same.
+//! any server compatible with OpenAI's; `model` says which APIs it speaks) rather than a subscription's harness. Its
+//! harness is this very program, run in the agent's container as `polybius agent run CONFIG` (`run`), which speaks
+//! Claude Code's stream-json, so Polybius reads it with Claude Code's own protocol (`claude_code::stream`), and
+//! everything above the harness works the same.
 //!
 //! - **Launched** (`Native::launch`) with what the session's folder on the server holds for it (`session/polybius`,
 //!   outside the agent's home): its configuration (`config.json`, read only at `CONFIG_SHOWN`), what Polybius tells the
@@ -42,7 +43,7 @@ use serde_json::{Value, json};
 use super::{Harness, Kind, Launch, Protocol, SessionSpec};
 use crate::{
     AppState,
-    providers::{Stored, Style},
+    providers::{Api, Stored},
     work::view::Bind,
 };
 
@@ -175,12 +176,8 @@ pub struct Target {
 
 impl Target {
     /// The API the model speaks.
-    pub fn style(&self) -> Style {
-        match self.facts.api.as_deref() {
-            Some("anthropic") => Style::Anthropic,
-            Some("openai") => Style::OpenAi,
-            _ => self.provider.kind().style,
-        }
+    pub fn api(&self) -> Api {
+        self.facts.api.unwrap_or_else(|| self.provider.kind().api)
     }
 
     /// Where the model's API is: its own address (a provider whose models are at several), else its provider's.
@@ -237,11 +234,11 @@ async fn current(state: &AppState, agent: Id, mut choice: super::setting::Choice
         return choice;
     };
     let key = provider.key(&state.layout).ok().flatten();
-    let Ok(listed) = crate::providers::catalog(&provider.kind, provider.kind().style, &provider.url, key.as_deref()).await
+    let Ok(listed) = crate::providers::catalog(&provider.kind, provider.kind().api, &provider.url, key.as_deref()).await
     else {
         return choice;
     };
-    if let Some(found) = listed.into_iter().find(|m| m.id == model) {
+    if let Some(found) = listed.into_iter().find(|m| m.id == model && m.unspoken.is_empty()) {
         choice.facts = Some(found.facts.clone());
         let username = crate::auth::user_by_id(&state.db, agent).await.ok().flatten().map(|u| u.username);
         if let Some(username) = username {
@@ -279,7 +276,7 @@ pub async fn unable(state: &AppState, agent: Option<Id>, choice: &super::setting
 fn fingerprint(key: Option<&str>) -> String {
     use sha2::Digest;
     let Some(key) = key else { return "none".into() };
-    sha2::Sha256::digest(key.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    crate::ids::hex(&sha2::Sha256::digest(key.as_bytes())[..8])
 }
 
 /// What the server answers the harness over the workspace tools' socket (`{"gate":"model"}`), for the agent `agent`
@@ -300,7 +297,7 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
     let Some(gateway) = crate::gateway::address() else {
         return refused(words("Polybius's gateway to the providers is not running.").to_string());
     };
-    let style = target.style();
+    let api = target.api();
     let url = target.url().to_owned();
     let what = format!("{}|{url}|{}|{}", target.provider.id, target.model, fingerprint(target.key.as_deref()));
     if fresh {
@@ -311,7 +308,7 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
             &state.accounts,
             agent,
             target.provider.id,
-            style,
+            api,
             &url,
             target.key.clone(),
             vec![target.model.clone()],
@@ -327,18 +324,17 @@ pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls
     let endpoint = model::Endpoint {
         url: format!("http://{gateway}/v1"),
         token,
-        api: match style {
-            Style::Anthropic => model::Api::Anthropic,
-            Style::OpenAi => model::Api::OpenAi,
-        },
+        api,
         model: target.model.clone(),
         effort: choice.effort.clone(),
+        efforts: facts.efforts.clone(),
         window: facts.window,
+        input: facts.input,
         output: facts.output,
         images: facts.images,
-        thinking: facts.thinking.clone().filter(|_| style == Style::Anthropic),
-        reasoning_field: facts.reasoning_field.clone().filter(|_| style == Style::OpenAi),
-        completion_tokens: target.provider.kind == "openai" && style == Style::OpenAi,
+        thinking: facts.thinking.clone().filter(|_| api != Api::OpenAi),
+        reasoning_field: facts.reasoning_field.clone().filter(|_| api == Api::OpenAi),
+        completion_tokens: target.provider.kind == "openai" && api == Api::OpenAi,
         limit: None,
         tools_barred: false,
     };

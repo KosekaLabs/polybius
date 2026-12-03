@@ -4035,7 +4035,8 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO tasks (channel_id, rank, title, asked_by, added_by, created_at, updated_at) VALUES (1, 1, 'Ship', 1, 1, ?1, ?1)",
+                "INSERT INTO tasks (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at)
+                 VALUES ('k3j9x0aq2m7b', 1, 1, 'Ship', 1, 1, ?1, ?1)",
                 [later],
             )
             .await
