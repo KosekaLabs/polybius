@@ -24,7 +24,7 @@ use axum::{
 use axum_extra::extract::cookie::CookieJar;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use polybius_protocol::{
-    Id, Passkey, PasskeyAnswer, PasskeyStart, Recover, Recovery, RecoveryInfo, SignUp, User, access::Act,
+    OldId, Passkey, PasskeyAnswer, PasskeyStart, Recover, Recovery, RecoveryInfo, SignUp, User, access::Act,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -53,7 +53,7 @@ enum Purpose {
     /// Making the passkey of an account the sign-up makes (its username, and the handle given to the device).
     SignUp { username: String, handle: String },
     /// Adding a passkey to `user`'s account (signed in, or with a recovery link: `recovery`, its token's hash).
-    Add { user: Id, handle: String, recovery: Option<String> },
+    Add { user: OldId, handle: String, recovery: Option<String> },
 }
 
 /// A ceremony waiting for its answer.
@@ -385,7 +385,7 @@ fn check_made(credential: &str, pending: &Pending) -> ApiResult<Made> {
 
 /// A passkey as kept.
 struct Kept {
-    user: Id,
+    user: OldId,
     cose: Vec<u8>,
     sign_count: u32,
 }
@@ -403,7 +403,7 @@ async fn kept(state: &AppState, id: &str) -> ApiResult<Option<Kept>> {
 }
 
 /// Checks the browser's answer to a ceremony that signs with a passkey, and notes its use: whose it is.
-async fn check_signed(state: &AppState, credential: &str, pending: &Pending) -> ApiResult<Id> {
+async fn check_signed(state: &AppState, credential: &str, pending: &Pending) -> ApiResult<OldId> {
     let credential: Value = serde_json::from_str(credential).map_err(|_| refused())?;
     let response = credential.get("response").ok_or_else(refused)?;
     let client_data = bytes_of(response, "clientDataJSON")?;
@@ -440,7 +440,7 @@ fn clean_name(name: &str) -> String {
 }
 
 /// Keeps a passkey made for `user` (`handle`, as the device keeps the account).
-async fn keep_made(conn: &turso::Connection, user: Id, handle: &str, made: &Made, name: &str) -> ApiResult<()> {
+async fn keep_made(conn: &turso::Connection, user: OldId, handle: &str, made: &Made, name: &str) -> ApiResult<()> {
     conn.execute(
         "INSERT INTO passkeys (id, user_id, user_handle, public_key, alg, sign_count, name, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -467,7 +467,7 @@ async fn keep_made(conn: &turso::Connection, user: Id, handle: &str, made: &Made
 }
 
 /// The ids of `user`'s passkeys, and the handle their devices know the account by (a new one if they have none).
-async fn passkeys_of(state: &AppState, user: Id) -> ApiResult<(Vec<String>, String)> {
+async fn passkeys_of(state: &AppState, user: OldId) -> ApiResult<(Vec<String>, String)> {
     let conn = state.accounts.conn().await;
     let mut rows = conn.query("SELECT id, user_handle FROM passkeys WHERE user_id = ?1 ORDER BY created_at", [user]).await?;
     let (mut ids, mut handle) = (Vec::new(), None);
@@ -483,7 +483,7 @@ async fn passkeys_of(state: &AppState, user: Id) -> ApiResult<(Vec<String>, Stri
 
 /// Whether `user` has a passkey.
 #[cfg(test)]
-async fn has_passkey(state: &AppState, user: Id) -> ApiResult<bool> {
+async fn has_passkey(state: &AppState, user: OldId) -> ApiResult<bool> {
     Ok(!passkeys_of(state, user).await?.0.is_empty())
 }
 
@@ -559,7 +559,7 @@ pub fn sign_up_passkey(username: &str, answer: &PasskeyAnswer) -> ApiResult<(Str
 }
 
 /// Keeps the passkey a sign-up made, in the transaction that makes its account.
-pub async fn keep_sign_up(conn: &turso::Connection, user: Id, handle: &str, made: &Made, name: &str) -> ApiResult<()> {
+pub async fn keep_sign_up(conn: &turso::Connection, user: OldId, handle: &str, made: &Made, name: &str) -> ApiResult<()> {
     keep_made(conn, user, handle, made, name).await
 }
 
@@ -638,7 +638,7 @@ pub async fn remove(
 pub async fn make_recovery(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(user): Path<Id>,
+    Path(user): Path<OldId>,
 ) -> ApiResult<Json<Recovery>> {
     crate::access::require(&polybius_protocol::access::Standing::of(&me), Act::Invite)?;
     let them = crate::auth::user_by_id(&state.db, user)
@@ -659,7 +659,7 @@ pub async fn make_recovery(
 }
 
 /// The account a recovery link opens, if it can still be used.
-async fn recovery_user(state: &AppState, token: &str) -> ApiResult<Option<Id>> {
+async fn recovery_user(state: &AppState, token: &str) -> ApiResult<Option<OldId>> {
     let conn = state.accounts.conn().await;
     let mut rows = conn
         .query(
@@ -667,7 +667,7 @@ async fn recovery_user(state: &AppState, token: &str) -> ApiResult<Option<Id>> {
             (token_hash(token.trim()), now()),
         )
         .await?;
-    Ok(rows.next().await?.map(|row| row.get::<Id>(0)).transpose()?)
+    Ok(rows.next().await?.map(|row| row.get::<OldId>(0)).transpose()?)
 }
 
 /// `GET /api/passkeys/recover/{token}`: whose account a recovery link is for, and whether it can still be used.

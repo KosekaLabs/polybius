@@ -13,7 +13,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{AttachmentKind, Id, VoicePosition};
+use polybius_protocol::{AttachmentKind, OldId, VoicePosition};
 
 use crate::{
     AppState,
@@ -29,7 +29,7 @@ const LONGEST_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What was heard of the voice message `id` while it was recorded live, unless that went amiss (or there was none): it
 /// is transcribed whole then, never left with no transcript.
-fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard> {
+fn kept_live(id: OldId, heard_live: Option<Result<Heard, String>>) -> Option<Heard> {
     match heard_live? {
         Ok(heard) => Some(heard),
         Err(problem) => {
@@ -43,7 +43,7 @@ fn kept_live(id: Id, heard_live: Option<Result<Heard, String>>) -> Option<Heard>
 /// (`transcribe`, waiting for it if need be), unless transcription is off. `live`: its uploader and the key of its
 /// recording, sent live as it was made, whose parts were transcribed then (only what is left after them is transcribed
 /// now).
-pub fn transcribe_later(state: AppState, id: Id, live: Option<(Id, String)>) {
+pub fn transcribe_later(state: AppState, id: OldId, live: Option<(OldId, String)>) {
     tokio::spawn(async move {
         let path = file_path(&state.layout.files(), id);
         // (One wait for the model in all: what is left of it after the live recording's rest, for the whole.)
@@ -117,7 +117,7 @@ pub fn measure_all(state: &AppState) {
 }
 
 async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
-    let unmeasured: Vec<(Id, Option<i64>)> = {
+    let unmeasured: Vec<(OldId, Option<i64>)> = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query("SELECT id, duration_ms FROM attachments WHERE kind = 'voice' AND length_measured = 0 ORDER BY id", ())
@@ -151,7 +151,7 @@ async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
     }
     // Files never looked at (from before sound and video files were played): told what they are, and an audio file's
     // length measured.
-    let unread: Vec<(Id, String)> = {
+    let unread: Vec<(OldId, String)> = {
         let conn = state.db.conn().await;
         let mut rows =
             conn.query("SELECT id, name FROM attachments WHERE kind = 'file' AND length_measured = 0 ORDER BY id", ()).await?;
@@ -188,7 +188,7 @@ async fn measure_unmeasured(state: &AppState) -> ApiResult<()> {
 }
 
 /// Shows the message the attachment `id` was sent with again to those who see it (none if it was not sent).
-async fn show_again(state: &AppState, id: Id) -> ApiResult<()> {
+async fn show_again(state: &AppState, id: OldId) -> ApiResult<()> {
     if let Some((_, _, Some(message_id))) = crate::files::attachment_by_id(&state.db, id).await?
         && let Some(message) = crate::chat::message_by_id(&state.db, message_id).await?
         && let Some(channel) = crate::chat::channel_by_id(&state.db, message.channel_id).await?
@@ -199,7 +199,7 @@ async fn show_again(state: &AppState, id: Id) -> ApiResult<()> {
 }
 
 /// The transcript the server's command (`POLYBIUS_TRANSCRIBE`) prints for the recording at `path` (empty if it fails).
-async fn by_command(id: Id, path: &std::path::Path) -> String {
+async fn by_command(id: OldId, path: &std::path::Path) -> String {
     let command = std::env::var("POLYBIUS_TRANSCRIBE").unwrap_or_default();
     let mut words = command.split_whitespace();
     let Some(program) = words.next() else {
@@ -222,7 +222,7 @@ async fn by_command(id: Id, path: &std::path::Path) -> String {
 }
 
 /// Keeps where `user_id` stopped in the voice message `attachment_id` (0, or less: from the start, which forgets it).
-async fn keep_position(db: &Db, user_id: Id, attachment_id: Id, position_ms: i64) -> ApiResult<()> {
+async fn keep_position(db: &Db, user_id: OldId, attachment_id: OldId, position_ms: i64) -> ApiResult<()> {
     let conn = db.conn().await;
     if position_ms <= 0 {
         conn.execute("DELETE FROM voice_positions WHERE user_id = ?1 AND attachment_id = ?2", (user_id, attachment_id)).await?;
@@ -240,7 +240,7 @@ async fn keep_position(db: &Db, user_id: Id, attachment_id: Id, position_ms: i64
 pub async fn set_position(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<VoicePosition>,
 ) -> ApiResult<StatusCode> {
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
@@ -254,7 +254,7 @@ pub async fn set_position(
 }
 
 /// Where `user_id` stopped in the voice messages of a conversation (its threads too), those not at their start.
-async fn positions_in(db: &Db, user_id: Id, channel_id: Id) -> ApiResult<Vec<VoicePosition>> {
+async fn positions_in(db: &Db, user_id: OldId, channel_id: OldId) -> ApiResult<Vec<VoicePosition>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -276,7 +276,7 @@ async fn positions_in(db: &Db, user_id: Id, channel_id: Id) -> ApiResult<Vec<Voi
 pub async fn positions(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Vec<VoicePosition>>> {
     crate::chat::accessible_channel(&state.db, id, &me).await?;
     Ok(Json(positions_in(&state.db, me.id, id).await?))
@@ -363,12 +363,12 @@ mod tests {
         (state, data, users)
     }
 
-    async fn set(state: &AppState, who: &User, attachment: Id, position_ms: i64) -> ApiResult<StatusCode> {
+    async fn set(state: &AppState, who: &User, attachment: OldId, position_ms: i64) -> ApiResult<StatusCode> {
         let form = VoicePosition { attachment_id: 0, position_ms };
         set_position(State(state.clone()), CurrentUser(who.clone()), Path(attachment), Json(form)).await
     }
 
-    async fn listed(state: &AppState, who: &User, channel: Id) -> ApiResult<Vec<(Id, i64)>> {
+    async fn listed(state: &AppState, who: &User, channel: OldId) -> ApiResult<Vec<(OldId, i64)>> {
         let Json(list) = positions(State(state.clone()), CurrentUser(who.clone()), Path(channel)).await?;
         Ok(list.into_iter().map(|p| (p.attachment_id, p.position_ms)).collect())
     }
@@ -411,7 +411,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let correct = |who: &User, id: Id, text: &str| {
+        let correct = |who: &User, id: OldId, text: &str| {
             let form = polybius_protocol::EditTranscript { transcript: text.to_owned() };
             crate::files::edit_transcript(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(form))
         };
@@ -490,7 +490,7 @@ mod tests {
                 .unwrap();
             let mut all = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
-                all.push((row.get::<Id>(0).unwrap(), row.get::<Option<i64>>(1).unwrap(), row.get::<i64>(2).unwrap()));
+                all.push((row.get::<OldId>(0).unwrap(), row.get::<Option<i64>>(1).unwrap(), row.get::<i64>(2).unwrap()));
             }
             all
         };

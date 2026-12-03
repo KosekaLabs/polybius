@@ -15,7 +15,7 @@ use axum::{
     http::request::Parts,
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, HeadGrant, Id, Powers, Role, User,
+    Channel, ChannelKind, Event, HeadGrant, OldId, Powers, Role, User,
     access::{self, Act, Standing},
     words::{Notice, words},
 };
@@ -34,9 +34,9 @@ pub const UPDATE: &str = "update";
 /// A grant, as kept: to whom, what, and who made it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
-    pub user_id: Id,
+    pub user_id: OldId,
     pub power: String,
-    pub granted_by: Option<Id>,
+    pub granted_by: Option<OldId>,
 }
 
 /// Every grant.
@@ -53,8 +53,8 @@ pub async fn grants(db: &Db) -> ApiResult<Vec<Grant>> {
 /// Who is who, for working out powers: the heads and the agents.
 #[derive(Clone, Debug, Default)]
 pub struct Parties {
-    pub heads: HashSet<Id>,
-    pub agents: HashSet<Id>,
+    pub heads: HashSet<OldId>,
+    pub agents: HashSet<OldId>,
 }
 
 impl Parties {
@@ -67,7 +67,7 @@ impl Parties {
 }
 
 /// The powers `user` holds, from the grants and who is who: an agent is never an admin.
-pub fn powers_from(grants: &[Grant], parties: &Parties, user: Id) -> Powers {
+pub fn powers_from(grants: &[Grant], parties: &Parties, user: OldId) -> Powers {
     let has = |power: &str| grants.iter().any(|g| g.user_id == user && g.power == power);
     let admin = !parties.agents.contains(&user) && has(ADMIN);
     Powers { admin, may_update: admin || has(UPDATE) }
@@ -186,7 +186,7 @@ pub async fn first_head(db: &Db) -> ApiResult<Option<User>> {
 
 /// Gives `user_id` the grant `power`, made by `by` (none: from the server's command line), or takes it back. A power
 /// over the server is the installation's (kept in its accounts, then copied into every workspace).
-pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by: Option<Id>) -> ApiResult<()> {
+pub async fn set_grant(state: &AppState, user_id: OldId, power: &str, on: bool, by: Option<OldId>) -> ApiResult<()> {
     let server = crate::accounts::SERVER_POWERS.contains(&power);
     {
         let db = if server { &state.accounts } else { &state.db };
@@ -254,7 +254,7 @@ pub async fn person_named(state: &AppState, username: &str) -> ApiResult<User> {
 /// Makes `user` an admin, or no longer (`by`: the admin deciding, none from the server's command line). The last admin
 /// stays one: there is always someone with the server's settings. Answers the admins now, and tells them, and whoever is
 /// no longer one.
-pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) -> ApiResult<Vec<User>> {
+pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<OldId>) -> ApiResult<Vec<User>> {
     if user.is_agent {
         return Err(ApiError::BadRequest("An agent is never an admin.".into()));
     }
@@ -275,7 +275,7 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
         crate::access::admins(&state.db).await?
     };
     tracing::info!("@{} {} an admin", user.username, if on { "is now" } else { "is no longer" });
-    let mut told: Vec<Id> = admins.iter().map(|a| a.id).collect();
+    let mut told: Vec<OldId> = admins.iter().map(|a| a.id).collect();
     if !on {
         told.push(user.id);
     }
@@ -285,14 +285,14 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
 }
 
 /// `GET /api/admins`: who is an admin (the admins only).
-pub async fn list_admins(State(state): State<AppState>, access: Access) -> ApiResult<Json<Vec<Id>>> {
+pub async fn list_admins(State(state): State<AppState>, access: Access) -> ApiResult<Json<Vec<OldId>>> {
     access.require(Act::GrantAdmin)?;
     Ok(Json(admins(&state.db).await?.iter().map(|a| a.id).collect()))
 }
 
 /// Tells some people something of Polybius's own, each in their conversation with the workspace's agent (if it has
 /// one), as Polybius's notice.
-pub(crate) async fn tell_people(state: &AppState, people: &[Id], said: &Notice) {
+pub(crate) async fn tell_people(state: &AppState, people: &[OldId], said: &Notice) {
     let Ok(users) = all_users(&state.db).await else { return };
     let Some(agent) = users.iter().find(|u| u.is_agent) else { return };
     for id in people {
@@ -349,7 +349,7 @@ pub async fn set_head(state: &AppState, user: &User, on: bool) -> ApiResult<User
 pub async fn edit_head(
     State(state): State<AppState>,
     access: Access,
-    Path(user_id): Path<Id>,
+    Path(user_id): Path<OldId>,
     Json(form): Json<HeadGrant>,
 ) -> ApiResult<Json<User>> {
     access.require(Act::MakeHead)?;
@@ -367,7 +367,7 @@ pub async fn edit_head(
 
 /// Makes `user_id` a lead of `channel`, or no longer. A lead is a person in it, and a channel keeps one lead at least.
 /// The caller holds `state.writes`. Answers the channel as it is now, and tells its members.
-pub async fn set_lead(state: &AppState, channel: &Channel, user_id: Id, on: bool) -> ApiResult<Channel> {
+pub async fn set_lead(state: &AppState, channel: &Channel, user_id: OldId, on: bool) -> ApiResult<Channel> {
     if channel.kind != ChannelKind::Channel || channel.archived_at.is_some() {
         return Err(ApiError::NotFound("This channel does not exist.".into()));
     }
@@ -404,8 +404,8 @@ pub async fn set_lead(state: &AppState, channel: &Channel, user_id: Id, on: bool
 }
 
 /// Whether `user_id` may leave `channel`, or be taken out of it: never its last lead.
-pub fn may_leave(channel: &Channel, user_id: Id) -> ApiResult<()> {
-    let leads: Vec<&Id> = channel.leads.iter().filter(|l| channel.members.contains(l)).collect();
+pub fn may_leave(channel: &Channel, user_id: OldId) -> ApiResult<()> {
+    let leads: Vec<&OldId> = channel.leads.iter().filter(|l| channel.members.contains(l)).collect();
     if leads == [&user_id] {
         return Err(ApiError::BadRequest(
             "The channel's last lead cannot leave it: make someone else its lead first, or archive it.".into(),
@@ -419,7 +419,7 @@ pub fn may_leave(channel: &Channel, user_id: Id) -> ApiResult<()> {
 pub async fn grant_lead(
     State(state): State<AppState>,
     access: Access,
-    Path((id, user_id)): Path<(Id, Id)>,
+    Path((id, user_id)): Path<(OldId, OldId)>,
 ) -> ApiResult<Json<Channel>> {
     change_lead(state, access, id, user_id, true).await
 }
@@ -428,12 +428,12 @@ pub async fn grant_lead(
 pub async fn revoke_lead(
     State(state): State<AppState>,
     access: Access,
-    Path((id, user_id)): Path<(Id, Id)>,
+    Path((id, user_id)): Path<(OldId, OldId)>,
 ) -> ApiResult<Json<Channel>> {
     change_lead(state, access, id, user_id, false).await
 }
 
-async fn change_lead(state: AppState, access: Access, id: Id, user_id: Id, on: bool) -> ApiResult<Json<Channel>> {
+async fn change_lead(state: AppState, access: Access, id: OldId, user_id: OldId, on: bool) -> ApiResult<Json<Channel>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
         let channel = crate::chat::channel_to_run(&state.db, id, &access).await?;
@@ -462,12 +462,12 @@ pub async fn settle(state: &AppState) -> ApiResult<()> {
         crate::accounts::mirror_parties(&state.accounts, db, state.workspace.id, Some(head)).await?;
         tracing::info!("The workspace had no head: party {head} is one now.");
     }
-    let people: HashSet<Id> = users.iter().filter(|u| !u.is_agent).map(|u| u.id).collect();
+    let people: HashSet<OldId> = users.iter().filter(|u| !u.is_agent).map(|u| u.id).collect();
     for channel in crate::chat::all_channels(db).await? {
         if channel.leads.iter().any(|l| channel.members.contains(l) && people.contains(l)) {
             continue;
         }
-        let in_it: Vec<Id> = channel.members.iter().copied().filter(|m| people.contains(m)).collect();
+        let in_it: Vec<OldId> = channel.members.iter().copied().filter(|m| people.contains(m)).collect();
         let Some(lead) = in_it.iter().copied().find(|m| *m == channel.created_by).or_else(|| in_it.first().copied()) else {
             continue;
         };
@@ -484,7 +484,7 @@ pub async fn settle(state: &AppState) -> ApiResult<()> {
 pub(crate) mod tests {
     use super::*;
 
-    fn grant(user_id: Id, power: &str, granted_by: Option<Id>) -> Grant {
+    fn grant(user_id: OldId, power: &str, granted_by: Option<OldId>) -> Grant {
         Grant { user_id, power: power.into(), granted_by }
     }
 
@@ -621,7 +621,7 @@ pub(crate) mod tests {
         let (state, data, users) = crate::deploy::tests::people("access-endpoints").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         // A member makes no one a head, and sees no admins.
-        let head = |by: User, id: Id, on: bool| {
+        let head = |by: User, id: OldId, on: bool| {
             let state = state.clone();
             async move {
                 let access = as_access(&state, &by).await;
@@ -644,16 +644,16 @@ pub(crate) mod tests {
     async fn no_one_reaches_beyond_their_role() {
         let (state, data, users) = crate::deploy::tests::people("access-isolation").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let make = |name: &'static str, members: Vec<Id>| crate::chat::make_channel(&state, ada, name, "", None, members);
+        let make = |name: &'static str, members: Vec<OldId>| crate::chat::make_channel(&state, ada, name, "", None, members);
         let design = make("Design", vec![bo.id, cy.id]).await.unwrap();
         let plans = make("Plans", vec![bo.id]).await.unwrap();
         let secret = make("Secret", Vec::new()).await.unwrap();
         set_lead(&state, &design, bo.id, true).await.unwrap();
-        let lead = |by: User, id: Id, user: Id| {
+        let lead = |by: User, id: OldId, user: OldId| {
             let state = state.clone();
             async move { grant_lead(State(state.clone()), as_access(&state, &by).await, Path((id, user))).await }
         };
-        let rename = |by: &User, id: Id| {
+        let rename = |by: &User, id: OldId| {
             let form = Json(polybius_protocol::EditChannel { display_name: Some("Mine".into()), ..Default::default() });
             crate::chat::edit_channel(State(state.clone()), CurrentUser(by.clone()), Path(id), form)
         };

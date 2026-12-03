@@ -16,7 +16,7 @@
 use std::cell::Cell;
 
 use polybius_protocol::{
-    Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState,
+    Event, OldId, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskState,
     access::Act,
 };
 use sycamore::prelude::*;
@@ -143,13 +143,13 @@ fn show(store: Store) {
 }
 
 /// The key of a list: its channel's id, 0 for the workspace's.
-fn key(channel: Option<Id>) -> Id {
+fn key(channel: Option<OldId>) -> OldId {
     channel.unwrap_or(0)
 }
 
 /// Whether the person may add to the list (and close its tasks as done): a channel's, if they may have it changed (in
 /// it, or a head); the workspace's, anyone.
-fn may_add(store: Store, channel: Option<Id>) -> bool {
+fn may_add(store: Store, channel: Option<OldId>) -> bool {
     match channel {
         None => true,
         Some(id) => store.may(Act::ReachEveryChannel) || store.channel(id).is_some_and(|c| c.members.contains(&store.me_id())),
@@ -157,7 +157,7 @@ fn may_add(store: Store, channel: Option<Id>) -> bool {
 }
 
 /// Whether the person may set the list's order: a head, or (a channel's list) one of its leads.
-fn may_rank(store: Store, channel: Option<Id>) -> bool {
+fn may_rank(store: Store, channel: Option<OldId>) -> bool {
     match channel {
         None => store.may(Act::RankTasks),
         Some(id) => store.may_in(Act::RankTasks, id),
@@ -170,7 +170,7 @@ fn may_change(store: Store, task: &Task) -> bool {
 }
 
 /// The name of whoever `id` is.
-fn name(store: Store, id: Id) -> String {
+fn name(store: Store, id: OldId) -> String {
     store.user(id).map(|u| u.display_name).unwrap_or_else(|| tr("someone no longer here").to_owned())
 }
 
@@ -205,7 +205,7 @@ pub fn TasksView() -> View {
     let store = use_context::<Store>();
     let channels = create_memo(move || {
         let order = store.channels.with(|all| all.iter().map(|c| c.id).collect::<Vec<_>>());
-        let with_tasks: std::collections::HashSet<Id> = store.tasks.with(|t| t.iter().filter_map(|t| t.channel_id).collect());
+        let with_tasks: std::collections::HashSet<OldId> = store.tasks.with(|t| t.iter().filter_map(|t| t.channel_id).collect());
         // (The channel of the task a link led to shows too, open tasks or not, while that task is looked for or kept
         // among its closed ones: no longer once the link's job is done.)
         let led = store.task_target.with(|t| t.as_ref().and_then(|t| t.task.channel_id));
@@ -265,7 +265,7 @@ pub fn TasksView() -> View {
 }
 
 /// Opens a channel's own Tasks.
-fn open_in_channel(store: Store, id: Id) {
+fn open_in_channel(store: Store, id: OldId) {
     crate::ui::cross_fade(move || {
         store.open(id);
         store.pane.set(crate::store::Pane::Tasks);
@@ -274,7 +274,7 @@ fn open_in_channel(store: Store, id: Id) {
 }
 
 /// A channel's Tasks, in its stage: its list, then its latest closed tasks.
-pub fn channel_pane(store: Store, id: Id) -> View {
+pub fn channel_pane(store: Store, id: OldId) -> View {
     view! {
         div(class="mx-auto w-full max-w-2xl") {
             section(class="glass pane tasks-pane p-2") {
@@ -290,7 +290,7 @@ pub fn channel_pane(store: Store, id: Id) -> View {
 /// reads its task from the store, so a change elsewhere (another list, another task) leaves an open task and its edit
 /// as they are. In the workspace's view (`linked`), it shows the closed task a link led to (`go_to`) among the others;
 /// a channel's own pane leaves links to the workspace's view.
-fn task_list(store: Store, channel: Option<Id>, linked: bool) -> View {
+fn task_list(store: Store, channel: Option<OldId>, linked: bool) -> View {
     let list_key = key(channel);
     let ids = create_selector(move || {
         store.tasks.with(|all| all.iter().filter(|t| t.channel_id == channel).map(|t| t.id.clone()).collect::<Vec<_>>())
@@ -318,7 +318,7 @@ fn task_list(store: Store, channel: Option<Id>, linked: bool) -> View {
 }
 
 /// The box that adds a task to the list, last: its title, and what it is in full when the person opens it.
-fn add_box(store: Store, channel: Option<Id>) -> View {
+fn add_box(store: Store, channel: Option<OldId>) -> View {
     let title = create_signal(String::new());
     let text = create_signal(String::new());
     let more = create_signal(false);
@@ -666,7 +666,7 @@ fn details(store: Store, task: ReadSignal<Option<Task>>) -> View {
 /// In the workspace's view (`linked`), also as a link leads to one of them (`go_to`): that one is kept among them
 /// (`Store::task_pin`), even when it closed before the latest, put in its place by when it closed, until the person
 /// folds them or follows another link.
-fn closed_section(store: Store, channel: Option<Id>, linked: bool) -> View {
+fn closed_section(store: Store, channel: Option<OldId>, linked: bool) -> View {
     let shown = create_signal(false);
     // (As read, and the reading asked last: only its answer is taken.)
     let latest = create_signal(None::<Vec<Task>>);
@@ -809,7 +809,7 @@ fn with_pinned(store: Store, mut found: Vec<Task>, pinned: Option<Task>) -> Vec<
 /// The new order of a list a head (or lead) dragged a task in (`reorder.js`): it shows at once and goes to the server,
 /// which tells everyone. `list` is the list's name (`tasks:<key>`), `ids` its tasks' identifiers in their new order.
 pub fn reordered(store: Store, list: &str, ids: Vec<String>) {
-    let Some(key) = list.strip_prefix("tasks:").and_then(|k| k.parse::<Id>().ok()) else { return };
+    let Some(key) = list.strip_prefix("tasks:").and_then(|k| k.parse::<OldId>().ok()) else { return };
     let channel = (key != 0).then_some(key);
     if !untrack(|| may_rank(store, channel)) {
         return;

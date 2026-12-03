@@ -24,7 +24,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Id, RunCommand, TerminalSession};
+use polybius_protocol::{OldId, RunCommand, TerminalSession};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -94,7 +94,7 @@ fn fit_addon() -> Option<FitAddon> {
 /// A terminal shown in the view: on the server (`ended` once its shell ended: kept, read only), until it is closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tab {
-    id: Id,
+    id: OldId,
     name: String,
     ended: bool,
 }
@@ -102,7 +102,7 @@ struct Tab {
 /// Where a Run goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    In(Id),
+    In(OldId),
     New,
 }
 
@@ -120,7 +120,7 @@ struct Menu {
 /// What a code block's Run offers, from the terminals open (as the server lists them, in the order they opened): those
 /// ready for a command, the one in front lit first (else the first). None ready, there is no menu to show: the block
 /// runs in a new terminal at once.
-fn run_offers(open: &[TerminalSession], front: Option<Id>) -> Option<(Vec<TerminalSession>, usize)> {
+fn run_offers(open: &[TerminalSession], front: Option<OldId>) -> Option<(Vec<TerminalSession>, usize)> {
     let ready: Vec<TerminalSession> = open.iter().filter(|t| t.ready).cloned().collect();
     if ready.is_empty() {
         return None;
@@ -176,13 +176,13 @@ struct Live {
 type Observer = (JsValue, Closure<dyn FnMut(JsValue)>);
 
 thread_local! {
-    static LIVE: RefCell<HashMap<Id, Live>> = RefCell::new(HashMap::new());
+    static LIVE: RefCell<HashMap<OldId, Live>> = RefCell::new(HashMap::new());
     /// xterm.js loading (or loaded).
     static XTERM: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
     /// What watches the terminals' size and the theme, while their pane is there.
     static OBSERVERS: RefCell<Vec<Observer>> = const { RefCell::new(Vec::new()) };
     /// The terminals closed in this page: never brought back by a list the server gave before it heard of it.
-    static CLOSED: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
+    static CLOSED: RefCell<HashSet<OldId>> = RefCell::new(HashSet::new());
 }
 
 fn document() -> Option<web_sys::Document> {
@@ -319,14 +319,14 @@ fn window_options() -> JsValue {
 }
 
 /// The address of a terminal's live connection.
-fn socket_url(id: Id) -> Option<String> {
+fn socket_url(id: OldId) -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
     Some(format!("{scheme}://{}{}", location.host().ok()?, crate::api::ws_path(&format!("/api/terminal/sessions/{id}/ws"))))
 }
 
 /// Sends what is typed into a terminal to the server.
-fn send_bytes(id: Id, bytes: &[u8]) {
+fn send_bytes(id: OldId, bytes: &[u8]) {
     LIVE.with_borrow(|live| {
         if let Some(socket) = live.get(&id).and_then(|l| l.socket.as_ref())
             && socket.ready_state() == web_sys::WebSocket::OPEN
@@ -339,7 +339,7 @@ fn send_bytes(id: Id, bytes: &[u8]) {
 /// Tells the server a terminal's size, if the page is in sight: the shell takes the size of the device in use, and a
 /// page out of sight (on a phone in a pocket, reconnecting) never takes it from the one in use, whose lines the shell
 /// would then wrap at another width than the one they are drawn at.
-fn send_size(id: Id, cols: u32, rows: u32) {
+fn send_size(id: OldId, cols: u32, rows: u32) {
     if document().is_none_or(|d| d.hidden()) {
         return;
     }
@@ -353,7 +353,7 @@ fn send_size(id: Id, cols: u32, rows: u32) {
 }
 
 /// Shows the terminal in front, and hides the others.
-fn arrange(front: Option<Id>) {
+fn arrange(front: Option<OldId>) {
     LIVE.with_borrow(|live| {
         for (id, l) in live {
             let _ = l.host.style().set_property("display", if Some(*id) == front { "block" } else { "none" });
@@ -363,7 +363,7 @@ fn arrange(front: Option<Id>) {
 
 /// Fits the terminal in front to its pane, and tells the server its size, changed or not (another device may have
 /// changed the shell's meanwhile).
-fn fit(front: Option<Id>) {
+fn fit(front: Option<OldId>) {
     // (Not while its replay is drawn at the sizes it was printed at: it fits itself once it is, see `replayed`.)
     let fitted = LIVE.with_borrow(|live| {
         let l = front.and_then(|id| live.get(&id)).filter(|l| !l.replaying)?;
@@ -376,7 +376,7 @@ fn fit(front: Option<Id>) {
 }
 
 /// Tells the server a terminal's size as it is drawn here (see `send_size`).
-fn say_size(id: Id) {
+fn say_size(id: OldId) {
     let size = LIVE.with_borrow(|live| live.get(&id).map(|l| (l.terminal.cols(), l.terminal.rows())));
     if let Some((cols, rows)) = size {
         send_size(id, cols, rows);
@@ -384,7 +384,7 @@ fn say_size(id: Id) {
 }
 
 /// Forgets a terminal drawn in the page: its connection closed, its drawing gone.
-fn drop_live(id: Id) {
+fn drop_live(id: OldId) {
     let Some(live) = LIVE.with_borrow_mut(|lives| lives.remove(&id)) else { return };
     if let Some(socket) = &live.socket {
         socket.set_onclose(None);
@@ -404,7 +404,7 @@ pub struct Terminals {
     /// The terminals, in the order they were opened.
     tabs: Signal<Vec<Tab>>,
     /// The one in front.
-    active: Signal<Option<Id>>,
+    active: Signal<Option<OldId>>,
     menu: Signal<Option<Menu>>,
     /// Where the terminals are drawn, while their pane is there.
     screens: Signal<Option<web_sys::HtmlElement>>,
@@ -490,7 +490,7 @@ impl Terminals {
 
     /// The terminal the view shows in front: the one in front if it is still there (open or ended), else the first one
     /// open, else the last one that ended. None only when there is no terminal at all.
-    fn shown(self) -> Option<Id> {
+    fn shown(self) -> Option<OldId> {
         let active = self.active.get_untracked();
         self.tabs.with_untracked(|tabs| {
             tabs.iter()
@@ -502,7 +502,7 @@ impl Terminals {
     }
 
     /// The terminal a Run goes to: the one in front, else the first one open.
-    fn front(self) -> Option<Id> {
+    fn front(self) -> Option<OldId> {
         let active = self.active.get_untracked();
         self.tabs.with_untracked(|tabs| {
             tabs.iter().find(|t| Some(t.id) == active && !t.ended).or_else(|| tabs.iter().find(|t| !t.ended)).map(|t| t.id)
@@ -520,7 +520,7 @@ impl Terminals {
     /// asked (the page says why).
     async fn fetch(self) -> Option<Vec<TerminalSession>> {
         // (One opened here while the server answered is not in its answer, and stays.)
-        let known: Vec<Id> = self.tabs.with_untracked(|tabs| tabs.iter().map(|t| t.id).collect());
+        let known: Vec<OldId> = self.tabs.with_untracked(|tabs| tabs.iter().map(|t| t.id).collect());
         match api::get::<Vec<TerminalSession>>("/api/terminal/sessions").await {
             Ok(kept) => {
                 for id in known.into_iter().filter(|id| !kept.iter().any(|s| s.id == *id)) {
@@ -553,7 +553,7 @@ impl Terminals {
     }
 
     /// Opens a terminal on the server, in front (with the keyboard in it if `focus`).
-    async fn open_new(self, focus: bool) -> Option<Id> {
+    async fn open_new(self, focus: bool) -> Option<OldId> {
         match api::post::<TerminalSession>("/api/terminal/sessions", &()).await {
             Ok(session) => {
                 let id = session.id;
@@ -575,7 +575,7 @@ impl Terminals {
     }
 
     /// Puts a terminal in front: drawn (and connected) if it is not yet, fitted, and the keyboard in it if `focus`.
-    fn activate(self, id: Id, focus: bool) {
+    fn activate(self, id: OldId, focus: bool) {
         self.active.set(Some(id));
         arrange(Some(id));
         spawn_local(async move {
@@ -611,7 +611,7 @@ impl Terminals {
         if self.tabs.with_untracked(|tabs| !tabs.is_empty()) {
             spawn_local(self.refresh());
         }
-        let down: Vec<Id> = LIVE.with_borrow(|live| {
+        let down: Vec<OldId> = LIVE.with_borrow(|live| {
             live.iter()
                 .filter(|(_, l)| {
                     l.socket.as_ref().is_none_or(|s| {
@@ -629,7 +629,7 @@ impl Terminals {
     }
 
     /// Draws a terminal in its pane and connects it, unless it is already.
-    async fn draw(self, id: Id) -> bool {
+    async fn draw(self, id: OldId) -> bool {
         if LIVE.with_borrow(|live| live.contains_key(&id)) {
             return true;
         }
@@ -711,7 +711,7 @@ impl Terminals {
     /// Connects a terminal drawn in the page: what the server kept is replayed into it, then it is live (an ended one's
     /// connection says it ended, and closes). A connection that drops comes back, waiting longer each time (up to 15
     /// seconds), unless the terminal ended or is gone.
-    fn connect(self, id: Id, attempt: u32) {
+    fn connect(self, id: OldId, attempt: u32) {
         let Some(socket) = socket_url(id).and_then(|url| web_sys::WebSocket::new(&url).ok()) else { return };
         socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
         let Some(connection) = LIVE.with_borrow_mut(|live| {
@@ -792,7 +792,7 @@ impl Terminals {
     }
 
     /// Marks a terminal ended (its shell exited, or the server stopped): it stays, read only, until it is closed.
-    fn ended(self, id: Id) {
+    fn ended(self, id: OldId) {
         let mut newly = false;
         self.tabs.update(|tabs| {
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == id && !t.ended) {
@@ -807,7 +807,7 @@ impl Terminals {
 
     /// Closes a terminal for good: here, and on the server (an open one's shell hung up, an ended one deleted), so it
     /// goes from every device, and from what the agent may read.
-    fn close(self, id: Id) {
+    fn close(self, id: OldId) {
         CLOSED.with_borrow_mut(|closed| closed.insert(id));
         self.remove(id, true);
         spawn_local(async move {
@@ -826,7 +826,7 @@ impl Terminals {
 
     /// Takes a terminal out of the view (closed here, or gone from the server): its drawing and connection gone, its
     /// tab too, and the tab beside it in front if it was (with the keyboard in it if `focus`).
-    fn remove(self, id: Id, focus: bool) {
+    fn remove(self, id: OldId, focus: bool) {
         drop_live(id);
         let neighbour = self.tabs.with_untracked(|tabs| {
             let at = tabs.iter().position(|t| t.id == id)?;
@@ -900,7 +900,7 @@ impl Terminals {
     }
 
     /// Shows a terminal, from a code block's "Show".
-    fn show(self, id: Id) {
+    fn show(self, id: OldId) {
         if self.tabs.with_untracked(|tabs| !tabs.iter().any(|t| t.id == id)) {
             self.store.notice.set(Some(tr("That terminal was closed.").into()));
             return;
@@ -912,7 +912,7 @@ impl Terminals {
 
 /// Waits until a terminal drawn in the page is connected (at most a few seconds: the server replays to it whatever it
 /// misses meanwhile).
-async fn connected(id: Id) {
+async fn connected(id: OldId) {
     for _ in 0..100 {
         let open = LIVE.with_borrow(|live| {
             live.get(&id).and_then(|l| l.socket.as_ref()).is_some_and(|s| s.ready_state() == web_sys::WebSocket::OPEN)
@@ -931,7 +931,7 @@ fn elsewhere_words(busy: &str, new: &str) -> String {
 
 /// A terminal's replay is drawn: it fits itself to its pane and says its size to the server, if it shows (else once it
 /// does, see `fit`).
-fn replayed(id: Id) {
+fn replayed(id: OldId) {
     let shows = LIVE.with_borrow_mut(|live| {
         let l = live.get_mut(&id)?;
         l.replaying = false;
@@ -944,7 +944,7 @@ fn replayed(id: Id) {
 }
 
 /// Says in a terminal drawn here that it ended, under what it showed, once.
-fn write_ended(id: Id) {
+fn write_ended(id: OldId) {
     LIVE.with_borrow_mut(|live| {
         if let Some(l) = live.get_mut(&id).filter(|l| !l.ended_shown) {
             l.ended_shown = true;
@@ -1092,7 +1092,7 @@ fn run_menu(terminals: Terminals) -> View {
 }
 
 /// A terminal's tab: its name (and whether it ended), and its close button.
-fn tab(terminals: Terminals, id: Id) -> View {
+fn tab(terminals: Terminals, id: OldId) -> View {
     let shown = create_selector(move || {
         terminals.tabs.with(|tabs| tabs.iter().find(|t| t.id == id).map(|t| (t.name.clone(), t.ended)).unwrap_or_default())
     });
@@ -1174,7 +1174,7 @@ pub fn TerminalPane() -> View {
     });
     on_cleanup(move || {
         stop_observing();
-        let ids: Vec<Id> = LIVE.with_borrow(|live| live.keys().copied().collect());
+        let ids: Vec<OldId> = LIVE.with_borrow(|live| live.keys().copied().collect());
         for id in ids {
             drop_live(id);
         }
@@ -1260,7 +1260,7 @@ pub fn RunMenu() -> View {
 mod tests {
     use super::*;
 
-    fn session(id: Id, ready: bool, folder: Option<&str>) -> TerminalSession {
+    fn session(id: OldId, ready: bool, folder: Option<&str>) -> TerminalSession {
         TerminalSession {
             id,
             name: format!("Terminal {id}"),

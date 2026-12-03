@@ -36,7 +36,7 @@ pub mod tools;
 
 use std::path::{Path, PathBuf};
 
-use polybius_protocol::{Id, words::words};
+use polybius_protocol::{OldId, words::words};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -188,7 +188,7 @@ impl Target {
 
 /// The agent `agent`'s model, as its setup says (`choice`) with its own provider, or why it cannot work through it (in
 /// words that follow "I work through an API, but").
-pub async fn target(state: &AppState, agent: Id, choice: &super::setting::Choice) -> Result<Target, String> {
+pub async fn target(state: &AppState, agent: OldId, choice: &super::setting::Choice) -> Result<Target, String> {
     let provider = crate::providers::own(state, agent)
         .await
         .map_err(|e| {
@@ -223,8 +223,8 @@ pub async fn target(state: &AppState, agent: Id, choice: &super::setting::Choice
 /// The agent's model as its setup says (`choice`), its facts read again first if an older reading of its provider's
 /// catalog kept them (see `setting::FACTS`): once in the server's life for each agent, so a catalog that cannot be
 /// reached is not asked before each request.
-async fn current(state: &AppState, agent: Id, mut choice: super::setting::Choice) -> super::setting::Choice {
-    static READ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Id>>> =
+async fn current(state: &AppState, agent: OldId, mut choice: super::setting::Choice) -> super::setting::Choice {
+    static READ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<OldId>>> =
         std::sync::LazyLock::new(Default::default);
     let stale = choice.facts.as_ref().is_some_and(|f| f.read < super::setting::FACTS);
     if !stale || !READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(agent) {
@@ -256,7 +256,7 @@ async fn current(state: &AppState, agent: Id, mut choice: super::setting::Choice
 }
 
 /// Why the agent `agent`, set to Polybius's harness, cannot work in the workspace (and only talks), if it cannot.
-pub async fn unable(state: &AppState, agent: Option<Id>, choice: &super::setting::Choice) -> Option<String> {
+pub async fn unable(state: &AppState, agent: Option<OldId>, choice: &super::setting::Choice) -> Option<String> {
     if crate::approvals::own_program().is_err() {
         return Some(
             words("I work through an API, but Polybius's own program is not where it started from (it restarts soon)").to_string(),
@@ -283,7 +283,7 @@ fn fingerprint(key: Option<&str>) -> String {
 /// whose session's tools hold `calls`: where its model is reached now (`model::Endpoint`), or why it cannot be. The
 /// token is the one made for the same provider, address, model and key (a key given anew makes a new one, see
 /// `fingerprint`), unless `fresh` asks for a new one (the gateway refused the one before).
-pub async fn gate(state: &AppState, agent: Id, calls: &crate::agent_tools::Calls, fresh: bool) -> Value {
+pub async fn gate(state: &AppState, agent: OldId, calls: &crate::agent_tools::Calls, fresh: bool) -> Value {
     let refused = |text: String| json!({ "ok": false, "text": text });
     let choice = super::setting::of(&state.db, Some(agent)).await;
     if choice.kind() != Kind::Polybius {

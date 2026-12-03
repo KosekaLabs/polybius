@@ -15,7 +15,7 @@ use axum::{
 };
 use polybius_protocol::words::words;
 use polybius_protocol::{
-    Channel, EditPull, Id, MergeMethod, MergePull, Mergeable, Message, NewPull, NewReview, PullRef, PullRequest, PullState,
+    Channel, EditPull, OldId, MergeMethod, MergePull, Mergeable, Message, NewPull, NewReview, PullRef, PullRequest, PullState,
     PullView, Push, RefUpdate, Review, User, Verdict,
 };
 
@@ -89,7 +89,7 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
     if pulls.is_empty() {
         return Ok(pulls);
     }
-    let ids: Vec<Id> = pulls.iter().map(|p| p.id).collect();
+    let ids: Vec<OldId> = pulls.iter().map(|p| p.id).collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
     let mut rows = conn
         .query(
@@ -101,7 +101,7 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let pull_id: Id = row.get(0)?;
+        let pull_id: OldId = row.get(0)?;
         let review = Review {
             user_id: row.get(1)?,
             verdict: verdict_from(&row.get::<String>(2)?),
@@ -115,7 +115,7 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
     Ok(pulls)
 }
 
-pub(crate) async fn pull_by_id(db: &Db, id: Id) -> ApiResult<Option<PullRequest>> {
+pub(crate) async fn pull_by_id(db: &Db, id: OldId) -> ApiResult<Option<PullRequest>> {
     Ok(pulls_where(db, "id = ?", vec![id.into()]).await?.pop())
 }
 
@@ -135,7 +135,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// The pull request `id` and its channel, if `me` is in the channel.
-pub async fn accessible_pull(state: &AppState, id: Id, me: &User) -> ApiResult<(PullRequest, Channel)> {
+pub async fn accessible_pull(state: &AppState, id: OldId, me: &User) -> ApiResult<(PullRequest, Channel)> {
     let not_found = || ApiError::NotFound("This pull request does not exist.".into());
     let pull = pull_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     let channel = accessible_channel(&state.db, pull.channel_id, me).await.map_err(|_| not_found())?;
@@ -174,7 +174,7 @@ fn card_text(number: i64, title: &str, source: &str, target: &str, body: &str) -
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Vec<PullRequest>>> {
     accessible_channel(&state.db, id, &me).await?;
     Ok(Json(pulls_where(&state.db, "channel_id = ? ORDER BY number DESC LIMIT 300", vec![id.into()]).await?))
@@ -184,7 +184,7 @@ pub async fn list(
 pub async fn create(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<NewPull>,
 ) -> ApiResult<(StatusCode, Json<PullRequest>)> {
     to_completion(async move {
@@ -265,7 +265,7 @@ pub async fn create(
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<PullView>> {
     let (pull, _) = accessible_pull(&state, id, &me).await?;
     let compare = match hosted(&state, pull.channel_id, &me).await {
@@ -295,7 +295,7 @@ pub async fn view(
 }
 
 /// Where a merged or closed pull request's branches stood when it was: where they parted, and its tip.
-pub async fn recorded(db: &Db, id: Id) -> ApiResult<(Option<String>, Option<String>)> {
+pub async fn recorded(db: &Db, id: OldId) -> ApiResult<(Option<String>, Option<String>)> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT base, head FROM pull_requests WHERE id = ?1", [id]).await?;
     Ok(match rows.next().await? {
@@ -328,7 +328,7 @@ async fn standing(state: &AppState, repo: &std::path::Path, pull: &PullRequest) 
 }
 
 /// When the channel's current repository was added (a pull request older than it belonged to one since removed).
-async fn repository_since(db: &Db, channel_id: Id) -> ApiResult<Option<i64>> {
+async fn repository_since(db: &Db, channel_id: OldId) -> ApiResult<Option<i64>> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT created_at FROM repositories WHERE channel_id = ?1", [channel_id]).await?;
     Ok(match rows.next().await? {
@@ -342,7 +342,7 @@ async fn repository_since(db: &Db, channel_id: Id) -> ApiResult<Option<i64>> {
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<EditPull>,
 ) -> ApiResult<Json<PullRequest>> {
     to_completion(async move {
@@ -490,7 +490,7 @@ fn tell_author(state: &AppState, pull: &PullRequest, channel: &Channel, me: &Use
 pub async fn review(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<NewReview>,
 ) -> ApiResult<Json<PullRequest>> {
     to_completion(async move {
@@ -530,7 +530,7 @@ pub async fn review(
 pub async fn merge(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<MergePull>,
 ) -> ApiResult<Json<PullRequest>> {
     to_completion(async move {
@@ -670,7 +670,7 @@ pub async fn merge(
 pub async fn settle_after_push(
     state: &AppState,
     pusher: &User,
-    channel_id: Id,
+    channel_id: OldId,
     repo: &std::path::Path,
     before: &Refs,
     after: &Refs,

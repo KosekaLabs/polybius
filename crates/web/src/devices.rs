@@ -10,7 +10,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Appearance, Device, DeviceBrowser, EditDevice, Id, KnownDevice, MergeDevice, Mode, Presence, SplitDevice,
+    Appearance, Device, DeviceBrowser, EditDevice, OldId, KnownDevice, MergeDevice, Mode, Presence, SplitDevice,
 };
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
@@ -87,7 +87,7 @@ fn known_name_problem(problem: &str) -> Option<&'static str> {
 /// A person's devices as a list shows them: read from the server, then again when they change (the server says so),
 /// when the person's presence or the devices they are on change, and every minute while the list lives. `None` until
 /// the first answer.
-fn watch(store: Store, user_id: Id) -> (Signal<Option<Vec<KnownDevice>>>, Signal<Option<String>>) {
+fn watch(store: Store, user_id: OldId) -> (Signal<Option<Vec<KnownDevice>>>, Signal<Option<String>>) {
     let devices = create_signal(None::<Vec<KnownDevice>>);
     let problem = create_signal(None::<String>);
     let asked = create_signal(0_u32);
@@ -221,7 +221,7 @@ fn this_device(device: &KnownDevice) -> View {
 
 /// A person's devices, on their profile: each with its kind's icon, its name, its theme and whether it is open. Nothing
 /// for an agent, which has none.
-pub fn devices_section(store: Store, user_id: Id) -> View {
+pub fn devices_section(store: Store, user_id: OldId) -> View {
     if store.user(user_id).is_some_and(|u| u.is_agent) {
         return view! {};
     }
@@ -265,7 +265,7 @@ pub fn devices_section(store: Store, user_id: Id) -> View {
 }
 
 /// Changes one of one's devices (its name, or its kind), and shows the answer at once.
-fn edit(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id, form: EditDevice) {
+fn edit(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: OldId, form: EditDevice) {
     spawn_local(async move {
         match api::patch::<KnownDevice>(&format!("/api/me/devices/{id}"), &form).await {
             Ok(changed) if devices.is_alive() => devices.update(|list| {
@@ -391,7 +391,7 @@ fn own_row(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, device: &Kno
 /// What a device's menu does: merge it into another of one's devices, or split one of its browsers off.
 #[derive(Clone)]
 enum DeviceAction {
-    MergeInto(Id),
+    MergeInto(OldId),
     SplitOff(String),
     Forget,
 }
@@ -400,7 +400,7 @@ enum DeviceAction {
 /// one's own, where the server did not see they are one; for a device known by several browsers, "Split off" each of
 /// them, where it took one for this device wrongly; and, for another device than this one, "Forget" it (in the menu, so
 /// that every row's buttons stand in line). Each asks first, then shows the answer at once.
-fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id, mine: bool) -> View {
+fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: OldId, mine: bool) -> View {
     let open = create_signal(None::<web_sys::Element>);
     let offers = create_selector(move || {
         devices.with(|list| {

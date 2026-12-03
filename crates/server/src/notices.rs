@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use polybius_protocol::{Channel, ChannelKind, Id, Message, User};
+use polybius_protocol::{Channel, ChannelKind, OldId, Message, User};
 
 use crate::{AppState, jobs::Place};
 
@@ -22,11 +22,11 @@ pub struct News {
     /// `limit` of them).
     pub messages: Vec<Message>,
     /// Which of them it had read, and were edited since.
-    pub edited: HashSet<Id>,
+    pub edited: HashSet<OldId>,
     /// How many messages after its mark were left out, older than those given.
     pub left_out: usize,
     /// The newest message after its mark: where its mark goes once it has read them.
-    pub newest: Option<Id>,
+    pub newest: Option<OldId>,
 }
 
 impl News {
@@ -37,7 +37,7 @@ impl News {
 
 /// What is new to `reader` in a place since it last read it: the messages after its mark (the newest `limit` of them),
 /// and those up to it edited since it moved. All of the place, when it never read it.
-pub async fn news(state: &AppState, reader: Id, (channel_id, thread_root): Place, limit: i64) -> Result<News, String> {
+pub async fn news(state: &AppState, reader: OldId, (channel_id, thread_root): Place, limit: i64) -> Result<News, String> {
     let failed = |e: crate::error::ApiError| format!("Polybius could not read it ({e}).");
     let read = crate::reads::last_read(&state.db, reader, channel_id, thread_root).await.map_err(failed)?;
     let (mark, read_at) = read.unwrap_or((0, 0));
@@ -117,12 +117,12 @@ pub(crate) async fn writer(state: &AppState, asker: &User, request: &Message) ->
 }
 
 /// What is new to `reader` in a place, as a notice says it.
-async fn summary(state: &AppState, reader: Id, (channel_id, thread_root): Place) -> Result<Summary, String> {
+async fn summary(state: &AppState, reader: OldId, (channel_id, thread_root): Place) -> Result<Summary, String> {
     let failed = |e: crate::error::ApiError| format!("What is new in channel {channel_id} could not be read: {e}");
     let read = crate::reads::last_read(&state.db, reader, channel_id, thread_root).await.map_err(failed)?;
     let (mark, read_at) = read.unwrap_or((0, 0));
     let senders = crate::chat::senders_after(&state.db, channel_id, thread_root, mark).await.map_err(failed)?;
-    let others: Vec<(Id, Id, i64)> = senders
+    let others: Vec<(OldId, OldId, i64)> = senders
         .into_iter()
         .filter(|(_, author, _, notice)| *author != reader && !notice)
         .map(|(id, a, at, _)| (id, a, at))
@@ -140,7 +140,7 @@ async fn summary(state: &AppState, reader: Id, (channel_id, thread_root): Place)
         None => Vec::new(),
     };
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
-    let name = |id: Id| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
+    let name = |id: OldId| users.iter().find(|u| u.id == id).map_or("Someone".to_owned(), |u| u.display_name.clone());
     let mut authors: Vec<String> = Vec::new();
     for (_, author, _) in &others {
         let author = name(*author);
@@ -166,9 +166,9 @@ struct Notice<'a> {
     whereabouts: &'a str,
     /// The place as `read` takes it (`@ada`, `#design`).
     from: &'a str,
-    thread: Option<Id>,
+    thread: Option<OldId>,
     /// The message that asks.
-    request: Id,
+    request: OldId,
     /// The agent's session there is new, and it read the place before: it may read what came before too.
     hint: bool,
 }

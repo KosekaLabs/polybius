@@ -10,7 +10,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{Channel, ChannelName, Id, PartyProfile, TimeConnected, Timestamp, User};
+use polybius_protocol::{Channel, ChannelName, OldId, PartyProfile, TimeConnected, Timestamp, User};
 use serde::Deserialize;
 
 use crate::{
@@ -34,13 +34,13 @@ const QUARTERS_UP_TO: i64 = 35 * DAY;
 #[derive(Deserialize)]
 pub struct ProfileQuery {
     #[serde(default)]
-    project: Option<Id>,
+    project: Option<OldId>,
 }
 
 /// The projects a profile may be filtered by, and that its figures cover, for `viewer` looking at `party`. The rule:
 /// only the projects (channels with a repository) that both the viewer and the party are in, so a profile never tells
 /// anyone of a project they are not in; a head, who reaches every channel, sees every project the party is in.
-pub fn shared_projects<'a>(channels: &'a [Channel], viewer: &User, party: Id) -> Vec<&'a Channel> {
+pub fn shared_projects<'a>(channels: &'a [Channel], viewer: &User, party: OldId) -> Vec<&'a Channel> {
     let every = crate::access::reaches_every_channel(viewer);
     channels
         .iter()
@@ -51,7 +51,7 @@ pub fn shared_projects<'a>(channels: &'a [Channel], viewer: &User, party: Id) ->
 
 /// The conversations whose time `viewer` may see of `party`: those both are in (channels and direct conversations
 /// alike), and time in none (0). A head sees every one.
-async fn shared_places(db: &Db, viewer: &User, party: Id) -> ApiResult<HashSet<Id>> {
+async fn shared_places(db: &Db, viewer: &User, party: OldId) -> ApiResult<HashSet<OldId>> {
     let conn = db.conn().await;
     let mut places = if crate::access::reaches_every_channel(viewer) {
         ids(&conn, "SELECT id FROM channels", ()).await?
@@ -65,11 +65,11 @@ async fn shared_places(db: &Db, viewer: &User, party: Id) -> ApiResult<HashSet<I
 }
 
 /// The ids a query lists, in its first column.
-async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams) -> ApiResult<HashSet<Id>> {
+async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams) -> ApiResult<HashSet<OldId>> {
     let mut rows = conn.query(sql, params).await?;
     let mut ids = HashSet::new();
     while let Some(row) = rows.next().await? {
-        ids.insert(row.get::<Id>(0)?);
+        ids.insert(row.get::<OldId>(0)?);
     }
     Ok(ids)
 }
@@ -78,8 +78,8 @@ async fn ids(conn: &turso::Connection, sql: &str, params: impl turso::IntoParams
 /// conversation, kind of device, milliseconds): only those of the conversations `seen` keeps, by quarter of an hour (by
 /// the hour, for a period over 35 days), and by kind of device.
 pub fn time_connected(
-    buckets: &[(Timestamp, Id, String, i64)],
-    seen: impl Fn(Id) -> bool,
+    buckets: &[(Timestamp, OldId, String, i64)],
+    seen: impl Fn(OldId) -> bool,
     (from, to): (Timestamp, Timestamp),
     since: Option<Timestamp>,
     first: Option<Timestamp>,
@@ -129,7 +129,7 @@ pub struct TimeQuery {
 pub async fn time(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(query): Query<TimeQuery>,
 ) -> ApiResult<Json<TimeConnected>> {
     let party = user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
@@ -155,7 +155,7 @@ pub async fn time(
 pub async fn profile(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(query): Query<ProfileQuery>,
 ) -> ApiResult<Json<PartyProfile>> {
     let party = user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
@@ -167,7 +167,7 @@ pub async fn profile(
         return Err(ApiError::NotFound("This is not a project you share with them.".into()));
     }
     let chosen: Vec<&Channel> = projects.iter().copied().filter(|c| query.project.is_none_or(|p| p == c.id)).collect();
-    let hosted: Vec<Id> = chosen
+    let hosted: Vec<OldId> = chosen
         .iter()
         .filter(|c| c.repository.is_some())
         .map(|c| c.id)
@@ -191,7 +191,7 @@ pub async fn profile(
 
 /// The workspaces `me` and `party` are both in (the first first), the party's role in each, and the channels they lead
 /// there that `me` sees (those `me` is in; every one for a head there).
-async fn shared_workspaces(state: &AppState, me: &User, party: Id) -> ApiResult<Vec<polybius_protocol::SharedWorkspace>> {
+async fn shared_workspaces(state: &AppState, me: &User, party: OldId) -> ApiResult<Vec<polybius_protocol::SharedWorkspace>> {
     let mine = crate::accounts::memberships(&state.accounts, me.id).await?;
     let mut shared = Vec::new();
     for (row, role) in crate::accounts::memberships(&state.accounts, party).await? {
@@ -248,7 +248,7 @@ mod tests {
         assert_eq!((long.phone, long.laptop, long.desktop), (30, 660, 15));
     }
 
-    fn channel(id: Id, members: &[Id], repository: bool) -> Channel {
+    fn channel(id: OldId, members: &[OldId], repository: bool) -> Channel {
         Channel {
             id,
             kind: polybius_protocol::ChannelKind::Channel,
@@ -304,14 +304,14 @@ mod tests {
             ],
         )
         .await;
-        let ask = |viewer: &User, party: Id, project: Option<Id>| {
+        let ask = |viewer: &User, party: OldId, project: Option<OldId>| {
             let (state, viewer) = (state.clone(), viewer.clone());
             async move {
                 profile(State(state), CurrentUser(viewer), Path(party), Query(ProfileQuery { project })).await.map(|j| j.0)
             }
         };
         let ids = |p: &PartyProfile| p.projects.iter().map(|c| c.id).collect::<Vec<_>>();
-        let time_of = |viewer: &User, party: Id, from: Timestamp, to: Timestamp| {
+        let time_of = |viewer: &User, party: OldId, from: Timestamp, to: Timestamp| {
             let (state, viewer) = (state.clone(), viewer.clone());
             async move { time(State(state), CurrentUser(viewer), Path(party), Query(TimeQuery { from, to })).await.map(|j| j.0) }
         };
@@ -370,7 +370,7 @@ mod tests {
         };
         let ids = |list: Vec<&Channel>| list.iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(ids(shared_projects(&channels, &viewer(3, false), 2)), [1]);
-        assert_eq!(ids(shared_projects(&channels, &viewer(4, false), 2)), Vec::<Id>::new());
+        assert_eq!(ids(shared_projects(&channels, &viewer(4, false), 2)), Vec::<OldId>::new());
         assert_eq!(ids(shared_projects(&channels, &viewer(4, true), 2)), [1, 2]);
     }
 }

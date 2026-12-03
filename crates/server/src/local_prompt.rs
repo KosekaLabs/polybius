@@ -11,7 +11,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Id, LocalPrompt, User, access::Act, words::words};
+use polybius_protocol::{OldId, LocalPrompt, User, access::Act, words::words};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -27,15 +27,15 @@ pub const MAX: usize = 32 * 1024;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Kept {
     text: String,
-    by: Option<Id>,
+    by: Option<OldId>,
     at: Option<i64>,
 }
 
-fn key(agent: Id) -> String {
+fn key(agent: OldId) -> String {
     format!("agent_local_prompt_{agent}")
 }
 
-async fn kept(state: &AppState, agent: Id) -> ApiResult<Kept> {
+async fn kept(state: &AppState, agent: OldId) -> ApiResult<Kept> {
     let json = crate::db::setting(&state.db, &key(agent)).await?;
     Ok(json.map_or_else(Kept::default, |json| {
         serde_json::from_str(&json).unwrap_or_else(|e| {
@@ -46,7 +46,7 @@ async fn kept(state: &AppState, agent: Id) -> ApiResult<Kept> {
 }
 
 /// The agent's local system prompt, if it has one (not empty).
-pub async fn text(state: &AppState, agent: Id) -> Option<String> {
+pub async fn text(state: &AppState, agent: OldId) -> Option<String> {
     kept(state, agent).await.ok().map(|k| k.text).filter(|t| !t.trim().is_empty())
 }
 
@@ -113,13 +113,13 @@ fn shown(kept: Kept) -> LocalPrompt {
 }
 
 /// The agent whose local system prompt a head (`me`) reads or writes.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
     crate::access::require_role(me, Act::ManageAgent)?;
     crate::agents::agent_by_id(state, id).await
 }
 
 /// `GET /api/agents/{id}/local-prompt`: an agent's local system prompt, and who changed it last, when (a head only).
-pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<Json<LocalPrompt>> {
+pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<OldId>) -> ApiResult<Json<LocalPrompt>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(shown(kept(&state, agent.id).await?)))
 }
@@ -129,7 +129,7 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser, P
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<LocalPrompt>,
 ) -> ApiResult<Json<LocalPrompt>> {
     let agent = agent_for(&state, &me, id).await?;

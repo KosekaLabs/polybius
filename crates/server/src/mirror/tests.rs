@@ -511,7 +511,7 @@ async fn a_rule_kept_before_rules_named_their_party_names_whoever_has_the_userna
     };
     write(&state, &settings_key(1), &kept).await.unwrap();
     assert_eq!(name_parties(&state).await.unwrap(), 1);
-    let named: Vec<Option<Id>> = settings_of(&state, 1).await.rewrites.iter().map(|r| r.party).collect();
+    let named: Vec<Option<OldId>> = settings_of(&state, 1).await.rewrites.iter().map(|r| r.party).collect();
     assert_eq!(named, [Some(ada.id), None, None]);
     // Named once: the next start has nothing more to do.
     assert_eq!(name_parties(&state).await.unwrap(), 0);
@@ -898,7 +898,7 @@ async fn with_a_base_every_channel_goes_under_it_by_its_repository_s_name() {
     assert_eq!((plan.remote.as_str(), plan.first), (web.as_str(), true));
 
     // The base cleared: its repository under it becomes its whole address.
-    assert_eq!(set_base(&state, "").await.unwrap().1, Vec::<Id>::new());
+    assert_eq!(set_base(&state, "").await.unwrap().1, Vec::<OldId>::new());
     let settings = settings_of(&state, 1).await;
     assert_eq!((settings.remote.as_str(), settings.repository.as_str()), (web.as_str(), ""));
     drop(state);
@@ -945,7 +945,7 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
     let Json(base) = base_view(State(state.clone()), Access { me: ada.clone(), standing: head }).await.unwrap();
     assert_eq!((base.base.as_str(), base.channels.as_slice()), (first_base.as_str(), &[1][..]));
     // The same base again changes nothing.
-    assert_eq!(set_base(&state, &first_base).await.unwrap().1, Vec::<Id>::new());
+    assert_eq!(set_base(&state, &first_base).await.unwrap().1, Vec::<OldId>::new());
     assert!(settings_of(&state, 1).await.on);
 
     // Another base: the channel turned on under it is turned off, each keeping its repository's name.

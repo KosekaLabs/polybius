@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Id, ToolUse};
+use polybius_protocol::{OldId, ToolUse};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -367,7 +367,7 @@ impl Output {
 }
 
 struct Session {
-    agent: Id,
+    agent: OldId,
     /// The request it works on now (see `set_focus`).
     focus: Mutex<Context>,
     /// Its limits (its `limit` changes with the admin's setting, see `set_limit`).
@@ -403,7 +403,7 @@ struct Session {
     /// Its harness's protocol: what goes in on its input, what its output means.
     protocol: Mutex<Box<dyn Protocol>>,
     /// Where its happenings go (for what it is told apart from its output: `relayed`).
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
     /// Its background tasks as its harness last listed them, and the commands of Polybius's own tools its harness left
     /// running through the workspace tools' relay (see `relayed`): both count.
     listed: Mutex<Vec<crate::harness::BackgroundTask>>,
@@ -486,52 +486,52 @@ impl Session {
     }
 }
 
-static LIVE: LazyLock<Mutex<HashMap<Id, Arc<Session>>>> = LazyLock::new(Default::default);
+static LIVE: LazyLock<Mutex<HashMap<OldId, Arc<Session>>>> = LazyLock::new(Default::default);
 
-fn live() -> std::sync::MutexGuard<'static, HashMap<Id, Arc<Session>>> {
+fn live() -> std::sync::MutexGuard<'static, HashMap<OldId, Arc<Session>>> {
     LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn find(agent: Id) -> Option<Arc<Session>> {
+fn find(agent: OldId) -> Option<Arc<Session>> {
     live().get(&agent).cloned()
 }
 
 /// Whether the agent has a live session.
-pub fn is_live(agent: Id) -> bool {
+pub fn is_live(agent: OldId) -> bool {
     live().contains_key(&agent)
 }
 
 /// The seats with a live session.
-pub fn live_agents() -> Vec<Id> {
+pub fn live_agents() -> Vec<OldId> {
     live().keys().copied().collect()
 }
 
 /// Whether the agent's live session is at work, as the last line it read says.
-pub fn at_work(agent: Id) -> bool {
+pub fn at_work(agent: OldId) -> bool {
     find(agent).is_some_and(|session| !session.state().idle())
 }
 
 /// Whether the agent's live session has background tasks running (a subagent, a command), as the last line it read says.
-pub fn in_background(agent: Id) -> bool {
+pub fn in_background(agent: OldId) -> bool {
     find(agent).is_some_and(|session| session.state().background)
 }
 
 /// How long the agent's live session has lived, its limit (none for no limit), and whether it is in its last minutes
 /// (told to round things up, or to finish).
-pub fn life(agent: Id) -> Option<(Duration, Option<Duration>, bool)> {
+pub fn life(agent: OldId) -> Option<(Duration, Option<Duration>, bool)> {
     let session = find(agent)?;
     let state = *session.state();
     Some((Instant::now().saturating_duration_since(state.spawned), session.limits().limit, state.warned))
 }
 
 /// Whether the agent's live session is held by its keeper, apart from the server (see `keeper`).
-pub fn is_kept(agent: Id) -> bool {
+pub fn is_kept(agent: OldId) -> bool {
     find(agent).is_some_and(|session| session.kept)
 }
 
 /// The process the agent's live session's container runs under (its own, or its keeper's), if known: what is bound into
 /// that container may be taken away at once (see `withdraw`).
-pub fn container_of(agent: Id) -> Option<crate::processes::Held> {
+pub fn container_of(agent: OldId) -> Option<crate::processes::Held> {
     find(agent).and_then(|session| session.root.clone())
 }
 
@@ -543,7 +543,7 @@ pub fn keepers() -> std::collections::HashSet<u32> {
 /// The agent's session closes once it has nothing to do, as a retired one does, without waiting for it (one taken back
 /// after an update renews itself so: see `work::session::adopt`); until then it takes messages, so one whose background
 /// tasks run for hours keeps answering meanwhile. Answers whether one was live there.
-pub fn renew_when_idle(agent: Id) -> bool {
+pub fn renew_when_idle(agent: OldId) -> bool {
     let Some(session) = find(agent) else { return false };
     session.renewing.store(true, Ordering::SeqCst);
     session.check.notify_one();
@@ -552,14 +552,14 @@ pub fn renew_when_idle(agent: Id) -> bool {
 
 /// Whether the agent's session closes once idle to be made anew (see `renew_when_idle`): a test's.
 #[cfg(test)]
-pub fn renewing(agent: Id) -> bool {
+pub fn renewing(agent: OldId) -> bool {
     find(agent).is_some_and(|session| session.renewing.load(Ordering::SeqCst))
 }
 
 /// Lets the agent's kept session go, for a restart: it does not close, its keeper holding it on, and its happenings end
 /// with `Happening::Closed { why: Some(Why::Released) }`. Waits until it has let it go. Answers whether one was kept
 /// there.
-pub async fn release(agent: Id) -> bool {
+pub async fn release(agent: OldId) -> bool {
     let Some(session) = find(agent).filter(|s| s.kept) else { return false };
     let mut phase = session.phase.subscribe();
     session.release.notify_one();
@@ -569,7 +569,7 @@ pub async fn release(agent: Id) -> bool {
 
 /// What a session's state is, to keep for the server back from a restart (see `adopt`): its state, how long it has
 /// lived, and its limit.
-pub fn kept_state(agent: Id) -> Option<(State, Duration, Option<Duration>)> {
+pub fn kept_state(agent: OldId) -> Option<(State, Duration, Option<Duration>)> {
     let session = find(agent)?;
     let state = *session.state();
     Some((state, Instant::now().saturating_duration_since(state.spawned), session.limits().limit))
@@ -579,10 +579,10 @@ pub fn kept_state(agent: Id) -> Option<(State, Duration, Option<Duration>)> {
 /// long it had lived, `age`): its keeper says again what the server before had not taken.
 #[allow(clippy::too_many_arguments)]
 pub async fn adopt(
-    agent: Id,
+    agent: OldId,
     focus: Context,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
     mut state: State,
@@ -595,20 +595,20 @@ pub async fn adopt(
 }
 
 /// The request the agent's live session works on now (its focus: where, and for whom).
-pub fn focus(agent: Id) -> Option<Context> {
+pub fn focus(agent: OldId) -> Option<Context> {
     find(agent).map(|session| *session.focus.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// The agent's live session works on the request `focus` from now on. Answers whether one is live.
-pub fn set_focus(agent: Id, focus: Context) -> bool {
+pub fn set_focus(agent: OldId, focus: Context) -> bool {
     find(agent).inspect(|session| *session.focus.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = focus).is_some()
 }
 
 /// What each live session is doing, read only: its place, whether a turn runs or a message waits for one, while a tool
 /// use of its own is under way in the turn the kind of the latest begun, and how many subagents run (as `subagents`
 /// counts them for its limit: never its background commands).
-pub fn activity() -> Vec<(Id, bool, Option<ToolUse>, usize)> {
-    let sessions: Vec<(Id, Arc<Session>)> = live().iter().map(|(agent, s)| (*agent, s.clone())).collect();
+pub fn activity() -> Vec<(OldId, bool, Option<ToolUse>, usize)> {
+    let sessions: Vec<(OldId, Arc<Session>)> = live().iter().map(|(agent, s)| (*agent, s.clone())).collect();
     sessions
         .into_iter()
         .map(|(agent, session)| {
@@ -626,7 +626,7 @@ pub fn activity() -> Vec<(Id, bool, Option<ToolUse>, usize)> {
 /// Changes the limit of the agent's live session (the admin changed the setting): it applies at once. One found at work
 /// near its new limit is told so as usual (again, if it was told before); one already past it has its twenty minutes
 /// to round things up from now, rather than being cut off. Returns whether a session was live there.
-pub fn set_limit(agent: Id, limit: Option<Duration>) -> bool {
+pub fn set_limit(agent: OldId, limit: Option<Duration>) -> bool {
     let Some(session) = find(agent) else { return false };
     {
         let mut limits = session.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -645,11 +645,11 @@ pub fn set_limit(agent: Id, limit: Option<Duration>) -> bool {
 /// `protocol`, with its limits (`LIMITS`, with the agent's own `limit`). Its happenings go to `events`. An agent has
 /// one session at most.
 pub fn spawn(
-    agent: Id,
+    agent: OldId,
     focus: Context,
     mut command: Command,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
     if is_live(agent) {
@@ -695,14 +695,14 @@ pub fn spawn(
 /// A session's state and ways in, as `spawn` and `spawn_kept` make it (`root`: the process its container runs under).
 #[allow(clippy::too_many_arguments)]
 fn new_session(
-    agent: Id,
+    agent: OldId,
     focus: Context,
     limits: Limits,
     protocol: Box<dyn Protocol>,
     input: Input,
     root: Option<crate::processes::Held>,
     state: State,
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
 ) -> Arc<Session> {
     let kept = matches!(input, Input::Kept(_));
     let keeper = match &input {
@@ -738,11 +738,11 @@ fn new_session(
 /// Spawns a session as `spawn` does, but kept apart from the server by a keeper listening on `socket` (see `keeper`):
 /// it lives on through the server's restarts.
 pub async fn spawn_kept(
-    agent: Id,
+    agent: OldId,
     focus: Context,
     command: &Command,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
 ) -> std::io::Result<()> {
@@ -757,10 +757,10 @@ pub async fn spawn_kept(
 /// state as it was kept, `state`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attach(
-    agent: Id,
+    agent: OldId,
     focus: Context,
     protocol: Box<dyn Protocol>,
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
     limits: Limits,
     socket: &std::path::Path,
     state: State,
@@ -794,10 +794,10 @@ pub(crate) async fn attach(
 /// Spawns a session as `spawn` does, with Claude Code's protocol (for the tests, which run a stand-in for it).
 #[cfg(test)]
 pub fn spawn_with(
-    agent: Id,
+    agent: OldId,
     focus: Context,
     command: Command,
-    events: mpsc::UnboundedSender<(Id, Happening)>,
+    events: mpsc::UnboundedSender<(OldId, Happening)>,
     limits: Limits,
 ) -> std::io::Result<()> {
     use crate::harness::Harness;
@@ -808,26 +808,26 @@ pub fn spawn_with(
 /// Sends a message to the agent's session, as its harness reads one. A session about to close (idle too long, stuck,
 /// retiring, or near its limit) takes none: the message goes to a new session. Like every write into a session, only
 /// with leave (`Queued`), which its task gives as it queues what is written (see `work::session::Queued`).
-pub async fn send(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn send(_: Queued, agent: OldId, text: &str) -> Result<(), Refused> {
     write(agent, text, false, false).await
 }
 
 /// Tells the agent's session something of Polybius's own (that a restart waits, that its limit nears), as a message.
 /// Unlike a message, it goes in even near the session's limit, or while it retires: only a session closing takes none.
-pub async fn tell(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn tell(_: Queued, agent: OldId, text: &str) -> Result<(), Refused> {
     write(agent, text, true, false).await
 }
 
 /// Tells the agent's session something of Polybius's own as `tell` does, but only into the turn under way: refused
 /// (`Refused::NoTurn`) if none runs, so it never begins one.
-pub async fn slip(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn slip(_: Queued, agent: OldId, text: &str) -> Result<(), Refused> {
     write(agent, text, true, true).await
 }
 
 /// Pings the agent's session to keep its context warm in its model's cache (`text`, Polybius's own word, asking for
 /// nothing), as `Happening::Warm` asked: only if it is still due, no turn running and no message waiting (else
 /// `Refused::Busy`). Its turn does not show the agent at work.
-pub async fn warm(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
+pub async fn warm(_: Queued, agent: OldId, text: &str) -> Result<(), Refused> {
     let refused = write_as(agent, text, Kind::Warm).await;
     if refused.is_err() {
         cool(agent);
@@ -838,12 +838,12 @@ pub async fn warm(_: Queued, agent: Id, text: &str) -> Result<(), Refused> {
 /// Asks the agent's session to compact its context now, with its harness's command for it (`command`, written as it
 /// is, unstamped: see `context::idle_compaction`): only while no turn runs and no message waits (else `Refused::Busy`),
 /// and never into a session ending.
-pub async fn compact(_: Queued, agent: Id, command: &str) -> Result<(), Refused> {
+pub async fn compact(_: Queued, agent: OldId, command: &str) -> Result<(), Refused> {
     write_as(agent, command, Kind::Command).await
 }
 
 /// A ping to keep the agent's session warm, asked for (`Happening::Warm`), is not sent: it is due again at the next look.
-pub fn cool(agent: Id) {
+pub fn cool(agent: OldId) {
     if let Some(session) = find(agent) {
         let mut state = session.state();
         if state.warm == Warm::Due {
@@ -854,13 +854,13 @@ pub fn cool(agent: Id) {
 
 /// Whether the agent's session is ending (retiring): it takes no more work, and closes once it has finished what it was
 /// doing.
-pub fn ending(agent: Id) -> bool {
+pub fn ending(agent: OldId) -> bool {
     find(agent).is_some_and(|session| session.retiring.load(Ordering::SeqCst))
 }
 
 /// A message waits for the agent's ending session to close (it took none, see `ending`), to start its next process:
 /// the session shows at work meanwhile.
-pub fn awaited(agent: Id) {
+pub fn awaited(agent: OldId) {
     if let Some(session) = find(agent) {
         session.awaited.store(true, Ordering::SeqCst);
         session.check.notify_one();
@@ -869,7 +869,7 @@ pub fn awaited(agent: Id) {
 
 /// Writes one message to the agent's session, as its harness reads it: a message (refused near its limit, while it
 /// retires), or Polybius's own word (`ours`), only into a turn under way (`turn_only`) or not.
-async fn write(agent: Id, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
+async fn write(agent: OldId, text: &str, ours: bool, turn_only: bool) -> Result<(), Refused> {
     let kind = match (ours, turn_only) {
         (false, _) => Kind::Message,
         (true, false) => Kind::Ours,
@@ -894,7 +894,7 @@ enum Kind {
 }
 
 /// Writes one message to the agent's session, as its harness reads it, of its kind (see `Kind`).
-async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
+async fn write_as(agent: OldId, text: &str, kind: Kind) -> Result<(), Refused> {
     let ours = !matches!(kind, Kind::Message | Kind::Command);
     let turn_only = kind == Kind::IntoTurn;
     let Some(session) = find(agent) else { return Err(Refused::Gone) };
@@ -959,7 +959,7 @@ async fn write_as(agent: Id, text: &str, kind: Kind) -> Result<(), Refused> {
 }
 
 /// Stops the agent's session now (its process is killed). Returns whether one was live.
-pub fn stop(agent: Id) -> bool {
+pub fn stop(agent: OldId) -> bool {
     match find(agent) {
         Some(session) => {
             // (The permit is kept if the session is not waiting right now.)
@@ -971,7 +971,7 @@ pub fn stop(agent: Id) -> bool {
 }
 
 /// Stops the agent's session, and waits until it has closed.
-pub async fn close(agent: Id) {
+pub async fn close(agent: OldId) {
     let Some(session) = find(agent) else { return };
     session.stop.notify_one();
     let mut phase = session.phase.subscribe();
@@ -980,7 +980,7 @@ pub async fn close(agent: Id) {
 
 /// Asks the agent's session to end once it is idle (its turns answered, its background tasks done), taking no more
 /// messages meanwhile, and waits until it has closed.
-pub async fn retire(agent: Id) {
+pub async fn retire(agent: OldId) {
     let Some(session) = find(agent) else { return };
     session.retiring.store(true, Ordering::SeqCst);
     session.check.notify_one();
@@ -989,7 +989,7 @@ pub async fn retire(agent: Id) {
 }
 
 /// Waits until the agent's session begins; false if it closed first (or there is none).
-pub async fn began(agent: Id) -> bool {
+pub async fn began(agent: OldId) -> bool {
     let Some(session) = find(agent) else { return false };
     let mut phase = session.phase.subscribe();
     matches!(phase.wait_for(|p| *p != Phase::Starting).await.map(|p| *p), Ok(Phase::Began))
@@ -1139,7 +1139,7 @@ pub fn happenings(events: Vec<HarnessEvent>) -> Vec<Happening> {
 
 /// Takes one line of a session's output: its state follows, and what it means goes to `events`. Any line it writes
 /// shows it alive.
-fn take(session: &Session, agent: Id, line: &str, events: &mpsc::UnboundedSender<(Id, Happening)>) {
+fn take(session: &Session, agent: OldId, line: &str, events: &mpsc::UnboundedSender<(OldId, Happening)>) {
     session.state().last = Instant::now();
     let said = session.protocol().read(line);
     let said = session.with_relayed(said);
@@ -1150,7 +1150,7 @@ fn take(session: &Session, agent: Id, line: &str, events: &mpsc::UnboundedSender
 /// relay, in the session of `agent`, as the relay lists them when they change (see `agent_tools::OwnTools`): counted
 /// with the harness's own background tasks, so the session is at work while they run, and a retirement
 /// waits for them as it waits for the harness's own.
-pub fn relayed(agent: Id, tasks: Vec<crate::harness::BackgroundTask>) {
+pub fn relayed(agent: OldId, tasks: Vec<crate::harness::BackgroundTask>) {
     let Some(session) = find(agent) else { return };
     *session.relayed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tasks;
     let listed = session.listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -1187,7 +1187,7 @@ fn counted_in(
 }
 
 /// What a session's harness and its relay said, as one session's events.
-fn take_events(session: &Session, agent: Id, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(Id, Happening)>) {
+fn take_events(session: &Session, agent: OldId, said: Vec<HarnessEvent>, events: &mpsc::UnboundedSender<(OldId, Happening)>) {
     for event in &said {
         crate::subagents::took(agent, event);
         session.tools().took(event);
@@ -1217,7 +1217,7 @@ fn take_events(session: &Session, agent: Id, said: Vec<HarnessEvent>, events: &m
 }
 
 /// Whether a session should close now, and why; if not, what its limit asks of it goes to `events`.
-fn look(session: &Session, agent: Id, events: &mpsc::UnboundedSender<(Id, Happening)>) -> Option<Why> {
+fn look(session: &Session, agent: OldId, events: &mpsc::UnboundedSender<(OldId, Happening)>) -> Option<Why> {
     let now = Instant::now();
     let state = *session.state();
     let why = session.closing(&state, now);
@@ -1233,7 +1233,7 @@ fn look(session: &Session, agent: Id, events: &mpsc::UnboundedSender<(Id, Happen
 }
 
 /// Reads a session's events until it exits or closes, keeps its state, and closes it when due.
-async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc::UnboundedSender<(Id, Happening)>) {
+async fn run(agent: OldId, mut output: Output, session: Arc<Session>, events: mpsc::UnboundedSender<(OldId, Happening)>) {
     let limits = session.limits();
     let mut tick = tokio::time::interval(limits.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1351,8 +1351,8 @@ pub(crate) mod tests {
 
     /// Tests whose sessions are of an agent every test workspace has (its id the same in each) take turns with it: an
     /// agent has one session at most.
-    pub(crate) async fn agent_turn(agent: Id) -> Turn {
-        type Turns = HashMap<Id, Arc<tokio::sync::Mutex<()>>>;
+    pub(crate) async fn agent_turn(agent: OldId) -> Turn {
+        type Turns = HashMap<OldId, Arc<tokio::sync::Mutex<()>>>;
         static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Default::default);
         let turn = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(agent).or_default().clone();
         Turn { agent, _held: turn.lock_owned().await }
@@ -1363,7 +1363,7 @@ pub(crate) mod tests {
     /// without closing it (a failed assertion, a timeout) leaves it live no more, so the next starts its own rather than
     /// failing on it, and it is asked to stop, ending rather than left running unseen.
     pub(crate) struct Turn {
-        agent: Id,
+        agent: OldId,
         _held: tokio::sync::OwnedMutexGuard<()>,
     }
 
@@ -1381,11 +1381,11 @@ pub(crate) mod tests {
     }
 
     /// A request of `asker`'s to the agent `agent` (in a place of the agent's own number).
-    pub(crate) fn asked(agent: Id, asker: Id) -> Context {
+    pub(crate) fn asked(agent: OldId, asker: OldId) -> Context {
         Context::new((agent, None), asker, None)
     }
 
-    pub(crate) fn state(agent: Id) -> Option<State> {
+    pub(crate) fn state(agent: OldId) -> Option<State> {
         find(agent).map(|session| *session.state())
     }
 
@@ -1694,7 +1694,7 @@ pub(crate) mod tests {
         warm_for: Duration::ZERO,
     };
 
-    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>) -> Happening {
+    pub(crate) async fn next(events: &mut mpsc::UnboundedReceiver<(OldId, Happening)>) -> Happening {
         let (_, happening) =
             tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("an event in time").expect("an event");
         happening
@@ -2134,7 +2134,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(folder("limit")).unwrap();
     }
     /// Reads a session's events until its limit asks something of it (or it closes): what, and when.
-    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>) -> (Happening, Instant) {
+    async fn limit_news(events: &mut mpsc::UnboundedReceiver<(OldId, Happening)>) -> (Happening, Instant) {
         loop {
             let happening = next(events).await;
             if matches!(happening, Happening::Nearing { .. } | Happening::Reached | Happening::Closed { .. }) {
@@ -2238,7 +2238,7 @@ pub(crate) mod tests {
     }
 
     /// Reads a session's events until it has answered `answers` times; the answers' texts.
-    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>, answers: usize) -> Vec<String> {
+    async fn until_answered(events: &mut mpsc::UnboundedReceiver<(OldId, Happening)>, answers: usize) -> Vec<String> {
         let mut said = Vec::new();
         while said.len() < answers {
             match next(events).await {
@@ -2254,7 +2254,7 @@ pub(crate) mod tests {
     const WATCHFUL: Limits = Limits { idle: Duration::from_millis(600), silent: Duration::from_millis(1500), ..QUICK };
 
     /// Waits until the session closes, and says why.
-    async fn closed(events: &mut mpsc::UnboundedReceiver<(Id, Happening)>) -> Option<Why> {
+    async fn closed(events: &mut mpsc::UnboundedReceiver<(OldId, Happening)>) -> Option<Why> {
         loop {
             if let Happening::Closed { why } = next(events).await {
                 return why;

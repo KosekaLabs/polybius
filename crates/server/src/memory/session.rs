@@ -22,12 +22,12 @@ pub const OLD: &str = "CLAUDE.md.before-memory";
 /// The core written for a place's sessions, in its own sessions folder.
 const CORE: &str = "memory-core.md";
 
-fn key(agent: polybius_protocol::Id) -> String {
+fn key(agent: polybius_protocol::OldId) -> String {
     format!("agent_memory_{agent}")
 }
 
 /// Whether the agent `agent`'s memory is Polybius's (not its own file).
-pub async fn polybius(state: &AppState, agent: polybius_protocol::Id) -> bool {
+pub async fn polybius(state: &AppState, agent: polybius_protocol::OldId) -> bool {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
     kept.as_deref() != Some("own")
 }
@@ -152,7 +152,7 @@ pub async fn core_for(
     state: &AppState,
     agent: &User,
     asker: &User,
-    place: Option<(&Channel, Option<polybius_protocol::Id>)>,
+    place: Option<(&Channel, Option<polybius_protocol::OldId>)>,
     private_shown: bool,
 ) -> ApiResult<MemoryCore> {
     let memories = super::of_agent(&state.db, agent.id).await?;

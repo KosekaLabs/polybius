@@ -26,7 +26,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message, NewMessage, User, marks};
+use polybius_protocol::{Attachment, AttachmentKind, OldId, Message, NewMessage, User, marks};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -50,7 +50,7 @@ const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/we
 struct FileRef {
     key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    id: Option<Id>,
+    id: Option<OldId>,
     name: String,
     #[serde(default)]
     mime: String,
@@ -179,7 +179,7 @@ struct Content {
 
 impl Content {
     /// The files it holds that are uploaded.
-    fn file_ids(&self) -> Vec<Id> {
+    fn file_ids(&self) -> Vec<OldId> {
         self.files.iter().filter_map(|f| f.id).collect()
     }
 
@@ -236,7 +236,7 @@ impl Content {
     /// The text as a message keeps it: a mark where each file sits (a voice message too, where it was recorded), each
     /// file once.
     fn marked(&self) -> String {
-        let ids: Vec<Option<Id>> = self.files.iter().map(|f| f.id).collect();
+        let ids: Vec<Option<OldId>> = self.files.iter().map(|f| f.id).collect();
         marks::marks_from_places(&self.text, &ids).trim().to_owned()
     }
 
@@ -320,7 +320,7 @@ fn role_badge(role: polybius_protocol::access::Role) -> &'static str {
 /// them, the people of a direct conversation). A mention never makes anyone a member (a channel's leads or a head add
 /// them, in its settings), and an agent not in a channel can neither read nor answer there. It all comes from the
 /// workspace the client holds, which lists only the conversations its person is in.
-fn parties(store: Store, channel_id: Id) -> Vec<Party> {
+fn parties(store: Store, channel_id: OldId) -> Vec<Party> {
     let me = store.me_id();
     let Some(members) = store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| c.members.clone())) else {
         return Vec::new();
@@ -407,7 +407,7 @@ pub fn record_with_key(store: Store) {
 /// A conversation shown again in the stage (opened, or come back to from elsewhere): its message box takes the focus,
 /// its caret after its last character or file, so Enter sends what it holds. Not while a dialog is open over it, nor
 /// with the focus already in a field shown (another box, a thread's).
-pub fn focus_shown(store: Store, channel_id: Id) {
+pub fn focus_shown(store: Store, channel_id: OldId) {
     if store.dialog.get_untracked().is_some() {
         return;
     }
@@ -627,7 +627,7 @@ const TRANSCRIPT_SOON_MS: u32 = 120_000;
 
 /// Asks for the transcript of the voice message `id` in a place's draft until it is made, then gives it to its chip
 /// (shown in its preview, where it may then be corrected) and to the draft: as long as it is still there.
-async fn await_transcript(store: Store, key: DraftKey, id: Id) {
+async fn await_transcript(store: Store, key: DraftKey, id: OldId) {
     let mut waited = 0;
     while waited < TRANSCRIPT_WAIT_MS {
         let every = if waited < TRANSCRIPT_SOON_MS { TRANSCRIPT_EVERY_MS } else { TRANSCRIPT_LATER_EVERY_MS };
@@ -851,7 +851,7 @@ async fn island(store: Store, alive: impl Fn() -> bool) -> Option<(JsValue, js_s
 /// each change, `save` gets it to save, `cancel` hears Escape.
 pub fn edit_box(
     store: Store,
-    channel_id: Id,
+    channel_id: OldId,
     body: &str,
     files: &[Attachment],
     changed: impl Fn(String) + 'static,
@@ -960,7 +960,7 @@ fn in_box(scope: NodeHandle, handle: Signal<Option<JsValue>>, f: impl FnOnce()) 
 /// A message box's content changed: a voice message taken out of it (deleted, cut, undone, however) stops at once if it
 /// plays or is paused (`held`: the files the box held before, uploaded; sending empties the box without a change, so
 /// one sent plays on).
-fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<Id>>, content: &Content) {
+fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<OldId>>, content: &Content) {
     let now = content.file_ids();
     for gone in held.replace(now.clone()).into_iter().filter(|id| !now.contains(id)) {
         player.let_go(gone);
@@ -969,7 +969,7 @@ fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<I
 
 /// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
 /// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom).
-fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &JsValue) {
+fn play_in_box(player: crate::player::Player, channel: OldId, author: OldId, value: &JsValue) {
     let Some(file) = from_js::<FileRef>(value) else { return };
     if let (Some(attachment), Some(ms)) = (file.id, file.voice_ms) {
         player.toggle(crate::player::Loaded { attachment, channel, author }, ms);
@@ -984,7 +984,7 @@ const POST_WAIT_MS: u32 = 30_000;
 const RESEND_AFTER_MS: u32 = 2_000;
 
 /// What a message on its way is: its place, its text and its files.
-type Sending = (DraftKey, String, Vec<Id>);
+type Sending = (DraftKey, String, Vec<OldId>);
 
 thread_local! {
     /// The sending key of each message not known to have arrived, by what it is (its place, text and files): sent again
@@ -1011,10 +1011,10 @@ fn new_send_key() -> String {
 /// it is sent again from the box.
 async fn post(
     store: Store,
-    channel_id: Id,
-    thread_root: Option<Id>,
+    channel_id: OldId,
+    thread_root: Option<OldId>,
     body: String,
-    attachments: Vec<Id>,
+    attachments: Vec<OldId>,
     leaving: &str,
 ) -> api::ApiResult<()> {
     let what = ((channel_id, thread_root), body.clone(), attachments.clone());
@@ -1076,7 +1076,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
         return;
     }
     let body = written.marked();
-    let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
+    let attachments: Vec<OldId> = written.files.iter().filter_map(|f| f.id).collect();
     crate::sending::posting(store, &leaving, &body);
     let result = post(store, key.0, key.1, body, attachments, &leaving).await;
     if let Err(e) = result
@@ -1093,7 +1093,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
 }
 
 /// The composer of a conversation (or of a thread in it, with `thread_root`).
-pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placeholder: String) -> View {
+pub fn composer(store: Store, channel_id: OldId, thread_root: Option<OldId>, placeholder: String) -> View {
     let key: DraftKey = (channel_id, thread_root);
     let host = create_node_ref();
     let picker = create_node_ref();
@@ -1208,7 +1208,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                         add_file(store, key, voice);
                     }
                     Ok(voice) => {
-                        let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
+                        let files: Vec<OldId> = written.files.iter().filter_map(|f| f.id).collect();
                         // (Where it was recording in the text, there it goes.)
                         let body = written.with_voice(&voice).marked();
                         let attachments = std::iter::once(voice.id).chain(files).collect();
@@ -1601,7 +1601,7 @@ mod tests {
 
     use super::*;
 
-    fn file(id: Id, kind: AttachmentKind) -> Attachment {
+    fn file(id: OldId, kind: AttachmentKind) -> Attachment {
         Attachment {
             id,
             name: format!("{id}.png"),

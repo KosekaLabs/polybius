@@ -18,7 +18,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{CommitSummary, Committed, FileEdit, Id, NewCommit, UploadedBlob};
+use polybius_protocol::{CommitSummary, Committed, FileEdit, OldId, NewCommit, UploadedBlob};
 
 use crate::{
     AppState,
@@ -41,7 +41,7 @@ const MAX_NAME: usize = 255;
 pub async fn upload(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     body: Body,
 ) -> ApiResult<(StatusCode, Json<UploadedBlob>)> {
     let (_, _, repo) = hosted(&state, id, &me).await?;
@@ -79,7 +79,7 @@ impl Edit {
 pub async fn commit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<NewCommit>,
 ) -> ApiResult<(StatusCode, Json<Committed>)> {
     to_completion(async move {

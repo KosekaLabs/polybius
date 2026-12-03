@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Channel, ChannelKind, Device, Id, PartyProfile, Role, TimeConnected, Timestamp, User, access};
+use polybius_protocol::{Channel, ChannelKind, Device, OldId, PartyProfile, Role, TimeConnected, Timestamp, User, access};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -537,8 +537,8 @@ fn tip_of(element: &web_sys::Element, frame: &web_sys::Element) -> Option<Tip> {
 }
 
 /// A party's profile, for the stage.
-pub fn party_profile(store: Store, id: Id) -> View {
-    let project = create_signal(None::<Id>);
+pub fn party_profile(store: Store, id: OldId) -> View {
+    let project = create_signal(None::<OldId>);
     let profile = create_signal(None::<PartyProfile>);
     let loading = create_signal(true);
     let problem = create_signal(None::<String>);
@@ -706,7 +706,7 @@ pub(crate) fn elsewhere(shared: &[polybius_protocol::SharedWorkspace], here: Opt
 
 /// Who they are: their picture, name, role and handle, what they run, their GitHub account if they linked one, and
 /// their bio.
-fn header(store: Store, id: Id) -> View {
+fn header(store: Store, id: OldId) -> View {
     let who = create_selector(move || store.user(id));
     let running = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
@@ -763,7 +763,7 @@ fn header(store: Store, id: Id) -> View {
 }
 
 /// The one filter above the figures: all the projects shared, or one of them.
-fn filter(project: Signal<Option<Id>>, profile: Signal<Option<PartyProfile>>) -> View {
+fn filter(project: Signal<Option<OldId>>, profile: Signal<Option<PartyProfile>>) -> View {
     let projects = create_selector(move || {
         profile.with(|p| p.as_ref().map(|p| p.projects.iter().map(|c| (c.id, c.name.clone())).collect::<Vec<_>>()))
     });
@@ -927,7 +927,7 @@ fn local_midnight(day: i64) -> Timestamp {
 /// each with arrows to the one before and after): its total and daily average, its bars, the hours of the day, and for a
 /// person, the shares of a phone, a laptop and a desktop. Projects do not filter it. When recording began is said when the period
 /// starts before. `since` follows when recording began, for the footer.
-fn time_section(id: Id, agent: bool, since: Signal<Option<Timestamp>>) -> View {
+fn time_section(id: OldId, agent: bool, since: Signal<Option<Timestamp>>) -> View {
     let period = create_signal(Period::Week);
     let back = create_signal(0_i64);
     let data = create_signal(None::<TimeConnected>);
@@ -1274,7 +1274,7 @@ mod tests {
 
     #[test]
     fn a_profile_says_what_they_run_as_far_as_one_shares_it() {
-        let user = |id: Id, role: Role| User {
+        let user = |id: OldId, role: Role| User {
             id,
             username: format!("u{id}"),
             display_name: format!("U{id}"),
@@ -1287,7 +1287,7 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let channel = |id: Id, name: &str, members: &[Id], leads: &[Id]| Channel {
+        let channel = |id: OldId, name: &str, members: &[OldId], leads: &[OldId]| Channel {
             id,
             kind: ChannelKind::Channel,
             name: name.to_lowercase(),

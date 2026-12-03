@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, sync::LazyLock};
 
-use polybius_protocol::{Id, words::Language};
+use polybius_protocol::{OldId, words::Language};
 
 use crate::db::Db;
 
@@ -43,7 +43,7 @@ impl Spoken {
     }
 
     /// The language `user` chose for Polybius, English if they chose none.
-    pub async fn of(db: &Db, user: Id) -> Spoken {
+    pub async fn of(db: &Db, user: OldId) -> Spoken {
         let chosen = crate::db::setting(db, &crate::profile::language_key(user)).await.ok().flatten();
         chosen.as_deref().map_or(Spoken::English, Spoken::from_code)
     }

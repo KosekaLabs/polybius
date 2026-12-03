@@ -10,7 +10,7 @@
 //! where the base sends it, as what its address is when left empty, and which key it pushes with.
 
 use polybius_protocol::{
-    ChannelKind, Id,
+    ChannelKind, OldId,
     access::Act,
     mirror::{
         AddressRewrite, CheckMirrorBase, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding, FindingKind, GITHUB, Mirror, MirrorBase, MirrorBaseCheck, MirrorPlan,
@@ -423,7 +423,7 @@ fn agreed(ask: bool, question: &str) -> bool {
 /// makes it. A channel that pushes with the workspace's key shows that one instead, made in the workspace's settings.
 fn key_view(
     store: Store,
-    channel: Id,
+    channel: OldId,
     key: Option<String>,
     workspace_key: Option<String>,
     info: Signal<Option<Mirror>>,
@@ -486,7 +486,7 @@ fn key_view(
 }
 
 /// The publication's panel, once its settings came.
-fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
+fn panel(store: Store, channel: OldId, info: Signal<Option<Mirror>>) -> View {
     let form = Form::new();
     let saved = create_selector(move || info.with(|i| i.as_ref().map(|i| i.settings.clone())));
     // The form follows what the server keeps, each time it changes.
@@ -736,7 +736,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
 
 /// The row in a channel's settings (the heads and the admins, for a channel whose repository is hosted here), opening
 /// its publication.
-pub fn settings_row(store: Store, channel: Id) -> View {
+pub fn settings_row(store: Store, channel: OldId) -> View {
     let hosted = untrack(|| store.channel(channel).is_some_and(|c| c.kind == ChannelKind::Channel && c.repository.is_some()));
     let may = untrack(|| store.may(Act::SetMirror) || store.may(Act::AllowMirror));
     if !hosted || !may {

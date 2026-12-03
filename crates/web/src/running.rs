@@ -3,7 +3,7 @@
 //! again every few seconds while the card is in sight, and at once after a stop.
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Id, Running, RunningKind, StopRunning};
+use polybius_protocol::{OldId, Running, RunningKind, StopRunning};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -34,7 +34,7 @@ fn place_words(running: &Running) -> String {
 }
 
 /// The list of what `agent` runs, with a Stop for each.
-pub fn running_list(store: Store, agent: Id) -> View {
+pub fn running_list(store: Store, agent: OldId) -> View {
     let list = create_signal(None::<Vec<Running>>);
     let stopping = create_signal(Vec::<String>::new());
     let node = create_node_ref();

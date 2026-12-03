@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, Id, User};
+use polybius_protocol::{Channel, OldId, User};
 
 use crate::{AppState, agents::Agent, jobs::Job, jobs::Place};
 
@@ -72,7 +72,7 @@ pub async fn deliver<R>(
     agent: &User,
     person: &User,
     channel: &Channel,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     words: &(dyn Fn(bool) -> String + Sync),
     wait: Duration,
     run: R,
@@ -111,7 +111,7 @@ pub async fn deliver_as_work(
     agent: &User,
     person: &User,
     channel: &Channel,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     words: &(dyn Fn(bool) -> String + Sync),
     wait: Duration,
     what: &str,
@@ -143,9 +143,9 @@ pub async fn in_session(
 #[derive(Debug, Clone, PartialEq)]
 pub struct Logged {
     /// Its number, in the order they were given.
-    pub id: Id,
+    pub id: OldId,
     /// Whom the work it came with was for.
-    pub asker: Id,
+    pub asker: OldId,
     pub place: Place,
     /// What kind it is: `message`, `wake-up`, `told`, `note`, `restart`.
     pub kind: String,
@@ -155,13 +155,13 @@ pub struct Logged {
 
 /// Keeps a notice given to `agent` in `place`, for the work of `asker`, as the newest of its log (its oldest beyond
 /// `KEPT` go). Nothing fails for the caller: a notice that cannot be kept is only logged.
-pub async fn log(state: &AppState, agent: Id, asker: Id, place: Place, kind: &str, words: &str) {
+pub async fn log(state: &AppState, agent: OldId, asker: OldId, place: Place, kind: &str, words: &str) {
     log_for(state, agent, asker, None, place, kind, words).await;
 }
 
 /// `log`, for a notice following up `asker`'s request of the message `request`, if any.
 /// Answers whether it was kept (its row written).
-async fn log_for(state: &AppState, agent: Id, asker: Id, request: Option<Id>, place: Place, kind: &str, words: &str) -> bool {
+async fn log_for(state: &AppState, agent: OldId, asker: OldId, request: Option<OldId>, place: Place, kind: &str, words: &str) -> bool {
     let (channel_id, thread_root) = place;
     let words = if words.chars().count() > LONGEST {
         format!("{}… (cut here)", words.chars().take(LONGEST).collect::<String>())
@@ -205,19 +205,19 @@ const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
 const RETRY_FOR: i64 = 24 * 60 * 60 * 1000;
 
 /// The notices being given again, by workspace and number (one at a time each: a session that starts can take long).
-static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, Id)>>> =
+static RETRYING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(std::path::PathBuf, OldId)>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn retrying() -> std::sync::MutexGuard<'static, std::collections::HashSet<(std::path::PathBuf, Id)>> {
+fn retrying() -> std::sync::MutexGuard<'static, std::collections::HashSet<(std::path::PathBuf, OldId)>> {
     RETRYING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a notice no session could take was (see `keep_undelivered`): for whom (`asker`, and the request of theirs it
 /// follows up, if any), where in its channel, and of what kind.
 pub struct Undelivered<'a> {
-    pub asker: Id,
-    pub request: Option<Id>,
-    pub thread_root: Option<Id>,
+    pub asker: OldId,
+    pub request: Option<OldId>,
+    pub thread_root: Option<OldId>,
     pub kind: &'a str,
 }
 
@@ -258,10 +258,10 @@ pub async fn keep_undelivered(state: &AppState, agent: &User, channel: &Channel,
 pub async fn told_for(
     state: &AppState,
     agent: &User,
-    asker: Id,
-    request: Option<Id>,
-    channel_id: Id,
-) -> (User, Option<Id>, Option<String>) {
+    asker: OldId,
+    request: Option<OldId>,
+    channel_id: OldId,
+) -> (User, Option<OldId>, Option<String>) {
     let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten();
     let own = |why: String| (agent.clone(), None, Some(why));
     let on_its_own = "it follows no one's request up, and what you do of it is on your own account";
@@ -303,7 +303,7 @@ pub async fn told_for(
 
 /// Says how giving again the undelivered notice `id` went (`taken`: a session took it): taken, its undelivered entry
 /// goes (the session logged it anew as it took it); else it stays, to be given again.
-pub async fn retried(state: &AppState, id: Id, taken: bool) {
+pub async fn retried(state: &AppState, id: OldId, taken: bool) {
     if taken {
         let conn = state.db.conn().await;
         if let Err(e) = conn.execute("DELETE FROM agent_notices WHERE id = ?1", [id]).await {
@@ -337,7 +337,7 @@ pub fn retry_undelivered(state: &AppState) {
 }
 
 /// An undelivered notice as kept: its number, agent, asker, the request it follows up (if any), place, kind and words.
-type Kept = (Id, Id, Id, Option<Id>, Place, String, String);
+type Kept = (OldId, OldId, OldId, Option<OldId>, Place, String, String);
 
 /// The workspace's undelivered notices from the last day (see `Kept`).
 async fn undelivered(state: &AppState) -> Vec<Kept> {
@@ -399,7 +399,7 @@ async fn retry_once(state: &AppState) {
 
 /// The newest `limit` notices given to `agent` (after the notice `after`, and from the time `from`, when given),
 /// oldest first.
-pub async fn logged(state: &AppState, agent: Id, after: Option<Id>, from: Option<i64>, limit: i64) -> Vec<Logged> {
+pub async fn logged(state: &AppState, agent: OldId, after: Option<OldId>, from: Option<i64>, limit: i64) -> Vec<Logged> {
     let conn = state.db.conn().await;
     let rows = conn
         .query(
@@ -439,7 +439,7 @@ pub async fn tell_in<R>(
     agent: &User,
     person: &User,
     channel: &Channel,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     words: &str,
     run: R,
 ) -> Result<(), String>

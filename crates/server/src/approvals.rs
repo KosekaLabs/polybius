@@ -38,7 +38,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User,
+    Channel, ChannelKind, Decide, Event, OldId, Message, PermissionRequest, TerminalRead, User,
     access::{self, Act},
 };
 use serde_json::Value;
@@ -61,7 +61,7 @@ pub const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
 #[derive(Clone)]
 pub struct Place {
     pub channel: Channel,
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     pub asker: User,
     pub agent: User,
 }
@@ -208,7 +208,7 @@ pub async fn propose(
     diff: &crate::instructions::Diff,
     base: Option<&str>,
     content: &str,
-) -> ApiResult<Id> {
+) -> ApiResult<OldId> {
     let action = format!("Change the workspace's {}", crate::work::INSTRUCTIONS);
     let card = Card {
         kind: PROPOSAL,
@@ -258,7 +258,7 @@ pub async fn propose_for_channel(
     diff: &crate::instructions::Diff,
     base: Option<&str>,
     content: &str,
-) -> ApiResult<Id> {
+) -> ApiResult<OldId> {
     let action = format!("Change this channel's {}", crate::work::INSTRUCTIONS);
     let card = Card {
         kind: CHANNEL_PROPOSAL,
@@ -289,7 +289,7 @@ pub async fn propose_for_channel(
 /// is kept of them, `text`: what it says of them), as Polybius's, for a head to decide: where the work was asked
 /// (`place`), mentioning the heads in that conversation, and if none is, a copy in each head's own conversation with the
 /// agent too. It waits until a head decides. Answers its id.
-pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary: &str, text: &str) -> ApiResult<Id> {
+pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary: &str, text: &str) -> ApiResult<OldId> {
     let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
     let heads = crate::access::heads(&state.db).await?;
     let heads_here: Vec<&User> = heads.iter().filter(|a| channel.members.contains(&a.id)).collect();
@@ -341,7 +341,7 @@ pub async fn hold_instructions_commits(
     action: &str,
     summary: &str,
     text: &str,
-) -> ApiResult<Id> {
+) -> ApiResult<OldId> {
     let card = Card {
         kind: CHANNEL_COMMITS,
         tool: "git",
@@ -364,7 +364,7 @@ pub async fn hold_instructions_commits(
 }
 
 /// The cards of held commits (their first card each), with their state and what is kept of them, oldest first.
-pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, String)>> {
+pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(OldId, String, String)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -386,12 +386,12 @@ pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, St
 async fn record(
     state: &AppState,
     channel: &Channel,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     asked: &Place,
     body: &str,
-    of: Option<Id>,
+    of: Option<OldId>,
     card: &Card<'_>,
-) -> ApiResult<Id> {
+) -> ApiResult<OldId> {
     let agent = &asked.agent;
     let body: String = body.chars().take(crate::chat::MAX_BODY).collect();
     let (message_id, thread_root) = {
@@ -461,7 +461,7 @@ async fn record(
 /// Records a request's outcome (`allowed`, `denied`, or `outdated` for a proposal or held commits), by `by` if someone
 /// decided, unless it has one already, and says it at the end of each of its cards' texts (what transcripts and
 /// notifications read): `said`, else the usual words. Answers whether this was it: the first decision wins.
-async fn settle_saying(db: &Db, id: Id, outcome: &str, by: Option<&User>, said: Option<String>) -> ApiResult<bool> {
+async fn settle_saying(db: &Db, id: OldId, outcome: &str, by: Option<&User>, said: Option<String>) -> ApiResult<bool> {
     let conn = db.conn().await;
     let changed = conn
         .execute(
@@ -488,7 +488,7 @@ async fn settle_saying(db: &Db, id: Id, outcome: &str, by: Option<&User>, said: 
 }
 
 /// A request's state and who decided it, by name, if it exists.
-async fn recorded(db: &Db, id: Id) -> ApiResult<Option<(String, Option<String>)>> {
+async fn recorded(db: &Db, id: OldId) -> ApiResult<Option<(String, Option<String>)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -504,8 +504,8 @@ async fn recorded(db: &Db, id: Id) -> ApiResult<Option<(String, Option<String>)>
 }
 
 /// Tells everyone who sees one of a request's cards that it changed, and every person that the cards waiting changed.
-async fn retell(state: &AppState, id: Id) {
-    let cards: Vec<Id> = {
+async fn retell(state: &AppState, id: OldId) {
+    let cards: Vec<OldId> = {
         let conn = state.db.conn().await;
         let Ok(mut rows) = conn.query("SELECT message_id FROM agent_requests WHERE request_id = ?1", [id]).await else {
             return;
@@ -546,7 +546,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let message_id: Id = row.get(0)?;
+        let message_id: OldId = row.get(0)?;
         let summary: String = row.get(4)?;
         let kind: String = row.get(9)?;
         // (A terminal's read keeps which terminal, how much and why, together: the card shows each. Held commits keep
@@ -590,14 +590,14 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<Decide>,
 ) -> ApiResult<Json<PermissionRequest>> {
     to_completion(async move { decide_with(&state, &me, id, form.allow).await }).await
 }
 
 /// `decide`, by `me`.
-pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+pub(crate) async fn decide_with(state: &AppState, me: &User, id: OldId, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     let not_found = || ApiError::NotFound("This request does not exist.".into());
     let (channel_id, kind) = {
         let conn = state.db.conn().await;
@@ -609,7 +609,7 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
             )
             .await?;
         let Some(row) = rows.next().await? else { return Err(not_found()) };
-        (row.get::<Id>(0)?, row.get::<String>(1)?)
+        (row.get::<OldId>(0)?, row.get::<String>(1)?)
     };
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
     let member = channel.as_ref().is_some_and(|c| c.members.contains(&me.id));
@@ -666,7 +666,7 @@ pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Me
     }
     let standing = crate::access::standing(&state.db, me).await?;
     // Each open request's cards: (request, card, its conversation, kind), oldest request first.
-    let cards: Vec<(Id, Id, Id, String)> = {
+    let cards: Vec<(OldId, OldId, OldId, String)> = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
@@ -683,8 +683,8 @@ pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Me
         cards
     };
     // (request, card shown, whether they are in its conversation)
-    let mut chosen: Vec<(Id, Id, bool)> = Vec::new();
-    let mut channels: HashMap<Id, Option<Channel>> = HashMap::new();
+    let mut chosen: Vec<(OldId, OldId, bool)> = Vec::new();
+    let mut channels: HashMap<OldId, Option<Channel>> = HashMap::new();
     for (request, card, channel, kind) in cards {
         if retired(&kind) {
             continue;
@@ -720,7 +720,7 @@ pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Me
 
 /// Why a request cannot be decided any more: someone did, it no longer applies, or (a card from before requests
 /// waited) it expired.
-async fn decided_already(db: &Db, id: Id) -> ApiError {
+async fn decided_already(db: &Db, id: OldId) -> ApiError {
     let said = match recorded(db, id).await {
         Ok(Some((state, Some(by)))) if state == "allowed" => format!("{by} approved it already."),
         Ok(Some((state, Some(by)))) if state == "denied" => format!("{by} denied it already."),
@@ -738,7 +738,7 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
 /// kept with its card is written; if the file changed since it was proposed, the proposal is merged into the file as
 /// it is now (see `instructions::merge`), and if the two clash it no longer applies (outdated), and the agent is told.
 /// The conversation the work was asked in hears what was written. Denied, nothing changes.
-async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+async fn decide_proposal(state: &AppState, id: OldId, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     use crate::instructions::{Applied, Unwritten};
     let _one = PROPOSALS.lock().await;
     let (base, content, state_now, channel_id, thread_root, agent_id) = {
@@ -754,7 +754,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.get::<Id>(3)?, row.get::<Option<Id>>(4)?, row.get::<Id>(5)?)
+        (base, content, row.get::<String>(2)?, row.get::<OldId>(3)?, row.get::<Option<OldId>>(4)?, row.get::<OldId>(5)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -850,7 +850,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
 /// channel's main branch by `me`; if the file changed since it was proposed, the proposal is merged into it as it is
 /// now (see `instructions::resolve`), and if the two clash it no longer applies (outdated), and the agent is told. The
 /// channel hears what was written. Denied, nothing changes.
-async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+async fn decide_channel_proposal(state: &AppState, id: OldId, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     use crate::instructions::{Applied, Unwritten};
     let _one = PROPOSALS.lock().await;
     let (base, content, state_now, channel_id, agent_id) = {
@@ -866,7 +866,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.get::<Id>(3)?, row.get::<Id>(4)?)
+        (base, content, row.get::<String>(2)?, row.get::<OldId>(3)?, row.get::<OldId>(4)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -950,7 +950,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
 /// A head (`me`, checked already) decides a proposal for the agents' conduct, from before the conduct went into each
 /// workspace's `AGENTS.md` (see `conduct`): there is no conduct to change any more, so it no longer applies, whatever
 /// the decision, and the card says so.
-async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<PermissionRequest>> {
+async fn decide_conduct(state: &AppState, id: OldId, me: &User) -> ApiResult<Json<PermissionRequest>> {
     let _one = PROPOSALS.lock().await;
     let said = "Outdated: the agents' conduct is now part of the workspace's AGENTS.md, so nothing changed. Propose a new \
                 version of AGENTS.md instead."
@@ -968,7 +968,7 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<P
 /// they come in as they would have (onto the main branch, or a branch of their own if they clash), unless their branch
 /// changed since (then nothing comes in); denied, they stay on their branch, flagged. The card says which, and where
 /// they went.
-async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+async fn decide_held_commits(state: &AppState, id: OldId, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     use crate::work::authorship::{self, Approved};
     let _one = HELD_COMMITS.lock().await;
     let (summary, state_now) = {
@@ -1110,7 +1110,7 @@ mod tests {
         let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
         let waiting_ids = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
-            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<OldId>>() }
         };
         assert!(waiting_ids(&ada).await.is_empty());
 
@@ -1169,10 +1169,10 @@ mod tests {
                 propose(&state, &place, &diff, Some(base), content).await.unwrap()
             }
         };
-        let decide_as = |who: &User, id: Id, allow: bool| {
+        let decide_as = |who: &User, id: OldId, allow: bool| {
             decide(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(Decide { allow }))
         };
-        let state_of = |id: Id| {
+        let state_of = |id: OldId| {
             let db = state.db.clone();
             async move { recorded(&db, id).await.unwrap().unwrap().0 }
         };
@@ -1199,7 +1199,7 @@ mod tests {
         // The conversation heard the approval, and the agent is told where it proposed it, for whom it worked.
         let said = crate::chat::message_by_id(&state.db, id + 1).await.unwrap().unwrap();
         assert_eq!(said.body, "AGENTS.md updated, approved by Ada.");
-        let told_of = |id: Id| {
+        let told_of = |id: OldId| {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
@@ -1250,7 +1250,7 @@ mod tests {
 
 
     /// The cards of the request `id`: each card's id, its conversation and its text, in order.
-    async fn copies(state: &AppState, id: Id) -> Vec<(Id, Id, String)> {
+    async fn copies(state: &AppState, id: OldId) -> Vec<(OldId, OldId, String)> {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
@@ -1377,7 +1377,7 @@ mod tests {
         // Waiting for its lead and the head, not for a member of it, nor the agent.
         let waiting = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
-            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<OldId>>() }
         };
         assert_eq!(waiting(&bo).await, [id]);
         assert_eq!(waiting(&ada).await, [id]);

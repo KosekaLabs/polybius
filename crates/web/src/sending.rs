@@ -5,7 +5,7 @@
 //! server has one, this device keeps it (`keep.rs`), so a reload brings it back to its box rather than losing it.
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message};
+use polybius_protocol::{Attachment, AttachmentKind, OldId, Message};
 use sycamore::prelude::*;
 
 use crate::{
@@ -33,8 +33,8 @@ pub struct Leaving {
     pub voice_ms: Option<i64>,
     /// Whether one of its files could not be uploaded.
     pub lost: bool,
-    /// The newest message shown in its place when it was sent (`Id::MAX`, its place not being shown).
-    pub after: Id,
+    /// The newest message shown in its place when it was sent (`OldId::MAX`, its place not being shown).
+    pub after: OldId,
     /// Its text as the server is being sent it, once it is.
     pub body: Option<String>,
     /// Whose it is: the person, in the workspace, who sent it (`keep::owner`). It shows only to them.
@@ -69,7 +69,7 @@ fn may_go(all: &[Leaving], id: &str, waited_enough: bool) -> bool {
 
 /// Whether the message has come into its place's list though its answer never came (the connection lost after the
 /// server took it): a message of the person's with its text, newer than those there when it was sent.
-fn came_through(messages: &[Message], me: Id, leaving: &Leaving) -> bool {
+fn came_through(messages: &[Message], me: OldId, leaving: &Leaving) -> bool {
     let Some(body) = &leaving.body else { return false };
     messages.iter().any(|m| {
         m.id > leaving.after
@@ -95,7 +95,7 @@ fn pane_of(store: Store, place: DraftKey) -> Option<Signal<Vec<Message>>> {
 /// A message leaves its box: it shows at once, on its way. Answers what names it.
 pub fn begin(store: Store, place: DraftKey, draft: Draft, voice_ms: Option<i64>) -> String {
     let id = crate::composer::new_key();
-    let after = pane_of(store, place).map_or(Id::MAX, |pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
+    let after = pane_of(store, place).map_or(OldId::MAX, |pane| pane.with_untracked(|m| m.last().map_or(0, |m| m.id)));
     if voice_ms.is_none() {
         keep::keep_sending(&id, place, &draft);
     }
@@ -141,7 +141,7 @@ pub fn posting(store: Store, id: &str, body: &str) {
     store.sending.update(|all| {
         if let Some(leaving) = all.iter_mut().find(|l| l.id == id) {
             leaving.body = Some(body.to_owned());
-            leaving.after = newest.unwrap_or(Id::MAX);
+            leaving.after = newest.unwrap_or(OldId::MAX);
         }
     });
 }
@@ -317,7 +317,7 @@ mod tests {
         })
     }
 
-    fn attachment(id: Id) -> Attachment {
+    fn attachment(id: OldId) -> Attachment {
         Attachment {
             id,
             name: "big.pdf".into(),
@@ -389,7 +389,7 @@ mod tests {
         assert!(may_go(&all, "b", false));
     }
 
-    fn message(id: Id, author: Id, body: &str) -> Message {
+    fn message(id: OldId, author: OldId, body: &str) -> Message {
         serde_json::from_value(serde_json::json!({
             "id": id, "channel_id": 1, "author_id": author, "thread_root": null, "body": body,
             "created_at": 0, "edited_at": null, "reply_count": 0,
@@ -397,7 +397,7 @@ mod tests {
         .unwrap()
     }
 
-    fn voice(id: Id) -> Attachment {
+    fn voice(id: OldId) -> Attachment {
         Attachment { kind: AttachmentKind::Voice, duration_ms: Some(4_000), name: "voice.webm".into(), ..attachment(id) }
     }
 

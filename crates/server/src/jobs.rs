@@ -19,7 +19,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentJob, AgentWork, Channel, Event, Id, StopAgent, StoppedWork, ToolUse};
+use polybius_protocol::{AgentJob, AgentWork, Channel, Event, OldId, StopAgent, StoppedWork, ToolUse};
 use tokio::sync::watch;
 
 use crate::{
@@ -37,11 +37,11 @@ pub use polybius_protocol::Place;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Seat {
     pub place: Place,
-    pub agent: Id,
+    pub agent: OldId,
 }
 
 impl Seat {
-    pub fn new(place: Place, agent: Id) -> Self {
+    pub fn new(place: Place, agent: OldId) -> Self {
         Self { place, agent }
     }
 }
@@ -52,12 +52,12 @@ impl Seat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Context {
     pub place: Place,
-    pub asker: Id,
-    pub request: Option<Id>,
+    pub asker: OldId,
+    pub request: Option<OldId>,
 }
 
 impl Context {
-    pub fn new(place: Place, asker: Id, request: Option<Id>) -> Self {
+    pub fn new(place: Place, asker: OldId, request: Option<OldId>) -> Self {
         Self { place, asker, request }
     }
 }
@@ -77,12 +77,12 @@ const STEP_LENGTH: usize = 120;
 /// A place's session, as kept: its harness's id for it, the newest message it has read, and when it read them.
 pub struct Session {
     pub id: String,
-    pub seen: Id,
+    pub seen: OldId,
     pub seen_at: i64,
 }
 
 /// The session the agent `agent` keeps for a place, if any (each agent has its own there).
-pub async fn session(db: &crate::db::Db, place: Place, agent: Id) -> Option<Session> {
+pub async fn session(db: &crate::db::Db, place: Place, agent: OldId) -> Option<Session> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -97,7 +97,7 @@ pub async fn session(db: &crate::db::Db, place: Place, agent: Id) -> Option<Sess
 
 /// Keeps the agent `agent`'s session in a place, read up to the message `seen` at the time `seen_at`. What the same
 /// session has read never goes back: a message sent in earlier may be kept after a later one.
-pub async fn keep(db: &crate::db::Db, place: Place, agent: Id, id: &str, seen: Id, seen_at: i64) {
+pub async fn keep(db: &crate::db::Db, place: Place, agent: OldId, id: &str, seen: OldId, seen_at: i64) {
     let (seen, seen_at) = match session(db, place, agent).await {
         Some(kept) if kept.id == id && kept.seen > seen => (kept.seen, kept.seen_at),
         _ => (seen, seen_at),
@@ -117,7 +117,7 @@ pub async fn keep(db: &crate::db::Db, place: Place, agent: Id, id: &str, seen: I
 
 /// The agent `agent`'s one session, as its harness knows it (its id): the same whichever place it is asked in, until
 /// a head starts it anew (see `forget_agent_session`).
-pub async fn agent_session(db: &crate::db::Db, agent: Id) -> Option<String> {
+pub async fn agent_session(db: &crate::db::Db, agent: OldId) -> Option<String> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT session_id FROM agent_session WHERE agent_id = ?1", [agent]).await.ok()?;
     let row = rows.next().await.ok()??;
@@ -125,7 +125,7 @@ pub async fn agent_session(db: &crate::db::Db, agent: Id) -> Option<String> {
 }
 
 /// Keeps `id` as the agent `agent`'s one session.
-pub async fn keep_agent_session(db: &crate::db::Db, agent: Id, id: &str) {
+pub async fn keep_agent_session(db: &crate::db::Db, agent: OldId, id: &str) {
     let now = crate::db::now();
     let conn = db.conn().await;
     let kept = conn
@@ -144,7 +144,7 @@ pub async fn keep_agent_session(db: &crate::db::Db, agent: Id, id: &str) {
 
 /// Forgets the agent `agent`'s session: its next input starts a new one (a head asked for it, see
 /// `context::new_session`).
-pub async fn forget_agent_session(db: &crate::db::Db, agent: Id) {
+pub async fn forget_agent_session(db: &crate::db::Db, agent: OldId) {
     let conn = db.conn().await;
     if let Err(e) = conn.execute("DELETE FROM agent_session WHERE agent_id = ?1", [agent]).await {
         tracing::error!("Could not forget agent {agent}'s session: {e}");
@@ -152,12 +152,12 @@ pub async fn forget_agent_session(db: &crate::db::Db, agent: Id) {
 }
 
 /// How many pieces of work in a row failed for each agent (begun, then failed on their own: not stopped).
-static FAILED: LazyLock<Mutex<std::collections::HashMap<Id, u32>>> = LazyLock::new(Default::default);
+static FAILED: LazyLock<Mutex<std::collections::HashMap<OldId, u32>>> = LazyLock::new(Default::default);
 
 /// Notes how a piece of work of the agent `agent` (in `place`) ended. Three failures in a row (a session a broken run
 /// left unusable, say) and the heads are told, in the error log: the session is kept, for only a head starts it anew
 /// (Settings → Agents), never Polybius by itself.
-pub fn ended(place: Place, agent: Id, failed: bool) {
+pub fn ended(place: Place, agent: OldId, failed: bool) {
     let again = {
         let mut counts = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !failed {
@@ -198,8 +198,10 @@ pub fn new_session_id() -> String {
 /// under way in it, and how to stop it (the name of who stopped it, once someone has).
 struct Running {
     id: u64,
+    /// The workspace it is in (as `Here::id` names it).
+    workspace: OldId,
     job: AgentJob,
-    audience: Vec<Id>,
+    audience: Vec<OldId>,
     tools: OwnTools,
     stop: watch::Sender<Option<String>>,
     /// It was stopped as its agent was taken out of its channel (see `stop_agent_in`): it ends quietly.
@@ -219,25 +221,25 @@ pub struct Job {
     id: u64,
     place: Place,
     /// The agent at work.
-    agent: Id,
+    agent: OldId,
     state: AppState,
     stop: watch::Receiver<Option<String>>,
 }
 
 impl Job {
     /// Says that the agent `agent` begins working in `place` of `channel`, for `asker`.
-    pub fn begin(state: &AppState, channel: &Channel, place: Place, agent: Id, asker: Id) -> Self {
+    pub fn begin(state: &AppState, channel: &Channel, place: Place, agent: OldId, asker: OldId) -> Self {
         Self::begin_for(state, channel.members.clone(), place, agent, asker)
     }
 
     /// The same, for something Polybius tells the agent alone (someone came back online, see `wake`): the place's members
     /// are not shown it. It is under way all the same: its agent's status says it is at work (never where), and it is
     /// stopped as any other, from the settings.
-    pub fn unseen(state: &AppState, place: Place, agent: Id, asker: Id) -> Self {
+    pub fn unseen(state: &AppState, place: Place, agent: OldId, asker: OldId) -> Self {
         Self::begin_for(state, Vec::new(), place, agent, asker)
     }
 
-    fn begin_for(state: &AppState, audience: Vec<Id>, place: Place, agent: Id, asker: Id) -> Self {
+    fn begin_for(state: &AppState, audience: Vec<OldId>, place: Place, agent: OldId, asker: OldId) -> Self {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (stop, stopped) = watch::channel(None);
         let job = AgentJob {
@@ -251,7 +253,7 @@ impl Job {
             waiting: false,
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
-        running().push(Running { id, job, audience, tools: OwnTools::default(), stop, left: false });
+        running().push(Running { id, workspace: state.workspace.id, job, audience, tools: OwnTools::default(), stop, left: false });
         Self { id, place, agent, state: state.clone(), stop: stopped }
     }
 
@@ -342,22 +344,27 @@ pub fn snapshot() -> Vec<AgentJob> {
     running().iter().map(|r| r.job.clone()).collect()
 }
 
+/// Every piece of work under way in the workspace `workspace` (as `Here::id` names it), waiting ones included.
+pub fn snapshot_in(workspace: OldId) -> Vec<AgentJob> {
+    running().iter().filter(|r| r.workspace == workspace).map(|r| r.job.clone()).collect()
+}
+
 /// Whether a piece of work is under way at `seat` (waiting its turn or not).
 pub fn at_work_at(seat: Seat) -> bool {
     running().iter().any(|r| Seat::new((r.job.channel_id, r.job.thread_root), r.job.user_id) == seat)
 }
 
-/// The seats where a piece of work under way, not waiting its turn, has a tool use of the agent's own under way, each
-/// with the kind of the latest begun.
-pub fn using_tools() -> Vec<(Seat, ToolUse)> {
+/// The seats where a piece of work under way in the workspace `workspace`, not waiting its turn, has a tool use of the
+/// agent's own under way, each with the kind of the latest begun.
+pub fn using_tools_in(workspace: OldId) -> Vec<(Seat, ToolUse)> {
     let list = running();
-    let using = list.iter().filter(|r| !r.job.waiting);
+    let using = list.iter().filter(|r| r.workspace == workspace && !r.job.waiting);
     using.filter_map(|r| Some((Seat::new((r.job.channel_id, r.job.thread_root), r.job.user_id), r.tools.latest()?))).collect()
 }
 
-/// Whether a piece of work is in the workspace `state` (by its conversation's number: see `accounts::ID_SPAN`).
+/// Whether a piece of work is in the workspace `state`.
 fn in_workspace(state: &AppState, entry: &Running) -> bool {
-    crate::accounts::workspace_of_id(entry.job.channel_id) == state.workspace.id
+    entry.workspace == state.workspace.id
 }
 
 /// `GET /api/agent/jobs`: the pieces of work under way in the conversations one is in, in this workspace.
@@ -400,7 +407,7 @@ fn stop_as(entry: &Running, who: &str) -> bool {
 /// In how many places each agent has work under way, by its id: work nobody has stopped yet (waiting ones included),
 /// and where all its work is being stopped. The agents with none are left out.
 fn work_of_agents(list: &[Running]) -> Vec<AgentWork> {
-    let mut agents: std::collections::BTreeMap<Id, (HashSet<Place>, HashSet<Place>)> = Default::default();
+    let mut agents: std::collections::BTreeMap<OldId, (HashSet<Place>, HashSet<Place>)> = Default::default();
     for entry in list {
         let place = (entry.job.channel_id, entry.job.thread_root);
         let (under_way, stopping) = agents.entry(entry.job.user_id).or_default();
@@ -424,7 +431,7 @@ fn work_of_agents(list: &[Running]) -> Vec<AgentWork> {
 /// Stops all of `agent`'s work under way, in every place, as `who`: its turns, waiting ones included, and the subagents
 /// and background tasks they run with them. Answers in how many places it stopped something (work already being
 /// stopped is left to end).
-fn stop_agent_work(list: &[Running], agent: Id, who: &str) -> u32 {
+fn stop_agent_work(list: &[Running], agent: OldId, who: &str) -> u32 {
     let mut places = HashSet::new();
     for entry in list.iter().filter(|r| r.job.user_id == agent) {
         if stop_as(entry, who) {
@@ -438,7 +445,7 @@ fn stop_agent_work(list: &[Running], agent: Id, who: &str) -> u32 {
 /// it from the settings).
 pub async fn work(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<AgentWork>>> {
     crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
-    let agents: HashSet<Id> = crate::auth::all_users(&state.db).await?.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
+    let agents: HashSet<OldId> = crate::auth::all_users(&state.db).await?.iter().filter(|u| u.is_agent).map(|u| u.id).collect();
     Ok(Json(work_of_agents(&running()).into_iter().filter(|w| agents.contains(&w.user_id)).collect()))
 }
 
@@ -448,7 +455,7 @@ pub async fn work(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
 pub async fn stop_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<StoppedWork>> {
     crate::access::require_role(&me, polybius_protocol::access::Act::StopAgentWork)?;
     let agent = crate::auth::user_by_id(&state.db, id)
@@ -463,33 +470,33 @@ pub async fn stop_agent(
 
 /// Stops all of `agent`'s work under way, in every place, as `who` (it is being removed). Answers in how many places it
 /// stopped something.
-pub fn stop_all_of(agent: Id, who: &str) -> u32 {
+pub fn stop_all_of(agent: OldId, who: &str) -> u32 {
     crate::agent_jobs::stop_all(agent, who);
     stop_agent_work(&running(), agent, who)
 }
 
 /// Whether `agent` has work under way anywhere.
-pub fn agent_at_work(agent: Id) -> bool {
+pub fn agent_at_work(agent: OldId) -> bool {
     running().iter().any(|r| r.job.user_id == agent)
 }
 
 /// Stops every piece of work under way in a channel's places, as `who` (the channel is being archived or deleted).
 /// What each did so far comes in onto a branch of its own, as with any stop.
-pub fn stop_in(channel_id: Id, who: &str) {
+pub fn stop_in(channel_id: OldId, who: &str) {
     for entry in running().iter().filter(|r| r.job.channel_id == channel_id) {
         stop_as(entry, who);
     }
 }
 
 /// Whether a piece of work is under way in one of a channel's places.
-pub fn under_way_in(channel_id: Id) -> bool {
+pub fn under_way_in(channel_id: OldId) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
 /// Stops the agent `agent`'s pieces of work under way in a channel's places, as `who` took it out of the channel: each
 /// ends quietly (see `Job::left`), and its session and its work elsewhere go on. What it did there comes in as its
 /// session lets go of its copy (see `work::agent_left_channel`).
-pub fn stop_agent_in(agent: Id, channel_id: Id, who: &str) {
+pub fn stop_agent_in(agent: OldId, channel_id: OldId, who: &str) {
     for entry in running().iter_mut().filter(|r| r.job.channel_id == channel_id && r.job.user_id == agent) {
         entry.left = true;
         stop_as(entry, who);
@@ -497,7 +504,7 @@ pub fn stop_agent_in(agent: Id, channel_id: Id, who: &str) {
 }
 
 /// Whether the agent `agent` has a piece of work under way in one of a channel's places.
-pub fn agent_under_way_in(agent: Id, channel_id: Id) -> bool {
+pub fn agent_under_way_in(agent: OldId, channel_id: OldId) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id && r.job.user_id == agent)
 }
 
@@ -645,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_head_stops_the_work() {
-        let user = |id: Id, head: bool| -> polybius_protocol::User {
+        let user = |id: OldId, head: bool| -> polybius_protocol::User {
             let role = if head { "head" } else { "member" };
             serde_json::from_value(
                 json!({ "id": id, "username": format!("u{id}"), "display_name": format!("U{id}"), "role": role }),
@@ -666,22 +673,31 @@ mod tests {
             waiting: false,
         };
         let id = job.id;
-        // (Another workspace's work, in a place numbered in its own range.)
+        let (state, data, _) = crate::deploy::tests::people("jobs-stop").await;
+        // (Another workspace's work.)
         let (elsewhere, _) = watch::channel(None);
         let mut other = job.clone();
         other.id = NEXT.fetch_add(1, Ordering::Relaxed);
-        other.channel_id = crate::accounts::ID_SPAN + 5;
+        other.channel_id = 9005;
         let other_id = other.id;
-        running().push(Running { id, job, audience: vec![asker, admin], tools: OwnTools::default(), stop: sender, left: false });
+        running().push(Running {
+            id,
+            workspace: state.workspace.id,
+            job,
+            audience: vec![asker, admin],
+            tools: OwnTools::default(),
+            stop: sender,
+            left: false,
+        });
         running().push(Running {
             id: other_id,
+            workspace: state.workspace.id + 1,
             job: other,
             audience: vec![asker, admin],
             tools: OwnTools::default(),
             stop: elsewhere,
             left: false,
         });
-        let (state, data, _) = crate::deploy::tests::people("jobs-stop").await;
         let form = || Json(StopAgent { channel_id, thread_root: None, id: None });
         // Not even the one who asked for it.
         let denied = stop(State(state.clone()), CurrentUser(user(asker, false)), form()).await;
@@ -690,7 +706,7 @@ mod tests {
         // Only the workspace's own work is listed, and stopped, there.
         let listed = list(State(state.clone()), CurrentUser(user(asker, false))).await.0;
         assert!(listed.iter().any(|j| j.id == id) && listed.iter().all(|j| j.id != other_id));
-        let there = Json(StopAgent { channel_id: crate::accounts::ID_SPAN + 5, thread_root: None, id: None });
+        let there = Json(StopAgent { channel_id: 9005, thread_root: None, id: None });
         let refused = stop(State(state.clone()), CurrentUser(user(admin, true)), there).await;
         assert!(matches!(refused, Err(ApiError::NotFound(_))));
         stop(State(state.clone()), CurrentUser(user(admin, true)), form()).await.unwrap();
@@ -703,7 +719,7 @@ mod tests {
     #[tokio::test]
     async fn a_head_stops_all_of_an_agents_work() {
         // (A list of its own: other tests use the server's.)
-        let piece = |agent: Id, channel_id: Id, thread_root: Option<Id>, waiting: bool| {
+        let piece = |agent: OldId, channel_id: OldId, thread_root: Option<OldId>, waiting: bool| {
             let (stop, stopped) = watch::channel(None);
             let job = AgentJob {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -715,7 +731,7 @@ mod tests {
                 step: String::new(),
                 waiting,
             };
-            (Running { id: job.id, job, audience: vec![41], tools: OwnTools::default(), stop, left: false }, stopped)
+            (Running { id: job.id, workspace: 1, job, audience: vec![41], tools: OwnTools::default(), stop, left: false }, stopped)
         };
         // Agent 40 at work in two places (one with a second piece waiting its turn there), agent 50 in one.
         let (a, a_stopped) = piece(40, 7, None, false);
@@ -723,7 +739,7 @@ mod tests {
         let (c, c_stopped) = piece(40, 8, Some(80), true);
         let (d, d_stopped) = piece(50, 7, Some(70), false);
         let list = vec![a, b, c, d];
-        let shown = |agent: Id| work_of_agents(&list).into_iter().find(|w| w.user_id == agent);
+        let shown = |agent: OldId| work_of_agents(&list).into_iter().find(|w| w.user_id == agent);
         assert_eq!(shown(40), Some(AgentWork { user_id: 40, places: 2, stopping: 0 }));
         assert_eq!(stop_agent_work(&list, 40, "Ada"), 2);
         for stopped in [&a_stopped, &b_stopped, &c_stopped] {

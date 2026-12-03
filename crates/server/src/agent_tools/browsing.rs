@@ -3,7 +3,7 @@
 //! image, and keeps its tabs as people keep terminals: it lists them (its own, and those other agents shared with it,
 //! never anyone else's), names them, closes them, and shares one with another agent (the very tab, as it is).
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 use serde_json::{Value, json};
 
 use super::{Caller, failed};
@@ -134,7 +134,7 @@ fn picture_of(tab: u32, picture: browser::Picture) -> Value {
 async fn tabs(state: &AppState, caller: &Caller) -> Result<Value, String> {
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let handle =
-        |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("party {id}"), |u| format!("@{}", u.username));
+        |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("party {id}"), |u| format!("@{}", u.username));
     let listed: Vec<Value> = browser::tabs(&state.layout, caller.agent.id)
         .await
         .iter()

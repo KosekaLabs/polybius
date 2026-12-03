@@ -257,7 +257,7 @@ impl Conn for GuardedConn {
 }
 
 /// The relay as a page's `RTCPeerConnection` takes it, with credentials for `who` (none when it does not run).
-pub fn ice_servers(who: polybius_protocol::Id) -> Vec<serde_json::Value> {
+pub fn ice_servers(who: polybius_protocol::OldId) -> Vec<serde_json::Value> {
     let Some(running) = RUNNING.get() else { return Vec::new() };
     let host = if running.host.contains(':') { format!("[{}]", running.host) } else { running.host.clone() };
     let username = format!("{}:{who}", seconds_now() + LASTS.as_secs());

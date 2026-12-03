@@ -1,7 +1,7 @@
 //! An agent's scheduled wake-ups, in its row of the Agents card (the heads only): whether it wakes up on its own, and
 //! how often. Each change is saved at once, and the server applies it at once.
 
-use polybius_protocol::{AgentWakeUps, Id, MAX_WAKE_MINUTES, MIN_WAKE_MINUTES};
+use polybius_protocol::{AgentWakeUps, OldId, MAX_WAKE_MINUTES, MIN_WAKE_MINUTES};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -47,7 +47,7 @@ fn when_words(plan: &AgentWakeUps) -> String {
 }
 
 /// The agent `agent`'s wake-ups: its switch, then while they are on how often, and when.
-pub fn section(store: Store, agent: Id) -> View {
+pub fn section(store: Store, agent: OldId) -> View {
     let plan = create_signal(None::<AgentWakeUps>);
     let path = move || format!("/api/agents/{agent}/wake-ups");
     spawn_local(async move {

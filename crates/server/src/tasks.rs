@@ -40,7 +40,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Event, Id, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
+    Channel, ChannelKind, Event, OldId, NewTask, Task, TaskChange, TaskOrder, TaskOutcome, TaskPatch, TaskState, User,
     access::{self, Act, Standing},
     words::words,
 };
@@ -66,7 +66,7 @@ pub const CLOSED_SHOWN: usize = 50;
 /// Each list's lock, by its workspace and its key (see `changing`).
 static CHANGING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
 
-type Locks = std::collections::HashMap<(Id, Id), std::sync::Arc<tokio::sync::Mutex<()>>>;
+type Locks = std::collections::HashMap<(OldId, OldId), std::sync::Arc<tokio::sync::Mutex<()>>>;
 
 /// Holds `list` while its ranks change, so two changes of it at once never leave a gap or a rank twice; other lists,
 /// those of other workspaces too, change meanwhile.
@@ -116,7 +116,7 @@ pub enum List {
 
 impl List {
     /// The list's key in the table: the channel's id, 0 for the workspace's.
-    pub fn key(&self) -> Id {
+    pub fn key(&self) -> OldId {
         match self {
             List::Workspace => 0,
             List::Channel(channel) => channel.id,
@@ -130,7 +130,7 @@ impl List {
         }
     }
 
-    pub fn channel_id(&self) -> Option<Id> {
+    pub fn channel_id(&self) -> Option<OldId> {
         self.channel().map(|c| c.id)
     }
 
@@ -152,7 +152,7 @@ impl List {
 
 /// The list kept under `key` (0: the workspace's), as it is now; a channel that is gone, or no channel's (a direct
 /// conversation has none), is not found.
-pub async fn list_of(db: &Db, key: Id) -> ApiResult<List> {
+pub async fn list_of(db: &Db, key: OldId) -> ApiResult<List> {
     if key == 0 {
         return Ok(List::Workspace);
     }
@@ -222,7 +222,7 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
     let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM tasks WHERE {condition}"), params).await?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
-        let channel: Id = row.get(1)?;
+        let channel: OldId = row.get(1)?;
         let rank: i64 = row.get(2)?;
         let state: String = row.get(9)?;
         let outcome: Option<String> = row.get(13)?;
@@ -230,7 +230,7 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
         let patch = match patched_at {
             Some(at) => Some(TaskPatch {
                 at,
-                by: row.get::<Option<Id>>(19)?.unwrap_or_default(),
+                by: row.get::<Option<OldId>>(19)?.unwrap_or_default(),
                 landed: row.get(20)?,
                 final_solution: row.get(21)?,
                 agreed_in: row.get(22)?,
@@ -351,7 +351,7 @@ enum Citing {
 /// Each list's old numbers not written yet in its log, by the list's key, each with the identifier of the task that
 /// had it, and what a start does with them.
 async fn uncited(db: &Db) -> ApiResult<Vec<(Citing, Vec<(i64, String)>)>> {
-    let mut by_list: std::collections::BTreeMap<Id, Vec<(i64, String)>> = std::collections::BTreeMap::new();
+    let mut by_list: std::collections::BTreeMap<OldId, Vec<(i64, String)>> = std::collections::BTreeMap::new();
     {
         let conn = db.conn().await;
         let mut rows = conn
@@ -559,7 +559,7 @@ pub struct Adding<'a> {
     /// Where it goes (1: first); last if none.
     pub rank: Option<u32>,
     /// The message it was asked in.
-    pub message: Option<Id>,
+    pub message: Option<OldId>,
 }
 
 /// Adds a task to its list for the person `person` (who asks for it), by `agent` if an agent puts it there for them.
@@ -844,7 +844,7 @@ pub async fn set_state(
 /// for it, a head, or the channel's lead: those who may drop it), themselves (never an agent writing in their name, a
 /// notification or Polybius's own words), after the task was asked and not as its request, in a conversation `person`
 /// sees.
-async fn agreed(state: &AppState, person: &User, list: &List, task: &Task, id: Id) -> ApiResult<bool> {
+async fn agreed(state: &AppState, person: &User, list: &List, task: &Task, id: OldId) -> ApiResult<bool> {
     let Some(message) = crate::chat::message_by_id(&state.db, id).await? else { return Ok(false) };
     if message.via.is_some() || message.push.is_some() || message.by_polybius {
         return Ok(false);
@@ -861,7 +861,7 @@ async fn agreed(state: &AppState, person: &User, list: &List, task: &Task, id: I
 
 /// Whether `person` sees the conversation `channel` (a channel or a direct conversation they are in, or any channel
 /// for a head).
-async fn sees_conversation(state: &AppState, person: &User, channel: Id) -> ApiResult<bool> {
+async fn sees_conversation(state: &AppState, person: &User, channel: OldId) -> ApiResult<bool> {
     let Some(found) = crate::chat::channel_by_id(&state.db, channel).await? else { return Ok(false) };
     Ok(found.members.contains(&person.id)
         || (found.kind == ChannelKind::Channel && crate::access::reaches_every_channel(person)))
@@ -874,7 +874,7 @@ pub struct Patching<'a> {
     /// The final, clean solution still to come.
     pub final_solution: &'a str,
     /// The message in which whoever asked for the task agreed to a temporary solution (needed of an agent).
-    pub agreed_in: Option<Id>,
+    pub agreed_in: Option<OldId>,
 }
 
 /// Records on `task` (open) a temporary solution that landed, for `person`, who may add to its list: the task stays in
@@ -1093,7 +1093,7 @@ async fn take_out(
 pub struct Listing {
     /// The list: a channel's id, 0 for the workspace's; none for every list one sees.
     #[serde(default)]
-    pub channel: Option<Id>,
+    pub channel: Option<OldId>,
     /// true: the latest closed ones, rather than the open.
     #[serde(default)]
     pub closed: bool,
@@ -1107,7 +1107,7 @@ fn person(me: &User) -> ApiResult<()> {
 }
 
 /// A list `me` sees, by its key, or not found.
-async fn seen_list(db: &Db, me: &User, key: Id) -> ApiResult<List> {
+async fn seen_list(db: &Db, me: &User, key: OldId) -> ApiResult<List> {
     let list = list_of(db, key).await?;
     if !may_see(me, &list) {
         return Err(ApiError::NotFound("This channel does not exist.".into()));

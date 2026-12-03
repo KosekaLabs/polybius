@@ -25,7 +25,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{Correction, Id};
+use polybius_protocol::{Correction, OldId};
 
 use super::{Heard, worker::Ask};
 use crate::{
@@ -56,7 +56,7 @@ const WAIT_FOR_PART: Duration = Duration::from_secs(5 * 60);
 
 /// A recording under way.
 struct Live {
-    owner: Id,
+    owner: OldId,
     file: PathBuf,
     size: u64,
     /// The piece expected next, and those come before it.
@@ -83,7 +83,7 @@ fn valid(key: &str) -> bool {
     !key.is_empty() && key.len() <= 40 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn slot(owner: Id, key: &str) -> String {
+fn slot(owner: OldId, key: &str) -> String {
     format!("{owner}-{key}")
 }
 
@@ -192,7 +192,7 @@ pub async fn piece(
 
 /// A copy at `to` of the recording `key` of `owner` as it came live, second by second, if anything came: for a voice
 /// message whose own file reached the server empty or unreadable. Answers its size.
-pub async fn copy_of(owner: Id, key: &str, to: &std::path::Path) -> Option<u64> {
+pub async fn copy_of(owner: OldId, key: &str, to: &std::path::Path) -> Option<u64> {
     if !valid(key) {
         return None;
     }
@@ -306,7 +306,7 @@ fn cut_after(samples: &[f32], rate: u32, done: f64) -> Option<f64> {
 /// or it went amiss (it is transcribed whole then).
 pub async fn finish(
     state: &AppState,
-    owner: Id,
+    owner: OldId,
     key: &str,
     path: &std::path::Path,
     until: tokio::time::Instant,

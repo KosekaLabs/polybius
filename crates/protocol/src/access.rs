@@ -68,7 +68,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Channel, ChannelKind, Id, User,
+    Channel, ChannelKind, OldId, User,
     words::{Words, words},
 };
 
@@ -125,7 +125,7 @@ pub struct Powers {
 /// Where a party stands: who they are, their role in the workspace and their powers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Standing {
-    pub id: Id,
+    pub id: OldId,
     pub role: Role,
     pub powers: Powers,
 }
@@ -323,7 +323,7 @@ pub fn refusal(act: Act) -> Words {
 }
 
 /// Whether `user` leads `channel`: one of its leads, and in it.
-pub fn leads(channel: &Channel, user: Id) -> bool {
+pub fn leads(channel: &Channel, user: OldId) -> bool {
     channel.archived_at.is_none() && channel.leads.contains(&user) && channel.members.contains(&user)
 }
 
@@ -352,7 +352,7 @@ pub fn role_in(user: &User, channel: Option<&Channel>) -> Role {
 mod tests {
     use super::*;
 
-    fn party(id: Id, role: Role) -> User {
+    fn party(id: OldId, role: Role) -> User {
         User {
             id,
             username: format!("u{id}"),
@@ -368,7 +368,7 @@ mod tests {
         }
     }
 
-    fn channel(members: &[Id], leads: &[Id]) -> Channel {
+    fn channel(members: &[OldId], leads: &[OldId]) -> Channel {
         Channel {
             id: 9,
             kind: ChannelKind::Channel,

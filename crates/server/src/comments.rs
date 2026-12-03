@@ -13,7 +13,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{Id, LineAnchor, LineComment, LineKind, Message, NewAnchor, PatchLine, PullState, Side, User};
+use polybius_protocol::{OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, PatchLine, PullState, Side, User};
 use serde::Deserialize;
 
 use crate::{
@@ -180,9 +180,9 @@ async fn hunks_between(state: &AppState, repo: &std::path::Path, from: &str, to:
 /// as they stood, once merged or closed), and the line one of theirs.
 pub async fn resolve(
     state: &AppState,
-    channel_id: Id,
+    channel_id: OldId,
     me: &User,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     new: &NewAnchor,
 ) -> ApiResult<LineAnchor> {
     // Only a member learns anything of the conversation's messages.
@@ -230,7 +230,7 @@ pub async fn resolve(
 }
 
 /// Records the anchor of the message `message_id`, just written.
-pub async fn record(db: &Db, message_id: Id, anchor: &LineAnchor) -> ApiResult<()> {
+pub async fn record(db: &Db, message_id: OldId, anchor: &LineAnchor) -> ApiResult<()> {
     let excerpt = serde_json::to_string(&anchor.excerpt).map_err(|_| ApiError::Internal)?;
     db.conn()
         .await
@@ -269,7 +269,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let id: Id = row.get(0)?;
+        let id: OldId = row.get(0)?;
         let anchor = LineAnchor {
             pull_id: row.get(1)?,
             path: row.get(2)?,
@@ -286,7 +286,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// Forgets the anchors of messages being deleted.
-pub async fn forget(db: &Db, message_ids: &[Id]) -> ApiResult<()> {
+pub async fn forget(db: &Db, message_ids: &[OldId]) -> ApiResult<()> {
     if message_ids.is_empty() {
         return Ok(());
     }
@@ -313,11 +313,11 @@ pub struct Changes {
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(changes): Query<Changes>,
 ) -> ApiResult<Json<Vec<LineComment>>> {
     let (pull, _) = crate::pulls::accessible_pull(&state, id, &me).await?;
-    let ids: Vec<Id> = {
+    let ids: Vec<OldId> = {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT message_id FROM line_comments WHERE pull_id = ?1", [pull.id]).await?;
         let mut ids = Vec::new();

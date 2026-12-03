@@ -5,21 +5,21 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const ADA: Id = 1;
-const BO: Id = 2;
-const CY: Id = 3;
-const AGENT: Id = 4;
-const TEAM: Id = 10;
-const DESIGN: Id = 11;
-const ELSEWHERE: Id = 12;
+const ADA: OldId = 1;
+const BO: OldId = 2;
+const CY: OldId = 3;
+const AGENT: OldId = 4;
+const TEAM: OldId = 10;
+const DESIGN: OldId = 11;
+const ELSEWHERE: OldId = 12;
 
 /// A message of `author`'s in `channel`, with its voice messages' transcripts.
-fn message(id: Id, author: Id, channel: Id, body: &str, transcripts: &[&str]) -> Message {
+fn message(id: OldId, author: OldId, channel: OldId, body: &str, transcripts: &[&str]) -> Message {
     let attachments: Vec<Value> = transcripts
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            json!({ "id": id * 100 + i as Id, "name": "voice.webm", "mime": "audio/webm", "size": 1, "kind": "voice",
+            json!({ "id": id * 100 + i as OldId, "name": "voice.webm", "mime": "audio/webm", "size": 1, "kind": "voice",
                     "duration_ms": 1000, "transcript": t })
         })
         .collect();
@@ -31,12 +31,12 @@ fn message(id: Id, author: Id, channel: Id, body: &str, transcripts: &[&str]) ->
 }
 
 /// Counts learned from `messages` (id, place, text), as `learn` would read them.
-fn counts(messages: &[(Id, Id, &str)]) -> Counts {
+fn counts(messages: &[(OldId, OldId, &str)]) -> Counts {
     Counts::of(written(messages), false, LEARN_TOKENS)
 }
 
 /// `messages` (id, place, text) as `learn` reads them: the newest first.
-fn written(messages: &[(Id, Id, &str)]) -> Vec<Written> {
+fn written(messages: &[(OldId, OldId, &str)]) -> Vec<Written> {
     messages
         .iter()
         .rev()
@@ -45,17 +45,17 @@ fn written(messages: &[(Id, Id, &str)]) -> Vec<Written> {
 }
 
 /// What is suggested after `text` in `channel`, from the counts alone.
-fn after(counts: &Counts, channel: Id, text: &str) -> String {
+fn after(counts: &Counts, channel: OldId, text: &str) -> String {
     Asked::new(text, &[], &[]).map_or(String::new(), |asked| answer(counts, channel, &asked))
 }
 
 /// What is suggested to `user` after `text` in `channel`, with the drafts `here` and `elsewhere`.
-fn ask(words: &mut Words<'_>, user: Id, channel: Id, text: &str, here: &[String], elsewhere: &[String]) -> String {
+fn ask(words: &mut Words<'_>, user: OldId, channel: OldId, text: &str, here: &[String], elsewhere: &[String]) -> String {
     Asked::new(text, here, elsewhere).map_or(String::new(), |asked| words.suggest(user, channel, &asked))
 }
 
 /// Holds `user`'s counts, as a request learning them would.
-fn hold(words: &mut Words<'_>, user: Id, counts: Counts) {
+fn hold(words: &mut Words<'_>, user: OldId, counts: Counts) {
     assert!(words.begin(user).is_some());
     words.hold(user, counts, &HashMap::new());
 }
@@ -363,7 +363,7 @@ fn a_renamed_party_is_mentioned_by_the_handle_it_has_now() {
     let mut learned = Learned::new(HELD_GRAMS);
     let mut w = learned.space(1);
     let handles = HashMap::from([(ADA, "Ada".to_owned()), (CY, "cy".to_owned())]);
-    let user = |id: Id, username: &str| -> User {
+    let user = |id: OldId, username: &str| -> User {
         serde_json::from_value(json!({ "id": id, "username": username, "display_name": username })).unwrap()
     };
     for who in [BO, AGENT] {
@@ -514,12 +514,12 @@ fn learning_and_suggesting_are_quick() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Through the API.
 
-async fn ask_api(state: &AppState, me: &User, channel: Id, text: &str) -> ApiResult<String> {
+async fn ask_api(state: &AppState, me: &User, channel: OldId, text: &str) -> ApiResult<String> {
     let form = SuggestFor { thread_root: None, text: text.into() };
     suggest(State(state.clone()), CurrentUser(me.clone()), Path(channel), Json(form)).await.map(|Json(s)| s.text)
 }
 
-async fn post(state: &AppState, me: &User, channel: Id, body: &str) -> Message {
+async fn post(state: &AppState, me: &User, channel: OldId, body: &str) -> Message {
     let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
     crate::chat::post_as(state, channel, me, form).await.unwrap().0
 }
@@ -531,7 +531,7 @@ async fn turn(state: &AppState, me: &User, off: bool) -> ApiResult<Suggestions> 
 
 /// Writes into the database, unannounced, a message of `author`'s (a push's record if `push`), with a voice message
 /// whose transcript is `transcript` if given.
-async fn record(state: &AppState, channel: Id, author: Id, body: &str, push: bool, transcript: Option<&str>) {
+async fn record(state: &AppState, channel: OldId, author: OldId, body: &str, push: bool, transcript: Option<&str>) {
     let conn = state.db.conn().await;
     conn.execute(
         "INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (?1, ?2, ?3, 0, ?4)",
@@ -552,7 +552,7 @@ async fn record(state: &AppState, channel: Id, author: Id, body: &str, push: boo
 }
 
 /// Bo's counts as held in `state`'s workspace: the messages learned, and the oldest that may be.
-fn held_of(state: &AppState, user: Id) -> Option<(Vec<Id>, Id)> {
+fn held_of(state: &AppState, user: OldId) -> Option<(Vec<OldId>, OldId)> {
     state.live.words(|w| w.here().held.get(&user).map(|h| (h.counts.learned.keys().copied().collect(), h.counts.oldest)))
 }
 
@@ -589,7 +589,7 @@ async fn suggestions_come_from_ones_own_words_place_first() {
     assert_eq!(ask_api(&state, bo, general, "Shall we ").await.unwrap(), "go");
     // Bo's drafts elsewhere count.
     let draft = DraftUpdate { channel_id: general, body: "Shall we swim? Shall we swim? Shall we swim?".into(), ..DraftUpdate::default() };
-    crate::drafts::take(&state, 1, bo.id, draft, Arc::<[Id]>::from(vec![ada.id, bo.id, agent.id])).await;
+    crate::drafts::take(&state, 1, bo.id, draft, Arc::<[OldId]>::from(vec![ada.id, bo.id, agent.id])).await;
     assert_eq!(ask_api(&state, bo, direct, "Shall we ").await.unwrap(), "go");
     assert_eq!(ask_api(&state, bo, team, "So we sw").await.unwrap(), "im");
     // (The draft in the place asked about is the box itself.)

@@ -33,7 +33,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, User, access::Act};
+use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, OldId, MAX_AGENT_FOLDERS, User, access::Act};
 
 use crate::{
     AppState,
@@ -42,7 +42,7 @@ use crate::{
     layout::Layout,
 };
 
-fn folders_key(agent: Id) -> String {
+fn folders_key(agent: OldId) -> String {
     format!("agent_folders_{agent}")
 }
 
@@ -186,14 +186,14 @@ fn from_env(
     found
 }
 
-async fn store_folders(state: &AppState, agent: Id, folders: &[AgentFolder]) -> ApiResult<()> {
+async fn store_folders(state: &AppState, agent: OldId, folders: &[AgentFolder]) -> ApiResult<()> {
     let json = serde_json::to_string(folders).map_err(|_| ApiError::Internal)?;
     crate::db::set_setting(&state.db, &folders_key(agent), Some(&json)).await
 }
 
 /// The server folders the admin lets the agent `agent` reach. The first time any agent's are read with none kept for
 /// it, `spec` (`POLYBIUS_AGENT_MOUNTS`) gives them their first value; any other agent starts with none.
-async fn folders_with(state: &AppState, agent: Id, spec: Option<&str>) -> ApiResult<Vec<AgentFolder>> {
+async fn folders_with(state: &AppState, agent: OldId, spec: Option<&str>) -> ApiResult<Vec<AgentFolder>> {
     if let Some(json) = crate::db::setting(&state.db, &folders_key(agent)).await? {
         return Ok(serde_json::from_str(&json).unwrap_or_else(|e| {
             tracing::warn!("The server folders kept for agent {agent} cannot be read ({e}): it reaches none");
@@ -223,7 +223,7 @@ async fn folders_with(state: &AppState, agent: Id, spec: Option<&str>) -> ApiRes
 }
 
 /// The server folders the admin lets the agent `agent` reach (see `folders_with`).
-pub async fn folders(state: &AppState, agent: Id) -> Vec<AgentFolder> {
+pub async fn folders(state: &AppState, agent: OldId) -> Vec<AgentFolder> {
     let spec = std::env::var("POLYBIUS_AGENT_MOUNTS").ok();
     folders_with(state, agent, spec.as_deref()).await.unwrap_or_else(|e| {
         tracing::warn!("The server folders of agent {agent} could not be read: {e}");
@@ -267,7 +267,7 @@ pub fn mounts(layout: &Layout, agent: &str, channels: &[Channel], folders: &[Age
 
 /// Takes a deleted channel out of the agents' server folders: a folder written to for its people becomes read only (its
 /// number may come again, for another channel).
-pub async fn forget_channel(state: &AppState, channel: Id) {
+pub async fn forget_channel(state: &AppState, channel: OldId) {
     let keys: Vec<String> = {
         let conn = state.db.conn().await;
         let Ok(mut rows) = conn.query("SELECT key FROM settings WHERE key LIKE 'agent_folders_%'", ()).await else {
@@ -282,7 +282,7 @@ pub async fn forget_channel(state: &AppState, channel: Id) {
         keys
     };
     for key in keys {
-        let Some(agent) = key.strip_prefix("agent_folders_").and_then(|a| a.parse::<Id>().ok()) else { continue };
+        let Some(agent) = key.strip_prefix("agent_folders_").and_then(|a| a.parse::<OldId>().ok()) else { continue };
         let mut folders = folders_with(state, agent, None).await.unwrap_or_default();
         if !folders.iter().any(|f| f.channel == Some(channel)) {
             continue;
@@ -301,7 +301,7 @@ pub async fn forget_channel(state: &AppState, channel: Id) {
 pub async fn view_folders(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<AgentFolders>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(AgentFolders { folders: folders(&state, agent.id).await }))
@@ -312,7 +312,7 @@ pub async fn view_folders(
 pub async fn edit_folders(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<AgentFolders>,
 ) -> ApiResult<Json<AgentFolders>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -328,12 +328,12 @@ pub async fn edit_folders(
     Ok(Json(AgentFolders { folders }))
 }
 
-fn gpu_key(agent: Id) -> String {
+fn gpu_key(agent: OldId) -> String {
     format!("agent_gpu_{agent}")
 }
 
 /// Whether the admin lets the agent `agent` use the server's graphics cards.
-pub async fn gpu_on(state: &AppState, agent: Id) -> bool {
+pub async fn gpu_on(state: &AppState, agent: OldId) -> bool {
     crate::db::setting(&state.db, &gpu_key(agent)).await.ok().flatten().is_some_and(|on| on.trim() == "1")
 }
 
@@ -382,7 +382,7 @@ fn gpu_found() -> bool {
 }
 
 /// The agent `id`, for an admin: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
     crate::access::require_of(&state.db, me, Act::GiveAgentServerAccess).await?;
     // (Not one a head removed.)
     crate::agents::agent_by_id(state, id).await
@@ -393,7 +393,7 @@ async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
 pub async fn view_gpu(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<AgentGpu>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(AgentGpu { on: gpu_on(&state, agent.id).await, found: gpu_found() }))
@@ -404,7 +404,7 @@ pub async fn view_gpu(
 pub async fn edit_gpu(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<AgentGpu>,
 ) -> ApiResult<Json<AgentGpu>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -504,7 +504,7 @@ mod tests {
         std::fs::canonicalize(&root).unwrap()
     }
 
-    fn folder(path: &FsPath, writable: bool, channel: Option<Id>) -> AgentFolder {
+    fn folder(path: &FsPath, writable: bool, channel: Option<OldId>) -> AgentFolder {
         AgentFolder { path: path.display().to_string(), writable, channel }
     }
 
@@ -667,7 +667,7 @@ mod tests {
     async fn only_the_admin_lets_an_agent_use_the_cards() {
         let (state, root, users) = crate::agent_tools::tests::workspace("gpu").await;
         let (admin, member, agent) = (&users[0], &users[1], &users[3]);
-        let get = |who: &User, id: Id| view_gpu(State(state.clone()), CurrentUser(who.clone()), Path(id));
+        let get = |who: &User, id: OldId| view_gpu(State(state.clone()), CurrentUser(who.clone()), Path(id));
         let set = |who: &User, on: bool| {
             edit_gpu(State(state.clone()), CurrentUser(who.clone()), Path(agent.id), Json(AgentGpu { on, found: false }))
         };

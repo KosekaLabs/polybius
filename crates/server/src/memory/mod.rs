@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 
 use polybius_protocol::{
-    Channel, ChannelKind, Id, User,
+    Channel, ChannelKind, OldId, User,
     access::{self, Role},
     memory::{Audience, Memory, MemoryKind, MemoryRevision, MemoryStatus},
 };
@@ -87,7 +87,7 @@ fn from_row(row: &turso::Row) -> Result<Memory, turso::Error> {
 
 /// Every memory of the agent `agent`, forgotten ones too, oldest first. (An agent has a few thousand at most: who may
 /// see each is worked out from them, here, rather than in each query.)
-pub async fn of_agent(db: &Db, agent: Id) -> ApiResult<Vec<Memory>> {
+pub async fn of_agent(db: &Db, agent: OldId) -> ApiResult<Vec<Memory>> {
     let conn = db.conn().await;
     let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM memories WHERE agent_id = ?1 ORDER BY id"), [agent]).await?;
     let mut memories = Vec::new();
@@ -109,7 +109,7 @@ async fn every(db: &Db) -> ApiResult<Vec<Memory>> {
 }
 
 /// One memory, if it exists.
-pub async fn by_id(db: &Db, id: Id) -> ApiResult<Option<Memory>> {
+pub async fn by_id(db: &Db, id: OldId) -> ApiResult<Option<Memory>> {
     let conn = db.conn().await;
     let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM memories WHERE id = ?1"), [id]).await?;
     Ok(match rows.next().await? {
@@ -119,7 +119,7 @@ pub async fn by_id(db: &Db, id: Id) -> ApiResult<Option<Memory>> {
 }
 
 /// The earlier texts of a memory, newest first.
-pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
+pub async fn history(db: &Db, id: OldId) -> ApiResult<Vec<MemoryRevision>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -150,10 +150,10 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
 /// they are in and those they lead.
 #[derive(Clone, Debug, Default)]
 pub struct Viewer {
-    pub id: Id,
+    pub id: OldId,
     pub head: bool,
-    pub channels: HashSet<Id>,
-    pub leads: HashSet<Id>,
+    pub channels: HashSet<OldId>,
+    pub leads: HashSet<OldId>,
 }
 
 impl Viewer {
@@ -174,7 +174,7 @@ impl Viewer {
     }
 
     /// Whether they are in the channel `id`, or reach it as a head.
-    fn reaches(&self, id: Option<Id>) -> bool {
+    fn reaches(&self, id: Option<OldId>) -> bool {
         id.is_some_and(|id| self.head || self.channels.contains(&id))
     }
 }
@@ -237,18 +237,18 @@ pub fn for_viewer(mut memory: Memory, viewer: &Viewer) -> Memory {
 /// A memory to write.
 #[derive(Clone, Debug)]
 pub struct New {
-    pub agent_id: Id,
+    pub agent_id: OldId,
     pub kind: MemoryKind,
     pub key: Option<String>,
     pub summary: Option<String>,
     pub text: String,
     pub audience: Audience,
-    pub audience_id: Option<Id>,
-    pub subject_id: Option<Id>,
+    pub audience_id: Option<OldId>,
+    pub subject_id: Option<OldId>,
     pub due_at: Option<i64>,
-    pub source: (Option<Id>, Option<Id>, Option<Id>),
-    pub asked_by: Option<Id>,
-    pub written_by: Option<Id>,
+    pub source: (Option<OldId>, Option<OldId>, Option<OldId>),
+    pub asked_by: Option<OldId>,
+    pub written_by: Option<OldId>,
     pub pinned: bool,
     pub status: MemoryStatus,
     pub imported: bool,
@@ -327,7 +327,7 @@ pub async fn rewrite(
     memory: &Memory,
     text: &str,
     summary: Option<&str>,
-    by: Option<Id>,
+    by: Option<OldId>,
     reason: Option<&str>,
     seen: Option<u32>,
 ) -> ApiResult<Memory> {
@@ -369,7 +369,7 @@ pub async fn rewrite(
 /// its history, and the memory stays as old as its author's text (`updated_at`), where it was among the others.
 pub(crate) async fn rewrite_by_polybius(
     conn: &turso::Connection,
-    id: Id,
+    id: OldId,
     text: &str,
     summary: &str,
     at: i64,
@@ -390,9 +390,9 @@ pub(crate) async fn rewrite_by_polybius(
 /// (as it replaced the text before), not by its memory's time, which stays its author's (see `rewrite_by_polybius`).
 async fn keep_revision(
     conn: &turso::Connection,
-    id: Id,
+    id: OldId,
     revision: Option<i64>,
-    by: Option<Id>,
+    by: Option<OldId>,
     at: i64,
     reason: Option<&str>,
 ) -> turso::Result<bool> {
@@ -414,13 +414,13 @@ async fn keep_revision(
 }
 
 /// Pins a fact, or no longer.
-pub async fn set_pinned(db: &Db, id: Id, pinned: bool) -> ApiResult<()> {
+pub async fn set_pinned(db: &Db, id: OldId, pinned: bool) -> ApiResult<()> {
     db.conn().await.execute("UPDATE memories SET pinned = ?2 WHERE id = ?1", (id, i64::from(pinned))).await?;
     Ok(())
 }
 
 /// Forgets a memory, for `reason`: it is never recalled again, and is kept for its history.
-pub async fn forget(db: &Db, id: Id, reason: &str) -> ApiResult<()> {
+pub async fn forget(db: &Db, id: OldId, reason: &str) -> ApiResult<()> {
     db.conn()
         .await
         .execute(
@@ -432,7 +432,7 @@ pub async fn forget(db: &Db, id: Id, reason: &str) -> ApiResult<()> {
 }
 
 /// Erases memories for good, with their histories.
-pub async fn erase(db: &Db, ids: &[Id]) -> ApiResult<()> {
+pub async fn erase(db: &Db, ids: &[OldId]) -> ApiResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -452,9 +452,9 @@ pub async fn erase(db: &Db, ids: &[Id]) -> ApiResult<()> {
 /// The active memory a proposal or a new text under `key` would replace, if any: the same agent, kind, audience and key.
 fn same_key<'a>(
     memories: &'a [Memory],
-    agent: Id,
+    agent: OldId,
     kind: MemoryKind,
-    audience: (Audience, Option<Id>),
+    audience: (Audience, Option<OldId>),
     key: &str,
 ) -> Option<&'a Memory> {
     memories.iter().find(|m| {
@@ -468,7 +468,7 @@ fn same_key<'a>(
 
 /// Accepts a proposal, as `by`: it becomes active, or, if an active one has its key, replaces that one's text (which goes
 /// into its history) and is gone. Answers the memory now active.
-pub async fn accept(db: &Db, proposal: &Memory, by: Id) -> ApiResult<Memory> {
+pub async fn accept(db: &Db, proposal: &Memory, by: OldId) -> ApiResult<Memory> {
     let memories = of_agent(db, proposal.agent_id).await?;
     let replaced = match &proposal.key {
         Some(key) if proposal.kind.replaces() => {
@@ -530,8 +530,8 @@ pub fn audience_words(memory: &Memory, users: &[User], channels: &[Channel]) -> 
 }
 
 /// Erases every memory of the agent `agent` (a head's choice, from the settings). Answers how many.
-pub async fn erase_all(db: &Db, agent: Id) -> ApiResult<usize> {
-    let ids: Vec<Id> = of_agent(db, agent).await?.iter().map(|m| m.id).collect();
+pub async fn erase_all(db: &Db, agent: OldId) -> ApiResult<usize> {
+    let ids: Vec<OldId> = of_agent(db, agent).await?.iter().map(|m| m.id).collect();
     erase(db, &ids).await?;
     Ok(ids.len())
 }
@@ -541,7 +541,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A memory of agent 4's, active, written now, to change in each test.
-    pub(crate) fn memory(id: Id, kind: MemoryKind, audience: Audience, audience_id: Option<Id>, text: &str) -> Memory {
+    pub(crate) fn memory(id: OldId, kind: MemoryKind, audience: Audience, audience_id: Option<OldId>, text: &str) -> Memory {
         Memory {
             id,
             agent_id: 4,

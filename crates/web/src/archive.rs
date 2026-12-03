@@ -4,7 +4,7 @@
 //! brings it back in it, as its lead, and whom they choose to invite back of those who were in it (none by default),
 //! or deleted. The server checks all of it.
 
-use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, Id, Unarchive};
+use polybius_protocol::{ArchivedChannel, Channel, DeleteChannel, Event, OldId, Unarchive};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -38,7 +38,7 @@ fn people_in_words(count: usize) -> String {
 /// Deleting a channel, once its name is typed as it is shown: `done` follows a deletion.
 fn delete_confirmation(
     store: Store,
-    id: Id,
+    id: OldId,
     name: String,
     cancel: impl Fn() + Copy + 'static,
     done: impl Fn() + Copy + 'static,
@@ -94,7 +94,7 @@ fn delete_confirmation(
 }
 
 /// Archive (its leads and the heads) and Delete (the heads, `may_delete`), at the end of a channel's settings.
-pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
+pub fn channel_actions(store: Store, id: OldId, may_delete: bool) -> View {
     let deleting = create_signal(false);
     let busy = create_signal(false);
     let name = move || store.channel(id).map(|c| c.shown_name().to_owned()).unwrap_or_default();
@@ -178,9 +178,9 @@ fn bring_back(
     let id = entry.channel.id;
     let name = entry.channel.shown_name().to_owned();
     let me = store.me_id();
-    let former: Vec<Id> =
+    let former: Vec<OldId> =
         entry.former_members.iter().map(|f| f.user_id).filter(|user| *user != me && store.user(*user).is_some()).collect();
-    let chosen = create_signal(Vec::<Id>::new());
+    let chosen = create_signal(Vec::<OldId>::new());
     let busy = create_signal(false);
     let everyone = former.clone();
     let all = create_selector(move || !everyone.is_empty() && chosen.with(|c| everyone.iter().all(|u| c.contains(u))));

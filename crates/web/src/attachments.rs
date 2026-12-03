@@ -11,7 +11,7 @@ use std::{
 };
 
 use gloo_timers::callback::Interval;
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message, VOICE_SPEEDS};
+use polybius_protocol::{Attachment, AttachmentKind, OldId, Message, VOICE_SPEEDS};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -92,7 +92,7 @@ fn is_pdf(attachment: &Attachment) -> bool {
 }
 
 /// The address of a PDF's first page, drawn.
-pub fn page_url(id: Id) -> String {
+pub fn page_url(id: OldId) -> String {
     api::ws_path(&format!("/api/files/{id}/page"))
 }
 
@@ -112,7 +112,7 @@ const PAGE_BYTES: usize = 6000;
 
 thread_local! {
     /// The Markdown documents' beginnings, rendered, by file (none while it is fetched).
-    static PAGES: RefCell<std::collections::HashMap<Id, Option<String>>> = RefCell::new(std::collections::HashMap::new());
+    static PAGES: RefCell<std::collections::HashMap<OldId, Option<String>>> = RefCell::new(std::collections::HashMap::new());
 }
 
 /// A Markdown document's beginning, rendered, if it was fetched; else it is fetched (once), and every miniature of it
@@ -162,7 +162,7 @@ fn fill_pages(root: &web_sys::Element) {
         if !element.inner_html().is_empty() {
             return;
         }
-        let Some(id) = element.get_attribute("data-page-of").and_then(|id| id.parse::<Id>().ok()) else { return };
+        let Some(id) = element.get_attribute("data-page-of").and_then(|id| id.parse::<OldId>().ok()) else { return };
         if let Some(Some(html)) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
             element.set_inner_html(&html);
         }
@@ -402,7 +402,7 @@ pub(crate) fn long_clock_text(seconds: f64) -> String {
 /// It plays in the app's one player (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`:
 /// its message's conversation and author (none in a live draft, where it does not play). Each part says what it is
 /// (`data-part`).
-pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, Id)>) -> String {
+pub fn voice_chip_html(attachment: &Attachment, from: Option<(OldId, OldId)>) -> String {
     use crate::markdown::escape;
     #[allow(clippy::cast_precision_loss)]
     let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0).max(0.0);
@@ -1002,7 +1002,7 @@ pub fn listen_for_chips() {
 /// message from before files had places, or from a tool that places none), as chips after it, then its voice messages
 /// not placed (as their full players).
 /// `placed` says which files its text shows, as it is now.
-pub fn attachments_view(message: &Message, current: ReadSignal<Option<Message>>, placed: ReadSignal<Vec<Id>>) -> View {
+pub fn attachments_view(message: &Message, current: ReadSignal<Option<Message>>, placed: ReadSignal<Vec<OldId>>) -> View {
     if message.attachments.is_empty() {
         return view! {};
     }
@@ -1062,7 +1062,7 @@ fn bar_heights(seed: u64) -> Vec<f64> {
 /// (`voice_chip_html`), the same as one placed in a text, on a line of its own. It plays in the app's one player
 /// (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they last stopped (`channel`
 /// and `author` are its message's). A transcript that arrives (or is corrected) shows in it as it comes.
-pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, Id), current: ReadSignal<Option<Message>>) -> View {
+pub(crate) fn voice_player(attachment: Attachment, (channel, author): (OldId, OldId), current: ReadSignal<Option<Message>>) -> View {
     let player = use_context::<Player>();
     let id = attachment.id;
     player.shown(id, channel);
@@ -1736,7 +1736,7 @@ impl Recorder {
 
 /// Over a sidebar entry's picture, a red dot while the page's recorder records in its conversation (`channel`, or a
 /// thread in it): it goes on while the person looks elsewhere, and this says where (styles.css, `.rec-mark`).
-pub fn recording_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
+pub fn recording_mark(channel: impl Fn() -> Option<OldId> + 'static) -> View {
     let Some(recorder) = try_use_context::<Recorder>() else { return view! {} };
     let on = create_selector(move || recorder.recording_in().is_some_and(|(id, _)| Some(id) == channel()));
     view! { span(class=move || if on.get() { "rec-mark on" } else { "rec-mark" }, aria-hidden="true") }

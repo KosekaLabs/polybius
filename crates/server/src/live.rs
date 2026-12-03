@@ -30,7 +30,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use polybius_protocol::{
-    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal,
+    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, OldId, PartyStatus, PlaceActivity, ViewingSignal,
 };
 use tokio::sync::broadcast;
 
@@ -55,7 +55,7 @@ enum Payload {
 /// What goes out and who may receive it (`None`: everyone signed in), or the one page it is for.
 #[derive(Clone)]
 struct Envelope {
-    audience: Option<Arc<[Id]>>,
+    audience: Option<Arc<[OldId]>>,
     connection: Option<u64>,
     /// A connection it is not for (the page it came from).
     except: Option<u64>,
@@ -65,20 +65,20 @@ struct Envelope {
 /// What one person's connection takes of what goes out: what is meant for them, and a party's status in their terms,
 /// only when it changed for them (so a change they may not see, such as where someone writes, tells them nothing).
 struct Reader {
-    me: Id,
+    me: OldId,
     /// The connection it reads for (none: it takes nothing sent to one page).
     connection: Option<u64>,
     /// The status each party was last told with, here.
-    told: HashMap<Id, PartyStatus>,
+    told: HashMap<OldId, PartyStatus>,
 }
 
 impl Reader {
     #[cfg(test)]
-    fn new(me: Id) -> Self {
+    fn new(me: OldId) -> Self {
         Self { me, connection: None, told: HashMap::new() }
     }
 
-    fn on(me: Id, connection: u64) -> Self {
+    fn on(me: OldId, connection: u64) -> Self {
         Self { me, connection: Some(connection), told: HashMap::new() }
     }
 
@@ -141,7 +141,7 @@ impl Live {
     }
 
     /// The people with Polybius open and visible on some device.
-    pub fn present(&self) -> HashSet<Id> {
+    pub fn present(&self) -> HashSet<OldId> {
         self.track(|tracker| tracker.present())
     }
 
@@ -182,7 +182,7 @@ impl Live {
 
     /// Opens a connection of `me`'s from now on, which takes what goes out as a page's would (for tests).
     #[cfg(test)]
-    pub fn connect_as(&self, me: Id) -> Connection {
+    pub fn connect_as(&self, me: OldId) -> Connection {
         Connection { reader: Reader::new(me), events: self.tx.subscribe() }
     }
 
@@ -200,7 +200,7 @@ impl Live {
 
     /// Sends `event` to the people in `audience` (`None`: everyone). A message posted, edited or deleted is learned
     /// for its author's suggestions first, and a party's handle followed there.
-    pub fn send(&self, audience: Option<Vec<Id>>, event: Event) {
+    pub fn send(&self, audience: Option<Vec<OldId>>, event: Event) {
         if matches!(
             event,
             Event::MessagePosted { .. }
@@ -228,7 +228,7 @@ impl Live {
 
     /// Sends `event` to the people in `audience`, on every page of theirs but the one whose live connection is `except`
     /// (the page it came from).
-    pub fn send_except(&self, audience: Vec<Id>, except: u64, event: Event) {
+    pub fn send_except(&self, audience: Vec<OldId>, except: u64, event: Event) {
         let _ = self.tx.send(Envelope {
             audience: Some(audience.into()),
             connection: None,
@@ -313,7 +313,7 @@ const SILENT_FOR: Duration = Duration::from_secs(95);
 async fn forward(
     socket: WebSocket,
     mut events: broadcast::Receiver<Envelope>,
-    me: Id,
+    me: OldId,
     on: OpenOn,
     state: AppState,
     session: String,
@@ -328,7 +328,7 @@ async fn forward(
     if device.is_some() {
         crate::devices::tell_changed(&state, me);
     }
-    let mut members: HashMap<Id, (Instant, Audience)> = HashMap::new();
+    let mut members: HashMap<OldId, (Instant, Audience)> = HashMap::new();
     let mut reader = Reader::on(me, connection);
     // The calls under way in its person's conversations, for it to show (and ring for).
     for call in state.live.calls(|calls| calls.of(me)) {
@@ -440,9 +440,9 @@ async fn forward(
 async fn activity(
     state: &AppState,
     connection: u64,
-    me: Id,
+    me: OldId,
     signal: ActivitySignal,
-    members: &mut HashMap<Id, (Instant, Audience)>,
+    members: &mut HashMap<OldId, (Instant, Audience)>,
 ) -> Changes {
     let activity = PlaceActivity {
         channel_id: signal.channel_id,
@@ -469,7 +469,7 @@ async fn activity(
 
 /// A conversation's members, and if it is a direct one between `me` and another party, that party: as read in the last
 /// half a minute (kept in `members`), else read again.
-async fn audience_of(state: &AppState, channel_id: Id, me: Id, members: &mut HashMap<Id, (Instant, Audience)>) -> Audience {
+async fn audience_of(state: &AppState, channel_id: OldId, me: OldId, members: &mut HashMap<OldId, (Instant, Audience)>) -> Audience {
     if let Some((read, audience)) = members.get(&channel_id)
         && read.elapsed() < MEMBERS_KEPT
     {
@@ -494,7 +494,7 @@ pub struct Listener(broadcast::Receiver<Envelope>);
 impl Listener {
     /// The events heard since last asked: each with who may receive it (`None`: everyone). A party's status shows as
     /// everyone is told it, without to whom they write.
-    pub fn drain(&mut self) -> Vec<(Option<Vec<Id>>, Event)> {
+    pub fn drain(&mut self) -> Vec<(Option<Vec<OldId>>, Event)> {
         let mut heard = Vec::new();
         while let Ok(envelope) = self.0.try_recv() {
             let event = match envelope.payload {
@@ -535,12 +535,12 @@ mod tests {
     use super::*;
     use crate::presence::Party;
 
-    const CY: Id = 1;
-    const ADA: Id = 2;
-    const BO: Id = 3;
+    const CY: OldId = 1;
+    const ADA: OldId = 2;
+    const BO: OldId = 3;
 
     /// Cy types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
-    fn cy_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
+    fn cy_writes(live: &Live, channel_id: OldId, with: Option<Party>, active: bool) {
         let typing = PlaceActivity { channel_id, thread_root: None, user_id: CY, activity: Activity::Typing };
         let audience = Audience { members: Arc::from(vec![CY]), with };
         let changes = live.track(|tracker| tracker.activity(typing, active, audience, 1_000));

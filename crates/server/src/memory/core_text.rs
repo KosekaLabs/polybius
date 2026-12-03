@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use polybius_protocol::{
-    Channel, ChannelKind, Id, User,
+    Channel, ChannelKind, OldId, User,
     memory::{Audience, CORE_TOKENS, Memory, MemoryCore, MemoryKind},
 };
 
@@ -39,7 +39,7 @@ pub struct Given<'a> {
     pub asker: &'a User,
     pub viewer: &'a Viewer,
     /// The conversation it works in (and the thread in it), if any.
-    pub place: Option<(&'a Channel, Option<Id>)>,
+    pub place: Option<(&'a Channel, Option<OldId>)>,
     /// Every memory of the agent's.
     pub memories: &'a [Memory],
     pub users: &'a [User],
@@ -50,7 +50,7 @@ pub struct Given<'a> {
 
 /// One line of the core, in its section.
 struct Item {
-    id: Id,
+    id: OldId,
     section: usize,
     line: String,
     /// When it was last written: the oldest facts go first when the core is too long.
@@ -74,13 +74,13 @@ fn one_line(text: &str) -> String {
 }
 
 /// Someone's name, as the core says it.
-fn name_of(users: &[User], id: Option<Id>) -> Option<String> {
+fn name_of(users: &[User], id: Option<OldId>) -> Option<String> {
     let id = id?;
     users.iter().find(|u| u.id == id).map(|u| u.display_name.clone())
 }
 
 /// A fact's line: `- [12] release.day: We release on Fridays. (about Bo) (due …)`.
-fn fact_line(memory: &Memory, users: &[User], asker: Id) -> String {
+fn fact_line(memory: &Memory, users: &[User], asker: OldId) -> String {
     let key = memory.key.as_deref().map(|k| format!("{k}: ")).unwrap_or_default();
     let about = match memory.subject_id {
         Some(subject) if subject != asker => {
@@ -105,9 +105,9 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
     let in_channel = channel.filter(|c| c.kind == ChannelKind::Channel);
     let facts = |m: &&&Memory| m.kind == MemoryKind::Fact;
     let mut items: Vec<Item> = Vec::new();
-    let mut taken: HashSet<Id> = HashSet::new();
+    let mut taken: HashSet<OldId> = HashSet::new();
     let mut hidden = 0_u32;
-    let push = |items: &mut Vec<Item>, taken: &mut HashSet<Id>, section: usize, memory: &Memory| {
+    let push = |items: &mut Vec<Item>, taken: &mut HashSet<OldId>, section: usize, memory: &Memory| {
         if taken.insert(memory.id) {
             let episode = memory.kind == MemoryKind::Episode;
             let line = if episode { episode_line(memory) } else { fact_line(memory, given.users, asker.id) };
@@ -222,7 +222,7 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
             }
         }
         // What `recall` finds besides.
-        let shown: HashSet<Id> = items.iter().map(|i| i.id).collect();
+        let shown: HashSet<OldId> = items.iter().map(|i| i.id).collect();
         let more: Vec<&&Memory> =
             recalled.iter().filter(|m| !shown.contains(&m.id) && (given.private_shown || !private(m))).collect();
         let count = |kind: MemoryKind| more.iter().filter(|m| m.kind == kind).count();
@@ -274,7 +274,7 @@ mod tests {
     use crate::memory::tests::{memory, viewers};
     use polybius_protocol::Role;
 
-    fn person(id: Id, name: &str) -> User {
+    fn person(id: OldId, name: &str) -> User {
         User {
             id,
             username: name.to_lowercase(),
@@ -290,7 +290,7 @@ mod tests {
         }
     }
 
-    fn channel(id: Id, name: &str, members: &[Id]) -> Channel {
+    fn channel(id: OldId, name: &str, members: &[OldId]) -> Channel {
         Channel {
             id,
             kind: ChannelKind::Channel,

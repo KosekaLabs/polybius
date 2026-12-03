@@ -18,7 +18,7 @@
 
 use gloo_timers::callback::Interval;
 use polybius_protocol::{
-    Activity, Channel, ChannelKind, Device, Event, Id, NewDirect, OnDevice, PartyStatus, Presence, Role, ToolUse, WritingTo,
+    Activity, Channel, ChannelKind, Device, Event, OldId, NewDirect, OnDevice, PartyStatus, Presence, Role, ToolUse, WritingTo,
 };
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -47,13 +47,13 @@ pub fn role_tag(role: Role) -> View {
 
 /// A party's role tag in the workspace (head, member or agent), as it is now (nothing for someone unknown): beside
 /// their name in the sidebar, on one's own element, in a direct conversation.
-pub fn role_tag_of(store: Store, user_id: Id) -> View {
+pub fn role_tag_of(store: Store, user_id: OldId) -> View {
     role_tag_in(store, user_id, None)
 }
 
 /// A party's role tag in the channel `channel` (`lead` when they lead it, else their role in the workspace), or in the
 /// workspace for none (`access::role_in`), as it is now.
-pub fn role_tag_in(store: Store, user_id: Id, channel: Option<Id>) -> View {
+pub fn role_tag_in(store: Store, user_id: OldId, channel: Option<OldId>) -> View {
     let role = create_selector(move || store.role_of(user_id, channel));
     view! {
         (match role.get() {
@@ -67,7 +67,7 @@ pub fn role_tag_in(store: Store, user_id: Id, channel: Option<Id>) -> View {
 /// idle; an agent offline but set up and ready to work, a quiet ring of green (available); offline here but connected in
 /// another workspace of the server, a quiet grey ring (elsewhere). None while they are offline.
 /// The dot sits in a cut-out of the picture, so what lies behind shows around it.
-pub fn face(store: Store, user_id: Id, size: &'static str) -> View {
+pub fn face(store: Store, user_id: OldId, size: &'static str) -> View {
     let presence = create_selector(move || {
         store.statuses.with(|all| all.get(&user_id).map(|s| (s.presence, s.ready, s.elsewhere)).unwrap_or_default())
     });
@@ -307,7 +307,7 @@ pub fn device_tag_words(kind: Device, names: &[String]) -> String {
 /// The devices a person is on, as tags after their role: one per kind, in the order phone, laptop, desktop, each the
 /// kind's icon after their number from two on; quieter while they are idle. Nothing while they are offline, nor for an
 /// agent.
-fn device_tags(store: Store, user_id: Id) -> View {
+fn device_tags(store: Store, user_id: OldId) -> View {
     let shown = create_selector(move || {
         if store.user(user_id).is_none_or(|u| u.is_agent) {
             return None;
@@ -359,7 +359,7 @@ fn subagents_words(count: u32) -> String {
 
 /// How many of an agent's subagents run, as a tag of its own after its role while any do: their number, then a robot.
 /// It fades in as the first starts and out as the last ends, showing the last number meanwhile.
-fn subagents_tag(store: Store, user_id: Id) -> View {
+fn subagents_tag(store: Store, user_id: OldId) -> View {
     let count = create_selector(move || store.statuses.with(|all| all.get(&user_id).map_or(0, |s| s.subagents)));
     let shown = create_signal(count.get_untracked());
     create_effect(move || {
@@ -438,7 +438,7 @@ fn people_doing(activity: Activity, names: &[&str]) -> String {
 }
 
 /// One's direct conversation with someone, once there is one (with oneself: one's notes to self).
-pub fn direct_with(store: Store, user_id: Id) -> Option<Id> {
+pub fn direct_with(store: Store, user_id: OldId) -> Option<OldId> {
     let me = store.me_id();
     store.channels.with(|cs| {
         cs.iter()
@@ -452,7 +452,7 @@ pub fn direct_with(store: Store, user_id: Id) -> Option<Id> {
 }
 
 /// Opens one's direct conversation with someone (with oneself: one's notes to self), starting it if there is none yet.
-pub fn open_direct(store: Store, user_id: Id) {
+pub fn open_direct(store: Store, user_id: OldId) {
     if let Some(id) = direct_with(store, user_id) {
         store.open(id);
         return;
@@ -470,7 +470,7 @@ pub fn open_direct(store: Store, user_id: Id) {
 
 /// Shows someone's profile (one's own, with oneself) in the stage: one's conversation with them opens (started if
 /// there is none yet) on their profile, whose button in its header brings the conversation back.
-pub fn open_profile(store: Store, user_id: Id) {
+pub fn open_profile(store: Store, user_id: OldId) {
     if let Some(id) = direct_with(store, user_id) {
         store.open(id);
         crate::ui::cross_fade(move || store.pane.set(crate::store::Pane::Profile));
@@ -502,7 +502,7 @@ pub enum Lines {
 /// conversation with them, live: their name with their role right beside it, then for a person who is here the devices
 /// they are on (for an agent, how many of its subagents run, while any do); under them, what they are doing, else their
 /// presence. The place around them (the entry's pill, the header's button) is the caller's.
-pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines) -> View {
+pub fn party_lines(store: Store, user_id: OldId, now: ReadSignal<f64>, place: Lines) -> View {
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
     let handle = create_selector(move || store.user(user_id).map(|u| u.username).unwrap_or_default());
     let agent = store.user(user_id).is_some_and(|u| u.is_agent);
@@ -554,7 +554,7 @@ pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines
 /// then for a person who is here the devices they are on (for an agent, how many of its subagents run, while any do),
 /// and under them what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
 /// stop over it while a voice message from that conversation plays; and the button that opens their profile.
-fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
+fn party_row(store: Store, user_id: OldId, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
     let active = move || direct.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
@@ -607,8 +607,8 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
 
 /// The parties the sidebar lists, as its PARTIES title counts them: everyone in the workspace but oneself (whose own
 /// element sits apart, at the sidebar's bottom), the agents first, then people by name.
-fn listed_parties(users: &[polybius_protocol::User], me: Id) -> Vec<Id> {
-    let mut list: Vec<(bool, String, Id)> =
+fn listed_parties(users: &[polybius_protocol::User], me: OldId) -> Vec<OldId> {
+    let mut list: Vec<(bool, String, OldId)> =
         users.iter().filter(|u| u.id != me && !u.removed).map(|u| (!u.is_agent, u.display_name.to_lowercase(), u.id)).collect();
     list.sort();
     list.into_iter().map(|(_, _, id)| id).collect()
@@ -651,7 +651,7 @@ pub fn new_conversation(store: Store) -> View {
         let me = store.me_id();
         let q = query.with(|q| q.trim().to_lowercase());
         store.users.with(|us| {
-            let mut list: Vec<(u8, String, Id)> = us
+            let mut list: Vec<(u8, String, OldId)> = us
                 .iter()
                 .filter(|u| !u.removed)
                 .filter(|u| q.is_empty() || u.display_name.to_lowercase().contains(&q) || u.username.contains(&q))
@@ -661,7 +661,7 @@ pub fn new_conversation(store: Store) -> View {
             list.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>()
         })
     });
-    let start = move |user_id: Id| {
+    let start = move |user_id: OldId| {
         store.dialog.set(None);
         open_direct(store, user_id);
     };
@@ -682,13 +682,13 @@ pub fn new_conversation(store: Store) -> View {
 /// Whether what others do in a place shows above its editable bubble: everywhere but in a direct conversation itself,
 /// whose header says it (its other party's line, `line_in_header`). A thread's pane, which covers the header on a
 /// phone, still shows it.
-pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<Id>) -> bool {
+pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<OldId>) -> bool {
     kind != ChannelKind::Direct || thread_root.is_some()
 }
 
 /// What others are doing in a place (a conversation, or a thread in it), above its editable bubble: those whose draft
 /// shows there say it themselves, in their own bubble. Nothing in a direct conversation itself (`shown_above_bubble`).
-pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
+pub fn here(store: Store, channel_id: OldId, thread_root: Option<OldId>) -> View {
     let kind = untrack(|| store.channel(channel_id).map(|c| c.kind));
     if kind.is_some_and(|kind| !shown_above_bubble(kind, thread_root)) {
         return view! {};
@@ -696,7 +696,7 @@ pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     let words = create_selector(move || {
         let me = store.me_id();
         let drafting = store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, thread_root, me));
-        let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
+        let doing: Vec<(OldId, Activity)> = store.activities.with(|all| {
             all.iter()
                 .filter(|a| a.channel_id == channel_id && a.thread_root == thread_root && a.user_id != me)
                 .filter(|a| !drafting.contains(&a.user_id))
@@ -729,7 +729,7 @@ mod tests {
 
     const MINUTE: f64 = 60_000.0;
 
-    fn party(id: Id, name: &str, agent: bool) -> polybius_protocol::User {
+    fn party(id: OldId, name: &str, agent: bool) -> polybius_protocol::User {
         serde_json::from_value(serde_json::json!({
             "id": id, "username": name.to_lowercase(), "display_name": name, "is_agent": agent,
         }))

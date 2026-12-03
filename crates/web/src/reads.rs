@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
 };
 
-use polybius_protocol::{Event, Id, MarkRead, Message, Place, ReadMark, ReadState, Timestamp, follows_thread, mentions};
+use polybius_protocol::{Event, OldId, MarkRead, Message, Place, ReadMark, ReadState, Timestamp, follows_thread, mentions};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -42,15 +42,15 @@ const FACES: usize = 3;
 /// `shown`: the messages shown (their id and author), oldest first; `marks`: the conversation's, of every place in it.
 /// Each list is in the order they read.
 pub fn receipts(
-    shown: &[(Id, Id)],
-    me: Id,
-    members: &[Id],
+    shown: &[(OldId, OldId)],
+    me: OldId,
+    members: &[OldId],
     marks: &[ReadMark],
-    thread_root: Option<Id>,
-) -> HashMap<Id, Vec<ReadMark>> {
-    let mut own: Vec<Id> = shown.iter().filter(|(_, author)| *author == me).map(|(id, _)| *id).collect();
+    thread_root: Option<OldId>,
+) -> HashMap<OldId, Vec<ReadMark>> {
+    let mut own: Vec<OldId> = shown.iter().filter(|(_, author)| *author == me).map(|(id, _)| *id).collect();
     own.sort_unstable();
-    let mut under: HashMap<Id, Vec<ReadMark>> = HashMap::new();
+    let mut under: HashMap<OldId, Vec<ReadMark>> = HashMap::new();
     for mark in marks {
         if mark.thread_root != thread_root || mark.user_id == me || !members.contains(&mark.user_id) {
             continue;
@@ -68,7 +68,7 @@ pub fn receipts(
 }
 
 /// A party's mark in a place, if they have one.
-pub fn mark_of(marks: &[ReadMark], user_id: Id, place: Place) -> Option<Id> {
+pub fn mark_of(marks: &[ReadMark], user_id: OldId, place: Place) -> Option<OldId> {
     marks.iter().find(|m| (m.user_id, m.channel_id, m.thread_root) == (user_id, place.0, place.1)).map(|m| m.message_id)
 }
 
@@ -94,15 +94,15 @@ pub fn take(marks: &mut Vec<ReadMark>, mark: ReadMark) {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     /// By place, the newest message the person read there. A thread they have read in is one of theirs.
-    read: HashMap<Place, Id>,
+    read: HashMap<Place, OldId>,
     /// By place, the newest message there that may be new to the person.
-    newest: HashMap<Place, Id>,
+    newest: HashMap<Place, OldId>,
 }
 
 /// Whether a reply may be new to the person: it is in one of their threads (`follows_thread`: any thread of a direct
 /// conversation; elsewhere, one whose first message they wrote or one they have read in), or it mentions them by their
 /// handle (`mentions`). The server counts by the same two (`reads::states`).
-pub fn theirs(me: Id, handle: &str, direct: bool, reply: &Message, root: Option<&Message>, read_in: bool) -> bool {
+pub fn theirs(me: OldId, handle: &str, direct: bool, reply: &Message, root: Option<&Message>, read_in: bool) -> bool {
     follows_thread(direct, root.is_some_and(|root| root.author_id == me), read_in) || mentions(&reply.body, handle)
 }
 
@@ -120,8 +120,8 @@ impl Standing {
         // A thread it lists nothing new in has nothing new, as far as the server knew: what the page heard past that
         // stays. (Outside threads the person's mark, always listed, says it.)
         let Some(upto) = state.upto else { return };
-        let listed = |channel: Id| state.at((channel, None)).is_some();
-        let done: Vec<(Place, Id)> = self
+        let listed = |channel: OldId| state.at((channel, None)).is_some();
+        let done: Vec<(Place, OldId)> = self
             .newest
             .iter()
             .filter(|(place, newest)| place.1.is_some() && listed(place.0) && **newest <= upto)
@@ -134,19 +134,19 @@ impl Standing {
     }
 
     /// Keeps only the conversations the person is in.
-    pub fn keep_only(&mut self, channels: &HashSet<Id>) {
+    pub fn keep_only(&mut self, channels: &HashSet<OldId>) {
         self.read.retain(|place, _| channels.contains(&place.0));
         self.newest.retain(|place, _| channels.contains(&place.0));
     }
 
     /// The person has read `place` up to `message` (a thread: it is one of theirs from then on).
-    pub fn read_to(&mut self, place: Place, message: Id) {
+    pub fn read_to(&mut self, place: Place, message: OldId) {
         let read = self.read.entry(place).or_insert(message);
         *read = (*read).max(message);
     }
 
     /// Whether the person has read `place` up to `message` already.
-    pub fn has_read(&self, place: Place, message: Id) -> bool {
+    pub fn has_read(&self, place: Place, message: OldId) -> bool {
         self.read.get(&place).is_some_and(|read| *read >= message)
     }
 
@@ -156,7 +156,7 @@ impl Standing {
     }
 
     /// Something that may be new to the person came to `place`: `message`.
-    fn wrote(&mut self, place: Place, message: Id) {
+    fn wrote(&mut self, place: Place, message: OldId) {
         let newest = self.newest.entry(place).or_insert(message);
         *newest = (*newest).max(message);
     }
@@ -169,14 +169,14 @@ impl Standing {
 
     /// Whether something new to the person came to `channel` past what they read there, outside threads or in one of
     /// their threads: a reply newer than the conversation as they last looked at it (`glanced`).
-    pub fn is_unread(&self, channel: Id) -> bool {
+    pub fn is_unread(&self, channel: OldId) -> bool {
         self.is_place_unread((channel, None)) || self.glanced(channel).is_some()
     }
 
     /// The newest reply new to the person in one of their threads in `channel` that is newer than the conversation as
     /// they last looked at it (its mark outside threads), if one is: shown, the conversation is looked at up to it
     /// (`follow`), and the thread's new replies show as its dot, no longer as the conversation unread.
-    pub fn glanced(&self, channel: Id) -> Option<Id> {
+    pub fn glanced(&self, channel: OldId) -> Option<OldId> {
         self.newest
             .iter()
             .filter(|(place, newest)| {
@@ -190,7 +190,7 @@ impl Standing {
     }
 
     /// The conversations unread.
-    pub fn unread(&self) -> HashSet<Id> {
+    pub fn unread(&self) -> HashSet<OldId> {
         self.newest.keys().map(|place| place.0).filter(|id| self.is_unread(*id)).collect()
     }
 
@@ -204,7 +204,7 @@ impl Standing {
     /// are not), outside threads or a reply that may be new to them (`theirs`); the person's own read mark (read on
     /// this device or another); a message deleted; a conversation left. Says whether the server must be asked again:
     /// the newest message new to them in a place was deleted, and what came before it may still be new.
-    pub fn hear(&mut self, me: Id, handle: &str, direct: bool, event: &Event) -> bool {
+    pub fn hear(&mut self, me: OldId, handle: &str, direct: bool, event: &Event) -> bool {
         match event {
             Event::MessagePosted { message, root } if !message.is_own(me) => {
                 let place = message.place();
@@ -384,9 +384,9 @@ pub fn receipts_view(store: Store, readers: ReadSignal<Vec<ReadMark>>) -> View {
 
 thread_local! {
     /// How far the server was told the person read, by person and place.
-    static TOLD: RefCell<HashMap<(Id, Place), Id>> = RefCell::new(HashMap::new());
+    static TOLD: RefCell<HashMap<(OldId, Place), OldId>> = RefCell::new(HashMap::new());
     /// What is to be told, once the wait is over.
-    static WANTED: RefCell<HashMap<Place, Id>> = RefCell::new(HashMap::new());
+    static WANTED: RefCell<HashMap<Place, OldId>> = RefCell::new(HashMap::new());
     /// Whether a wait is under way.
     static WAITING: Cell<bool> = const { Cell::new(false) };
     /// Whether the page's listeners are set (once for its life).
@@ -459,7 +459,7 @@ pub fn follow(store: Store) {
 }
 
 /// Whether the server knows the person read `place` up to `message` already: it said so, or was told so.
-fn known(store: Store, place: Place, message: Id) -> bool {
+fn known(store: Store, place: Place, message: OldId) -> bool {
     let me = store.me_id();
     let said = store.reads.with_untracked(|marks| mark_of(marks, me, place));
     let told = TOLD.with(|t| t.borrow().get(&(me, place)).copied());
@@ -468,7 +468,7 @@ fn known(store: Store, place: Place, message: Id) -> bool {
 
 /// The person has read `place` up to `message`: it is no longer unread here at once, and the server hears it after the
 /// wait, unless it knows already (then tells their other devices).
-fn want(store: Store, place: Place, message: Id) {
+fn want(store: Store, place: Place, message: OldId) {
     if !store.standing.with_untracked(|s| s.has_read(place, message)) {
         store.standing.update(|s| s.read_to(place, message));
     }
@@ -493,7 +493,7 @@ fn want(store: Store, place: Place, message: Id) {
 }
 
 /// Tells the server the person read `place` up to `message`, unless it knows already (told again only if it failed).
-fn tell(store: Store, place: Place, message: Id) {
+fn tell(store: Store, place: Place, message: OldId) {
     if known(store, place, message) {
         return;
     }
@@ -518,12 +518,12 @@ mod tests {
 
     use super::*;
 
-    const ME: Id = 1;
-    const BO: Id = 2;
-    const CLAUDE: Id = 3;
-    const GONE: Id = 4;
+    const ME: OldId = 1;
+    const BO: OldId = 2;
+    const CLAUDE: OldId = 3;
+    const GONE: OldId = 4;
 
-    fn mark(user_id: Id, thread_root: Option<Id>, message_id: Id, at: Timestamp) -> ReadMark {
+    fn mark(user_id: OldId, thread_root: Option<OldId>, message_id: OldId, at: Timestamp) -> ReadMark {
         ReadMark { user_id, channel_id: 7, thread_root, message_id, at }
     }
 
@@ -535,7 +535,7 @@ mod tests {
         let marks = [mark(BO, None, 14, 500), mark(CLAUDE, None, 12, 400), mark(ME, None, 15, 600)];
         let under = receipts(&shown, ME, &members, &marks, None);
         // Both read 12, and not 15: under 12, in the order they read. Never oneself; nobody under 10 or 15.
-        let readers: Vec<Id> = under[&12].iter().map(|m| m.user_id).collect();
+        let readers: Vec<OldId> = under[&12].iter().map(|m| m.user_id).collect();
         assert_eq!(readers, [CLAUDE, BO]);
         assert_eq!(under.len(), 1);
 
@@ -564,7 +564,7 @@ mod tests {
         assert!(receipts(&[(11, BO)], ME, &[ME, BO], &marks, Some(10)).is_empty());
     }
 
-    fn posted(id: Id, author_id: Id, thread_root: Option<Id>) -> Event {
+    fn posted(id: OldId, author_id: OldId, thread_root: Option<OldId>) -> Event {
         let message = serde_json::from_value(serde_json::json!({
             "id": id, "channel_id": 7, "author_id": author_id, "thread_root": thread_root, "body": "",
             "created_at": 0, "edited_at": null, "reply_count": 0,
@@ -583,7 +583,7 @@ mod tests {
 
     /// A message outside threads posted in #7 as from `author_id`, with these fields besides (a push's record, a notice
     /// of Polybius's).
-    fn posted_with(id: Id, author_id: Id, fields: serde_json::Value) -> Event {
+    fn posted_with(id: OldId, author_id: OldId, fields: serde_json::Value) -> Event {
         let mut message = serde_json::json!({
             "id": id, "channel_id": 7, "author_id": author_id, "thread_root": null, "body": "",
             "created_at": 0, "edited_at": null, "reply_count": 0,
@@ -593,7 +593,7 @@ mod tests {
     }
 
     /// The record of a change to the repository that `made_by` made (none: a record from before that was kept).
-    fn record(made_by: Option<Id>) -> serde_json::Value {
+    fn record(made_by: Option<OldId>) -> serde_json::Value {
         serde_json::json!({ "push": { "repository": "polybius", "refs": [], "made_by": made_by } })
     }
 
@@ -636,17 +636,17 @@ mod tests {
     }
 
     /// Where the person stands in a place, as the server says it: their mark there, and the newest message new to them.
-    fn at(channel_id: Id, thread_root: Option<Id>, read: Option<Id>, newest: Option<Id>) -> PlaceState {
+    fn at(channel_id: OldId, thread_root: Option<OldId>, read: Option<OldId>, newest: Option<OldId>) -> PlaceState {
         PlaceState { channel_id, thread_root, read, newest }
     }
 
     /// The server's word: where the person stands in these places, and the newest message it knew of.
-    fn said(places: &[PlaceState], upto: Option<Id>) -> ReadState {
+    fn said(places: &[PlaceState], upto: Option<OldId>) -> ReadState {
         ReadState { places: places.to_vec(), upto }
     }
 
     /// The server's word of #7 outside threads alone.
-    fn state(read: Option<Id>, newest: Option<Id>) -> ReadState {
+    fn state(read: Option<OldId>, newest: Option<OldId>) -> ReadState {
         said(&[at(7, None, read, newest)], None)
     }
 
@@ -714,7 +714,7 @@ mod tests {
     }
 
     /// A reply in #7's thread `root` (its first message `root_author`'s), saying `body`.
-    fn replied(id: Id, author_id: Id, root: Id, root_author: Id, body: &str) -> Event {
+    fn replied(id: OldId, author_id: OldId, root: OldId, root_author: OldId, body: &str) -> Event {
         let message = serde_json::from_value(serde_json::json!({
             "id": id, "channel_id": 7, "author_id": author_id, "thread_root": root, "body": body,
             "created_at": 0, "edited_at": null, "reply_count": 0,

@@ -3,7 +3,7 @@
 //! channel), and the server's graphics cards. Each change is saved at once, and applies from the agent's next piece of
 //! work; the server refuses a folder no agent may be given, and says why.
 
-use polybius_protocol::{AgentArchiving, AgentFolder, AgentFolders, AgentGpu, ChannelKind, Id};
+use polybius_protocol::{AgentArchiving, AgentFolder, AgentFolders, AgentGpu, ChannelKind, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -21,7 +21,7 @@ use crate::{
 enum Access {
     ReadOnly,
     Admin,
-    Channel(Id),
+    Channel(OldId),
 }
 
 impl Access {
@@ -45,7 +45,7 @@ impl Access {
 
 /// The ways to have a folder: read only, written to for the admin, or for each channel's people (`channels`: their ids
 /// and names).
-fn access_choices(channels: &[(Id, String)]) -> Vec<Choice<Access>> {
+fn access_choices(channels: &[(OldId, String)]) -> Vec<Choice<Access>> {
     let mut choices =
         vec![Choice::new(Access::ReadOnly, tr("Read only")), Choice::new(Access::Admin, tr("Read and write for you"))];
     choices.extend(channels.iter().map(|(id, name)| {
@@ -55,7 +55,7 @@ fn access_choices(channels: &[(Id, String)]) -> Vec<Choice<Access>> {
 }
 
 /// The agent `agent`'s server folders: each with how it has it and a way to take it away, and a field to add one.
-pub fn folders_section(store: Store, agent: Id) -> View {
+pub fn folders_section(store: Store, agent: OldId) -> View {
     let folders = create_signal(None::<Vec<AgentFolder>>);
     let path = move || format!("/api/agents/{agent}/folders");
     spawn_local(async move {
@@ -171,7 +171,7 @@ pub fn folders_section(store: Store, agent: Id) -> View {
 }
 
 /// The agent `agent`'s "Graphics cards" switch, with a word when the server has none.
-pub fn gpu_switch(store: Store, agent: Id) -> View {
+pub fn gpu_switch(store: Store, agent: OldId) -> View {
     let gpu = create_signal(None::<AgentGpu>);
     let path = move || format!("/api/agents/{agent}/gpu");
     spawn_local(async move {
@@ -216,7 +216,7 @@ pub fn gpu_switch(store: Store, agent: Id) -> View {
 
 /// The agent `agent`'s "Archive files and folders" switch (the heads): its `archive` tool, for the channels whoever it
 /// works for may change.
-pub fn archiving_switch(store: Store, agent: Id) -> View {
+pub fn archiving_switch(store: Store, agent: OldId) -> View {
     let archiving = create_signal(None::<AgentArchiving>);
     let path = move || format!("/api/agents/{agent}/archiving");
     spawn_local(async move {

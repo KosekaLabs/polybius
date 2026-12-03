@@ -8,7 +8,7 @@
 //! 100K to 1M (250K until a head sets it), typed, or 50K less or more a press away.
 
 use polybius_protocol::{
-    CONTEXT_WINDOW_STEP, ContextWindow, Id, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,
+    CONTEXT_WINDOW_STEP, ContextWindow, OldId, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,
     MIN_IDLE_COMPACT,
 };
 use sycamore::prelude::*;
@@ -50,7 +50,7 @@ fn in_thousands(tokens: u64) -> String {
 }
 
 /// The agent `agent`'s context window: its thousands of tokens, a step less or more beside them.
-pub fn window_menu(store: Store, agent: Id) -> View {
+pub fn window_menu(store: Store, agent: OldId) -> View {
     let window = create_signal(None::<Option<u64>>);
     let automatic = create_signal(0_u64);
     let choose_automatic = create_signal(false);
@@ -152,7 +152,7 @@ pub fn window_menu(store: Store, agent: Id) -> View {
 
 /// Past how much context the agent `agent`'s sessions are compacted, in thousands of tokens: a field between 50K less
 /// and more.
-pub fn idle_stepper(store: Store, agent: Id) -> View {
+pub fn idle_stepper(store: Store, agent: OldId) -> View {
     let mark = create_signal(None::<u64>);
     // What the field shows: the mark, or what is being typed until it is saved.
     let typed = create_signal(String::new());

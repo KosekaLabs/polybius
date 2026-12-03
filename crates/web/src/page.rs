@@ -21,7 +21,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use js_sys::{Function, Object, Reflect};
-use polybius_protocol::{DataListing, Id};
+use polybius_protocol::{DataListing, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -269,7 +269,7 @@ impl Reading {
     }
 
     /// The server's route for it, in the data folder of `channel`.
-    fn url(self, channel: Id, path: &str) -> String {
+    fn url(self, channel: OldId, path: &str) -> String {
         let path = crate::markdown::encode(path);
         match self {
             Reading::Read => format!("/api/channels/{channel}/data/file?path={path}&largest={READ_LARGEST}"),
@@ -279,7 +279,7 @@ impl Reading {
 }
 
 /// Reads for the page: a file's text, or a folder's listing as a JavaScript value; else the sentence saying why not.
-async fn reading(how: Reading, channel: Id, path: &str) -> Result<JsValue, String> {
+async fn reading(how: Reading, channel: OldId, path: &str) -> Result<JsValue, String> {
     let url = how.url(channel, path);
     match how {
         Reading::Read => {
@@ -321,7 +321,7 @@ fn answer(page: &JsValue, id: &JsValue, result: Result<JsValue, String>) {
 /// the page shown in that frame, only with the mark it was given (`token`), only inside that channel's data folder, read
 /// only, `READS_AT_ONCE` at a time; the server then reads as the person viewing it, who must be in the channel. Ends with
 /// the scope.
-pub fn serve_data(frame: NodeRef, channel: Id, token: String) {
+pub fn serve_data(frame: NodeRef, channel: OldId, token: String) {
     let Some(window) = web_sys::window() else { return };
     let under_way = Rc::new(Cell::new(0usize));
     let asked = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {

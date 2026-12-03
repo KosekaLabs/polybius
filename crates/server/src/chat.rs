@@ -8,7 +8,7 @@ use axum::{
 };
 use polybius_protocol::words::words;
 use polybius_protocol::{
-    AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
+    AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, OldId, LineAnchor, Message, NewChannel,
     NewDirect, NewMessage, Push, Role, SentFrom, User, Via, Workspace,
     access::{self, Act, Standing},
     words::Notice,
@@ -90,7 +90,7 @@ fn message_from(row: &turso::Row) -> turso::Result<Message> {
         by_polybius,
         notice,
         sent_from: row.get::<Option<String>>(10)?.and_then(|json| serde_json::from_str(&json).ok()),
-        via: row.get::<Option<Id>>(11)?.map(|agent_id| polybius_protocol::Via {
+        via: row.get::<Option<OldId>>(11)?.map(|agent_id| polybius_protocol::Via {
             agent_id,
             asked_in: row.get(12).ok().flatten(),
             asked_thread: row.get(13).ok().flatten(),
@@ -103,14 +103,14 @@ fn kind_from(text: &str) -> ChannelKind {
 }
 
 /// The ids in a list SQLite's `group_concat` made (none for no list).
-fn ids(list: Option<String>) -> Vec<Id> {
+fn ids(list: Option<String>) -> Vec<OldId> {
     list.unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect()
 }
 
 /// A channel's members in the order they joined it (those who joined together, as when it was made, by id), from the
 /// `joined_at:user_id` list `group_concat` made: its own order is not to be relied on.
-fn members_by_join(list: Option<String>) -> Vec<Id> {
-    let mut joined: Vec<(i64, Id)> = list
+fn members_by_join(list: Option<String>) -> Vec<OldId> {
+    let mut joined: Vec<(i64, OldId)> = list
         .unwrap_or_default()
         .split(',')
         .filter_map(|pair| {
@@ -170,7 +170,7 @@ pub async fn all_channels(db: &Db) -> ApiResult<Vec<Channel>> {
 }
 
 /// The conversations `user` is in, channels (archived ones aside) and direct conversations alike.
-pub async fn conversations_of(db: &Db, user: Id) -> ApiResult<Vec<Channel>> {
+pub async fn conversations_of(db: &Db, user: OldId) -> ApiResult<Vec<Channel>> {
     channels_where(db, "c.archived_at IS NULL AND c.id IN (SELECT channel_id FROM members WHERE user_id = ?1)", [user]).await
 }
 
@@ -179,13 +179,13 @@ pub async fn archived_channels(db: &Db) -> ApiResult<Vec<Channel>> {
     channels_where(db, "c.kind = 'channel' AND c.archived_at IS NOT NULL", ()).await
 }
 
-pub async fn channel_by_id(db: &Db, id: Id) -> ApiResult<Option<Channel>> {
+pub async fn channel_by_id(db: &Db, id: OldId) -> ApiResult<Option<Channel>> {
     Ok(channels_where(db, "c.id = ?1", [id]).await?.pop())
 }
 
 /// The channel `id`, if `user` is in it; one they are not in answers as if it did not exist, as does an archived one
 /// (no one is in it).
-pub async fn accessible_channel(db: &Db, id: Id, user: &User) -> ApiResult<Channel> {
+pub async fn accessible_channel(db: &Db, id: OldId, user: &User) -> ApiResult<Channel> {
     channel_by_id(db, id)
         .await?
         .filter(|c| c.members.contains(&user.id) && c.archived_at.is_none())
@@ -193,11 +193,11 @@ pub async fn accessible_channel(db: &Db, id: Id, user: &User) -> ApiResult<Chann
 }
 
 /// Who should hear about a change in `channel`: its members.
-pub fn audience(channel: &Channel) -> Option<Vec<Id>> {
+pub fn audience(channel: &Channel) -> Option<Vec<OldId>> {
     Some(channel.members.clone())
 }
 
-pub async fn message_by_id(db: &Db, id: Id) -> ApiResult<Option<Message>> {
+pub async fn message_by_id(db: &Db, id: OldId) -> ApiResult<Option<Message>> {
     let mut message = {
         let conn = db.conn().await;
         let mut rows = conn.query(format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.id = ?1"), [id]).await?;
@@ -211,7 +211,7 @@ pub async fn message_by_id(db: &Db, id: Id) -> ApiResult<Option<Message>> {
 }
 
 /// The message `id` and its channel, if `user` may access them.
-pub async fn accessible_message(db: &Db, id: Id, user: &User) -> ApiResult<(Message, Channel)> {
+pub async fn accessible_message(db: &Db, id: OldId, user: &User) -> ApiResult<(Message, Channel)> {
     let not_found = || ApiError::NotFound("This message does not exist.".into());
     let message = message_by_id(db, id).await?.ok_or_else(not_found)?;
     let channel = channel_by_id(db, message.channel_id)
@@ -223,7 +223,7 @@ pub async fn accessible_message(db: &Db, id: Id, user: &User) -> ApiResult<(Mess
 
 /// Puts `user_id` in `channel` if they are not in it yet, and tells its members (the newcomer among them, who hears the
 /// channels' order first, so it lands in its place). Returns the channel as it now is. No one joins an archived channel (the agent bringing its work in, say): it answers as gone.
-pub async fn add_member(state: &AppState, channel: Channel, user_id: Id) -> ApiResult<Channel> {
+pub async fn add_member(state: &AppState, channel: Channel, user_id: OldId) -> ApiResult<Channel> {
     if channel.members.contains(&user_id) && channel.archived_at.is_none() {
         return Ok(channel);
     }
@@ -344,7 +344,7 @@ pub async fn workspace(State(state): State<AppState>, CurrentUser(me): CurrentUs
     let (statuses, activities) = state
         .live
         .track(|tracker| (users.iter().map(|u| tracker.status(u.id, me.id, now)).collect(), tracker.activities_for(me.id)));
-    let places: std::collections::HashSet<Id> = channels.iter().map(|c| c.id).collect();
+    let places: std::collections::HashSet<OldId> = channels.iter().map(|c| c.id).collect();
     let drafts = state.live.drafts(|d| d.seen_by(me.id, &places));
     let live_drafts = crate::drafts::shares(&state.db, me.id).await;
     let version = crate::deploy::running(&state.layout);
@@ -404,7 +404,7 @@ pub async fn make_channel(
     display_name: &str,
     topic: &str,
     icon: Option<&str>,
-    mut members: Vec<Id>,
+    mut members: Vec<OldId>,
 ) -> ApiResult<Channel> {
     let display_name = clean_channel_name(display_name)?;
     let topic = clean_topic(topic);
@@ -486,14 +486,14 @@ pub async fn make_channel(
 }
 
 /// Sets how the channel `id`'s repository is versioned.
-async fn set_versioning(state: &AppState, id: Id, versioning: polybius_protocol::Versioning) -> ApiResult<()> {
+async fn set_versioning(state: &AppState, id: OldId, versioning: polybius_protocol::Versioning) -> ApiResult<()> {
     state.db.conn().await.execute("UPDATE channels SET versioning = ?1 WHERE id = ?2", (versioning.id(), id)).await?;
     Ok(())
 }
 
 /// The channel `id` for a change to the channel itself: `me` must be in it, and it must be a channel (a direct
 /// conversation has no name, icon or members to change).
-async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
+async fn channel_to_change(db: &Db, id: OldId, me: &User) -> ApiResult<Channel> {
     let channel = accessible_channel(db, id, me).await?;
     if channel.kind == ChannelKind::Direct {
         return Err(ApiError::BadRequest("A direct conversation has no name, icon or members to change.".into()));
@@ -503,7 +503,7 @@ async fn channel_to_change(db: &Db, id: Id, me: &User) -> ApiResult<Channel> {
 
 /// The channel `id` for a change only those who run it make (`act`: its name, icon or topic, who is in it): one of its
 /// leads, or a head, even one not in it. To anyone else not in it, it answers as if it did not exist.
-async fn channel_to_manage(db: &Db, id: Id, me: &User, act: Act) -> ApiResult<Channel> {
+async fn channel_to_manage(db: &Db, id: OldId, me: &User, act: Act) -> ApiResult<Channel> {
     let standing = Standing::of(me);
     let channel = channel_by_id(db, id)
         .await?
@@ -518,7 +518,7 @@ async fn channel_to_manage(db: &Db, id: Id, me: &User, act: Act) -> ApiResult<Ch
 
 /// The channel `id` for running it (who leads it, who is in it): a channel, not archived, that `access`'s person is in,
 /// or any for a head (from the settings, even one they are not in). Any other answers as if it did not exist.
-pub async fn channel_to_run(db: &Db, id: Id, access: &crate::access::Access) -> ApiResult<Channel> {
+pub async fn channel_to_run(db: &Db, id: OldId, access: &crate::access::Access) -> ApiResult<Channel> {
     channel_by_id(db, id)
         .await?
         .filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none())
@@ -531,7 +531,7 @@ pub async fn channel_to_run(db: &Db, id: Id, access: &crate::access::Access) -> 
 pub async fn edit_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<EditChannel>,
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
@@ -578,12 +578,12 @@ pub async fn edit_channel(
 }
 
 /// Where a channel's picture lives, beside the profile pictures.
-pub(crate) fn picture_path(state: &AppState, id: Id) -> std::path::PathBuf {
+pub(crate) fn picture_path(state: &AppState, id: OldId) -> std::path::PathBuf {
     state.layout.avatars().join(format!("channel-{id}"))
 }
 
 /// Removes a channel's picture, if it has one (its icon, or its hash, shows again).
-async fn drop_picture(state: &AppState, id: Id) -> ApiResult<()> {
+async fn drop_picture(state: &AppState, id: OldId) -> ApiResult<()> {
     state.db.conn().await.execute("UPDATE channels SET picture = NULL WHERE id = ?1", [id]).await?;
     let _ = tokio::fs::remove_file(picture_path(state, id)).await;
     Ok(())
@@ -594,7 +594,7 @@ async fn drop_picture(state: &AppState, id: Id) -> ApiResult<()> {
 pub async fn set_picture(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     body: axum::body::Body,
 ) -> ApiResult<Json<Channel>> {
     channel_to_manage(&state.db, id, &me, Act::EditChannel).await?;
@@ -618,7 +618,7 @@ pub async fn set_picture(
 pub async fn remove_picture(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
@@ -636,7 +636,7 @@ pub async fn remove_picture(
 pub async fn picture(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<axum::response::Response> {
     let not_found = || ApiError::NotFound("This channel has no picture.".into());
     accessible_channel(&state.db, id, &me).await?.picture.ok_or_else(not_found)?;
@@ -647,7 +647,7 @@ pub async fn picture(
 pub async fn invite_member(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<AddMember>,
 ) -> ApiResult<Json<Channel>> {
     to_completion(async move {
@@ -667,7 +667,7 @@ pub async fn invite_member(
 pub async fn remove_member(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path((id, user_id)): Path<(Id, Id)>,
+    Path((id, user_id)): Path<(OldId, OldId)>,
 ) -> ApiResult<StatusCode> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
@@ -682,7 +682,7 @@ pub async fn remove_member(
         }
         let users = all_users(&state.db).await?;
         // Only a head takes a head out (heads run every channel); and a channel keeps a lead.
-        let head = |id: Id| users.iter().any(|u| u.id == id && polybius_protocol::access::workspace_role(u) == Role::Head);
+        let head = |id: OldId| users.iter().any(|u| u.id == id && polybius_protocol::access::workspace_role(u) == Role::Head);
         if user_id != me.id && head(user_id) && !head(me.id) {
             return Err(ApiError::Forbidden("Only a head takes a head out of a channel.".into()));
         }
@@ -717,7 +717,7 @@ pub async fn remove_member(
 
 /// The direct conversation between `me` and `other` (`me` alone for notes to self), created the first time. Returns it
 /// and whether it was just created.
-pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(Channel, bool)> {
+pub async fn direct_between(state: &AppState, me: OldId, other: OldId) -> ApiResult<(Channel, bool)> {
     if let Some(existing) = direct_of(&state.db, me, other).await? {
         return Ok((existing, false));
     }
@@ -745,7 +745,7 @@ pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(C
 }
 
 /// The direct conversation between `me` and `other` (`me` alone for notes to self), if there is one.
-pub async fn direct_of(db: &Db, me: Id, other: Id) -> ApiResult<Option<Channel>> {
+pub async fn direct_of(db: &Db, me: OldId, other: OldId) -> ApiResult<Option<Channel>> {
     let mut wanted = vec![me, other];
     wanted.sort_unstable();
     wanted.dedup();
@@ -778,13 +778,13 @@ pub async fn open_direct(
 #[derive(Default, Deserialize)]
 pub struct Page {
     /// The thread to read (its first message, or a reply in it); none: the conversation outside threads.
-    thread: Option<Id>,
+    thread: Option<OldId>,
     /// Only messages older than this one.
-    before: Option<Id>,
+    before: Option<OldId>,
     /// Only messages newer than this one: the oldest of them (reading on towards the latest).
-    after: Option<Id>,
+    after: Option<OldId>,
     /// The messages around this one (a link to it followed): as many before it as after it, it among them.
-    around: Option<Id>,
+    around: Option<OldId>,
     limit: Option<i64>,
 }
 
@@ -795,7 +795,7 @@ pub struct Page {
 pub async fn list_messages(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Message>>> {
     accessible_channel(&state.db, id, &me).await?;
@@ -820,7 +820,7 @@ pub async fn list_messages(
 
 /// The messages of a place around the message `at`, oldest first: up to half of `limit` before it, it (when it is
 /// there), and up to half after it, so that a page shows it in the middle of what came before and after.
-pub async fn messages_around(db: &Db, channel_id: Id, thread_root: Option<Id>, at: Id, limit: i64) -> ApiResult<Vec<Message>> {
+pub async fn messages_around(db: &Db, channel_id: OldId, thread_root: Option<OldId>, at: OldId, limit: i64) -> ApiResult<Vec<Message>> {
     let half = (limit.clamp(2, MAX_PAGE) / 2).max(1);
     let mut messages = newest_before(db, channel_id, thread_root, at.saturating_add(1), Some(half + 1)).await?;
     messages.extend(oldest_after(db, channel_id, thread_root, at, half).await?);
@@ -829,7 +829,7 @@ pub async fn messages_around(db: &Db, channel_id: Id, thread_root: Option<Id>, a
 
 /// The messages of a place that came after the message `after`, oldest first: the first `limit` of them (never more
 /// than a page holds), to read on from there towards the latest.
-pub async fn oldest_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id, limit: i64) -> ApiResult<Vec<Message>> {
+pub async fn oldest_after(db: &Db, channel_id: OldId, thread_root: Option<OldId>, after: OldId, limit: i64) -> ApiResult<Vec<Message>> {
     let limit = limit.clamp(1, MAX_PAGE);
     let mut messages = {
         let conn = db.conn().await;
@@ -851,7 +851,7 @@ pub async fn oldest_after(db: &Db, channel_id: Id, thread_root: Option<Id>, afte
 pub async fn get_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Message>> {
     let gone = || ApiError::NotFound("This message does not exist, or is not in a conversation of yours.".into());
     let message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
@@ -862,7 +862,7 @@ pub async fn get_message(
 /// The condition on `messages m` of a place, given as the conversation `?1` and the thread `?2` (0 for none): the
 /// conversation outside threads, or the thread (its first message and its replies). Every reading of a place's
 /// messages goes by it; it is said so that each kind of place is read through its index.
-fn in_place(thread_root: Option<Id>) -> &'static str {
+fn in_place(thread_root: Option<OldId>) -> &'static str {
     match thread_root {
         None => "m.channel_id = ?1 AND ?2 = 0 AND m.thread_root IS NULL",
         Some(_) => "m.channel_id = ?1 AND (m.id = ?2 OR m.thread_root = ?2)",
@@ -873,25 +873,25 @@ fn in_place(thread_root: Option<Id>) -> &'static str {
 /// `before`, oldest first. At most `limit` of them (and never more than a page holds).
 pub async fn messages_before(
     db: &Db,
-    channel_id: Id,
-    thread_root: Option<Id>,
-    before: Id,
+    channel_id: OldId,
+    thread_root: Option<OldId>,
+    before: OldId,
     limit: i64,
 ) -> ApiResult<Vec<Message>> {
     newest_before(db, channel_id, thread_root, before, Some(limit.clamp(1, MAX_PAGE))).await
 }
 
 /// A place's messages, oldest first: its newest `limit`, or with none, all of them (a thread read whole).
-pub async fn messages_in(db: &Db, channel_id: Id, thread_root: Option<Id>, limit: Option<i64>) -> ApiResult<Vec<Message>> {
-    newest_before(db, channel_id, thread_root, Id::MAX, limit).await
+pub async fn messages_in(db: &Db, channel_id: OldId, thread_root: Option<OldId>, limit: Option<i64>) -> ApiResult<Vec<Message>> {
+    newest_before(db, channel_id, thread_root, OldId::MAX, limit).await
 }
 
 /// A place's messages older than `before`, oldest first: the newest `limit` of them, or all.
 async fn newest_before(
     db: &Db,
-    channel_id: Id,
-    thread_root: Option<Id>,
-    before: Id,
+    channel_id: OldId,
+    thread_root: Option<OldId>,
+    before: OldId,
     limit: Option<i64>,
 ) -> ApiResult<Vec<Message>> {
     let mut messages = {
@@ -918,9 +918,9 @@ async fn newest_before(
 /// newest `limit` of them (never more than a page holds).
 pub async fn messages_after(
     db: &Db,
-    channel_id: Id,
-    thread_root: Option<Id>,
-    after: Id,
+    channel_id: OldId,
+    thread_root: Option<OldId>,
+    after: OldId,
     limit: i64,
 ) -> ApiResult<Vec<Message>> {
     let limit = limit.clamp(1, MAX_PAGE);
@@ -942,7 +942,7 @@ pub async fn messages_after(
 
 /// The messages of a place up to the message `up_to` that were edited after the time `since`, oldest first (a page at
 /// most).
-pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_to: Id, since: i64) -> ApiResult<Vec<Message>> {
+pub async fn edited_after(db: &Db, channel_id: OldId, thread_root: Option<OldId>, up_to: OldId, since: i64) -> ApiResult<Vec<Message>> {
     let mut messages = {
         let conn = db.conn().await;
         let here = in_place(thread_root);
@@ -963,7 +963,7 @@ pub async fn edited_after(db: &Db, channel_id: Id, thread_root: Option<Id>, up_t
 
 /// Who wrote each message of a place after the message `after`, oldest first: its id, its author, when, and whether
 /// it is a commit notice (Polybius's words, posted as from its commits' author).
-pub async fn senders_after(db: &Db, channel_id: Id, thread_root: Option<Id>, after: Id) -> ApiResult<Vec<(Id, Id, i64, bool)>> {
+pub async fn senders_after(db: &Db, channel_id: OldId, thread_root: Option<OldId>, after: OldId) -> ApiResult<Vec<(OldId, OldId, i64, bool)>> {
     let conn = db.conn().await;
     let here = in_place(thread_root);
     let sql = format!(
@@ -982,7 +982,7 @@ pub async fn senders_after(db: &Db, channel_id: Id, thread_root: Option<Id>, aft
 pub async fn post_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     headers: axum::http::HeaderMap,
     Json(form): Json<NewMessage>,
 ) -> ApiResult<(StatusCode, Json<Message>)> {
@@ -1014,8 +1014,8 @@ fn valid_send_key(key: &str) -> bool {
 }
 
 /// The message `author` sent with the sending key `key`, if any.
-async fn sent_with(db: &Db, author: Id, key: &str) -> ApiResult<Option<Message>> {
-    let id: Option<Id> = {
+async fn sent_with(db: &Db, author: OldId, key: &str) -> ApiResult<Option<Message>> {
+    let id: Option<OldId> = {
         let conn = db.conn().await;
         let mut rows = conn.query("SELECT id FROM messages WHERE author_id = ?1 AND send_key = ?2", (author, key)).await?;
         match rows.next().await? {
@@ -1040,7 +1040,7 @@ struct Sent {
 /// again with the same key, the message it was (as it is now) comes back, posted and told to no one again.
 async fn post_keyed(
     state: &AppState,
-    id: Id,
+    id: OldId,
     me: &User,
     form: NewMessage,
     sent_from: Option<SentFrom>,
@@ -1069,14 +1069,14 @@ async fn post_keyed(
 
 /// Posts a message as `me` (a person, or an agent) in the conversation `id`, and tells everyone concerned.
 #[cfg(test)]
-pub async fn post_as(state: &AppState, id: Id, me: &User, form: NewMessage) -> ApiResult<(Message, Channel)> {
+pub async fn post_as(state: &AppState, id: OldId, me: &User, form: NewMessage) -> ApiResult<(Message, Channel)> {
     post_as_from(state, id, me, form, None, None).await
 }
 
 /// As `post_as`, sent from the device `sent_from`.
 async fn post_as_from(
     state: &AppState,
-    id: Id,
+    id: OldId,
     me: &User,
     form: NewMessage,
     sent_from: Option<SentFrom>,
@@ -1095,7 +1095,7 @@ async fn post_as_from(
 }
 
 /// A message's attachments (each once, at most 20) and its text (none, if it is only its attachments).
-fn clean_form(form: &NewMessage) -> ApiResult<(Vec<Id>, String)> {
+fn clean_form(form: &NewMessage) -> ApiResult<(Vec<OldId>, String)> {
     let mut attachments = form.attachments.clone();
     attachments.sort_unstable();
     attachments.dedup();
@@ -1108,7 +1108,7 @@ fn clean_form(form: &NewMessage) -> ApiResult<(Vec<Id>, String)> {
 }
 
 /// A message's text with only the marks of its own files, each once (`marks`): the files about to be sent with it, `attachments`, which are `uploader`'s own and unsent.
-async fn place_files(db: &Db, uploader: Id, attachments: &[Id], body: String) -> ApiResult<String> {
+async fn place_files(db: &Db, uploader: OldId, attachments: &[OldId], body: String) -> ApiResult<String> {
     if !polybius_protocol::marks::has_marks(&body) {
         return Ok(body);
     }
@@ -1119,7 +1119,7 @@ async fn place_files(db: &Db, uploader: Id, attachments: &[Id], body: String) ->
 /// A text with only the marks of `files` (a voice message's too: it sits where it was recorded), each once; empty, it is
 /// refused when the message would carry nothing else (`bare`).
 fn kept_marks(body: &str, files: &[Attachment], bare: bool) -> ApiResult<String> {
-    let placeable = |id: Id| files.iter().any(|a| a.id == id);
+    let placeable = |id: OldId| files.iter().any(|a| a.id == id);
     let kept = polybius_protocol::marks::clean(body, placeable);
     let kept = kept.trim_end();
     if kept.trim().is_empty() {
@@ -1134,7 +1134,7 @@ fn kept_marks(body: &str, files: &[Attachment], bare: bool) -> ApiResult<String>
 /// Posts a message, commenting on the line `anchor` of a pull request's changes if given (in its thread).
 pub async fn post_anchored(
     state: &AppState,
-    id: Id,
+    id: OldId,
     me: &User,
     form: NewMessage,
     anchor: Option<LineAnchor>,
@@ -1146,7 +1146,7 @@ pub async fn post_anchored(
 /// request: theirs (their name, in a place they may write, their notifications), shown as written through the agent.
 /// Their read mark and their draft there stay as they are: they did not write it then, and see it arrive. Whether
 /// they let the agents write for them, and whether the agent works for them, is the caller's to check.
-pub async fn post_via(state: &AppState, id: Id, person: &User, form: NewMessage, via: Via) -> ApiResult<(Message, Channel)> {
+pub async fn post_via(state: &AppState, id: OldId, person: &User, form: NewMessage, via: Via) -> ApiResult<(Message, Channel)> {
     if person.is_agent {
         return Err(ApiError::Forbidden("An agent writes only in a person's name.".into()));
     }
@@ -1161,7 +1161,7 @@ pub async fn post_via(state: &AppState, id: Id, person: &User, form: NewMessage,
 #[allow(clippy::too_many_arguments)]
 async fn post_anchored_from(
     state: &AppState,
-    id: Id,
+    id: OldId,
     me: &User,
     form: NewMessage,
     anchor: Option<LineAnchor>,
@@ -1260,9 +1260,9 @@ async fn post_anchored_from(
 /// of any message, as from Polybius; nobody's read mark moves, and no agent answers it.
 pub async fn post_notice(
     state: &AppState,
-    channel_id: Id,
+    channel_id: OldId,
     about: &User,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     notice: &Notice,
 ) -> ApiResult<Message> {
     let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
@@ -1302,7 +1302,7 @@ pub async fn post_notice(
 /// reader's language, standing as from `about` (who the change is for, else the channel's creator: someone always).
 /// Takes the workspace's writes while it writes it (so never call it with them held). Nobody is notified of it, and no
 /// agent answers it.
-pub async fn post_own_notice(state: &AppState, channel: &Channel, about: Id, notice: &Notice) -> ApiResult<Message> {
+pub async fn post_own_notice(state: &AppState, channel: &Channel, about: OldId, notice: &Notice) -> ApiResult<Message> {
     let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
     let record = notice_record(true, notice);
     let message_id = {
@@ -1321,7 +1321,7 @@ pub async fn post_own_notice(state: &AppState, channel: &Channel, about: Id, not
 
 /// Says a push in its channel, as whoever pushed: the conversation's members see it among the messages. Neither the
 /// agents nor notifications answer it (a commit's message mentioning someone is not said to them).
-pub async fn post_push(state: &AppState, channel_id: Id, me: &User, body: &str, push: &Push) -> ApiResult<Message> {
+pub async fn post_push(state: &AppState, channel_id: OldId, me: &User, body: &str, push: &Push) -> ApiResult<Message> {
     let channel = accessible_channel(&state.db, channel_id, me).await?;
     let message_id = insert_record(&state.db, channel.id, me.id, body, Some(push)).await?;
     announce(state, &channel, message_id).await
@@ -1329,7 +1329,7 @@ pub async fn post_push(state: &AppState, channel_id: Id, me: &User, body: &str, 
 
 /// Writes a record in a conversation (a push, a pull request's card), not yet told to anyone: what the record is
 /// attached to may still need writing (`announce` tells it).
-pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, push: Option<&Push>) -> ApiResult<Id> {
+pub async fn insert_record(db: &Db, channel_id: OldId, author_id: OldId, body: &str, push: Option<&Push>) -> ApiResult<OldId> {
     let json = push.map(serde_json::to_string).transpose().map_err(|_| ApiError::Internal)?;
     let body: String = body.chars().take(MAX_BODY).collect();
     let conn = db.conn().await;
@@ -1342,14 +1342,14 @@ pub async fn insert_record(db: &Db, channel_id: Id, author_id: Id, body: &str, p
 }
 
 /// Tells the conversation's members about a message just written.
-pub async fn announce(state: &AppState, channel: &Channel, message_id: Id) -> ApiResult<Message> {
+pub async fn announce(state: &AppState, channel: &Channel, message_id: OldId) -> ApiResult<Message> {
     let message = message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
     state.live.send(audience(channel), Event::MessagePosted { message: message.clone(), root: None });
     Ok(message)
 }
 
 /// Tells the conversation's members that a message changed (a pull request's card, as its pull request changes).
-pub async fn retell(state: &AppState, message_id: Id) -> ApiResult<()> {
+pub async fn retell(state: &AppState, message_id: OldId) -> ApiResult<()> {
     if let Some(message) = message_by_id(&state.db, message_id).await?
         && let Some(channel) = channel_by_id(&state.db, message.channel_id).await?
     {
@@ -1373,7 +1373,7 @@ async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 pub async fn edit_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<EditMessage>,
 ) -> ApiResult<Json<Message>> {
     to_completion(async move {
@@ -1502,7 +1502,7 @@ pub async fn edit_message(
 pub async fn delete_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<StatusCode> {
     to_completion(async move {
         let _gate = state.writes.lock().await;
@@ -1550,7 +1550,7 @@ pub async fn delete_message(
 }
 
 /// The messages `ids` that are still there, oldest first.
-pub async fn messages_by_ids(db: &Db, ids: &[Id]) -> ApiResult<Vec<Message>> {
+pub async fn messages_by_ids(db: &Db, ids: &[OldId]) -> ApiResult<Vec<Message>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1575,7 +1575,7 @@ pub async fn messages_by_ids(db: &Db, ids: &[Id]) -> ApiResult<Vec<Message>> {
 
 /// The messages of the conversations `channels` holding every one of `words` (in their text, or a voice message's
 /// transcript; letters' case aside), older than `before`: their ids, newest first, `limit` at most.
-pub async fn search_ids(state: &AppState, channels: &[Id], words: &[String], before: Id, limit: i64) -> ApiResult<Vec<Id>> {
+pub async fn search_ids(state: &AppState, channels: &[OldId], words: &[String], before: OldId, limit: i64) -> ApiResult<Vec<OldId>> {
     if channels.is_empty() || words.is_empty() {
         return Ok(Vec::new());
     }
@@ -1616,7 +1616,7 @@ pub async fn search_ids(state: &AppState, channels: &[Id], words: &[String], bef
         .await?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await? {
-        ids.push(row.get::<Id>(0)?);
+        ids.push(row.get::<OldId>(0)?);
     }
     Ok(ids)
 }
@@ -1714,7 +1714,7 @@ mod tests {
         let rename = |name: &str| EditChannel { display_name: Some(name.into()), ..EditChannel::default() };
         let old_folder = state.layout.channel(&first).unwrap();
         let edit =
-            |id: Id, name: &str| edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(id), Json(rename(name)));
+            |id: OldId, name: &str| edit_channel(State(state.clone()), CurrentUser(ada.clone()), Path(id), Json(rename(name)));
         let renamed = edit(first.id, "Fixture beta").await.unwrap().0;
         assert_eq!((renamed.name.as_str(), renamed.display_name.as_str()), ("fixture-beta", "Fixture beta"));
         // (Its folder, named by its identifier, never moves.)
@@ -1774,7 +1774,7 @@ mod tests {
         let rename = |name: &str| Json(EditChannel { display_name: Some(name.into()), ..EditChannel::default() });
         let edit = |who: &User, name: &str| edit_channel(State(state.clone()), me(who), Path(id), rename(name));
         let shown = || async { channel_by_id(&state.db, id).await.unwrap().unwrap().display_name };
-        let lead = |who: User, user: Id, on: bool| {
+        let lead = |who: User, user: OldId, on: bool| {
             let state = state.clone();
             async move {
                 let access = crate::access::tests::as_access(&state, &who).await;
@@ -1805,7 +1805,7 @@ mod tests {
         let removed = remove_member(State(state.clone()), me(bo), Path((id, cy.id))).await;
         assert!(removed.is_ok());
         let invite =
-            |who: &User, user: Id| invite_member(State(state.clone()), me(who), Path(id), Json(AddMember { user_id: user }));
+            |who: &User, user: OldId| invite_member(State(state.clone()), me(who), Path(id), Json(AddMember { user_id: user }));
         assert!(invite(bo, cy.id).await.is_ok());
         assert!(matches!(invite(cy, cy.id).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(remove_member(State(state.clone()), me(cy), Path((id, bo.id))).await, Err(ApiError::Forbidden(_))));
@@ -1860,7 +1860,7 @@ mod tests {
             post_as(&state, channel.id, who, form).await.unwrap().0
         };
         let members = async || channel_by_id(&state.db, channel.id).await.unwrap().unwrap().members;
-        let added = |user: Id| {
+        let added = |user: OldId| {
             let state = state.clone();
             let ada = ada.clone();
             async move {
@@ -1868,17 +1868,17 @@ mod tests {
                 invite_member(State(state), CurrentUser(ada), Path(channel.id), form).await.unwrap().0
             }
         };
-        let removed = |user: Id| {
+        let removed = |user: OldId| {
             let state = state.clone();
             let ada = ada.clone();
             async move { remove_member(State(state), CurrentUser(ada), Path((channel.id, user))).await.unwrap() }
         };
-        let raw = async |id: Id| -> String {
+        let raw = async |id: OldId| -> String {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT body FROM messages WHERE id = ?1", [id]).await.unwrap();
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
-        let shown = async |id: Id| messages_in(&state.db, channel.id, None, None).await.unwrap().into_iter().find(|m| m.id == id);
+        let shown = async |id: OldId| messages_in(&state.db, channel.id, None, None).await.unwrap().into_iter().find(|m| m.id == id);
 
         // A head mentions the agent, which is not in the channel: it is not made a member, and is not asked.
         let asking = say(ada, "@claude can you look at it?").await;
@@ -1916,7 +1916,7 @@ mod tests {
 
     #[test]
     fn a_broken_member_list_keeps_what_it_can() {
-        assert_eq!(members_by_join(None), Vec::<Id>::new());
+        assert_eq!(members_by_join(None), Vec::<OldId>::new());
         assert_eq!(members_by_join(Some("5:3,2:9,x:4,5:1,7".into())), [9, 1, 3]);
     }
 
@@ -1969,7 +1969,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let post = |body: String, attachments: Vec<Id>| {
+        let post = |body: String, attachments: Vec<OldId>| {
             post_as(&state, channel.id, ada, NewMessage { body, thread_root: None, attachments, anchor: None })
         };
 
@@ -2018,11 +2018,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let post = |body: &str, attachments: Vec<Id>| {
+        let post = |body: &str, attachments: Vec<OldId>| {
             post_as(&state, channel.id, ada, NewMessage { body: body.into(), thread_root: None, attachments, anchor: None })
         };
         let (note, _) = post("# Groceries", Vec::new()).await.unwrap();
-        let edit = |who: &User, body: String, attachments: Vec<Id>| {
+        let edit = |who: &User, body: String, attachments: Vec<OldId>| {
             edit_message(
                 State(state.clone()),
                 CurrentUser(who.clone()),
@@ -2115,7 +2115,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let edit = |who: &User, body: String, attachments: Vec<Id>, remove: Vec<Id>| {
+        let edit = |who: &User, body: String, attachments: Vec<OldId>, remove: Vec<OldId>| {
             let form = EditMessage { body, attachments, remove };
             edit_message(State(state.clone()), CurrentUser(who.clone()), Path(note.id), Json(form))
         };
@@ -2230,7 +2230,7 @@ mod tests {
         let (state, data, users) = crate::deploy::tests::people("place-pages").await;
         let (ada, bo) = (&users[0], &users[1]);
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id]).await.unwrap();
-        let say = async |who: &User, body: &str, thread_root: Option<Id>| {
+        let say = async |who: &User, body: &str, thread_root: Option<OldId>| {
             let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
             post_as(&state, channel.id, who, form).await.unwrap().0.id
         };
@@ -2260,13 +2260,13 @@ mod tests {
         assert_eq!(ids(messages_after(&state.db, channel.id, main, first, 9).await.unwrap()), [asked, third]);
         assert_eq!(ids(messages_after(&state.db, channel.id, replied, replies[0], 9).await.unwrap()), [replies[1], last]);
         let senders = senders_after(&state.db, channel.id, replied, asked).await.unwrap();
-        let wrote: Vec<(Id, Id)> = senders.iter().map(|s| (s.0, s.1)).collect();
+        let wrote: Vec<(OldId, OldId)> = senders.iter().map(|s| (s.0, s.1)).collect();
         assert_eq!(wrote, [(replies[0], bo.id), (replies[1], ada.id), (last, bo.id)]);
         // A thread of another conversation is not one here.
         assert!(messages_in(&state.db, other.id, replied, None).await.unwrap().is_empty());
         // As the pages ask for them: the conversation's latest outside threads; a thread (named by its first message
         // or by a reply in it), its latest too; and the page before a message.
-        let page = async |who: &User, of: Id, page: Page| {
+        let page = async |who: &User, of: OldId, page: Page| {
             list_messages(State(state.clone()), CurrentUser(who.clone()), Path(of), Query(page)).await.map(|Json(m)| ids(m))
         };
         assert_eq!(page(bo, channel.id, Page::default()).await.unwrap(), [first, asked, third]);
@@ -2316,7 +2316,7 @@ mod tests {
             .await
             .unwrap();
         let form =
-            |body: &str, attachments: Vec<Id>| NewMessage { body: body.into(), thread_root: None, attachments, anchor: None };
+            |body: &str, attachments: Vec<OldId>| NewMessage { body: body.into(), thread_root: None, attachments, anchor: None };
         let (first, _) = post_as(&state, channel.id, ada, form("First", vec![1])).await.unwrap();
         let _ = post_as(&state, channel.id, bo, form("Mine", vec![2])).await.unwrap();
         let (second, _) = post_as(&state, channel.id, ada, form("Second", Vec::new())).await.unwrap();

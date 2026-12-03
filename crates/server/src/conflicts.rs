@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    CommitSummary, Committed, ConflictFile, FileVersion, Id, MergePiece, PullConflicts, PullState, ResolvePull, Resolved,
+    CommitSummary, Committed, ConflictFile, FileVersion, OldId, MergePiece, PullConflicts, PullState, ResolvePull, Resolved,
 };
 
 use crate::{
@@ -443,7 +443,7 @@ fn note_of(notes: Option<&[(String, String)]>, unusual: bool, names: [(&str, &st
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<PullConflicts>> {
     let (pull, channel) = accessible_pull(&state, id, &me).await?;
     if pull.state != PullState::Open {
@@ -520,7 +520,7 @@ pub async fn list(
 pub async fn resolve(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<ResolvePull>,
 ) -> ApiResult<(StatusCode, Json<Committed>)> {
     to_completion(async move {

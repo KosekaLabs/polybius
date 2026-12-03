@@ -50,7 +50,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use serde_json::{Value, json};
 
 use crate::{db::Db, providers::Api};
@@ -70,8 +70,8 @@ const PASSED_BACK: [&str; 6] =
 
 /// What a token stands for: whose session, which provider (its address, its API, its key), and which models.
 struct Grant {
-    agent: Id,
-    provider: Id,
+    agent: OldId,
+    provider: OldId,
     api: Api,
     url: String,
     key: Option<String>,
@@ -116,8 +116,8 @@ impl Drop for Pass {
 /// `key`) and its `models` alone; what it uses is counted in `accounts`.
 pub fn issue(
     accounts: &Db,
-    agent: Id,
-    provider: Id,
+    agent: OldId,
+    provider: OldId,
     api: Api,
     url: &str,
     key: Option<String>,
@@ -828,7 +828,7 @@ pub(crate) mod tests {
     }
 
     /// The counts of what the agent used, once they are written (they are written after the answer has gone).
-    async fn counted(accounts: &Db, rows: usize) -> Vec<(Id, Id, i64, i64, i64)> {
+    async fn counted(accounts: &Db, rows: usize) -> Vec<(OldId, OldId, i64, i64, i64)> {
         let mut used = Vec::new();
         for _ in 0..50 {
             used = crate::providers::tests::used(accounts).await;

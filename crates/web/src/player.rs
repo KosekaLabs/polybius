@@ -23,7 +23,7 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Id, VOICE_SPEEDS, VoicePosition};
+use polybius_protocol::{OldId, VOICE_SPEEDS, VoicePosition};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -51,9 +51,9 @@ const FETCHING_AT_ONCE: usize = 2;
 /// The voice message the player holds: its attachment, its conversation, and who sent it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loaded {
-    pub attachment: Id,
-    pub channel: Id,
-    pub author: Id,
+    pub attachment: OldId,
+    pub channel: OldId,
+    pub author: OldId,
 }
 
 /// The player's state, shared through the context (`App`), alive as long as the page.
@@ -69,7 +69,7 @@ pub struct Player {
     /// Its speed, as an index into `VOICE_SPEEDS`.
     pub speed: Signal<usize>,
     /// Where the person stopped in each voice message known here, in seconds (none: at its start).
-    places: Signal<HashMap<Id, f64>>,
+    places: Signal<HashMap<OldId, f64>>,
 }
 
 #[wasm_bindgen]
@@ -146,24 +146,24 @@ struct Engine {
 /// The voice messages fetched ahead: each one's file, here (an object URL), the latest shown last.
 #[derive(Default)]
 struct Preloaded {
-    files: VecDeque<(Id, String)>,
+    files: VecDeque<(OldId, String)>,
     /// Those waiting to be fetched, and those on their way.
-    waiting: VecDeque<Id>,
-    fetching: Vec<Id>,
+    waiting: VecDeque<OldId>,
+    fetching: Vec<OldId>,
 }
 
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
     /// When each place last changed on this page: a place read from the server before that is not taken.
-    static CHANGED: RefCell<HashMap<Id, f64>> = RefCell::new(HashMap::new());
+    static CHANGED: RefCell<HashMap<OldId, f64>> = RefCell::new(HashMap::new());
     /// The voice messages shown now: their conversation, and how many views show them.
-    static SHOWN: RefCell<HashMap<Id, (Id, u32)>> = RefCell::new(HashMap::new());
+    static SHOWN: RefCell<HashMap<OldId, (OldId, u32)>> = RefCell::new(HashMap::new());
     /// When each conversation's places were last read.
-    static READ_AT: RefCell<HashMap<Id, f64>> = RefCell::new(HashMap::new());
+    static READ_AT: RefCell<HashMap<OldId, f64>> = RefCell::new(HashMap::new());
     /// The places set with the knob, each waiting a moment before it is saved.
-    static WAITING: RefCell<HashMap<Id, (i64, Timeout)>> = RefCell::new(HashMap::new());
+    static WAITING: RefCell<HashMap<OldId, (i64, Timeout)>> = RefCell::new(HashMap::new());
     /// The places to save, one request at a time so they reach the server in order; and whether one is on its way.
-    static QUEUE: RefCell<VecDeque<(Id, i64)>> = const { RefCell::new(VecDeque::new()) };
+    static QUEUE: RefCell<VecDeque<(OldId, i64)>> = const { RefCell::new(VecDeque::new()) };
     static SAVING: Cell<bool> = const { Cell::new(false) };
     /// Whether the microphone is open (a recording asked for or under way): the audio session then stays one that
     /// records (`microphone`).
@@ -174,14 +174,14 @@ thread_local! {
     static PLAYER: Cell<Option<Player>> = const { Cell::new(None) };
     /// The speed chosen for each voice message not playing, by its element's speed button (an index into
     /// `VOICE_SPEEDS`): it plays at that speed once started.
-    static CHOSEN: RefCell<HashMap<Id, usize>> = RefCell::new(HashMap::new());
+    static CHOSEN: RefCell<HashMap<OldId, usize>> = RefCell::new(HashMap::new());
     /// A voice message's bars being dragged: its element, its bars, and the pointer dragging them.
     static DRAG: RefCell<Option<(web_sys::HtmlElement, web_sys::Element, i32)>> = const { RefCell::new(None) };
 }
 
 /// How a voice message's element shows as it is drawn: whether it plays, where it is (in seconds: where it plays, if
 /// the player holds it; else where its person stopped), and its speed (an index into `VOICE_SPEEDS`).
-pub fn state_for(attachment: Id) -> (bool, f64, usize) {
+pub fn state_for(attachment: OldId) -> (bool, f64, usize) {
     let Some(player) = PLAYER.get() else { return (false, 0.0, 0) };
     let speed = player.speed_for(attachment);
     if player.holds_untracked(attachment) {
@@ -192,12 +192,12 @@ pub fn state_for(attachment: Id) -> (bool, f64, usize) {
 }
 
 /// The file of a voice message fetched ahead, if it is here.
-fn preloaded(attachment: Id) -> Option<String> {
+fn preloaded(attachment: OldId) -> Option<String> {
     PRELOADED.with_borrow(|p| p.files.iter().find(|(id, _)| *id == attachment).map(|(_, url)| url.clone()))
 }
 
 /// Fetches a voice message's file ahead, unless it is here or on its way; the oldest kept goes past `KEPT_FILES`.
-fn preload(attachment: Id) {
+fn preload(attachment: OldId) {
     let known = PRELOADED.with_borrow_mut(|p| {
         if let Some(index) = p.files.iter().position(|(id, _)| *id == attachment) {
             // (Shown again: it is kept the longest.)
@@ -251,7 +251,7 @@ fn fetch_next() {
 }
 
 /// A voice message's file, fetched whole and kept here as an object URL (none if it could not be).
-async fn fetch_file(attachment: Id) -> Option<String> {
+async fn fetch_file(attachment: OldId) -> Option<String> {
     let window = web_sys::window()?;
     let path = crate::api::ws_path(&format!("/api/files/{attachment}"));
     let response: web_sys::Response = JsFuture::from(window.fetch_with_str(&path)).await.ok()?.dyn_into().ok()?;
@@ -296,7 +296,7 @@ fn set_rate(rate: f64) {
 }
 
 /// A voice message's file: fetched ahead if it is here (it starts at once), else from the server.
-fn file_source(attachment: Id) -> String {
+fn file_source(attachment: OldId) -> String {
     preloaded(attachment).unwrap_or_else(|| crate::api::ws_path(&format!("/api/files/{attachment}")))
 }
 
@@ -318,7 +318,7 @@ fn to_ms(seconds: f64) -> i64 {
 /// before the page goes (reloaded, closed, ended by a phone in the background) is never cut off with it. A request
 /// cut off all the same, as a browser may, is no error of the app's: WebKit took one a reload cancelled for a crash.
 /// Its answer, or its failure, is awaited by who sends it.
-fn place_request(attachment: Id, ms: i64) -> Option<js_sys::Promise> {
+fn place_request(attachment: OldId, ms: i64) -> Option<js_sys::Promise> {
     let form = VoicePosition { attachment_id: attachment, position_ms: ms };
     let (window, body, headers) = (web_sys::window()?, serde_json::to_string(&form).ok()?, web_sys::Headers::new().ok()?);
     let _ = headers.set("content-type", "application/json");
@@ -336,7 +336,7 @@ fn place_request(attachment: Id, ms: i64) -> Option<js_sys::Promise> {
 }
 
 /// Saves a place, after those asked before it (one asked again before its turn goes once, as last asked).
-fn save(attachment: Id, ms: i64) {
+fn save(attachment: OldId, ms: i64) {
     WAITING.with_borrow_mut(|w| w.remove(&attachment));
     QUEUE.with_borrow_mut(|queue| {
         queue.retain(|(id, _)| *id != attachment);
@@ -357,7 +357,7 @@ fn save(attachment: Id, ms: i64) {
 }
 
 /// Saves a place as the page goes, at once, beside any still on their way (the page will not wait for them).
-fn save_as_page_goes(attachment: Id, ms: i64) {
+fn save_as_page_goes(attachment: OldId, ms: i64) {
     if let Some(request) = place_request(attachment, ms) {
         spawn_local(async move {
             let _ = JsFuture::from(request).await;
@@ -375,7 +375,7 @@ fn listen(audio: &Voice, event: &str, handler: impl FnMut() + 'static) {
 /// A message was deleted in a conversation (its attachments, as far as this page knew them): if the voice message the
 /// player holds was in it, it stops at once (nothing left to hear, and no place to keep). Held from a conversation
 /// whose messages this page does not hold, the server says whether it is still there.
-pub fn message_gone(channel: Id, attachments: &[Id]) {
+pub fn message_gone(channel: OldId, attachments: &[OldId]) {
     let Some(player) = PLAYER.get() else { return };
     let Some(loaded) = player.loaded.get_untracked() else { return };
     if attachments.contains(&loaded.attachment) {
@@ -511,8 +511,8 @@ impl Player {
                     save(attachment, ms);
                 }
             } else {
-                let channels: Vec<Id> = SHOWN.with_borrow(|s| {
-                    let mut channels: Vec<Id> = s.values().map(|(channel, _)| *channel).collect();
+                let channels: Vec<OldId> = SHOWN.with_borrow(|s| {
+                    let mut channels: Vec<OldId> = s.values().map(|(channel, _)| *channel).collect();
                     channels.sort_unstable();
                     channels.dedup();
                     channels
@@ -540,12 +540,12 @@ impl Player {
     }
 
     /// Whether the player holds this voice message (playing or paused).
-    pub fn holds(self, attachment: Id) -> bool {
+    pub fn holds(self, attachment: OldId) -> bool {
         self.loaded.with(|l| l.is_some_and(|l| l.attachment == attachment))
     }
 
     /// Notes a place here (the start forgets it), and that it changed now.
-    fn set_place(self, attachment: Id, seconds: f64) {
+    fn set_place(self, attachment: OldId, seconds: f64) {
         CHANGED.with_borrow_mut(|c| c.insert(attachment, now()));
         let ms = to_ms(seconds);
         self.places.update(|places| {
@@ -559,7 +559,7 @@ impl Player {
     }
 
     /// Keeps a place, here and on the server, now.
-    fn keep(self, attachment: Id, seconds: f64) {
+    fn keep(self, attachment: OldId, seconds: f64) {
         self.set_place(attachment, seconds);
         save(attachment, to_ms(seconds));
     }
@@ -620,12 +620,12 @@ impl Player {
         }
     }
 
-    fn holds_untracked(self, attachment: Id) -> bool {
+    fn holds_untracked(self, attachment: OldId) -> bool {
         self.loaded.with_untracked(|l| l.is_some_and(|l| l.attachment == attachment))
     }
 
     /// A voice message's speed: the player's if it holds that one, else the one chosen for it (1× until one is).
-    pub fn speed_for(self, attachment: Id) -> usize {
+    pub fn speed_for(self, attachment: OldId) -> usize {
         if self.holds_untracked(attachment) {
             self.speed.get_untracked()
         } else {
@@ -635,7 +635,7 @@ impl Player {
 
     /// The next speed for a voice message (its element's speed button: 1× after the fastest), at once if it is the one
     /// the player holds; else it starts at that speed. Answers the speed chosen.
-    pub fn next_speed(self, attachment: Id) -> usize {
+    pub fn next_speed(self, attachment: OldId) -> usize {
         let next = (self.speed_for(attachment) + 1) % VOICE_SPEEDS.len();
         CHOSEN.with_borrow_mut(|c| c.insert(attachment, next));
         if self.holds_untracked(attachment) {
@@ -656,7 +656,7 @@ impl Player {
     }
 
     /// Stops the voice message `attachment` if the player holds it, keeping no place: it is gone.
-    pub fn let_go(self, attachment: Id) {
+    pub fn let_go(self, attachment: OldId) {
         if !self.holds_untracked(attachment) {
             return;
         }
@@ -688,7 +688,7 @@ impl Player {
 
     /// Moves to a place in a voice message: where it plays, if the player holds it; else where it will start. Saved
     /// a moment later (the knob's drag moves it often), unless it plays (saved as it goes).
-    pub fn seek(self, attachment: Id, seconds: f64) {
+    pub fn seek(self, attachment: OldId, seconds: f64) {
         let held = self.holds_untracked(attachment);
         if held && let Some(audio) = audio() {
             audio.set_current_time(seconds);
@@ -706,7 +706,7 @@ impl Player {
     /// A voice message shows, in a conversation: its file is fetched ahead (`preload`), and its place is read with the
     /// conversation's (unless they were read a moment ago), and again whenever the page comes back in front while it
     /// shows.
-    pub fn shown(self, attachment: Id, channel: Id) {
+    pub fn shown(self, attachment: OldId, channel: OldId) {
         SHOWN.with_borrow_mut(|shown| shown.entry(attachment).or_insert((channel, 0)).1 += 1);
         preload(attachment);
         self.read_places(channel, false);
@@ -724,7 +724,7 @@ impl Player {
 
     /// Reads where the person stopped in a conversation's voice messages (`again`: even if read a moment ago). A place
     /// changed here since the reading began, and the one the player holds, stay as they are.
-    fn read_places(self, channel: Id, again: bool) {
+    fn read_places(self, channel: OldId, again: bool) {
         let asked = now();
         let fresh = READ_AT.with_borrow(|r| r.get(&channel).is_some_and(|at| asked - at < FRESH_MS));
         if fresh && !again {
@@ -738,7 +738,7 @@ impl Player {
                 return;
             };
             #[allow(clippy::cast_precision_loss)]
-            let mut found: HashMap<Id, Option<f64>> =
+            let mut found: HashMap<OldId, Option<f64>> =
                 list.iter().map(|p| (p.attachment_id, Some(p.position_ms as f64 / 1000.0))).collect();
             // Those shown here that the server does not list are at their start.
             SHOWN.with_borrow(|shown| {
@@ -769,7 +769,7 @@ impl Player {
 
 /// Which voice message plays from a conversation now: its sender, while one does (the conversation's id read by
 /// `channel`, none for an entry with no conversation yet).
-fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> ReadSignal<Option<Id>> {
+fn playing_from(player: Player, channel: impl Fn() -> Option<OldId> + 'static) -> ReadSignal<Option<OldId>> {
     create_selector(move || {
         let here = channel()?;
         if !player.playing.get() {
@@ -782,7 +782,7 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 /// The veil a sidebar entry's picture wears while a voice message from its conversation plays: the picture dimmed, a
 /// stop square in the accent over it, fading in and out. It goes inside the picture's frame (under a person's presence
 /// dot), with `stop_over_picture` as the button that stops it.
-pub fn stop_veil(channel: impl Fn() -> Option<Id> + 'static) -> View {
+pub fn stop_veil(channel: impl Fn() -> Option<OldId> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     view! {
@@ -794,7 +794,7 @@ pub fn stop_veil(channel: impl Fn() -> Option<Id> + 'static) -> View {
 
 /// The button over a sidebar entry's picture that stops the voice message playing from its conversation, there while
 /// one does: a sibling just before the entry's row (whose press would open the conversation). See `stop_veil`.
-pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> View {
+pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<OldId> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     let label = move || match from.get() {
@@ -856,7 +856,7 @@ fn show_on(chip: &web_sys::HtmlElement, playing: bool, at: f64, speed: usize, to
 }
 
 /// The elements of the voice message `id` on the page, in messages and in message boxes (all of them, with none).
-fn elements_of(id: Option<Id>) -> Vec<web_sys::HtmlElement> {
+fn elements_of(id: Option<OldId>) -> Vec<web_sys::HtmlElement> {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return Vec::new() };
     let selector = match id {
         Some(id) => format!(".voice-chip[data-voice=\"{id}\"], .pbx-voice[data-voice=\"{id}\"]"),
@@ -867,11 +867,11 @@ fn elements_of(id: Option<Id>) -> Vec<web_sys::HtmlElement> {
 }
 
 /// Where a voice message was sent from: its conversation and its sender.
-type Origin = (Id, Id);
+type Origin = (OldId, OldId);
 
 /// The voice message an element shows, its length as recorded (seconds), and where it was sent from (none in a live
 /// draft, where it does not play).
-fn voice_of(chip: &web_sys::Element) -> Option<(Id, f64, Option<Origin>)> {
+fn voice_of(chip: &web_sys::Element) -> Option<(OldId, f64, Option<Origin>)> {
     let number = |name: &str| chip.get_attribute(name).and_then(|v| v.parse::<i64>().ok());
     let id = number("data-voice")?;
     #[allow(clippy::cast_precision_loss)]
@@ -1015,7 +1015,7 @@ pub fn listen_for_voice_chips(player: Player) {
     let _ = document.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
     on_key.forget(); // lives as long as the page
     // The elements of what the player holds show it as it goes; the one it held before goes back to its place.
-    let shown = std::rc::Rc::new(Cell::new(None::<Id>));
+    let shown = std::rc::Rc::new(Cell::new(None::<OldId>));
     create_effect(move || {
         let loaded = player.loaded.get().map(|l| l.attachment);
         let playing = player.playing.get();

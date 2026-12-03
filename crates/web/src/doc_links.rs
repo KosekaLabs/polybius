@@ -196,9 +196,9 @@ fn named_in(url: &str, origin: Option<&str>, name: &str) -> Option<(Option<Strin
 
 /// A message's address, as a link or the page's own address has it (`/?m=<id>`, `w` if it names the workspace), on
 /// this server (`origin`, when written out in full) or relative: the workspace it names, and the message.
-pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::Id)> {
+pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::OldId)> {
     let (workspace, message) = named_in(url, origin, "m")?;
-    let message = message.parse::<polybius_protocol::Id>().ok().filter(|id| *id > 0)?;
+    let message = message.parse::<polybius_protocol::OldId>().ok().filter(|id| *id > 0)?;
     Some((workspace, message))
 }
 
@@ -222,7 +222,7 @@ pub fn absolute(address: &str) -> String {
 }
 
 /// A message's address, relative to the server: `/?w=<workspace>&m=<id>` (the workspace the page shows).
-pub fn message_address(id: polybius_protocol::Id) -> String {
+pub fn message_address(id: polybius_protocol::OldId) -> String {
     match crate::api::workspace() {
         Some(workspace) => format!("/?w={}&m={id}", encode(&workspace)),
         None => format!("/?m={id}"),
@@ -273,7 +273,7 @@ fn follow_named(href: &str, e: &web_sys::MouseEvent, workspace: Option<String>, 
 
 /// The message named in the page's address (`?m=…`), if any, taken out of it (the workspace stays named): shown once
 /// the workspace is in.
-pub fn message_in_address() -> Option<polybius_protocol::Id> {
+pub fn message_in_address() -> Option<polybius_protocol::OldId> {
     let (_, id) = parse_message_address(&web_sys::window()?.location().search().ok()?, None)?;
     forget_in_address("m");
     Some(id)
@@ -387,7 +387,7 @@ pub fn listen(store: Store) {
     on_open.forget(); // lives as long as the page
     let on_message = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
         #[allow(clippy::cast_possible_truncation)]
-        let Some(id) = e.detail().as_f64().map(|id| id as polybius_protocol::Id) else { return };
+        let Some(id) = e.detail().as_f64().map(|id| id as polybius_protocol::OldId) else { return };
         store.go_to_message(id);
     });
     let _ = window.add_event_listener_with_callback(OPEN_MESSAGE_EVENT, on_message.as_ref().unchecked_ref());
@@ -412,7 +412,7 @@ pub fn open(store: Store, link: DocLink) {
 }
 
 /// The channel of a document, by its id, when the person is in it.
-pub fn channel_of(store: Store, link: &DocLink) -> Option<polybius_protocol::Id> {
+pub fn channel_of(store: Store, link: &DocLink) -> Option<polybius_protocol::OldId> {
     let me = store.me_id();
     store.channels.with_untracked(|channels| {
         channels.iter().find(|c| c.name.eq_ignore_ascii_case(&link.channel) && c.members.contains(&me)).map(|c| c.id)

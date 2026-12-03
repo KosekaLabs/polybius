@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use polybius_protocol::{
-    Id, Timestamp,
+    OldId, Timestamp,
     mirror::{AddressRewrite, GITHUB, GITHUB_OF, Replacement},
 };
 
@@ -282,7 +282,7 @@ fn address_like(text: &str) -> bool {
 /// Names, by their id, the party of each `github:username` rule that names none (kept before rules named theirs, or
 /// naming a username no one had then): whoever has that username now (`parties`: each one's id and username), as such
 /// a rule is read until then (see `Rewriter::rewrite`). Whether any changed.
-pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(Id, &str)]) -> bool {
+pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(OldId, &str)]) -> bool {
     let mut changed = false;
     for rule in rules.iter_mut().filter(|r| r.party.is_none()) {
         let Some(name) = rule.to.strip_prefix(GITHUB_OF) else { continue };
@@ -305,7 +305,7 @@ pub fn with_parties(rules: &mut [AddressRewrite], parties: &[(Id, &str)]) -> boo
 pub fn clean_rewrites(
     given: &[AddressRewrite],
     before: &[AddressRewrite],
-    parties: &[(Id, &str)],
+    parties: &[(OldId, &str)],
 ) -> Result<Vec<AddressRewrite>, String> {
     let mut kept: Vec<AddressRewrite> = Vec::new();
     for rewrite in given {
@@ -560,16 +560,16 @@ pub struct Owner {
 #[derive(Clone, Debug, Default)]
 pub struct Owners {
     authors: Authors,
-    parties: HashMap<Id, Owner>,
+    parties: HashMap<OldId, Owner>,
 }
 
 impl Owners {
-    pub fn new(authors: Authors, parties: HashMap<Id, Owner>) -> Self {
+    pub fn new(authors: Authors, parties: HashMap<OldId, Owner>) -> Self {
         Owners { authors, parties }
     }
 
     /// The party whose `address` was at `at`.
-    pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
+    pub fn party(&self, address: &str, at: Timestamp) -> Option<OldId> {
         self.authors.party(address, at)
     }
 
@@ -607,7 +607,7 @@ impl Rewriter {
     }
 
     /// The party whose `address` was at `at`.
-    pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
+    pub fn party(&self, address: &str, at: Timestamp) -> Option<OldId> {
         self.owners.party(address, at)
     }
 
@@ -792,7 +792,7 @@ mod tests {
     }
 
     /// Parties (each their id, username and GitHub address, if linked), with who held which handle when.
-    fn owners(parties: &[(Id, &str, Option<&str>)], history: &[crate::handle_history::Held]) -> Owners {
+    fn owners(parties: &[(OldId, &str, Option<&str>)], history: &[crate::handle_history::Held]) -> Owners {
         let users: Vec<polybius_protocol::User> = parties
             .iter()
             .map(|(id, username, _)| polybius_protocol::User {
@@ -859,7 +859,7 @@ mod tests {
     #[test]
     fn an_address_at_the_host_is_rewritten_as_whose_it_was_then() {
         // Ada (1) was @bo until 1000 s, then @ada; Bo (2) took @bo at 2000 s. Both linked GitHub.
-        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,
@@ -893,7 +893,7 @@ mod tests {
     fn an_agent_s_address_is_rewritten_as_its_own_though_another_workspace_s_agent_shares_it() {
         // This workspace's agent Aria (1) was made @aria at 0, its GitHub linked; another workspace's (9) at 1000 s,
         // under the same handle.
-        let agent = |user: Id, workspace: Id, since: Timestamp| crate::handle_history::Held {
+        let agent = |user: OldId, workspace: OldId, since: Timestamp| crate::handle_history::Held {
             user,
             handle: "aria".into(),
             since,
@@ -953,7 +953,7 @@ mod tests {
     #[test]
     fn a_rewrite_naming_someone_follows_them_through_renames() {
         // Ada (1) was @ada when the rule was kept; she is @adele from 1000 s, and Bo (2), once @bo, took @ada at 2000 s.
-        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,
@@ -974,7 +974,7 @@ mod tests {
         assert_eq!(kept[0].party, Some(1));
         let now = [(1, "adele"), (2, "ada")];
         let named = |given: AddressRewrite, before: &[AddressRewrite]| clean_rewrites(&[given], before, &now).unwrap()[0].party;
-        let of = |to: &str, party: Id| AddressRewrite { party: Some(party), ..rule(to) };
+        let of = |to: &str, party: OldId| AddressRewrite { party: Some(party), ..rule(to) };
         // Given back as a page showed it, before her rename or after, it names her still: even from a page left open
         // across a second rename (to @adeline) and Bo taking @adele.
         assert_eq!(named(of("github:ada", 1), &kept), Some(1));

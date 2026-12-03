@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Channel, Id, User, WAKE_AWAY_MINUTES};
+use polybius_protocol::{Channel, OldId, User, WAKE_AWAY_MINUTES};
 
 use crate::{AppState, db::Db, error::ApiError, jobs::Job, presence::Back, told::Delivered};
 
@@ -40,7 +40,7 @@ pub const TOLD: &str = "\n\nWhen someone comes back online after a while away, P
 const OFFLINE: &str = "people_offline_since";
 
 /// Since when each person with no page open has had none, as stored (`presence` keeps it, and stores it as it changes).
-pub async fn offline_stored(db: &Db) -> Vec<(Id, i64)> {
+pub async fn offline_stored(db: &Db) -> Vec<(OldId, i64)> {
     let kept = crate::db::setting(db, OFFLINE).await.ok().flatten();
     kept.and_then(|json| {
         serde_json::from_str(&json)
@@ -51,7 +51,7 @@ pub async fn offline_stored(db: &Db) -> Vec<(Id, i64)> {
 }
 
 /// Stores since when each person with no page open has had none.
-pub async fn keep_offline(db: &Db, offline: &[(Id, i64)]) {
+pub async fn keep_offline(db: &Db, offline: &[(OldId, i64)]) {
     let Ok(json) = serde_json::to_string(offline) else { return };
     if let Err(e) = crate::db::set_setting(db, OFFLINE, Some(&json)).await {
         tracing::warn!("Could not store since when people have been offline: {e}");
@@ -181,7 +181,7 @@ mod tests {
 
     const MINUTE: i64 = 60_000;
 
-    fn back(user: Id, offline_since: i64, at: i64) -> Back {
+    fn back(user: OldId, offline_since: i64, at: i64) -> Back {
         Back { user, at, offline_since }
     }
 

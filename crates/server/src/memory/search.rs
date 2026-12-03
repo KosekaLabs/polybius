@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 
 /// BM25's two settings: how fast a word's weight saturates as it repeats, and how much a long document is held back.
 const K1: f64 = 1.2;
@@ -25,12 +25,12 @@ pub fn words(text: &str) -> Vec<String> {
 
 /// The documents matching `query`, best first, each with its score (only those with a word of the query; among equal
 /// scores, the one listed later first, as documents are listed oldest first).
-pub fn rank(query: &str, documents: &[(Id, String)]) -> Vec<(Id, f64)> {
+pub fn rank(query: &str, documents: &[(OldId, String)]) -> Vec<(OldId, f64)> {
     let terms: HashSet<String> = words(query).into_iter().collect();
     if terms.is_empty() || documents.is_empty() {
         return Vec::new();
     }
-    let counted: Vec<(Id, HashMap<String, usize>, usize)> = documents
+    let counted: Vec<(OldId, HashMap<String, usize>, usize)> = documents
         .iter()
         .map(|(id, text)| {
             let words = words(text);
@@ -54,7 +54,7 @@ pub fn rank(query: &str, documents: &[(Id, String)]) -> Vec<(Id, f64)> {
             (term, (1.0 + (n - df + 0.5) / (df + 0.5)).ln())
         })
         .collect();
-    let mut scored: Vec<(usize, Id, f64)> = counted
+    let mut scored: Vec<(usize, OldId, f64)> = counted
         .iter()
         .enumerate()
         .filter_map(|(at, (id, counts, length))| {

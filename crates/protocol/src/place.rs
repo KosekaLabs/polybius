@@ -5,15 +5,15 @@
 //! place is here too: a thread's first message shows in both (`shows`), and a thread is followed only by some
 //! (`follows_thread`), where everyone in a conversation follows it outside threads.
 
-use crate::{Id, Message};
+use crate::{OldId, Message};
 
 /// A place: a conversation, and the thread in it (its first message's id), or none for the conversation outside
 /// threads.
-pub type Place = (Id, Option<Id>);
+pub type Place = (OldId, Option<OldId>);
 
 /// Whether `place` shows the message `id`, written in the place `written`: a place shows what was written in it, and
 /// a thread shows its first message too (written outside threads).
-pub fn shows(place: Place, id: Id, written: Place) -> bool {
+pub fn shows(place: Place, id: OldId, written: Place) -> bool {
     place.0 == written.0 && (place.1 == written.1 || (written.1.is_none() && place.1 == Some(id)))
 }
 

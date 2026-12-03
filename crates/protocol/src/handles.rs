@@ -4,7 +4,7 @@
 //! reference into its party's handle now as the message is read. A mention is `@` and a whole handle (letters, digits,
 //! `.`, `_`, `-`, without a final `.`), letters' case aside, after no letter or digit, as `mentions` reads them.
 
-use crate::Id;
+use crate::OldId;
 
 /// The handle a mention at the start of `after` (what follows an `@`) names, as written: its length in bytes.
 fn handle_len(after: &str) -> usize {
@@ -14,7 +14,7 @@ fn handle_len(after: &str) -> usize {
 
 /// `body` with each mention of a party `party` knows (by its handle, lowercase, any case written) as a reference to its
 /// id; every other `@` as it was.
-pub fn encode(body: &str, party: impl Fn(&str) -> Option<Id>) -> String {
+pub fn encode(body: &str, party: impl Fn(&str) -> Option<OldId>) -> String {
     each_mention(body, |handle| party(handle).map(|id| format!("<@{id}>")))
 }
 
@@ -53,7 +53,7 @@ fn each_mention(body: &str, mut with: impl FnMut(&str) -> Option<String>) -> Str
 
 /// `body` with each reference to a party (`<@12>`) as `@` and its handle now, as `handle` gives it; a reference to a
 /// party it does not know stays as it is.
-pub fn decode(body: &str, handle: impl Fn(Id) -> Option<String>) -> String {
+pub fn decode(body: &str, handle: impl Fn(OldId) -> Option<String>) -> String {
     if !body.contains("<@") {
         return body.to_owned();
     }
@@ -64,7 +64,7 @@ pub fn decode(body: &str, handle: impl Fn(Id) -> Option<String>) -> String {
         let after = &rest[start + 2..];
         let digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
         let named = (digits > 0 && after[digits..].starts_with('>'))
-            .then(|| after[..digits].parse::<Id>().ok())
+            .then(|| after[..digits].parse::<OldId>().ok())
             .flatten()
             .and_then(&handle);
         match named {
@@ -84,7 +84,7 @@ pub fn decode(body: &str, handle: impl Fn(Id) -> Option<String>) -> String {
 }
 
 /// The ids `body` (as kept) refers to, each once, in the order first referred to.
-pub fn referred(body: &str) -> Vec<Id> {
+pub fn referred(body: &str) -> Vec<OldId> {
     let mut ids = Vec::new();
     let mut rest = body;
     while let Some(start) = rest.find("<@") {
@@ -92,7 +92,7 @@ pub fn referred(body: &str) -> Vec<Id> {
         let digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
         if digits > 0
             && after[digits..].starts_with('>')
-            && let Ok(id) = after[..digits].parse::<Id>()
+            && let Ok(id) = after[..digits].parse::<OldId>()
             && !ids.contains(&id)
         {
             ids.push(id);
@@ -106,7 +106,7 @@ pub fn referred(body: &str) -> Vec<Id> {
 mod tests {
     use super::*;
 
-    fn party(handle: &str) -> Option<Id> {
+    fn party(handle: &str) -> Option<OldId> {
         match handle {
             "ada" => Some(1),
             "bo" => Some(2),
@@ -115,7 +115,7 @@ mod tests {
         }
     }
 
-    fn handle(id: Id) -> Option<String> {
+    fn handle(id: OldId) -> Option<String> {
         match id {
             1 => Some("ada".into()),
             2 => Some("bo".into()),

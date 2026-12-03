@@ -7,14 +7,14 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Attachment, EditMessage, Id, Message, marks};
+use polybius_protocol::{Attachment, EditMessage, OldId, Message, marks};
 use serde_json::{Value, json};
 
 use super::{Caller, failed, id_in, lookups};
 use crate::{AppState, auth::CurrentUser};
 
 /// The agent's own message `id`, in a conversation it is in, with how its place is named.
-async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, String), String> {
+async fn own(state: &AppState, caller: &Caller, id: OldId) -> Result<(Message, String), String> {
     let (message, _, said) = lookups::message_for(state, caller, id).await?;
     if message.author_id != caller.agent.id {
         return Err("That message is not yours: you edit or delete only your own.".into());
@@ -108,7 +108,7 @@ mod tests {
     async fn an_agent_edits_and_deletes_only_its_own_messages() {
         let (state, data, users) = crate::agent_tools::tests::workspace("own-messages").await;
         let (bo, agent) = (&users[1], &users[3]);
-        let say = |body: &str, thread_root: Option<Id>| NewMessage {
+        let say = |body: &str, thread_root: Option<OldId>| NewMessage {
             body: body.into(),
             thread_root,
             attachments: Vec::new(),

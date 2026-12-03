@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -267,12 +267,12 @@ impl Spec {
 #[derive(Clone, Debug)]
 struct Standing {
     id: i64,
-    agent: Id,
+    agent: OldId,
     place: Place,
-    asker: Id,
+    asker: OldId,
     /// The request it was set for (its message), if a request was named or open: the turn its end begins follows it
     /// up (see `agent_tools::for_request`).
-    request: Option<Id>,
+    request: Option<OldId>,
     spec: Spec,
     started_at: i64,
     ends_at: i64,
@@ -297,7 +297,7 @@ impl Standing {
 
 /// The processes the agent `agent`'s jobs going on in this server run their containers under (their keepers'): what is
 /// bound into them may be taken away at once (see `withdraw`).
-pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
+pub fn containers_of(agent: OldId) -> Vec<crate::processes::Held> {
     let mut held = Vec::new();
     for ((_, id), job) in live().iter().filter(|((of, _), _)| *of == agent) {
         let Some(input) = &job.input else { continue };
@@ -313,7 +313,7 @@ pub fn containers_of(agent: Id) -> Vec<crate::processes::Held> {
 /// they cannot be taken from (its keeper not held, or the withdraw failed) is stopped (`why`), never left with them.
 /// Answers how many were stopped. (As the server starts, once the jobs open then are taken back, none missed: see
 /// `taken_back`.)
-pub async fn withdraw_from_jobs(agent: Id, folders: &[PathBuf], why: &str) -> usize {
+pub async fn withdraw_from_jobs(agent: OldId, folders: &[PathBuf], why: &str) -> usize {
     taken_back().await;
     let jobs: Vec<(i64, Option<crate::processes::Held>)> = live()
         .iter()
@@ -350,7 +350,7 @@ struct Live {
     seen: Option<Option<Stamp>>,
 }
 
-static LIVE: LazyLock<Mutex<HashMap<(Id, i64), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static LIVE: LazyLock<Mutex<HashMap<(OldId, i64), Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// How many workspaces' jobs, open as the server started, are still being taken back (see `start`).
 static TAKING_BACK: LazyLock<tokio::sync::watch::Sender<usize>> = LazyLock::new(|| tokio::sync::watch::Sender::new(0));
@@ -381,7 +381,7 @@ pub async fn taken_back() {
 /// How long a job's keeper is waited for, as the job is followed (see `join_job`).
 const REACH: Duration = Duration::from_secs(10);
 
-fn live() -> MutexGuard<'static, HashMap<(Id, i64), Live>> {
+fn live() -> MutexGuard<'static, HashMap<(OldId, i64), Live>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -419,7 +419,7 @@ async fn end_row(state: &AppState, id: i64, outcome: &str) {
 }
 
 /// The rows `filter` (a condition, its parameter the agent's id, or none) gives.
-async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing> {
+async fn rows(state: &AppState, filter: &str, agent: Option<OldId>) -> Vec<Standing> {
     let conn = state.db.conn().await;
     let sql = format!(
         "SELECT id, agent_id, channel_id, thread_root, asker_id, kind, spec, started_at, ends_at, ended_at, outcome,
@@ -435,7 +435,7 @@ async fn rows(state: &AppState, filter: &str, agent: Option<Id>) -> Vec<Standing
             let kind: String = row.get(5)?;
             let spec: String = row.get(6)?;
             let Some(spec) = Spec::read(&kind, &spec) else { continue };
-            let thread: Id = row.get(3)?;
+            let thread: OldId = row.get(3)?;
             found.push(Standing {
                 id: row.get(0)?,
                 agent: row.get(1)?,
@@ -583,7 +583,7 @@ fn channels_on(state: &AppState) -> Vec<PathBuf> {
 /// A job just begun (its id `id`) whose jail lost `taken` meanwhile (see `taken_since`): stopped if it works in what
 /// was taken, else what was taken is taken from its container too; and stopped as well if that cannot be done (its
 /// keeper not held, or the withdraw failed), never left with it. Stopped, it is an error for the agent.
-async fn settle_job(agent: Id, id: i64, taken: &[PathBuf]) -> Result<(), String> {
+async fn settle_job(agent: OldId, id: i64, taken: &[PathBuf]) -> Result<(), String> {
     if taken.is_empty() {
         return Ok(());
     }
@@ -607,11 +607,11 @@ async fn settle_job(agent: Id, id: i64, taken: &[PathBuf]) -> Result<(), String>
 
 /// Whether a job of `agent` started from `place` still runs: that session's own copies stay while one does, as its
 /// container shows them (removed, its folder would be pulled from under it; see `Session::close`).
-pub fn runs_from(agent: Id, place: Place) -> bool {
+pub fn runs_from(agent: OldId, place: Place) -> bool {
     live().values().any(|l| l.standing.agent == agent && l.standing.place == place && l.standing.spec.kind() == "job")
 }
 
-fn running_of(agent: Id, kind: &str) -> usize {
+fn running_of(agent: OldId, kind: &str) -> usize {
     live().values().filter(|l| l.standing.agent == agent && l.standing.spec.kind() == kind).count()
 }
 
@@ -698,7 +698,7 @@ pub(crate) async fn job(
 }
 
 /// Starts job `id`'s keeper, its log's folder made: `spec` gets its log and socket.
-async fn start_job(state: &AppState, jail: &Jail, agent: Id, id: i64, spec: &mut JobSpec) -> Result<(), String> {
+async fn start_job(state: &AppState, jail: &Jail, agent: OldId, id: i64, spec: &mut JobSpec) -> Result<(), String> {
     let log = jail.home.join("tmp").join("jobs").join(format!("{id}.log"));
     let (log_host, log_root) = jail.host_of(&log).ok_or("your files are not in your container")?;
     let logs = log_host.parent().ok_or("no folder for its log")?;
@@ -734,7 +734,7 @@ async fn follow_job(state: &AppState, standing: Standing) {
 
 /// Makes a job live, its keeper followed from now on until the job ends, within `REACH`: answers the job's key when its
 /// keeper could not be reached (it is live, without a way to its keeper, to be told as lost: see `finish`).
-async fn join_job(state: &AppState, standing: Standing) -> Option<(Id, i64)> {
+async fn join_job(state: &AppState, standing: Standing) -> Option<(OldId, i64)> {
     let Spec::Job(spec) = &standing.spec else { return None };
     let key = (standing.agent, standing.id);
     let link = tokio::time::timeout(REACH, crate::keeper::Link::connect(&spec.socket)).await;
@@ -790,7 +790,7 @@ enum Ending {
 }
 
 /// Job `key` ended: it is marked so, and its session told.
-async fn finish(key: (Id, i64), ending: Ending) {
+async fn finish(key: (OldId, i64), ending: Ending) {
     let Some(live) = live().remove(&key) else { return };
     let Live { state, standing, stopping, .. } = live;
     let Spec::Job(spec) = &standing.spec else { return };
@@ -892,7 +892,7 @@ async fn left_behind(state: &AppState, standing: &Standing, agent: &User, short:
 /// How a job's or a watch's end (`standing`'s, saying `text`) is told to the agent `agent`: for whom (the asker, or the
 /// agent itself), following up which request, and in which words (see `told::told_for`: a follow-up lasts as long as
 /// the request it was set for, and its asker's place in the channel).
-async fn as_told(state: &AppState, agent: &User, standing: &Standing, text: String) -> (User, Option<Id>, String) {
+async fn as_told(state: &AppState, agent: &User, standing: &Standing, text: String) -> (User, Option<OldId>, String) {
     let (asker, request, why) = crate::told::told_for(state, agent, standing.asker, standing.request, standing.place.0).await;
     let text = match why {
         Some(why) => format!("{text}\n{why}"),
@@ -1012,7 +1012,7 @@ fn poll_watches() {
 }
 
 /// A watch as the loop looks at it: its key, its spec, its path as last looked at, and when it ends.
-type Looked = ((Id, i64), WatchSpec, Option<Option<Stamp>>, i64);
+type Looked = ((OldId, i64), WatchSpec, Option<Option<Stamp>>, i64);
 
 async fn look_at_watches() {
     let watches: Vec<Looked> = live()
@@ -1164,7 +1164,7 @@ pub(crate) async fn watches(state: &AppState, caller: &Caller, arguments: &Value
 
 /// `agent`'s jobs running now, for a head's view of what it runs (see `running`): each one's number, what it is for
 /// (its command when it said nothing), where it was started and when.
-pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
+pub fn running_jobs(agent: OldId) -> Vec<(i64, String, Place, i64)> {
     live()
         .values()
         .filter(|l| l.standing.agent == agent)
@@ -1184,9 +1184,9 @@ pub fn running_jobs(agent: Id) -> Vec<(i64, String, Place, i64)> {
 
 /// What each agent's jobs running now are doing, for its status between its turns (`presence`): building when one of
 /// them builds, checks or tests something (`builds`), else running.
-pub fn background(workspace: Id) -> HashMap<Id, polybius_protocol::ToolUse> {
+pub fn background(workspace: OldId) -> HashMap<OldId, polybius_protocol::ToolUse> {
     use polybius_protocol::ToolUse;
-    let mut doing: HashMap<Id, ToolUse> = HashMap::new();
+    let mut doing: HashMap<OldId, ToolUse> = HashMap::new();
     for live in live().values().filter(|live| live.state.workspace.id == workspace) {
         let Spec::Job(spec) = &live.standing.spec else { continue };
         let kind = if builds(&spec.command) { ToolUse::Building } else { ToolUse::Running };
@@ -1235,7 +1235,7 @@ pub fn builds(command: &str) -> bool {
 
 /// A head (`who`) stops `agent`'s job `id`: its end is told to the agent quietly, as when it stops one itself. Whether
 /// it ran.
-pub async fn stop_job(agent: Id, id: i64, who: &str) -> bool {
+pub async fn stop_job(agent: OldId, id: i64, who: &str) -> bool {
     let input = {
         let mut live = live();
         let Some(job) = live.get_mut(&(agent, id)).filter(|l| matches!(l.standing.spec, Spec::Job(_))) else { return false };
@@ -1250,7 +1250,7 @@ pub async fn stop_job(agent: Id, id: i64, who: &str) -> bool {
 
 /// Stops all of `agent`'s jobs, and ends its watches, as `who` (a head stopped all its work, or it is being removed).
 /// Answers how many there were.
-pub fn stop_all(agent: Id, who: &str) -> usize {
+pub fn stop_all(agent: OldId, who: &str) -> usize {
     stop_where(agent, |_| true, &format!("{who} stopped all your work"))
 }
 
@@ -1260,17 +1260,17 @@ pub fn stop_all(agent: Id, who: &str) -> usize {
 /// the container no longer shows it (see `withdraw`). A job set before its folder on the server was kept has it worked
 /// out through `jail`, its session's as it was before the channel was taken from it (see `Standing::lies_in`). Their
 /// ends are told to it quietly, never waking it (see `tell`). Answers how many there were.
-pub fn stop_in(agent: Id, channel: Id, folders: &[PathBuf], jail: Option<&Jail>, why: &str) -> usize {
+pub fn stop_in(agent: OldId, channel: OldId, folders: &[PathBuf], jail: Option<&Jail>, why: &str) -> usize {
     stop_where(agent, |standing| standing.place.0 == channel || standing.lies_in(folders, jail), why)
 }
 
 /// Stops `agent`'s jobs, and ends its watches, that `which` picks, saying `why`. Answers how many there were.
-fn stop_where(agent: Id, which: impl Fn(&Standing) -> bool, why: &str) -> usize {
+fn stop_where(agent: OldId, which: impl Fn(&Standing) -> bool, why: &str) -> usize {
     let mut stopped = 0;
     let mut ended = Vec::new();
     {
         let mut live = live();
-        let keys: Vec<(Id, i64)> =
+        let keys: Vec<(OldId, i64)> =
             live.iter().filter(|((a, _), l)| *a == agent && which(&l.standing)).map(|(key, _)| *key).collect();
         for key in keys {
             let Some(l) = live.get_mut(&key) else { continue };
@@ -1366,7 +1366,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let user = async |id: Id| crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
+        let user = async |id: OldId| crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
         let (ada, kit) = (user(1).await, user(2).await);
         assert_eq!((ada.username.as_str(), kit.username.as_str()), ("ada", "kit"));
         let place = (1, Some(40));

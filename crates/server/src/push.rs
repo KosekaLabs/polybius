@@ -26,7 +26,7 @@ use p256::{
     elliptic_curve::sec1::ToEncodedPoint,
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Id, Message, PushEndpoint, PushKey, PushSubscription, PushTested, User,
+    Channel, ChannelKind, OldId, Message, PushEndpoint, PushKey, PushSubscription, PushTested, User,
     words::{Language, words},
 };
 use serde_json::json;
@@ -175,7 +175,7 @@ fn client() -> &'static reqwest::Client {
 
 /// Sends `payload` to every device of the people in `user_ids`. A device its push service no longer knows is
 /// forgotten.
-pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) {
+pub async fn send(state: &AppState, user_ids: &[OldId], payload: &serde_json::Value) {
     // (Inert, nothing leaves the server: see `serve`.)
     if crate::inert() {
         return;
@@ -184,7 +184,7 @@ pub async fn send(state: &AppState, user_ids: &[Id], payload: &serde_json::Value
 }
 
 /// Sends `payload` as `send` does, and says how each device's push service answered.
-async fn send_counted(state: &AppState, user_ids: &[Id], payload: &serde_json::Value) -> PushTested {
+async fn send_counted(state: &AppState, user_ids: &[OldId], payload: &serde_json::Value) -> PushTested {
     let mut tested = PushTested::default();
     let Some(keys) = state.push.as_deref() else { return tested };
     if user_ids.is_empty() {
@@ -271,7 +271,7 @@ fn one_off_key() -> Result<SecretKey> {
     }
 }
 
-async fn subscriptions_of(state: &AppState, user_ids: &[Id]) -> ApiResult<Vec<PushSubscription>> {
+async fn subscriptions_of(state: &AppState, user_ids: &[OldId]) -> ApiResult<Vec<PushSubscription>> {
     let placeholders = vec!["?"; user_ids.len()].join(", ");
     let conn = state.accounts.conn().await;
     let mut rows = conn
@@ -312,7 +312,7 @@ fn preview(message: &Message, language: &impl Language) -> String {
 /// direct conversation, the other person, for every message, outside threads and in any thread; in a channel, those
 /// the message mentions (`mentions`), outside threads and in a thread alike, and no one else, whoever began the thread
 /// or wrote in it.
-fn concerned(users: &[User], channel: &Channel, message: &Message, author: Id) -> Vec<Id> {
+fn concerned(users: &[User], channel: &Channel, message: &Message, author: OldId) -> Vec<OldId> {
     let people = users.iter().filter(|u| !u.is_agent && u.id != author && channel.members.contains(&u.id));
     let concerned = people.filter(|u| match channel.kind {
         ChannelKind::Direct => true,
@@ -331,7 +331,7 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
     tokio::spawn(async move {
         let Ok(users) = all_users(&state.db).await else { return };
         let present = state.live.present();
-        let recipients: Vec<Id> =
+        let recipients: Vec<OldId> =
             concerned(&users, &channel, &message, author.id).into_iter().filter(|id| !present.contains(id)).collect();
         if recipients.is_empty() {
             return;
@@ -378,8 +378,8 @@ pub fn notify(state: &AppState, channel: &Channel, message: &Message, author: &U
 }
 
 /// People by the language they read Polybius in.
-async fn by_language(state: &AppState, people: Vec<Id>) -> Vec<(Spoken, Vec<Id>)> {
-    let mut grouped: Vec<(Spoken, Vec<Id>)> = Vec::new();
+async fn by_language(state: &AppState, people: Vec<OldId>) -> Vec<(Spoken, Vec<OldId>)> {
+    let mut grouped: Vec<(Spoken, Vec<OldId>)> = Vec::new();
     for id in people {
         let language = Spoken::of(&state.accounts, id).await;
         match grouped.iter_mut().find(|(l, _)| *l == language) {
@@ -392,19 +392,19 @@ async fn by_language(state: &AppState, people: Vec<Id>) -> Vec<(Spoken, Vec<Id>)
 
 /// Tells some people's devices something (a review of their pull request, say), unless Polybius is open in front of
 /// them: `payload` makes what each language says.
-pub fn tell(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
+pub fn tell(state: &AppState, recipients: Vec<OldId>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
     tell_with(state, recipients, true, payload);
 }
 
 /// Tells some people's devices something that must not go unseen (the day's backup failed), even with Polybius open
 /// in front of them.
-pub fn alert(state: &AppState, recipients: Vec<Id>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
+pub fn alert(state: &AppState, recipients: Vec<OldId>, payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static) {
     tell_with(state, recipients, false, payload);
 }
 
 fn tell_with(
     state: &AppState,
-    recipients: Vec<Id>,
+    recipients: Vec<OldId>,
     unless_present: bool,
     payload: impl Fn(&Spoken) -> serde_json::Value + Send + 'static,
 ) {
@@ -414,7 +414,7 @@ fn tell_with(
     let state = state.clone();
     tokio::spawn(async move {
         let present = if unless_present { state.live.present() } else { Default::default() };
-        let recipients: Vec<Id> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
+        let recipients: Vec<OldId> = recipients.into_iter().filter(|id| !present.contains(id)).collect();
         for (language, recipients) in by_language(&state, recipients).await {
             send(&state, &recipients, &payload(&language)).await;
         }
@@ -560,7 +560,7 @@ mod tests {
             .unwrap();
         let users = all_users(&state.db).await.unwrap();
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let say = async |channel: Id, who: &User, body: &str, thread_root: Option<Id>| {
+        let say = async |channel: OldId, who: &User, body: &str, thread_root: Option<OldId>| {
             let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
             crate::chat::post_as(&state, channel, who, form).await.unwrap()
         };

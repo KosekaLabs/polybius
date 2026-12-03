@@ -21,7 +21,7 @@
 
 use std::{fmt::Write as _, io::Write as _, path::Path};
 
-use polybius_protocol::{Channel, Id, User};
+use polybius_protocol::{Channel, OldId, User};
 
 use crate::{AppState, layout::Layout, work::INSTRUCTIONS};
 
@@ -485,7 +485,7 @@ pub fn diff(old: &str, new: &str) -> Diff {
 /// (for its own part: a file that follows the default has the default part taken off the proposal);
 /// one for a channel's (`proposals/<repository>/AGENTS.md`) to that channel's leads and the heads, in the channel. The
 /// work was asked in `channel` (in the thread `thread_root`, by `asker`): a proposal that cannot be put is said there.
-pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>, asker: &User, agent: &User) {
+pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<OldId>, asker: &User, agent: &User) {
     let place = crate::approvals::Place { channel: channel.clone(), thread_root, asker: asker.clone(), agent: agent.clone() };
     if let Some(content) = taken(state, &place, crate::work::take_proposal(state, MAX_PROPOSAL).await, INSTRUCTIONS).await {
         offer_workspaces(state, &place, &content).await;
@@ -614,7 +614,7 @@ async fn taken(
 
 /// The channel whose repository is called `name`, if it is a channel (not a direct conversation) still there.
 async fn channel_of_repository(state: &AppState, name: &str) -> Option<Channel> {
-    let id: Id = {
+    let id: OldId = {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT channel_id FROM repositories WHERE name = ?1", [name]).await.ok()?;
         rows.next().await.ok()??.get(0).ok()?

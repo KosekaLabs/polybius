@@ -138,8 +138,8 @@ self.addEventListener("notificationclick", (event) => {
 	const {channel, thread, workspace} = event.notification.data || {}
 	const params = new URLSearchParams()
 	if (workspace) params.set("w", workspace)
-	if (channel) params.set("c", channel)
-	if (channel && thread) params.set("t", thread)
+	if (channel) params.set("open", channel)
+	if (channel && thread) params.set("thread", thread)
 	const url = params.toString() ? `/?${params}` : "/"
 	event.waitUntil(
 		(async () => {

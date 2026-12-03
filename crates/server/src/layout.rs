@@ -26,7 +26,7 @@ pub mod program;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use polybius_protocol::{Channel, Id};
+use polybius_protocol::{Channel, OldId};
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::Place;
@@ -126,7 +126,7 @@ impl From<Recorded> for OnDisk {
 
 /// A channel's folder name: an identifier made from its number (unique in the installation, never given again, see
 /// `ids`), so it never changes and nothing needs to keep it.
-pub fn channel_folder(id: Id) -> String {
+pub fn channel_folder(id: OldId) -> String {
     crate::ids::made_from(&format!("polybius channel {id}"))
 }
 
@@ -466,7 +466,7 @@ impl Layout {
     }
 
     /// Where the channel `id` has its hosted repository: `channels/<folder>/repository.git`.
-    pub fn repository(&self, id: Id) -> PathBuf {
+    pub fn repository(&self, id: OldId) -> PathBuf {
         self.channels().join(channel_folder(id)).join("repository.git")
     }
 
@@ -773,7 +773,7 @@ impl Layout {
     /// The agent's session's own folder of sockets, in `request_sockets` (which every agent shares): its workspace
     /// tools', its approvals' and its keeper's, at fixed names, so the server back from a restart opens them again where
     /// the session reaches them. Named after its agent, `session-<agent>` (see `keeper::agent_named`).
-    pub fn session_sockets(&self, agent: Id) -> PathBuf {
+    pub fn session_sockets(&self, agent: OldId) -> PathBuf {
         self.request_sockets().join(format!("session-{agent}"))
     }
 
@@ -909,7 +909,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    pub(crate) fn channel(id: Id, slug: &str, kind: ChannelKind) -> Channel {
+    pub(crate) fn channel(id: OldId, slug: &str, kind: ChannelKind) -> Channel {
         let mut channel: Channel = serde_json::from_value(serde_json::json!({
             "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
         }))
@@ -919,7 +919,7 @@ pub(crate) mod tests {
     }
 
     /// A channel's folder in the workspace's, followed by `rest`: `channels/<folder><rest>`.
-    fn c(id: Id, rest: &str) -> String {
+    fn c(id: OldId, rest: &str) -> String {
         format!("channels/{}{rest}", channel_folder(id))
     }
 

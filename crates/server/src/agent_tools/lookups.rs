@@ -6,7 +6,7 @@
 //! what it passes on to whoever asks is its own to check.
 
 use polybius_protocol::{
-    Activity, Attachment, Channel, ChannelKind, Id, Message, PlaceActivity, Presence, User, WritingTo, access,
+    Activity, Attachment, Channel, ChannelKind, OldId, Message, PlaceActivity, Presence, User, WritingTo, access,
 };
 use serde_json::{Value, json};
 
@@ -52,7 +52,7 @@ pub(super) async fn place_for(state: &AppState, caller: &Caller, channel: &Chann
 }
 
 /// A message and its conversation, if the agent may look into it.
-pub(super) async fn message_for(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Channel, String), String> {
+pub(super) async fn message_for(state: &AppState, caller: &Caller, id: OldId) -> Result<(Message, Channel, String), String> {
     let missing = || format!("There is no message {id}.");
     let message = crate::chat::message_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
     let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.map_err(failed)?.ok_or_else(missing)?;
@@ -103,11 +103,11 @@ pub(super) async fn seen(state: &AppState, caller: &Caller, arguments: &Value) -
 
 /// The files `downloads` is asked about: a file (by its id, or by its name: in the message, if given, else the newest
 /// the agent sent with that name), or the files of a message; each with its message. Only the agent's own.
-async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, Id, Id)>, String> {
+async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, OldId, OldId)>, String> {
     let message = id_in(arguments, "message")?;
     let agent = caller.agent.id;
     let not_yours = "You did not send that file: you look up only the files you sent.";
-    let by_id = async |id: Id| -> Result<(Attachment, Id, Id), String> {
+    let by_id = async |id: OldId| -> Result<(Attachment, OldId, OldId), String> {
         let missing = || format!("There is no file {id} in a message.");
         let (file, uploader, sent) =
             crate::files::attachment_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
@@ -127,7 +127,7 @@ async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Re
         }
         (Value::String(name), message) if !name.trim().is_empty() => {
             let name = name.trim();
-            let found: Option<Id> = {
+            let found: Option<OldId> = {
                 let conn = state.db.conn().await;
                 let mut rows = conn
                     .query(
@@ -189,7 +189,7 @@ pub(super) async fn downloads(state: &AppState, caller: &Caller, arguments: &Val
                 })
                 .collect()
         };
-        let downloaded: Vec<Id> =
+        let downloaded: Vec<OldId> =
             fetches.iter().filter(|f| f.kind == crate::downloads::Fetch::Download).map(|f| f.user).collect();
         let not_downloaded: Vec<Value> = users
             .iter()
@@ -333,13 +333,13 @@ async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
     let (calls, here) = state.live.calls(|c| (c.of(caller.asker.id), c.count()));
     let on_server: usize = state.install().all().iter().map(|w| w.live.calls(|c| c.count())).sum::<usize>().max(here);
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let handle = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("#{id}"), |u| format!("@{}", u.username));
+    let handle = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("#{id}"), |u| format!("@{}", u.username));
     let mut seen = Vec::new();
     let mut listed = Vec::new();
     for call in calls {
         let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, call.channel_id).await else { continue };
         let place = super::place_name(state, &channel, caller.agent.id).await.unwrap_or_else(|| format!("#{}", channel.id));
-        let mut ids: Vec<Id> = call.legs.iter().map(|l| l.user_id).collect();
+        let mut ids: Vec<OldId> = call.legs.iter().map(|l| l.user_id).collect();
         ids.sort_unstable();
         ids.dedup();
         let people: Vec<String> = ids.into_iter().map(handle).collect();
@@ -357,7 +357,7 @@ async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
 /// Who is writing to the agent now, and where (as the tools name the place, with the thread): a person typing in
 /// their direct conversation with it, or a draft of theirs in a channel that mentions it. What they write stays theirs:
 /// only that they write to it.
-async fn writing_to(state: &AppState, agent: &User) -> Vec<(Id, String, Option<Id>)> {
+async fn writing_to(state: &AppState, agent: &User) -> Vec<(OldId, String, Option<OldId>)> {
     let typing: Vec<PlaceActivity> = state
         .live
         .track(|tracker| tracker.activities_for(agent.id))
@@ -476,7 +476,7 @@ async fn commits_shown(state: &AppState, user: &User, theirs: &[&Channel], now: 
     let hosted: Vec<&Channel> = theirs.iter().copied().filter(|c| c.repository.is_some()).collect();
     let whom = crate::contributions::Whom::load(state, user).await;
     let from = now - CALENDAR_DAYS * DAY;
-    let ids: Vec<Id> = hosted.iter().map(|c| c.id).collect();
+    let ids: Vec<OldId> = hosted.iter().map(|c| c.id).collect();
     let all = crate::contributions::commits(state, &whom, &ids, from).await;
     let mut by_project = Vec::new();
     for channel in &hosted {
@@ -584,7 +584,7 @@ pub(super) async fn session(state: &AppState, caller: &Caller) -> Result<Value, 
     // Its one session's requests open, whatever place (each with its message, which a call names as `for`), and the
     // one it works on now.
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-    let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+    let named = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
     let mut open = Vec::new();
     for pending in crate::pending::of_agent(&state.db, agent).await {
         let channel = crate::chat::channel_by_id(&state.db, pending.place.0).await.ok().flatten();
@@ -834,7 +834,7 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
         Value::Null => (None, None),
         Value::Number(n) => (Some(n.as_i64().ok_or("`since` is a notice's number, or a time.")?), None),
         Value::String(s) if s.trim().is_empty() => (None, None),
-        Value::String(s) => match s.trim().parse::<Id>() {
+        Value::String(s) => match s.trim().parse::<OldId>() {
             Ok(number) => (Some(number), None),
             Err(_) => (
                 None,
@@ -846,7 +846,7 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // (Every one kept that is asked for, a few hundred at most: then those it may show, the newest of them.)
     let kept = crate::told::logged(state, caller.agent.id, after, from, crate::told::KEPT).await;
-    let mut places: std::collections::HashMap<Id, Option<String>> = std::collections::HashMap::new();
+    let mut places: std::collections::HashMap<OldId, Option<String>> = std::collections::HashMap::new();
     let mut listed = Vec::new();
     for logged in &kept {
         let said = match places.get(&logged.place.0) {
@@ -895,7 +895,7 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // (A few hundred at most: then those it may show, the newest of them.)
     let kept = crate::approvals::of_agent(&state.db, caller.agent.id, one, 500).await.map_err(failed)?;
-    let mut places: std::collections::HashMap<Id, Option<String>> = std::collections::HashMap::new();
+    let mut places: std::collections::HashMap<OldId, Option<String>> = std::collections::HashMap::new();
     let mut listed = Vec::new();
     for request in &kept {
         if open && request.state != "pending" {
@@ -914,7 +914,7 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
             }
         };
         let Some(said) = said else { continue };
-        let name = |id: Option<Id>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
+        let name = |id: Option<OldId>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
         let state_now = match request.state.as_str() {
             "pending" => "waiting",
             "allowed" => "approved",
@@ -970,7 +970,7 @@ mod tests {
         tests::{caller, workspace},
     };
 
-    fn say(body: &str, thread_root: Option<Id>, attachments: Vec<Id>) -> NewMessage {
+    fn say(body: &str, thread_root: Option<OldId>, attachments: Vec<OldId>) -> NewMessage {
         NewMessage { body: body.into(), thread_root, attachments, anchor: None }
     }
 
