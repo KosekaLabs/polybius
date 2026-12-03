@@ -1873,10 +1873,9 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
 /// The tools as the MCP server lists them (`reads_server`: with those that read the server; `offered`: with the memory
 /// tools, or those alone).
 fn listing(reads_server: bool, offered: Offered) -> Value {
+    // (An import is no one's request: its tools name none, see `for_request`.)
     if offered == Offered::MemoryOnly {
-        let mut tools = crate::memory::tools::listing();
-        with_for(&mut tools);
-        return json!({ "tools": tools });
+        return json!({ "tools": crate::memory::tools::listing() });
     }
     let mut listed = workspace_listing();
     if let Some(tools) = listed["tools"].as_array_mut() {
@@ -2876,9 +2875,11 @@ pub(crate) mod tests {
 
     #[test]
     fn no_tool_has_a_for_of_its_own_as_every_tool_s_for_names_its_request() {
-        // (`listing` gives every workspace tool the request's `for`, over whatever the tool said: a `for` of its own
-        // would be taken from it, and the tool could no longer be called.)
-        for tool in workspace_listing()["tools"].as_array().unwrap() {
+        // (`listing` gives every tool that reaches Polybius the request's `for`, over whatever the tool said: a `for` of
+        // its own would be taken from it, and the tool could no longer be called.)
+        let workspace = workspace_listing()["tools"].as_array().cloned().unwrap();
+        let others = [vec![crate::manual::listing()], browsing::listing(), crate::server_read::listing(), crate::memory::tools::listing()];
+        for tool in workspace.iter().chain(others.iter().flatten()) {
             let name = tool["name"].as_str().unwrap_or_default();
             assert!(tool["inputSchema"]["properties"].get("for").is_none(), "{name} has a `for` of its own");
         }
@@ -2895,7 +2896,7 @@ pub(crate) mod tests {
         // (Each call of them goes through `for_request`, which may need the request named: a tool listed without its
         // `for` could not be called at all with several people's requests open. The container's own tools reach none.)
         let own: Vec<Value> = crate::harness::native::tools::listing().iter().map(|t| t["name"].clone()).collect();
-        let lists = [listing(true, Offered::WithMemory), listing(false, Offered::Workspace), listing(false, Offered::MemoryOnly)];
+        let lists = [listing(true, Offered::WithMemory), listing(false, Offered::Workspace)];
         for listed in &lists {
             for tool in listed["tools"].as_array().unwrap() {
                 let (name, takes) = (&tool["name"], tool["inputSchema"]["properties"].get("for").is_some());
@@ -2906,6 +2907,9 @@ pub(crate) mod tests {
         for tool in ["remember", "recall", "forget", "memory_core", "server_run", "browser_open", "docs"] {
             assert!(names(&lists[0]).contains(&json!(tool)), "{tool} is listed");
         }
+        // (An import's tools name no request: no one asked it.)
+        let import = listing(false, Offered::MemoryOnly);
+        assert!(import["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["properties"].get("for").is_none()));
     }
 
     /// The rule that lets Claude Code use the tools without asking (see `harness::claude_code`).
