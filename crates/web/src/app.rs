@@ -343,8 +343,13 @@ fn close_on_escape(store: Store) {
         }
         if store.sidebar_open.get_untracked() {
             store.sidebar_open.set(false);
-        } else if store.browser_shown.get_untracked().is_some() {
-            // (The agent's browser floats over the stage: it goes first.)
+        } else if store.browser_shown.get_untracked().is_some()
+            && web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.query_selector(".browser-window").ok().flatten())
+                .is_some()
+        {
+            // (The agent's browser floats over the stage: it goes first, while it shows.)
             store.browser_shown.set(None);
         } else if store.thread.root.get_untracked().is_some() {
             store.thread.close();
@@ -450,6 +455,14 @@ pub fn App() -> View {
         }
     });
     close_on_escape(store);
+    // (An agent's browser shows in its conversation alone: another opened, it is hidden, and does not come back by
+    // itself.)
+    create_effect(move || {
+        store.current.track();
+        if store.browser_shown.get_untracked().is_some() {
+            store.browser_shown.set(None);
+        }
+    });
     crate::search::shortcut(store);
     swipe_for_sidebar(store);
     crate::version::watch(store);

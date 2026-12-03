@@ -194,13 +194,12 @@ pub fn header_button(store: Store, agent: Id) -> View {
         (if tabs.with(Vec::is_empty) {
             view! {}
         } else {
-            let label = move || if shown.get() { tr("Hide the browser") } else { tr("Show the browser") };
             view! {
                 button(
                     r#type="button",
                     class=move || if shown.get() { "btn btn-icon btn-primary h-10 w-10 shrink-0" } else { "btn btn-icon btn-glass h-10 w-10 shrink-0" },
-                    aria-label=label,
-                    title=label,
+                    aria-label=tr("Browser"),
+                    title=tr("Browser"),
                     aria-pressed=move || shown.get().to_string(),
                     on:click=move |_| store.browser_shown.set(if shown.get_untracked() { None } else { Some(agent) }),
                 ) { (icon("global", "h-5 w-5")) }

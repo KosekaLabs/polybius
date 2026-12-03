@@ -6,7 +6,8 @@
 # The steps run in their comparing mode (POLYBIUS_E2E_COMPARE): each measures once a round on both builds alike,
 # holding no budget, and each build's measure is the median of its rounds' (ROUNDS, 3 if not given). Fails when this
 # commit is noticeably slower on any measure: a median more than SLOWER percent (20 if not given) above the live one's,
-# and by more than SLACK ms (17, a frame: the times move by frames). Every measure must come from every round of both
+# and by more than its slack: SLACK ms (17, a frame) for the reactions, timed in the page from frame to frame, so
+# moving by frames; KEY_SLACK ms (5) for the keys and the scroll, timed by the millisecond. Every measure must come from every round of both
 # builds (both run this commit's steps): one missing means a run broke, and fails, unless it is new in this commit
 # and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
 # POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three.
@@ -24,6 +25,7 @@ REPO=$PWD
 THIS_SERVER=${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$REPO/target}/debug/polybius}
 SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-17}
+KEY_SLACK=${KEY_SLACK:-5}
 ROUNDS=${ROUNDS:-3}
 CI=${CI_LOGS:-$HOME/tmp/ci}
 # (The live commit as given, `POLYBIUS_LIVE_COMMIT`; else as the live program says it.)
@@ -97,9 +99,15 @@ keep() { # keep THIS|THEN "name=ms …"
 middle() { tr ' ' '\n' <<<"$1" | grep -E '^[0-9]+$' | sort -n | awk '{ t[NR] = $1 } END { print t[int((NR + 1) / 2)] }'; }
 count() { set -- $1; echo $#; }
 
+# (Each round's order the other way round from the last's: neither build always runs first.)
 for round in $(seq 1 "$ROUNDS"); do
-	live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
-	this=$(measure "$THIS_SERVER" "$REPO/crates/web/dist")
+	if [ $((round % 2)) -eq 1 ]; then
+		live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
+		this=$(measure "$THIS_SERVER" "$REPO/crates/web/dist")
+	else
+		this=$(measure "$THIS_SERVER" "$REPO/crates/web/dist")
+		live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
+	fi
 	echo "round $round: live ${live:-none}; this ${this:-none} (ms)"
 	keep THEN "$live"
 	keep THIS "$this"
@@ -127,7 +135,8 @@ for name in "${NAMES[@]}" $(for name in "${!THEN[@]}"; do [ -z "${THIS[$name]:-}
 	was=$(middle "$then")
 	said+=("$name $ms ms (live $was)")
 	limit=$((was * (100 + SLOWER) / 100))
-	if [ "$ms" -gt "$limit" ] && [ "$((ms - was))" -gt "$SLACK" ]; then slow+=("$name $ms ms against $was"); fi
+	case $name in typing | caret | scroll | erasing) slack=$KEY_SLACK ;; *) slack=$SLACK ;; esac
+	if [ "$ms" -gt "$limit" ] && [ "$((ms - was))" -gt "$slack" ]; then slow+=("$name $ms ms against $was"); fi
 done
 [ ${#said[@]} -gt 0 ] && echo "measured: $(IFS=';'; echo "${said[*]}" | sed 's/;/, /g')"
 if [ ${#NAMES[@]} -eq 0 ]; then

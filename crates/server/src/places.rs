@@ -1,12 +1,14 @@
-//! The places of the agents at work: how many pieces of work may be under way at once on the server, all its workspaces
-//! together (a resident session at work, or the one piece of work on the shared copies), as the admin sets it in the
-//! settings (Server → Settings, "Agents at work at once"). No limit unless the admin sets one: every agent asked works
-//! at once, their builds taking turns in the build slot.
+//! The places of the agents at work: how many agents' sessions may be at work at once on the server, all its workspaces
+//! together, as the admin sets it in the settings (Server → Settings, "Agents at work at once"). No limit unless the
+//! admin sets one: every agent asked works at once, their builds taking turns in the build slot.
 //!
-//! A piece of work holds a place (`Place`) while it runs, and gives it back as it drops it. The limit applies at once
-//! when the admin changes it: raised (or taken away), the work waiting for a place starts; lowered, nothing under way
-//! is stopped, and the next one waits until fewer are at work. While one waits, its agent shows waiting for a place,
-//! never thinking, and whoever asked is told why (`work::session`).
+//! A session holds a place (`Place`) while it works, and gives it back once idle. New work (a message to an idle
+//! session, or a session to start) waits for its turn, first come first served; a turn a session begins by itself (its
+//! context compacted, a background task of its own ending) is work under way already, and takes its place at once
+//! (`take_now`), past the limit if need be. The limit applies at once when the admin changes it: raised (or taken
+//! away), the work waiting for a place starts; lowered, nothing under way is stopped, and the next one waits until
+//! fewer are at work. While one waits, its agent shows waiting for a place, never thinking, and whoever asked is told
+//! why (`work::session`).
 
 use std::{
     collections::VecDeque,
@@ -14,7 +16,7 @@ use std::{
 };
 
 use axum::{Json, extract::State};
-use polybius_protocol::{AgentsAtOnce, EditAgentsAtOnce, MAX_AGENTS_AT_ONCE, access::Act};
+use polybius_protocol::{AgentsAtOnce, EditAgentsAtOnce, access::Act};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -89,6 +91,8 @@ impl Places {
                 return Place(self);
             }
             let (tell, told) = oneshot::channel();
+            // (Those who gave up waiting meanwhile leave the line now, rather than when a place is next given back.)
+            counts.waiting.retain(|waiting| !waiting.is_closed());
             counts.waiting.push_back(tell);
             told
         };
@@ -99,6 +103,11 @@ impl Places {
             // (Never: those waiting are only ever told, or passed over once gone.)
             Err(_) => std::future::pending().await,
         }
+    }
+
+    fn take_now(&'static self) -> Place {
+        self.counts().taken += 1;
+        Place(self)
     }
 
     /// One place given back: to the one that waited longest, if any.
@@ -152,6 +161,12 @@ pub fn try_take() -> Option<Place> {
     PLACES.try_take()
 }
 
+/// A place for work that runs already (a turn a session began by itself), counted at once, past the limit if need be:
+/// what runs is never kept waiting, and those waiting wait until fewer are at work.
+pub fn take_now() -> Place {
+    PLACES.take_now()
+}
+
 /// A place, once one is free (cancel-safe: dropped while it waits, it takes none).
 pub async fn take() -> Place {
     PLACES.take().await
@@ -169,7 +184,7 @@ fn set_limit(limit: Option<usize>) {
 
 /// The limit as kept in the settings (none, or one out of bounds: no limit).
 async fn kept(db: &Db) -> ApiResult<Option<u32>> {
-    Ok(setting(db, LIMIT).await?.and_then(|kept| kept.parse::<u32>().ok()).filter(|n| (1..=MAX_AGENTS_AT_ONCE).contains(n)))
+    Ok(setting(db, LIMIT).await?.and_then(|kept| kept.parse::<u32>().ok()).filter(|n| *n >= 1))
 }
 
 /// Applies the limit kept in the settings, as the server starts.
@@ -203,9 +218,8 @@ pub async fn edit(
     Json(form): Json<EditAgentsAtOnce>,
 ) -> ApiResult<Json<AgentsAtOnce>> {
     admin_only(&state, &me).await?;
-    if form.limit.is_some_and(|n| !(1..=MAX_AGENTS_AT_ONCE).contains(&n)) {
-        let said = polybius_protocol::words::words("The limit is a number from 1 to {max}, or none.");
-        return Err(ApiError::BadRequest(said.with("max", MAX_AGENTS_AT_ONCE)));
+    if form.limit == Some(0) {
+        return Err(ApiError::BadRequest(polybius_protocol::words::words("The limit is one agent at least, or none.")));
     }
     to_completion(async move {
         let value = form.limit.map(|n| n.to_string());
@@ -282,6 +296,31 @@ mod tests {
         assert!(futures_util::poll!(&mut third).is_ready());
         drop(third);
         assert_eq!(taken(places), 0);
+    }
+
+    #[tokio::test]
+    async fn work_under_way_takes_its_place_at_once_and_those_who_gave_up_leave_the_line() {
+        let places = places();
+        places.set_limit(Some(1));
+        let held = places.try_take().expect("one free");
+        // A turn a session began by itself: counted at once, past the limit.
+        let running = places.take_now();
+        assert_eq!(taken(places), 2);
+        // Waits given up leave the line as the next one joins it, never piling up behind a long turn.
+        for _ in 0..100 {
+            assert!(futures_util::poll!(Box::pin(places.take())).is_pending());
+        }
+        let waiting = tokio::spawn(places.take());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(places.counts().waiting.len(), 1);
+        // Two given back, one place under the limit of one: the one waiting starts only once fewer are at work.
+        drop(running);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        let next = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("it starts").unwrap();
+        assert_eq!(taken(places), 1);
+        drop(next);
     }
 
     #[tokio::test]

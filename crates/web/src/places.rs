@@ -40,13 +40,25 @@ fn limit_in_words(limit: Option<u32>) -> String {
 /// The card (the admins only).
 pub fn places_card(store: Store) -> View {
     let info = create_signal(None::<AgentsAtOnce>);
-    // (Each answer applied only if nothing was picked since it was asked: a late one never undoes a later pick.)
+    // (Each answer applied only if nothing was picked since it was asked, and while a pick is being saved, only how many
+    // are at work: a late one never undoes a later pick.)
     let asked = create_signal(0_u32);
+    let saving = create_signal(0_u32);
     let read = move || {
         let question = asked.get_untracked();
         spawn_local(async move {
             match api::get::<AgentsAtOnce>("/api/agents/at-once").await {
-                Ok(got) if info.is_alive() && asked.get_untracked() == question => info.set(Some(got)),
+                Ok(got) if info.is_alive() && asked.get_untracked() == question => {
+                    if saving.get_untracked() > 0 {
+                        info.update(|i| {
+                            if let Some(i) = i {
+                                i.at_work = got.at_work;
+                            }
+                        });
+                    } else {
+                        info.set(Some(got));
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => store.fail(e),
             }
@@ -70,9 +82,14 @@ pub fn places_card(store: Store) -> View {
         let question = asked.get_untracked().wrapping_add(1);
         asked.set(question);
         info.set(Some(AgentsAtOnce { limit: value, ..before }));
+        saving.update(|n| *n += 1);
         spawn_local(async move {
             let answer = api::put::<AgentsAtOnce>("/api/agents/at-once", &EditAgentsAtOnce { limit: value }).await;
-            if !info.is_alive() || asked.get_untracked() != question {
+            if !info.is_alive() {
+                return;
+            }
+            saving.update(|n| *n = n.saturating_sub(1));
+            if asked.get_untracked() != question {
                 return;
             }
             match answer {
