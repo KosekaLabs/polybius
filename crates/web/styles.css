@@ -245,6 +245,11 @@
 		filter: invert(1);
 	}
 
+	/* What a link led to (a message, a task: `ui::light_up`), lit up a moment as it comes into view. */
+	.lit {
+		animation: lit 2.4s ease;
+	}
+
 	/* A pane whose content passes under its own bars: its glass is a layer behind the content (::before) rather than
 	   the pane itself. A backdrop filter only sees what lies behind its nearest ancestor with a backdrop filter, a
 	   filter, a mask or an opacity below 1: on the pane, the blurs inside it would see only the pane's own translucent
@@ -2877,11 +2882,6 @@
 		padding-bottom: var(--msg-inset);
 	}
 
-	/* What a link led to (a message, a task: `ui::light_up`), lit up a moment as it comes into view. */
-	.lit {
-		animation: flash 2.4s ease;
-	}
-
 	/* The way back to a conversation's latest messages (chat.rs `back_to_latest`): the one glass, round, in the column
 	   of the messages' pictures (the list's edges, then a message's inset), just above the message box; it shows while
 	   the person reads more than a screen up. */
@@ -5436,7 +5436,6 @@
 		display: flex;
 		gap: var(--space);
 		border-radius: var(--radius);
-		transition: background-color 1.2s ease;
 	}
 
 	.line-composer {
@@ -8012,7 +8011,7 @@
 	}
 }
 
-@keyframes flash {
+@keyframes lit {
 	0%,
 	40% {
 		background-color: var(--mention);
