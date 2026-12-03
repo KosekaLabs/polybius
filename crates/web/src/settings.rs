@@ -1450,7 +1450,7 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 11] = [
+pub(crate) const SERVER_ACTS: [Act; 12] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::GrantAdmin,
@@ -1459,6 +1459,7 @@ pub(crate) const SERVER_ACTS: [Act; 11] = [
     Act::CleanBuilds,
     Act::SetTranscription,
     Act::SetTools,
+    Act::SetAgentsAtOnce,
     Act::SetAddress,
     Act::GiveAgentServerAccess,
     Act::UseTerminal,
@@ -1485,6 +1486,7 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)),
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
         shown(may(Act::SetTools), &|| crate::tools::tools_card(store)),
+        shown(may(Act::SetAgentsAtOnce), &|| crate::places::places_card(store)),
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
         shown(may(Act::UseTerminal), &|| crate::error_log::error_log_card(store)),
