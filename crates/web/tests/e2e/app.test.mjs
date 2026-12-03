@@ -18,7 +18,7 @@
 import assert from "node:assert/strict"
 import {spawn, execFileSync} from "node:child_process"
 import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
-import {tmpdir, networkInterfaces} from "node:os"
+import {cpus, tmpdir, networkInterfaces} from "node:os"
 import {join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import net from "node:net"
@@ -338,8 +338,9 @@ async function busy(ms) {
 	}
 }
 
-// Waits until the machine is quiet: under a quarter of its processors busy with other work (a build, a training's
-// checks), twice running over three seconds; it says when it waits and how long it did.
+// Waits until the machine is quiet: other work (a build, a training's checks) busy with less than one processor and a
+// half, twice running over three seconds, so a training that holds one processor for hours (as a card's does) never
+// keeps it waiting; it says when it waits and how long it did.
 async function quiet() {
 	const started = Date.now()
 	let calm = 0
@@ -347,7 +348,7 @@ async function quiet() {
 	while (calm < 2) {
 		const now = await busy(3000)
 		if (now === null) return
-		if (now < 0.25) calm++
+		if (now * cpus().length < 1.5) calm++
 		else {
 			calm = 0
 			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
