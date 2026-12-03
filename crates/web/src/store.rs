@@ -295,6 +295,8 @@ pub struct Store {
     pub space: Signal<Space>,
     /// Whether the person turned the suggestions in the message box off for themselves (`suggest`).
     pub suggestions_off: Signal<bool>,
+    /// One's past searches, the latest first (`search::history`), the same on every device of one's.
+    pub search_history: Signal<Vec<polybius_protocol::PastSearch>>,
     /// The workspaces one is in (this one among them), for the switcher.
     pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
@@ -351,6 +353,8 @@ pub struct Store {
     /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
     /// The agent whose tabs changed last (none yet), and how many changes there were.
     pub browser_tabs_version: Signal<(Option<Id>, u32)>,
+    /// The agent whose browser shows as a window in the stage (`browser_tabs::stage_window`), in a conversation with it.
+    pub browser_shown: Signal<Option<Id>>,
     /// The calls under way in one's conversations, by conversation (`calls.rs`).
     pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
     /// The call this page is in, if any.
@@ -562,6 +566,7 @@ impl Store {
             channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
             suggestions_off: create_signal(false),
+            search_history: create_signal(Vec::new()),
             workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
             invite: create_signal(None),
@@ -594,6 +599,7 @@ impl Store {
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
             browser_tabs_version: create_signal((None, 0)),
+            browser_shown: create_signal(None),
             calls: create_signal(HashMap::new()),
             in_call: create_signal(None),
             devices_changed: create_signal((None, 0)),
@@ -838,9 +844,13 @@ impl Store {
         self.channels.set(channels);
         self.space.set(workspace.space);
         let off = self.suggestions_off;
+        let searched = self.search_history;
         spawn_local(async move {
             if let Ok(suggestions) = api::get::<polybius_protocol::Suggestions>("/api/suggestions").await {
                 off.set(suggestions.off_for_me);
+            }
+            if let Ok(past) = api::get::<Vec<polybius_protocol::PastSearch>>("/api/search/history").await {
+                searched.set(past);
             }
         });
         // (The workspace the server answered is the one this page shows from now on, and the address says so.)
@@ -1528,6 +1538,7 @@ impl Store {
             }
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::SuggestionsChanged(suggestions) => self.suggestions_off.set(suggestions.off_for_me),
+            Event::SearchHistory(past) => self.search_history.set(past),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();

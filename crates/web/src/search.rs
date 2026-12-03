@@ -1,12 +1,12 @@
-//! Search: the whole workspace, as far as the person may see it, in a view of the main area opened from the search
-//! button at the end of the sidebar's header, as a conversation is from its entry. Its field is where a conversation's
+//! Search: the whole workspace, as far as the person may see it, in a view of the main area opened from its own pill in
+//! the sidebar (or its shortcut, ⌘K or Ctrl K), as a conversation is from its entry. Its field is where a conversation's
 //! message box is, at the bottom (under the thumb on a phone), the same bubble without its buttons; the results show
 //! above it as they come, while one types: the messages (and voice messages' transcripts), the files of the channels'
 //! repositories, their commits, and the parties and channels, with the words found marked. Its header's filters show one
 //! kind alone. A result opens where it is: the conversation at the message (its thread for a reply), the file in its
 //! channel's repository, the commit in its history, a party's direct conversation, a channel.
 
-use polybius_protocol::{ChannelKind, FoundCommit, FoundFile, Id, Message, SearchResults, User};
+use polybius_protocol::{ChannelKind, FoundCommit, FoundFile, Id, Message, PastSearch, SearchResults, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -33,19 +33,120 @@ enum Kind {
     People,
 }
 
-/// The search button of the sidebar's header.
-pub fn header_button(store: Store) -> View {
+/// Search's own pill in the sidebar, among the permanent ones: right below the Server pill where that one shows, else
+/// the first below the workspace's pill; with its shortcut beside its name (⌘K on a Mac, Ctrl K elsewhere, `shortcut`).
+pub fn side_pill(store: Store) -> View {
     let current = create_selector(move || store.screen.get() == Screen::Search);
+    let keys = shortcut_words();
     view! {
-        button(
-            r#type="button",
-            class="btn btn-icon side-action search-button",
-            aria-label=tr("Search"),
-            title=tr("Search"),
-            aria-pressed=move || current.get().to_string(),
-            on:click=move |_| open(store),
-        ) {
-            (icon("magnifier", "h-5 w-5"))
+        div(class="side-entry search-entry") {
+            button(
+                r#type="button",
+                class=move || if current.get() { "row-pill side-row search-pill active" } else { "row-pill side-row search-pill" },
+                aria-current=move || if current.get() { "page" } else { "false" },
+                aria-keyshortcuts=shortcut_aria(),
+                on:click=move |_| open(store),
+            ) {
+                span(class="channel-badge search-badge h-9 w-9 flex-none") { (icon("magnifier", "h-[18px] w-[18px]")) }
+                span(class="min-w-0 flex-1 truncate") { (tr("Search")) }
+                (if keys.is_empty() { view! {} } else { view! { kbd(class="key-hint", aria-hidden="true") { (keys) } } })
+            }
+        }
+    }
+}
+
+/// The shortcut that opens Search, as this device shows it: ⌘K on a Mac, Ctrl K elsewhere; none on a phone or a
+/// tablet (no keyboard to press it on).
+fn shortcut_words() -> &'static str {
+    match crate::record_key::System::here() {
+        crate::record_key::System::Mac => "⌘K",
+        crate::record_key::System::Touch => "",
+        _ => "Ctrl K",
+    }
+}
+
+/// The same, as a screen reader is told it (`aria-keyshortcuts`).
+fn shortcut_aria() -> &'static str {
+    if crate::record_key::System::here() == crate::record_key::System::Mac { "Meta+K" } else { "Control+K" }
+}
+
+/// Whether a key pressed is Search's shortcut: K with ⌘ on a Mac, with Ctrl elsewhere, and nothing else held.
+fn is_shortcut(key: &str, mac: bool, meta: bool, ctrl: bool, alt: bool, shift: bool) -> bool {
+    key.eq_ignore_ascii_case("k") && !alt && !shift && if mac { meta && !ctrl } else { ctrl && !meta }
+}
+
+/// Opens Search from anywhere on its shortcut (`is_shortcut`), even while writing: the browser's own use of it (its
+/// address bar's search) gives way.
+pub fn shortcut(store: Store) {
+    use wasm_bindgen::closure::Closure;
+    let mac = crate::record_key::System::here() == crate::record_key::System::Mac;
+    let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
+        if e.default_prevented() || e.repeat() || !is_shortcut(&e.key(), mac, e.meta_key(), e.ctrl_key(), e.alt_key(), e.shift_key()) {
+            return;
+        }
+        e.prevent_default();
+        open(store);
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
+    }
+    on_key.forget(); // lives as long as the page
+}
+
+/// Keeps a search in the person's history (`POST /api/search/history`): every device of theirs is told the history
+/// that follows (`Event::SearchHistory`), this one too.
+fn keep_search(store: Store, query: String) {
+    spawn_local(async move {
+        let form = polybius_protocol::KeepSearch { query };
+        if let Err(e) = api::post::<Vec<PastSearch>>("/api/search/history", &form).await {
+            store.fail(e);
+        }
+    });
+}
+
+/// Forgets one of the person's past searches, or all of them (`id`: none).
+fn forget_search(store: Store, id: Option<Id>) {
+    spawn_local(async move {
+        let path = id.map_or_else(|| "/api/search/history".to_owned(), |id| format!("/api/search/history/{id}"));
+        if let Err(e) = api::delete::<Vec<PastSearch>>(&path).await {
+            store.fail(e);
+        }
+    });
+}
+
+/// The person's past searches, the latest first, while the field is empty: each made again with a press, or forgotten
+/// with its cross; Clear forgets them all.
+fn history(store: Store, past: Vec<PastSearch>, again: impl Fn(String) + Copy + 'static) -> View {
+    let rows = past
+        .into_iter()
+        .map(|p| {
+            let (id, query) = (p.id, p.query);
+            let chosen = query.clone();
+            let label = trf("Forget “{words}”", &[("words", &query)]);
+            view! {
+                div(class="search-past") {
+                    button(r#type="button", class="search-row", on:click=move |_| again(chosen.clone())) {
+                        span(class="search-glyph") { (icon("history", "h-[18px] w-[18px]")) }
+                        span(class="search-text min-w-0 flex-1 truncate") { (query) }
+                    }
+                    button(
+                        r#type="button",
+                        class="btn btn-icon btn-small search-forget",
+                        aria-label=label.clone(),
+                        title=label,
+                        on:click=move |_| forget_search(store, Some(id)),
+                    ) { (icon("close", "h-4 w-4")) }
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    view! {
+        section(class="search-section") {
+            div(class="flex items-center justify-between gap-1 px-1") {
+                h2(class="section-label") { (tr("Recent searches")) }
+                button(r#type="button", class="btn btn-small", on:click=move |_| forget_search(store, None)) { (tr("Clear")) }
+            }
+            div(class="space-y-1/5") { (View::from(rows)) }
         }
     }
 }
@@ -203,6 +304,7 @@ pub fn SearchView() -> View {
     // The latest search asked: an answer to an earlier one is let go.
     let asked = create_signal(0_u32);
     let pause = std::rc::Rc::new(std::cell::RefCell::new(None::<gloo_timers::callback::Timeout>));
+    let field = create_node_ref();
 
     let ask = move |text: String| {
         let n = asked.get_untracked() + 1;
@@ -233,10 +335,29 @@ pub fn SearchView() -> View {
         let ask = ask;
         *pause.borrow_mut() = Some(gloo_timers::callback::Timeout::new(PAUSE_MS, move || ask(text)));
     };
+    // A search is kept in the person's history once it served: Enter pressed in the field, or a result opened.
+    let keep = move || {
+        let text = query.get_clone_untracked();
+        if !words_of(&text).is_empty() {
+            keep_search(store, text);
+        }
+    };
     let on_key = move |e: web_sys::KeyboardEvent| {
         if e.key() == "Escape" {
             crate::ui::cross_fade(move || store.screen.set(Screen::Chat));
+        } else if e.key() == "Enter" && !e.is_composing() {
+            keep();
         }
+    };
+    // A past search, chosen again: in the field, and asked at once.
+    let again = move |text: String| {
+        if let Some(input) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+            input.set_value(&text);
+            let _ = input.focus();
+        }
+        query.set(text.clone());
+        ask(text.clone());
+        keep_search(store, text);
     };
 
     let words = create_memo(move || query.with(|q| words_of(q)));
@@ -284,17 +405,18 @@ pub fn SearchView() -> View {
 
     // The filters, in the header.
     let filters = {
+        // (Icons alone, as every header's toggle: each named in its tooltip and for screen readers.)
         let segments = [
-            (Kind::All, tr("Everything")),
-            (Kind::Messages, tr("Messages")),
-            (Kind::Files, tr("Files")),
-            (Kind::Commits, tr("Commits")),
-            (Kind::People, tr("People")),
+            (Kind::All, "layers-minimalistic", tr("Everything")),
+            (Kind::Messages, "chat-round-line", tr("Messages")),
+            (Kind::Files, "document-text", tr("Files")),
+            (Kind::Commits, "branching-paths-up", tr("Commits")),
+            (Kind::People, "users-group-rounded", tr("People and channels")),
         ]
         .into_iter()
-        .map(|(value, label)| Segment::new(value, view! { (label) }).named(label))
+        .map(|(value, glyph, label)| Segment::new(value, icon(glyph, "h-5 w-5")).named(label).with_tip(label))
         .collect::<Vec<_>>();
-        segmented(segments, move || Some(kind.get()), move |k| kind.set(k), "glass-chip shrink-0", tr("Show"))
+        segmented(segments, move || Some(kind.get()), move |k| kind.set(k), "segmented-glass segmented-icons shrink-0", tr("Show"))
     };
 
     let message_rows = move || {
@@ -317,7 +439,7 @@ pub fn SearchView() -> View {
                     let picture = avatar(store, m.author_id, "h-8 w-8");
                     let opened = m.clone();
                     view! {
-                        button(r#type="button", class="search-row", on:click=move |_| open_message(store, &opened)) {
+                        button(r#type="button", class="search-row", on:click=move |_| { keep(); open_message(store, &opened) }) {
                             span(class="flex-none") { (picture) }
                             span(class="min-w-0 flex-1") {
                                 span(class="search-meta") {
@@ -353,7 +475,7 @@ pub fn SearchView() -> View {
                     let glyph = icon("document-text", "h-[18px] w-[18px]");
                     let opened = f.clone();
                     view! {
-                        button(r#type="button", class="search-row", on:click=move |_| open_file(store, &opened)) {
+                        button(r#type="button", class="search-row", on:click=move |_| { keep(); open_file(store, &opened) }) {
                             span(class="search-glyph") { (glyph) }
                             span(class="min-w-0 flex-1") {
                                 span(class="search-meta") {
@@ -383,7 +505,7 @@ pub fn SearchView() -> View {
                     let glyph = icon("branching-paths-up", "h-[18px] w-[18px]");
                     let opened = c.clone();
                     view! {
-                        button(r#type="button", class="search-row", on:click=move |_| open_commit(store, &opened)) {
+                        button(r#type="button", class="search-row", on:click=move |_| { keep(); open_commit(store, &opened) }) {
                             span(class="search-glyph") { (glyph) }
                             span(class="min-w-0 flex-1") {
                                 span(class="search-meta") {
@@ -411,7 +533,7 @@ pub fn SearchView() -> View {
                 let handle = marked(&format!("@{}", u.username), &words);
                 let picture = avatar(store, id, "h-8 w-8");
                 view! {
-                    button(r#type="button", class="search-row", on:click=move |_| crate::parties::open_direct(store, id)) {
+                    button(r#type="button", class="search-row", on:click=move |_| { keep(); crate::parties::open_direct(store, id) }) {
                         span(class="flex-none") { (picture) }
                         span(class="min-w-0 flex-1") {
                             span(class="search-text font-medium text-text") { (name) }
@@ -427,7 +549,7 @@ pub fn SearchView() -> View {
             let topic = marked(&c.topic, &words);
             let badge = crate::ui::channel_badge(c.icon.clone(), "h-8 w-8", "h-4 w-4");
             view! {
-                button(r#type="button", class="search-row", on:click=move |_| store.open(id)) {
+                button(r#type="button", class="search-row", on:click=move |_| { keep(); store.open(id) }) {
                     span(class="flex-none") { (badge) }
                     span(class="min-w-0 flex-1") {
                         span(class="search-text font-medium text-text") { (name) }
@@ -457,12 +579,16 @@ pub fn SearchView() -> View {
     };
     let body = move || {
         if words.with(Vec::is_empty) {
-            return view! {
-                div(class="search-empty") {
-                    (icon("magnifier", "h-8 w-8"))
-                    p { (tr("Search messages, files, commits, people and channels.")) }
-                }
-            };
+            let past = store.search_history.get_clone();
+            if past.is_empty() {
+                return view! {
+                    div(class="search-empty") {
+                        (icon("magnifier", "h-8 w-8"))
+                        p { (tr("Search messages, files, commits, people and channels.")) }
+                    }
+                };
+            }
+            return history(store, past, again);
         }
         let (m, f, c, p) = counts();
         let none = results.with(Option::is_some) && !searching.get() && m + f + c + p == 0;
@@ -507,6 +633,7 @@ pub fn SearchView() -> View {
                 div(class="mx-auto w-full max-w-[60rem]") {
                     div(class="draft-bubble search-bubble px-1 pt-1") {
                         input(
+                            r#ref=field,
                             r#type="search",
                             class="search-field",
                             placeholder=tr("Search the workspace"),
@@ -526,6 +653,18 @@ pub fn SearchView() -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_opens_on_command_k_on_a_mac_and_control_k_elsewhere() {
+        // (key, mac, meta, ctrl, alt, shift)
+        assert!(is_shortcut("k", true, true, false, false, false));
+        assert!(is_shortcut("K", false, false, true, false, false));
+        assert!(!is_shortcut("k", true, false, true, false, false), "Ctrl K on a Mac is the line's end");
+        assert!(!is_shortcut("k", false, true, false, false, false));
+        assert!(!is_shortcut("k", false, false, true, false, true), "Ctrl Shift K is another");
+        assert!(!is_shortcut("k", false, false, true, true, false));
+        assert!(!is_shortcut("j", false, false, true, false, false));
+    }
 
     #[test]
     fn the_words_found_are_marked_whatever_their_case() {

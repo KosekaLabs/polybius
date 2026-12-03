@@ -370,6 +370,8 @@ fn api() -> Router<AppState> {
         .route("/channels/{id}/repository", get(repos::view))
         .route("/channels/{id}/repository/import", post(repos::import))
         .route("/search", get(search::search))
+        .route("/search/history", get(search::history).post(search::keep).delete(search::clear))
+        .route("/search/history/{id}", delete(search::forget))
         .route("/channels/{id}/repository/tree", get(repos::tree))
         .route("/channels/{id}/repository/blob", get(repos::blob))
         .route(

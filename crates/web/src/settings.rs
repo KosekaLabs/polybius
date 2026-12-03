@@ -1689,6 +1689,18 @@ mod tests {
     }
 
     #[test]
+    fn the_server_view_is_for_admins_and_those_they_grant_a_power() {
+        // (Each act is the installation's, which only an admin holds or grants, and none is publishing, the one a head
+        // shares: so a head who is no admin, and holds no power granted, never sees the Server pill. The protocol's
+        // `the_installation_takes_a_power` checks the other half.)
+        use polybius_protocol::access::Scope;
+        for act in SERVER_ACTS.into_iter().chain([Act::WatchServer]) {
+            assert_eq!(act.scope(), Scope::Installation, "{act:?}");
+            assert_ne!(act, Act::AllowMirror);
+        }
+    }
+
+    #[test]
     fn a_value_shown_apart_splits_its_sentence() {
         assert_eq!(around(tr("People open {address}"), "address"), ("People open ", ""));
         assert_eq!(around(tr("Signed in as {handle}"), "handle"), ("Signed in as ", ""));

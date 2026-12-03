@@ -195,8 +195,10 @@ fn sidebar_row(store: Store, id: Id) -> View {
             (false, false) => "row-pill side-row",
         }
     };
-    // While a voice message from here plays, a stop over the picture (a button of its own, apart from the row).
-    let stop_voice = crate::player::stop_over_picture(store, move || Some(id));
+    // While a voice message from here plays, a mark beside its name stops it (and a button of its own, apart from the
+    // row, for the keyboard).
+    let stop_voice = crate::player::stop_button(store, move || Some(id));
+    let mark_press = crate::player::mark_press();
     // (The long press of whoever sets the order is the dragging's: see `reorder.js`.)
     let admin = move || store.may_untracked(Act::OrderChannels);
     view! {
@@ -207,7 +209,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
             class=class,
             aria-current=move || if store.current.get() == Some(id) && store.screen.get() == Screen::Chat { "page" } else { "false" },
             data-reorder-handle="",
-            on:click=move |_| store.open(id),
+            on:click=move |e: web_sys::MouseEvent| if !mark_press(&e) { store.open(id) },
             on:pointerdown=move |e: web_sys::PointerEvent| if !admin() { held(e) },
             on:pointermove=held,
             on:pointerup=held,
@@ -218,12 +220,15 @@ fn sidebar_row(store: Store, id: Id) -> View {
                 Some((title, picture, channel_icon)) => {
                     let face = channel_face(id, picture, channel_icon, "h-9 w-9", "h-[18px] w-[18px]");
                     let lead = ring_frame(view! {
-                        (face) (crate::player::stop_veil(move || Some(id))) (crate::attachments::recording_mark(move || Some(id)))
+                        (face) (crate::attachments::recording_mark(move || Some(id)))
                     });
                     view! {
                         (lead)
                         span(class="min-w-0 flex-1 leading-tight") {
-                            span(class="block truncate") { (title) }
+                            span(class="flex min-w-0 items-center gap-1/2") {
+                                span(class="truncate") { (title) }
+                                (crate::player::playing_mark(move || Some(id)))
+                            }
                             (match line.get_clone() {
                                 Some(text) => view! { span(class="side-line") { span(class="truncate") { (text) } } },
                                 None => view! {},
@@ -308,27 +313,29 @@ pub fn Sidebar() -> View {
     let notes_open =
         move || notes.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let own_held = hold_to_open(store, Held::Profile(me));
+    let own_mark_press = crate::player::mark_press();
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
         // The workspace's icon lines up with the pictures and badges of the rows below: the same inset, the same size;
         // it sits in the top corner as one's own picture sits in the bottom one (`.pane-head`, `.side-foot`).
         // The header is the same element as one's own at the bottom, mirrored: a pill with the workspace's picture and
-        // name, search inside it, and for a head the workspace's gear where one's own gear is in one's own.
+        // name, and for a head the workspace's gear where one's own gear is in one's own.
         div(class="pane-bar top pane-head px-1 pb-1", data-size-var="--bar-top") {
             div(class="side-entry") {
                 // The workspace's picture and name, cut short when long: the switcher of one's workspaces when there are
                 // others (see `workspaces`).
                 (crate::workspaces::switcher(store))
-                // Search, at the pill's end: the whole workspace, in a view of the main area (`search.rs`). (Nothing
-                // puts the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the
-                // conversation beside it, does.) For a head, the workspace's settings after it, as one's own gear
-                // ends one's own pill at the bottom.
-                (crate::search::header_button(store))
+                // For a head, the workspace's settings at the pill's end, always shown (the pill itself opens the
+                // workspaces' menu), as one's own gear ends one's own pill at the bottom.
                 (crate::settings::workspace_button(store))
             }
             // The server, in a pill of its own under the workspace's, for whoever has its view (an admin).
             (crate::server::side_pill(store))
+            // Search, a pill of its own: the whole workspace, in a view of the main area (`search.rs`). (Nothing puts
+            // the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the conversation beside
+            // it, does.)
+            (crate::search::side_pill(store))
             (crate::waiting::side_pill(store))
             (crate::tasks::side_pill(store))
         }
@@ -379,13 +386,13 @@ pub fn Sidebar() -> View {
         // settings.
         div(class="pane-bar bottom side-foot px-1", data-size-var="--bar-bottom") {
             div(class="side-entry") {
-                (crate::player::stop_over_picture(store, move || notes.get()))
+                (crate::player::stop_button(store, move || notes.get()))
                 button(
                     r#type="button",
                     class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
                     title=tr("Your notes to self"),
                     aria-current=move || if notes_open() { "page" } else { "false" },
-                    on:click=move |_| crate::parties::open_direct(store, me),
+                    on:click=move |e: web_sys::MouseEvent| if !own_mark_press(&e) { crate::parties::open_direct(store, me) },
                     // Held, one's own profile, as another's entry held opens theirs.
                     on:pointerdown=own_held,
                     on:pointermove=own_held,
@@ -395,7 +402,6 @@ pub fn Sidebar() -> View {
                 ) {
                     span(class="relative inline-flex flex-none") {
                         (avatar(store, me, "h-9 w-9"))
-                        (crate::player::stop_veil(move || notes.get()))
                     }
                     span(class="min-w-0 flex-1 leading-tight") {
                         (match profile.get_clone() {
@@ -403,6 +409,7 @@ pub fn Sidebar() -> View {
                                 span(class="flex min-w-0 items-center gap-1/2") {
                                     span(class="truncate text-sm font-medium text-text") { (name) }
                                     (crate::parties::role_tag_of(store, me))
+                                    (crate::player::playing_mark(move || notes.get()))
                                 }
                                 span(class="block truncate text-xs text-faint") { "@" (username) }
                             },
@@ -1413,7 +1420,13 @@ fn conversation_header(store: Store) -> View {
                         let profile_target = other.filter(|u| store.user(*u).is_some());
                         let lines = match profile_of {
                             Some(user) => {
-                                crate::parties::party_lines(store, user, crate::parties::clock(), crate::parties::Lines::Header)
+                                crate::parties::party_lines(
+                                    store,
+                                    user,
+                                    crate::parties::clock(),
+                                    crate::parties::Lines::Header,
+                                    view! {},
+                                )
                             }
                             None => {
                                 let subtitle = match kind {

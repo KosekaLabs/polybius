@@ -1,7 +1,8 @@
 //! Watching an agent's browser tabs. An agent's profile lists the tabs one may watch (the heads, every one; anyone
 //! else, those it opened for them), read again whenever the server says the agent's tabs changed
 //! (`Event::BrowserTabsChanged`). One opens in a wide dialog, live on a connection of its own
-//! (`/api/browser/tabs/{id}/live`): the page as the server's browser draws it, a ring where the agent last clicked and
+//! (`/api/browser/tabs/{id}/live`); in a conversation with the agent, its header's button shows its browser as a window
+//! floating in the stage, the same view: the page as the server's browser draws it, a ring where the agent last clicked and
 //! what it typed, where it typed it, over the picture, and the agent's latest steps below, newest first. The connection
 //! closes with the dialog; the tab closed, the dialog says so.
 
@@ -80,25 +81,7 @@ fn action_icon(kind: BrowserActionKind) -> &'static str {
 
 /// An agent's tabs one may watch, in its profile: none shown when there are none.
 pub fn tabs_section(store: Store, agent: Id) -> View {
-    let tabs = create_signal(Vec::<BrowserTab>::new());
-    let asked = create_signal(0_u32);
-    let changed = create_selector(move || {
-        let (who, count) = store.browser_tabs_version.get();
-        if who == Some(agent) { count } else { 0 }
-    });
-    create_effect(move || {
-        changed.track();
-        let question = asked.get_untracked().wrapping_add(1);
-        asked.set(question);
-        spawn_local(async move {
-            if let Ok(list) = api::get::<Vec<BrowserTab>>(&format!("/api/browser/tabs?agent={agent}")).await
-                && tabs.is_alive()
-                && asked.get_untracked() == question
-            {
-                tabs.set(list);
-            }
-        });
-    });
+    let tabs = agent_tabs(store, agent);
     view! {
         (if tabs.with(Vec::is_empty) {
             view! {}
@@ -136,16 +119,113 @@ pub fn tabs_section(store: Store, agent: Id) -> View {
     }
 }
 
+/// The tabs of `agent` the person may watch, the latest used first, read again whenever the server says they changed
+/// (`Event::BrowserTabsChanged`): its profile's list and its browser's window in the stage read the same.
+pub fn agent_tabs(store: Store, agent: Id) -> ReadSignal<Vec<BrowserTab>> {
+    let tabs = create_signal(Vec::<BrowserTab>::new());
+    let asked = create_signal(0_u32);
+    let changed = create_selector(move || {
+        let (who, count) = store.browser_tabs_version.get();
+        if who == Some(agent) { count } else { 0 }
+    });
+    create_effect(move || {
+        changed.track();
+        let question = asked.get_untracked().wrapping_add(1);
+        asked.set(question);
+        spawn_local(async move {
+            if let Ok(mut list) = api::get::<Vec<BrowserTab>>(&format!("/api/browser/tabs?agent={agent}")).await
+                && tabs.is_alive()
+                && asked.get_untracked() == question
+            {
+                list.sort_by_key(|t| std::cmp::Reverse(t.used));
+                tabs.set(list);
+            }
+        });
+    });
+    *tabs
+}
+
+/// In the header of a conversation with an agent, left of its toggles, while the agent has tabs one may watch: shows its
+/// browser as a window floating in the stage (`stage_window`), or hides it again (no cross: the same button). Its look
+/// says whether the window shows.
+pub fn header_button(store: Store, agent: Id) -> View {
+    let tabs = agent_tabs(store, agent);
+    let shown = create_selector(move || store.browser_shown.get() == Some(agent));
+    view! {
+        (if tabs.with(Vec::is_empty) {
+            view! {}
+        } else {
+            let label = move || if shown.get() { tr("Hide the browser") } else { tr("Show the browser") };
+            view! {
+                button(
+                    r#type="button",
+                    class=move || if shown.get() { "btn btn-icon btn-primary h-10 w-10 shrink-0" } else { "btn btn-icon btn-glass h-10 w-10 shrink-0" },
+                    aria-label=label,
+                    title=label,
+                    aria-pressed=move || shown.get().to_string(),
+                    on:click=move |_| store.browser_shown.set(if shown.get_untracked() { None } else { Some(agent) }),
+                ) { (icon("global", "h-5 w-5")) }
+            }
+        })
+    }
+}
+
+/// The agent's browser, live, as a window floating in the stage while its header's button says so (`header_button`):
+/// over the conversation or the profile, never in their place; the header whole above it, and the window down to the
+/// stage's foot, the sidebar's margins around it, its content scrolling behind its own blurred edges. Its latest used
+/// tab shows; with several, the others are chosen above it. It goes when the agent has no tab left.
+pub fn stage_window(store: Store, agent: Id) -> View {
+    let tabs = agent_tabs(store, agent);
+    let picked = create_signal(None::<u32>);
+    // The tab shown: the one picked while it stays open, else the latest used.
+    let shown = create_selector(move || {
+        let open = tabs.with(|t| t.iter().map(|t| t.id).collect::<Vec<_>>());
+        picked.get().filter(|id| open.contains(id)).or_else(|| open.first().copied())
+    });
+    view! {
+        (if store.browser_shown.get() == Some(agent) && shown.get().is_some() {
+            let choice = move || {
+                let list = tabs.get_clone();
+                if list.len() < 2 {
+                    return view! {};
+                }
+                let segments = list
+                    .into_iter()
+                    .map(|t| crate::ui::Segment::new(t.id, view! { (t.name.clone()) }).named(t.name.clone()).with_tip(t.url.clone()))
+                    .collect();
+                crate::ui::segmented(segments, move || shown.get(), move |id| picked.set(Some(id)), "glass-chip max-w-full", tr("Tabs"))
+            };
+            let tab = move || shown.get().map_or_else(|| view! {}, |id| untrack(|| tab_view(store, id)));
+            view! {
+                div(class="browser-window glass pane", role="region", aria-label=tr("Browser")) {
+                    div(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain p-2", data-scroll-edges="fade") {
+                        div(class="space-y-1") {
+                            (choice)
+                            (tab)
+                        }
+                    }
+                    div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
+                    div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
+                }
+            }
+        } else {
+            view! {}
+        })
+    }
+}
+
 /// A live connection, and what it calls (kept alive as long as it is).
 type Socket = (web_sys::WebSocket, Vec<Closure<dyn FnMut(JsValue)>>);
 
 thread_local! {
-    /// The tab's live connection, while its dialog is open.
-    static SOCKET: RefCell<Option<Socket>> = const { RefCell::new(None) };
+    /// Each watched tab's live connection, by the view watching it (a dialog's, the stage's window): each its own.
+    static SOCKETS: RefCell<std::collections::HashMap<u32, Socket>> = RefCell::new(std::collections::HashMap::new());
+    /// The next view's number.
+    static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn close() {
-    if let Some((socket, listeners)) = SOCKET.with_borrow_mut(Option::take) {
+fn close(view: u32) {
+    if let Some((socket, listeners)) = SOCKETS.with_borrow_mut(|all| all.remove(&view)) {
         socket.set_onclose(None);
         socket.set_onmessage(None);
         let _ = socket.close();
@@ -173,6 +253,11 @@ enum State {
 
 /// A tab, watched live (the dialog's content).
 pub fn tab_view(store: Store, id: u32) -> View {
+    let me = NEXT.with(|n| {
+        let it = n.get();
+        n.set(it.wrapping_add(1));
+        it
+    });
     let tab = create_signal(None::<BrowserTab>);
     let frame = create_signal(None::<String>);
     let actions = create_signal(Vec::<BrowserAction>::new());
@@ -211,11 +296,11 @@ pub fn tab_view(store: Store, id: u32) -> View {
         BrowserWatch::Tab { tab: shown } => tab.set(Some(shown)),
         BrowserWatch::Closed => {
             state.set(State::Closed);
-            close();
+            close(me);
         }
     };
     let open = move || {
-        close();
+        close(me);
         state.set(State::Connecting);
         let Some(socket) = live_url(id).and_then(|url| web_sys::WebSocket::new(&url).ok()) else {
             state.set(State::Lost);
@@ -236,10 +321,10 @@ pub fn tab_view(store: Store, id: u32) -> View {
         });
         socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-        SOCKET.with_borrow_mut(|slot| *slot = Some((socket, vec![on_message, on_close])));
+        SOCKETS.with_borrow_mut(|all| all.insert(me, (socket, vec![on_message, on_close])));
     };
     open();
-    on_cleanup(close);
+    on_cleanup(move || close(me));
     let agent = move || {
         tab.with(|t| t.as_ref().map(|t| t.agent)).and_then(|a| store.user(a)).map(|u| u.display_name).unwrap_or_default()
     };

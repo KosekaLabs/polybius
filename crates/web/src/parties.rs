@@ -502,7 +502,8 @@ pub enum Lines {
 /// conversation with them, live: their name with their role right beside it, then for a person who is here the devices
 /// they are on (for an agent, how many of its subagents run, while any do); under them, what they are doing, else their
 /// presence. The place around them (the entry's pill, the header's button) is the caller's.
-pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines) -> View {
+/// `beside`: what goes beside the name, after its tags (in the sidebar, the mark of a voice message playing).
+pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines, beside: View) -> View {
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
     let handle = create_selector(move || store.user(user_id).map(|u| u.username).unwrap_or_default());
     let agent = store.user(user_id).is_some_and(|u| u.is_agent);
@@ -525,6 +526,7 @@ pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines
                 span(class="truncate") { (name.get_clone()) }
                 (tag)
                 (tags)
+                (beside)
             }
             span(class="side-line") {
                 span(class="truncate") { (line.get_clone()) }
@@ -538,6 +540,7 @@ pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines
                     h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (name.get_clone()) }
                     (tag)
                     (tags)
+                    (beside)
                 }
                 // (Hidden from a screen reader only while it says what they do: the line below says it, as it changes.)
                 p(
@@ -553,7 +556,7 @@ pub fn party_lines(store: Store, user_id: Id, now: ReadSignal<f64>, place: Lines
 /// A party in the sidebar: their picture (with a dot while they are here), their name with their role right beside it,
 /// then for a person who is here the devices they are on (for an agent, how many of its subagents run, while any do),
 /// and under them what they are doing, else their presence; a ring around the picture when their conversation with one has something new, and a
-/// stop over it while a voice message from that conversation plays; and the button that opens their profile.
+/// mark beside their name while a voice message from that conversation plays, which stops it; and the button that opens their profile.
 fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     let direct = create_selector(move || direct_with(store, user_id));
     let name = create_selector(move || store.user(user_id).map(|u| u.display_name).unwrap_or_default());
@@ -570,12 +573,13 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     };
     let picture = ring_frame(view! {
         (face(store, user_id, "h-9 w-9 text-xs"))
-        (crate::player::stop_veil(move || direct.get()))
         (crate::attachments::recording_mark(move || direct.get()))
     });
-    // While a voice message from one's conversation with them plays, a stop over the picture (a button of its own).
-    let stop_voice = crate::player::stop_over_picture(store, move || direct.get());
-    let lines = party_lines(store, user_id, now, Lines::Entry);
+    // While a voice message from one's conversation with them plays, a mark beside their name stops it (and a button of
+    // its own, apart from the row, for the keyboard).
+    let stop_voice = crate::player::stop_button(store, move || direct.get());
+    let mark_press = crate::player::mark_press();
+    let lines = party_lines(store, user_id, now, Lines::Entry, crate::player::playing_mark(move || direct.get()));
     let held = crate::chat::hold_to_open(store, crate::chat::Held::Profile(user_id));
     view! {
         div(class="side-entry with-action") {
@@ -584,7 +588,7 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
                 r#type="button",
                 class=class,
                 aria-current=move || if active() { "page" } else { "false" },
-                on:click=move |_| open_direct(store, user_id),
+                on:click=move |e: web_sys::MouseEvent| if !mark_press(&e) { open_direct(store, user_id) },
                 on:pointerdown=held,
                 on:pointermove=held,
                 on:pointerup=held,
