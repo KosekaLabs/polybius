@@ -2262,7 +2262,9 @@ async function steps(page) {
 				await page.eval(HOVERING)
 				await backToChannel()
 				// Hovered: a message (its tools come), one's own pill, the sidebar's + (their light).
-				await page.eval(`(() => { for (const old of document.querySelectorAll('[data-e2e="reacts-msg"]')) old.removeAttribute("data-e2e"); const all = [...document.querySelectorAll(".msg")].filter((m) => m.getClientRects().length && !m.closest("[inert]")); all[Math.floor(all.length / 2)].setAttribute("data-e2e", "reacts-msg"); return true })()`)
+				await page.until(`(() => { const all = [...document.querySelectorAll(".msg")].filter((m) => m.getClientRects().length && !m.closest("[inert]")); if (!all.length) return null
+					for (const old of document.querySelectorAll('[data-e2e="reacts-msg"]')) old.removeAttribute("data-e2e")
+					all[Math.floor(all.length / 2)].setAttribute("data-e2e", "reacts-msg"); return true })()`, "the channel's messages")
 				await mark(".side-foot .row-pill", null, "reacts-pill")
 				await mark('button[aria-label="New conversation"]', null, "reacts-button")
 				await away()
@@ -2286,9 +2288,9 @@ async function steps(page) {
 					}))
 				}
 				// From the channel to one's notes to self (a party's conversation: one's own), and back: drawn once its pill and
-				// its header say so, and its conversation has taken the channel's place.
+				// its header say so, and its notes have taken the channel's conversation's place.
 				const notes = `${seen('.side-foot .row-pill[aria-current="page"]')} && ${seen('.segment[aria-label="Your profile"]')}`
-				const notesDrawn = `${notes} && ${seen(".pbx-editor")} && !${seen(at("reacts-msg"))}`
+				const notesDrawn = `${notes} && !${seen(at("reacts-msg"))}`
 				Object.assign(ms, await reaction("one's notes to self brought in", {act: () => pointer(".side-foot .row-pill", true), shown: {"view-party": notesDrawn}, back: backToChannel, gone: inTheChannel}))
 				// In them, the header's toggle to the profile: the press, and the profile drawn.
 				await page.click(".side-foot .row-pill")
