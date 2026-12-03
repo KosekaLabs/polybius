@@ -513,7 +513,7 @@ mod tests {
         use polybius_protocol::words::Notice;
         let message = |notice: Option<Notice>, attachments: serde_json::Value| -> Message {
             serde_json::from_value(serde_json::json!({
-                "id": 1, "channel_id": 1, "author_id": 1, "thread_root": null, "body": "Ada stopped Claude before it finished.",
+                "id": crate::ids::m(1), "channel_id": 1, "author_id": 1, "thread_root": null, "body": "Ada stopped Claude before it finished.",
                 "created_at": 0, "edited_at": null, "reply_count": 0, "attachments": attachments,
                 "notice": notice,
             }))
@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(preview(&notice, &Spoken::English), "Ada stopped Claude before it finished.");
         assert_eq!(preview(&notice, &french), "Ada a arrêté Claude avant la fin.");
         // A message with only a picture says so, in the language too.
-        let picture = serde_json::json!([{ "id": 2, "name": "a.png", "mime": "image/png", "size": 1, "kind": "image" }]);
+        let picture = serde_json::json!([{ "id": crate::ids::f(2), "name": "a.png", "mime": "image/png", "size": 1, "kind": "image" }]);
         let mut only = message(None, picture);
         only.body = String::new();
         assert_eq!(
@@ -560,7 +560,7 @@ mod tests {
             .unwrap();
         let users = all_users(&state.db).await.unwrap();
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let say = async |channel: OldId, who: &User, body: &str, thread_root: Option<OldId>| {
+        let say = async |channel: OldId, who: &User, body: &str, thread_root: Option<polybius_protocol::Id>| {
             let form = NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
             crate::chat::post_as(&state, channel, who, form).await.unwrap()
         };

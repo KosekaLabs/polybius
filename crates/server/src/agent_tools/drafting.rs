@@ -25,7 +25,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Activity, Attachment, AttachmentKind, Channel, Draft, DraftUpdate, OldId, NewMessage, PlaceActivity, User,
+    Activity, Attachment, AttachmentKind, Channel, Draft, DraftUpdate, Id, NewMessage, OldId, PlaceActivity, User,
 };
 use serde_json::{Value, json};
 
@@ -204,7 +204,7 @@ fn typing(
     agent: OldId,
     channel: &Channel,
     with: Option<Party>,
-    thread_root: Option<OldId>,
+    thread_root: Option<Id>,
     on: bool,
 ) {
     let place = (channel.id, thread_root);
@@ -230,7 +230,7 @@ fn change(
     agent: OldId,
     channel: &Channel,
     with: Option<Party>,
-    thread_root: Option<OldId>,
+    thread_root: Option<Id>,
     edit: impl FnOnce(&mut String, &mut Vec<Attachment>) -> Result<(), String>,
 ) -> Result<Option<Draft>, String> {
     let key = (agent, channel.id, thread_root);
@@ -302,7 +302,7 @@ pub(super) async fn draft(state: &AppState, caller: &Caller, calls: &Calls, argu
 }
 
 /// Takes back a file stored for a draft, never sent.
-async fn forget_file(state: &AppState, attachment: OldId) {
+async fn forget_file(state: &AppState, attachment: Id) {
     let conn = state.db.conn().await;
     let forgotten = conn.execute("DELETE FROM attachments WHERE id = ?1 AND message_id IS NULL", [attachment]).await;
     if matches!(forgotten, Ok(1)) {
@@ -382,7 +382,7 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
         .and_then(|()| super::numbers::refused(&words(&draft.body), "sent"))
         .map_err(|e| format!("{e} Your draft stays: fix it with `draft`, then send it again."))?;
     let counted = calls.count()?;
-    let attachments: Vec<OldId> = draft.attachments.iter().map(|a| a.id).collect();
+    let attachments: Vec<Id> = draft.attachments.iter().map(|a| a.id).collect();
     // (Its files named in its words, `[attached: name]`, stand there; the others after them.)
     let body = super::own::marks_back(words(&draft.body).trim(), &draft.attachments);
     let form = NewMessage { body, thread_root, attachments, anchor: None };
@@ -485,8 +485,9 @@ mod tests {
     use super::*;
     use crate::agent_tools::{
         call,
-        tests::{caller, workspace},
+        tests::{caller, id_of, workspace},
     };
+    use crate::ids::m;
 
     const AGENT: OldId = 4;
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
@@ -512,7 +513,7 @@ mod tests {
     }
 
     /// What the agent began (`true`) or stopped doing, as its places hear it.
-    fn typed(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Option<OldId>, bool)> {
+    fn typed(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Option<Id>, bool)> {
         events
             .iter()
             .filter_map(|(_, e)| match e {
@@ -626,8 +627,8 @@ mod tests {
         assert_eq!(body(None).as_deref(), Some("Hi Cy"));
         // In a thread of a channel the asker is in.
         let got = call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Yes", "thread": 2 })).await.unwrap();
-        assert_eq!(got["thread"], 1);
-        assert!(state.live.drafts(|d| d.draft((AGENT, 3, Some(1)))).is_some());
+        assert_eq!(got["thread"], m(1).as_str());
+        assert!(state.live.drafts(|d| d.draft((AGENT, 3, Some(m(1))))).is_some());
         // Emptied, it is gone for everyone, and the agent no longer types there.
         heard.drain();
         let got = call(&state, &bo, &calls, "draft", &draft("@cy", "")).await.unwrap();
@@ -663,26 +664,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got["files"], json!(["plot.png", "notes.txt"]));
-        let draft = state.live.drafts(|d| d.draft((AGENT, 3, Some(1)))).unwrap();
+        let draft = state.live.drafts(|d| d.draft((AGENT, 3, Some(m(1))))).unwrap();
         assert_eq!(draft.body, "Here it is.\u{FFFC}\u{FFFC}");
         assert_eq!(draft.attachments[0].mime, "image/png");
         assert_eq!(draft.attachments[1].kind, AttachmentKind::File);
         // A file it may not attach changes nothing.
         let path = state.layout.database().to_string_lossy().into_owned();
         assert!(call(&state, &bo, &calls, "attach", &json!({ "to": "#team", "thread": 2, "path": path })).await.is_err());
-        assert_eq!(state.live.drafts(|d| d.attachment_ids((AGENT, 3, Some(1)))).map(|ids| ids.len()), Some(2));
+        assert_eq!(state.live.drafts(|d| d.attachment_ids((AGENT, 3, Some(m(1))))).map(|ids| ids.len()), Some(2));
 
         // Sent: a message as the agent with its files, in the thread; the draft is gone; who asked is recorded.
         let mut heard = state.live.listen();
         let sent = call(&state, &bo, &calls, "send", &here).await.unwrap();
-        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
-        assert_eq!((message.author_id, message.body.as_str(), message.thread_root), (AGENT, "Here it is.", Some(1)));
+        let message = crate::chat::message_by_id(&state.db, id_of(&sent["id"])).await.unwrap().unwrap();
+        assert_eq!((message.author_id, message.body.as_str(), message.thread_root), (AGENT, "Here it is.", Some(m(1))));
         let names: Vec<&str> = message.attachments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["plot.png", "notes.txt"]);
-        assert!(state.live.drafts(|d| d.draft((AGENT, 3, Some(1)))).is_none());
+        assert!(state.live.drafts(|d| d.draft((AGENT, 3, Some(m(1))))).is_none());
         let events = heard.drain();
         assert!(events.iter().any(|(_, e)| matches!(e, Event::DraftEnded { posted: Some(id), .. } if *id == message.id)));
-        assert_eq!(typed(&events), [(3, Some(1), false)]);
+        assert_eq!(typed(&events), [(3, Some(m(1)), false)]);
         let asked: i64 = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [message.id]).await.unwrap();
@@ -809,7 +810,7 @@ mod tests {
         call(&state, &bo, &calls, "draft", &json!({ "to": "\u{FF20}cy", "text": "From Bo: lunch at noon?" })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "thread": 1, "text": "Noon works." })).await.unwrap();
         call(&state, &bo, &calls, "draft", &json!({ "to": "#team", "text": "Another request's answer" })).await.unwrap();
-        crate::pending::accept(&state.db, 99, (3, None), 3, 0).await;
+        crate::pending::accept(&state.db, m(99), (3, None), 3, 0).await;
 
         // A restart: the drafts are read back from the database, their files with them.
         crate::drafts::flush(&state).await;
@@ -824,7 +825,8 @@ mod tests {
         let told = unsent(&state, agent, bo_user, (1, None), Some(since)).await.unwrap();
         assert!(told.starts_with("Your draft of the answer there, not sent yet"), "{told}");
         assert!(told.contains("It holds 14 characters and the file plot.png, reading:\n> Half an answer"), "{told}");
-        assert!(told.contains("\n- `to` #team with `thread` 1: 11 characters, reading:\n> Noon works."), "{told}");
+        let noon = format!("\n- `to` #team with `thread` \"{}\": 11 characters, reading:\n> Noon works.", m(1));
+        assert!(told.contains(&noon), "{told}");
         // Its own words, wherever they are, whoever asked.
         assert!(told.contains("\n- `to` @cy: 23 characters, reading:\n> From Bo: lunch at noon?"), "{told}");
         // Not the one from before it was asked, nor the one of the other request.
@@ -834,14 +836,14 @@ mod tests {
         // A new request (after a stop, say) is told only of its draft there; with none, nothing.
         let next = unsent(&state, agent, bo_user, (1, None), None).await.unwrap();
         assert!(next.contains("never sent") && !next.contains("elsewhere"), "{next}");
-        assert_eq!(unsent(&state, agent, bo_user, (3, Some(2)), None).await, None);
+        assert_eq!(unsent(&state, agent, bo_user, (3, Some(m(2))), None).await, None);
 
         // What it goes on with is sent with its file, as it was attached before the restart.
         call(&state, &bo, &calls, "draft", &json!({ "to": "#general", "text": " and the rest.", "append": true }))
             .await
             .unwrap();
         let sent = call(&state, &bo, &calls, "send", &json!({ "to": "#general" })).await.unwrap();
-        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let message = crate::chat::message_by_id(&state.db, id_of(&sent["id"])).await.unwrap().unwrap();
         assert_eq!(message.body, "Half an answer and the rest.");
         assert_eq!(message.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["plot.png"]);
         call(&state, &bo, &calls, "send", &json!({ "to": "\u{FF20}cy" })).await.unwrap();
@@ -875,7 +877,7 @@ mod tests {
     async fn an_answer_sent_here_is_not_posted_again() {
         let (state, data, users) = workspace("twice").await;
         let (calls, bo) = (Calls::default(), caller(&users, 1));
-        let here = (3, Some(1));
+        let here = (3, Some(m(1)));
         let said = vec![polybius_protocol::words::words("Claude's commit went onto dev in #team.")];
         let ending = |answer: &str, changes: &[polybius_protocol::words::Words], sent_here| {
             crate::ended::Ending::of(answer.into(), sent_here, None, changes)
@@ -901,8 +903,8 @@ mod tests {
         // Where it answers, as the tools name it.
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         assert_eq!(
-            crate::agent_tools::address(&state, &team, Some(1), AGENT).await.as_deref(),
-            Some("`to` #team with `thread` 1")
+            crate::agent_tools::address(&state, &team, Some(m(1)), AGENT).await,
+            Some(format!("`to` #team with `thread` \"{}\"", m(1)))
         );
         let (direct, _) = crate::chat::direct_between(&state, AGENT, 3).await.unwrap();
         assert_eq!(crate::agent_tools::address(&state, &direct, None, AGENT).await.as_deref(), Some("`to` @cy"));

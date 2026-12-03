@@ -7,7 +7,7 @@
 //! 3-hour limit…"), and the agents read it as Polybius's too.
 
 use polybius_protocol::{
-    Channel, ChannelKind, OldId, LineAnchor, User,
+    Channel, ChannelKind, Id, LineAnchor, User,
     words::{Notice, Words, counted, words},
 };
 
@@ -71,7 +71,7 @@ pub async fn post(
     state: &AppState,
     channel: &Channel,
     agent: &User,
-    thread_root: Option<OldId>,
+    thread_root: Option<Id>,
     anchor: Option<LineAnchor>,
     ending: Ending,
 ) {
@@ -101,12 +101,12 @@ pub async fn post(
 /// Says a notice of Polybius's own about `agent` in a place. What in it went wrong is never a message: it shows as the
 /// place's error bar, and goes to the error log (`faults`). In a direct conversation nothing else is said; in a channel,
 /// the rest (where the changes went, say) is posted, as a notice.
-pub async fn notice(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<OldId>, notice: &Notice) {
+pub async fn notice(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice) {
     say(state, channel, agent, thread_root, notice, true).await;
 }
 
 /// `notice`, written in the place's log too if `logged` (the end of a piece of work is logged whole, see `post`).
-async fn say(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<OldId>, notice: &Notice, logged: bool) {
+async fn say(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice, logged: bool) {
     let (wrong, rest) = crate::faults::split(notice);
     if !wrong.is_empty() {
         crate::faults::report(state, channel, agent, thread_root, &wrong).await;
@@ -328,7 +328,7 @@ mod tests {
         let shown = read.to_string();
         assert!(shown.contains("\"kind\":\"notice from Polybius\""), "{shown}");
         assert!(shown.contains("\"author\":\"Polybius\""), "{shown}");
-        let senders = crate::chat::senders_after(&state.db, general.id, None, answer.id - 1).await.unwrap();
+        let senders = crate::chat::senders_after(&state.db, general.id, None, answer.created_at - 1).await.unwrap();
         assert_eq!(senders.iter().map(|(_, _, _, notice)| *notice).collect::<Vec<_>>(), [false, true]);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);

@@ -21,12 +21,21 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, OldId, PlaceActivity, RecordingShown, Timestamp};
+use polybius_protocol::{Activity, Attachment, Draft, DraftUpdate, Event, Id, OldId, PlaceActivity, RecordingShown, Timestamp};
 
-use crate::{AppState, db::Db, presence::Audience};
+use crate::{
+    AppState,
+    db::{Db, RowIds, key_of},
+    presence::Audience,
+};
 
 /// Where a draft is written: its writer, the conversation, and the thread in it (or none).
-pub type Key = (OldId, OldId, Option<OldId>);
+pub type Key = (OldId, OldId, Option<Id>);
+
+/// Two keys in a fixed order, to list drafts the same way every time: by writer, then by place (`listing_order`).
+fn key_order(a: &Key, b: &Key) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| polybius_protocol::listing_order(&(a.1, a.2), &(b.1, b.2)))
+}
 
 /// Where each file sits in a draft's text.
 pub const OBJECT: char = '\u{FFFC}';
@@ -84,7 +93,7 @@ pub struct Outcome {
 }
 
 /// A draft as the database keeps it: its text, its files' ids, when it began and when it last changed.
-pub type Stored = (String, Vec<OldId>, Timestamp, Timestamp);
+pub type Stored = (String, Vec<Id>, Timestamp, Timestamp);
 
 /// A draft as it is read back: where, its text, its files (still unsent), when it began and last changed, and the
 /// members of its place.
@@ -124,11 +133,11 @@ fn shown(key: Key, kept: &Kept) -> Draft {
 }
 
 /// What of a draft its writer's other pages show: its text, its files and the recording under way.
-fn same_as(draft: &Draft) -> (String, Vec<OldId>, bool, Option<RecordingShown>) {
+fn same_as(draft: &Draft) -> (String, Vec<Id>, bool, Option<RecordingShown>) {
     (draft.body.clone(), ids(&draft.attachments), draft.recording, draft.recording_shown.clone())
 }
 
-fn ended(key: Key, posted: Option<OldId>) -> Event {
+fn ended(key: Key, posted: Option<Id>) -> Event {
     Event::DraftEnded { user_id: key.0, channel_id: key.1, thread_root: key.2, posted }
 }
 
@@ -193,7 +202,7 @@ impl Drafts {
     pub fn written_by(&self, writer: OldId, at_most: usize) -> Vec<(Key, String)> {
         let mut found: Vec<(&Key, &Kept)> =
             self.kept.iter().filter(|(key, kept)| key.0 == writer && !words(&kept.body).trim().is_empty()).collect();
-        found.sort_by_key(|(key, kept)| (std::cmp::Reverse(kept.updated_at), **key));
+        found.sort_by(|(a, kept_a), (b, kept_b)| kept_b.updated_at.cmp(&kept_a.updated_at).then_with(|| key_order(a, b)));
         found.into_iter().take(at_most).map(|(key, kept)| (*key, kept.body.clone())).collect()
     }
 
@@ -310,7 +319,7 @@ impl Drafts {
     }
 
     /// Ends a draft: it was emptied, or sent (`posted`: the message it became). Its audience hears it is gone.
-    pub fn end(&mut self, key: Key, posted: Option<OldId>) -> Told {
+    pub fn end(&mut self, key: Key, posted: Option<Id>) -> Told {
         let Some(kept) = self.kept.remove(&key) else { return Vec::new() };
         let revision = self.next_revision();
         self.ended_at.insert(key, (revision, None));
@@ -321,7 +330,7 @@ impl Drafts {
     /// `user` left the conversation `channel_id` (or was removed): their drafts there, its threads' too, are gone.
     pub fn left(&mut self, user: OldId, channel_id: OldId) -> Told {
         let mut keys: Vec<Key> = self.kept.keys().filter(|k| k.0 == user && k.1 == channel_id).copied().collect();
-        keys.sort_unstable();
+        keys.sort_unstable_by(key_order);
         keys.into_iter().flat_map(|key| self.end(key, None)).collect()
     }
 
@@ -384,13 +393,14 @@ impl Drafts {
             .filter(|(key, _)| key.0 == user || (channels.contains(&key.1) && self.sees(user, key.0)))
             .map(|(key, kept)| shown(*key, kept))
             .collect();
-        list.sort_by_key(|d| (d.started_at, d.user_id, d.channel_id, d.thread_root));
+        // (Several begun at once, by whose and where, the same each time.)
+        list.sort_by_key(|d| (d.started_at, d.user_id, d.channel_id, d.thread_root.map(|t| t.to_string())));
         list
     }
 
     /// The conversations where a draft of `uploader`'s that `reader` sees holds the file `attachment`: `reader` may open
     /// it there, if they are a member.
-    pub fn showing(&self, uploader: OldId, attachment: OldId, reader: OldId) -> Vec<OldId> {
+    pub fn showing(&self, uploader: OldId, attachment: Id, reader: OldId) -> Vec<OldId> {
         if !self.sees(reader, uploader) {
             return Vec::new();
         }
@@ -411,7 +421,7 @@ impl Drafts {
                 (key, stored)
             })
             .collect();
-        list.sort_by_key(|(key, _)| *key);
+        list.sort_by(|(a, _), (b, _)| key_order(a, b));
         list
     }
 
@@ -443,7 +453,7 @@ impl Drafts {
     }
 
     /// The files' ids a draft holds now (to tell whether they changed).
-    pub fn attachment_ids(&self, key: Key) -> Option<Vec<OldId>> {
+    pub fn attachment_ids(&self, key: Key) -> Option<Vec<Id>> {
         self.kept.get(&key).map(|k| ids(&k.attachments))
     }
 
@@ -498,7 +508,7 @@ impl Drafts {
     }
 }
 
-fn ids(attachments: &[Attachment]) -> Vec<OldId> {
+fn ids(attachments: &[Attachment]) -> Vec<Id> {
     attachments.iter().map(|a| a.id).collect()
 }
 
@@ -528,7 +538,7 @@ pub fn rewritten(state: &AppState, keys: &[Key], before: Timestamp, rewrite: imp
 
 /// Typing begins or goes on (`true`), or stops, for `user` in a place, as its members hear it (`audience`, with the
 /// place's other party if it is a direct conversation).
-async fn typing(state: &AppState, user: OldId, channel_id: OldId, thread_root: Option<OldId>, on: bool, audience: Audience) {
+async fn typing(state: &AppState, user: OldId, channel_id: OldId, thread_root: Option<Id>, on: bool, audience: Audience) {
     let activity = PlaceActivity { channel_id, thread_root, user_id: user, activity: Activity::Typing };
     let now = crate::db::now();
     let changes = state.live.track(|tracker| tracker.activity_for(activity, on, audience, now, TYPING_LASTS));
@@ -546,7 +556,7 @@ pub async fn take(state: &AppState, connection: u64, me: OldId, update: DraftUpd
         know_agents(state).await;
     }
     let key = (me, update.channel_id, update.thread_root);
-    let wanted: Vec<OldId> = update.attachments.iter().copied().take(MAX_FILES).collect();
+    let wanted: Vec<Id> = update.attachments.iter().copied().take(MAX_FILES).collect();
     let attachments = match state.live.drafts(|d| d.attachment_ids(key)) {
         Some(known) if known == wanted => state.live.drafts(|d| d.attachments(key)),
         _ if wanted.is_empty() => Vec::new(),
@@ -601,7 +611,7 @@ pub async fn take(state: &AppState, connection: u64, me: OldId, update: DraftUpd
 
 /// A message was posted by `user` in a place (`thread_roots`: the thread as asked and as it is, which may differ): its
 /// draft there is gone, it became the message, and typing there stops.
-pub async fn posted(state: &AppState, user: OldId, channel_id: OldId, thread_roots: &[Option<OldId>], message: OldId) {
+pub async fn posted(state: &AppState, user: OldId, channel_id: OldId, thread_roots: &[Option<Id>], message: Id) {
     for thread_root in thread_roots.iter().copied().collect::<HashSet<_>>() {
         let told = state.live.drafts(|d| d.end((user, channel_id, thread_root), Some(message)));
         tell(state, told);
@@ -648,10 +658,10 @@ pub async fn shares(db: &Db, user: OldId) -> bool {
 /// Writes drafts changed, on the database's connection `conn`.
 async fn write_on(conn: &turso::Connection, changes: Vec<(Key, Option<Stored>)>) {
     for ((user, channel, thread), stored) in changes {
-        let thread = thread.unwrap_or(0);
+        let thread = key_of(thread);
         let written = match stored {
             Some((body, files, started_at, updated_at)) => {
-                let files = files.iter().map(OldId::to_string).collect::<Vec<_>>().join(",");
+                let files = files.iter().map(Id::to_string).collect::<Vec<_>>().join(",");
                 conn.execute(
                     "INSERT OR REPLACE INTO drafts (user_id, channel_id, thread_root, body, attachments, started_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -686,8 +696,7 @@ pub async fn read(db: &Db) -> (Vec<Restored>, Vec<OldId>) {
         {
             while let Ok(Some(row)) = rows.next().await {
                 let read = (|| -> turso::Result<_> {
-                    let thread: OldId = row.get(2)?;
-                    let key = (row.get(0)?, row.get(1)?, (thread != 0).then_some(thread));
+                    let key = (row.get(0)?, row.get(1)?, row.id_if_any(2)?);
                     Ok((key, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
                 })();
                 if let Ok(read) = read {
@@ -706,7 +715,7 @@ pub async fn read(db: &Db) -> (Vec<Restored>, Vec<OldId>) {
     let mut members: HashMap<OldId, Vec<OldId>> = HashMap::new();
     let mut drafts = Vec::new();
     for (key, body, files, started_at, updated_at) in rows_read {
-        let wanted: Vec<OldId> = files.split(',').filter_map(|id| id.parse().ok()).collect();
+        let wanted: Vec<Id> = files.split(',').filter_map(|id| id.parse().ok()).collect();
         let attachments =
             if wanted.is_empty() { Vec::new() } else { crate::files::unsent_of(db, key.0, &wanted).await.unwrap_or_default() };
         let place = match members.get(&key.1) {
@@ -778,6 +787,7 @@ mod tests {
     use polybius_protocol::AttachmentKind;
 
     use super::*;
+    use crate::ids::{f, m};
 
     const ADA: OldId = 1;
     const BO: OldId = 2;
@@ -801,10 +811,10 @@ mod tests {
         DraftUpdate { channel_id: HERE, body: body.to_owned(), ..DraftUpdate::default() }
     }
 
-    fn file(id: OldId) -> Attachment {
+    fn file(id: Id) -> Attachment {
         Attachment {
             id,
-            name: format!("f{id}.png"),
+            name: format!("{id}.png"),
             mime: "image/png".into(),
             size: 3,
             kind: AttachmentKind::Image,
@@ -820,10 +830,10 @@ mod tests {
     #[test]
     fn a_file_renewed_is_renewed_in_every_draft_holding_it() {
         let mut drafts = drafts();
-        let mut voice = file(5);
+        let mut voice = file(f(5));
         voice.kind = AttachmentKind::Voice;
         let mut body = update("Hi \u{FFFC}");
-        body.attachments = vec![5];
+        body.attachments = vec![f(5)];
         drafts.update(ADA, 1, body, vec![voice.clone()], &members(), 1_000);
         // Its transcript came: the draft holds it, and the agents there are told.
         voice.transcript = Some("Hello there".into());
@@ -832,7 +842,7 @@ mod tests {
         let draft = drafts.draft((ADA, HERE, None)).unwrap();
         assert_eq!(draft.attachments[0].transcript.as_deref(), Some("Hello there"));
         // A file no draft holds changes nothing.
-        assert!(drafts.renewed(&file(9)).is_empty());
+        assert!(drafts.renewed(&file(f(9))).is_empty());
     }
 
     #[test]
@@ -861,7 +871,7 @@ mod tests {
         assert_eq!(drafts.draft(key).unwrap().body, "Newer, from the phone");
         // Sent from the computer: a page that missed it cannot bring the draft back; one begun anew (no base) can.
         let before_end = drafts.draft(key).unwrap().revision;
-        drafts.end(key, Some(9));
+        drafts.end(key, Some(m(9)));
         let outcome = drafts.update(ADA, 2, from("desk", Some(before_end), "Newer, from the phone"), Vec::new(), &members(), 6_000);
         assert_eq!(outcome.stale, Some(None));
         assert!(drafts.draft(key).is_none());
@@ -948,7 +958,7 @@ mod tests {
         // Emptied, the next start begins it again: a word, a file, a recording alike.
         assert!(drafts.update(ADA, 1, update("Again"), Vec::new(), &members(), 3_000).began);
         drafts.update(ADA, 1, update(""), Vec::new(), &members(), 3_100);
-        assert!(drafts.update(ADA, 1, update("\u{FFFC}"), vec![file(7)], &members(), 3_200).began);
+        assert!(drafts.update(ADA, 1, update("\u{FFFC}"), vec![file(f(7))], &members(), 3_200).began);
         drafts.update(ADA, 1, update(""), Vec::new(), &members(), 3_300);
         assert!(drafts.update(ADA, 1, DraftUpdate { recording: true, ..update("") }, Vec::new(), &members(), 3_400).began);
     }
@@ -956,16 +966,16 @@ mod tests {
     #[test]
     fn an_agents_draft_goes_to_everyone() {
         let mut drafts = drafts();
-        let outcome = drafts.update(AI, u64::MAX, update("Looking into it"), vec![file(5)], &members(), 0);
+        let outcome = drafts.update(AI, u64::MAX, update("Looking into it"), vec![file(f(5))], &members(), 0);
         assert_eq!(audience(&outcome.told), vec![vec![ADA, BO, CY]]);
         assert_eq!(outcome.typing, Some(true));
         for person in [ADA, BO, CY] {
             assert_eq!(drafts.seen_by(person, &HashSet::from([HERE])).len(), 1, "{person}");
         }
         // Its files open for the people there, as they will once it is sent.
-        assert_eq!(drafts.showing(AI, 5, BO), vec![HERE]);
+        assert_eq!(drafts.showing(AI, f(5), BO), vec![HERE]);
         // Sent, it ends for everyone.
-        assert_eq!(audience(&drafts.end((AI, HERE, None), Some(9))), vec![vec![ADA, BO, CY]]);
+        assert_eq!(audience(&drafts.end((AI, HERE, None), Some(m(9)))), vec![vec![ADA, BO, CY]]);
     }
 
     #[test]
@@ -1020,17 +1030,17 @@ mod tests {
     #[test]
     fn private_drafts_stay_with_their_writer() {
         let mut drafts = drafts();
-        drafts.update(ADA, 1, update("Visible"), vec![file(5)], &members(), 0);
-        assert_eq!(drafts.showing(ADA, 5, AI), vec![HERE]);
+        drafts.update(ADA, 1, update("Visible"), vec![file(f(5))], &members(), 0);
+        assert_eq!(drafts.showing(ADA, f(5), AI), vec![HERE]);
         // Another person never opens a file of someone else's draft.
-        assert!(drafts.showing(ADA, 5, BO).is_empty());
+        assert!(drafts.showing(ADA, f(5), BO).is_empty());
         // Turning sharing off: the agent hears the draft go; it is kept for its writer.
         let told = drafts.share(ADA, false);
         assert_eq!(audience(&told), vec![vec![AI]]);
         assert!(matches!(told[0].1, Event::DraftEnded { posted: None, .. }));
         assert!(drafts.seen_by(AI, &HashSet::from([HERE])).is_empty());
         assert_eq!(drafts.seen_by(ADA, &HashSet::new()).len(), 1);
-        assert!(drafts.showing(ADA, 5, AI).is_empty(), "its files are its writer's alone again");
+        assert!(drafts.showing(ADA, f(5), AI).is_empty(), "its files are its writer's alone again");
         // Changes are not told, but typing still is.
         let outcome = drafts.update(ADA, 1, update("Hidden"), Vec::new(), &members(), 10);
         assert!(outcome.told.is_empty());
@@ -1047,19 +1057,19 @@ mod tests {
     fn files_and_typing() {
         let mut drafts = drafts();
         // Only a file: a draft, but not typing.
-        let outcome = drafts.update(ADA, 1, update("\u{FFFC}"), vec![file(5)], &members(), 0);
+        let outcome = drafts.update(ADA, 1, update("\u{FFFC}"), vec![file(f(5))], &members(), 0);
         assert_eq!(outcome.typing, Some(false));
         let Event::Draft(draft) = &outcome.told[0].1 else { panic!() };
-        assert_eq!(draft.attachments, vec![file(5)]);
-        assert_eq!(drafts.attachment_ids((ADA, HERE, None)), Some(vec![5]));
+        assert_eq!(draft.attachments, vec![file(f(5))]);
+        assert_eq!(drafts.attachment_ids((ADA, HERE, None)), Some(vec![f(5)]));
         // Words around the file: typing.
-        assert_eq!(drafts.update(ADA, 1, update("Look \u{FFFC}"), vec![file(5)], &members(), 10).typing, Some(true));
+        assert_eq!(drafts.update(ADA, 1, update("Look \u{FFFC}"), vec![file(f(5))], &members(), 10).typing, Some(true));
         // Another file, the words the same: told, not typing.
-        let outcome = drafts.update(ADA, 1, update("Look \u{FFFC}\u{FFFC}"), vec![file(5), file(6)], &members(), 20);
+        let outcome = drafts.update(ADA, 1, update("Look \u{FFFC}\u{FFFC}"), vec![file(f(5)), file(f(6))], &members(), 20);
         assert_eq!(outcome.typing, None);
         assert_eq!(outcome.told.len(), 1);
         // Other parties' files never show through someone else's draft.
-        assert!(drafts.showing(BO, 5, AI).is_empty());
+        assert!(drafts.showing(BO, f(5), AI).is_empty());
     }
 
     #[test]
@@ -1108,17 +1118,17 @@ mod tests {
     #[test]
     fn sending_ends_the_draft_as_the_message() {
         let mut drafts = drafts();
-        drafts.update(ADA, 1, DraftUpdate { thread_root: Some(40), ..update("In the thread") }, Vec::new(), &members(), 0);
+        drafts.update(ADA, 1, DraftUpdate { thread_root: Some(m(40)), ..update("In the thread") }, Vec::new(), &members(), 0);
         drafts.update(ADA, 1, update("In the conversation"), Vec::new(), &members(), 0);
-        let told = drafts.end((ADA, HERE, Some(40)), Some(41));
+        let told = drafts.end((ADA, HERE, Some(m(40))), Some(m(41)));
         assert_eq!(
             told,
             vec![(
                 Arc::from(vec![AI]),
-                Event::DraftEnded { user_id: ADA, channel_id: HERE, thread_root: Some(40), posted: Some(41) }
+                Event::DraftEnded { user_id: ADA, channel_id: HERE, thread_root: Some(m(40)), posted: Some(m(41)) }
             )]
         );
-        assert!(drafts.end((ADA, HERE, Some(40)), Some(41)).is_empty());
+        assert!(drafts.end((ADA, HERE, Some(m(40))), Some(m(41))).is_empty());
         // The conversation's own draft stays.
         let left = drafts.seen_by(AI, &HashSet::from([HERE]));
         assert_eq!(left.len(), 1);
@@ -1128,7 +1138,7 @@ mod tests {
     #[test]
     fn leaving_a_place_ends_ones_drafts_there() {
         let mut drafts = drafts();
-        drafts.update(ADA, 1, DraftUpdate { thread_root: Some(40), ..update("Thread") }, Vec::new(), &members(), 0);
+        drafts.update(ADA, 1, DraftUpdate { thread_root: Some(m(40)), ..update("Thread") }, Vec::new(), &members(), 0);
         drafts.update(ADA, 1, update("Conversation"), Vec::new(), &members(), 0);
         drafts.update(ADA, 1, DraftUpdate { channel_id: 8, ..update("Elsewhere") }, Vec::new(), &members(), 0);
         let told = drafts.left(ADA, HERE);
@@ -1140,11 +1150,11 @@ mod tests {
     #[test]
     fn what_is_written_and_restored() {
         let mut drafts = drafts();
-        drafts.update(ADA, 1, update("Kept"), vec![file(5)], &members(), 100);
+        drafts.update(ADA, 1, update("Kept"), vec![file(f(5))], &members(), 100);
         drafts.update(BO, 2, update("Gone soon"), Vec::new(), &members(), 200);
         let first = drafts.unwritten();
         assert_eq!(first.len(), 2);
-        assert_eq!(first[0], ((ADA, HERE, None), Some(("Kept".to_owned(), vec![5], 100, 100))));
+        assert_eq!(first[0], ((ADA, HERE, None), Some(("Kept".to_owned(), vec![f(5)], 100, 100))));
         assert!(drafts.unwritten().is_empty(), "written once");
         drafts.update(BO, 2, update(""), Vec::new(), &members(), 300);
         assert_eq!(drafts.unwritten(), vec![((BO, HERE, None), None)]);
@@ -1152,7 +1162,7 @@ mod tests {
         let mut restored = self::drafts();
         restored.restore(
             vec![
-                ((ADA, HERE, None), "Kept".into(), vec![file(5)], 100, 100, members()),
+                ((ADA, HERE, None), "Kept".into(), vec![file(f(5))], 100, 100, members()),
                 ((AI, HERE, None), "Answer".into(), Vec::new(), 100, 100, members()),
             ],
             vec![CY],
@@ -1160,7 +1170,7 @@ mod tests {
         // The agent sees Ada's back, with its file (and its own).
         let seen = restored.seen_by(AI, &HashSet::from([HERE]));
         assert_eq!(seen.iter().map(|d| d.user_id).collect::<Vec<_>>(), vec![ADA, AI]);
-        assert_eq!(seen[0].attachments, vec![file(5)]);
+        assert_eq!(seen[0].attachments, vec![file(f(5))]);
         // A person sees the agent's draft back, never the other person's.
         let seen = restored.seen_by(BO, &HashSet::from([HERE]));
         assert_eq!(seen.iter().map(|d| d.user_id).collect::<Vec<_>>(), vec![AI]);
@@ -1175,7 +1185,7 @@ mod tests {
     fn a_restart_keeps_words_and_files_not_recording() {
         let mut drafts = drafts();
         // Ada records a voice message under her words and a file; Bo only records.
-        drafts.update(ADA, 1, DraftUpdate { recording: true, ..update("Listen \u{FFFC}") }, vec![file(5)], &members(), 100);
+        drafts.update(ADA, 1, DraftUpdate { recording: true, ..update("Listen \u{FFFC}") }, vec![file(f(5))], &members(), 100);
         drafts.update(BO, 2, DraftUpdate { recording: true, ..update("") }, Vec::new(), &members(), 100);
         // A restart: what was stored is read back, as `read` gives it.
         let stored: Vec<Restored> = drafts
@@ -1192,14 +1202,14 @@ mod tests {
         // recording is gone.
         let seen = again.seen_by(AI, &HashSet::from([HERE]));
         assert_eq!(seen.len(), 1);
-        assert_eq!((seen[0].user_id, seen[0].recording, seen[0].attachments.clone()), (ADA, false, vec![file(5)]));
+        assert_eq!((seen[0].user_id, seen[0].recording, seen[0].attachments.clone()), (ADA, false, vec![file(f(5))]));
         // A new connection given the old one's number stops nothing.
         assert!(again.disconnected(ADA, 1, 150).is_empty());
         // Her client comes back with what she wrote meanwhile: it wins over what was stored, its file kept.
-        let outcome = again.update(ADA, 1, update("Listen to this \u{FFFC}"), vec![file(5)], &members(), 200);
+        let outcome = again.update(ADA, 1, update("Listen to this \u{FFFC}"), vec![file(f(5))], &members(), 200);
         assert_eq!(outcome.typing, Some(true));
         let draft = again.draft((ADA, HERE, None)).unwrap();
-        assert_eq!((draft.body.as_str(), draft.started_at, draft.attachments), ("Listen to this \u{FFFC}", 100, vec![file(5)]));
+        assert_eq!((draft.body.as_str(), draft.started_at, draft.attachments), ("Listen to this \u{FFFC}", 100, vec![file(f(5))]));
     }
 
     /// A workspace of its own: Ada, Bo and the agent (4) in #general (1), Cy alone in #design (2).
@@ -1212,16 +1222,18 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
+            .execute_batch(&format!(
                 "INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
                         ('claude', 'Claude', 'agent', 1, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
                  INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0);
                  INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (1, 4, 0), (2, 3, 0);
-                 INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
-                 VALUES (1, 'plan.png', 'image/png', 3, 'image', 0), (2, 'bo.png', 'image/png', 3, 'image', 0);",
-            )
+                 INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES ('{}', 1, 'plan.png', 'image/png', 3, 'image', 0), ('{}', 2, 'bo.png', 'image/png', 3, 'image', 0);",
+                f(1),
+                f(2)
+            ))
             .await
             .unwrap();
         (state, data)
@@ -1241,7 +1253,7 @@ mod tests {
             channel_id: 1,
             thread_root: None,
             body: "Plan \u{FFFC}".into(),
-            attachments: vec![1, 2],
+            attachments: vec![f(1), f(2)],
             ..DraftUpdate::default()
         };
         take(&state, 1, 1, draft, general.clone()).await;
@@ -1253,14 +1265,14 @@ mod tests {
         assert_eq!(relayed.len(), 1);
         assert_eq!(relayed[0].0.as_deref(), Some(&[4][..]), "to the agent alone, never to Bo");
         let Event::Draft(shown) = &relayed[0].1 else { panic!() };
-        assert_eq!(shown.attachments.iter().map(|a| a.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(shown.attachments.iter().map(|a| a.id).collect::<Vec<_>>(), vec![f(1)]);
         // Typing comes from the draft, for the place's members, Bo included.
         assert!(events.iter().any(|(who, e)| matches!(e, Event::Activity { active: true, .. })
             && who.as_ref().is_some_and(|who| who.contains(&1) && who.contains(&2))));
         // Her file opens for the agent, as it will once sent; not for Bo, nor for Cy, who is not in #general.
-        assert!(crate::files::in_draft_for(&state, 1, 1, 4).await.unwrap());
-        assert!(!crate::files::in_draft_for(&state, 1, 1, 2).await.unwrap());
-        assert!(!crate::files::in_draft_for(&state, 1, 1, 3).await.unwrap());
+        assert!(crate::files::in_draft_for(&state, 1, f(1), 4).await.unwrap());
+        assert!(!crate::files::in_draft_for(&state, 1, f(1), 2).await.unwrap());
+        assert!(!crate::files::in_draft_for(&state, 1, f(1), 3).await.unwrap());
 
         // Cy, not in #general, writes nothing there.
         take(&state, 2, 3, DraftUpdate { channel_id: 1, body: "Hi".into(), ..DraftUpdate::default() }, general.clone()).await;
@@ -1275,7 +1287,7 @@ mod tests {
 
         // Sending ends it as the message.
         let ada = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
-        let form = polybius_protocol::NewMessage { body: "Plan".into(), thread_root: None, attachments: vec![1], anchor: None };
+        let form = polybius_protocol::NewMessage { body: "Plan".into(), thread_root: None, attachments: vec![f(1)], anchor: None };
         let (message, _) = crate::chat::post_as(&state, 1, &ada, form).await.unwrap();
         let events = heard.drain();
         assert!(events.iter().any(|(who, e)| who.as_deref() == Some(&[4][..])

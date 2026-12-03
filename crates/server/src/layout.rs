@@ -828,9 +828,52 @@ impl Layout {
     }
 }
 
-/// How a place's own folders are named: `<channel>-<thread, or 0>`.
+/// How a place's own folders are named: `<channel>-<thread>`, the thread by its first message's identifier, or `0` for
+/// the conversation outside threads.
 pub fn place_name(place: Place) -> String {
-    format!("{}-{}", place.0, place.1.unwrap_or(0))
+    match place.1 {
+        Some(thread) => format!("{}-{thread}", place.0),
+        None => format!("{}-0", place.0),
+    }
+}
+
+/// `name` (a session's own copy's folder, `<agent>@<channel>-<thread>`, one set aside, `…-kept-<at>`, or what notes
+/// for whom it works, `agent_copy_for:<channel>@<channel>-<thread>`) with its thread named by its first message's
+/// identifier where it still has the number it had before identifiers (see `renumber::messages`); none if it has not.
+pub fn place_named_by_identifier(name: &str) -> Option<String> {
+    let (before, place) = name.rsplit_once('@')?;
+    let mut parts = place.splitn(3, '-');
+    let channel = parts.next().filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))?;
+    let n = parts.next().filter(|t| t.len() <= 18 && t.bytes().all(|b| b.is_ascii_digit()))?.parse::<i64>().ok()?;
+    let rest = parts.next().map(|r| format!("-{r}")).unwrap_or_default();
+    if n <= 0 || !(rest.is_empty() || rest.starts_with("-kept-")) {
+        return None;
+    }
+    let thread = polybius_protocol::Id::of_number(polybius_protocol::Kind::Message, n);
+    Some(format!("{before}@{channel}-{thread}{rest}"))
+}
+
+/// Gives the sessions' own copies (and those set aside) in every channel's folder of `channels` the names of their
+/// threads' identifiers where they still have the numbers they had before identifiers (see
+/// `place_named_by_identifier`), so that their sessions find them, and remove them as they close. Run as the server
+/// starts; never writes over a folder.
+pub fn name_copies_by_identifier(channels: &Path) {
+    let Ok(folders) = std::fs::read_dir(channels) else { return };
+    for folder in folders.flatten() {
+        let copies = folder.path().join("copies");
+        let Ok(entries) = std::fs::read_dir(&copies) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(renamed) = place_named_by_identifier(&name) else { continue };
+            let to = copies.join(renamed);
+            if std::fs::symlink_metadata(&to).is_ok() {
+                continue;
+            }
+            if let Err(e) = std::fs::rename(entry.path(), &to) {
+                tracing::warn!("Could not name the copy {} by its thread's identifier: {e}", entry.path().display());
+            }
+        }
+    }
 }
 
 /// What a data folder's `layout.json` says, if it has one that can be read.
@@ -918,6 +961,30 @@ pub(crate) mod tests {
         channel
     }
 
+    #[test]
+    fn copies_named_by_number_come_to_their_threads_identifiers() {
+        let t = polybius_protocol::Id::of_number(polybius_protocol::Kind::Message, 42);
+        let named = |name: &str| place_named_by_identifier(name);
+        assert_eq!(named("claude@3-42"), Some(format!("claude@3-{t}")));
+        assert_eq!(named("claude@3-42-kept-1700"), Some(format!("claude@3-{t}-kept-1700")));
+        assert_eq!(named("agent_copy_for:3@3-42"), Some(format!("agent_copy_for:3@3-{t}")));
+        // (The shared copy, its build cache, one set aside, the conversation outside threads, and what has its name.)
+        for kept in ["claude", "claude@cache", "claude@kept-1700", "claude@3-0", &format!("claude@3-{t}"), "claude@3-42-x"] {
+            assert_eq!(named(kept), None, "{kept}");
+        }
+
+        let channels = std::env::temp_dir().join(format!("polybius-copies-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&channels);
+        let copies = channels.join("c1").join("copies");
+        std::fs::create_dir_all(copies.join("claude@3-42")).unwrap();
+        std::fs::create_dir_all(copies.join("claude@cache")).unwrap();
+        name_copies_by_identifier(&channels);
+        assert!(copies.join(format!("claude@3-{t}")).is_dir());
+        assert!(!copies.join("claude@3-42").exists());
+        assert!(copies.join("claude@cache").is_dir());
+        let _ = std::fs::remove_dir_all(&channels);
+    }
+
     /// A channel's folder in the workspace's, followed by `rest`: `channels/<folder><rest>`.
     fn c(id: OldId, rest: &str) -> String {
         format!("channels/{}{rest}", channel_folder(id))
@@ -930,6 +997,7 @@ pub(crate) mod tests {
         let w = |name: &str| data.join("workspaces/atlas").join(name);
         let h = |name: &str| home.join(name);
         let design = channel(7, "design", ChannelKind::Channel);
+        let nine = crate::ids::m(9);
         assert_eq!(layout.root(), data.join("workspaces/atlas"));
         for (path, expected) in [
             (layout.lock(), data.join(".lock")),
@@ -964,7 +1032,7 @@ pub(crate) mod tests {
             (layout.proposal(), w("agents/claude/home/proposals/AGENTS.md")),
             (layout.outgoing(3), w("agents/claude/outgoing/3.bundle")),
             (layout.copy_of(&design, None), w(&c(7, "/copies/claude"))),
-            (layout.copy_of(&design, Some((4, Some(9)))), w(&c(7, "/copies/claude@4-9"))),
+            (layout.copy_of(&design, Some((4, Some(nine)))), w(&c(7, &format!("/copies/claude@4-{nine}")))),
             (layout.copy_aside(&design, None, 19), w(&c(7, "/copies/claude@kept-19"))),
             (layout.copy_aside(&design, Some((4, None)), 19), w(&c(7, "/copies/claude@4-0-kept-19"))),
             (layout.cache_of(&design), w(&c(7, "/copies/claude@cache"))),
@@ -1029,6 +1097,7 @@ pub(crate) mod tests {
         let (home, data) = (PathBuf::from("/home/ada/.polybius"), PathBuf::from("/home/ada/polybius"));
         let w = |name: &str| data.join("workspaces/atlas").join(name);
         let design = channel(7, "design", ChannelKind::Channel);
+        let nine = crate::ids::m(9);
         let first = Layout::new(&home, &data, "atlas", "claude");
         let aria = first.for_agent(Some("aria"));
         assert_eq!(aria.other_agent(), Some("aria"));
@@ -1041,7 +1110,7 @@ pub(crate) mod tests {
             (aria.proposals(), w("agents/aria/home/proposals")),
             (aria.outgoing(3), w("agents/aria/outgoing/3.bundle")),
             (aria.copy_of(&design, None), w(&c(7, "/copies/aria"))),
-            (aria.copy_of(&design, Some((4, Some(9)))), w(&c(7, "/copies/aria@4-9"))),
+            (aria.copy_of(&design, Some((4, Some(nine)))), w(&c(7, &format!("/copies/aria@4-{nine}")))),
             (aria.copy_aside(&design, None, 19), w(&c(7, "/copies/aria@kept-19"))),
             (aria.cache_of(&design), w(&c(7, "/copies/aria@cache"))),
             (aria.agent_session(), w("agents/aria/session")),

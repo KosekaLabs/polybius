@@ -686,7 +686,7 @@ pub(crate) mod tests {
         pub bo: User,
         pub cy: User,
         pub lab: OldId,
-        pub file: OldId,
+        pub file: polybius_protocol::Id,
     }
 
     impl Drop for Two {
@@ -724,10 +724,10 @@ pub(crate) mod tests {
         ));
         let id = {
             let conn = second.db.conn().await;
-            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at, edited_at)
-                       VALUES (?1, ?2, '@cy, see /?w=first&c=fixture-old', 0, 1000)";
-            conn.execute(sql, (two.lab, two.ada.id)).await.unwrap();
-            let id = conn.last_insert_rowid();
+            let id = crate::ids::new();
+            let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at, edited_at)
+                       VALUES (?3, ?1, ?2, '@cy, see /?w=first&c=fixture-old', 1, 1000)";
+            conn.execute(sql, (two.lab, two.ada.id, id)).await.unwrap();
             let sql = "INSERT INTO message_edits (message_id, n, at, change)
                        VALUES (?1, 0, 0, '@cy, see it?'), (?1, 1, 1000, ?2)";
             conn.execute(sql, (id, fix)).await.unwrap();
@@ -812,16 +812,17 @@ pub(crate) mod tests {
         let message = crate::chat::insert_record(&second.db, lab, cy.id, "In the lab.", None).await.unwrap();
         let file = {
             let conn = second.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (?1, ?2, 'plan.txt', 'text/plain', 5, 'file', 0)",
-                (message, cy.id),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES (?3, ?1, ?2, 'plan.txt', 'text/plain', 5, 'file', 0)",
+                (message, cy.id, id),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
-        std::fs::write(second.layout.files().join(file.to_string()), "plan.").unwrap();
+        std::fs::write(crate::files::file_path(&second.layout.files(), file), "plan.").unwrap();
         let far = crate::db::now() + 86_400_000;
         for (person, token) in [(&ada, "token-ada"), (&bo, "token-bo"), (&cy, "token-cy")] {
             first
@@ -874,7 +875,7 @@ pub(crate) mod tests {
             rows.iter().map(|r| (r.slug.as_str(), r.id_base)).collect::<Vec<_>>(),
             [("first", 0), ("second", accounts::ID_SPAN)]
         );
-        assert!(two.lab > accounts::ID_SPAN && two.file > accounts::ID_SPAN);
+        assert!(two.lab > accounts::ID_SPAN);
         // (Its folder named by an identifier, drawn as it was made.)
         let folder = two.second.layout.workspace().to_owned();
         assert!(crate::ids::is_id(&folder) && rows[1].folder == folder);
@@ -970,13 +971,14 @@ pub(crate) mod tests {
         let body = format!("See {origin}/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
         let posted = {
             let conn = two.first.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, 0)",
-                (two.ada.id, body.as_str()),
+                "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, 1, ?1, ?2, 1)",
+                (two.ada.id, body.as_str(), id),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
         {
             let conn = two.first.db.conn().await;

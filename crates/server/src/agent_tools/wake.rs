@@ -1,7 +1,7 @@
 //! Waking an agent's session for something of Polybius's own (a job's or a watch's end, a memory due, an update's
 //! word): into its turn under way, waking it if it is idle, or starting it if it is not live.
 
-use polybius_protocol::{OldId, User};
+use polybius_protocol::{Id, OldId, User};
 
 use crate::AppState;
 
@@ -37,7 +37,7 @@ pub(crate) async fn wake(
     agent: &User,
     asker: &User,
     channel: &polybius_protocol::Channel,
-    thread: Option<OldId>,
+    thread: Option<Id>,
     said: String,
     kind: &'static str,
 ) -> Result<&'static str, NotGiven> {
@@ -51,9 +51,9 @@ pub(crate) async fn wake_for(
     state: &AppState,
     agent: &User,
     asker: &User,
-    request: Option<OldId>,
+    request: Option<Id>,
     channel: &polybius_protocol::Channel,
-    thread: Option<OldId>,
+    thread: Option<Id>,
     said: String,
     kind: &'static str,
 ) -> Result<&'static str, NotGiven> {
@@ -68,9 +68,9 @@ pub(crate) async fn wake_kept(
     state: &AppState,
     agent: &User,
     asker: &User,
-    request: Option<OldId>,
+    request: Option<Id>,
     channel: &polybius_protocol::Channel,
-    thread: Option<OldId>,
+    thread: Option<Id>,
     said: String,
     kind: &'static str,
     kept: Option<OldId>,

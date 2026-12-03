@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{OldId, Message};
+use polybius_protocol::{Id, Message, OldId};
 
 use crate::{AppState, db::Db, handle_history::Holders};
 
@@ -97,14 +97,14 @@ pub async fn convert(state: &AppState) {
 /// counted, see `migration_rehearsal`): each handle of a party who held it when the message took its text (its last
 /// edit, else its posting), as `holders` tells it, turned into its reference. How many messages change.
 pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<usize, String> {
-    let found: Vec<(OldId, String, i64)> = {
+    let found: Vec<(Id, String, i64)> = {
         let conn = db.conn().await;
         let read = async {
             let sql = "SELECT id, body, COALESCE(edited_at, created_at) FROM messages WHERE instr(body, '@') > 0";
             let mut rows = conn.query(sql, ()).await?;
             let mut found = Vec::new();
             while let Some(row) = rows.next().await? {
-                found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                found.push((crate::db::RowIds::id(&row, 0)?, row.get(1)?, row.get(2)?));
             }
             Ok::<_, turso::Error>(found)
         };
@@ -142,6 +142,7 @@ pub async fn searched(state: &AppState, words: &[String]) -> Vec<(String, Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::m;
 
     #[tokio::test]
     async fn mentions_are_kept_by_id_read_with_the_handle_now_and_a_handle_given_up_is_free_at_once() {
@@ -169,13 +170,13 @@ mod tests {
         assert_eq!(shown(&kept, &handles(&state.db).await), "Hi @bob and @ada, not @nobody.");
         rename(&state, cy.id, "cy").await;
         // Messages kept before are turned once.
-        state.db.conn().await.execute("UPDATE messages SET body = 'Lunch, @cy?' WHERE id = 1", ()).await.unwrap();
+        state.db.conn().await.execute("UPDATE messages SET body = 'Lunch, @cy?' WHERE id = ?1", [m(1)]).await.unwrap();
         convert(&state).await;
-        let mut messages = vec![crate::chat::message_by_id(&state.db, 1).await.unwrap().unwrap()];
+        let mut messages = vec![crate::chat::message_by_id(&state.db, m(1)).await.unwrap().unwrap()];
         assert_eq!(messages[0].body, "Lunch, @cy?");
         let raw: String = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT body FROM messages WHERE id = 1", ()).await.unwrap();
+            let mut rows = conn.query("SELECT body FROM messages WHERE id = ?1", [m(1)]).await.unwrap();
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
         assert_eq!(raw, format!("Lunch, <@{}>?", users[2].id));

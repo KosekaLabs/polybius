@@ -26,7 +26,7 @@ use std::{
 };
 
 use gloo_timers::future::TimeoutFuture;
-use polybius_protocol::{Attachment, AttachmentKind, OldId, Message, NewMessage, User, marks};
+use polybius_protocol::{Attachment, AttachmentKind, Id, Message, NewMessage, OldId, User, marks};
 use serde::{Deserialize, Serialize};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -50,7 +50,7 @@ const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/we
 struct FileRef {
     key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    id: Option<OldId>,
+    id: Option<Id>,
     name: String,
     #[serde(default)]
     mime: String,
@@ -179,7 +179,7 @@ struct Content {
 
 impl Content {
     /// The files it holds that are uploaded.
-    fn file_ids(&self) -> Vec<OldId> {
+    fn file_ids(&self) -> Vec<Id> {
         self.files.iter().filter_map(|f| f.id).collect()
     }
 
@@ -236,7 +236,7 @@ impl Content {
     /// The text as a message keeps it: a mark where each file sits (a voice message too, where it was recorded), each
     /// file once.
     fn marked(&self) -> String {
-        let ids: Vec<Option<OldId>> = self.files.iter().map(|f| f.id).collect();
+        let ids: Vec<Option<Id>> = self.files.iter().map(|f| f.id).collect();
         marks::marks_from_places(&self.text, &ids).trim().to_owned()
     }
 
@@ -627,7 +627,7 @@ const TRANSCRIPT_SOON_MS: u32 = 120_000;
 
 /// Asks for the transcript of the voice message `id` in a place's draft until it is made, then gives it to its chip
 /// (shown in its preview, where it may then be corrected) and to the draft: as long as it is still there.
-async fn await_transcript(store: Store, key: DraftKey, id: OldId) {
+async fn await_transcript(store: Store, key: DraftKey, id: Id) {
     let mut waited = 0;
     while waited < TRANSCRIPT_WAIT_MS {
         let every = if waited < TRANSCRIPT_SOON_MS { TRANSCRIPT_EVERY_MS } else { TRANSCRIPT_LATER_EVERY_MS };
@@ -960,7 +960,7 @@ fn in_box(scope: NodeHandle, handle: Signal<Option<JsValue>>, f: impl FnOnce()) 
 /// A message box's content changed: a voice message taken out of it (deleted, cut, undone, however) stops at once if it
 /// plays or is paused (`held`: the files the box held before, uploaded; sending empties the box without a change, so
 /// one sent plays on).
-fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<OldId>>, content: &Content) {
+fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<Id>>, content: &Content) {
     let now = content.file_ids();
     for gone in held.replace(now.clone()).into_iter().filter(|id| !now.contains(id)) {
         player.let_go(gone);
@@ -984,7 +984,7 @@ const POST_WAIT_MS: u32 = 30_000;
 const RESEND_AFTER_MS: u32 = 2_000;
 
 /// What a message on its way is: its place, its text and its files.
-type Sending = (DraftKey, String, Vec<OldId>);
+type Sending = (DraftKey, String, Vec<Id>);
 
 thread_local! {
     /// The sending key of each message not known to have arrived, by what it is (its place, text and files): sent again
@@ -1012,9 +1012,9 @@ fn new_send_key() -> String {
 async fn post(
     store: Store,
     channel_id: OldId,
-    thread_root: Option<OldId>,
+    thread_root: Option<Id>,
     body: String,
-    attachments: Vec<OldId>,
+    attachments: Vec<Id>,
     leaving: &str,
 ) -> api::ApiResult<()> {
     let what = ((channel_id, thread_root), body.clone(), attachments.clone());
@@ -1076,7 +1076,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
         return;
     }
     let body = written.marked();
-    let attachments: Vec<OldId> = written.files.iter().filter_map(|f| f.id).collect();
+    let attachments: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
     crate::sending::posting(store, &leaving, &body);
     let result = post(store, key.0, key.1, body, attachments, &leaving).await;
     if let Err(e) = result
@@ -1093,7 +1093,7 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
 }
 
 /// The composer of a conversation (or of a thread in it, with `thread_root`).
-pub fn composer(store: Store, channel_id: OldId, thread_root: Option<OldId>, placeholder: String) -> View {
+pub fn composer(store: Store, channel_id: OldId, thread_root: Option<Id>, placeholder: String) -> View {
     let key: DraftKey = (channel_id, thread_root);
     let host = create_node_ref();
     let picker = create_node_ref();
@@ -1208,7 +1208,7 @@ pub fn composer(store: Store, channel_id: OldId, thread_root: Option<OldId>, pla
                         add_file(store, key, voice);
                     }
                     Ok(voice) => {
-                        let files: Vec<OldId> = written.files.iter().filter_map(|f| f.id).collect();
+                        let files: Vec<Id> = written.files.iter().filter_map(|f| f.id).collect();
                         // (Where it was recording in the text, there it goes.)
                         let body = written.with_voice(&voice).marked();
                         let attachments = std::iter::once(voice.id).chain(files).collect();
@@ -1600,11 +1600,12 @@ mod tests {
     use polybius_protocol::marks::mark;
 
     use super::*;
+    use crate::test_ids::f;
 
-    fn file(id: OldId, kind: AttachmentKind) -> Attachment {
+    fn file(n: i64, kind: AttachmentKind) -> Attachment {
         Attachment {
-            id,
-            name: format!("{id}.png"),
+            id: f(n),
+            name: format!("{n}.png"),
             mime: "image/png".into(),
             size: 1,
             kind,
@@ -1645,7 +1646,7 @@ mod tests {
         let written =
             Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice], voice_at: None };
         // (A voice message too, where it was recorded.)
-        assert_eq!(written.marked(), format!("Look at {} and tell me {}", mark(4), mark(5)));
+        assert_eq!(written.marked(), format!("Look at {} and tell me {}", mark(f(4)), mark(f(5))));
     }
 
     #[test]
@@ -1661,17 +1662,17 @@ mod tests {
             .unwrap();
         assert_eq!(written.voice_at, Some(7));
         let sent = written.with_voice(&voice);
-        assert_eq!(sent.marked(), format!("Look é {}{} then", mark(5), mark(4)));
+        assert_eq!(sent.marked(), format!("Look é {}{} then", mark(f(5)), mark(f(4))));
         assert_eq!(sent.voice_at, None);
         // After everything written.
         let at_end = Content { text: "Hi \u{FFFC}".into(), files: vec![picture.clone()], voice_at: Some(4) };
-        assert_eq!(at_end.with_voice(&voice).marked(), format!("Hi {}{}", mark(4), mark(5)));
+        assert_eq!(at_end.with_voice(&voice).marked(), format!("Hi {}{}", mark(f(4)), mark(f(5))));
         // Past the end (the text changed meanwhile), at the end.
         let past = Content { text: "Hi".into(), files: vec![], voice_at: Some(40) };
-        assert_eq!(past.with_voice(&voice).marked(), format!("Hi{}", mark(5)));
+        assert_eq!(past.with_voice(&voice).marked(), format!("Hi{}", mark(f(5))));
         // At the start.
         let first = Content { text: "Hi".into(), files: vec![], voice_at: Some(0) };
-        assert_eq!(first.with_voice(&voice).marked(), format!("{}Hi", mark(5)));
+        assert_eq!(first.with_voice(&voice).marked(), format!("{}Hi", mark(f(5))));
         // With no place said (its chip was undone away), not placed: it shows apart, as a voice message does.
         let nowhere = Content { text: "Hi".into(), files: vec![], voice_at: None };
         assert_eq!(nowhere.with_voice(&voice).marked(), "Hi");
@@ -1682,11 +1683,11 @@ mod tests {
     #[test]
     fn a_message_edited_shows_its_files_where_they_sit() {
         let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice), file(6, AttachmentKind::File)];
-        let body = format!("{} first, {} then {} and {}", mark(6), mark(5), mark(4), mark(9));
+        let body = format!("{} first, {} then {} and {}", mark(f(6)), mark(f(5)), mark(f(4)), mark(f(9)));
         let content = Content::of_message(&body, &files);
         assert_eq!(content.text, "\u{FFFC} first, \u{FFFC} then \u{FFFC} and ");
-        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(6), Some(5), Some(4)]);
+        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(f(6)), Some(f(5)), Some(f(4))]);
         // Saved as it was, its marks come back.
-        assert_eq!(content.marked(), format!("{} first, {} then {} and", mark(6), mark(5), mark(4)));
+        assert_eq!(content.marked(), format!("{} first, {} then {} and", mark(f(6)), mark(f(5)), mark(f(4))));
     }
 }

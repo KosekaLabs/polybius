@@ -142,7 +142,7 @@ mod tests {
             since: 0,
         };
         assert_eq!(place_words(&running("#design", None)), "#design");
-        assert_eq!(place_words(&running("@ada", Some(4))), "@ada, in a thread");
+        assert_eq!(place_words(&running("@ada", Some(crate::test_ids::m(4)))), "@ada, in a thread");
         assert_eq!(place_words(&running("", None)), "a conversation");
     }
 }

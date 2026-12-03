@@ -523,7 +523,9 @@ mod tests {
             .to_owned())
         .await;
         let failed = rehearse("broken").await.unwrap_err();
-        assert!(failed.contains("1 messages' histories cannot be read back: message 3 (it has no first version)"), "{failed}");
+        // (Named by its identifier since, the one made from its number.)
+        let lost = format!("1 messages' histories cannot be read back: message {} (it has no first version)", crate::ids::m(3));
+        assert!(failed.contains(&lost), "{failed}");
         // The live data was never converted.
         let db = Db::open_as_is(&live.to_string_lossy()).await.unwrap();
         let conn = db.conn().await;

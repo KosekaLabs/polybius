@@ -19,82 +19,84 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    Channel, Event, OldId, MarkRead, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions, shows,
+    Channel, Event, Id, MarkRead, MessageAt, OldId, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions,
+    shows,
 };
 
 use crate::{
     AppState,
     auth::CurrentUser,
     chat::{accessible_channel, audience},
-    db::{Db, now},
+    db::{Db, RowIds, key_of, now},
     error::{ApiError, ApiResult},
 };
 
-/// `user_id` has read `channel` (the thread `thread_root` in it, if given) up to `message_id`: their mark moves there
-/// if that is further than it was, and the conversation's members are told. Only a member of the conversation reads
-/// it. Nothing fails for the caller: a mark that cannot be kept is only logged.
-pub async fn mark(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<OldId>, message_id: OldId) {
-    mark_at(state, user_id, channel, thread_root, message_id, now()).await;
+/// `user_id` has read `channel` (the thread `thread_root` in it, if given) up to `message`: their mark moves there if
+/// that is further than it was (later in the order messages were posted in: see `MessageAt`), and the conversation's
+/// members are told. Only a member of the conversation reads it. Nothing fails for the caller: a mark that cannot be
+/// kept is only logged.
+pub async fn mark(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<Id>, message: MessageAt) {
+    mark_at(state, user_id, channel, thread_root, message, now()).await;
 }
 
 /// `mark`, saying the party read the place at the time `at`.
-async fn mark_at(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<OldId>, message_id: OldId, at: i64) {
+async fn mark_at(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<Id>, message: MessageAt, at: i64) {
     if !channel.members.contains(&user_id) {
         return;
     }
-    match advance(&state.db, user_id, channel.id, thread_root, message_id, at).await {
+    match advance(&state.db, user_id, channel.id, thread_root, message, at).await {
         Ok(Some(mark)) => state.live.send(audience(channel), Event::Read(mark)),
         Ok(None) => {}
         Err(e) => tracing::warn!("Could not keep how far party {user_id} read in channel {}: {e}", channel.id),
     }
 }
 
-/// `user` wrote the message `message_id` in a place: a person has read the place up to it. An agent only if it had
-/// read everything before it there: its mark moves only as it reads (with its `read` tool), so a message that came
-/// while it was writing stays new to it (see `notices`). And its mark moves past what it wrote, but when it last read
-/// there stays as it was: a message edited since then is still one it has not read as it is now.
-pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root: Option<OldId>, message_id: OldId) {
+/// `user` wrote the message `message` in a place: a person has read the place up to it. An agent only if it had read
+/// everything before it there: its mark moves only as it reads (with its `read` tool), so a message that came while
+/// it was writing stays new to it (see `notices`). And its mark moves past what it wrote, but when it last read there
+/// stays as it was: a message edited since then is still one it has not read as it is now.
+pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root: Option<Id>, message: MessageAt) {
     if user.is_agent {
-        let before = crate::chat::messages_before(&state.db, channel.id, thread_root, message_id, 1).await;
+        let before = crate::chat::messages_before(&state.db, channel.id, thread_root, message.at, 1).await;
         let read = last_read(&state.db, user.id, channel.id, thread_root).await;
         let caught_up = match (before, &read) {
-            (Ok(before), Ok(read)) => before.last().is_none_or(|m| read.is_some_and(|(at, _)| at >= m.id)),
+            (Ok(before), Ok(read)) => before.last().is_none_or(|m| read.is_some_and(|(upto, _)| upto.at >= m.created_at)),
             _ => false,
         };
         if !caught_up {
             return;
         }
         let read_at = read.ok().flatten().map_or_else(now, |(_, at)| at);
-        mark_at(state, user.id, channel, thread_root, message_id, read_at).await;
+        mark_at(state, user.id, channel, thread_root, message, read_at).await;
         return;
     }
-    mark(state, user.id, channel, thread_root, message_id).await;
+    mark(state, user.id, channel, thread_root, message).await;
 }
 
 /// How far a party has read in a place, and when: the newest message it read there, if any.
-pub async fn last_read(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Option<OldId>) -> ApiResult<Option<(OldId, i64)>> {
+pub async fn last_read(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Option<Id>) -> ApiResult<Option<(MessageAt, i64)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT message_id, read_at FROM reads WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-            (user_id, channel_id, thread_root.unwrap_or(0)),
+            "SELECT message_id, upto_at, read_at FROM reads WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+            (user_id, channel_id, key_of(thread_root)),
         )
         .await?;
     Ok(match rows.next().await? {
-        Some(row) => Some((row.get(0)?, row.get(1)?)),
+        Some(row) => Some((MessageAt { id: row.id(0)?, at: row.get(1)? }, row.get(2)?)),
         None => None,
     })
 }
 
 /// A party has read a place again at the time `at`, its mark where it was: what was edited there before is no longer
 /// new to it (see `notices`). Nothing fails for the caller.
-pub async fn reread(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Option<OldId>, at: i64) {
+pub async fn reread(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Option<Id>, at: i64) {
     let done = db
         .conn()
         .await
         .execute(
             "UPDATE reads SET read_at = ?4 WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3 AND read_at < ?4",
-            (user_id, channel_id, thread_root.unwrap_or(0), at),
+            (user_id, channel_id, key_of(thread_root), at),
         )
         .await;
     if let Err(e) = done {
@@ -102,39 +104,40 @@ pub async fn reread(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Opt
     }
 }
 
-/// Moves a party's mark in a place to `message_id` if that is further; answers the mark as it is then, or none when
-/// it did not move.
+/// Moves a party's mark in a place to `message` if that is further; answers the mark as it is then, or none when it
+/// did not move.
 async fn advance(
     db: &Db,
     user_id: OldId,
     channel_id: OldId,
-    thread_root: Option<OldId>,
-    message_id: OldId,
+    thread_root: Option<Id>,
+    message: MessageAt,
     at: i64,
 ) -> ApiResult<Option<ReadMark>> {
-    let root = thread_root.unwrap_or(0);
+    let root = key_of(thread_root);
     // (The connection is held from the read to the write: no other mark moves in between.)
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT message_id FROM reads WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
-            (user_id, channel_id, root),
+            "SELECT upto_at FROM reads WHERE user_id = ?1 AND channel_id = ?2 AND thread_root = ?3",
+            (user_id, channel_id, root.clone()),
         )
         .await?;
-    let before: Option<OldId> = match rows.next().await? {
+    let before: Option<i64> = match rows.next().await? {
         Some(row) => Some(row.get(0)?),
         None => None,
     };
     drop(rows);
-    if before.is_some_and(|before| before >= message_id) {
+    if before.is_some_and(|before| before >= message.at) {
         return Ok(None);
     }
     conn.execute(
-        "INSERT OR REPLACE INTO reads (user_id, channel_id, thread_root, message_id, read_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        (user_id, channel_id, root, message_id, at),
+        "INSERT OR REPLACE INTO reads (user_id, channel_id, thread_root, message_id, upto_at, read_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        (user_id, channel_id, root, message.id, message.at, at),
     )
     .await?;
-    Ok(Some(ReadMark { user_id, channel_id, thread_root, message_id, at }))
+    Ok(Some(ReadMark { user_id, channel_id, thread_root, message, at }))
 }
 
 /// Every mark in a conversation (outside threads, and in each thread) of the parties in it now, oldest first.
@@ -142,7 +145,7 @@ pub async fn marks(db: &Db, channel_id: OldId) -> ApiResult<Vec<ReadMark>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT r.user_id, r.thread_root, r.message_id, r.read_at
+            "SELECT r.user_id, r.thread_root, r.message_id, r.upto_at, r.read_at
              FROM reads r JOIN members m ON m.channel_id = r.channel_id AND m.user_id = r.user_id
              WHERE r.channel_id = ?1 ORDER BY r.read_at, r.user_id",
             [channel_id],
@@ -150,13 +153,12 @@ pub async fn marks(db: &Db, channel_id: OldId) -> ApiResult<Vec<ReadMark>> {
         .await?;
     let mut marks = Vec::new();
     while let Some(row) = rows.next().await? {
-        let root: OldId = row.get(1)?;
         marks.push(ReadMark {
             user_id: row.get(0)?,
             channel_id,
-            thread_root: (root != 0).then_some(root),
-            message_id: row.get(2)?,
-            at: row.get(3)?,
+            thread_root: row.id_if_any(1)?,
+            message: MessageAt { id: row.id(2)?, at: row.get(3)? },
+            at: row.get(4)?,
         });
     }
     Ok(marks)
@@ -166,12 +168,12 @@ pub async fn marks(db: &Db, channel_id: OldId) -> ApiResult<Vec<ReadMark>> {
 /// there, or with no mark, it came since they joined; and it is not their own doing (`Message::is_own`: someone else
 /// wrote it, or made the change it records, or an agent wrote it in their name, or it is a notice of Polybius's). The
 /// one rule, in every place.
-const NEW_TO_THEM: &str = "m.id > COALESCE(r.message_id, 0) AND (r.message_id IS NOT NULL OR m.created_at >= mb.joined_at)
+const NEW_TO_THEM: &str = "m.created_at > COALESCE(r.upto_at, 0) AND (r.message_id IS NOT NULL OR m.created_at >= mb.joined_at)
      AND (json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.by') IS 'polybius' OR m.via_agent IS NOT NULL OR COALESCE(
           json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)";
 
 /// Where a person stands in the place `place`: their mark there (`read`) and the newest message new to them.
-fn stand((channel_id, thread_root): Place, read: Option<OldId>, newest: Option<OldId>) -> PlaceState {
+fn stand((channel_id, thread_root): Place, read: Option<MessageAt>, newest: Option<MessageAt>) -> PlaceState {
     PlaceState { channel_id, thread_root, read, newest }
 }
 
@@ -181,10 +183,10 @@ fn stand((channel_id, thread_root): Place, read: Option<OldId>, newest: Option<O
 /// conversation follows it outside threads, a thread is a person's by `follows_thread`, and in a thread not theirs
 /// only a reply that mentions them is new to them (`mentions`). By conversation, then outside threads first.
 async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<PlaceState>> {
-    // Their conversations, and their marks there, place by place (outside threads: 0).
+    // Their conversations, and their marks there, place by place (outside threads: '').
     let mut rows = conn
         .query(
-            "SELECT mb.channel_id, r.thread_root, r.message_id
+            "SELECT mb.channel_id, r.thread_root, r.message_id, r.upto_at
              FROM members mb
              JOIN channels c ON c.id = mb.channel_id
              LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id
@@ -199,35 +201,41 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
         if stands.last().is_none_or(|last| last.channel_id != channel_id) {
             stands.push(stand((channel_id, None), None, None));
         }
-        match row.get::<Option<OldId>>(1)? {
-            Some(0) => {
+        let read = match row.id_if_any(2)? {
+            Some(id) => Some(MessageAt { id, at: row.get(3)? }),
+            None => None,
+        };
+        match row.get::<Option<String>>(1)? {
+            Some(root) if root.is_empty() => {
                 if let Some(outside) = stands.last_mut() {
-                    outside.read = row.get(2)?;
+                    outside.read = read;
                 }
             }
-            Some(root) => stands.push(stand((channel_id, Some(root)), row.get(2)?, None)),
+            Some(_) => stands.push(stand((channel_id, row.id_if_any(1)?), read, None)),
             None => {}
         }
     }
     drop(rows);
-    // What may be new to them, place by place: the place, their mark there, what says whether a thread is theirs (it
-    // is in a direct conversation; they began it), the newest message new to them, and the newest whose text may
-    // mention them (their handle after an `@`: looked at below). Outside threads, through the index, by conversation;
-    // in threads, by thread.
+    // What may be new to them, place by place: the place, their mark there (the message, and its place in the order),
+    // what says whether a thread is theirs (it is in a direct conversation; they began it), when the newest message
+    // new to them was posted, and the newest whose text may mention them (their handle after an `@`: looked at below).
+    // Outside threads, through the index, by conversation; in threads, by thread. (No two messages were posted at the
+    // same moment: the newest's moment names it, see `MessageAt`.)
     let outside = format!(
-        "SELECT mb.channel_id, 0, r.message_id, 0, 0,
-                (SELECT MAX(m.id) FROM messages m
+        "SELECT mb.channel_id, '', r.message_id, r.upto_at, 0, 0,
+                (SELECT MAX(m.created_at) FROM messages m
                  WHERE m.channel_id = mb.channel_id AND m.thread_root IS NULL AND {NEW_TO_THEM}),
                 NULL
          FROM members mb
          JOIN channels c ON c.id = mb.channel_id
-         LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = 0
+         LEFT JOIN reads r ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = ''
          WHERE mb.user_id = ?1 AND c.archived_at IS NULL
          ORDER BY mb.channel_id"
     );
     let in_threads = format!(
-        "SELECT m.channel_id, m.thread_root, r.message_id, c.kind = 'direct', root.author_id = mb.user_id, MAX(m.id),
-                MAX(CASE WHEN (instr(lower(m.body), '@' || lower(me.username)) > 0 OR instr(m.body, '<@' || me.id || '>') > 0) THEN m.id END)
+        "SELECT m.channel_id, m.thread_root, r.message_id, r.upto_at, c.kind = 'direct', root.author_id = mb.user_id,
+                MAX(m.created_at),
+                MAX(CASE WHEN (instr(lower(m.body), '@' || lower(me.username)) > 0 OR instr(m.body, '<@' || me.id || '>') > 0) THEN m.created_at END)
          FROM members mb
          JOIN channels c ON c.id = mb.channel_id
          JOIN users me ON me.id = mb.user_id
@@ -241,19 +249,32 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
     // (The threads not theirs where a reply may mention them.)
     let mut asked: Vec<Place> = Vec::new();
     let mut found: Vec<PlaceState> = Vec::new();
+    let mut newest_at = Vec::new();
     for sql in [outside, in_threads] {
         let mut rows = conn.query(&sql, [user_id]).await?;
         while let Some(row) = rows.next().await? {
-            let (channel_id, thread): (OldId, OldId) = (row.get(0)?, row.get(1)?);
-            let place: Place = (channel_id, (thread != 0).then_some(thread));
-            let read: Option<OldId> = row.get(2)?;
-            let (direct, began) = (row.get::<i64>(3)? != 0, row.get::<i64>(4)? != 0);
-            let (newest, may_mention): (Option<OldId>, Option<OldId>) = (row.get(5)?, row.get(6)?);
+            let place: Place = (row.get(0)?, row.id_if_any(1)?);
+            let read = match row.id_if_any(2)? {
+                Some(id) => Some(MessageAt { id, at: row.get(3)? }),
+                None => None,
+            };
+            let (direct, began) = (row.get::<i64>(4)? != 0, row.get::<i64>(5)? != 0);
+            let (newest, may_mention): (Option<i64>, Option<i64>) = (row.get(6)?, row.get(7)?);
             // Everyone in a conversation follows it outside threads; a thread is theirs or not.
             if place.1.is_none() || follows_thread(direct, began, read.is_some()) {
-                found.push(stand(place, read, newest));
+                found.push(stand(place, read, None));
+                newest_at.push(newest);
             } else if may_mention.is_some() {
                 asked.push(place);
+            }
+        }
+    }
+    // (The newest messages, named by their moments.)
+    for (stand, at) in found.iter_mut().zip(newest_at) {
+        if let Some(at) = at {
+            let mut rows = conn.query("SELECT id FROM messages WHERE created_at = ?1", [at]).await?;
+            if let Some(row) = rows.next().await? {
+                stand.newest = Some(MessageAt { id: row.id(0)?, at });
             }
         }
     }
@@ -263,7 +284,7 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
         let mut rows = conn
             .query(
                 &format!(
-                    "SELECT m.channel_id, m.thread_root, m.id, m.body, me.username
+                    "SELECT m.channel_id, m.thread_root, m.id, m.created_at, m.body, me.username
                      FROM members mb
                      JOIN channels c ON c.id = mb.channel_id
                      JOIN users me ON me.id = mb.user_id
@@ -272,20 +293,21 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
                        ON r.user_id = mb.user_id AND r.channel_id = mb.channel_id AND r.thread_root = m.thread_root
                      WHERE mb.user_id = ?1 AND c.archived_at IS NULL AND r.message_id IS NULL AND {NEW_TO_THEM}
                        AND (instr(lower(m.body), '@' || lower(me.username)) > 0 OR instr(m.body, '<@' || me.id || '>') > 0)
-                     ORDER BY m.id DESC"
+                     ORDER BY m.created_at DESC"
                 ),
                 [user_id],
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let place: Place = (row.get(0)?, Some(row.get(1)?));
-            let (id, body, username): (OldId, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
+            let place: Place = (row.get(0)?, row.id_if_any(1)?);
+            let newest = MessageAt { id: row.id(2)?, at: row.get(3)? };
+            let (body, username): (String, String) = (row.get(4)?, row.get(5)?);
             // (Newest first: the first one that mentions them is the thread's.)
             if asked.contains(&place)
                 && (mentions(&body, &username) || polybius_protocol::handles::referred(&body).contains(&user_id))
             {
                 asked.retain(|other| *other != place);
-                found.push(stand(place, None, Some(id)));
+                found.push(stand(place, None, Some(newest)));
             }
         }
     }
@@ -296,7 +318,7 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
             None => {}
         }
     }
-    stands.sort_by_key(PlaceState::place);
+    stands.sort_by(|a, b| polybius_protocol::listing_order(&a.place(), &b.place()));
     Ok(stands)
 }
 
@@ -304,8 +326,8 @@ async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<Pla
 pub async fn states(db: &Db, user_id: OldId) -> ApiResult<ReadState> {
     let conn = db.conn().await;
     // (Taken first: whatever comes after it is past it, and kept by the page as it heard it.)
-    let mut rows = conn.query("SELECT MAX(id) FROM messages", ()).await?;
-    let upto: Option<OldId> = match rows.next().await? {
+    let mut rows = conn.query("SELECT MAX(created_at) FROM messages", ()).await?;
+    let upto: Option<i64> = match rows.next().await? {
         Some(row) => row.get(0)?,
         None => None,
     };
@@ -313,12 +335,13 @@ pub async fn states(db: &Db, user_id: OldId) -> ApiResult<ReadState> {
     Ok(ReadState { places: standing(&conn, user_id).await?, upto })
 }
 
-/// Where a message is: its conversation, and its thread (none outside threads).
-async fn place_of(db: &Db, message_id: OldId) -> ApiResult<Option<Place>> {
+/// Where a message is: its conversation, and its thread (none outside threads); and when it was posted (its place in
+/// the order: see `MessageAt`).
+async fn place_of(db: &Db, message_id: Id) -> ApiResult<Option<(Place, i64)>> {
     let conn = db.conn().await;
-    let mut rows = conn.query("SELECT channel_id, thread_root FROM messages WHERE id = ?1", [message_id]).await?;
+    let mut rows = conn.query("SELECT channel_id, thread_root, created_at FROM messages WHERE id = ?1", [message_id]).await?;
     Ok(match rows.next().await? {
-        Some(row) => Some((row.get(0)?, row.get(1)?)),
+        Some(row) => Some(((row.get(0)?, row.id_if_any(1)?), row.get(2)?)),
         None => None,
     })
 }
@@ -350,13 +373,12 @@ pub async fn read(
     Json(form): Json<MarkRead>,
 ) -> ApiResult<StatusCode> {
     let channel = accessible_channel(&state.db, id, &me).await?;
-    let there = place_of(&state.db, form.message_id).await?.is_some_and(|written| {
-        shows((id, form.thread_root), form.message_id, written) || (form.thread_root.is_none() && written.0 == id)
-    });
-    if !there {
-        return Err(ApiError::NotFound("This message is not there.".into()));
+    let not_there = || ApiError::NotFound("This message is not there.".into());
+    let (written, at) = place_of(&state.db, form.message_id).await?.ok_or_else(not_there)?;
+    if !(shows((id, form.thread_root), form.message_id, written) || (form.thread_root.is_none() && written.0 == id)) {
+        return Err(not_there());
     }
-    mark(&state, me.id, &channel, form.thread_root, form.message_id).await;
+    mark(&state, me.id, &channel, form.thread_root, MessageAt { id: form.message_id, at }).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -365,9 +387,11 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
+    use crate::ids::m;
 
     /// A workspace of its own: Ada (the admin), Bo and Cy, and the agent; #general (Ada, Bo, the agent) with a
     /// message of Ada's, Bo's reply in its thread, and a message of Bo's; #design (Cy alone) with a message of Cy's.
+    /// (Its messages are the tests' numbered ones, `m(1)` to `m(4)`.)
     async fn workspace(name: &str) -> (AppState, std::path::PathBuf, Vec<User>) {
         let data = std::env::temp_dir().join(format!("polybius-reads-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -377,7 +401,7 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
+            .execute_batch(&format!(
                 "INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
                         ('claude', 'Claude', 'agent', 1, 0);
@@ -386,10 +410,15 @@ mod tests {
                  VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
                  VALUES (1, 1, 0), (1, 2, 0), (1, 4, 0), (2, 3, 0);
-                 INSERT INTO messages (channel_id, author_id, thread_root, body, created_at)
-                 VALUES (1, 1, NULL, 'Lunch?', 0), (1, 2, 1, 'Yes.', 1000), (1, 2, NULL, 'Where?', 2000),
-                        (2, 3, NULL, 'Mine.', 0);",
-            )
+                 INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
+                 VALUES ('{}', 1, 1, NULL, 'Lunch?', 1), ('{}', 1, 2, '{}', 'Yes.', 1000), ('{}', 1, 2, NULL, 'Where?', 2000),
+                        ('{}', 2, 3, NULL, 'Mine.', 2);",
+                m(1),
+                m(2),
+                m(1),
+                m(3),
+                m(4),
+            ))
             .await
             .unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
@@ -400,8 +429,8 @@ mod tests {
         read(State(state.clone()), CurrentUser(who.clone()), Path(1), Json(mark)).await
     }
 
-    fn at(marks: &[ReadMark], user_id: OldId, thread_root: Option<OldId>) -> Option<OldId> {
-        marks.iter().find(|m| (m.user_id, m.thread_root) == (user_id, thread_root)).map(|m| m.message_id)
+    fn at(marks: &[ReadMark], user_id: OldId, thread_root: Option<Id>) -> Option<Id> {
+        marks.iter().find(|mark| (mark.user_id, mark.thread_root) == (user_id, thread_root)).map(|mark| mark.message.id)
     }
 
     #[tokio::test]
@@ -409,7 +438,7 @@ mod tests {
         let (state, data, users) = workspace("forward").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         let mut heard = state.live.listen();
-        let main = |message_id| MarkRead { thread_root: None, message_id };
+        let main = |n| MarkRead { thread_root: None, message_id: m(n) };
 
         assert_eq!(post(&state, bo, main(3)).await.unwrap(), StatusCode::NO_CONTENT);
         let told = heard.drain();
@@ -417,29 +446,29 @@ mod tests {
         let mut audience = audience.clone();
         audience.sort_unstable();
         assert_eq!(audience, [1, 2, 4]);
-        assert_eq!((mark.user_id, mark.channel_id, mark.thread_root, mark.message_id), (bo.id, 1, None, 3));
+        assert_eq!((mark.user_id, mark.channel_id, mark.thread_root, mark.message.id), (bo.id, 1, None, m(3)));
 
         // Back, or the same again: it stays, and nothing is told.
         post(&state, bo, main(1)).await.unwrap();
         post(&state, bo, main(3)).await.unwrap();
         assert!(heard.drain().is_empty());
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!(at(&kept, bo.id, None), Some(3));
+        assert_eq!(at(&kept, bo.id, None), Some(m(3)));
 
         // A thread has its own mark: its replies, and its first message.
-        post(&state, bo, MarkRead { thread_root: Some(1), message_id: 2 }).await.unwrap();
-        post(&state, ada, MarkRead { thread_root: Some(1), message_id: 1 }).await.unwrap();
+        post(&state, bo, MarkRead { thread_root: Some(m(1)), message_id: m(2) }).await.unwrap();
+        post(&state, ada, MarkRead { thread_root: Some(m(1)), message_id: m(1) }).await.unwrap();
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!((at(&kept, bo.id, Some(1)), at(&kept, bo.id, None)), (Some(2), Some(3)));
-        assert_eq!((at(&kept, ada.id, Some(1)), at(&kept, ada.id, None)), (Some(1), None));
+        assert_eq!((at(&kept, bo.id, Some(m(1))), at(&kept, bo.id, None)), (Some(m(2)), Some(m(3))));
+        assert_eq!((at(&kept, ada.id, Some(m(1))), at(&kept, ada.id, None)), (Some(m(1)), None));
 
         // Only where the message is: outside threads, a reply in one of its threads too (the conversation looked at).
-        for wrong in [MarkRead { thread_root: Some(1), message_id: 3 }, main(4), main(99)] {
+        for wrong in [MarkRead { thread_root: Some(m(1)), message_id: m(3) }, main(4), main(99)] {
             assert!(matches!(post(&state, bo, wrong).await, Err(ApiError::NotFound(_))), "{wrong:?}");
         }
         assert_eq!(post(&state, ada, main(2)).await.unwrap(), StatusCode::NO_CONTENT);
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!(at(&kept, ada.id, None), Some(2));
+        assert_eq!(at(&kept, ada.id, None), Some(m(2)));
 
         // Only in a conversation one is in, and its marks are read only by its members.
         assert!(matches!(post(&state, cy, main(3)).await, Err(ApiError::NotFound(_))));
@@ -457,9 +486,9 @@ mod tests {
     }
 
     /// Where a person stands in a conversation outside threads: their mark there, and the newest message new to them.
-    async fn standing(state: &AppState, who: &User, channel_id: OldId) -> Option<(Option<OldId>, Option<OldId>)> {
+    async fn standing(state: &AppState, who: &User, channel_id: OldId) -> Option<(Option<Id>, Option<Id>)> {
         let states = states(&state.db, who.id).await.unwrap();
-        states.at((channel_id, None)).map(|s| (s.read, s.newest))
+        states.at((channel_id, None)).map(|s| (s.read.map(|r| r.id), s.newest.map(|n| n.id)))
     }
 
     #[tokio::test]
@@ -468,8 +497,8 @@ mod tests {
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         // Unread: someone else wrote outside threads past one's mark (none yet: since one joined). Neither one's own
         // messages nor a thread's replies count; only one's own conversations are listed.
-        assert_eq!(standing(&state, bo, 1).await, Some((None, Some(1))));
-        assert_eq!(standing(&state, ada, 1).await, Some((None, Some(3))));
+        assert_eq!(standing(&state, bo, 1).await, Some((None, Some(m(1)))));
+        assert_eq!(standing(&state, ada, 1).await, Some((None, Some(m(3)))));
         assert_eq!(standing(&state, cy, 2).await, Some((None, None)));
         assert_eq!(standing(&state, cy, 1).await, None);
 
@@ -477,15 +506,15 @@ mod tests {
         // devices are told, and Cy, who is not in it, is not.
         let (mut computer, mut phone, mut theirs) =
             (state.live.connect_as(ada.id), state.live.connect_as(ada.id), state.live.connect_as(cy.id));
-        post(&state, ada, MarkRead { thread_root: None, message_id: 3 }).await.unwrap();
+        post(&state, ada, MarkRead { thread_root: None, message_id: m(3) }).await.unwrap();
         for device in [&mut computer, &mut phone] {
             let told = device.drain();
             let [Event::Read(mark)] = told.as_slice() else { panic!("{told:?}") };
-            assert_eq!((mark.user_id, mark.channel_id, mark.thread_root, mark.message_id), (ada.id, 1, None, 3));
+            assert_eq!((mark.user_id, mark.channel_id, mark.thread_root, mark.message.id), (ada.id, 1, None, m(3)));
         }
         assert!(theirs.drain().is_empty());
         // Read for her, wherever she asks from (a page that was away catches up so).
-        assert_eq!(standing(&state, ada, 1).await, Some((Some(3), None)));
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(m(3)), None)));
         let Json(asked) = mine(State(state.clone()), CurrentUser(ada.clone())).await.unwrap();
         assert_eq!(asked, states(&state.db, ada.id).await.unwrap());
 
@@ -493,26 +522,21 @@ mod tests {
         let mut his = state.live.connect_as(bo.id);
         let form = NewMessage { body: "Here.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
         let (here, _) = crate::chat::post_as(&state, 1, bo, form).await.unwrap();
-        assert_eq!(standing(&state, ada, 1).await, Some((Some(3), Some(here.id))));
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(m(3)), Some(here.id))));
         assert_eq!(standing(&state, bo, 1).await, Some((Some(here.id), None)));
-        assert!(his.drain().iter().any(|e| matches!(e, Event::Read(m) if m.user_id == bo.id && m.message_id == here.id)));
+        assert!(his.drain().iter().any(|e| matches!(e, Event::Read(r) if r.user_id == bo.id && r.message.id == here.id)));
         // A reply in a thread leaves the conversation outside threads as it was.
-        let form = NewMessage { body: "Fine.".into(), thread_root: Some(1), attachments: Vec::new(), anchor: None };
+        let form = NewMessage { body: "Fine.".into(), thread_root: Some(m(1)), attachments: Vec::new(), anchor: None };
         crate::chat::post_as(&state, 1, bo, form).await.unwrap();
-        assert_eq!(standing(&state, ada, 1).await, Some((Some(3), Some(here.id))));
+        assert_eq!(standing(&state, ada, 1).await, Some((Some(m(3)), Some(here.id))));
 
         // Joining a conversation, what was written before is not new; what comes after is.
         let conn = state.db.conn().await;
         conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (2, 1, 5000)", ()).await.unwrap();
         drop(conn);
         assert_eq!(standing(&state, ada, 2).await, Some((None, None)));
-        let conn = state.db.conn().await;
-        conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (2, 3, 'Welcome.', 6000)", ())
-            .await
-            .unwrap();
-        drop(conn);
-        let welcome = standing(&state, ada, 2).await.and_then(|(_, newest)| newest);
-        assert!(welcome.is_some());
+        let welcome = write(&state, 2, 3, None, "Welcome.", crate::db::now() + 6000).await;
+        assert_eq!(standing(&state, ada, 2).await.and_then(|(_, newest)| newest), Some(welcome));
         // An archived channel is no one's.
         state.db.conn().await.execute("UPDATE channels SET archived_at = 1 WHERE id = 2", ()).await.unwrap();
         assert_eq!(standing(&state, ada, 2).await, None);
@@ -557,10 +581,12 @@ mod tests {
     }
 
     /// The newest message in #general new to `who` by `Message::is_own` (the page's rule): the server's must agree.
-    async fn new_by_the_page_s_rule(state: &AppState, who: &User) -> Option<OldId> {
-        let (read, _) = standing(state, who, 1).await.unwrap();
+    async fn new_by_the_page_s_rule(state: &AppState, who: &User) -> Option<Id> {
+        let states = states(&state.db, who.id).await.unwrap();
+        let read = states.at((1, None)).and_then(|s| s.read).map_or(0, |r| r.at);
         let messages = crate::chat::messages_in(&state.db, 1, None, Some(100)).await.unwrap();
-        messages.iter().filter(|m| m.thread_root.is_none() && m.id > read.unwrap_or(0) && !m.is_own(who.id)).map(|m| m.id).max()
+        let new = messages.iter().filter(|m| m.thread_root.is_none() && m.created_at > read && !m.is_own(who.id));
+        new.max_by_key(|m| m.created_at).map(|m| m.id)
     }
 
     #[tokio::test]
@@ -577,7 +603,7 @@ mod tests {
         assert_eq!((record.author_id, record.push.as_ref().and_then(|p| p.made_by)), (ada.id, Some(claude.id)));
         assert!(record.body.ends_with("feat: the engine (Ada, with Claude)"), "{}", record.body);
         for who in [ada, bo] {
-            assert_eq!(standing(&state, who, 1).await, Some((Some(3), Some(record.id))));
+            assert_eq!(standing(&state, who, 1).await, Some((Some(m(3)), Some(record.id))));
             assert_eq!(new_by_the_page_s_rule(&state, who).await, Some(record.id));
             catch_up(&state, who).await;
         }
@@ -621,44 +647,46 @@ mod tests {
             crate::chat::post_notice(&state, 1, ada, None, &polybius_protocol::words::words("Done.").into()).await.unwrap();
         assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(about_ada.id));
         // And one from before its words were kept.
+        let older = write(&state, 1, 1, None, "Ada stopped Claude.", crate::db::now() + 1000).await;
         let conn = state.db.conn().await;
-        conn.execute(
-            "INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (1, 1, 'Ada stopped Claude.', 0, ?1)",
-            [crate::chat::BY_POLYBIUS],
-        )
-        .await
-        .unwrap();
-        let older = conn.last_insert_rowid();
+        conn.execute("UPDATE messages SET push = ?1 WHERE id = ?2", (crate::chat::BY_POLYBIUS, older)).await.unwrap();
         drop(conn);
         assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(older));
         // A record that cannot be read as one counts as its author's, and spoils nothing else.
+        let spoilt = write(&state, 1, 1, None, "?", crate::db::now() + 2000).await;
         let conn = state.db.conn().await;
-        conn.execute("INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (1, 1, '?', 0, '{oops')", ())
-            .await
-            .unwrap();
+        conn.execute("UPDATE messages SET push = '{oops' WHERE id = ?1", [spoilt]).await.unwrap();
         drop(conn);
         assert_eq!(standing(&state, ada, 1).await.and_then(|(_, newest)| newest), Some(older));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// A person's threads with replies new to them: each one's first message, their mark there and the newest reply.
-    async fn threads(state: &AppState, who: &User, channel_id: OldId) -> Vec<(OldId, Option<OldId>, OldId)> {
+    /// A person's threads with replies new to them: each one's first message, their mark there and the newest reply
+    /// (in their listing's order, see `listing_order`: `in_listing` puts what a test expects in it too).
+    async fn threads(state: &AppState, who: &User, channel_id: OldId) -> Vec<(Id, Option<Id>, Id)> {
         let states = states(&state.db, who.id).await.unwrap();
         let there = states.places.iter().filter(|p| p.channel_id == channel_id);
-        there.filter_map(|p| Some((p.thread_root?, p.read, p.newest?))).collect()
+        there.filter_map(|p| Some((p.thread_root?, p.read.map(|r| r.id), p.newest?.id))).collect()
     }
 
-    /// Writes a message as `author` (in the thread `root`, if given) at the time `at`: its id.
-    async fn write(state: &AppState, channel: OldId, author: OldId, root: Option<OldId>, body: &str, at: i64) -> OldId {
+    fn in_listing(mut threads: Vec<(Id, Option<Id>, Id)>) -> Vec<(Id, Option<Id>, Id)> {
+        threads.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        threads
+    }
+
+    /// Writes a message as `author` (in the thread `root`, if given) at the time `at` (later than every message
+    /// before it: the order messages are posted in): its id.
+    async fn write(state: &AppState, channel: OldId, author: OldId, root: Option<Id>, body: &str, at: i64) -> Id {
+        let id = crate::ids::new();
         let conn = state.db.conn().await;
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (channel, author, root, body, at),
+            "INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (id, channel, author, root, body, at),
         )
         .await
         .unwrap();
-        conn.last_insert_rowid()
+        id
     }
 
     #[tokio::test]
@@ -667,39 +695,42 @@ mod tests {
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
         // Bo answered Ada's message in its thread: new to her, whose thread it is; the conversation is unread for it,
         // until she looks at the conversation past that reply (it stays new in its thread).
-        assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
-        post(&state, ada, MarkRead { thread_root: None, message_id: 1 }).await.unwrap();
+        assert_eq!(threads(&state, ada, 1).await, [(m(1), None, m(2))]);
+        post(&state, ada, MarkRead { thread_root: None, message_id: m(1) }).await.unwrap();
         let unread = async || states(&state.db, ada.id).await.unwrap().is_unread(1);
         assert!(unread().await);
-        post(&state, ada, MarkRead { thread_root: None, message_id: 3 }).await.unwrap();
+        post(&state, ada, MarkRead { thread_root: None, message_id: m(3) }).await.unwrap();
         assert!(!unread().await);
-        assert_eq!(threads(&state, ada, 1).await, [(1, None, 2)]);
+        assert_eq!(threads(&state, ada, 1).await, [(m(1), None, m(2))]);
         // Not to Bo, whose reply it is, nor to the agent, whose thread it is not.
         assert!(threads(&state, bo, 1).await.is_empty());
         assert!(threads(&state, claude, 1).await.is_empty());
         // She opens it: read, on all her devices, and the thread is now one she has read in.
-        post(&state, ada, MarkRead { thread_root: Some(1), message_id: 2 }).await.unwrap();
+        post(&state, ada, MarkRead { thread_root: Some(m(1)), message_id: m(2) }).await.unwrap();
         assert!(threads(&state, ada, 1).await.is_empty());
         let mine = states(&state.db, ada.id).await.unwrap();
         assert!(!mine.is_unread(1) && !mine.any_unread());
-        assert_eq!(mine.at((1, Some(1))), Some(&stand((1, Some(1)), Some(2), None)));
+        let there = mine.at((1, Some(m(1)))).map(|s| (s.read.map(|r| (r.id, r.at)), s.newest));
+        assert_eq!(there, Some((Some((m(2), 1000)), None)));
         // (Each of her conversations outside threads, then its threads, and nothing else.)
-        assert_eq!(mine.places.iter().map(PlaceState::place).collect::<Vec<_>>(), [(1, None), (1, Some(1))]);
+        assert_eq!(mine.places.iter().map(PlaceState::place).collect::<Vec<_>>(), [(1, None), (1, Some(m(1)))]);
 
         // The agent answers there too: new to her, still not to Bo, who never read in it; once he replies, it is his.
-        let answer = write(&state, 1, claude.id, Some(1), "Noon.", 3000).await;
-        assert_eq!(threads(&state, ada, 1).await, [(1, Some(2), answer)]);
+        let answer = write(&state, 1, claude.id, Some(m(1)), "Noon.", 3000).await;
+        assert_eq!(threads(&state, ada, 1).await, [(m(1), Some(m(2)), answer)]);
         assert!(threads(&state, bo, 1).await.is_empty());
-        let form = NewMessage { body: "Good.".into(), thread_root: Some(1), attachments: Vec::new(), anchor: None };
+        let form = NewMessage { body: "Good.".into(), thread_root: Some(m(1)), attachments: Vec::new(), anchor: None };
         let (his, _) = crate::chat::post_as(&state, 1, bo, form).await.unwrap();
         assert!(threads(&state, bo, 1).await.is_empty());
-        let again = write(&state, 1, claude.id, Some(1), "See you.", 4000).await;
-        assert_eq!(threads(&state, bo, 1).await, [(1, Some(his.id), again)]);
+        // (Posted now, as a message is: what the tests write after it comes later still.)
+        let later = his.created_at;
+        let again = write(&state, 1, claude.id, Some(m(1)), "See you.", later + 1000).await;
+        assert_eq!(threads(&state, bo, 1).await, [(m(1), Some(his.id), again)]);
 
         // A reply mentioning someone is theirs, in any thread.
-        let called = write(&state, 1, claude.id, Some(3), "@Ada, the usual place?", 5000).await;
-        assert_eq!(threads(&state, ada, 1).await, [(1, Some(2), again), (3, None, called)]);
-        assert_eq!(threads(&state, bo, 1).await, [(1, Some(his.id), again), (3, None, called)]);
+        let called = write(&state, 1, claude.id, Some(m(3)), "@Ada, the usual place?", later + 2000).await;
+        assert_eq!(threads(&state, ada, 1).await, in_listing(vec![(m(1), Some(m(2)), again), (m(3), None, called)]));
+        assert_eq!(threads(&state, bo, 1).await, in_listing(vec![(m(1), Some(his.id), again), (m(3), None, called)]));
 
         // In a direct conversation, every thread is the person's.
         let conn = state.db.conn().await;
@@ -710,27 +741,27 @@ mod tests {
         .await
         .unwrap();
         drop(conn);
-        let root = write(&state, 9, cy.id, None, "Look.", 6000).await;
-        let more = write(&state, 9, cy.id, Some(root), "And this.", 7000).await;
+        let root = write(&state, 9, cy.id, None, "Look.", later + 3000).await;
+        let more = write(&state, 9, cy.id, Some(root), "And this.", later + 4000).await;
         assert_eq!(threads(&state, ada, 9).await, [(root, None, more)]);
         assert!(threads(&state, cy, 9).await.is_empty());
 
         // With no mark in a thread, replies from before one joined are not new; those after are.
         let conn = state.db.conn().await;
-        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 3, 8000)", ()).await.unwrap();
+        conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 3, ?1)", [later + 5000]).await.unwrap();
         drop(conn);
-        write(&state, 1, claude.id, Some(3), "@cy was not here yet.", 7500).await;
+        write(&state, 1, claude.id, Some(m(3)), "@cy was not here yet.", later + 4500).await;
         assert!(threads(&state, cy, 1).await.is_empty());
         // (Nor is a reply that mentions someone whose handle begins as theirs.)
-        write(&state, 1, claude.id, Some(3), "@cyril, are you there?", 8500).await;
+        write(&state, 1, claude.id, Some(m(3)), "@cyril, are you there?", later + 5500).await;
         assert!(threads(&state, cy, 1).await.is_empty());
-        let asked = write(&state, 1, claude.id, Some(3), "@cy, and you?", 9000).await;
-        assert_eq!(threads(&state, cy, 1).await, [(3, None, asked)]);
-        // With a mark there, whatever is past it is new, whenever it was written (as outside threads).
-        post(&state, cy, MarkRead { thread_root: Some(3), message_id: asked }).await.unwrap();
+        let asked = write(&state, 1, claude.id, Some(m(3)), "@cy, and you?", later + 6000).await;
+        assert_eq!(threads(&state, cy, 1).await, [(m(3), None, asked)]);
+        // With a mark there, whatever is past it is new (as outside threads).
+        post(&state, cy, MarkRead { thread_root: Some(m(3)), message_id: asked }).await.unwrap();
         assert!(threads(&state, cy, 1).await.is_empty());
-        let late = write(&state, 1, claude.id, Some(3), "One more.", 7600).await;
-        assert_eq!(threads(&state, cy, 1).await, [(3, Some(asked), late)]);
+        let late = write(&state, 1, claude.id, Some(m(3)), "One more.", later + 7000).await;
+        assert_eq!(threads(&state, cy, 1).await, [(m(3), Some(asked), late)]);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -778,13 +809,22 @@ mod tests {
             .query("SELECT user_id, channel_id, thread_root, message_id, read_at FROM reads ORDER BY 1, 2, 3", ())
             .await
             .unwrap();
-        let mut marks: Vec<(OldId, OldId, OldId, OldId, i64)> = Vec::new();
+        let mut marks: Vec<(OldId, OldId, Id, Id, i64)> = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
-            let place = (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap());
-            marks.push((place.0, place.1, place.2, row.get(3).unwrap(), row.get(4).unwrap()));
+            let place = (row.get(0).unwrap(), row.get(1).unwrap(), row.id(2).unwrap());
+            marks.push((place.0, place.1, place.2, row.id(3).unwrap(), row.get(4).unwrap()));
         }
         drop(rows);
-        assert_eq!(marks, [(1, 1, 1, 3, 1000), (1, 1, 5, 7, 1000), (1, 2, 8, 10, 1000), (2, 1, 5, 7, 1000)]);
+        // (Sorted as the database lists them: by person, conversation, then thread.)
+        marks.sort_by(|a, b| (a.0, a.1, a.2.as_str()).cmp(&(b.0, b.1, b.2.as_str())));
+        let mut expected: [(OldId, OldId, Id, Id, i64); 4] = [
+            (1, 1, m(1), m(3), 1000),
+            (1, 1, m(5), m(7), 1000),
+            (1, 2, m(8), m(10), 1000),
+            (2, 1, m(5), m(7), 1000),
+        ];
+        expected.sort_by(|a, b| (a.0, a.1, a.2.as_str()).cmp(&(b.0, b.1, b.2.as_str())));
+        assert_eq!(marks, expected);
         // The two settings are gone.
         let mut rows = conn.query("SELECT COUNT(*) FROM settings WHERE key LIKE 'unread_%'", ()).await.unwrap();
         assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
@@ -796,7 +836,11 @@ mod tests {
             let threads = states.places.iter().filter_map(|p| Some((p.channel_id, p.thread_root?, p.read, p.newest?)));
             threads.collect::<Vec<_>>()
         };
-        assert_eq!(threads(1).await, [(1, 1, Some(3), 4), (2, 8, Some(10), 11)]);
+        let threads = async |who: OldId| {
+            let found = threads(who).await;
+            found.into_iter().map(|(channel, root, read, newest)| (channel, root, read.map(|r| r.id), newest.id)).collect::<Vec<_>>()
+        };
+        assert_eq!(threads(1).await, [(1, m(1), Some(m(3)), m(4)), (2, m(8), Some(m(10)), m(11))]);
         assert!(threads(2).await.is_empty());
         assert!(threads(3).await.is_empty());
         drop(db);
@@ -808,20 +852,20 @@ mod tests {
         let (state, data, users) = workspace("posting").await;
         let (ada, claude) = (&users[0], &users[3]);
         // Posting reads up to one's message, in its thread.
-        let form = NewMessage { body: "At noon.".into(), thread_root: Some(2), attachments: Vec::new(), anchor: None };
+        let form = NewMessage { body: "At noon.".into(), thread_root: Some(m(2)), attachments: Vec::new(), anchor: None };
         let (reply, channel) = crate::chat::post_as(&state, 1, ada, form).await.unwrap();
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!((at(&kept, ada.id, Some(1)), at(&kept, ada.id, None)), (Some(reply.id), None));
+        assert_eq!((at(&kept, ada.id, Some(m(1))), at(&kept, ada.id, None)), (Some(reply.id), None));
 
         // The agent, given a request, has read its place up to it.
-        let asked = crate::chat::message_by_id(&state.db, 3).await.unwrap().unwrap();
+        let asked = crate::chat::message_by_id(&state.db, m(3)).await.unwrap().unwrap();
         crate::agents::transcript_since(&state, claude.id, &channel, &asked, None, None).await.unwrap();
         let kept = super::marks(&state.db, 1).await.unwrap();
-        assert_eq!((at(&kept, claude.id, None), at(&kept, claude.id, Some(1))), (Some(3), None));
+        assert_eq!((at(&kept, claude.id, None), at(&kept, claude.id, Some(m(1)))), (Some(m(3)), None));
 
         // Never where it is not a party.
         let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
-        let theirs = crate::chat::message_by_id(&state.db, 4).await.unwrap().unwrap();
+        let theirs = crate::chat::message_by_id(&state.db, m(4)).await.unwrap().unwrap();
         crate::agents::transcript_since(&state, claude.id, &design, &theirs, None, None).await.unwrap();
         assert!(super::marks(&state.db, 2).await.unwrap().is_empty());
         drop(state);

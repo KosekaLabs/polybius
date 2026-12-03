@@ -270,7 +270,7 @@ pub async fn delete(state: &AppState, me: &User, id: OldId) -> ApiResult<Channel
                 "DELETE FROM agent_answered WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_branches WHERE channel_id = ?1".into(),
                 // (Work asked here that went onto another channel's branch stays listed there, asked nowhere now.)
-                "UPDATE agent_branches SET place_channel = 0, place_thread = 0 WHERE place_channel = ?1".into(),
+                "UPDATE agent_branches SET place_channel = 0, place_thread = '' WHERE place_channel = ?1".into(),
                 "DELETE FROM drafts WHERE channel_id = ?1".into(),
                 "DELETE FROM reads WHERE channel_id = ?1".into(),
                 "DELETE FROM members WHERE channel_id = ?1".into(),
@@ -533,9 +533,9 @@ mod tests {
         crate::access::grant_lead(State(state.clone()), access, Path((id, user))).await
     }
 
-    async fn post(state: &AppState, who: &User, id: OldId, body: &str) -> OldId {
+    async fn post(state: &AppState, who: &User, id: OldId, body: &str) -> polybius_protocol::MessageAt {
         let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        crate::chat::post_as(state, id, who, form).await.unwrap().0.id
+        crate::chat::post_as(state, id, who, form).await.unwrap().0.at()
     }
 
     #[tokio::test]
@@ -605,7 +605,7 @@ mod tests {
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, claude.id]).await.unwrap();
         let other = make_channel(&state, ada, "General", "", None, vec![bo.id, cy.id]).await.unwrap();
         let id = channel.id;
-        let said = post(&state, bo, id, "Hello").await;
+        let said = post(&state, bo, id, "Hello").await.id;
         crate::pending::accept(&state.db, said, (id, Some(said)), bo.id, 0).await;
         let mut heard = state.live.listen();
         archive(&state, ada, id).await.unwrap();
@@ -698,14 +698,14 @@ mod tests {
         for channel in [id, kept.id] {
             let said = post(&state, bo, channel, "Hello").await;
             crate::reads::mark(&state, ada.id, &channel_by_id(&state.db, channel).await.unwrap().unwrap(), None, said).await;
-            crate::pending::accept(&state.db, said, (channel, Some(said)), bo.id, 0).await;
+            crate::pending::accept(&state.db, said.id, (channel, Some(said.id)), bo.id, 0).await;
             state
                 .db
                 .conn()
                 .await
                 .execute(
                     "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                     VALUES (?1, ?2, 0, 'hm', 0, 0)",
+                     VALUES (?1, ?2, '', 'hm', 0, 0)",
                     (bo.id, channel),
                 )
                 .await

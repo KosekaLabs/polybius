@@ -208,7 +208,8 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
             let title = text("title").unwrap_or_default();
             let body = text("text").unwrap_or_default();
             // (The message it was asked in, only one the person sees.)
-            if let Some(id) = args["message"].as_i64() {
+            let message = super::id_in(args, "message")?;
+            if let Some(id) = message {
                 super::lookups::message_for(state, caller, id).await?;
             }
             let adding = tasks::Adding {
@@ -216,7 +217,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
                 title: &title,
                 text: &body,
                 rank: rank_of(args)?,
-                message: args["message"].as_i64(),
+                message,
             };
             let added = tasks::add(state, person, agent, adding).await.map_err(said)?;
             (added, list)
@@ -251,8 +252,8 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
         "patch" => {
             let (task, list) = task_named(state, caller, args).await?;
             let (landed, final_solution) = (text("note").unwrap_or_default(), text("final").unwrap_or_default());
-            let patching =
-                tasks::Patching { landed: &landed, final_solution: &final_solution, agreed_in: args["agreed"].as_i64() };
+            let agreed_in = super::id_in(args, "agreed")?;
+            let patching = tasks::Patching { landed: &landed, final_solution: &final_solution, agreed_in };
             let patched = tasks::patch(state, person, agent, &list, &task, patching).await.map_err(said)?;
             (patched, list)
         }

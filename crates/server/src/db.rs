@@ -7,6 +7,36 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use mabe::{Context, Result};
 use tokio::sync::{Mutex, MutexGuard};
 
+/// Reading a record's identifier from a row: kept as text (see `polybius_protocol::Id`).
+pub trait RowIds {
+    /// The identifier in column `column`.
+    fn id(&self, column: usize) -> turso::Result<polybius_protocol::Id>;
+    /// The identifier in column `column`, if there is one there (`NULL` or empty: none).
+    fn id_if_any(&self, column: usize) -> turso::Result<Option<polybius_protocol::Id>>;
+}
+
+impl RowIds for turso::Row {
+    fn id(&self, column: usize) -> turso::Result<polybius_protocol::Id> {
+        self.id_if_any(column)?.ok_or_else(|| turso::Error::ConversionFailure(format!("no identifier in column {column}")))
+    }
+
+    fn id_if_any(&self, column: usize) -> turso::Result<Option<polybius_protocol::Id>> {
+        match self.get::<Option<String>>(column)? {
+            None => Ok(None),
+            Some(text) if text.is_empty() => Ok(None),
+            Some(text) => {
+                text.parse().map(Some).map_err(|e: polybius_protocol::NotAnId| turso::Error::ConversionFailure(e.to_string()))
+            }
+        }
+    }
+}
+
+/// An identifier where a key cannot hold `NULL` (a place's thread: none for the conversation outside threads): `''`
+/// for none (`RowIds::id_if_any` reads it back as none).
+pub fn key_of(id: Option<polybius_protocol::Id>) -> turso::Value {
+    turso::Value::Text(id.map(|id| id.to_string()).unwrap_or_default())
+}
+
 /// One step of a database's schema (`MIGRATIONS`, `accounts::ACCOUNT_MIGRATIONS`), run in a transaction of its own.
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
@@ -968,6 +998,9 @@ Retired: agents no longer ask for this, so nothing was done.'
     "),
     // 56: each task named by an identifier (see `ids`), never by a number, which reads as its rank: see `TASK_IDS`.
     Step::Prepared(task_ids, TASK_IDS),
+    // 57: each message and each file named by an identifier, never by a number; messages kept in the order they were
+    // posted by their moments, no two the same: see `renumber::messages`.
+    Step::Prepared(crate::renumber::messages::prepare, crate::renumber::messages::SQL),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
@@ -1288,6 +1321,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_identifier_is_kept_as_text_and_read_back() {
+        let db = turso::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE t (n INTEGER, id TEXT)", ()).await.unwrap();
+        let id = crate::ids::new();
+        conn.execute("INSERT INTO t VALUES (1, ?1), (2, NULL), (3, ''), (4, 'not one')", [id]).await.unwrap();
+        let mut rows = conn.query("SELECT id FROM t ORDER BY n", ()).await.unwrap();
+        let mut read = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            read.push((row.id_if_any(0).ok().flatten(), row.id(0).is_ok()));
+        }
+        assert_eq!(read, [(Some(id), true), (None, false), (None, false), (None, false)]);
+        let mut rows = conn.query("SELECT id FROM t WHERE n = 4", ()).await.unwrap();
+        assert!(rows.next().await.unwrap().unwrap().id_if_any(0).is_err(), "what is not one is refused");
+    }
+
+    #[tokio::test]
     async fn what_nothing_reads_goes_and_the_rest_stays() {
         let folder = std::env::temp_dir().join(format!("polybius-unused-schema-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -1387,7 +1437,8 @@ mod tests {
         }
         let rehearsed = Db::rehearse(&copy.to_string_lossy(), MIGRATIONS).await.unwrap();
         assert_eq!((rehearsed.before, rehearsed.after), (version - 1, MIGRATIONS.len()));
-        let db = Db::open(&path).await.unwrap();
+        // (Read as the step left it: the sessions kept through a restart go at a later one, `renumber::messages`.)
+        let db = Db::open_before(&path, version + 1).await.unwrap();
         let named = async |db: &Db| {
             let conn = db.conn().await;
             let mut rows = conn.query("SELECT id, title FROM tasks ORDER BY created_at", ()).await.unwrap();
@@ -1428,10 +1479,11 @@ mod tests {
         assert_eq!(record["subagents"]["finished"][0]["reviewed"], tasks[1].0.as_str());
         assert!(record["subagents"]["finished"][1]["reviewed"].is_null());
         assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session WHERE agent_id = 5 AND record = '[1, 2]'").await, 1);
-        // Opened again, every task keeps its identifier.
+        // Opened again, through every step, every task keeps its identifier.
         drop(db);
         let db = Db::open(&path).await.unwrap();
         assert_eq!(named(&db).await, tasks);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session").await, 0);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }

@@ -20,7 +20,7 @@ use axum::{
 };
 use polybius_protocol::words::words;
 use polybius_protocol::{
-    OldId, User,
+    Id, OldId, User,
     access::Act,
     memory::{
         Audience, DecideMemories, Decided, EditMemory, ForgetMemory, Memory, MemoryCore, MemoryKind, MemoryList,
@@ -170,7 +170,7 @@ pub async fn erase_all(
 #[derive(Debug, Default, Deserialize)]
 pub struct CoreQuery {
     pub channel: Option<OldId>,
-    pub thread: Option<OldId>,
+    pub thread: Option<Id>,
     /// The person it would work for (oneself when not given).
     pub asker: Option<OldId>,
 }

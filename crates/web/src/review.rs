@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use polybius_protocol::{FileChange, OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, NewMessage, PatchLine, Side};
+use polybius_protocol::{FileChange, Id, OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, NewMessage, PatchLine, Side};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -222,7 +222,7 @@ pub struct Review {
     pub store: Store,
     pub channel: OldId,
     /// The pull request's card, whose thread holds the comments.
-    pub thread: OldId,
+    pub thread: Id,
     /// The changes shown: where the branches part, and the proposed branch's tip.
     pub changes: Signal<(String, String)>,
     /// The comments, placed in those changes.
@@ -294,7 +294,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
                         let row = c.line.and_then(|line| rows.iter().position(|r| r.holds(side, line)));
                         (c.message.id, row, c.line.is_some())
                     })
-                    .collect::<Vec<(OldId, Option<usize>, bool)>>()
+                    .collect::<Vec<(Id, Option<usize>, bool)>>()
             })
         })
     };
@@ -425,7 +425,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
             u if u == n => plural(n, "{n} comment on a line not shown here", "{n} comments on lines not shown here"),
             _ => plural(n, "{n} comment not on the lines shown", "{n} comments not on the lines shown"),
         };
-        let ids: Vec<OldId> = found.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<Id> = found.iter().map(|(id, _)| *id).collect();
         view! {
             div(class="earlier") {
                 button(r#type="button", class="earlier-toggle", aria-expanded=move || earlier_open.get().to_string(), on:click=move |_| earlier_open.set(!earlier_open.get())) {
@@ -457,11 +457,11 @@ fn talk(
     old_path: String,
     spot: Option<(Side, i64)>,
     row: usize,
-    placed: ReadSignal<Vec<(OldId, Option<usize>, bool)>>,
+    placed: ReadSignal<Vec<(Id, Option<usize>, bool)>>,
 ) -> View {
     let Review { writing, .. } = review;
     let ids = create_selector(move || {
-        placed.with(|p| p.iter().filter(|(_, at, _)| *at == Some(row)).map(|(id, _, _)| *id).collect::<Vec<OldId>>())
+        placed.with(|p| p.iter().filter(|(_, at, _)| *at == Some(row)).map(|(id, _, _)| *id).collect::<Vec<Id>>())
     });
     let file = path.clone();
     let is_writing = create_selector(move || {
@@ -489,7 +489,7 @@ fn talk(
 }
 
 /// A comment, as its line shows it (`quoted`: with the lines it quotes, for one on an earlier version).
-fn comment_view(review: Review, id: OldId, quoted: bool) -> View {
+fn comment_view(review: Review, id: Id, quoted: bool) -> View {
     let Review { store, comments, .. } = review;
     let message =
         create_selector(move || comments.with(|all| all.iter().find(|c| c.message.id == id).map(|c| c.message.clone())));

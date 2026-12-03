@@ -137,11 +137,13 @@ async fn a_workspace_from_the_first_schema_migrates_to_the_current_one_with_its_
     ]);
     assert_eq!(texts(&db, "SELECT name || ' · ' || topic FROM channels WHERE id = 1").await, ["design · Shapes and colours"]);
     assert_eq!(texts(&db, "SELECT user_id FROM members WHERE channel_id = 1 ORDER BY user_id").await, ["1", "2"]);
-    assert_eq!(
-        texts(&db, "SELECT author_id || ': ' || body || ' (' || coalesce(thread_root, '-') || ')' FROM messages WHERE id IN (1, 2) ORDER BY id")
-            .await,
-        ["1: Hello, Bo. (-)", "2: Hello, Ada! (1)"]
+    // (Messages named by identifiers since, the ones made from their numbers.)
+    let (one, two) = (crate::ids::m(1), crate::ids::m(2));
+    let sql = format!(
+        "SELECT author_id || ': ' || body || ' (' || coalesce(thread_root, '-') || ')' FROM messages
+         WHERE id IN ('{one}', '{two}') ORDER BY created_at"
     );
+    assert_eq!(texts(&db, &sql).await, ["1: Hello, Bo. (-)".to_owned(), format!("2: Hello, Ada! ({one})")]);
     drop(db);
     // And every row of every table reads, as an update's rehearsal reads them.
     let read = Db::rehearse(&path, crate::db::MIGRATIONS).await.unwrap();

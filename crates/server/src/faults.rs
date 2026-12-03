@@ -16,7 +16,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use polybius_protocol::{
-    Channel, Event, Fault, OldId, User,
+    Channel, Event, Fault, Id, OldId, User,
     words::{Notice, phrase},
 };
 use serde::Deserialize;
@@ -60,7 +60,7 @@ pub fn split(notice: &Notice) -> (Notice, Notice) {
 }
 
 /// A place in a workspace (its folder: one server may hold several, as the tests do), a channel and a thread in it.
-type Place = (std::path::PathBuf, OldId, Option<OldId>);
+type Place = (std::path::PathBuf, OldId, Option<Id>);
 
 /// The fault showing in each place, until it is closed or the agent answers there again. (Kept in memory: a restart
 /// clears the bars, never the log.)
@@ -72,7 +72,7 @@ fn faults() -> std::sync::MutexGuard<'static, HashMap<Place, Fault>> {
 
 /// Says what went wrong (`notice`) with `agent`'s work in `channel` (the thread `thread_root` in it): its bar to the
 /// place's members, and a line in the day's error log.
-pub async fn report(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<OldId>, notice: &Notice) {
+pub async fn report(state: &AppState, channel: &Channel, agent: &User, thread_root: Option<Id>, notice: &Notice) {
     if notice.is_empty() {
         return;
     }
@@ -91,12 +91,12 @@ pub async fn report(state: &AppState, channel: &Channel, agent: &User, thread_ro
 
 /// The fault showing in a place (a channel, or a thread in it), if any.
 #[cfg(test)]
-pub fn showing_at(state: &AppState, (channel_id, thread_root): (OldId, Option<OldId>)) -> Option<Fault> {
+pub fn showing_at(state: &AppState, (channel_id, thread_root): (OldId, Option<Id>)) -> Option<Fault> {
     faults().get(&(state.layout.root().to_path_buf(), channel_id, thread_root)).cloned()
 }
 
 /// The place's fault is gone: closed, or `agent` answered there again (none: whoever's it was).
-pub fn clear(state: &AppState, channel: &Channel, thread_root: Option<OldId>, agent: Option<OldId>) {
+pub fn clear(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Option<OldId>) {
     let gone = {
         let mut faults = faults();
         let place = (state.layout.root().to_path_buf(), channel.id, thread_root);
@@ -157,7 +157,7 @@ pub async fn showing(State(state): State<AppState>, CurrentUser(me): CurrentUser
 
 #[derive(Deserialize)]
 pub struct InThread {
-    thread: Option<OldId>,
+    thread: Option<Id>,
 }
 
 /// `DELETE /api/faults/{channel_id}` (`?thread=` for a thread's): its bar closed, for everyone there.

@@ -7,14 +7,14 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Attachment, EditMessage, OldId, Message, marks};
+use polybius_protocol::{Attachment, EditMessage, Id, Message, marks};
 use serde_json::{Value, json};
 
 use super::{Caller, failed, id_in, lookups};
 use crate::{AppState, auth::CurrentUser};
 
 /// The agent's own message `id`, in a conversation it is in, with how its place is named.
-async fn own(state: &AppState, caller: &Caller, id: OldId) -> Result<(Message, String), String> {
+async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, String), String> {
     let (message, _, said) = lookups::message_for(state, caller, id).await?;
     if message.author_id != caller.agent.id {
         return Err("That message is not yours: you edit or delete only your own.".into());
@@ -108,7 +108,7 @@ mod tests {
     async fn an_agent_edits_and_deletes_only_its_own_messages() {
         let (state, data, users) = crate::agent_tools::tests::workspace("own-messages").await;
         let (bo, agent) = (&users[1], &users[3]);
-        let say = |body: &str, thread_root: Option<OldId>| NewMessage {
+        let say = |body: &str, thread_root: Option<Id>| NewMessage {
             body: body.into(),
             thread_root,
             attachments: Vec::new(),
@@ -138,7 +138,7 @@ mod tests {
         let kept = delete(&state, &ask, &json!({ "message": mine.id })).await.unwrap_err();
         assert!(kept.contains("their replies"), "{kept}");
         let gone = delete(&state, &ask, &json!({ "message": reply.id })).await.unwrap();
-        assert_eq!((gone["deleted"].as_i64(), gone["thread"].as_i64()), (Some(reply.id), Some(mine.id)));
+        assert_eq!((gone["deleted"].as_str(), gone["thread"].as_str()), (Some(reply.id.as_str()), Some(mine.id.as_str())));
         assert!(crate::chat::message_by_id(&state.db, reply.id).await.unwrap().is_none());
         // A message of its own with no one else's reply goes.
         let (alone, _) = crate::chat::post_anchored(&state, 3, agent, say("Wrong place.", None), None).await.unwrap();
@@ -149,8 +149,9 @@ mod tests {
 
     #[test]
     fn files_named_in_the_text_go_back_to_their_marks() {
+        let seven = crate::ids::f(7);
         let files = [Attachment {
-            id: 7,
+            id: seven,
             name: "plan.png".into(),
             mime: "image/png".into(),
             size: 1,
@@ -158,7 +159,7 @@ mod tests {
             duration_ms: None,
             transcript: None,
         }];
-        let mark = marks::mark(7);
+        let mark = marks::mark(seven);
         assert_eq!(marks_back("See [attached: plan.png] here", &files), format!("See {mark} here"));
         assert_eq!(marks_back("See [attached: plan.png, at /in/plan.png].", &files), format!("See {mark}."));
         assert_eq!(marks_back("[attached: other.png] and [x", &files), "[attached: other.png] and [x");

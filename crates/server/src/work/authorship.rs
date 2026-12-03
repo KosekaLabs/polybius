@@ -43,7 +43,7 @@
 use std::{collections::HashSet, path::Path as FsPath, sync::Arc};
 
 use polybius_protocol::{
-    HeldCommit, HeldCommits, OldId, Timestamp, User,
+    HeldCommit, HeldCommits, Id, OldId, Timestamp, User,
     access::{Role, workspace_role},
     words::{Words, counted, words},
 };
@@ -692,6 +692,25 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     Ok((!hold.commits.is_empty()).then_some(hold))
 }
 
+/// Where a card's work was asked (`Held::place`), as the card keeps it: its thread by its identifier, or, in a card kept
+/// before identifiers, by its number.
+fn place_as_kept<'de, D: serde::Deserializer<'de>>(kept: D) -> Result<Option<(OldId, Option<Id>)>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Thread {
+        Id(Id),
+        Number(i64),
+    }
+    let place: Option<(OldId, Option<Thread>)> = Option::deserialize(kept)?;
+    Ok(place.map(|(channel, thread)| {
+        let thread = thread.map(|thread| match thread {
+            Thread::Id(id) => id,
+            Thread::Number(n) => Id::of_number(polybius_protocol::Kind::Message, n),
+        });
+        (channel, thread)
+    }))
+}
+
 /// Commits held for their authorship, as their card keeps them: what it shows, and what bringing them in needs (the
 /// branch they wait on and its commit, where the work started, where it was going, for whom and by which agent, and
 /// where it was asked).
@@ -711,7 +730,8 @@ pub(crate) struct Held {
     /// Whose name, besides the agent's, their commits could carry: the person the work was for.
     pub author: Option<OldId>,
     pub agent: OldId,
-    pub place: Option<(OldId, Option<OldId>)>,
+    #[serde(default, deserialize_with = "place_as_kept")]
+    pub place: Option<(OldId, Option<Id>)>,
     pub attributed_to: Vec<String>,
     /// The commits attributed to someone they may not be, every one (full ids).
     pub commits: Vec<HeldCommit>,
@@ -907,7 +927,7 @@ fn unmention(text: &str) -> String {
 }
 
 /// The cards of held commits in a channel: each one's request, state, and what it keeps.
-async fn cards(state: &AppState, channel: OldId) -> Vec<(OldId, String, Held)> {
+async fn cards(state: &AppState, channel: OldId) -> Vec<(Id, String, Held)> {
     match crate::approvals::held_commits_cards(&state.db).await {
         Ok(cards) => cards
             .into_iter()
@@ -1153,7 +1173,7 @@ pub(super) async fn hold(
 }
 
 /// The branch of a card of the channel (`cards`, waiting or denied) that is at `tip` still, if one is.
-async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(OldId, String, Held)], tip: &str) -> Option<String> {
+async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(Id, String, Held)], tip: &str) -> Option<String> {
     let refs = state.git.refs(repo).await.ok()?;
     cards
         .iter()

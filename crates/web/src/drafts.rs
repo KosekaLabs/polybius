@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
 };
 
-use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, OldId};
+use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 
@@ -58,6 +58,11 @@ enum Next {
 /// Every place's draft as told to the server.
 #[derive(Default)]
 struct Outbox(HashMap<DraftKey, Place>);
+
+/// Where a draft is, as the drafts told the server are ordered: by conversation, then thread.
+fn place_order(update: &DraftUpdate) -> (OldId, Option<&str>) {
+    (update.channel_id, update.thread_root.as_ref().map(Id::as_str))
+}
 
 fn empty_update(key: DraftKey) -> DraftUpdate {
     DraftUpdate { channel_id: key.0, thread_root: key.1, ..DraftUpdate::default() }
@@ -118,7 +123,7 @@ impl Outbox {
             })
             .collect();
         self.0.retain(|key, place| place.waiting || place.current != empty_update(*key));
-        list.sort_by_key(|u| (u.channel_id, u.thread_root));
+        list.sort_by(|a, b| place_order(a).cmp(&place_order(b)));
         list
     }
 
@@ -135,7 +140,7 @@ impl Outbox {
                 place.current.clone()
             })
             .collect();
-        list.sort_by_key(|u| (u.channel_id, u.thread_root));
+        list.sort_by(|a, b| place_order(a).cmp(&place_order(b)));
         list
     }
 
@@ -255,7 +260,7 @@ fn act(key: DraftKey, next: Next) {
 /// The draft of a place changed: its text (with a U+FFFC where each file sits) and its uploaded files.
 pub fn changed(key: DraftKey, text: &str, files: &[Attachment]) {
     let now = js_sys::Date::now();
-    let ids: Vec<OldId> = files.iter().map(|a| a.id).collect();
+    let ids: Vec<Id> = files.iter().map(|a| a.id).collect();
     let next = OUTBOX.with(|o| {
         o.borrow_mut().change(
             key,
@@ -542,12 +547,12 @@ fn restore(
 /// A draft's text as it will read once sent: each file it holds (`files`, in the order of their places) marked where it
 /// sits (`marks`), a voice message too (as its pill, where it was recorded).
 pub fn readable(body: &str, files: &[Attachment]) -> String {
-    let ids: Vec<Option<OldId>> = files.iter().map(|a| Some(a.id)).collect();
+    let ids: Vec<Option<Id>> = files.iter().map(|a| Some(a.id)).collect();
     polybius_protocol::marks::marks_from_places(body, &ids).trim().to_owned()
 }
 
 /// The others' drafts in a place, by when they began (their writers, in that order).
-pub fn writers_in(drafts: &[SharedDraft], channel_id: OldId, thread_root: Option<OldId>, me: OldId) -> Vec<OldId> {
+pub fn writers_in(drafts: &[SharedDraft], channel_id: OldId, thread_root: Option<Id>, me: OldId) -> Vec<OldId> {
     let mut here: Vec<&SharedDraft> =
         drafts.iter().filter(|d| d.channel_id == channel_id && d.thread_root == thread_root && d.user_id != me).collect();
     here.sort_by_key(|d| (d.started_at, d.user_id));
@@ -556,7 +561,7 @@ pub fn writers_in(drafts: &[SharedDraft], channel_id: OldId, thread_root: Option
 
 /// One of the others' drafts, live: faded, with its writer's picture, name and role, "Writing…" (or "Recording…"), its
 /// text as it will read once sent, and its files.
-fn bubble(store: Store, channel_id: OldId, thread_root: Option<OldId>, user_id: OldId) -> View {
+fn bubble(store: Store, channel_id: OldId, thread_root: Option<Id>, user_id: OldId) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter().find(|d| d.user_id == user_id && d.channel_id == channel_id && d.thread_root == thread_root).cloned()
@@ -621,7 +626,7 @@ fn bubble(store: Store, channel_id: OldId, thread_root: Option<OldId>, user_id: 
 /// Someone's draft in the thread of the message `root`, under that message in the conversation: their picture and
 /// name, "Writing…" (or "Recording…"), the start of what they write, faded; pressed, it opens the thread. It shows from
 /// the draft's first word, so an answer starting a thread is seen, and its thread opened, before it is sent.
-pub fn thread_preview(store: Store, channel_id: OldId, root: OldId, user_id: OldId) -> View {
+pub fn thread_preview(store: Store, channel_id: OldId, root: Id, user_id: OldId) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter()
@@ -658,7 +663,7 @@ pub fn thread_preview(store: Store, channel_id: OldId, root: OldId, user_id: Old
 }
 
 /// The others' drafts in a place (a conversation, or a thread in it), at its bottom.
-pub fn live_bubbles(store: Store, channel_id: OldId, thread_root: Option<OldId>) -> View {
+pub fn live_bubbles(store: Store, channel_id: OldId, thread_root: Option<Id>) -> View {
     let writers =
         create_selector(move || store.shared_drafts.with(|all| writers_in(all, channel_id, thread_root, store.me_id())));
     view! {
@@ -702,7 +707,7 @@ mod tests {
         assert_eq!(outbox.flush(HERE, 20.0), Some(empty_update(HERE)));
         assert_eq!(outbox.due(HERE, 250.0), None);
         // An empty place never told anything says nothing.
-        assert_eq!(outbox.change((5, Some(9)), |u| u.body.clear(), 0.0), Next::Nothing);
+        assert_eq!(outbox.change((5, Some(crate::test_ids::m(9))), |u| u.body.clear(), 0.0), Next::Nothing);
     }
 
     #[test]
@@ -765,19 +770,19 @@ mod tests {
             updated_at: started_at,
             revision: 0,
         };
-        let all = vec![draft(3, None, 30), draft(1, None, 10), draft(2, None, 20), draft(5, Some(8), 5)];
+        let all = vec![draft(3, None, 30), draft(1, None, 10), draft(2, None, 20), draft(5, Some(crate::test_ids::m(8)), 5)];
         // One's own is left out (one writes in one's own bubble), the thread's are its own.
         assert_eq!(writers_in(&all, 4, None, 2), vec![1, 3]);
-        assert_eq!(writers_in(&all, 4, Some(8), 2), vec![5]);
+        assert_eq!(writers_in(&all, 4, Some(crate::test_ids::m(8)), 2), vec![5]);
         assert!(writers_in(&all, 9, None, 2).is_empty());
     }
 
     #[test]
     fn text_as_it_will_read() {
         use polybius_protocol::{AttachmentKind, marks::mark};
-        let file = |id: OldId, kind: AttachmentKind| Attachment {
-            id,
-            name: format!("{id}"),
+        let file = |n: i64, kind: AttachmentKind| Attachment {
+            id: crate::test_ids::f(n),
+            name: format!("{n}"),
             mime: String::new(),
             size: 1,
             kind,
@@ -785,7 +790,7 @@ mod tests {
             transcript: None,
         };
         let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice)];
-        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here {}", mark(4), mark(5)));
+        assert_eq!(readable(" Look \u{FFFC} here \u{FFFC}\n", &files), format!("Look {} here {}", mark(crate::test_ids::f(4)), mark(crate::test_ids::f(5))));
         assert_eq!(readable("\u{FFFC}", &[]), "");
     }
 }

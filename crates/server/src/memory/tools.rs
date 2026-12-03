@@ -578,7 +578,7 @@ mod tests {
         N.fetch_add(1, Ordering::SeqCst).to_string()
     }
 
-    fn at(users: &[User], asker: usize, place: Option<(OldId, Option<OldId>)>) -> Caller {
+    fn at(users: &[User], asker: usize, place: Option<polybius_protocol::Place>) -> Caller {
         Caller { place, ..caller(users, asker) }
     }
 

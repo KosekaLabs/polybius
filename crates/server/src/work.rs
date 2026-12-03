@@ -37,7 +37,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, ChannelKind, OldId, Message, User,
+    Channel, ChannelKind, Id, Message, OldId, User,
     words::{Value as Said, Words, counted, words},
 };
 use serde_json::Value;
@@ -101,7 +101,7 @@ pub async fn message_session_as(
     at: crate::jobs::Place,
     agent: OldId,
     asker: &User,
-    request: Option<OldId>,
+    request: Option<Id>,
     channel: &Channel,
     text: &str,
     kind: &str,
@@ -1472,7 +1472,7 @@ fn contained(
     set("POLYBIUS_BUILD_LOCK", view::BUILD_LOCK.as_ref());
     set("POLYBIUS_WORK", view::WORKSPACE.as_ref());
     if session {
-        set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
+        set("POLYBIUS_SESSION", crate::layout::place_name(place).as_ref());
     }
     // This program, read only, for the MCP server the container runs it as (the workspace tools), and its socket.
     if let Some(agent_tools) = agent_tools {
@@ -1546,7 +1546,7 @@ impl Done {
 /// What the agent is told to do about the message that asks, `who`'s (the asker, or the agent writing for them): the last of the conversation it is given, or
 /// the message `notified` that a notice told it of (`again`: a restart cut its work on it short; `unsent`: what it is
 /// told of its drafts not sent yet, see `agent_tools::unsent`, which comes last).
-pub(crate) fn asking(who: &str, me: &User, notified: Option<OldId>, again: bool, unsent: Option<&str>) -> String {
+pub(crate) fn asking(who: &str, me: &User, notified: Option<Id>, again: bool, unsent: Option<&str>) -> String {
     let ask = match notified {
         Some(id) => format!("Do what {who} asks in message {id}, then answer it."),
         None => format!("Do what the last message, {who}'s, asks, then answer it."),
@@ -2723,6 +2723,7 @@ fn merged_in_words(subjects: &[String], agent: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::ids::m;
     #[test]
     fn a_deleted_channels_places_of_before_are_found_in_every_agents_folder() {
         let root = std::env::temp_dir().join(format!("polybius-places-before-{}", std::process::id()));
@@ -3045,7 +3046,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_real_clash_goes_onto_a_branch_said_loudly_and_listed_until_merged() {
         let (state, data) = landing_workspace("clash").await;
-        let (here, elsewhere) = ((1, Some(40)), (1, None));
+        let (here, elsewhere) = ((1, Some(m(40))), (1, None));
         let start = [("Log.md", LOG), ("a.rs", "fn a() {}\n")];
         let (channel, repo, tree, base) = channel_with(&state, "polybius", &start).await;
         let ours = format!("{LOG}\n## Two\n\n- the agent's\n");
@@ -3260,7 +3261,7 @@ pub(crate) mod tests {
     }
 
     /// The newest card of held commits, by its id.
-    async fn newest_held_card(state: &AppState) -> Option<OldId> {
+    async fn newest_held_card(state: &AppState) -> Option<Id> {
         let cards = crate::approvals::held_commits_cards(&state.db).await.unwrap();
         cards.last().map(|(id, _, _)| *id)
     }
@@ -3290,15 +3291,15 @@ pub(crate) mod tests {
         let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
         let place = (channel.id, None);
         let dev = || async { state.git.branch(&repo, "dev").await.unwrap() };
-        let decide_as = |who: &User, id: OldId, allow: bool| {
+        let decide_as = |who: &User, id: Id, allow: bool| {
             let me = crate::auth::CurrentUser(who.clone());
             crate::approvals::decide(State(state.clone()), me, Path(id), Json(polybius_protocol::Decide { allow }))
         };
-        let card_of = |id: OldId| {
+        let card_of = |id: Id| {
             let db = state.db.clone();
             async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
         };
-        let told_of = |id: OldId| {
+        let told_of = |id: Id| {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
@@ -3419,11 +3420,11 @@ pub(crate) mod tests {
         let place = (channel.id, None);
         let named = |u: &User| Identity::of(u, &state.public_origin);
         let dev = || async { state.git.branch(&repo, "dev").await.unwrap() };
-        let decide_as = |who: &User, id: OldId, allow: bool| {
+        let decide_as = |who: &User, id: Id, allow: bool| {
             let me = crate::auth::CurrentUser(who.clone());
             crate::approvals::decide(State(state.clone()), me, Path(id), Json(polybius_protocol::Decide { allow }))
         };
-        let card_of = |id: OldId| {
+        let card_of = |id: Id| {
             let db = state.db.clone();
             async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
         };
@@ -3507,7 +3508,7 @@ pub(crate) mod tests {
         assert!(state.git.branch(&repo, &branch).await.is_err());
         assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
         // The agent is told, where the work was asked.
-        let decided_told = |id: OldId| {
+        let decided_told = |id: Id| {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
@@ -3639,7 +3640,7 @@ pub(crate) mod tests {
         let (channel, repo, tree, base) = channel_with(&state, "rights", &[("a.md", "a\n")]).await;
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (&users[0], &users[1], &users[2]);
-        let place = (channel.id, Some(77));
+        let place = (channel.id, Some(m(77)));
         let identity = Identity::of(claude, &state.public_origin);
         let as_agent = agent_as(&state, None).await;
         let repo_text = repo.to_string_lossy().into_owned();
@@ -4194,7 +4195,7 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let place = (channel.id, Some(7));
+        let place = (channel.id, Some(m(7)));
         let made = async || prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
         let lanes_of = async |copy: &Copy| {
             let listed = copy_git(&state, &copy.path, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[])
@@ -4253,8 +4254,8 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-two", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let made = async |thread: OldId| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let made = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let lanes_of = async |copy: &Copy| {
             let listed = copy_git(&state, &copy.path, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[])
@@ -4263,7 +4264,7 @@ pub(crate) mod tests {
             listed.lines().map(str::to_owned).collect::<Vec<_>>()
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(5))))).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4314,8 +4315,8 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-stay", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: OldId| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let own = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let shared = async || prepare_in(&state, &claude, channel.clone(), true, None).await.unwrap().unwrap();
         let at = async |copy: &Copy, lane: &str| {
@@ -4380,8 +4381,8 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-newest", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: OldId| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let own = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
         let at = async |copy: &Copy, lane: &str| git(copy, &["rev-parse", &format!("refs/heads/{lane}")]).await.ok();
@@ -4406,7 +4407,7 @@ pub(crate) mod tests {
             std::fs::write(records.join("commondir"), "../..\n").unwrap();
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(5))))).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4463,8 +4464,8 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-worktree", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: OldId| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let own = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
         let at = async |copy: &Copy, lane: &str| git(copy, &["rev-parse", &format!("refs/heads/{lane}")]).await.unwrap();
@@ -4485,7 +4486,7 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(&copy.path).unwrap();
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(5))))).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4605,8 +4606,8 @@ pub(crate) mod tests {
         note_asked_for(&state, &copy).await;
         assert_eq!(asked_for_earlier(&state, &copy).await.map(|u| u.id), Some(bo.id));
         assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}"));
-        copy.own = Some((id, Some(9)));
-        assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}@{id}-9"));
+        copy.own = Some((id, Some(m(9))));
+        assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}@{id}-{}", m(9)));
         copy.own = None;
         // A scheduled wake-up's work is no one's: nothing is noted.
         (copy.author, copy.asked_for) = (None, None);

@@ -4,6 +4,7 @@ use polybius_protocol::{DraftUpdate, EditProfile, NewMessage, User, Via};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::ids::{f, m};
 
 const ADA: OldId = 1;
 const BO: OldId = 2;
@@ -13,35 +14,43 @@ const TEAM: OldId = 10;
 const DESIGN: OldId = 11;
 const ELSEWHERE: OldId = 12;
 
-/// A message of `author`'s in `channel`, with its voice messages' transcripts.
-fn message(id: OldId, author: OldId, channel: OldId, body: &str, transcripts: &[&str]) -> Message {
+/// The message the tests number `n` (posted at the moment `n`: the order of their numbers) of `author`'s in `channel`,
+/// with its voice messages' transcripts.
+fn message(n: i64, author: OldId, channel: OldId, body: &str, transcripts: &[&str]) -> Message {
     let attachments: Vec<Value> = transcripts
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            json!({ "id": id * 100 + i as OldId, "name": "voice.webm", "mime": "audio/webm", "size": 1, "kind": "voice",
+            json!({ "id": f(n * 100 + i as i64), "name": "voice.webm", "mime": "audio/webm", "size": 1, "kind": "voice",
                     "duration_ms": 1000, "transcript": t })
         })
         .collect();
     serde_json::from_value(json!({
-        "id": id, "channel_id": channel, "author_id": author, "thread_root": null, "body": body, "created_at": 0,
+        "id": m(n), "channel_id": channel, "author_id": author, "thread_root": null, "body": body, "created_at": n,
         "edited_at": null, "reply_count": 0, "attachments": attachments,
     }))
     .unwrap()
 }
 
-/// Counts learned from `messages` (id, place, text), as `learn` would read them.
-fn counts(messages: &[(OldId, OldId, &str)]) -> Counts {
+/// Counts learned from `messages` (number, place, text), as `learn` would read them.
+fn counts(messages: &[(i64, OldId, &str)]) -> Counts {
     Counts::of(written(messages), false, LEARN_TOKENS)
 }
 
-/// `messages` (id, place, text) as `learn` reads them: the newest first.
-fn written(messages: &[(OldId, OldId, &str)]) -> Vec<Written> {
-    messages
-        .iter()
-        .rev()
-        .map(|(id, channel_id, text)| Written { id: *id, channel_id: *channel_id, thread_root: None, text: (*text).into() })
-        .collect()
+/// The message the tests number `n` (posted at the moment `n`), in `channel` (in the thread `thread`, if given), as
+/// learned.
+fn learnt(n: i64, channel_id: OldId, thread: Option<i64>, text: &str) -> Written {
+    Written { id: m(n), at: n, channel_id, thread_root: thread.map(m), text: text.into() }
+}
+
+/// `messages` (number, place, text) as `learn` reads them: the newest first.
+fn written(messages: &[(i64, OldId, &str)]) -> Vec<Written> {
+    messages.iter().rev().map(|&(n, channel_id, text)| learnt(n, channel_id, None, text)).collect()
+}
+
+/// The messages learned, the oldest first.
+fn learned_in(counts: &Counts) -> Vec<Id> {
+    counts.order.values().copied().collect()
 }
 
 /// What is suggested after `text` in `channel`, from the counts alone.
@@ -267,10 +276,10 @@ fn edits_transcripts_and_deletions_change_the_counts() {
     assert_eq!(ask(&mut w, BO, TEAM, "so we ", &[], &[]), "sing");
     // A reply in its thread, then the thread deleted: nothing left, not even the words it knew.
     let mut reply = message(2, BO, TEAM, "we hike. we hike. we hike.", &[]);
-    reply.thread_root = Some(1);
+    reply.thread_root = Some(m(1));
     w.heard(&posted(reply));
     assert_eq!(ask(&mut w, BO, TEAM, "so we ", &[], &[]), "hike");
-    w.heard(&Event::MessageDeleted { channel_id: TEAM, id: 1, root: None });
+    w.heard(&Event::MessageDeleted { channel_id: TEAM, id: m(1), root: None });
     assert_eq!(ask(&mut w, BO, TEAM, "so we ", &[], &[]), "");
     let counts = &w.here().held[&BO].counts;
     assert!(counts.grams.is_empty() && counts.learned.is_empty() && counts.replies.is_empty() && counts.tokens == 0, "{:?}", counts.grams);
@@ -289,14 +298,14 @@ fn a_place_with_many_messages_is_forgotten_at_once() {
     let mut counts = Counts::new(LEARN_TOKENS);
     for id in 1..=20_000 {
         let thread = (id % 3 == 0).then_some(id - 1);
-        counts.learn(id, if id % 2 == 0 { TEAM } else { DESIGN }, thread, "we sail today. we row then.");
+        counts.learn(&learnt(id, if id % 2 == 0 { TEAM } else { DESIGN }, thread, "we sail today. we row then."));
     }
     let started = Instant::now();
     counts.forget_place(TEAM);
     assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
     assert_eq!(counts.learned.len(), 10_000);
-    assert!(counts.learned.keys().all(|id| id % 2 == 1));
-    assert!(counts.replies.iter().all(|(_, reply)| reply % 2 == 1));
+    assert!(counts.learned.values().all(|learnt| learnt.at % 2 == 1));
+    assert!(counts.replies.values().flatten().all(|reply| counts.learned.contains_key(reply)));
     assert_eq!(after(&counts, TEAM, "so we "), "row");
     counts.forget_place(DESIGN);
     assert!(counts.grams.is_empty() && counts.tokens == 0 && counts.replies.is_empty());
@@ -329,12 +338,12 @@ fn what_is_heard_while_learning_is_taken_in_once_learned() {
     let read = Counts::of(written(&[(1, TEAM, "we sail today"), (2, TEAM, "we row. we row. we row.")]), false, LEARN_TOKENS);
     w.heard(&posted(message(3, BO, TEAM, "we hike now", &[])));
     w.heard(&Event::MessageEdited(message(1, BO, TEAM, "we swim today", &[])));
-    w.heard(&Event::MessageDeleted { channel_id: TEAM, id: 2, root: None });
+    w.heard(&Event::MessageDeleted { channel_id: TEAM, id: m(2), root: None });
     w.heard(&posted(message(4, ADA, TEAM, "we fly. we fly. we fly. we fly.", &[])));
     w.hold(BO, read, &HashMap::new());
     assert!(w.begin(BO).is_none());
     let counts = &w.here().held[&BO].counts;
-    assert_eq!(counts.learned.keys().copied().collect::<Vec<_>>(), vec![1, 3]);
+    assert_eq!(learned_in(counts), vec![m(1), m(3)]);
     assert_eq!(ask(&mut w, BO, TEAM, "so we s", &[], &[]), "wim");
     assert_eq!(ask(&mut w, BO, TEAM, "so we r", &[], &[]), "");
     // Turned off while learned: not held.
@@ -416,21 +425,21 @@ fn the_counts_held_stay_bounded_and_those_in_use_stay() {
 fn the_counts_slide_past_their_limit() {
     // (Each message: a start, three words, a start: five words.)
     let mut counts = Counts::new(12);
-    counts.learn(1, TEAM, None, "we sail today.");
-    counts.learn(2, TEAM, None, "we row again.");
+    counts.learn(&learnt(1, TEAM, None, "we sail today."));
+    counts.learn(&learnt(2, TEAM, None, "we row again."));
     assert_eq!((counts.tokens, counts.oldest), (10, 0));
-    counts.learn(3, TEAM, None, "we hike then.");
+    counts.learn(&learnt(3, TEAM, None, "we hike then."));
     // Past twelve: the oldest let go, and its words with it; it is not learned again, edited.
-    assert_eq!(counts.learned.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(learned_in(&counts), vec![m(2), m(3)]);
     assert_eq!((counts.tokens, counts.oldest), (10, 2));
     assert!(!counts.knows("sail") && counts.knows("row"));
-    counts.learn(1, TEAM, None, "we sail today.");
+    counts.learn(&learnt(1, TEAM, None, "we sail today."));
     assert!(!counts.knows("sail"));
     assert_eq!(after(&counts, TEAM, "and we s"), "");
     // Learned at once, newest first: the same.
     let read = written(&[(1, TEAM, "we sail today."), (2, TEAM, "we row again."), (3, TEAM, "we hike then.")]);
     let at_once = Counts::of(read, false, 12);
-    assert_eq!(at_once.learned.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(learned_in(&at_once), vec![m(2), m(3)]);
     assert_eq!((at_once.tokens, at_once.oldest), (10, 2));
     assert_eq!(at_once.grams.len(), counts.grams.len());
     assert_eq!(after(&at_once, TEAM, "so we "), "hike");
@@ -484,7 +493,7 @@ fn learning_and_suggesting_are_quick() {
             .collect();
         id += 1;
         words += length;
-        written.push(Written { id, channel_id: id % 20, thread_root: None, text: format!("{}.", text.join(" ")) });
+        written.push(learnt(id, id % 20, None, &format!("{}.", text.join(" "))));
     }
     written.reverse();
     let started = Instant::now();
@@ -533,18 +542,19 @@ async fn turn(state: &AppState, me: &User, off: bool) -> ApiResult<Suggestions> 
 /// whose transcript is `transcript` if given.
 async fn record(state: &AppState, channel: OldId, author: OldId, body: &str, push: bool, transcript: Option<&str>) {
     let conn = state.db.conn().await;
+    let id = crate::ids::new();
     conn.execute(
-        "INSERT INTO messages (channel_id, author_id, body, created_at, push) VALUES (?1, ?2, ?3, 0, ?4)",
-        (channel, author, body, push.then_some("{}")),
+        "INSERT INTO messages (id, channel_id, author_id, body, created_at, push)
+         VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(created_at), 0) + 1 FROM messages), ?5)",
+        (id, channel, author, body, push.then_some("{}")),
     )
     .await
     .unwrap();
-    let id = conn.last_insert_rowid();
     if let Some(transcript) = transcript {
         conn.execute(
-            "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-             VALUES (?1, ?2, 'voice.webm', 'audio/webm', 1, 'voice', 1000, ?3, 0)",
-            (id, author, transcript),
+            "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+             VALUES (?1, ?2, ?3, 'voice.webm', 'audio/webm', 1, 'voice', 1000, ?4, 0)",
+            (crate::ids::new(), id, author, transcript),
         )
         .await
         .unwrap();
@@ -552,8 +562,8 @@ async fn record(state: &AppState, channel: OldId, author: OldId, body: &str, pus
 }
 
 /// Bo's counts as held in `state`'s workspace: the messages learned, and the oldest that may be.
-fn held_of(state: &AppState, user: OldId) -> Option<(Vec<OldId>, OldId)> {
-    state.live.words(|w| w.here().held.get(&user).map(|h| (h.counts.learned.keys().copied().collect(), h.counts.oldest)))
+fn held_of(state: &AppState, user: OldId) -> Option<(Vec<Id>, Timestamp)> {
+    state.live.words(|w| w.here().held.get(&user).map(|h| (learned_in(&h.counts), h.counts.oldest)))
 }
 
 #[tokio::test]
@@ -636,18 +646,19 @@ async fn the_newest_are_learned_in_batches_and_the_window_slides() {
     let team = 3;
     // (Twelve words at most, read two messages at a time; each message here is five: a start, three words, a start.)
     state.live.words(|w| w.set_limits(Limits { tokens: 12, batch: 2 }));
-    let mut ids = Vec::new();
+    let mut posted = Vec::new();
     for word in ["row", "sail", "hike", "swim", "run", "fly"] {
-        ids.push(post(&state, bo, team, &format!("Shall we {word}?")).await.id);
+        posted.push(post(&state, bo, team, &format!("Shall we {word}?")).await);
     }
+    let ids: Vec<Id> = posted.iter().map(|m| m.id).collect();
     // Read from the newest, two at a time, until twelve words (by spaces: four messages); then the oldest let go past
     // twelve counted: the two newest stay.
     assert_eq!(ask_api(&state, bo, team, "Shall we r").await.unwrap(), "un");
     assert_eq!(ask_api(&state, bo, team, "Shall we sw").await.unwrap(), "");
-    assert_eq!(held_of(&state, bo.id), Some((vec![ids[4], ids[5]], ids[3] + 1)));
+    assert_eq!(held_of(&state, bo.id), Some((vec![ids[4], ids[5]], posted[3].created_at + 1)));
     // Bo writes on: the window slides, the oldest let go.
     let dive = post(&state, bo, team, "Shall we dive?").await;
-    assert_eq!(held_of(&state, bo.id), Some((vec![ids[5], dive.id], ids[4] + 1)));
+    assert_eq!(held_of(&state, bo.id), Some((vec![ids[5], dive.id], posted[4].created_at + 1)));
     assert_eq!(ask_api(&state, bo, team, "Shall we r").await.unwrap(), "");
     assert_eq!(ask_api(&state, bo, team, "Shall we d").await.unwrap(), "ive");
     // A message from before the window, edited, stays out.

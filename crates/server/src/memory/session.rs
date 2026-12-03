@@ -152,7 +152,7 @@ pub async fn core_for(
     state: &AppState,
     agent: &User,
     asker: &User,
-    place: Option<(&Channel, Option<polybius_protocol::OldId>)>,
+    place: Option<(&Channel, Option<polybius_protocol::Id>)>,
     private_shown: bool,
 ) -> ApiResult<MemoryCore> {
     let memories = super::of_agent(&state.db, agent.id).await?;

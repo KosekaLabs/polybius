@@ -13,14 +13,14 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, PatchLine, PullState, Side, User};
+use polybius_protocol::{Id, OldId, LineAnchor, LineComment, LineKind, Message, NewAnchor, PatchLine, PullState, Side, User};
 use serde::Deserialize;
 
 use crate::{
     AppState,
     auth::CurrentUser,
     chat::message_by_id,
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
     repos::{hosted, is_object_id},
 };
@@ -182,7 +182,7 @@ pub async fn resolve(
     state: &AppState,
     channel_id: OldId,
     me: &User,
-    thread_root: Option<OldId>,
+    thread_root: Option<Id>,
     new: &NewAnchor,
 ) -> ApiResult<LineAnchor> {
     // Only a member learns anything of the conversation's messages.
@@ -230,7 +230,7 @@ pub async fn resolve(
 }
 
 /// Records the anchor of the message `message_id`, just written.
-pub async fn record(db: &Db, message_id: OldId, anchor: &LineAnchor) -> ApiResult<()> {
+pub async fn record(db: &Db, message_id: Id, anchor: &LineAnchor) -> ApiResult<()> {
     let excerpt = serde_json::to_string(&anchor.excerpt).map_err(|_| ApiError::Internal)?;
     db.conn()
         .await
@@ -269,7 +269,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let id: OldId = row.get(0)?;
+        let id = row.id(0)?;
         let anchor = LineAnchor {
             pull_id: row.get(1)?,
             path: row.get(2)?,
@@ -286,7 +286,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 }
 
 /// Forgets the anchors of messages being deleted.
-pub async fn forget(db: &Db, message_ids: &[OldId]) -> ApiResult<()> {
+pub async fn forget(db: &Db, message_ids: &[Id]) -> ApiResult<()> {
     if message_ids.is_empty() {
         return Ok(());
     }
@@ -317,12 +317,12 @@ pub async fn list(
     Query(changes): Query<Changes>,
 ) -> ApiResult<Json<Vec<LineComment>>> {
     let (pull, _) = crate::pulls::accessible_pull(&state, id, &me).await?;
-    let ids: Vec<OldId> = {
+    let ids: Vec<Id> = {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT message_id FROM line_comments WHERE pull_id = ?1", [pull.id]).await?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            ids.push(row.get(0)?);
+            ids.push(row.id(0)?);
         }
         ids
     };

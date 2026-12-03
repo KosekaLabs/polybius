@@ -3,7 +3,7 @@
 //! makes in the conversation, whose thread is its discussion.
 
 use polybius_protocol::{
-    Compare, EditPull, OldId, LineComment, MergeMethod, MergePull, Mergeable, NewPull, NewReview, PullRequest, PullState,
+    Compare, EditPull, Id, OldId, LineComment, MergeMethod, MergePull, Mergeable, NewPull, NewReview, PullRequest, PullState,
     PullView, RepositoryView, Side, Verdict,
 };
 use sycamore::prelude::*;
@@ -486,8 +486,8 @@ pub fn pull(store: Store, channel: OldId, id: OldId) -> View {
     });
     let root = create_node_ref();
     let comments = choices.comments;
-    let read = move |sought: &OldId| comments.with(|all| all.iter().any(|c| c.message.id == *sought));
-    crate::ui::light_up(store.code_focus, root, "data-comment", OldId::to_string, read, None, web_sys::ScrollBehavior::Smooth);
+    let read = move |sought: &Id| comments.with(|all| all.iter().any(|c| c.message.id == *sought));
+    crate::ui::light_up(store.code_focus, root, "data-comment", Id::to_string, read, None, web_sys::ScrollBehavior::Smooth);
     let body = move || match (shown.get_clone(), failed.get_clone()) {
         (Some(view), _) => untrack(|| pull_body(store, view, choices)),
         (None, Some(message)) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
@@ -772,7 +772,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
 
 /// What a pull request brings: its commits, and its changes with the comments on their lines (in the thread of its card,
 /// `thread`).
-fn what_it_brings(store: Store, channel: OldId, thread: OldId, open: bool, compare: Option<Compare>, choices: Choices) -> View {
+fn what_it_brings(store: Store, channel: OldId, thread: Id, open: bool, compare: Option<Compare>, choices: Choices) -> View {
     let Choices { tab, changes, comments, writing, comment_draft, sending, .. } = choices;
     let review = Review { store, channel, thread, changes, comments, writing, draft: comment_draft, sending };
     match compare {

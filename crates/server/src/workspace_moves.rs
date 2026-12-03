@@ -31,11 +31,11 @@ use std::{
     sync::{Arc, atomic::AtomicU32},
 };
 
-use polybius_protocol::OldId;
+use polybius_protocol::{Id, OldId};
 
 use crate::{
     AppState,
-    db::Db,
+    db::{Db, RowIds},
     error::ApiResult,
     slugs::{Readdress, part_end},
     workspaces::Installation,
@@ -320,7 +320,8 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
         conn.execute("BEGIN", ()).await?;
         let step = async {
             let newest = async |table: &str| -> turso::Result<i64> {
-                let mut rows = conn.query(&format!("SELECT COALESCE(MAX(id), 0) FROM {table}"), ()).await?;
+                let order = crate::slugs::order_of(table);
+                let mut rows = conn.query(&format!("SELECT COALESCE(MAX({order}), 0) FROM {table}"), ()).await?;
                 Ok(match rows.next().await? {
                     Some(row) => row.get(0)?,
                     None => 0,
@@ -346,9 +347,10 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                 Some(p) => p,
                 None => {
                     let (upto, memories_upto) = (newest("messages").await?, newest("memories").await?);
-                    let sql = "INSERT INTO workspace_links_done (move_id, upto, memories_upto) VALUES (?1, ?2, ?3)";
-                    conn.execute(sql, (m.id, upto, memories_upto)).await?;
-                    Progress { upto, cursor: 0, memories_upto, memories_cursor: 0, messages: 0, memories: 0, stage: 0 }
+                    let cursor = crate::chat::BEFORE_EVERY;
+                    let sql = "INSERT INTO workspace_links_done (move_id, upto, memories_upto, cursor) VALUES (?1, ?2, ?3, ?4)";
+                    conn.execute(sql, (m.id, upto, memories_upto, cursor)).await?;
+                    Progress { upto, cursor, memories_upto, memories_cursor: 0, messages: 0, memories: 0, stage: 0 }
                 }
             };
             let at = crate::db::now();
@@ -357,16 +359,16 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                     let end = part_end(&conn, "messages", p.cursor, p.upto).await?;
                     if p.cursor < end {
                         let sql = format!(
-                            "SELECT id, body FROM messages WHERE id > ?1 AND id <= ?2 AND created_at <= ?3
+                            "SELECT id, body FROM messages WHERE created_at > ?1 AND created_at <= ?2 AND created_at <= ?3
                              AND (edited_at IS NULL OR edited_at < ?3) AND ({})",
                             having(&["body"], 4, needles.len())
                         );
                         let mut values: Vec<turso::Value> = vec![p.cursor.into(), end.into(), m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut found: Vec<(OldId, String)> = Vec::new();
+                        let mut found: Vec<(Id, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
-                            found.push((row.get(0)?, row.get(1)?));
+                            found.push((row.id(0)?, row.get(1)?));
                         }
                         drop(rows);
                         for (id, body) in found {
@@ -385,20 +387,20 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut values: Vec<turso::Value> = vec![m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut drafts: Vec<(OldId, OldId, OldId, String)> = Vec::new();
+                        let mut drafts: Vec<(OldId, OldId, Option<Id>, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
-                            drafts.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+                            drafts.push((row.get(0)?, row.get(1)?, row.id_if_any(2)?, row.get(3)?));
                         }
                         drop(rows);
                         for (user, channel, thread, body) in drafts {
                             let Some(body) = readdress.apply(&body) else { continue };
                             conn.execute(
                                 "UPDATE drafts SET body = ?1 WHERE user_id = ?2 AND channel_id = ?3 AND thread_root = ?4",
-                                (body.as_str(), user, channel, thread),
+                                (body.as_str(), user, channel, crate::db::key_of(thread)),
                             )
                             .await?;
                             p.messages += 1;
-                            drafted.push((user, channel, (thread != 0).then_some(thread)));
+                            drafted.push((user, channel, thread));
                         }
                         p.stage = 1;
                     }
@@ -485,14 +487,19 @@ pub(crate) mod tests {
         journaled(&install.accounts).await.unwrap().into_iter().filter(|m| m.workspace == workspace).map(|m| m.id).collect()
     }
 
-    async fn post(state: &AppState, author: OldId, body: &str, at: i64) -> OldId {
+    /// A message in #1, posted at `at` (or just after the newest, as no two share a moment).
+    /// Posts `body` as from `author` in #1, at `at` or just after the newest message if that is not later (never at 0,
+    /// before every message: see `chat::BEFORE_EVERY`).
+    async fn post(state: &AppState, author: OldId, body: &str, at: i64) -> Id {
         let conn = state.db.conn().await;
-        let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, ?3)";
-        conn.execute(sql, (author, body, at)).await.unwrap();
-        conn.last_insert_rowid()
+        let id = crate::ids::new();
+        let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+                   VALUES (?1, 1, ?2, ?3, MAX(?4, COALESCE((SELECT MAX(created_at) FROM messages), 0) + 1))";
+        conn.execute(sql, (id, author, body, at)).await.unwrap();
+        id
     }
 
-    async fn body(state: &AppState, id: OldId) -> String {
+    async fn body(state: &AppState, id: Id) -> String {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT body FROM messages WHERE id = ?1", [id]).await.unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
@@ -562,7 +569,7 @@ pub(crate) mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                 VALUES (?1, 1, 0, '/?w=second', 0, 0)",
+                 VALUES (?1, 1, '', '/?w=second', 0, 0)",
                 [two.ada.id],
             )
             .await
@@ -664,9 +671,10 @@ pub(crate) mod tests {
                        VALUES ('channel', 'general', 'General', ?1, 0)";
             conn.execute(sql, [two.ada.id]).await.unwrap();
             let channel = conn.last_insert_rowid();
-            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (?1, ?2, 'Read /?w=second', 0)";
-            conn.execute(sql, (channel, two.ada.id)).await.unwrap();
-            conn.last_insert_rowid()
+            let id = crate::ids::new();
+            let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, ?1, ?2, 'Read /?w=second', 1)";
+            conn.execute(sql, (channel, two.ada.id, id)).await.unwrap();
+            id
         };
         spawn(&two.install);
         idle(&two.install).await;
@@ -686,7 +694,7 @@ pub(crate) mod tests {
             .await
             .execute(
                 "INSERT INTO drafts (user_id, channel_id, thread_root, body, started_at, updated_at)
-                 VALUES (?1, 1, 0, 'See /?w=second', 0, 0)",
+                 VALUES (?1, 1, '', 'See /?w=second', 0, 0)",
                 [ada],
             )
             .await

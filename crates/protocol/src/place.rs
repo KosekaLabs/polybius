@@ -5,16 +5,22 @@
 //! place is here too: a thread's first message shows in both (`shows`), and a thread is followed only by some
 //! (`follows_thread`), where everyone in a conversation follows it outside threads.
 
-use crate::{OldId, Message};
+use crate::{Id, Message, OldId};
 
 /// A place: a conversation, and the thread in it (its first message's id), or none for the conversation outside
 /// threads.
-pub type Place = (OldId, Option<OldId>);
+pub type Place = (OldId, Option<Id>);
 
 /// Whether `place` shows the message `id`, written in the place `written`: a place shows what was written in it, and
 /// a thread shows its first message too (written outside threads).
-pub fn shows(place: Place, id: OldId, written: Place) -> bool {
+pub fn shows(place: Place, id: Id, written: Place) -> bool {
     place.0 == written.0 && (place.1 == written.1 || (written.1.is_none() && place.1 == Some(id)))
+}
+
+/// Two places in a fixed order, to list places the same way every time: by conversation, then the conversation outside
+/// threads before its threads, then by thread (by its identifier's text: an order that means nothing more).
+pub fn listing_order(a: &Place, b: &Place) -> std::cmp::Ordering {
+    (a.0, a.1.as_ref().map(Id::as_str)).cmp(&(b.0, b.1.as_ref().map(Id::as_str)))
 }
 
 impl Message {
@@ -69,16 +75,17 @@ mod tests {
 
     #[test]
     fn a_thread_shows_its_first_message_and_its_replies() {
+        let m = |n| crate::Id::of_number(crate::Kind::Message, n);
         // Outside threads: the conversation's messages that are no reply.
-        assert!(shows((1, None), 3, (1, None)));
-        assert!(!shows((1, None), 2, (1, Some(1))));
-        assert!(!shows((1, None), 3, (2, None)));
+        assert!(shows((1, None), m(3), (1, None)));
+        assert!(!shows((1, None), m(2), (1, Some(m(1)))));
+        assert!(!shows((1, None), m(3), (2, None)));
         // A thread: its first message and its replies, nothing else.
-        assert!(shows((1, Some(1)), 1, (1, None)));
-        assert!(shows((1, Some(1)), 2, (1, Some(1))));
-        assert!(!shows((1, Some(1)), 3, (1, None)));
-        assert!(!shows((1, Some(1)), 5, (1, Some(3))));
-        assert!(!shows((2, Some(1)), 1, (1, None)));
+        assert!(shows((1, Some(m(1))), m(1), (1, None)));
+        assert!(shows((1, Some(m(1))), m(2), (1, Some(m(1)))));
+        assert!(!shows((1, Some(m(1))), m(3), (1, None)));
+        assert!(!shows((1, Some(m(1))), m(5), (1, Some(m(3)))));
+        assert!(!shows((2, Some(m(1))), m(1), (1, None)));
     }
 
     #[test]

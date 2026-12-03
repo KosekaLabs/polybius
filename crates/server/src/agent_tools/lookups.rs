@@ -6,12 +6,15 @@
 //! what it passes on to whoever asks is its own to check.
 
 use polybius_protocol::{
-    Activity, Attachment, Channel, ChannelKind, OldId, Message, PlaceActivity, Presence, User, WritingTo, access,
+    Activity, Attachment, Channel, ChannelKind, Id, Kind, Message, OldId, PlaceActivity, Presence, User, WritingTo, access,
 };
 use serde_json::{Value, json};
 
 use super::{Caller, Target, failed, id_in, target, time};
-use crate::{AppState, db::now};
+use crate::{
+    AppState,
+    db::{RowIds, now},
+};
 
 /// How many notices `notices` gives when not told, and at most.
 const NOTICES_DEFAULT: i64 = 20;
@@ -52,7 +55,7 @@ pub(super) async fn place_for(state: &AppState, caller: &Caller, channel: &Chann
 }
 
 /// A message and its conversation, if the agent may look into it.
-pub(super) async fn message_for(state: &AppState, caller: &Caller, id: OldId) -> Result<(Message, Channel, String), String> {
+pub(super) async fn message_for(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, Channel, String), String> {
     let missing = || format!("There is no message {id}.");
     let message = crate::chat::message_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
     let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.map_err(failed)?.ok_or_else(missing)?;
@@ -77,12 +80,12 @@ pub(super) async fn seen(state: &AppState, caller: &Caller, arguments: &Value) -
     for user in users.iter().filter(|u| channel.members.contains(&u.id) && u.id != message.author_id) {
         let mark = marks
             .iter()
-            .filter(|m| m.user_id == user.id && message.shown_in((channel.id, m.thread_root)) && m.message_id >= message.id)
+            .filter(|m| m.user_id == user.id && message.shown_in((channel.id, m.thread_root)) && m.message.at >= message.created_at)
             .min_by_key(|m| m.at);
         match mark {
             Some(mark) => {
                 let mut shown = named(user);
-                shown["up_to"] = json!(mark.message_id);
+                shown["up_to"] = json!(mark.message.id);
                 shown["at"] = json!(time(mark.at, false));
                 read.push(shown);
             }
@@ -103,11 +106,11 @@ pub(super) async fn seen(state: &AppState, caller: &Caller, arguments: &Value) -
 
 /// The files `downloads` is asked about: a file (by its id, or by its name: in the message, if given, else the newest
 /// the agent sent with that name), or the files of a message; each with its message. Only the agent's own.
-async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, OldId, OldId)>, String> {
+async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Vec<(Attachment, OldId, Id)>, String> {
     let message = id_in(arguments, "message")?;
     let agent = caller.agent.id;
     let not_yours = "You did not send that file: you look up only the files you sent.";
-    let by_id = async |id: OldId| -> Result<(Attachment, OldId, OldId), String> {
+    let by_id = async |id: Id| -> Result<(Attachment, OldId, Id), String> {
         let missing = || format!("There is no file {id} in a message.");
         let (file, uploader, sent) =
             crate::files::attachment_by_id(&state.db, id).await.map_err(failed)?.ok_or_else(missing)?;
@@ -119,7 +122,9 @@ async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Re
     };
     match (&arguments["file"], message) {
         (Value::Number(n), message) => {
-            let found = by_id(n.as_i64().ok_or("`file` is a file's id, or its name.")?).await?;
+            // (A file's number, from before identifiers.)
+            let number = n.as_i64().ok_or("`file` is a file's id, or its name.")?;
+            let found = by_id(Id::of_number(Kind::Attachment, number)).await?;
             if message.is_some_and(|m| m != found.2) {
                 return Err("That file was not sent with that message.".into());
             }
@@ -127,18 +132,29 @@ async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Re
         }
         (Value::String(name), message) if !name.trim().is_empty() => {
             let name = name.trim();
-            let found: Option<OldId> = {
+            // (Its id, if it names a file of the agent's by it; else its name.)
+            if let Some(id) = Id::parse(name)
+                && let Ok(Some((_, uploader, Some(_)))) = crate::files::attachment_by_id(&state.db, id).await
+                && uploader == agent
+            {
+                let found = by_id(id).await?;
+                if message.is_some_and(|m| m != found.2) {
+                    return Err("That file was not sent with that message.".into());
+                }
+                return Ok(vec![found]);
+            }
+            let found: Option<Id> = {
                 let conn = state.db.conn().await;
                 let mut rows = conn
                     .query(
                         "SELECT id FROM attachments WHERE uploader_id = ?1 AND name = ?2 AND message_id IS NOT NULL
-                         AND (?3 = 0 OR message_id = ?3) ORDER BY id DESC LIMIT 1",
-                        (agent, name, message.unwrap_or(0)),
+                         AND (?3 = '' OR message_id = ?3) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        (agent, name, crate::db::key_of(message)),
                     )
                     .await
                     .map_err(|e| failed(e.into()))?;
                 match rows.next().await.map_err(|e| failed(e.into()))? {
-                    Some(row) => Some(row.get(0).map_err(|e| failed(e.into()))?),
+                    Some(row) => Some(row.id(0).map_err(|e| failed(e.into()))?),
                     None => None,
                 }
             };
@@ -357,7 +373,7 @@ async fn calls_seen(state: &AppState, caller: &Caller) -> CallsSeen {
 /// Who is writing to the agent now, and where (as the tools name the place, with the thread): a person typing in
 /// their direct conversation with it, or a draft of theirs in a channel that mentions it. What they write stays theirs:
 /// only that they write to it.
-async fn writing_to(state: &AppState, agent: &User) -> Vec<(OldId, String, Option<OldId>)> {
+async fn writing_to(state: &AppState, agent: &User) -> Vec<(OldId, String, Option<Id>)> {
     let typing: Vec<PlaceActivity> = state
         .live
         .track(|tracker| tracker.activities_for(agent.id))
@@ -965,12 +981,14 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
+    use crate::ids::{f, m};
     use crate::agent_tools::{
         Calls, call,
-        tests::{caller, workspace},
+        tests::{at, caller, workspace},
     };
 
-    fn say(body: &str, thread_root: Option<OldId>, attachments: Vec<OldId>) -> NewMessage {
+
+    fn say(body: &str, thread_root: Option<Id>, attachments: Vec<Id>) -> NewMessage {
         NewMessage { body: body.into(), thread_root, attachments, anchor: None }
     }
 
@@ -985,17 +1003,17 @@ mod tests {
         let (ada, bo, cy) = (caller(&users, 0), caller(&users, 1), caller(&users, 2));
         let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
         // Bo's "Lunch?" (1), Cy's answer in its thread (2): Cy has read the thread, so Bo's message too; the agent not.
-        crate::reads::mark(&state, users[2].id, &team, Some(1), 2).await;
+        crate::reads::mark(&state, users[2].id, &team, Some(m(1)), at(2)).await;
         let got = call(&state, &bo, &calls, "seen", &json!({ "message": 1 })).await.unwrap();
         assert_eq!((got["in"].as_str(), got["author"].as_str()), (Some("#team"), Some("Bo")));
         assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec!["cy"], vec!["claude"]));
-        assert_eq!(got["read"][0]["up_to"], 2);
+        assert_eq!(got["read"][0]["up_to"], json!(m(2)));
         // A reply: read by whoever's thread mark is at or past it.
         let got = call(&state, &bo, &calls, "seen", &json!({ "message": 2 })).await.unwrap();
         assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec![] as Vec<&str>, vec!["bo", "claude"]));
         // A mark in the conversation outside threads does not read a reply; at or past a message there, it does.
         let (later, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Noon?", None, vec![]), None).await.unwrap();
-        crate::reads::mark(&state, users[3].id, &team, None, later.id).await;
+        crate::reads::mark(&state, users[3].id, &team, None, later.at()).await;
         let got = call(&state, &cy, &calls, "seen", &json!({ "message": later.id })).await.unwrap();
         assert_eq!((names(&got["read"]), names(&got["not_read"])), (vec!["claude"], vec!["cy"]));
         // Anywhere the agent is, whoever asks (it checks what it may tell them); never into others' conversation.
@@ -1005,7 +1023,7 @@ mod tests {
         let refused = call(&state, &ada, &calls, "seen", &json!({ "message": 3 })).await.unwrap_err();
         assert!(refused.contains("not yours"), "{refused}");
         assert!(call(&state, &bo, &calls, "seen", &json!({})).await.unwrap_err().contains("`message`"));
-        assert!(call(&state, &bo, &calls, "seen", &json!({ "message": 999 })).await.unwrap_err().contains("no message 999"));
+        assert!(call(&state, &bo, &calls, "seen", &json!({ "message": 999 })).await.unwrap_err().contains(&format!("no message {}", m(999))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1021,24 +1039,27 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at)
-                 VALUES (4, 'plot.png', 'image/png', 3, 'image', 0), (2, 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
-            )
+            .execute_batch(&format!(
+                "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES ('{}', 4, 'plot.png', 'image/png', 3, 'image', 0),
+                        ('{}', 2, 'notes.txt', 'application/octet-stream', 3, 'file', 0);",
+                f(1),
+                f(2)
+            ))
             .await
             .unwrap();
-        let (sent, _) = crate::chat::post_anchored(&state, 3, &users[3], say("The plot.", None, vec![1]), None).await.unwrap();
-        let (bos, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Mine.", None, vec![2]), None).await.unwrap();
+        let (sent, _) = crate::chat::post_anchored(&state, 3, &users[3], say("The plot.", None, vec![f(1)]), None).await.unwrap();
+        let (bos, _) = crate::chat::post_anchored(&state, 3, &users[1], say("Mine.", None, vec![f(2)]), None).await.unwrap();
         let now = crate::db::now();
-        record(&state.db, 1, users[1].id, Fetch::View, now).await.unwrap();
-        record(&state.db, 1, users[1].id, Fetch::Download, now + 1_000).await.unwrap();
-        record(&state.db, 1, users[2].id, Fetch::View, now + 2_000).await.unwrap();
-        for asked in [json!({ "message": sent.id }), json!({ "file": 1 }), json!({ "file": "plot.png" })] {
+        record(&state.db, f(1), users[1].id, Fetch::View, now).await.unwrap();
+        record(&state.db, f(1), users[1].id, Fetch::Download, now + 1_000).await.unwrap();
+        record(&state.db, f(1), users[2].id, Fetch::View, now + 2_000).await.unwrap();
+        for asked in [json!({ "message": sent.id }), json!({ "file": 1 }), json!({ "file": f(1) }), json!({ "file": "plot.png" })] {
             let got = call(&state, &bo, &calls, "downloads", &asked).await.unwrap();
             let file = &got["files"][0];
             assert_eq!(
-                (file["name"].as_str(), file["message"].as_i64(), file["in"].as_str()),
-                (Some("plot.png"), Some(sent.id), Some("#team"))
+                (file["name"].as_str(), file["message"].as_str(), file["in"].as_str()),
+                (Some("plot.png"), Some(sent.id.as_str()), Some("#team"))
             );
             assert_eq!(names(&file["viewed"]), ["bo", "cy"]);
             assert_eq!(names(&file["downloaded"]), ["bo"]);
@@ -1058,13 +1079,13 @@ mod tests {
         );
         assert!(call(&state, &bo, &calls, "downloads", &json!({ "file": 1, "message": bos.id })).await.is_err());
         assert!(call(&state, &bo, &calls, "downloads", &json!({})).await.is_err());
-        state.db.conn().await.execute("INSERT INTO attachments (uploader_id, name, mime, size, kind, created_at) VALUES (4, 'b.png', 'image/png', 3, 'image', 0)", ()).await.unwrap();
+        state.db.conn().await.execute("INSERT INTO attachments (id, uploader_id, name, mime, size, kind, created_at) VALUES (?1, 4, 'b.png', 'image/png', 3, 'image', 0)", [f(3)]).await.unwrap();
         let (general, _) =
-            crate::chat::post_anchored(&state, 1, &users[3], say("For Ada.", None, vec![3]), None).await.unwrap();
+            crate::chat::post_anchored(&state, 1, &users[3], say("For Ada.", None, vec![f(3)]), None).await.unwrap();
         assert!(call(&state, &cy, &calls, "downloads", &json!({ "message": general.id })).await.is_ok());
         // A message deleted takes who fetched its files with it.
         crate::files::delete_for(&state.db, &state.layout.files(), &[sent.id]).await.unwrap();
-        assert!(crate::downloads::fetches(&state.db, 1).await.unwrap().is_empty());
+        assert!(crate::downloads::fetches(&state.db, f(1)).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1139,12 +1160,12 @@ mod tests {
         let (direct, _) = crate::chat::direct_between(&state, agent, users[2].id).await.unwrap();
         crate::told::log(&state, agent, users[1].id, (3, None), "message", "Bo wrote to you in #team.").await;
         crate::told::log(&state, agent, users[2].id, (direct.id, None), "told", "Cy came back online.").await;
-        crate::told::log(&state, agent, users[1].id, (3, Some(1)), "note", "Your session reaches its limit.").await;
+        crate::told::log(&state, agent, users[1].id, (3, Some(m(1))), "note", "Your session reaches its limit.").await;
         // Every one, whoever asks, each saying for whom its work was.
         let got = call(&state, &bo, &calls, "notices", &json!({})).await.unwrap();
         let words: Vec<&str> = got["notices"].as_array().unwrap().iter().map(|n| n["words"].as_str().unwrap()).collect();
         assert_eq!(words, ["Bo wrote to you in #team.", "Cy came back online.", "Your session reaches its limit."]);
-        assert_eq!((got["notices"][2]["in"].as_str(), got["notices"][2]["thread"].as_i64()), (Some("#team"), Some(1)));
+        assert_eq!((got["notices"][2]["in"].as_str(), got["notices"][2]["thread"].as_str()), (Some("#team"), Some(m(1).as_str())));
         assert_eq!((got["notices"][0]["for"].as_str(), got["notices"][1]["for"].as_str()), (Some("Bo"), Some("Cy")));
         assert_eq!(got["notices"][1]["in"], "@cy");
         let all = call(&state, &ada, &calls, "notices", &json!({})).await.unwrap();
