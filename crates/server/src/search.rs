@@ -14,6 +14,7 @@ use serde::Deserialize;
 use crate::{
     AppState,
     auth::CurrentUser,
+    db::RowIds,
     error::{ApiError, ApiResult},
 };
 
@@ -259,15 +260,17 @@ mod tests {
         let (ada, bo) = (users[0].clone(), users[1].clone());
         let said = |words: &str| axum::Json(KeepSearch { query: words.to_owned() });
         let kept = |all: &[polybius_protocol::PastSearch]| all.iter().map(|p| p.query.clone()).collect::<Vec<_>>();
-        keep(State(state.clone()), CurrentUser(ada.clone()), said("release  day")).await.unwrap();
-        keep(State(state.clone()), CurrentUser(ada.clone()), said("plans")).await.unwrap();
+        let now = keep(State(state.clone()), CurrentUser(ada.clone()), said("release  day")).await.unwrap().0;
+        assert_eq!(kept(&now), ["release day"]);
+        let now = keep(State(state.clone()), CurrentUser(ada.clone()), said("plans")).await.unwrap().0;
+        assert_eq!(kept(&now), ["plans", "release day"]);
         // Made again, a search comes back first, once (its spaces tidied).
         let now = keep(State(state.clone()), CurrentUser(ada.clone()), said(" release day ")).await.unwrap().0;
         assert_eq!(kept(&now), ["release day", "plans"]);
         assert!(keep(State(state.clone()), CurrentUser(ada.clone()), said("   ")).await.is_err(), "an empty search");
         // Bo's are his alone, and Ada's are no business of his.
         assert!(history(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0.is_empty());
-        forget(State(state.clone()), CurrentUser(bo.clone()), Path(now[0].id)).await.unwrap();
+        assert!(forget(State(state.clone()), CurrentUser(bo.clone()), Path(now[0].id)).await.unwrap().0.is_empty());
         assert_eq!(kept(&history(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0), ["release day", "plans"]);
         // One forgotten, then all.
         let now = forget(State(state.clone()), CurrentUser(ada.clone()), Path(now[1].id)).await.unwrap().0;
@@ -275,7 +278,8 @@ mod tests {
         assert!(clear(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0.is_empty());
         // `KEPT` at most: the oldest go.
         for n in 0..=KEPT {
-            keep(State(state.clone()), CurrentUser(bo.clone()), said(&format!("search {n}"))).await.unwrap();
+            let now = keep(State(state.clone()), CurrentUser(bo.clone()), said(&format!("search {n}"))).await.unwrap().0;
+            assert_eq!(now[0].query, format!("search {n}"));
         }
         let all = history(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
         assert_eq!(all.len(), usize::try_from(KEPT).unwrap());

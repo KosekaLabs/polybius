@@ -3,10 +3,13 @@
 # scrolled, a letter erased; a message, a pill and a button hovered, a toggle pressed, views opened, the controls'
 # reactions) run on this commit's build and on the live version's, in turns, on the same machine at the same time, so
 # a busy machine weighs on both alike. Each step says its medians on a line of its own (`speed: name=ms name=ms…`).
-# Fails when this commit is noticeably slower on any measure the live version takes too: a median more than SLOWER
-# percent (20 if not given) above the live one's, and by more than SLACK ms (5). A measure the live version does not
-# take yet is said, not compared; one this commit no longer takes fails. In the engine POLYBIUS_E2E_ENGINE names
-# (Chromium if not given): tools/ci.sh runs it in all three.
+# The steps run in their comparing mode (POLYBIUS_E2E_COMPARE): each measures once a round on both builds alike,
+# holding no budget, and each build's measure is the median of its rounds' (ROUNDS, 3 if not given). Fails when this
+# commit is noticeably slower on any measure: a median more than SLOWER percent (20 if not given) above the live one's,
+# and by more than SLACK ms (17, a frame: the times move by frames). Every measure must come from every round of both
+# builds (both run this commit's steps): one missing means a run broke, and fails, unless it is new in this commit
+# and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
+# POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three.
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
 # The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
 # the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next
@@ -20,7 +23,7 @@ REPO=$PWD
 # This commit's server, as tools/ci.sh built it (wherever cargo put it).
 THIS_SERVER=${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$REPO/target}/debug/polybius}
 SLOWER=${SLOWER:-20}
-SLACK=${SLACK:-5}
+SLACK=${SLACK:-17}
 ROUNDS=${ROUNDS:-3}
 CI=${CI_LOGS:-$HOME/tmp/ci}
 # (The live commit as given, `POLYBIUS_LIVE_COMMIT`; else as the live program says it.)
@@ -40,7 +43,7 @@ if [ -z "$LIVE" ] || ! git cat-file -e "$LIVE^{commit}" 2>/dev/null; then
 	echo "The live version names no commit of this repository: ${LIVE:-none}."
 	exit 1
 fi
-echo "live: $LIVE; this: $(git rev-parse HEAD)"
+echo "live: $LIVE; this: $(git rev-parse HEAD) (medians of $ROUNDS rounds)"
 
 # The live version's build, once per commit: its server and its web client, as tools/ci.sh builds them.
 TREE="$CI/live/tree"
@@ -63,34 +66,36 @@ fi
 # The steps that measure, and those they build on.
 ONLY='^(the first account|a channel is made|the app stays quick|the app reacts quickly)'
 
-# One round of the speed steps on a build: the best (lowest) median of each measure its attempts said, as words
-# `name=ms` on one line, in the order the steps said them.
+# One round of the speed steps on a build, in their comparing mode: each measure it said, as words `name=ms` on one
+# line, in the order the steps said them. A run that failed says why, in this step's log.
 measure() { # measure SERVER WEB
-	local out
-	out=$(POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$1" POLYBIUS_WEB="$2" node "$REPO/crates/web/tests/e2e/app.test.mjs" 2>&1)
-	# (A run that measured nothing says why, in this step's log, rather than only "none".)
-	if ! grep -qE 'speed: [a-z-]+=' <<<"$out"; then
-		echo "no measure from $1: its run ended so:" >&2
+	local out code
+	out=$(POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$1" POLYBIUS_WEB="$2" node "$REPO/crates/web/tests/e2e/app.test.mjs" 2>&1)
+	code=$?
+	if [ "$code" -ne 0 ]; then
+		echo "the run on $1 failed ($code): it ended so:" >&2
 		grep -vE '^\s*$' <<<"$out" | tail -n 15 | sed 's/^/    /' >&2
 	fi
-	grep -oE 'speed: .*' <<<"$out" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' |
-		awk -F= '{ if (!($1 in best)) { order[++n] = $1; best[$1] = $2 } else if ($2 < best[$1]) best[$1] = $2 }
-			END { for (i = 1; i <= n; i++) printf "%s%s=%s", (i > 1 ? " " : ""), order[i], best[order[i]]; print "" }'
+	grep -oE 'speed: .*' <<<"$out" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//'
+	echo
 }
 
-# Each build's best median of each measure over the rounds (`THIS`, `THEN`), and the order this commit says them in.
+# Each build's measures over the rounds (`THIS`, `THEN`: name → the times, one a round), and the order this commit
+# says them in.
 declare -A THIS THEN
 NAMES=()
 keep() { # keep THIS|THEN "name=ms …"
 	local -n into=$1
-	local word name ms
+	local word name
 	for word in $2; do
 		name=${word%%=*}
-		ms=${word#*=}
 		if [ "$1" = THIS ] && [ -z "${THIS[$name]:-}" ]; then NAMES+=("$name"); fi
-		if [ -z "${into[$name]:-}" ] || [ "$ms" -lt "${into[$name]}" ]; then into[$name]=$ms; fi
+		into[$name]="${into[$name]:-} ${word#*=}"
 	done
 }
+# The median of the times given.
+middle() { tr ' ' '\n' <<<"$1" | grep -E '^[0-9]+$' | sort -n | awk '{ t[NR] = $1 } END { print t[int((NR + 1) / 2)] }'; }
+count() { set -- $1; echo $#; }
 
 for round in $(seq 1 "$ROUNDS"); do
 	live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
@@ -99,32 +104,38 @@ for round in $(seq 1 "$ROUNDS"); do
 	keep THEN "$live"
 	keep THIS "$this"
 done
-if [ ${#THEN[@]} -eq 0 ] || [ ${#THIS[@]} -eq 0 ]; then
-	[ ${#THEN[@]} -eq 0 ] && echo "Not measured: the speed steps did not run on the live version."
-	[ ${#THIS[@]} -eq 0 ] && echo "Not measured: the speed steps did not run on this commit."
-	exit 1
-fi
 
 slow=()
-gone=()
+broke=()
 said=()
-for name in "${NAMES[@]}"; do
-	ms=${THIS[$name]}
-	if [ -z "${THEN[$name]:-}" ]; then
-		said+=("$name $ms ms (the live version does not measure it)")
+for name in "${NAMES[@]}" $(for name in "${!THEN[@]}"; do [ -z "${THIS[$name]:-}" ] && echo "$name"; done); do
+	now=${THIS[$name]:-}
+	then=${THEN[$name]:-}
+	if [ "$(count "$now")" -ne "$ROUNDS" ]; then
+		broke+=("$name on this commit ($(count "$now") of $ROUNDS rounds)")
 		continue
 	fi
-	was=${THEN[$name]}
+	ms=$(middle "$now")
+	if [ -z "$then" ] && [[ " ${SPEED_NEW:-} " == *" $name "* ]]; then
+		said+=("$name $ms ms (new: the live version cannot show it)")
+		continue
+	fi
+	if [ "$(count "$then")" -ne "$ROUNDS" ]; then
+		broke+=("$name on the live version ($(count "$then") of $ROUNDS rounds)")
+		continue
+	fi
+	was=$(middle "$then")
 	said+=("$name $ms ms (live $was)")
 	limit=$((was * (100 + SLOWER) / 100))
 	if [ "$ms" -gt "$limit" ] && [ "$((ms - was))" -gt "$SLACK" ]; then slow+=("$name $ms ms against $was"); fi
 done
-for name in "${!THEN[@]}"; do
-	[ -z "${THIS[$name]:-}" ] && gone+=("$name")
-done
-echo "measured: $(IFS=';'; echo "${said[*]}" | sed 's/;/, /g')"
-if [ ${#gone[@]} -gt 0 ]; then
-	echo "Not measured on this commit, though the live version measures it: ${gone[*]}"
+[ ${#said[@]} -gt 0 ] && echo "measured: $(IFS=';'; echo "${said[*]}" | sed 's/;/, /g')"
+if [ ${#NAMES[@]} -eq 0 ]; then
+	echo "Not measured: the speed steps did not run on this commit."
+	exit 1
+fi
+if [ ${#broke[@]} -gt 0 ]; then
+	echo "Not measured in every round, so a run broke (a measure new in this commit goes in SPEED_NEW): $(IFS=';'; echo "${broke[*]}" | sed 's/;/; /g')"
 	exit 1
 fi
 if [ ${#slow[@]} -gt 0 ]; then
