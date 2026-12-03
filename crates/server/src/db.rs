@@ -1315,6 +1315,37 @@ pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::erro
     Ok(())
 }
 
+/// Every column of the database `db` that may hold a record's number rather than its identifier (see the tests that
+/// guard the schemas): a primary key or a column naming a record (`id`, `…_id`, `…_by`) declared `INTEGER`, as
+/// `table.column`, and each table that still counts its rows (`AUTOINCREMENT`), as `table` alone.
+#[cfg(test)]
+pub(crate) async fn numbered_columns(db: &Db) -> Vec<String> {
+    let conn = db.conn().await;
+    let mut tables = Vec::new();
+    let sql = "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    let mut rows = conn.query(sql, ()).await.unwrap();
+    while let Some(row) = rows.next().await.unwrap() {
+        tables.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
+    }
+    drop(rows);
+    let mut found = Vec::new();
+    for (table, made) in tables {
+        if made.to_uppercase().contains("AUTOINCREMENT") {
+            found.push(table.clone());
+        }
+        let sql = format!("SELECT name, type, pk FROM pragma_table_info('{table}')");
+        let mut rows = conn.query(&sql, ()).await.unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            let (name, kind, pk) = (row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap(), row.get::<i64>(2).unwrap());
+            let names = name == "id" || name.ends_with("_id") || name.ends_with("_by");
+            if kind.eq_ignore_ascii_case("INTEGER") && (names || pk > 0) {
+                found.push(format!("{table}.{name}"));
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,6 +1356,32 @@ mod tests {
         let conn = db.conn().await;
         let mut rows = conn.query(sql, ()).await.unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
+    /// No record of a workspace is named by a number once it is migrated: no key, and no column naming a record, is
+    /// an integer, and no table counts its rows. What is listed holds no record's name: a day or a moment a row is of,
+    /// a version within its record (a memory's revision, a message's edit), someone else's number (GitHub's), or the old
+    /// numbers kept to say which identifier replaced each.
+    #[tokio::test]
+    async fn no_record_of_a_workspace_is_named_by_a_number() {
+        let folder = std::env::temp_dir().join(format!("polybius-numbered-columns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
+        let found = numbered_columns(&db).await;
+        let named_by_no_record = [
+            "agent_usage.day",
+            "connected_time.start",
+            "former_members.archived_at",
+            "legacy_ids.number",
+            "memory_revisions.revision",
+            "message_edits.n",
+            "task_numbers.number",
+            "users.github_id",
+        ];
+        assert_eq!(found, named_by_no_record);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]
