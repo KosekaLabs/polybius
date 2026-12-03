@@ -8,20 +8,22 @@ Every request a person makes, to an agent or in the app, becomes a task, or seve
 
 A task may also be **patched**: a temporary solution landed (a fix for a bug, a partial version of a feature) while its final, clean solution is still to come. It stays in its list, marked patched, with what landed for now and what the final solution is, until that final one is done.
 
-Every change (a task added, moved, edited, under way, waiting, patched, done, dropped) is written in the list's log, the channel's or the workspace's, as the kind `task`: the history of what was asked and done.
+Each task has an **ID**: a short run of letters and digits (`k3j9x0aq2m7b`), given when the task is made and never changed. It is not a number, so it is never mistaken for the task's rank, which changes as the list moves. A task's link, `/?t=<ID>`, opens the workspace's Tasks on that task wherever it is followed (a message, a note, a log): the task comes into view, lit up a moment, and one done or dropped since shows under what was done, unfolded.
+
+Every change (a task added, moved, edited, under way, waiting, patched, done, dropped) is written in the list's log, the channel's or the workspace's, as the kind `task`, each task named by its ID as a link: the history of what was asked and done.
 
 ## Where people see them
 
 - A channel's **Tasks**, in the toggle at the end of its header (beside Chat, Repo and About): its open tasks in order, the box to add one, and, at the bottom, what was done lately.
 - The sidebar's **Tasks**, under the workspace's pill, with how many tasks are open: every list one sees, the workspace's first, then each channel's with open tasks, each with a way to its channel.
 
-A task opens to show what is asked in full, who put it in (an agent, for the person who asked), and what one may do with it: mark it done, move it first, edit it, drop it, or go to the message it was asked in.
+Each task shows its ID, discreetly, at the end of its row: a click copies its link. A task opens to show what is asked in full, who put it in (an agent, for the person who asked), and what one may do with it: mark it done, move it first, edit it, drop it, or go to the message it was asked in.
 
 ## Who may do what
 
 - **See a list:** a channel's, those who may see the channel (its members, and the heads); the workspace's, everyone.
 - **Add a task:** to a channel's list, whoever may have the channel changed (its members, and the heads); to the workspace's, any person. A task added goes last. An agent adds tasks for the person it works for, who is then the one who asked.
-- **Set the order:** only the workspace's heads, and in a channel's list its leads too: by dragging a task by its number (held a moment with a mouse, longer with a finger), or with "Move first". Anyone else's tasks are stacked in the order they are asked. The workspace's list is ordered by the heads alone.
+- **Set the order:** only the workspace's heads, and in a channel's list its leads too: by dragging a task by its rank (held a moment with a mouse, longer with a finger), or with "Move first". Anyone else's tasks are stacked in the order they are asked. The workspace's list is ordered by the heads alone.
 - **Edit or drop a task:** whoever asked for it, and those who may set the order.
 - **Mark a task under way, waiting or done:** whoever may add to its list (an agent does, as it works).
 
@@ -31,4 +33,4 @@ The way the agents work with tasks is part of Polybius's own instructions, the s
 
 An agent always builds the final solution. Only when it cannot come now does it ask whoever asked for the task whether a temporary one will do, saying what each would be; it patches the task only once they agree, and the patch keeps the message in which they did.
 
-The agents use two tools: `task` (add, edit, move, start, wait, open, patch, done, drop) and `tasks` (the lists, or what was done lately).
+The agents use two tools: `task` (add, edit, move, start, wait, open, patch, done, drop) and `tasks` (the lists, or what was done lately). An agent names a task by its ID, and cites it to people as its ID, always with its rank in its list and its title, the ID as a link to the task.

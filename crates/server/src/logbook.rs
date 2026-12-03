@@ -87,7 +87,8 @@ impl Book {
         }
     }
 
-    fn title(&self) -> String {
+    /// The log's title, as its files and the server's own log say it.
+    pub fn title(&self) -> String {
         match self {
             Self::Workspace => "The workspace".to_owned(),
             Self::Channel(channel) => format!("#{}", channel.name),
@@ -173,12 +174,18 @@ impl Entry {
 static WRITING: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
 /// Writes `entry` into `book`, in the file of its day. A log that cannot be written is said in the server's own log,
-/// and nothing else fails for it.
+/// and nothing else fails for it (`try_write` says it to the caller).
 pub async fn write(state: &AppState, book: &Book, entry: Entry) {
-    let Some(folder) = book.folder(state) else { return };
-    if let Err(e) = append(&folder, &book.title(), &[(entry.heading(book), entry.at, entry.text)]).await {
+    if let Err(e) = try_write(state, book, entry).await {
         tracing::warn!("Could not write to {}'s log: {e}", book.title());
     }
+}
+
+/// Writes `entry` into `book`, in the file of its day, and says whether it could: for what is marked written only once
+/// it is. A book with no folder of its own has nothing written.
+pub async fn try_write(state: &AppState, book: &Book, entry: Entry) -> std::io::Result<()> {
+    let Some(folder) = book.folder(state) else { return Ok(()) };
+    append(&folder, &book.title(), &[(entry.heading(book), entry.at, entry.text)]).await
 }
 
 /// Writes in the log of a conversation (its channel's, or the workspace's for a direct conversation).

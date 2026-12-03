@@ -555,7 +555,6 @@ pub async fn seed(db: &Db, layout: &Layout) -> ApiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest as _, Sha256};
 
     #[test]
     fn the_default_is_neutral_and_says_how_agents_speak() {
@@ -597,7 +596,7 @@ mod tests {
         assert!(include_str!("manual/agents.md").contains(MARK));
         // When default.md changes, its version before is kept (`BEFORE`), so a file that began with it is still known:
         // copy it from git into conduct/shipped/ as the next file, add it to BEFORE, and set this to the new fingerprint.
-        let fingerprint: String = Sha256::digest(DEFAULT.trim().as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let fingerprint = crate::ids::sha256_hex(DEFAULT.trim());
         assert_eq!(
             fingerprint, "2c13b0a443804ab85d3f1215387a5c777a8530789015e7a93f3db92e3618faa2",
             "default.md changed: keep its version before in BEFORE"

@@ -318,7 +318,8 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
         })
     };
 
-    // A comment to show, asked for from its thread: this file opens, and the comment scrolls into view.
+    // A comment to show, asked for from its thread: this file opens (and its comments on an earlier version, if it is
+    // one), for the pull request to bring the comment into view, lit up a moment (`pulls::pull`).
     create_effect(move || {
         let Some(target) = store.code_focus.get() else { return };
         let Some(row) = placed.with(|p| p.iter().find(|(id, _, _)| *id == target).map(|(_, row, _)| *row)) else {
@@ -332,25 +333,7 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
             if row.is_none() && !earlier_open.get_untracked() {
                 earlier_open.set(true);
             }
-            store.code_focus.set(None);
         });
-        gloo_timers::callback::Timeout::new(80, move || {
-            let element =
-                web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(&format!("lc-{target}")));
-            if let Some(element) = element {
-                let options = web_sys::ScrollIntoViewOptions::new();
-                options.set_block(web_sys::ScrollLogicalPosition::Center);
-                options.set_behavior(web_sys::ScrollBehavior::Smooth);
-                element.scroll_into_view_with_scroll_into_view_options(&options);
-                // Played again if it played before: taken off, laid out, put back.
-                element.class_list().remove_1("flash").ok();
-                if let Some(element) = element.dyn_ref::<web_sys::HtmlElement>() {
-                    let _ = element.offset_width();
-                }
-                element.class_list().add_1("flash").ok();
-            }
-        })
-        .forget();
     });
 
     let count = create_selector(move || placed.with(Vec::len));
@@ -539,7 +522,7 @@ fn comment_view(review: Review, id: Id, quoted: bool) -> View {
         let picture = avatar(store, message.author_id, "h-7 w-7");
         let tag = crate::parties::role_tag_in(store, message.author_id, Some(message.channel_id));
         view! {
-            div(class="line-comment", id=format!("lc-{id}")) {
+            div(class="line-comment", data-comment=id.to_string()) {
                 div(class="flex-none") { (picture) }
                 div(class="min-w-0 flex-1") {
                     p(class="flex flex-wrap items-baseline gap-x-1") {

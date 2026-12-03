@@ -1,9 +1,10 @@
 //! What the server keeps of each agent's session while a keeper holds it (see `crate::keeper`), so that the server back
 //! from a restart (an update's, or a crash's) takes it again where it was (see `super::adopt`): the keeper's socket,
 //! whose requests were open since its copies last came in and the request it works on now (whose, where), the messages
-//! it was given and not answered yet (each with its place), its state as its events said, how long it has lived, its copies and where each started, what its
-//! tools and approvals were made with, where its work is under way, and the subagents it runs. Written as it changes
-//! (so a crash finds it nearly as it was) and as the server lets it go for a restart; gone when the session closes.
+//! it was given and not answered yet (each with its place), its state as its events said, how long it has lived, its
+//! copies and where each started, what its tools and approvals were made with (and the fingerprint of the tools it was
+//! started with), where its work is under way, and the subagents it runs. Written as it changes (so a crash finds it
+//! nearly as it was) and as the server lets it go for a restart; gone when the session closes.
 //!
 //! Kept in the workspace's database, one record for each agent (`agent_kept_session`).
 
@@ -107,6 +108,19 @@ pub(in crate::work) struct KeptTools {
     pub memory: bool,
     /// What runs its jobs (see `agent_jobs`), if anything does.
     pub jail: Option<crate::agent_jobs::Jail>,
+    /// The fingerprint of the tools it was started with (see `agent_tools::fingerprint`): none in a record from a
+    /// version before it was kept.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+impl KeptTools {
+    /// Whether this version lists the session the tools it was started with (see `agent_tools::fingerprint`): one kept
+    /// by a version that did not say, or whose tools differ, is not taken back (see `super::adopt`).
+    pub fn current(&self) -> bool {
+        let offered = crate::agent_tools::Offered::from_memory(self.memory);
+        self.fingerprint.as_deref() == Some(crate::agent_tools::fingerprint(self.reads_server, offered).as_str())
+    }
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session.
@@ -254,6 +268,33 @@ pub(in crate::work) mod tests {
         assert_eq!(old, KeptAsk::Note { place: (7, None), head: None, follows: None });
         let unknown: KeptAsk = serde_json::from_value(serde_json::json!({ "Note": { "place": [7, 8], "follows": { "asker": 2 } } })).unwrap();
         assert_eq!(unknown, KeptAsk::Note { place: (7, Some(8)), head: None, follows: Some(KeptFollowUp { asker: 2, request: None }) });
+    }
+
+    /// A session's tools are its version's when it was started with the very tools this version lists it, by the same
+    /// flags; not when they differ (an update changed one), nor when the version that kept it did not say.
+    #[test]
+    fn a_session_s_tools_are_current_only_with_the_fingerprint_of_those_this_version_lists() {
+        use crate::agent_tools::{Offered, fingerprint};
+        let tools = |reads_server: bool, memory: bool, fingerprint: Option<String>| KeptTools {
+            folders: crate::agent_tools::Folders::default(),
+            reads_server,
+            memory,
+            jail: None,
+            fingerprint,
+        };
+        let (plain, with_memory) = (fingerprint(false, Offered::Workspace), fingerprint(false, Offered::WithMemory));
+        assert_ne!(plain, with_memory, "the flags list other tools");
+        assert_ne!(plain, fingerprint(true, Offered::Workspace));
+        assert_eq!(plain, fingerprint(false, Offered::Workspace), "the same tools, the same fingerprint");
+        assert!(tools(false, false, Some(plain.clone())).current());
+        assert!(tools(false, true, Some(with_memory)).current());
+        assert!(!tools(false, true, Some(plain.clone())).current(), "started with other tools");
+        assert!(!tools(false, false, Some("a1b2".repeat(16))).current(), "an update changed them");
+        assert!(!tools(false, false, None).current(), "kept by a version that did not say");
+        // (A record from before it was kept reads, with none.)
+        let mut written = serde_json::to_value(tools(true, false, Some(plain))).unwrap();
+        written.as_object_mut().unwrap().remove("fingerprint");
+        assert_eq!(serde_json::from_value::<KeptTools>(written).unwrap().fingerprint, None);
     }
 
     /// A record written by another version, with fields this one does not know (the version before wrote `desk`), is

@@ -182,6 +182,13 @@ pub enum Offered {
     MemoryOnly,
 }
 
+impl Offered {
+    /// The tools of a piece of work, with the memory tools if its agent's memory is Polybius's (`memory`).
+    pub fn from_memory(memory: bool) -> Self {
+        if memory { Offered::WithMemory } else { Offered::Workspace }
+    }
+}
+
 /// What the calls of a piece of work share: when its latest messages were posted or sent, for the limit; where it
 /// wrote them, for its turn's answer; and where it is typing.
 #[derive(Default)]
@@ -387,7 +394,7 @@ impl Tools {
 
     /// The same tools, with the memory tools offered or not (the agent's memory is Polybius's).
     pub fn remembering(mut self, on: bool) -> Self {
-        self.offered = if on { Offered::WithMemory } else { Offered::Workspace };
+        self.offered = Offered::from_memory(on);
         self
     }
 
@@ -412,6 +419,11 @@ impl Tools {
     /// The tools as the tool server lists them to this agent.
     pub fn listed(&self) -> Value {
         listing(self.reads_server, self.offered)
+    }
+
+    /// A fingerprint of the tools as listed to this agent (see `fingerprint`).
+    pub fn fingerprint(&self) -> String {
+        fingerprint(self.reads_server, self.offered)
     }
 
     /// Whether the tools that read the server are offered.
@@ -1885,6 +1897,20 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     listed
 }
 
+/// A fingerprint of the tools as the MCP server lists them (`reads_server`, `offered`: see `listing`), their names,
+/// descriptions and schemas, with the reviewer Polybius's harness adds to them (`harness::native::tools::REVIEW`): the
+/// SHA-256 of their listing, in hexadecimal. A session lists its tools once, as it starts, from the program it started
+/// (the relay for Claude Code, Polybius's harness itself), and a session its keeper holds through an update goes on
+/// with that older program, whose own tools (files, commands) run its older code too: no `tools/list_changed` can come
+/// from it, as it knows nothing of the new tools. So its record keeps the fingerprint of the tools it was started with,
+/// and a version whose tools differ does not take it back, but ends it (see `work::session::adopt`): its conversation
+/// goes on in a new session, with the new tools.
+pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
+    let review = crate::harness::native::tools::review_spec();
+    let listed = json!([listing(reads_server, offered), [review.name, review.description, review.schema]]);
+    crate::ids::sha256_hex(listed.to_string())
+}
+
 /// What a workspace tool's `for` is.
 const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
     place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
@@ -2436,14 +2462,16 @@ fn workspace_listing() -> Value {
                 task staying in its list; `done` closes it once its work landed (`note`: what landed; `review`: what your subagent's \
                 review found and ran; refused until a subagent of yours ran to its end since the task began), `drop` \
                 takes it out unfinished (`note`: why, and who decided). Every change is told to the list's people and \
-                written in its log. Answers the task, with how many stay open and the first.",
+                written in its log. Answers the task (its ID, rank and title, and `cite`: how to cite it to people, the \
+                ID as a link), with how many stay open and the first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "patch", "done", "drop"],
                         "description": "What to do." },
                     "list": { "type": "string", "description": "For `add`: the list, `#channel` or `workspace`." },
-                    "task": { "type": "integer", "description": "The task's number (all but `add`), as `tasks` shows it." },
+                    "task": { "type": "string", "description": "The task's ID (all but `add`), as `tasks` shows it: \
+                        letters and digits, never its rank." },
                     "title": { "type": "string", "description": "What it is, in a few words (one line, 200 characters at \
                         most)." },
                     "text": { "type": "string", "description": "What is asked, in full, in Markdown (16,000 characters at \
@@ -2468,16 +2496,17 @@ fn workspace_listing() -> Value {
         {
             "name": "tasks",
             "description": "The tasks, in their order (1 first): a list's (`#channel`, or `workspace`), or every list the \
-                person you work for sees (the workspace's, then each channel's with tasks). Each with its number, rank, \
-                title, text (cut short past 600 characters: `task` for one whole), who asked and when, the message it \
-                came from, its state (open, under way, waiting and on what) and the agent on it; with `closed`, the \
-                latest done or dropped instead, with how each ended. Each list says whether that person may set its \
+                person you work for sees (the workspace's, then each channel's with tasks). Each with its ID, rank, \
+                title, how to cite it to people (`cite`: the ID as a link, the rank and the title), text (cut short \
+                past 600 characters: `task` for one whole), who asked and when, the message it came from, its state \
+                (open, under way, waiting and on what) and the agent on it; with `closed`, the latest done or dropped \
+                instead, with how each ended. Each list says whether that person may set its \
                 order (`may_rank`). Look at it before you start work, and after a compaction: the first open task is next.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "list": { "type": "string", "description": "`#channel`, or `workspace`; not given: every list." },
-                    "task": { "type": "integer", "description": "One task, whole, by its number." },
+                    "task": { "type": "string", "description": "One task, whole, by its ID." },
                     "closed": { "type": "boolean", "description": "true: the latest closed tasks (done or dropped)." },
                     "limit": { "type": "integer", "description": "With `closed`: how many per list (50 if not given, at \
                         most 200)." },

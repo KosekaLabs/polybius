@@ -19,7 +19,7 @@
 use polybius_protocol::{Id, Role, User};
 
 use crate::{
-    db::{Db, now},
+    db::{Db, Step, now},
     error::{ApiError, ApiResult},
     layout::Layout,
 };
@@ -65,12 +65,12 @@ macro_rules! phone_twins_made_one {
 }
 
 /// The installation's schema, one step per entry, applied in order (never edited once released: a change is a new step).
-pub const ACCOUNT_MIGRATIONS: &[&str] = &[
+pub const ACCOUNT_MIGRATIONS: &[Step] = &[
     // 1: the workspaces (their slug, their name, their folder in `workspaces/`, the first of their ids), the people and
     // agents (an agent's workspace; a person's username unique on the server, an agent's handle in its workspace), who
     // is in which workspace with what role, the powers over the server, the invites (each to a workspace), the sessions,
     // the devices, the notification subscriptions, and the settings (the installation's, and each person's own).
-    "
+    Step::Sql("
     CREATE TABLE workspaces (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         slug TEXT NOT NULL UNIQUE,
@@ -151,12 +151,12 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
-    ",
+    "),
     // 2: the model providers the agents working through an API reach through the gateway (see `providers`): a
     // workspace's own, or shared by every workspace (no workspace), with its kind, name and address, its API key sealed
     // (`secrets`) and its last four characters; and what each agent asked of each provider, by day (requests, tokens in
     // and out).
-    "
+    Step::Sql("
     CREATE TABLE providers (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         workspace_id INTEGER,
@@ -179,11 +179,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         output_tokens INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (agent_id, provider_id, day)
     );
-    ",
+    "),
     // 3: one device for each a person uses, whatever the browser: each browser's id (several can be one device), with
     // which browser it is, the signature it last gave its device (see `devices::signature`), and when it was first seen
     // and last connected; and the phones kept twice before (Safari and the home-screen app on one iPhone) made one.
-    concat!(
+    Step::Sql(concat!(
         "
     CREATE TABLE device_keys (
         user_id INTEGER NOT NULL,
@@ -198,12 +198,12 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     CREATE INDEX device_keys_by_device ON device_keys(device_id);
     ",
         phone_twins_made_one!()
-    ),
+    )),
     // 4: the passkeys people sign in with (`passkeys`): each one's id (base64url), whose it is, the handle its device
     // knows the account by, its public key (its COSE key, base64url) and algorithm, its counter, the name it is shown
     // by, when it was made and last used; and the recovery links heads make for someone who lost theirs (a token's hash,
     // for whom, by whom, when made, until when, when used).
-    "
+    Step::Sql("
     CREATE TABLE passkeys (
         id TEXT PRIMARY KEY,
         user_id INTEGER NOT NULL,
@@ -224,14 +224,14 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         expires_at INTEGER NOT NULL,
         used_at INTEGER
     );
-    ",
+    "),
     // 5: nobody signs in with a password (each account has its passkeys: migration 4), so the hash kept of one goes.
-    "
+    Step::Sql("
     ALTER TABLE users DROP COLUMN password_hash;
-    ",
+    "),
     // 6: what the suggestions in the message box (see `suggest`) asked of each provider for each person, in each
     // workspace, by day (requests, tokens in and out).
-    "
+    Step::Sql("
     CREATE TABLE suggestion_usage (
         workspace_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
@@ -242,10 +242,10 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         output_tokens INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (workspace_id, user_id, provider_id, day)
     );
-    ",
+    "),
     // 7: the handles renamed a while ago, still their party's until a time (see `mentions`): a person's (no
     // workspace), or an agent's in its workspace.
-    "
+    Step::Sql("
     CREATE TABLE retired_handles (
         handle TEXT NOT NULL,
         user_id INTEGER NOT NULL,
@@ -253,27 +253,27 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         until INTEGER NOT NULL
     );
     CREATE INDEX retired_handles_by_handle ON retired_handles(handle);
-    ",
+    "),
     // 8: the suggestions in the message box are no model's any more (see `suggest`): what they asked of the providers
     // (migration 6) goes.
-    "
+    Step::Sql("
     DROP TABLE suggestion_usage;
-    ",
+    "),
     // 9: each model provider is one agent's own (see `providers::own`): the agent it is for. Those of before, which the
     // agents' settings named (several agents sometimes one), are given to them as the server starts (`providers::settle`).
-    "
+    Step::Sql("
     ALTER TABLE providers ADD COLUMN agent_id INTEGER;
     CREATE INDEX providers_by_agent ON providers(agent_id);
-    ",
+    "),
     // 10: at most one provider for each agent, whoever sets it up at once: the one it used (its first) stays, any other
     // goes, and a unique index (only over the agents' rows: those of before have none until settled) replaces the
     // plain one.
-    "
+    Step::Sql("
     DELETE FROM providers WHERE agent_id IS NOT NULL AND id > (SELECT MIN(p.id) FROM providers p
         WHERE p.workspace_id = providers.workspace_id AND p.agent_id = providers.agent_id);
     DROP INDEX providers_by_agent;
     CREATE UNIQUE INDEX providers_one_per_agent ON providers(workspace_id, agent_id) WHERE agent_id IS NOT NULL;
-    ",
+    "),
     // 11: a handle given up is free for anyone at once (see `mentions`): the handles renamed a while ago (migration 7)
     // hold nothing for their party any more (only when each was given up is read, by `handle_history::settle`). Their
     // table stays, rows and all, for the version before brought back onto this data: an update run by the deploy code
@@ -281,7 +281,7 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // version opens newer data without a word (`Db::open` runs what it lacks and refuses nothing; only an update's
     // rehearsal refuses data newer than its version), then reads this table. A later migration drops it, once every
     // rollback restores the update's backup.
-    "",
+    Step::Sql(""),
     // 12: which party held which handle, from when until when (see `handle_history`): a handle given up is free for
     // anyone at once, and what was made under it stays its holder's then. Its rows of what came before are brought in
     // at every start (`handle_history::settle`), as is whatever a version before did on this data: `guessed`, a row
@@ -291,7 +291,7 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     // may hold one at once, and `seen`, the last start that saw a row held still (they held it at least until then,
     // should a version before change it with nothing recorded). The renames recorded before (migration 7) stay as they
     // are: what each start reads to bring in when a handle was given up.
-    "
+    Step::Sql("
     CREATE TABLE handle_history (
         user_id INTEGER NOT NULL,
         handle TEXT NOT NULL,
@@ -304,11 +304,11 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX handle_history_by_handle ON handle_history(handle);
     CREATE INDEX handle_history_by_user ON handle_history(user_id);
-    ",
+    "),
     // 13: the workspaces' slugs under way to their new ones (see `workspace_moves`): each workspace renamed, its slug
     // before and after, and when, written in the same transaction as its new slug and removed once its addresses
     // followed in every workspace, so that a move a stop or a failure cut short is finished later.
-    "
+    Step::Sql("
     CREATE TABLE workspace_moves (
         id INTEGER PRIMARY KEY,
         workspace_id INTEGER NOT NULL,
@@ -316,7 +316,7 @@ pub const ACCOUNT_MIGRATIONS: &[&str] = &[
         to_slug TEXT NOT NULL,
         created_at INTEGER NOT NULL
     );
-    ",
+    "),
 ];
 
 /// The powers over the server, kept here.

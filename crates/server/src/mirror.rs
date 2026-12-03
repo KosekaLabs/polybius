@@ -531,14 +531,12 @@ async fn git(state: &AppState, repo: &FsPath, args: &[&str], input: Option<Vec<u
 
 /// A text, in short (what the branches' `.internal` said when the twins were made).
 fn short_print(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::ids::sha256_hex(text)
 }
 
 /// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
 /// each address is and which key signs for it.
 fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<Id, PathBuf>) -> String {
-    use sha2::{Digest, Sha256};
     let owned = owners.print();
     let mut keys: Vec<String> = signers
         .iter()
@@ -550,7 +548,7 @@ fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<Id,
     if !settings.replacements.is_empty() {
         given.as_array_mut().into_iter().for_each(|a| a.push(serde_json::json!(settings.replacements)));
     }
-    Sha256::digest(given.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::ids::sha256_hex(given.to_string())
 }
 
 /// The copy made, ready to push: its repository, each branch published with its tip there, and with its tip in the
@@ -677,8 +675,7 @@ async fn exempt_rules(state: &AppState, made: &Made) -> Vec<String> {
 
 /// The rules let through, in short (what an admin publishing by hand stands for).
 fn exempt_print(rules: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(rules.join("\n").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::ids::sha256_hex(rules.join("\n"))
 }
 
 /// What publishing now would do, and the copy made for it.

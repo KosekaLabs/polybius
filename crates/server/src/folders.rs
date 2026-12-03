@@ -32,7 +32,6 @@ use axum::{
 };
 use polybius_protocol::{Channel, Entry, EntryKind, Event, Id, MoveEntry, NewFolder, NoteContent, SaveNote, SetIcon, User};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::{
@@ -306,21 +305,17 @@ struct Draft {
     address: String,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn drafts_folder(repo: &FsPath) -> PathBuf {
     repo.join("polybius").join("drafts")
 }
 
 fn draft_file(repo: &FsPath, path: &str) -> PathBuf {
-    drafts_folder(repo).join(format!("{}.json", hex(&Sha256::digest(path.as_bytes()))))
+    drafts_folder(repo).join(format!("{}.json", crate::ids::sha256_hex(path)))
 }
 
 /// A draft's version: its text's own (never one of git's ids, which are a committed file's versions).
 fn draft_version(content: &str) -> String {
-    format!("draft-{}", hex(&Sha256::digest(content.as_bytes())))
+    format!("draft-{}", crate::ids::sha256_hex(content))
 }
 
 async fn read_draft(repo: &FsPath, path: &str) -> Option<Draft> {

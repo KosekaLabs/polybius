@@ -30,19 +30,23 @@ pub struct Choice {
     pub provider_before: Option<String>,
 }
 
-/// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`; none: its
-/// provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its window and the most it
-/// writes at once (in tokens), whether it reads pictures, the efforts it offers, how it thinks (an Anthropic model:
-/// `adaptive`, `budget`), the field its thoughts are given back in (an OpenAI-compatible model's, `reasoning_content`),
-/// and which reading of the catalogs this is (`read`: facts kept by an older one are read again, see `FACTS`).
+/// What is known of a model of an API, as its provider lists it: the API it speaks (`openai`, `anthropic`, `responses`,
+/// `gemini`; none: its provider's), where (a provider whose models are at several addresses, OpenCode Zen's), its
+/// window, the most it reads when its provider says it apart (`input`, OpenAI's models') and the most it writes at
+/// once (in tokens), whether it reads pictures, the efforts it offers, how it thinks (an Anthropic model: `adaptive`,
+/// `budget`; one of OpenAI's Responses: `summarized`; a Gemini model: `level`, `budget`), the field its thoughts are
+/// given back in (an OpenAI-compatible model's, `reasoning_content`), and which reading of the catalogs this is (`read`:
+/// facts kept by an older one are read again, see `FACTS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<String>,
+    pub api: Option<crate::providers::Api>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -59,7 +63,7 @@ pub struct ModelFacts {
 
 /// Which reading of the providers' catalogs the facts kept now come from: raised when Polybius reads more of them, so
 /// the facts of a model chosen before are read again before its agent's next request (see `harness::native::target`).
-pub const FACTS: u32 = 1;
+pub const FACTS: u32 = 2;
 
 impl Choice {
     /// The harness it names: Claude Code unless it names another Polybius knows.
@@ -176,6 +180,7 @@ pub async fn change(db: &crate::db::Db, username: &str, change: impl FnOnce(&mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::Api;
 
     #[tokio::test]
     async fn an_agent_has_the_defaults_until_it_has_its_own() {
@@ -234,12 +239,20 @@ mod tests {
         let api = Choice {
             harness: Some("polybius".into()),
             model: Some("kimi-k3.1-pro".into()),
-            facts: Some(ModelFacts { api: Some("openai".into()), window: Some(1_048_576), ..ModelFacts::default() }),
+            facts: Some(ModelFacts { api: Some(Api::OpenAi), window: Some(1_048_576), ..ModelFacts::default() }),
             ..Choice::default()
         };
         keep(db, claude.id, api.clone()).await.unwrap();
         assert_eq!(of(db, Some(claude.id)).await, api);
         assert_eq!(api.kind(), Kind::Polybius);
+        // Facts keep each API by the name they always kept it by.
+        let names = [(Api::OpenAi, "openai"), (Api::Anthropic, "anthropic"), (Api::Responses, "responses"), (Api::Gemini, "gemini")];
+        for (api, name) in names {
+            let kept = format!(r#"{{"api":"{name}","read":2}}"#);
+            let facts = serde_json::from_str::<ModelFacts>(&kept).unwrap();
+            assert_eq!(facts.api, Some(api));
+            assert_eq!(serde_json::to_string(&facts).unwrap(), kept);
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

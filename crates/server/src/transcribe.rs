@@ -153,17 +153,12 @@ fn intact_file(path: &Path, size: u64, sha256: &str) -> bool {
             Err(_) => return false,
         }
     }
-    let found = hex(&sha2::Digest::finalize(hasher));
+    let found = crate::ids::hex(&sha2::Digest::finalize(hasher));
     let right = found == sha256;
     if right {
         INTACT.lock().unwrap_or_else(PoisonError::into_inner).push(known);
     }
     right
-}
-
-/// Bytes in lowercase hexadecimal.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Whether every file of the model is intact (see `intact_file`), as it is loaded: one that is not is removed, to be
@@ -223,7 +218,7 @@ async fn ensure(models: &Path) -> Result<PathBuf, String> {
             }
             tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| e.to_string())?;
             drop(file);
-            let found = hex(&sha2::Digest::finalize(hasher));
+            let found = crate::ids::hex(&sha2::Digest::finalize(hasher));
             if got != size || found != sha256 {
                 let _ = tokio::fs::remove_file(&part).await;
                 return Err(format!(

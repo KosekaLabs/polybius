@@ -108,10 +108,12 @@ pub fn listen_for_reorder(store: Store) {
         else {
             return;
         };
-        let ids: Vec<Id> = ids.iter().filter_map(|id| id.as_f64()).map(|id| id as Id).collect();
+        let ids: Vec<String> = ids.iter().filter_map(|id| id.as_string()).collect();
         scope.run_in(|| {
             match list.as_deref() {
-                Some("channels") if store.may_untracked(Act::OrderChannels) => store.reorder_channels(ids),
+                Some("channels") if store.may_untracked(Act::OrderChannels) => {
+                    store.reorder_channels(ids.iter().filter_map(|id| id.parse::<Id>().ok()).collect())
+                }
                 Some(list) if list.starts_with("tasks:") => crate::tasks::reordered(store, list, ids),
                 _ => {}
             }
@@ -554,32 +556,15 @@ fn message_view(
             });
         }
     };
+    // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
+    // Copied, it says so as its text does (below), as a task's link does (`code::copy_shown`).
+    let copy_link = move |_| {
+        let link = crate::doc_links::absolute(&crate::doc_links::message_address(id));
+        // (Held open, the actions close once the check has been seen.)
+        crate::code::copy_shown(store, link, linked, release);
+    };
     // Copies the message's text in one click (each file placed in it by its name), and says so by a check in place of
     // its icon for a moment.
-    // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
-    let copy_link = move |_| {
-        let link = match web_sys::window().and_then(|w| w.location().origin().ok()) {
-            Some(origin) => format!("{origin}{}", crate::doc_links::message_address(id)),
-            None => crate::doc_links::message_address(id),
-        };
-        crate::code::copy_then(link, move |done| {
-            if !done {
-                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
-                return;
-            }
-            if !linked.is_alive() {
-                return;
-            }
-            linked.set(true);
-            spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if linked.is_alive() {
-                    linked.set(false);
-                }
-                release();
-            });
-        });
-    };
     let copy = move |_| {
         let body = current.with_untracked(|m| {
             m.as_ref().map_or_else(String::new, |m| {
@@ -588,24 +573,8 @@ fn message_view(
                 })
             })
         });
-        crate::code::copy_then(body, move |done| {
-            if !done {
-                store.notice.set(Some(tr("This browser would not copy it: select it and copy it instead.").into()));
-                return;
-            }
-            if !copied.is_alive() {
-                return;
-            }
-            copied.set(true);
-            spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if copied.is_alive() {
-                    copied.set(false);
-                }
-                // Held open, the actions close once the check has been seen.
-                release();
-            });
-        });
+        // (Held open, the actions close once the check has been seen.)
+        crate::code::copy_shown(store, body, copied, release);
     };
     // A finger resting on the message: where it went down, and the wait before the actions show. Moving it (a scroll,
     // which also cancels the pointer) or lifting it early drops the press.
@@ -1105,9 +1074,7 @@ fn glide_to_end(node: NodeRef) {
     let Some(element) = node.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) else {
         return;
     };
-    let reduce = web_sys::window()
-        .and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten())
-        .is_some_and(|m| m.matches());
+    let reduce = crate::ui::reduced_motion();
     let glide = GLIDES.with(|g| {
         g.set(g.get().wrapping_add(1));
         g.get().to_string()
@@ -1242,7 +1209,7 @@ fn glide(list: &web_sys::HtmlElement, moved: f64) {
     if moved.abs() < 1.0 || !root.class_list().contains("own-keyboard-moving") {
         return;
     }
-    if window.match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|m| m.matches()) {
+    if crate::ui::reduced_motion() {
         return;
     }
     let style = window.get_computed_style(&root).ok().flatten();
@@ -1781,7 +1748,9 @@ fn conversation_body(
     hold_bottom(list);
     let older_ahead = load_older_ahead(store, list);
     let newer_ahead = load_newer_ahead(store, list);
-    light_up(store.conversation.target, list);
+    // (At once: a conversation loads more as it moves, which a glide through it would set off.)
+    let scroll = web_sys::ScrollBehavior::Auto;
+    crate::ui::light_up(store.conversation.target, list, "data-message", Id::to_string, |_| true, None, scroll);
     let away = create_signal(false);
     // (Set only when it changes: a scroll otherwise changes nothing of the page.)
     let note_away = move || {
@@ -1905,55 +1874,13 @@ fn load_newer_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
     }
 }
 
-/// Brings the message a link led to into view in a list, and lights it up a moment, once it shows there (looked for
-/// every 50 ms, for 3 s at most, as its page loads).
-fn light_up(target: Signal<Option<Id>>, list: NodeRef) {
-    create_effect(move || {
-        let Some(id) = target.get() else { return };
-        look_for_target(target, list, id, 0);
-    });
-}
-
-fn look_for_target(target: Signal<Option<Id>>, list: NodeRef, id: Id, tries: u32) {
-    Timeout::new(if tries == 0 { 0 } else { 50 }, move || {
-        if !target.is_alive() || target.get_untracked() != Some(id) {
-            return;
-        }
-        let found = list
-            .try_get()
-            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
-            .and_then(|l| l.query_selector(&format!("[data-message=\"{id}\"]")).ok().flatten());
-        let Some(row) = found else {
-            if tries < 60 {
-                look_for_target(target, list, id, tries + 1);
-            } else {
-                target.set(None);
-            }
-            return;
-        };
-        let options = web_sys::ScrollIntoViewOptions::new();
-        options.set_block(web_sys::ScrollLogicalPosition::Center);
-        row.scroll_into_view_with_scroll_into_view_options(&options);
-        let classes = row.class_list();
-        let _ = classes.remove_1("msg-lit");
-        // (Read again, so the light starts over for a link followed twice.)
-        let _ = row.client_width();
-        let _ = classes.add_1("msg-lit");
-        Timeout::new(2_400, move || {
-            let _ = row.class_list().remove_1("msg-lit");
-        })
-        .forget();
-        target.set(None);
-    })
-    .forget();
-}
-
 #[component]
 pub fn ThreadPanel() -> View {
     let store = use_context::<Store>();
     let editing = Editing(create_signal(None::<Id>), create_signal(String::new()));
     let list = create_node_ref();
-    light_up(store.thread.target, list);
+    let scroll = web_sys::ScrollBehavior::Smooth;
+    crate::ui::light_up(store.thread.target, list, "data-message", Id::to_string, |_| true, None, scroll);
     // The replies, and who has read one's messages in the thread (its first message and its replies), by the thread's
     // marks. Kept as they were once the thread closes, while its pane goes.
     let replies = create_signal(Vec::<Row>::new());

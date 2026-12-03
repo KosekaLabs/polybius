@@ -75,7 +75,7 @@ pub const REVIEW: &str = "Agent";
 pub const REVIEWING: [&str; 4] = ["file_read", "file_glob", "file_grep", "shell"];
 
 /// The reviewer's tool, as the model is offered it.
-fn review_spec() -> ToolSpec {
+pub(crate) fn review_spec() -> ToolSpec {
     ToolSpec {
         name: REVIEW.into(),
         description: "Starts a reviewer: the same model, with a fresh context (it knows only what you write in \
