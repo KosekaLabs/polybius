@@ -2343,6 +2343,53 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
 
+	await test(page, "an agent's browser opens from its conversation's header as a window in the stage, and closes from it", async () => {
+		const made = await api(page, "POST", "/api/agents", {name: "Scout", username: "scout"})
+		assert.equal(made.status, 200, `the agent not made: ${JSON.stringify(made.said)}`)
+		const agent = made.said.id
+		// (Its tabs as the server would give them: one open, which this page may watch. Its live view is not reached here.)
+		await page.eval(`(() => {
+			window.e2eTabsOpen = window.fetch
+			window.fetch = function (input, init) {
+				const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+				if (/\/api\/(w\/[^/]+\/)?browser\/tabs$/.test(path.pathname) && path.searchParams.get("agent") === ${JSON.stringify(agent)}) {
+					const tab = {id: 7, agent: ${JSON.stringify(agent)}, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []}
+					return Promise.resolve(new Response(JSON.stringify([tab]), {status: 200, headers: {"content-type": "application/json"}}))
+				}
+				return window.e2eTabsOpen.call(window, input, init)
+			}
+			return true
+		})()`)
+		try {
+			await partyRow(page, "Scout", "scout")
+			await page.click('[data-e2e="scout"]')
+			const button = `[...document.querySelectorAll(".main-head button")].find((b) => b.getAttribute("aria-label") === "Show the browser" || b.getAttribute("aria-label") === "Hide the browser")`
+			await page.until(`!!(${button})`, "the browser's button in the header")
+			await page.eval(`(${button}).setAttribute("data-e2e", "browser-button")`)
+			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
+			// Below the header, whole, over the conversation, which stays (never replaced).
+			const placed = await page.eval(`(() => {
+				const head = document.querySelector(".main-head").getBoundingClientRect()
+				const win = document.querySelector(".browser-window").getBoundingClientRect()
+				return {below: win.top >= head.bottom - 1, tall: win.height > 100, chat: !!document.querySelector(".pbx-editor")}
+			})()`)
+			assert.deepEqual(placed, {below: true, tall: true, chat: true}, "the window's place")
+			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "true", "the button says the browser shows")
+			// The same button hides it; no cross.
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone")
+		} finally {
+			await page.eval(`window.e2eTabsOpen && (window.fetch = window.e2eTabsOpen, delete window.e2eTabsOpen)`)
+			await api(page, "POST", `/api/agents/${agent}/remove`, {erase_memory: true})
+		}
+		// Back to the channel.
+		await mark("a, button, [role=button], li", channel, "back-to-channel")
+		await page.click('[data-e2e="back-to-channel"]')
+		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+	})
+
 	await test(page, "the server's settings show the tools, one turned off and on again, a key never sent back, and the agents at work at once", async () => {
 		await page.click(".server-pill")
 		await page.until(heading("Server"), "the server's view")
