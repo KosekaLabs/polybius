@@ -867,7 +867,7 @@ async fn send_once(
                 Err(Undelivered::Idle) => {
                     drop(sending);
                     match take_slot(job, true).await {
-                        Ok(taken) => slot = Some(taken),
+                        Ok(taken) => slot = taken,
                         Err(who) => return Ok(Sent::Stopped(who)),
                     }
                     job.started();
@@ -886,7 +886,7 @@ async fn send_once(
         if slot.is_none() {
             drop(sending);
             match take_slot(job, true).await {
-                Ok(taken) => slot = Some(taken),
+                Ok(taken) => slot = taken,
                 Err(who) => return Ok(Sent::Stopped(who)),
             }
             job.started();
@@ -896,17 +896,45 @@ async fn send_once(
     }
 }
 
-/// Waits for a place among the agents at work; answers who stopped the job, if someone did meanwhile. While it waits,
-/// the job shows waiting for a place, and for a person's request (`tell`), whoever asked is told why (`Job::queued`).
-async fn take_slot(job: &Job, tell: bool) -> Result<Slot, String> {
+/// Each agent's word that its session holds a place now (`placed`): its requests waiting for one look again, as a
+/// message goes into a session at work without a place of its own (only those someone waits on are kept).
+static PLACED: LazyLock<Mutex<HashMap<Id, Arc<tokio::sync::Notify>>>> = LazyLock::new(Default::default);
+
+/// Says that the agent's session holds a place now (see `PLACED`).
+fn placed(agent: Id) {
+    if let Some(word) = PLACED.lock().unwrap_or_else(PoisonError::into_inner).get(&agent) {
+        word.notify_waiters();
+    }
+}
+
+/// Waits for a place among the agents at work, for a message to the agent's session or a session to start: the place,
+/// or none once the agent's live session holds one already (a request before this one brought it: the message goes into
+/// its turn, with nothing more to wait for). Answers who stopped the job, if someone did meanwhile. While it waits, the
+/// job shows waiting for a place, and for a person's request (`tell`), whoever asked is told why (`Job::queued`).
+async fn take_slot(job: &Job, tell: bool) -> Result<Option<Slot>, String> {
     if let Some(slot) = crate::places::try_take() {
-        return Ok(slot);
+        return Ok(Some(slot));
     }
-    job.queued(tell);
-    tokio::select! {
-        slot = crate::places::take() => Ok(slot),
-        who = job.stopped() => Err(who),
-    }
+    let at = job.seat();
+    let word = PLACED.lock().unwrap_or_else(PoisonError::into_inner).entry(at.agent).or_default().clone();
+    let result = {
+        // (Listening before looking, so that a place the session takes between the two is not missed.)
+        let woken = word.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if ours(at).is_some_and(|handle| handle.shared().slot.is_some()) {
+            return Ok(None);
+        }
+        job.queued(tell);
+        tokio::select! {
+            slot = crate::places::take() => Ok(Some(slot)),
+            () = woken => Ok(None),
+            who = job.stopped() => Err(who),
+        }
+    };
+    drop(word);
+    PLACED.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, word| Arc::strong_count(word) > 1);
+    result
 }
 
 /// Sends a message into a live session (`me`: the agent; `asker`: whose message it is, whom the session works for from
@@ -933,6 +961,7 @@ async fn deliver(
         if gave {
             let Some(taken) = slot.take() else { return Err(Undelivered::Idle) };
             shared.slot = Some(taken);
+            placed(at.agent);
         }
         // (Counted before it is sent, so a quick answer finds it counted; queued as it is written in, see `send_asked`.)
         shared.pending += 1;
@@ -1061,7 +1090,28 @@ pub async fn resident_told(
         }
         let lock = place_lock(at);
         let sending = lock.lock().await;
-        // Its live session takes the words, whatever it works on (the agent's one session, whichever place).
+        // Its live session takes the words, whatever it works on (the agent's one session, whichever place): with a
+        // place, which it holds already while at work, or which comes first (the words start a turn).
+        if let Some(handle) = ours(at) {
+            let without = handle.shared().slot.is_none();
+            if without {
+                match slot.take() {
+                    Some(taken) => {
+                        handle.shared().slot = Some(taken);
+                        placed(at.agent);
+                    }
+                    None => {
+                        drop(sending);
+                        match take_slot(&job, false).await {
+                            Ok(taken) => slot = taken,
+                            Err(who) => return Err(format!("{who} stopped it")),
+                        }
+                        job.started();
+                        continue;
+                    }
+                }
+            }
+        }
         if ours(at).is_some() && message_for(at, channel, asker, request, words, kind).await {
             if closes_when_quiet {
                 quiet_closes(at);
@@ -1086,7 +1136,7 @@ pub async fn resident_told(
         if slot.is_none() {
             drop(sending);
             match take_slot(&job, false).await {
-                Ok(taken) => slot = Some(taken),
+                Ok(taken) => slot = taken,
                 Err(who) => return Err(format!("{who} stopped it")),
             }
             job.started();
@@ -1346,6 +1396,7 @@ async fn start_with(
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
     handle.shared().slot = slot.take();
     handles().insert(at.agent, handle.clone());
+    placed(at.agent);
     let task = Task {
         state: state.clone(),
         me: me.clone(),
@@ -2084,8 +2135,10 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     }
     // (What it was asked in a channel it no longer works in is answered there no more, as when it is stopped there.)
     let dropped = asks.iter().filter_map(Ask::place).filter(|place| left.contains(&place.0)).collect();
+    // (At work as it is taken back, it holds its place at once: work under way, see `places::take_now`.)
+    let at_work = record.task_pending > 0 || record.task_running || record.task_background;
     let shared = Shared {
-        slot: None,
+        slot: at_work.then(crate::places::take_now),
         pending: record.task_pending,
         running: record.task_running,
         background: record.task_background,
@@ -2600,6 +2653,7 @@ impl Task {
             let mut shared = self.handle.shared();
             if shared.slot.is_none() {
                 shared.slot = Some(crate::places::take_now());
+                placed(self.at.agent);
             }
             if shared.out(&place) {
                 return None;
