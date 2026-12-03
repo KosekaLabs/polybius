@@ -926,7 +926,7 @@ pub(crate) mod tests {
                     role: Role::Assistant,
                     content: vec![
                         Block::Thinking { text: "Hm.".into(), signature: Some("sig".into()), seal: seal.clone() },
-                        Block::Text { text: "I look.".into(), seal: None },
+                        Block::text("I look."),
                         Block::ToolUse {
                             id: "c1".into(),
                             name: "Read".into(),

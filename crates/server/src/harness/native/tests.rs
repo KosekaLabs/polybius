@@ -520,7 +520,7 @@ fn earlier(folder: &Path, turns: usize, asked: usize, result: usize) -> PathBuf 
         conversation.push(Message { role: Role::Assistant, content: vec![asked] });
         let text = "x".repeat(result);
         conversation.push(Message { role: Role::User, content: vec![Block::ToolResult { id, text, is_error: false, images: Vec::new() }] });
-        let done = Block::Text { text: format!("Done {n}."), seal: None };
+        let done = Block::text(format!("Done {n}."));
         conversation.push(Message { role: Role::Assistant, content: vec![done] });
     }
     path

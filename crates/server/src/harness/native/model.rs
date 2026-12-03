@@ -628,19 +628,11 @@ pub fn openai_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
                 let mut pictures: Vec<Value> = Vec::new();
                 for block in &message.content {
                     if let Block::ToolResult { id, text, is_error, images } = block {
-                        let mut text = text.clone();
-                        if *is_error && !text.starts_with("Error") {
-                            text = format!("Error: {text}");
-                        }
-                        if !images.is_empty() && !endpoint.images {
-                            text.push_str("\n\n(This tool gave a picture too, which this model cannot see.)");
-                        }
+                        let text = result_text(endpoint, text, *is_error, images);
                         out.push(json!({ "role": "tool", "tool_call_id": id, "content": text }));
                         if endpoint.images {
                             for image in images {
-                                pictures.push(
-                                    json!({ "type": "text", "text": format!("The picture that the tool use {id} gave:") }),
-                                );
+                                pictures.push(json!({ "type": "text", "text": picture_caption(id) }));
                                 pictures.push(openai_image(image));
                             }
                         }
@@ -711,7 +703,17 @@ pub fn asked_output(endpoint: &Endpoint) -> u64 {
 }
 
 fn openai_image(image: &Image) -> Value {
-    json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", image.media_type, image.data) } })
+    json!({ "type": "image_url", "image_url": { "url": data_url(image) } })
+}
+
+/// A picture as a `data:` URL, as OpenAI's APIs take it.
+fn data_url(image: &Image) -> String {
+    format!("data:{};base64,{}", image.media_type, image.data)
+}
+
+/// What comes before a picture a tool gave, in the APIs that take it apart from the tool's result.
+fn picture_caption(id: &str) -> String {
+    format!("The picture that the tool use {id} gave:")
 }
 
 /// The most tool calls an answer may hold (beyond, its index is taken as a fault).
@@ -799,11 +801,11 @@ impl OpenAiStream {
             content.push(Block::Thinking { text: self.thought, signature: None, seal: None });
         }
         if !self.text.is_empty() {
-            content.push(Block::Text { text: self.text, seal: None });
+            content.push(Block::text(self.text));
         }
         for (n, (id, name, arguments)) in self.calls.into_iter().enumerate() {
             let id = if id.is_empty() { format!("call_{n}") } else { id };
-            content.push(Block::ToolUse { id, name, input: parsed_input(&arguments), seal: None, named_by: None });
+            content.push(Block::tool_use(id, name, parsed_input(&arguments)));
         }
         let truncated = self.finish.as_deref() == Some("length");
         let id = if self.id.is_empty() { new_id("msg") } else { self.id };
@@ -1008,7 +1010,7 @@ impl AnthropicStream {
             .blocks
             .into_iter()
             .filter_map(|b| match b.kind.as_str() {
-                "text" => Some(Block::Text { text: b.text, seal: None }),
+                "text" => Some(Block::text(b.text)),
                 "thinking" => Some(Block::Thinking {
                     text: b.text,
                     signature: (!b.signature.is_empty()).then_some(b.signature),
@@ -1072,10 +1074,8 @@ pub fn responses_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], mes
                         input.push(json!({ "type": "function_call_output", "call_id": id, "output": output }));
                         if endpoint.images {
                             for image in images {
-                                let said = format!("The picture that the tool use {id} gave:");
-                                content.push(json!({ "type": "input_text", "text": said }));
-                                let url = format!("data:{};base64,{}", image.media_type, image.data);
-                                content.push(json!({ "type": "input_image", "image_url": url }));
+                                content.push(json!({ "type": "input_text", "text": picture_caption(id) }));
+                                content.push(json!({ "type": "input_image", "image_url": data_url(image) }));
                             }
                         }
                     }
@@ -1314,7 +1314,7 @@ impl ResponsesStream {
                 }
                 "message" => {
                     if !item.text.is_empty() {
-                        content.push(Block::Text { text: item.text, seal: None });
+                        content.push(Block::text(item.text));
                     }
                     refusal.push_str(&item.refusal);
                 }
@@ -1418,7 +1418,7 @@ pub fn gemini_body(endpoint: &Endpoint, system: &str, tools: &[ToolSpec], messag
                             parts.push(json!({ "functionResponse": said }));
                             if endpoint.images {
                                 for image in images {
-                                    pictures.push(json!({ "text": format!("The picture that the tool use {id} gave:") }));
+                                    pictures.push(json!({ "text": picture_caption(id) }));
                                     let data = json!({ "mimeType": image.media_type, "data": image.data });
                                     pictures.push(json!({ "inlineData": data }));
                                 }
@@ -1848,7 +1848,7 @@ pub(crate) mod tests {
             answer.message.content,
             [
                 Block::Thinking { text: "Let me see.".into(), signature: None, seal: None },
-                Block::Text { text: "I look.".into(), seal: None },
+                Block::text("I look."),
                 Block::tool_use("call_1", "Read", json!({ "file_path": "/workspace/a.rs" })),
             ]
         );
@@ -2262,14 +2262,8 @@ pub(crate) mod tests {
             answer.message.content,
             [
                 Block::Thinking { text: "Let me see.\n\nThen act.".into(), signature: None, seal: sealed },
-                Block::Text { text: "I look.".into(), seal: None },
-                Block::ToolUse {
-                    id: "call_1".into(),
-                    name: "Read".into(),
-                    input: json!({ "file_path": "/workspace/a.rs" }),
-                    seal: None,
-                    named_by: None,
-                },
+                Block::text("I look."),
+                Block::tool_use("call_1", "Read", json!({ "file_path": "/workspace/a.rs" })),
             ]
         );
         assert_eq!(answer.usage, Usage { input: 200, cache_read: 1000, cache_write: 0, output: 30 });
@@ -2311,7 +2305,7 @@ pub(crate) mod tests {
                     Block::Thinking { text: "So.".into(), signature: None, seal: sealed(Api::Gemini, "gpt-5.5", "g") },
                     Block::Thinking { text: "Grok's.".into(), signature: None, seal: sealed(Api::Responses, "grok-4.7", "x") },
                     Block::Thinking { text: "Old.".into(), signature: None, seal: sealed(Api::Responses, "", "o") },
-                    Block::Text { text: "I list.".into(), seal: None },
+                    Block::text("I list."),
                     Block::tool_use("c1", "Bash", json!({ "command": "ls" })),
                 ],
             },
@@ -2439,7 +2433,7 @@ pub(crate) mod tests {
             answer.message.content,
             [
                 Block::Thinking { text: "Let me see.".into(), signature: None, seal: None },
-                Block::Text { text: "I look.".into(), seal: None },
+                Block::text("I look."),
                 Block::ToolUse {
                     id: "fc_1".into(),
                     name: "Read".into(),
@@ -2506,7 +2500,7 @@ pub(crate) mod tests {
                         signature: None,
                         seal: sealed(Api::Gemini, "gemini-3.5-flash", "f"),
                     },
-                    Block::Text { text: "I list.".into(), seal: None },
+                    Block::text("I list."),
                     // (Its own call, by the id it named.)
                     Block::ToolUse {
                         id: "c1".into(),
@@ -2652,7 +2646,7 @@ pub(crate) mod tests {
         let neon = |data: &str| Some(Seal { api: Api::Gemini, model: "gemini-4-neon".into(), data: data.into() });
         let content = &answer.message.content;
         assert_eq!(content[0], Block::Text { text: "Hi there.".into(), seal: neon("said") });
-        assert_eq!(content[1], Block::Text { text: " And more.".into(), seal: None });
+        assert_eq!(content[1], Block::text(" And more."));
         let Block::ToolUse { id, seal: None, named_by: None, .. } = &content[2] else { panic!("{:?}", content[2]) };
         assert!(id.starts_with("call_"), "{id}");
         let Block::ToolUse { id, seal, named_by, .. } = &content[3] else { panic!() };
