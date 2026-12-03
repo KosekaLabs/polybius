@@ -1007,16 +1007,17 @@ Retired: agents no longer ask for this, so nothing was done.'
     // numbered (memories, jobs, notices, pull requests, the journals' batches and moves); memories kept in the order
     // they were written by their moments, no two the same: see `renumber::people`.
     Step::Prepared(crate::renumber::people::prepare, crate::renumber::people::SQL),
-    // 60: each person's past searches, kept for them alone (see `search::history`): one row per words searched, its
-    // moment the latest.
+    // 60: each person's past searches, kept for them alone (see `search::history`): one row per words searched, letters'
+    // case aside (`words`, as search reads them: lowercase), its moment the latest, its words as last written.
     Step::Sql("
     CREATE TABLE search_history (
         id TEXT PRIMARY KEY NOT NULL,
         user_id TEXT NOT NULL,
         query TEXT NOT NULL,
+        words TEXT NOT NULL,
         searched_at INTEGER NOT NULL
     );
-    CREATE UNIQUE INDEX search_history_words ON search_history (user_id, query);
+    CREATE UNIQUE INDEX search_history_words ON search_history (user_id, words);
     CREATE INDEX search_history_latest ON search_history (user_id, searched_at);
     "),
 ];

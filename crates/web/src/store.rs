@@ -350,9 +350,9 @@ pub struct Store {
     /// Counts the changes to the terminals on the server (one opened, closed or ended, from any device), so each device
     /// reads their list again.
     pub terminals_version: Signal<u32>,
-    /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
-    /// The agent whose tabs changed last (none yet), and how many changes there were.
-    pub browser_tabs_version: Signal<(Option<Id>, u32)>,
+    /// The browser tabs one may watch of each agent shown somewhere (its profile, its conversation's header or window),
+    /// read once for all of them, and again whenever the server says they changed (`browser_tabs::changed`).
+    pub browser_tabs: Signal<HashMap<Id, Vec<polybius_protocol::BrowserTab>>>,
     /// The agent whose browser shows as a window in the stage (`browser_tabs::stage_window`), in a conversation with it.
     pub browser_shown: Signal<Option<Id>>,
     /// The calls under way in one's conversations, by conversation (`calls.rs`).
@@ -598,7 +598,7 @@ impl Store {
             comments_version: create_signal(0),
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
-            browser_tabs_version: create_signal((None, 0)),
+            browser_tabs: create_signal(HashMap::new()),
             browser_shown: create_signal(None),
             calls: create_signal(HashMap::new()),
             in_call: create_signal(None),
@@ -734,6 +734,22 @@ impl Store {
         spawn_local(async move {
             if let Ok(ids) = api::get::<Vec<Id>>("/api/admins").await {
                 admins.set(ids);
+            }
+        });
+    }
+
+    /// Asks the server again whether the person has a terminal, as their powers change: taken away, it goes at once (and
+    /// with it the Server pill, when nothing else of the server is theirs); granted, it comes once the server says
+    /// terminals are on.
+    pub fn load_terminal(&self) {
+        let terminal = self.terminal;
+        if !untrack(|| self.may(Act::UseTerminal)) {
+            terminal.set(false);
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(workspace) = api::get::<Workspace>("/api/workspace").await {
+                terminal.set(workspace.terminal);
             }
         });
     }
@@ -1521,9 +1537,7 @@ impl Store {
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             // (Heard above, by `waiting::heard` and `tasks::heard`.)
             Event::WaitingChanged | Event::TasksChanged { .. } => {}
-            Event::BrowserTabsChanged { agent } => {
-                self.browser_tabs_version.update(|v| *v = (Some(agent), v.1.wrapping_add(1)));
-            }
+            Event::BrowserTabsChanged { agent } => crate::browser_tabs::changed(*self, agent),
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),
             Event::CallJoined { channel_id, leg, others } => crate::calls::joined(*self, channel_id, leg, &others),
@@ -1542,6 +1556,7 @@ impl Store {
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();
+                self.load_terminal();
             }
             Event::AdminsChanged(ids) => {
                 if self.powers.get_untracked().admin {

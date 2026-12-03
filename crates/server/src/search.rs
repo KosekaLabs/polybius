@@ -183,7 +183,8 @@ pub async fn history(State(state): State<AppState>, CurrentUser(me): CurrentUser
 }
 
 /// `POST /api/search/history`: keeps a search the person made (its words, as they wrote them, spaces tidied): made
-/// again, it comes back first. `KEPT` at most, the oldest going.
+/// again, letters' case aside as search reads it, it comes back first, as written this time. `KEPT` at most, the oldest
+/// going.
 pub async fn keep(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -207,9 +208,9 @@ pub async fn keep(
         };
         drop(rows);
         conn.execute(
-            "INSERT INTO search_history (id, user_id, query, searched_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (user_id, query) DO UPDATE SET searched_at = excluded.searched_at",
-            (crate::ids::new(), me.id, query.as_str(), crate::db::now().max(latest + 1)),
+            "INSERT INTO search_history (id, user_id, query, words, searched_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (user_id, words) DO UPDATE SET query = excluded.query, searched_at = excluded.searched_at",
+            (crate::ids::new(), me.id, query.as_str(), query.to_lowercase(), crate::db::now().max(latest + 1)),
         )
         .await?;
         conn.execute(
@@ -264,17 +265,17 @@ mod tests {
         assert_eq!(kept(&now), ["release day"]);
         let now = keep(State(state.clone()), CurrentUser(ada.clone()), said("plans")).await.unwrap().0;
         assert_eq!(kept(&now), ["plans", "release day"]);
-        // Made again, a search comes back first, once (its spaces tidied).
-        let now = keep(State(state.clone()), CurrentUser(ada.clone()), said(" release day ")).await.unwrap().0;
-        assert_eq!(kept(&now), ["release day", "plans"]);
+        // Made again, a search comes back first, once (its spaces tidied), as written this time (letters' case aside).
+        let now = keep(State(state.clone()), CurrentUser(ada.clone()), said(" Release day ")).await.unwrap().0;
+        assert_eq!(kept(&now), ["Release day", "plans"]);
         assert!(keep(State(state.clone()), CurrentUser(ada.clone()), said("   ")).await.is_err(), "an empty search");
         // Bo's are his alone, and Ada's are no business of his.
         assert!(history(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0.is_empty());
         assert!(forget(State(state.clone()), CurrentUser(bo.clone()), Path(now[0].id)).await.unwrap().0.is_empty());
-        assert_eq!(kept(&history(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0), ["release day", "plans"]);
+        assert_eq!(kept(&history(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0), ["Release day", "plans"]);
         // One forgotten, then all.
         let now = forget(State(state.clone()), CurrentUser(ada.clone()), Path(now[1].id)).await.unwrap().0;
-        assert_eq!(kept(&now), ["release day"]);
+        assert_eq!(kept(&now), ["Release day"]);
         assert!(clear(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0.is_empty());
         // `KEPT` at most: the oldest go.
         for n in 0..=KEPT {

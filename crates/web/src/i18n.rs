@@ -460,10 +460,10 @@ mod tests {
         None
     }
 
-    /// The sentences a source file asks to translate: the literal given to each `tr(` and `trf(`, and the two given to
-    /// each `plural(` and `pluralf(` (after the count).
+    /// The sentences a source file asks to translate: the literal given to each `tr(` and `trf(`, the two given to each
+    /// `plural(` and `pluralf(` (after the count), and the one a JavaScript island marks with `toSay(` to say later.
     fn keys_in(source: &str) -> Vec<String> {
-        keys_of(source, &[("tr(", 1), ("trf(", 1), ("plural(", 2), ("pluralf(", 2)])
+        keys_of(source, &[("tr(", 1), ("trf(", 1), ("plural(", 2), ("pluralf(", 2), ("toSay(", 1)])
     }
 
     /// The sentences the server and the protocol send for the client to say in the language shown (see

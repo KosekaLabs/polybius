@@ -343,6 +343,9 @@ fn close_on_escape(store: Store) {
         }
         if store.sidebar_open.get_untracked() {
             store.sidebar_open.set(false);
+        } else if store.browser_shown.get_untracked().is_some() {
+            // (The agent's browser floats over the stage: it goes first.)
+            store.browser_shown.set(None);
         } else if store.thread.root.get_untracked().is_some() {
             store.thread.close();
         }

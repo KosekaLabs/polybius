@@ -3,7 +3,7 @@
 // A list marked `data-reorder` (its value names it: "channels") holds entries marked `data-reorder-id`. Where the
 // person may drag them, the list is marked `data-reorder-drag` too, and an entry is pressed by its part marked
 // `data-reorder-handle`: a mouse presses and holds a moment, a finger rests longer, so that a click or a tap still
-// opens the entry and a swipe still scrolls. Then the entry lifts (glass, a soft shadow) and follows the pointer up and
+// opens the entry and a swipe still scrolls (a part of it marked `data-press-own` keeps its press to itself). Then the entry lifts (glass, a soft shadow) and follows the pointer up and
 // down, the entries it passes sliding out of its way, the list scrolling by itself near its visible edges. Let go, it
 // settles into its place, and the list says so with a `polybius-reorder` event (bubbling, its detail {list, ids}: the
 // list's name and its entries' ids in their new order, as strings), which the app takes in (chat.rs). Escape, the window losing
@@ -61,6 +61,9 @@ document.addEventListener(
 	"pointerdown",
 	(e) => {
 		if (press || drag || !e.isPrimary || e.button !== 0) return
+		// (A part of the handle whose press is its own, `data-press-own`, such as a voice message's playing mark, starts
+		// no drag.)
+		if (e.target instanceof Element && e.target.closest("[data-press-own]")) return
 		const handle = e.target instanceof Element ? e.target.closest("[data-reorder-handle]") : null
 		const item = handle?.closest("[data-reorder-id]")
 		const list = item?.closest("[data-reorder]")

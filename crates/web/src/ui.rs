@@ -20,6 +20,13 @@ pub fn icon(name: impl AsRef<str>, class: &str) -> View {
     view! { span(class=class, style=style, aria-hidden="true") }
 }
 
+/// Sound bars, rising and falling out of step: a recording under way (`self_notes.rs`), and, `small`, a voice message
+/// playing beside a sidebar entry's name (`player::playing_mark`): one look for sound, wherever it shows.
+pub fn sound_bars(small: bool) -> View {
+    let class = if small { "rec-bars small" } else { "rec-bars" };
+    view! { span(class=class, aria-hidden="true") { span {} span {} span {} span {} span {} } }
+}
+
 /// The person drawn for someone without a picture.
 pub const PERSON: &str = "user-rounded";
 
@@ -155,6 +162,56 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
                 }
                 div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
                 div(class="under-bars from-top min-h-0 flex-1 overflow-y-auto px-2 pb-2", data-scroll-edges="fade") { (content) }
+            }
+        }
+    }
+}
+
+/// One of the sidebar's own pills, below the workspace's (the Server, Search, Tasks, Waiting for you): its badge's icon,
+/// its name (said in the language shown: `tr`), and the view it opens, lit while that view shows. `kind` names it (`server`: `.server-entry`,
+/// `.server-pill`, `.server-badge`); `label`, what a screen reader says of it, when more than its name; `mark`, a mark on
+/// its badge's corner; `end`, what follows its name (a count, a shortcut's keys); `shortcut`, its keys as a screen reader
+/// is told them. Every such pill is this one, so that they look and behave alike.
+pub struct SidePill {
+    pub kind: &'static str,
+    pub icon: &'static str,
+    pub name: &'static str,
+    pub current: ReadSignal<bool>,
+    pub label: Option<Box<dyn Fn() -> String>>,
+    pub mark: View,
+    pub end: View,
+    pub shortcut: Option<&'static str>,
+}
+
+impl SidePill {
+    pub fn new(kind: &'static str, icon: &'static str, name: &'static str, current: ReadSignal<bool>) -> Self {
+        Self { kind, icon, name, current, label: None, mark: View::default(), end: View::default(), shortcut: None }
+    }
+
+    /// The pill, opening its view with `open`.
+    pub fn view(self, open: impl Fn() + 'static) -> View {
+        let Self { kind, icon: glyph, name, current, label, mark, end, shortcut } = self;
+        let class = move || {
+            if current.get() { format!("row-pill side-row {kind}-pill active") } else { format!("row-pill side-row {kind}-pill") }
+        };
+        let label = move || label.as_ref().map_or_else(|| name.to_owned(), |label| label());
+        view! {
+            div(class=format!("side-entry {kind}-entry")) {
+                button(
+                    r#type="button",
+                    class=class,
+                    aria-current=move || if current.get() { "page" } else { "false" },
+                    aria-label=label,
+                    aria-keyshortcuts=shortcut,
+                    on:click=move |_| open(),
+                ) {
+                    span(class="relative inline-flex flex-none") {
+                        span(class=format!("channel-badge {kind}-badge h-9 w-9")) { (icon(glyph, "h-[18px] w-[18px]")) }
+                        (mark)
+                    }
+                    span(class="min-w-0 flex-1 truncate") { (name) }
+                    (end)
+                }
             }
         }
     }

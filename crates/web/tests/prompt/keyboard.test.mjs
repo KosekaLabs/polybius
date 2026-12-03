@@ -30,6 +30,8 @@ function load(stored = null) {
 	let source = fs.readFileSync(file, "utf8")
 	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/keyboard.js"))
 	source += `\n;globalThis.__pkb = {${NAMES.map((name) => `${name}: typeof ${name} === "undefined" ? undefined : ${name}`).join(", ")}}\n`
+	// (The whole set of emoji, as emoji.js brings it once loaded: given here, as a page's import would.)
+	source += `;globalThis.__pkb.emojiCame = (set) => { emojiSet = set }\n`
 	const heard = []
 	const window = {
 		addEventListener: (type) => heard.push(type),
@@ -213,6 +215,26 @@ test("the category a strip stands in, and the nearest way to one", () => {
 	const last = categories.at(-1).at
 	assert.equal(K.columnToward(columns, 0, last), last - columns.length, "back past the start, the shorter way")
 	assert.equal(K.columnToward(columns, columns.length * 3 + 2, maths), columns.length * 3 + maths)
+})
+
+test("the emoji's categories, once the whole set has come: each where its group begins, with its icon", () => {
+	const data = fs.readFileSync(new URL("../../public/prompt/emoji.js", `file://${file}`), "utf8")
+	const list = JSON.parse(/export const EMOJI = (".*")/.exec(data)[1]).split(" ")
+	const groups = JSON.parse(/export const GROUPS = (.*)/.exec(data)[1])
+	const {K: full} = load()
+	full.emojiCame({list, tonable: new Set(), groups})
+	const columns = full.stripOf("qwerty", "emoji")
+	const categories = plain(columns.categories)
+	assert.deepEqual(categories.map((c) => c.name), groups.map(([name]) => name))
+	for (const [index, {name, icon, at}] of categories.entries()) {
+		assert.equal(columns[at][0], list[groups[index][1]], `${name} begins with its group's first emoji`)
+		assert.equal(full.categoryAt(columns, at), index, `${name} stands where it begins`)
+		assert.ok(icon && icon !== "", `${name} has an icon`)
+		// A jump to it from anywhere lands where it begins (the strip looping, the nearest way).
+		assert.equal(((full.columnToward(columns, 5, at) % columns.length) + columns.length) % columns.length, at, `a jump to ${name}`)
+	}
+	assert.equal(categories[0].icon, "😀")
+	assert.equal(categories.at(-1).icon, "🏁")
 })
 
 test("an emoji's skin tones, and the whole set of emoji", () => {

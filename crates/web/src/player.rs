@@ -777,16 +777,16 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 }
 
 /// The mark beside a sidebar entry's name while a voice message from its conversation plays, as light as a recording's
-/// red dot (`attachments::recording_mark`): three small bars in the accent, moving as sound does, which turn into a stop
-/// square under the pointer. A press on it stops the message without opening the conversation (`mark_press`, in the
+/// red dot (`attachments::recording_mark`): the recording's sound bars, small, in the accent (`ui::sound_bars`), which turn
+/// into a stop square under the pointer (on a touch screen, a stop square beating softly, as the red dot does). A press on it stops the message without opening the conversation (`mark_press`, in the
 /// entry's own press); the picture is never covered. For the keyboard and screen readers, `stop_button` beside the
 /// entry says and does the same.
 pub fn playing_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     view! {
-        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true") {
-            span(class="play-mark-bars") { i() i() i() }
+        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true", data-press-own="") {
+            (crate::ui::sound_bars(true))
             (icon("bold/stop", "h-3 w-3"))
         }
     }
@@ -797,16 +797,20 @@ pub fn playing_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
 pub fn mark_press() -> impl Fn(&web_sys::MouseEvent) -> bool + Copy {
     let player = use_context::<Player>();
     move |e: &web_sys::MouseEvent| {
-        let on_mark = e
-            .target()
-            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-            .and_then(|el| el.closest(".play-mark.on").ok().flatten())
-            .is_some();
+        let on_mark = on_playing_mark(e);
         if on_mark {
             player.stop();
         }
         on_mark
     }
+}
+
+/// Whether a press lands on a voice message's playing mark (`playing_mark`) while it shows.
+pub fn on_playing_mark(e: &web_sys::Event) -> bool {
+    e.target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| el.closest(".play-mark.on").ok().flatten())
+        .is_some()
 }
 
 /// The button that stops the voice message playing from a sidebar entry's conversation, there while one does, for the

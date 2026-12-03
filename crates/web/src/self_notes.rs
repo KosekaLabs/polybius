@@ -1018,7 +1018,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
                         title=move || if recorder.paused.get() { tr("Resume") } else { tr("Pause") },
                         on:click=move |_| record(),
                     ) {
-                        span(class="rec-bars", aria-hidden="true") { span {} span {} span {} span {} span {} }
+                        (crate::ui::sound_bars(false))
                         span(class="rec-time") { (recorder.elapsed_text()) }
                     }
                     button(

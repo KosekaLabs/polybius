@@ -776,6 +776,22 @@ function api(page, method, path, body) {
 }
 
 async function steps(page) {
+	// Marks the element `selector` shown whose words (or label) are `words` (the first shown, with `words` null) as
+	// `data-e2e="name"`, to click it: the one marked so before loses its mark.
+	const mark = (selector, words, name) =>
+		page.until(
+			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
+				const words = ${JSON.stringify(words)}
+				const e = words === null ? shown[0] : shown.find((e) => e.textContent.trim() === words) || shown.find((e) => e.getAttribute("aria-label") === words);
+				if (!e) return null
+				for (const old of document.querySelectorAll('[data-e2e="${name}"]')) old.removeAttribute("data-e2e")
+				e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			words === null ? `${selector} to show` : `"${words}" to show`
+		)
+
+	// Whether a heading of the page reads `words`.
+	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
+
 	await test(page, "the first account is made with its passkey", () => signUp(page, "Ada Lovelace", "ada"))
 	// In another engine, the person goes on there, signed in with the session the passkey opened.
 	if (ENGINE !== "chromium" && !stopped) {
@@ -874,6 +890,14 @@ async function steps(page) {
 		await page.until(`!!${past}`, "the search listed again")
 		await page.click(".search-past .search-forget")
 		await page.until(`!document.querySelector(".search-past")`, "the search forgotten")
+		// Kept elsewhere (another device of the person's), searches show here at once; Clear forgets them all.
+		for (const query of ["plans", "release day"]) assert.ok((await api(page, "POST", "/api/search/history", {query})).status < 300, `"${query}" not kept`)
+		await page.until(`document.querySelectorAll(".search-past").length === 2`, "the searches kept elsewhere, shown")
+		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
+		await page.click('[data-e2e="search-clear"]')
+		await page.until(`!document.querySelector(".search-past")`, "the searches cleared")
+		const {said: left} = await api(page, "GET", "/api/search/history")
+		assert.deepEqual(left, [], "the server still keeps searches once cleared")
 		// Back to the conversation; the pill opens Search too.
 		await page.key("Escape", "Escape", 27)
 		await page.until(`!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0`, "the conversation again")
@@ -1078,6 +1102,28 @@ async function steps(page) {
 			// It reaches Bo at once, the mention marked.
 			await bo.until(mention, "the message with its mention, on Bo's page")
 		}
+	})
+
+	// The Server pill is the server's alone: a head who is no admin (Bo, made one for a moment) gets the workspace's gear,
+	// never the Server pill, and a member neither; the server refuses its views to both.
+	await test(page, "a head who is no admin sees the workspace's settings, never the Server pill", async () => {
+		const {said} = await api(page, "GET", "/api/workspace")
+		const id = said?.users?.find((u) => u.username === "bo")?.id
+		assert.ok(id, "Bo is not in the workspace")
+		const server = `!document.querySelector(".server-pill")`
+		assert.ok(await bo.eval(`${server} && !document.querySelector(".workspace-gear")`), "a member sees the Server pill or the workspace's gear")
+		const made = await api(page, "PUT", `/api/parties/${id}/head`, {head: true})
+		assert.ok(made.status < 300, `Bo was not made a head (${made.status})`)
+		try {
+			await bo.until(`!!document.querySelector(".workspace-gear")`, "the workspace's gear, on Bo's page once a head")
+			assert.ok(await bo.eval(server), "a head who is no admin sees the Server pill")
+			const refused = await api(bo, "GET", "/api/agents/at-once")
+			assert.equal(refused.status, 403, "a head who is no admin reads the server's settings")
+		} finally {
+			const back = await api(page, "PUT", `/api/parties/${id}/head`, {head: false})
+			assert.ok(back.status < 300, `Bo was not made a member again (${back.status})`)
+		}
+		await bo.until(`!document.querySelector(".workspace-gear")`, "the gear gone once Bo is a member again")
 	})
 
 	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
@@ -1308,19 +1354,44 @@ async function steps(page) {
 		await page.until(`!!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to play")
 		await page.click('[data-e2e="voice"] .voice-chip-play')
 		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to pause")
-		// While it plays, the channel's entry in the sidebar shows a playing mark beside its name, its picture uncovered
-		// (no veil over it any more); a press on the mark stops it, and the conversation stays as it was.
+		// While it plays, the channel's entry in the sidebar shows a playing mark beside its name, after its picture, which
+		// nothing covers: what stands at the picture's middle is the picture itself, wholly opaque.
 		const mark = `[...document.querySelectorAll(".side-row .play-mark.on")].find((m) => m.getClientRects().length > 0)`
-		await page.click('[data-e2e="voice"] .voice-chip-play')
-		await page.until(`!!document.querySelector('[data-e2e="voice"][data-playing]') && !!${mark}`, "the playing mark beside the channel's name")
+		const playing = `!!document.querySelector('[data-e2e="voice"][data-playing]')`
+		const play = async () => {
+			await page.click('[data-e2e="voice"] .voice-chip-play')
+			await page.until(`${playing} && !!${mark}`, "the playing mark beside the channel's name")
+		}
+		await play()
 		assert.ok(
-			await page.eval(`(() => { const m = ${mark}; const row = m.closest(".side-row"); const face = row.querySelector(".ring-frame, .face"); return !!face && !face.querySelector(".voice-veil") && m.compareDocumentPosition(face) & Node.DOCUMENT_POSITION_PRECEDING })()`),
+			await page.eval(`(() => { const m = ${mark}, row = m.closest(".side-row"), face = row.querySelector(".ring-frame")
+				if (!face || !(m.compareDocumentPosition(face) & Node.DOCUMENT_POSITION_PRECEDING)) return false
+				const r = face.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+				if (!at || !face.contains(at)) return false
+				for (let e = at; e && e !== row; e = e.parentElement) if (getComputedStyle(e).opacity !== "1") return false
+				return true })()`),
 			"the mark stands after the picture, which nothing covers"
 		)
+		// The keyboard's way: the unseen button before the entry, focused, Enter stops it; the conversation stays.
+		await page.eval(`document.querySelector(".voice-stop.on").focus()`)
+		await page.key("Enter", "Enter", 13)
+		await page.until(`!${playing} && !${mark}`, "the voice message stopped from the keyboard")
+		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
+		// A press on the mark, from another view than the conversation (the settings): it stops the message, and opens
+		// nothing (the conversation stays away).
+		await play()
+		const own = ".side-foot .settings-button"
+		const inSettings = `document.querySelector(${JSON.stringify(own)})?.getAttribute("aria-pressed") === "true"`
+		await page.click(own)
+		await page.until(inSettings, "the settings")
+		assert.ok(await page.eval(`${playing} && !!${mark}`), "the voice message ended before its mark was pressed: it is too short for this step")
 		await page.eval(`${mark}.setAttribute("data-e2e", "play-mark")`)
 		await page.click('[data-e2e="play-mark"]')
-		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]') && !${mark}`, "the voice message stopped from its mark")
-		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')`), "the press on the mark changed the conversation")
+		await page.until(`!${playing} && !${mark}`, "the voice message stopped from its mark")
+		await sleep(300)
+		assert.ok(await page.eval(inSettings), "the press on the mark opened the conversation")
+		await page.click(own)
+		await page.until(`!(${inSettings}) && !!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`, "the conversation again")
 	})
 
 	// (The transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
@@ -1525,21 +1596,6 @@ async function steps(page) {
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
 	})
 
-	// Marks the element `selector` shown whose words (or label) are `words` (the first shown, with `words` null) as
-	// `data-e2e="name"`, to click it: the one marked so before loses its mark.
-	const mark = (selector, words, name) =>
-		page.until(
-			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
-				const words = ${JSON.stringify(words)}
-				const e = words === null ? shown[0] : shown.find((e) => e.textContent.trim() === words) || shown.find((e) => e.getAttribute("aria-label") === words);
-				if (!e) return null
-				for (const old of document.querySelectorAll('[data-e2e="${name}"]')) old.removeAttribute("data-e2e")
-				e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
-			words === null ? `${selector} to show` : `"${words}" to show`
-		)
-
-	// Whether a heading of the page reads `words`.
-	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
 
 	// (What the person wrote comes back grey as they write it again: the rest of the word under way, then the next word,
 	// followed as typed and taken with Tab; none once they turn them off in their settings, and back once on again.)
@@ -2381,6 +2437,19 @@ async function steps(page) {
 		const made = await api(page, "POST", "/api/agents", {name: "Scout", username: "scout"})
 		assert.equal(made.status, 200, `the agent not made: ${JSON.stringify(made.said)}`)
 		const agent = made.said.id
+		const button = `[...document.querySelectorAll(".main-head button")].find((b) => b.getAttribute("aria-label") === "Show the browser" || b.getAttribute("aria-label") === "Hide the browser")`
+		const toChannel = async () => {
+			await mark("a, button, [role=button], li", channel, "back-to-channel")
+			await page.click('[data-e2e="back-to-channel"]')
+			await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+		}
+		// With no tab open, its conversation's header has no browser's button.
+		await partyRow(page, "Scout", "scout")
+		await page.click('[data-e2e="scout"]')
+		await page.until(`[...document.querySelectorAll(".main-head h1")].some((h) => h.textContent.includes("Scout"))`, "Scout's conversation")
+		await sleep(500)
+		assert.ok(await page.eval(`!(${button})`), "the browser's button shows while the agent has no tab")
+		await toChannel()
 		// (Its tabs as the server would give them: one open, which this page may watch. Its live view is not reached here.)
 		await page.eval(`(() => {
 			window.e2eTabsOpen = window.fetch
@@ -2397,31 +2466,36 @@ async function steps(page) {
 		try {
 			await partyRow(page, "Scout", "scout")
 			await page.click('[data-e2e="scout"]')
-			const button = `[...document.querySelectorAll(".main-head button")].find((b) => b.getAttribute("aria-label") === "Show the browser" || b.getAttribute("aria-label") === "Hide the browser")`
 			await page.until(`!!(${button})`, "the browser's button in the header")
 			await page.eval(`(${button}).setAttribute("data-e2e", "browser-button")`)
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
-			// Below the header, whole, over the conversation, which stays (never replaced).
+			// Below the header, whole, down to the stage's foot (the sidebar's margin under it), over the conversation, which
+			// stays (never replaced).
 			const placed = await page.eval(`(() => {
 				const head = document.querySelector(".main-head").getBoundingClientRect()
 				const win = document.querySelector(".browser-window").getBoundingClientRect()
-				return {below: win.top >= head.bottom - 1, tall: win.height > 100, chat: !!document.querySelector(".pbx-editor")}
+				const stage = document.querySelector(".browser-window").closest(".conversation-stage").getBoundingClientRect()
+				const foot = stage.bottom - win.bottom
+				return {below: win.top >= head.bottom - 1, tall: win.height > 100, foot: foot >= 0 && foot <= 48, chat: !!document.querySelector(".pbx-editor")}
 			})()`)
-			assert.deepEqual(placed, {below: true, tall: true, chat: true}, "the window's place")
+			assert.deepEqual(placed, {below: true, tall: true, foot: true, chat: true}, "the window's place")
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "true", "the button says the browser shows")
 			// The same button hides it; no cross.
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone")
+			// Escape hides it too.
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window again")
+			await page.eval(`document.activeElement?.blur()`)
+			await page.key("Escape", "Escape", 27)
+			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
 		} finally {
 			await page.eval(`window.e2eTabsOpen && (window.fetch = window.e2eTabsOpen, delete window.e2eTabsOpen)`)
 			await api(page, "POST", `/api/agents/${agent}/remove`, {erase_memory: true})
 		}
-		// Back to the channel.
-		await mark("a, button, [role=button], li", channel, "back-to-channel")
-		await page.click('[data-e2e="back-to-channel"]')
-		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+		await toChannel()
 	})
 
 	await test(page, "the server's settings show the tools, one turned off and on again, a key never sent back, and the agents at work at once", async () => {

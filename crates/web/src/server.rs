@@ -140,27 +140,14 @@ pub fn side_pill(store: Store) -> View {
     let current = create_selector(move || store.screen.get() == Screen::Server);
     view! {
         (if has.get() {
-            view! {
-                div(class="side-entry server-entry") {
-                    button(
-                        r#type="button",
-                        class=move || if current.get() { "row-pill side-row server-pill active" } else { "row-pill side-row server-pill" },
-                        aria-current=move || if current.get() { "page" } else { "false" },
-                        aria-label=move || if store.update_available.get() { tr("Server: update available") } else { tr("Server") },
-                        on:click=move |_| open(store),
-                    ) {
-                        span(class="relative inline-flex flex-none") {
-                            span(class="channel-badge server-badge h-9 w-9") { (icon("server-minimalistic", "h-[18px] w-[18px]")) }
-                            (if store.update_available.get() {
-                                view! { span(class="dot update-mark", aria-hidden="true") }
-                            } else {
-                                view! {}
-                            })
-                        }
-                        span(class="min-w-0 flex-1 truncate") { (tr("Server")) }
-                    }
-                }
-            }
+            let mut pill = crate::ui::SidePill::new("server", "server-minimalistic", tr("Server"), current);
+            pill.label = Some(Box::new(move || {
+                if store.update_available.get() { tr("Server: update available") } else { tr("Server") }.to_owned()
+            }));
+            pill.mark = view! {
+                (if store.update_available.get() { view! { span(class="dot update-mark", aria-hidden="true") } } else { view! {} })
+            };
+            pill.view(move || open(store))
         } else {
             view! {}
         })

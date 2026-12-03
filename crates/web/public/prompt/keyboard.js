@@ -53,14 +53,16 @@ const STYLESHEET = new URL("keyboard.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 const EMOJI_DATA = new URL("emoji.js", import.meta.url).href
 
-// Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed; and what it
-// typed in the symbols and the emoji (this file writes it).
+// Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed.
 const KEY = "polybius-keyboard"
-// What an older version kept of the symbols and emoji typed most, on this device: no longer used, removed once.
+// What an older version kept of the symbols and emoji typed most, on this device: no longer used, removed as the page
+// loads (nothing, once it is gone).
 const USED_BEFORE = "polybius-keyboard-used"
 const CHANGED = "polybius-keyboard"
 
 const tr = (words) => window.polybiusStrings?.[words] ?? words
+// A sentence said later, in the language shown then (with `tr`): marked so, the translations' check finds it.
+const toSay = (words) => words
 
 // ====================================================================================================================
 // The choices, as this device keeps them.
@@ -170,7 +172,7 @@ const LETTERS = {
 // go where those were.
 const SYMBOL_GROUPS = [
 	{
-		name: "Punctuation",
+		name: toSay("Punctuation"),
 		icon: "?!",
 		pages: [
 			[".,?!'\"-/:;", "()@&$#%*_`"],
@@ -179,39 +181,39 @@ const SYMBOL_GROUPS = [
 		],
 	},
 	{
-		name: "Maths",
+		name: toSay("Maths"),
 		icon: "±",
 		pages: [
 			["±×÷≠≈≤≥√∞‰", "¹²³½¼¾′″¬∑"],
 			["∫∂∆∏π∈∉∩∪⊂", "⊃∀∃∅∇∝∧∨⊕⊗"],
 		],
 	},
-	{name: "Arrows", icon: "→", pages: [["←→↑↓↔↕⇐⇒⇑⇓", "↖↗↘↙⇔↩↪⤴⤵⟶"]]},
-	{name: "Currencies", icon: "€", pages: [["€£¥¢₹₩₽₺₿¤", "₫₪₴₦₱₲₵₡₸₼"]]},
+	{name: toSay("Arrows"), icon: "→", pages: [["←→↑↓↔↕⇐⇒⇑⇓", "↖↗↘↙⇔↩↪⤴⤵⟶"]]},
+	{name: toSay("Currencies"), icon: "€", pages: [["€£¥¢₹₩₽₺₿¤", "₫₪₴₦₱₲₵₡₸₼"]]},
 	{
-		name: "Accented letters",
+		name: toSay("Accented letters"),
 		icon: "é",
 		pages: [
 			["àáâäãåæçèé", "êëìíîïñòóô"],
 			["õöøœùúûüýÿ", "ßðþłśźżčšž"],
 		],
 	},
-	{name: "Signs", icon: "★", pages: [["★☆✓✗♪♭♯♥♦♣", "♠●○■□▲△◆◇◊"]]},
+	{name: toSay("Signs"), icon: "★", pages: [["★☆✓✗♪♭♯♥♦♣", "♠●○■□▲△◆◇◊"]]},
 ]
 const AZERTY_SWAPS = {$: "€", "€": "$", "'": "’", "’": "'"}
 
 // Each of Unicode's groups of emoji, as its key between Shift and delete shows it.
-const EMOJI_ICONS = {
-	"Smileys & Emotion": "😀",
-	"People & Body": "👋",
-	"Animals & Nature": "🐻",
-	"Food & Drink": "🍔",
-	"Travel & Places": "🚗",
-	Activities: "⚽",
-	Objects: "💡",
-	Symbols: "🔣",
-	Flags: "🏁",
-}
+const EMOJI_ICONS = new Map([
+	[toSay("Smileys & Emotion"), "😀"],
+	[toSay("People & Body"), "👋"],
+	[toSay("Animals & Nature"), "🐻"],
+	[toSay("Food & Drink"), "🍔"],
+	[toSay("Travel & Places"), "🚗"],
+	[toSay("Activities"), "⚽"],
+	[toSay("Objects"), "💡"],
+	[toSay("Symbols"), "🔣"],
+	[toSay("Flags"), "🏁"],
+])
 
 // The emoji until the whole set (emoji.js) has come: the most common ones.
 const FEW_EMOJI = "😀 😂 🙂 😉 😊 😍 😘 😎 🤔 😅 😭 😢 😡 👍 👎 👏 🙏 💪 👋 👀 🎉 🔥 ❤️ ✅ 💡 🚀 🙌 🤣 🥰 😴"
@@ -262,7 +264,7 @@ function stripOf(layout, layer) {
 		groups.forEach(([name, from], index) => {
 			const to = groups[index + 1]?.[1] ?? list.length
 			if (to <= from) return
-			categories.push({name, icon: EMOJI_ICONS[name] ?? list[from], at: columns.length})
+			categories.push({name, icon: EMOJI_ICONS.get(name) ?? list[from], at: columns.length})
 			for (let at = from; at < to; at += 2) columns.push([list[at], at + 1 < to ? list[at + 1] : null])
 		})
 	} else {

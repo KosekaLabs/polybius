@@ -144,7 +144,8 @@ pub(crate) fn hold_to_open(store: Store, held: Held) -> impl Fn(web_sys::Pointer
         static WAIT: RefCell<Option<(Timeout, i32, i32)>> = const { RefCell::new(None) };
     }
     move |e: web_sys::PointerEvent| match e.type_().as_str() {
-        "pointerdown" if e.pointer_type() == "touch" => {
+        // (A press on a voice message's playing mark is the mark's: it stops the message, and holds nothing.)
+        "pointerdown" if e.pointer_type() == "touch" && !crate::player::on_playing_mark(&e) => {
             // (The timer stays where it is until the finger lifts: it is never dropped while it runs.)
             let timeout = Timeout::new(HOLD_MS, move || {
                 HELD_PRESS.set(true);
@@ -169,11 +170,11 @@ pub(crate) fn hold_to_open(store: Store, held: Held) -> impl Fn(web_sys::Pointer
 }
 
 /// A channel in the sidebar: a pill with its picture or badge, its name, and under it what people are doing there now,
-/// else its topic; a ring around the picture when something new was posted, and a stop over it while a voice message
-/// from the channel plays. On hover, a button at the pill's end opens what is about it (its people, its instructions,
-/// and its settings for whoever manages it), as a party's entry opens its profile (a long press does on a touch
-/// screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
-/// which also opens its settings when a finger holds it and lifts without moving).
+/// else its topic; a ring around the picture when something new was posted, and a playing mark beside its name while a
+/// voice message from the channel plays (`player::playing_mark`). On hover, a button at the pill's end opens what is
+/// about it (its people, its instructions, and its settings for whoever manages it), as a party's entry opens its
+/// profile (a long press does on a touch screen). A head moves it to another place by holding it and dragging
+/// (`public/ui/reorder.js`, which also opens its settings when a finger holds it and lifts without moving).
 fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let held = hold_to_open(store, Held::Details(id));

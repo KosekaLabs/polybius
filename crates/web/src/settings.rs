@@ -1507,7 +1507,7 @@ pub(crate) fn has_workspace_settings(store: Store) -> bool {
     WORKSPACE_ACTS.iter().any(|act| store.may(*act))
 }
 
-/// The workspace's gear, at the end of its pill at the top of the sidebar, after search: for whoever sees its settings
+/// The workspace's gear, at the end of its pill at the top of the sidebar, always shown: for whoever sees its settings
 /// (a head), as one's own gear ends one's own pill at the bottom. It opens them (cross-faded, unless the sidebar slides
 /// away over them on a phone), and closes them when pressed again.
 pub fn workspace_button(store: Store) -> View {
