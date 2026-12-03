@@ -38,21 +38,10 @@ enum Kind {
 pub fn side_pill(store: Store) -> View {
     let current = create_selector(move || store.screen.get() == Screen::Search);
     let keys = shortcut_words();
-    view! {
-        div(class="side-entry search-entry") {
-            button(
-                r#type="button",
-                class=move || if current.get() { "row-pill side-row search-pill active" } else { "row-pill side-row search-pill" },
-                aria-current=move || if current.get() { "page" } else { "false" },
-                aria-keyshortcuts=shortcut_aria(),
-                on:click=move |_| open(store),
-            ) {
-                span(class="channel-badge search-badge h-9 w-9 flex-none") { (icon("magnifier", "h-[18px] w-[18px]")) }
-                span(class="min-w-0 flex-1 truncate") { (tr("Search")) }
-                (if keys.is_empty() { view! {} } else { view! { kbd(class="key-hint", aria-hidden="true") { (keys) } } })
-            }
-        }
-    }
+    let mut pill = crate::ui::SidePill::new("search", "magnifier", tr("Search"), current);
+    pill.shortcut = Some(shortcut_aria());
+    pill.end = if keys.is_empty() { view! {} } else { view! { kbd(class="key-hint", aria-hidden="true") { (keys) } } };
+    pill.view(move || open(store))
 }
 
 /// The shortcut that opens Search, as this device shows it: ⌘K on a Mac, Ctrl K elsewhere; none on a phone or a
@@ -70,18 +59,22 @@ fn shortcut_aria() -> &'static str {
     if crate::record_key::System::here() == crate::record_key::System::Mac { "Meta+K" } else { "Control+K" }
 }
 
-/// Whether a key pressed is Search's shortcut: K with ⌘ on a Mac, with Ctrl elsewhere, and nothing else held.
-fn is_shortcut(key: &str, mac: bool, meta: bool, ctrl: bool, alt: bool, shift: bool) -> bool {
-    key.eq_ignore_ascii_case("k") && !alt && !shift && if mac { meta && !ctrl } else { ctrl && !meta }
+/// Whether a key pressed is Search's shortcut: K with ⌘ on a Mac, with Ctrl elsewhere, and nothing else held. K as
+/// the layout writes it (`key`), or, on a layout that writes no Latin letter there (Russian's л), the key where a K
+/// stands on a QWERTY one (`code`).
+fn is_shortcut(key: &str, code: &str, mac: bool, meta: bool, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let k = key.eq_ignore_ascii_case("k") || (code == "KeyK" && !key.chars().all(|c| c.is_ascii_alphabetic()));
+    k && !alt && !shift && if mac { meta && !ctrl } else { ctrl && !meta }
 }
 
 /// Opens Search from anywhere on its shortcut (`is_shortcut`), even while writing: the browser's own use of it (its
-/// address bar's search) gives way.
+/// address bar's search) gives way. Not while a dialog is open: Search would open behind it.
 pub fn shortcut(store: Store) {
     use wasm_bindgen::closure::Closure;
     let mac = crate::record_key::System::here() == crate::record_key::System::Mac;
     let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
-        if e.default_prevented() || e.repeat() || !is_shortcut(&e.key(), mac, e.meta_key(), e.ctrl_key(), e.alt_key(), e.shift_key()) {
+        let pressed = is_shortcut(&e.key(), &e.code(), mac, e.meta_key(), e.ctrl_key(), e.alt_key(), e.shift_key());
+        if e.default_prevented() || e.repeat() || !pressed || store.dialog.get_untracked().is_some() {
             return;
         }
         e.prevent_default();
@@ -94,12 +87,14 @@ pub fn shortcut(store: Store) {
 }
 
 /// Keeps a search in the person's history (`POST /api/search/history`): every device of theirs is told the history
-/// that follows (`Event::SearchHistory`), this one too.
+/// that follows (`Event::SearchHistory`), and this one shows the server's answer, the same, even with its live
+/// connection down.
 fn keep_search(store: Store, query: String) {
     spawn_local(async move {
         let form = polybius_protocol::KeepSearch { query };
-        if let Err(e) = api::post::<Vec<PastSearch>>("/api/search/history", &form).await {
-            store.fail(e);
+        match api::post::<Vec<PastSearch>>("/api/search/history", &form).await {
+            Ok(past) => store.search_history.set(past),
+            Err(e) => store.fail(e),
         }
     });
 }
@@ -108,8 +103,9 @@ fn keep_search(store: Store, query: String) {
 fn forget_search(store: Store, id: Option<Id>) {
     spawn_local(async move {
         let path = id.map_or_else(|| "/api/search/history".to_owned(), |id| format!("/api/search/history/{id}"));
-        if let Err(e) = api::delete::<Vec<PastSearch>>(&path).await {
-            store.fail(e);
+        match api::delete::<Vec<PastSearch>>(&path).await {
+            Ok(past) => store.search_history.set(past),
+            Err(e) => store.fail(e),
         }
     });
 }
@@ -659,13 +655,16 @@ mod tests {
     #[test]
     fn search_opens_on_command_k_on_a_mac_and_control_k_elsewhere() {
         // (key, mac, meta, ctrl, alt, shift)
-        assert!(is_shortcut("k", true, true, false, false, false));
-        assert!(is_shortcut("K", false, false, true, false, false));
-        assert!(!is_shortcut("k", true, false, true, false, false), "Ctrl K on a Mac is the line's end");
-        assert!(!is_shortcut("k", false, true, false, false, false));
-        assert!(!is_shortcut("k", false, false, true, false, true), "Ctrl Shift K is another");
-        assert!(!is_shortcut("k", false, false, true, true, false));
-        assert!(!is_shortcut("j", false, false, true, false, false));
+        assert!(is_shortcut("k", "KeyK", true, true, false, false, false));
+        assert!(is_shortcut("K", "KeyK", false, false, true, false, false));
+        assert!(!is_shortcut("k", "KeyK", true, false, true, false, false), "Ctrl K on a Mac is the line's end");
+        assert!(!is_shortcut("k", "KeyK", false, true, false, false, false));
+        assert!(!is_shortcut("k", "KeyK", false, false, true, false, true), "Ctrl Shift K is another");
+        assert!(!is_shortcut("k", "KeyK", false, false, true, true, false));
+        assert!(!is_shortcut("j", "KeyJ", false, false, true, false, false));
+        // A layout with no Latin letter there: the key's place; one with another Latin letter there (Dvorak's T): that one.
+        assert!(is_shortcut("л", "KeyK", false, false, true, false, false));
+        assert!(!is_shortcut("t", "KeyK", false, false, true, false, false));
     }
 
     #[test]

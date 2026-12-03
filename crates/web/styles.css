@@ -2127,66 +2127,43 @@
 	}
 
 	/* A voice message playing from a conversation (player.rs, `playing_mark`): a mark beside its entry's name, as light
-	   as a recording's red dot, never over the picture: three small bars in the accent, moving as sound does. Under the
-	   pointer they give way to a stop square, and a press stops the message without opening the conversation. For the
-	   keyboard, an unseen button before the entry's row does the same (`stop_button`), its focus a ring around the mark. */
+	   as a recording's red dot and coming and going as it does, never over the picture: the recording's sound bars,
+	   small, in the accent (`.rec-bars.small`). Under the pointer they give way to a stop square, and a press stops the
+	   message without opening the conversation; on a touch screen, which has no pointer over it, the stop square shows
+	   instead, beating softly as the red dot does, and a finger finds it in a wider ring. For the keyboard, an unseen
+	   button before the entry's row does the same (`stop_button`), its focus a ring around the mark. */
 	.play-mark {
-		display: none;
+		position: relative;
+		display: inline-grid;
 		flex: none;
-		width: 1.125rem;
 		height: 1.125rem;
 		place-items: center;
 		border-radius: 9999px;
 		color: rgb(var(--accent));
 		cursor: pointer;
+		pointer-events: none;
+		opacity: 0;
+		transform: scale(0.5);
+		/* (Hidden, it takes no room, nor the gap before it.) */
+		width: 0;
+		margin-left: calc(var(--space-1-2) * -1);
+		transition:
+			opacity 0.2s var(--ease-out),
+			transform 0.2s var(--ease-out),
+			width 0.2s var(--ease-out),
+			margin 0.2s var(--ease-out);
 	}
 
 	.play-mark.on {
-		display: inline-grid;
+		width: 1.125rem;
+		margin-left: 0;
+		opacity: 1;
+		transform: none;
+		pointer-events: auto;
 	}
 
 	.play-mark > * {
 		grid-area: 1 / 1;
-	}
-
-	.play-mark-bars {
-		display: flex;
-		align-items: center;
-		gap: 2px;
-		height: 10px;
-	}
-
-	.play-mark-bars > i {
-		width: 2px;
-		height: 100%;
-		border-radius: 1px;
-		background-color: currentColor;
-		animation: play-mark-beat 1s ease-in-out infinite;
-	}
-
-	.play-mark-bars > i:nth-child(2) {
-		animation-delay: -0.35s;
-	}
-
-	.play-mark-bars > i:nth-child(3) {
-		animation-delay: -0.7s;
-	}
-
-	@keyframes play-mark-beat {
-		0%,
-		100% {
-			transform: scaleY(0.4);
-		}
-
-		50% {
-			transform: none;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.play-mark-bars > i {
-			animation: none;
-		}
 	}
 
 	.play-mark > .icon {
@@ -2197,12 +2174,12 @@
 			transform var(--fast) var(--ease);
 	}
 
-	.play-mark-bars {
+	.play-mark > .rec-bars {
 		transition: opacity var(--fast) var(--ease);
 	}
 
 	@media (hover: hover) {
-		.play-mark:hover > .play-mark-bars {
+		.play-mark:hover > .rec-bars {
 			opacity: 0;
 		}
 
@@ -2212,7 +2189,36 @@
 		}
 	}
 
+	@media (hover: none) {
+		.play-mark > .rec-bars {
+			opacity: 0;
+		}
+
+		.play-mark > .icon {
+			opacity: 1;
+			transform: none;
+		}
+
+		.play-mark.on {
+			animation: rec-mark-beat 1.4s ease-in-out infinite;
+		}
+
+		/* (A finger's ring: the mark is small, a tap a little beside it still stops the message.) */
+		.play-mark.on::before {
+			content: "";
+			position: absolute;
+			inset: -0.8125rem;
+		}
+	}
+
+	@media (hover: none) and (prefers-reduced-motion: reduce) {
+		.play-mark.on {
+			animation: none;
+		}
+	}
+
 	.play-mark:active > .icon {
+		opacity: 1;
 		transform: scale(0.9);
 	}
 
@@ -2220,7 +2226,7 @@
 		box-shadow: 0 0 0 2px rgb(var(--accent) / 0.55);
 	}
 
-	.voice-stop:focus-visible + .side-row .play-mark > .play-mark-bars {
+	.voice-stop:focus-visible + .side-row .play-mark > .rec-bars {
 		opacity: 0;
 	}
 
@@ -2572,7 +2578,8 @@
 		text-align: left;
 	}
 
-	/* The sound bars: five, rising and falling out of step while it records; still and fainter while paused. */
+	/* The sound bars (ui.rs, `sound_bars`): five, rising and falling out of step while it records; still and fainter
+	   while paused. Small, beside a sidebar entry's name while a voice message from there plays (`.play-mark`). */
 	.rec-bars {
 		display: inline-flex;
 		align-items: center;
@@ -2587,6 +2594,21 @@
 		background-color: currentColor;
 		transform-origin: center;
 		animation: rec-bar 0.9s var(--ease-soft) infinite alternate;
+	}
+
+	.rec-bars.small {
+		gap: 1.5px;
+		height: 10px;
+	}
+
+	.rec-bars.small > span {
+		width: 2px;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.rec-bars > span {
+			animation: none;
+		}
 	}
 
 	.rec-bars > span:nth-child(1) {

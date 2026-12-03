@@ -1,6 +1,6 @@
 //! Watching an agent's browser tabs. An agent's profile lists the tabs one may watch (the heads, every one; anyone
-//! else, those it opened for them), read again whenever the server says the agent's tabs changed
-//! (`Event::BrowserTabsChanged`). One opens in a wide dialog, live on a connection of its own
+//! else, those it opened for them), read once for every view showing them, and again whenever the server says the
+//! agent's tabs changed (`Event::BrowserTabsChanged`). One opens in a wide dialog, live on a connection of its own
 //! (`/api/browser/tabs/{id}/live`); in a conversation with the agent, its header's button shows its browser as a window
 //! floating in the stage, the same view: the page as the server's browser draws it, a ring where the agent last clicked and
 //! what it typed, where it typed it, over the picture, and the agent's latest steps below, newest first. The connection
@@ -119,30 +119,69 @@ pub fn tabs_section(store: Store, agent: Id) -> View {
     }
 }
 
-/// The tabs of `agent` the person may watch, the latest used first, read again whenever the server says they changed
-/// (`Event::BrowserTabsChanged`): its profile's list and its browser's window in the stage read the same.
-pub fn agent_tabs(store: Store, agent: Id) -> ReadSignal<Vec<BrowserTab>> {
-    let tabs = create_signal(Vec::<BrowserTab>::new());
-    let asked = create_signal(0_u32);
-    let changed = create_selector(move || {
-        let (who, count) = store.browser_tabs_version.get();
-        if who == Some(agent) { count } else { 0 }
+thread_local! {
+    /// How many views show each agent's tabs now (only those agents' tabs are read when they change), and the latest
+    /// question asked for each (an older answer, come late, is dropped).
+    static WATCHED: RefCell<std::collections::HashMap<Id, (usize, u32)>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Reads the tabs of `agent` the person may watch again, once for every view showing them, the latest used first: a
+/// list that did not change wakes none of them. With none left, its browser's window goes (and does not come back by
+/// itself with the agent's next tab).
+fn read(store: Store, agent: Id) {
+    let Some(question) = WATCHED.with_borrow_mut(|all| {
+        all.get_mut(&agent).map(|(_, asked)| {
+            *asked = asked.wrapping_add(1);
+            *asked
+        })
+    }) else {
+        return;
+    };
+    spawn_local(async move {
+        let Ok(mut list) = api::get::<Vec<BrowserTab>>(&format!("/api/browser/tabs?agent={agent}")).await else { return };
+        if WATCHED.with_borrow(|all| all.get(&agent).map(|(_, asked)| *asked)) != Some(question) {
+            return;
+        }
+        list.sort_by_key(|t| std::cmp::Reverse(t.used));
+        if list.is_empty() && store.browser_shown.get_untracked() == Some(agent) {
+            store.browser_shown.set(None);
+        }
+        if store.browser_tabs.with_untracked(|all| all.get(&agent) != Some(&list)) {
+            store.browser_tabs.update(|all| {
+                all.insert(agent, list);
+            });
+        }
     });
-    create_effect(move || {
-        changed.track();
-        let question = asked.get_untracked().wrapping_add(1);
-        asked.set(question);
-        spawn_local(async move {
-            if let Ok(mut list) = api::get::<Vec<BrowserTab>>(&format!("/api/browser/tabs?agent={agent}")).await
-                && tabs.is_alive()
-                && asked.get_untracked() == question
-            {
-                list.sort_by_key(|t| std::cmp::Reverse(t.used));
-                tabs.set(list);
+}
+
+/// The server says the tabs of `agent` changed (`Event::BrowserTabsChanged`): read again if a view shows them.
+pub fn changed(store: Store, agent: Id) {
+    read(store, agent);
+}
+
+/// The tabs of `agent` the person may watch, the latest used first, as every view showing them reads them (its
+/// profile's list, its conversation's header button and its browser's window): read as the first of them shows, and
+/// again whenever the server says they changed.
+pub fn agent_tabs(store: Store, agent: Id) -> ReadSignal<Vec<BrowserTab>> {
+    let first = WATCHED.with_borrow_mut(|all| {
+        let (views, _) = all.entry(agent).or_insert((0, 0));
+        *views += 1;
+        *views == 1
+    });
+    if first {
+        read(store, agent);
+    }
+    on_cleanup(move || {
+        WATCHED.with_borrow_mut(|all| {
+            if let Some((views, _)) = all.get_mut(&agent) {
+                *views -= 1;
+                if *views == 0 {
+                    all.remove(&agent);
+                }
             }
         });
     });
-    *tabs
+    create_selector(move || store.browser_tabs.with(|all| all.get(&agent).cloned().unwrap_or_default()))
 }
 
 /// In the header of a conversation with an agent, left of its toggles, while the agent has tabs one may watch: shows its
@@ -182,8 +221,9 @@ pub fn stage_window(store: Store, agent: Id) -> View {
         let open = tabs.with(|t| t.iter().map(|t| t.id).collect::<Vec<_>>());
         picked.get().filter(|id| open.contains(id)).or_else(|| open.first().copied())
     });
+    let open = create_selector(move || store.browser_shown.get() == Some(agent) && shown.with(Option::is_some));
     view! {
-        (if store.browser_shown.get() == Some(agent) && shown.get().is_some() {
+        (if open.get() {
             let choice = move || {
                 let list = tabs.get_clone();
                 if list.len() < 2 {
