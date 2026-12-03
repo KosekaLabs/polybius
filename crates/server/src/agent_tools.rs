@@ -766,11 +766,17 @@ async fn for_request(
     let in_name = matches!(tool, "post" | "send") && arguments["in_their_name"] == true;
     // (With no one's request to act for: the agent's own rights, where its session is.)
     let on_its_own = || Caller { asker: caller.agent.clone(), request: None, ..caller.clone() };
-    // (A `for` in words is no request's: an older `job`'s purpose, see `agent_jobs::purpose_in`.)
-    let named = match &arguments["for"] {
-        Value::Number(n) => n.as_i64().map(|n| Id::of_number(Kind::Message, n)),
-        Value::String(said) => Named::parse(said).map(|named| named.id(Kind::Message)),
-        _ => None,
+    let refused = |given: &Value| format!("`for` is the message of a request, its id as each notice names it, not {given}.");
+    let named = match arguments.get("for") {
+        None | Some(Value::Null) => None,
+        // (A message by its id, or, as an agent may still name one it was told of before identifiers, by its number.)
+        Some(given @ Value::Number(n)) => {
+            Some(n.as_i64().map(|n| Id::of_number(Kind::Message, n)).ok_or_else(|| refused(given))?)
+        }
+        Some(given @ Value::String(said)) => {
+            Some(Named::parse(said).map(|named| named.id(Kind::Message)).ok_or_else(|| refused(given))?)
+        }
+        Some(given) => return Err(refused(given)),
     };
     if let Some(id) = named {
         if let Some(found) = open.iter().find(|o| !o.follow_up && o.message == Some(id)) {
@@ -1951,10 +1957,12 @@ pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
 }
 
 /// What the request's `for` is, on every tool that reaches Polybius (see `with_for`).
-const FOR: &str = "The message of the request this call is for, its id (each notice names it): its person's rights, in its \
-    place. Without it, the one request open, else the one you work on now; with several people's requests open, a call \
-    that acts for someone needs it. It names a request still open, or one answered in the last day (to follow it up), \
-    but update, terminal, the server tools, archive, release, location and a message in someone's name need one still open.";
+const FOR: &str = "The message of the request this call is for, its id (each notice names it): its person's rights, in \
+    its place. Without it, the one request open, else the one you work on now while it is open, else your own rights \
+    only; with several people's requests open, a call that acts for someone needs it. It names a request still open, or \
+    one answered in the last day (to follow it up; the one a job or a watch was set for, however long ago, in the turn \
+    its end begins), but update, terminal, the server tools, archive, release, location and a message in someone's name \
+    need one still open.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
@@ -3082,6 +3090,11 @@ pub(crate) mod tests {
         assert_eq!((got.asker.id, got.place), (bo.id, Some((c(3), None))));
         // A message that is no request of its: refused.
         assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
+        // A `for` that is no whole number is refused, never taken as none.
+        for odd in [json!("no message"), json!(102.5), json!([102])] {
+            let refused = call("read", json!({ "for": odd })).await.err().unwrap_or_default();
+            assert!(refused.contains("its id as each notice"), "{odd}: {refused}");
+        }
         // Answered, a request may still be named, for what follows an answer (its task closed, the log written), but
         // never to write in someone's name, nor for what acts with its asker's rights.
         crate::pending::answered(&state.db, agent.id, &[m(101)]).await;
