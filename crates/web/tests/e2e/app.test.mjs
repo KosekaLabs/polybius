@@ -2576,7 +2576,7 @@ async function steps(page) {
 		await page.until(`!!${planText}`, "the note's text to edit")
 		await page.eval(`(() => { const t = ${planText}; t.focus(); t.setSelectionRange(t.value.length, t.value.length) })()`)
 		try {
-			await refusing([{method: "PUT", path: apiPath("channels/\\d+/note")}])
+			await refusing([{method: "PUT", path: apiPath("channels/[a-z0-9]+/note")}])
 			await page.send("Input.insertText", {text: `\n\n${words}`})
 			await signInAgain()
 			// (Signed in again on the page, the note shows again as it was; loaded again, the conversation may show
