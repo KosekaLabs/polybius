@@ -604,7 +604,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
         let html = markdown::render(&pull.body, &usernames, None);
         view! { div(class="message-body readme break-words text-[15px] leading-relaxed", dangerously_set_inner_html=html, on:click=crate::notes::follow_link) }
     };
-    let may_rewrite = pull.author_id == me || moderates;
+    let may_rewrite = Some(pull.author_id) == me || moderates;
     let open = pull.state == PullState::Open;
 
     let reviews = pull
@@ -630,7 +630,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
         view! { div(class="flex flex-wrap gap-1") { (reviews) } }
     };
 
-    let review_buttons = if open && pull.author_id != me {
+    let review_buttons = if open && Some(pull.author_id) != me {
         let (approve, changes) = (format!("/api/pulls/{id}/reviews"), format!("/api/pulls/{id}/reviews"));
         view! {
             button(r#type="button", class="btn btn-small btn-glass", disabled=move || busy.get(), on:click=move |_| act(approve.clone(), Action::Review(Verdict::Approved))) {

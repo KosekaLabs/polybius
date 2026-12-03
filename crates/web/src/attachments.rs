@@ -162,7 +162,7 @@ fn fill_pages(root: &web_sys::Element) {
         if !element.inner_html().is_empty() {
             return;
         }
-        let Some(id) = element.get_attribute("data-page-of").and_then(|id| id.parse::<Id>().ok()) else { return };
+        let Some(id) = element.get_attribute("data-page-of").and_then(|id| Id::parse(&id)) else { return };
         if let Some(Some(html)) = PAGES.with_borrow(|pages| pages.get(&id).cloned()) {
             element.set_inner_html(&html);
         }
@@ -1781,7 +1781,7 @@ mod tests {
 
     fn voice(transcript: Option<&str>) -> Attachment {
         Attachment {
-            id: 9,
+            id: polybius_protocol::testing::f(9),
             name: "voice.webm".into(),
             mime: "audio/webm".into(),
             size: 1,
@@ -1802,11 +1802,14 @@ mod tests {
 
     #[test]
     fn a_voice_message_has_one_element_wherever_it_shows() {
-        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((7, 8)));
+        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((polybius_protocol::testing::c(7), polybius_protocol::testing::u(8))));
         assert!(
-            html.starts_with(
-                r#"<span class="voice-chip" role="group" data-voice="9" data-ms="76000" data-channel="7" data-author="8""#
-            ),
+            html.starts_with(&format!(
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="{}" data-author="{}""#,
+                polybius_protocol::testing::f(9),
+                polybius_protocol::testing::c(7),
+                polybius_protocol::testing::u(8)
+            )),
             "{html}"
         );
         // Every part, in order: play, holding what is left (its length, before it plays), the bars, the speed, the

@@ -75,7 +75,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
 };
 
@@ -711,14 +711,14 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
     let mut found = conn
         .query(
             "SELECT c.id, c.name, c.display_name, c.archived_at IS NOT NULL, r.name FROM channels c
-             LEFT JOIN repositories r ON r.channel_id = c.id WHERE c.kind = 'channel' ORDER BY c.id",
+             LEFT JOIN repositories r ON r.channel_id = c.id WHERE c.kind = 'channel' ORDER BY c.created_at, c.id",
             (),
         )
         .await?;
     while let Some(row) = found.next().await? {
         let archived: i64 = row.get(3)?;
         rows.push(Row {
-            id: row.get(0)?,
+            id: row.id(0)?,
             slug: row.get(1)?,
             display: row.get(2)?,
             archived: archived != 0,
@@ -816,7 +816,7 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
 /// A move in the journal, with the steps done and what they moved so far.
 #[derive(Clone, Debug)]
 struct Journaled {
-    batch: i64,
+    batch: Id,
     channel: Id,
     pair: Pair,
     name: String,
@@ -929,7 +929,7 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
         .query(
             "SELECT batch, channel_id, from_slug, to_slug, from_repository, to_repository, display_name, why, by_name, steps,
                     messages, memories, repositories, created_at
-             FROM slug_moves ORDER BY batch, channel_id",
+             FROM slug_moves ORDER BY created_at, batch, channel_id",
             (),
         )
         .await?;
@@ -937,8 +937,8 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
     while let Some(row) = rows.next().await? {
         let steps: String = row.get(9)?;
         found.push(Journaled {
-            batch: row.get(0)?,
-            channel: row.get(1)?,
+            batch: row.id(0)?,
+            channel: row.id(1)?,
             pair: Pair { from: row.get(2)?, to: row.get(3)?, from_repository: row.get(4)?, to_repository: row.get(5)? },
             name: row.get(6)?,
             why: Why::from_id(&row.get::<String>(7)?),
@@ -1001,7 +1001,7 @@ pub async fn tips_for(state: &AppState, channel: &Channel, name: &str, why: Why)
 }
 
 /// The mark of the step `unit` of the batch `batch` (see `journal`), if it has one.
-async fn mark_of(state: &AppState, batch: i64, unit: &str) -> ApiResult<Option<String>> {
+async fn mark_of(state: &AppState, batch: Id, unit: &str) -> ApiResult<Option<String>> {
     let conn = state.db.conn().await;
     let mut rows = conn.query("SELECT mark FROM slug_marks WHERE batch = ?1 AND unit = ?2", (batch, unit)).await?;
     Ok(match rows.next().await? {
@@ -1017,7 +1017,7 @@ async fn mark_of(state: &AppState, batch: i64, unit: &str) -> ApiResult<Option<S
 /// the newest message (`slug_links_done`) and memory, the instructions' text (`slug_marks`, none if there are none, or
 /// they cannot be read, and then nothing in them follows), and each repository's main branch's tip, read before
 /// (`tips`). Answers the batch.
-async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tips) -> ApiResult<i64> {
+async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tips) -> ApiResult<Id> {
     let mut marks = tips.0;
     match crate::instructions::current(&state.layout) {
         Ok(Some(text)) => marks.push(("instructions".to_owned(), text)),
@@ -1034,10 +1034,7 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
                 None => 0,
             })
         };
-        let next = newest("SELECT COALESCE(MAX(batch), 0) + 1 FROM slug_moves").await?;
-        // (Never the number of a batch before, even one done and gone: the other workspaces may keep it in their
-        // `slug_links_done` a while.)
-        let batch = next.max(crate::db::now());
+        let batch = crate::ids::new();
         for m in moves {
             let (to, name) = (m.pair.to.as_str(), m.name.as_str());
             conn.execute("UPDATE channels SET name = ?1, display_name = ?2 WHERE id = ?3", (to, name, m.channel)).await?;
@@ -1051,7 +1048,8 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
             conn.execute("UPDATE repositories SET name = ?1 WHERE channel_id = ?2", (m.pair.to_repository.as_str(), m.channel))
                 .await?;
         }
-        let at = crate::db::now();
+        // (Each batch's moment its own, after the one before's: batches are taken in the order they were written.)
+        let at = crate::db::now().max(newest("SELECT COALESCE(MAX(created_at), 0) + 1 FROM slug_moves").await?);
         for m in moves {
             let values: Vec<turso::Value> = vec![
                 batch.into(),
@@ -1073,13 +1071,13 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
             )
             .await?;
         }
-        let messages = newest("SELECT COALESCE(MAX(id), 0) FROM messages").await?;
+        let messages = newest("SELECT COALESCE(MAX(created_at), 0) FROM messages").await?;
         conn.execute(
-            "INSERT INTO slug_links_done (origin, batch, upto) VALUES (?1, ?2, ?3)",
-            (state.workspace.id, batch, messages),
+            "INSERT INTO slug_links_done (origin, batch, upto, cursor) VALUES (?1, ?2, ?3, ?4)",
+            (state.workspace.id, batch, messages, crate::chat::BEFORE_EVERY),
         )
         .await?;
-        let memories = newest("SELECT COALESCE(MAX(id), 0) FROM memories").await?;
+        let memories = newest("SELECT COALESCE(MAX(created_at), 0) FROM memories").await?;
         conn.execute("INSERT INTO slug_marks (batch, unit, upto) VALUES (?1, 'memories', ?2)", (batch, memories)).await?;
         for (unit, mark) in &marks {
             let sql = "INSERT INTO slug_marks (batch, unit, mark) VALUES (?1, ?2, ?3)";
@@ -1092,29 +1090,29 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
 }
 
 /// Marks the step `step` done for the batch `batch` (only for the channel `channel`, if given), on `conn`.
-async fn mark_on(conn: &turso::Connection, batch: i64, channel: Option<Id>, step: &str) -> turso::Result<()> {
+async fn mark_on(conn: &turso::Connection, batch: Id, channel: Option<Id>, step: &str) -> turso::Result<()> {
     conn.execute(
-        "UPDATE slug_moves SET steps = steps || ?3 WHERE batch = ?1 AND (?2 = 0 OR channel_id = ?2)",
-        (batch, channel.unwrap_or(0), format!("{step}\n")),
+        "UPDATE slug_moves SET steps = steps || ?3 WHERE batch = ?1 AND (?2 = '' OR channel_id = ?2)",
+        (batch, crate::db::key_of(channel), format!("{step}\n")),
     )
     .await?;
     Ok(())
 }
 
-async fn mark(state: &AppState, batch: i64, channel: Option<Id>, step: &str) -> ApiResult<()> {
+async fn mark(state: &AppState, batch: Id, channel: Option<Id>, step: &str) -> ApiResult<()> {
     Ok(mark_on(&*state.db.conn().await, batch, channel, step).await?)
 }
 
 /// Marks the step `step` for the batch `batch` in place of those of its steps `replaced` says it replaces, so that a
 /// step kept again and again (a failure, a commit made anew) holds one line, whatever the times.
-async fn replace(state: &AppState, batch: i64, replaced: impl Fn(&str) -> bool, step: &str) -> ApiResult<()> {
+async fn replace(state: &AppState, batch: Id, replaced: impl Fn(&str) -> bool, step: &str) -> ApiResult<()> {
     let conn = state.db.conn().await;
     conn.execute("BEGIN", ()).await?;
     let done = async {
         let mut rows = conn.query("SELECT channel_id, steps FROM slug_moves WHERE batch = ?1", [batch]).await?;
         let mut found: Vec<(Id, String)> = Vec::new();
         while let Some(row) = rows.next().await? {
-            found.push((row.get(0)?, row.get(1)?));
+            found.push((row.id(0)?, row.get(1)?));
         }
         drop(rows);
         for (channel, steps) in found {
@@ -1201,15 +1199,19 @@ const TRIES: usize = 4;
 /// How many times the notes of a repository whose branch moved meanwhile are tried again at once (see `notes`).
 const ATTEMPTS: usize = 3;
 
-/// How many messages or memories, in the order of their ids, a part of their step reads, each part in a transaction of
-/// its own: what waits for the database meanwhile (posting) waits for a part at most. (Two in tests, which so go through
-/// several.)
+/// How many messages or memories, in their order (a message's position, a memory's id), a part of their step reads,
+/// each part in a transaction of its own: what waits for the database meanwhile (posting) waits for a part at most.
+/// (Two in tests, which so go through several.)
 pub(crate) const PART: i64 = if cfg!(test) { 2 } else { 2000 };
 
-/// Where the part of the rows of `table` (`messages` or `memories`) after the id `cursor` ends (see `PART`): at its
-/// `PART`th row, or at the id `upto` before it.
+/// Where the part of the rows of `table` (`messages` or `memories`) after `cursor` ends (see `PART`): at its `PART`th
+/// row, or at `upto` before it. Both are walked by their moments, no two the same (their places in the order they were
+/// written in: see `chat::insert_message`, `memory::insert`).
 pub(crate) async fn part_end(conn: &turso::Connection, table: &str, cursor: i64, upto: i64) -> turso::Result<i64> {
-    let sql = format!("SELECT id FROM {table} WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT 1 OFFSET {}", PART - 1);
+    let sql = format!(
+        "SELECT created_at FROM {table} WHERE created_at > ?1 AND created_at <= ?2 ORDER BY created_at LIMIT 1 OFFSET {}",
+        PART - 1
+    );
     let mut rows = conn.query(&sql, (cursor, upto)).await?;
     Ok(match rows.next().await? {
         Some(row) => row.get(0)?,
@@ -1395,7 +1397,7 @@ async fn take(state: &AppState, moves: &[Journaled], round: &mut Round, start: b
 }
 
 /// The moves of the batch `batch`, as the journal holds them now.
-async fn batch_of(state: &AppState, batch: i64) -> ApiResult<Vec<Journaled>> {
+async fn batch_of(state: &AppState, batch: Id) -> ApiResult<Vec<Journaled>> {
     Ok(journaled(&*state.db.conn().await).await?.into_iter().filter(|m| m.batch == batch).collect())
 }
 
@@ -1519,7 +1521,7 @@ async fn links(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, other: 
 /// they are done (those the server keeps follow then too, their writers' pages told, see `drafts::rewritten`). A
 /// message's edit is Polybius's, in its history (`message_edits`), which leaves it as old as its
 /// author's text for the batches after this one. Answers how many changed, by pair, then or before.
-async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, here: bool, before: i64) -> ApiResult<Vec<i64>> {
+async fn links_in(other: &AppState, origin: Id, batch: Id, rewrite: &Rewrite, here: bool, before: i64) -> ApiResult<Vec<i64>> {
     let reach = message(here);
     let needles: Vec<turso::Value> = rewrite.needles(reach).into_iter().map(turso::Value::from).collect();
     loop {
@@ -1537,15 +1539,15 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
             let (upto, cursor, kept, finished) = match found {
                 Some(found) => found,
                 None => {
-                    let mut rows = conn.query("SELECT COALESCE(MAX(id), 0) FROM messages", ()).await?;
+                    let mut rows = conn.query("SELECT COALESCE(MAX(created_at), 0) FROM messages", ()).await?;
                     let upto: i64 = match rows.next().await? {
                         Some(row) => row.get(0)?,
                         None => 0,
                     };
                     drop(rows);
-                    let sql = "INSERT INTO slug_links_done (origin, batch, upto) VALUES (?1, ?2, ?3)";
-                    conn.execute(sql, (origin, batch, upto)).await?;
-                    (upto, 0, String::new(), false)
+                    let sql = "INSERT INTO slug_links_done (origin, batch, upto, cursor) VALUES (?1, ?2, ?3, ?4)";
+                    conn.execute(sql, (origin, batch, upto, crate::chat::BEFORE_EVERY)).await?;
+                    (upto, crate::chat::BEFORE_EVERY, String::new(), false)
                 }
             };
             let mut counts = vec![0_i64; rewrite.pairs.len()];
@@ -1561,7 +1563,8 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
                 // edited by their authors before it too: Polybius's edits are apart, see `message_edits::rewrite`.)
                 let sql = format!(
                     "SELECT id, body FROM messages
-                     WHERE id > ?1 AND id <= ?2 AND (?3 = 1 OR created_at <= ?4) AND (edited_at IS NULL OR edited_at < ?4)
+                     WHERE created_at > ?1 AND created_at <= ?2 AND (?3 = 1 OR created_at <= ?4)
+                     AND (edited_at IS NULL OR edited_at < ?4)
                      AND ({})",
                     having(&["body"], 5, needles.len())
                 );
@@ -1570,7 +1573,7 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
                 let mut found: Vec<(Id, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    found.push((row.get(0)?, row.get(1)?));
+                    found.push((row.id(0)?, row.get(1)?));
                 }
                 drop(rows);
                 let at = crate::db::now();
@@ -1590,20 +1593,20 @@ async fn links_in(other: &AppState, origin: Id, batch: i64, rewrite: &Rewrite, h
                 let mut values: Vec<turso::Value> = vec![before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut drafts: Vec<(Id, Id, Id, String)> = Vec::new();
+                let mut drafts: Vec<(Id, Id, Option<Id>, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    drafts.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+                    drafts.push((row.id(0)?, row.id(1)?, row.id_if_any(2)?, row.get(3)?));
                 }
                 drop(rows);
                 for (user, channel, thread, body) in drafts {
                     let Some((body, pairs)) = rewrite.apply(&body, reach) else { continue };
                     conn.execute(
                         "UPDATE drafts SET body = ?1 WHERE user_id = ?2 AND channel_id = ?3 AND thread_root = ?4",
-                        (body.as_str(), user, channel, thread),
+                        (body.as_str(), user, channel, crate::db::key_of(thread)),
                     )
                     .await?;
                     pairs.iter().for_each(|k| counts[*k] += 1);
-                    drafted.push((user, channel, (thread != 0).then_some(thread)));
+                    drafted.push((user, channel, thread));
                 }
             }
             let kept = counts.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
@@ -1653,7 +1656,7 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
             if cursor < end {
                 let sql = format!(
                     "SELECT id, text, COALESCE(summary, '') FROM memories
-                     WHERE id > ?1 AND id <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
+                     WHERE created_at > ?1 AND created_at <= ?2 AND updated_at < ?3 AND status != 'forgotten' AND ({})",
                     having(&["text", "COALESCE(summary, '')"], 4, needles.len())
                 );
                 let mut values: Vec<turso::Value> = vec![cursor.into(), end.into(), before.into()];
@@ -1661,7 +1664,7 @@ async fn memories(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) -> A
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
                 let mut found: Vec<(Id, String, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    found.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                    found.push((row.id(0)?, row.get(1)?, row.get(2)?));
                 }
                 drop(rows);
                 let mut counts = vec![0_i64; moves.len()];
@@ -1747,12 +1750,14 @@ async fn instructions(state: &AppState, moves: &[Journaled], rewrite: &Rewrite) 
 /// The marks of the instructions of the batches after the batch `batch` (see `journal`), as they become once the text
 /// `now` is written as `after` (by a rewrite, which keeps every line in its place): a line of theirs `now` still has
 /// becomes what the rewrite made of it, so that what a batch rewrites stays as old as it was for the batches after it.
-async fn carry(conn: &turso::Connection, batch: i64, now: &str, after: &str) -> turso::Result<()> {
+async fn carry(conn: &turso::Connection, batch: Id, now: &str, after: &str) -> turso::Result<()> {
     let (now, after): (Vec<&str>, Vec<&str>) = (now.split_inclusive('\n').collect(), after.split_inclusive('\n').collect());
     let mut later = Vec::new();
-    let mut rows = conn.query("SELECT batch, mark FROM slug_marks WHERE unit = 'instructions' AND batch > ?1", [batch]).await?;
+    let sql = "SELECT batch, mark FROM slug_marks WHERE unit = 'instructions' AND batch IN
+                   (SELECT batch FROM slug_moves WHERE created_at > (SELECT MAX(created_at) FROM slug_moves WHERE batch = ?1))";
+    let mut rows = conn.query(sql, [batch]).await?;
     while let Some(row) = rows.next().await? {
-        later.push((row.get::<i64>(0)?, row.get::<String>(1)?));
+        later.push((row.id(0)?, row.get::<String>(1)?));
     }
     drop(rows);
     for (later, then) in later {
@@ -1799,7 +1804,7 @@ impl Made {
     }
 
     /// Keeps it for the channel `channel` in the journal of the batch `batch`, in place of the one before.
-    async fn keep(&self, state: &AppState, batch: i64, channel: Id) -> ApiResult<()> {
+    async fn keep(&self, state: &AppState, batch: Id, channel: Id) -> ApiResult<()> {
         let prefix = Made::prefix(channel);
         let step = format!("{prefix}{}", serde_json::to_string(self).unwrap_or_default());
         replace(state, batch, |s| s.starts_with(&prefix), &step).await
@@ -1920,7 +1925,7 @@ async fn same_split(state: &AppState, channel: Id, tip: &str, record: &Made, com
 /// What the channel `channel` is told of what its notes did with the batch `batch`, once they did it (see `notes`): the
 /// commit made, if it is on its branch, and the published files left naming the former slugs, by a notice of
 /// Polybius's (none in an archived channel); its publication is told its branch moved.
-async fn told(state: &AppState, batch: i64, channel: &Channel) -> ApiResult<()> {
+async fn told(state: &AppState, batch: Id, channel: &Channel) -> ApiResult<()> {
     let step = format!("told {}", channel.id);
     let moves = batch_of(state, batch).await?;
     let Some(first) = moves.first() else { return Ok(()) };
@@ -2183,7 +2188,7 @@ async fn log_once(state: &AppState, m: &Journaled, name: &str, text: String) -> 
 }
 
 /// The batch `batch` is done: it leaves the journal, and every workspace forgets its links followed it.
-async fn done(state: &AppState, batch: i64) -> ApiResult<()> {
+async fn done(state: &AppState, batch: Id) -> ApiResult<()> {
     for other in workspaces(state) {
         other
             .db
@@ -2562,9 +2567,11 @@ mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
-                 VALUES (?1, 'fact', ?2, ?3, 'agent', 'active', 0, 0)",
-                (agent, key, text),
+                // (Each its own moment, as `memory::insert` gives it.)
+                "INSERT INTO memories (id, agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?4, ?1, 'fact', ?2, ?3, 'agent', 'active',
+                         COALESCE((SELECT MAX(created_at) FROM memories), 0) + 1, 0)",
+                (agent, key, text, crate::ids::new()),
             )
             .await
             .unwrap();
@@ -2611,10 +2618,11 @@ mod tests {
     async fn notices(state: &AppState, channel: Id) -> Vec<String> {
         let ids: Vec<Id> = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT id FROM messages WHERE channel_id = ?1 ORDER BY id", [channel]).await.unwrap();
+            let sql = "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY created_at";
+            let mut rows = conn.query(sql, [channel]).await.unwrap();
             let mut ids = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
-                ids.push(row.get(0).unwrap());
+                ids.push(row.id(0).unwrap());
             }
             ids
         };
@@ -2830,7 +2838,7 @@ mod tests {
         let renamed = crate::chat::edit_channel(
             axum::extract::State(state.clone()),
             crate::auth::CurrentUser(ada.clone()),
-            axum::extract::Path(alpha.id),
+            axum::extract::Path(polybius_protocol::Named::Id(alpha.id)),
             axum::Json(edit),
         )
         .await
@@ -3101,14 +3109,17 @@ mod tests {
         stale(second, doc.id, "fixture-web", Some("fixture-web")).await;
         let named = second.workspace.slug();
         let written = format!("/?w={named}&c=fixture-doc /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
-        let id = crate::chat::insert_record(&first.db, 1, two.ada.id, &written, None).await.unwrap();
+        let id = crate::chat::insert_record(&first.db, crate::ids::c(1), two.ada.id, &written, None).await.unwrap();
 
         let moves = plan(&*second.db.conn().await, Asked::Every).await.unwrap();
         let batch = journal(second, &moves, Why::Aligned, "Polybius", tips(second).await.unwrap()).await.unwrap();
         let rows = journaled(&*second.db.conn().await).await.unwrap();
         let rewrite = Rewrite::new(rows.iter().map(|m| m.pair.clone()).collect(), &named, &second.public_origin);
         let before = rows[0].created_at;
-        assert_eq!(links_in(first, second.workspace.id, batch, &rewrite, false, before).await.unwrap(), [1, 0]);
+        // (One address followed, by Fixture web's move, wherever it is in the batch.)
+        let web_first = rows[0].channel == web.id;
+        let counted = if web_first { [1, 0] } else { [0, 1] };
+        assert_eq!(links_in(first, second.workspace.id, batch, &rewrite, false, before).await.unwrap(), counted);
         let followed = format!("/?w={named}&c=fixture-web /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
         assert_eq!(body(first, id).await, followed);
 
@@ -3308,13 +3319,14 @@ mod tests {
         // (Its author's edits only are said as edits since: Polybius's are apart.)
         assert_eq!((message.edited_at, message.rewritten_at), (None, Some(versions[4].at)));
         assert_eq!(crate::message_edits::count_since(&state.db, first, 0).await.unwrap(), 0);
-        assert!(crate::chat::edited_after(&state.db, shelf.id, None, first, 0).await.unwrap().is_empty());
+        let position = crate::chat::position_of(&state.db, first).await.unwrap().unwrap();
+        assert!(crate::chat::edited_after(&state.db, shelf.id, None, position, 0).await.unwrap().is_empty());
         let id: Id = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT id, revision, by_polybius FROM memories WHERE key = 'first'", ()).await.unwrap();
             let row = rows.next().await.unwrap().unwrap();
             assert_eq!((row.get::<i64>(1).unwrap(), row.get::<i64>(2).unwrap()), (3, 1));
-            row.get(0).unwrap()
+            row.id(0).unwrap()
         };
         let revisions = crate::memory::history(&state.db, id).await.unwrap();
         let kept: Vec<(&str, bool)> = revisions.iter().map(|r| (r.text.as_str(), r.by_polybius)).collect();
@@ -3552,8 +3564,8 @@ mod tests {
     #[test]
     fn the_log_says_what_has_not_followed_yet() {
         let m = Journaled {
-            batch: 1,
-            channel: 1,
+            batch: crate::ids::new(),
+            channel: crate::ids::c(1),
             pair: pair("fixture-old", "fixture-new", "", ""),
             name: "Fixture new".into(),
             why: Why::Renamed,

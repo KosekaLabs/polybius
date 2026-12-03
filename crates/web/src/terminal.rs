@@ -1259,11 +1259,12 @@ pub fn RunMenu() -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::terminal;
 
-    fn session(id: Id, ready: bool, folder: Option<&str>) -> TerminalSession {
+    fn session(n: i64, ready: bool, folder: Option<&str>) -> TerminalSession {
         TerminalSession {
-            id,
-            name: format!("Terminal {id}"),
+            id: terminal(n),
+            name: format!("Terminal {n}"),
             ready,
             folder: folder.map(str::to_owned),
             ended: false,
@@ -1276,21 +1277,21 @@ mod tests {
         let open =
             [session(1, true, Some("~")), session(2, false, None), session(3, true, Some("/srv")), session(4, false, None)];
         // Only those ready, in the order they opened; the one in front lit first, if it is one of them.
-        let (ready, lit) = run_offers(&open, Some(3)).unwrap();
-        assert_eq!(ready.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 3]);
+        let (ready, lit) = run_offers(&open, Some(terminal(3))).unwrap();
+        assert_eq!(ready.iter().map(|t| t.id).collect::<Vec<_>>(), [terminal(1), terminal(3)]);
         assert_eq!(lit, 1);
         // The one in front busy, or none in front: the first one ready.
-        assert_eq!(run_offers(&open, Some(2)).unwrap().1, 0);
+        assert_eq!(run_offers(&open, Some(terminal(2))).unwrap().1, 0);
         assert_eq!(run_offers(&open, None).unwrap().1, 0);
         // None ready, or none open: no menu (a new terminal at once).
-        assert!(run_offers(&[session(1, false, None), session(2, false, Some("~"))], Some(1)).is_none());
+        assert!(run_offers(&[session(1, false, None), session(2, false, Some("~"))], Some(terminal(1))).is_none());
         assert!(run_offers(&[], None).is_none());
         // An ended one is never offered (the server never says it is ready), even in front.
         let gone = TerminalSession { ended: true, ended_at: Some(1), ..session(5, false, None) };
-        assert!(run_offers(std::slice::from_ref(&gone), Some(5)).is_none());
+        assert!(run_offers(std::slice::from_ref(&gone), Some(terminal(5))).is_none());
         assert_eq!(
-            run_offers(&[gone, session(6, true, None)], Some(5)).unwrap().0.iter().map(|t| t.id).collect::<Vec<_>>(),
-            [6]
+            run_offers(&[gone, session(6, true, None)], Some(terminal(5))).unwrap().0.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [terminal(6)]
         );
     }
 

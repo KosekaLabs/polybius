@@ -27,6 +27,8 @@ pub const MAX: usize = 32 * 1024;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Kept {
     text: String,
+    /// (As a version before people had identifiers kept them, too.)
+    #[serde(default, deserialize_with = "polybius_protocol::id::user_if_kept")]
     by: Option<Id>,
     at: Option<i64>,
 }
@@ -119,7 +121,11 @@ async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
 }
 
 /// `GET /api/agents/{id}/local-prompt`: an agent's local system prompt, and who changed it last, when (a head only).
-pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<Json<LocalPrompt>> {
+pub async fn view(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<LocalPrompt>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(shown(kept(&state, agent.id).await?)))
 }
@@ -211,6 +217,11 @@ mod tests {
                 ("Claude".to_owned(), "Emptied its own local system prompt, asked by Bo.".to_owned()),
             ]
         );
+        // One kept by a version before people had identifiers names its writer by number.
+        let before = r#"{"text":"Answer in rhyme.","by":1,"at":5}"#;
+        crate::db::set_setting(&state.db, &key(claude.id), Some(before)).await.unwrap();
+        let read = kept(&state, claude.id).await.unwrap();
+        assert_eq!((read.text.as_str(), read.by, read.at), ("Answer in rhyme.", Some(crate::ids::u(1)), Some(5)));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

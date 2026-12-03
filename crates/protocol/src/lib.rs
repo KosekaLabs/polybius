@@ -4,16 +4,20 @@ use serde::{Deserialize, Serialize};
 
 pub mod access;
 pub mod handles;
+pub mod id;
 pub mod marks;
 pub mod memory;
 pub mod mirror;
 pub mod monitor;
 pub mod place;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod titles;
 pub mod words;
 
 pub use access::{Powers, Role};
-pub use place::{Place, follows_thread, mentions, shows};
+pub use id::{Id, Kind, Named, NotAnId};
+pub use place::{Place, follows_thread, listing_order, mentions, shows};
 
 /// What `GET /api/health` answers: the server is up, and which build it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,9 +105,6 @@ impl Mode {
         }
     }
 }
-
-/// Every record is identified by the integer the database gives it.
-pub type Id = i64;
 
 /// A moment, in milliseconds since the Unix epoch (UTC).
 pub type Timestamp = i64;
@@ -453,7 +454,7 @@ impl ToolUse {
 /// of its runs, whether a tool use of its own is under way in it (and of which kind), and how many of its subagents
 /// run. The server tells each one looking to whom the party writes, in its own terms (`writing_to`), and nothing more
 /// of where.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
     pub user_id: Id,
     pub presence: Presence,
@@ -489,6 +490,26 @@ pub struct PartyStatus {
     /// Offline here, but connected in another workspace of the server: shown elsewhere, never what they do there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub elsewhere: bool,
+}
+
+impl PartyStatus {
+    /// `user_id`'s status as nothing is known of them yet: offline, doing nothing.
+    pub fn of(user_id: Id) -> PartyStatus {
+        PartyStatus {
+            user_id,
+            presence: Presence::default(),
+            last_online: None,
+            last_active: None,
+            activity: None,
+            writing_to: None,
+            thinking: false,
+            tool: None,
+            subagents: 0,
+            on: Vec::new(),
+            ready: false,
+            elsewhere: false,
+        }
+    }
 }
 
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.
@@ -542,7 +563,7 @@ pub struct Draft {
 
 /// A draft as its writer's client sends it over the live connection, as it changes (a few times a second at most):
 /// `{"draft": {…}}`. An empty draft, not recording, is gone.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftUpdate {
     pub channel_id: Id,
     #[serde(default)]
@@ -565,6 +586,22 @@ pub struct DraftUpdate {
     /// The page that writes (a name it draws as it loads): its own changes in a row are never stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+}
+
+impl DraftUpdate {
+    /// An empty draft in `place`, nothing recording, begun on no page: what each change fills in.
+    pub fn empty_in(place: Place) -> DraftUpdate {
+        DraftUpdate {
+            channel_id: place.0,
+            thread_root: place.1,
+            body: String::new(),
+            attachments: Vec::new(),
+            recording: false,
+            recording_shown: None,
+            base: None,
+            page: None,
+        }
+    }
 }
 
 /// A voice message being recorded on one of its writer's devices, as their other devices show it in the same message
@@ -937,7 +974,8 @@ pub struct AgentFolder {
     pub path: String,
     #[serde(default)]
     pub writable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// (Kept in a setting since before channels had identifiers, by its old number then.)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "id::channel_if_kept")]
     pub channel: Option<Id>,
 }
 
@@ -970,9 +1008,11 @@ pub struct AgentServerRead {
 
 /// One of an agent's reads of the server, as it is recorded: when, for whom, which tool and with what (`server_run`
 /// names its program and arguments), how it went, and how much it answered.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCall {
     pub at: i64,
+    /// (As the server kept it before people had identifiers, too.)
+    #[serde(deserialize_with = "crate::id::user_as_kept")]
     pub asked_by: Id,
     pub tool: String,
     pub arguments: String,
@@ -1007,7 +1047,7 @@ pub fn clean_bio(raw: &str) -> Result<String, &'static str> {
 /// A party's profile beyond what everyone knows of them (`GET /api/parties/{id}/profile?project=`): the projects the
 /// one asking may filter it by, and for the project chosen (none: all of those), the commits counted as theirs (their time
 /// connected is asked apart: `TimeConnected`). The server says only what the one asking shares with them.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyProfile {
     pub party: Id,
     /// The projects (channels with a repository) both are in, by name; every project the party is in for a head.
@@ -1409,7 +1449,6 @@ pub struct Channel {
     #[serde(default)]
     pub icon: Option<String>,
     /// Who created it (and so led it first).
-    #[serde(default)]
     pub created_by: Id,
     /// Its repository (code beside the conversation), if a member added one.
     #[serde(default)]
@@ -1851,8 +1890,8 @@ pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePosition {
     /// The voice message's attachment (none in what `PUT` takes: it is in the address).
-    #[serde(default)]
-    pub attachment_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<Id>,
     /// Milliseconds from its start.
     pub position_ms: i64,
 }
@@ -1882,22 +1921,39 @@ pub struct ReadMark {
     pub channel_id: Id,
     #[serde(default)]
     pub thread_root: Option<Id>,
-    pub message_id: Id,
+    /// The message read up to.
+    pub message: MessageAt,
     pub at: Timestamp,
+}
+
+/// A message as a read mark or what is new names it: its identifier, and its place in its conversation's order, the
+/// moment it was posted (`Message::created_at`: no two messages share one), by which marks and messages are compared,
+/// even once the message is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MessageAt {
+    pub id: Id,
+    pub at: Timestamp,
+}
+
+impl Message {
+    /// It, as a read mark names it.
+    pub fn at(&self) -> MessageAt {
+        MessageAt { id: self.id, at: self.created_at }
+    }
 }
 
 /// Where the person stands in one of their places (`Place`: a conversation outside threads, or a thread in it): the
 /// newest message they have read there (their read mark; none yet), and the newest message there that is new to them
 /// (not their own doing, past their mark, or with no mark, since they joined; none: none is).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceState {
     pub channel_id: Id,
     #[serde(default)]
     pub thread_root: Option<Id>,
     #[serde(default)]
-    pub read: Option<Id>,
+    pub read: Option<MessageAt>,
     #[serde(default)]
-    pub newest: Option<Id>,
+    pub newest: Option<MessageAt>,
 }
 
 impl PlaceState {
@@ -1923,10 +1979,11 @@ impl PlaceState {
 pub struct ReadState {
     #[serde(default)]
     pub places: Vec<PlaceState>,
-    /// The newest message in the workspace when this was said: a thread it lists nothing new in, of which the page
-    /// knew nothing newer, has nothing new for the person.
+    /// When the newest message in the workspace was posted, when this was said (its place in the order: see
+    /// `MessageAt`): a thread it lists nothing new in, of which the page knew nothing newer, has nothing new for the
+    /// person.
     #[serde(default)]
-    pub upto: Option<Id>,
+    pub upto: Option<Timestamp>,
 }
 
 impl ReadState {
@@ -1942,7 +1999,7 @@ impl ReadState {
         self.places.iter().filter(|p| p.channel_id == channel_id).any(|p| match (p.thread_root, p.newest) {
             (_, None) => false,
             (None, Some(_)) => true,
-            (Some(_), Some(newest)) => read.is_none_or(|read| newest > read),
+            (Some(_), Some(newest)) => read.is_none_or(|read| newest.at > read.at),
         })
     }
 
@@ -3203,7 +3260,7 @@ pub struct UsageDay {
 
 /// One place's share of an agent's requests: the place as the agent names it (`@ada`, `#design`), its conversation and
 /// thread, and what its requests took.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsagePlace {
     pub place: String,
     pub channel_id: Id,
@@ -3330,7 +3387,6 @@ pub struct AgentSetup {
     pub signed_in: bool,
     pub can_sign_in: bool,
     /// Its account.
-    #[serde(default)]
     pub id: Id,
     /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the
     /// configuration's, and it cannot be removed here.
@@ -3413,7 +3469,7 @@ pub enum TaskOutcome {
 pub struct Task {
     /// Its identifier, made as it is added and never changed: twelve lowercase letters and digits, never a number, so
     /// that it never reads as its rank. Its link is `/?t=<id>`.
-    pub id: String,
+    pub id: Id,
     /// The channel whose list it is in; none for the workspace's list.
     pub channel_id: Option<Id>,
     pub rank: u32,
@@ -3494,7 +3550,7 @@ pub struct TaskChange {
 pub struct TaskOrder {
     #[serde(default)]
     pub channel_id: Option<Id>,
-    pub ids: Vec<String>,
+    pub ids: Vec<Id>,
 }
 
 /// An agent's piece of work under way in a conversation (or a thread in it), as its members see it (`GET
@@ -3528,7 +3584,7 @@ pub struct StopAgent {
 /// What `GET /api/agents/work` answers for each agent with work under way (the heads only): in how many places
 /// (a channel's thread, a direct conversation, or a thread in one) it has work nobody has stopped yet, waiting ones
 /// included, and in how many more its work is being stopped (it ends once what it did has come in).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWork {
     pub user_id: Id,
     pub places: u32,

@@ -133,29 +133,33 @@ pub fn recording(place: DraftKey, on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::c;
 
-    const HERE: DraftKey = (4, None);
+    /// The place the tests are in.
+    fn here() -> DraftKey {
+        (c(4), None)
+    }
 
     #[test]
     fn recording_is_renewed_until_it_stops() {
         let mut doings = Doings::default();
-        assert_eq!(doings.begin(HERE, Activity::Recording, 0.0), Some(signal(HERE, Activity::Recording, true)));
+        assert_eq!(doings.begin(here(), Activity::Recording, 0.0), Some(signal(here(), Activity::Recording, true)));
         assert!(doings.tick(2_000.0).is_empty());
-        assert_eq!(doings.tick(3_000.0), vec![signal(HERE, Activity::Recording, true)]);
-        assert_eq!(doings.stop(HERE, Activity::Recording), Some(signal(HERE, Activity::Recording, false)));
+        assert_eq!(doings.tick(3_000.0), vec![signal(here(), Activity::Recording, true)]);
+        assert_eq!(doings.stop(here(), Activity::Recording), Some(signal(here(), Activity::Recording, false)));
         // Stopping what is not under way says nothing.
-        assert_eq!(doings.stop(HERE, Activity::Recording), None);
+        assert_eq!(doings.stop(here(), Activity::Recording), None);
     }
 
     #[test]
     fn attaching_ends_with_the_last_file() {
         let mut doings = Doings::default();
-        assert!(doings.begin(HERE, Activity::Attaching, 0.0).is_some());
-        assert_eq!(doings.begin(HERE, Activity::Attaching, 10.0), None);
-        assert_eq!(doings.end(HERE, Activity::Attaching), None);
+        assert!(doings.begin(here(), Activity::Attaching, 0.0).is_some());
+        assert_eq!(doings.begin(here(), Activity::Attaching, 10.0), None);
+        assert_eq!(doings.end(here(), Activity::Attaching), None);
         // (It does not pause like typing: it is renewed until it ends.)
-        assert_eq!(doings.tick(60_000.0), vec![signal(HERE, Activity::Attaching, true)]);
-        assert_eq!(doings.end(HERE, Activity::Attaching), Some(signal(HERE, Activity::Attaching, false)));
-        assert_eq!(doings.end(HERE, Activity::Attaching), None);
+        assert_eq!(doings.tick(60_000.0), vec![signal(here(), Activity::Attaching, true)]);
+        assert_eq!(doings.end(here(), Activity::Attaching), Some(signal(here(), Activity::Attaching, false)));
+        assert_eq!(doings.end(here(), Activity::Attaching), None);
     }
 }

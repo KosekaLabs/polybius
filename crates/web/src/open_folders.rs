@@ -3,9 +3,10 @@
 //! or after a reload: those of the tree of files (`notes.rs`), and the Data section with the folders open in it
 //! (`data_folder.rs`). Folders start closed the first time. A folder that is no longer there (deleted, renamed, moved)
 //! is forgotten as the Files find it gone, and so is a conversation whose Files have not shown for a long time; the
-//! whole stays small (`prune`).
+//! whole stays small (`prune`). A conversation kept before identifiers, under its old number, is read under the
+//! identifier made from it (`parse`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use polybius_protocol::Id;
 use serde::{Deserialize, Serialize};
@@ -56,8 +57,24 @@ fn key_of(conversation: Id) -> String {
 }
 
 /// The item's text as a book: nothing, if it is missing or unreadable (written by another version, or tampered with).
+/// A conversation kept under its old number is under its identifier now (`keep::parse_channel`); kept under both,
+/// what showed last wins.
 fn parse(text: Option<&str>) -> Book {
-    text.and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default()
+    let read: Book = text.and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+    let mut book = Book::new();
+    for (key, opened) in read {
+        let key = crate::keep::parse_channel(&key).map_or(key, key_of);
+        match book.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(opened);
+            }
+            Entry::Occupied(mut entry) if entry.get().seen < opened.seen => {
+                entry.insert(opened);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    book
 }
 
 /// A list of folders as it is kept: each once, in order, none empty or too long, at most `MAX_FOLDERS`, the ones
@@ -149,6 +166,7 @@ pub fn keep_data(conversation: Id, open: bool, folders: &HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::c;
 
     const DAY: f64 = 24.0 * 3600.0 * 1000.0;
 
@@ -158,16 +176,24 @@ mod tests {
 
     #[test]
     fn each_conversation_is_kept_under_its_id() {
-        assert_eq!(key_of(42), "42");
+        let id = Id::parse("q8w2e4r6t0yu").unwrap();
+        assert_eq!(key_of(id), "q8w2e4r6t0yu");
         let mut book = Book::new();
-        book.insert(key_of(7), Opened { seen: 1.0, tree: vec!["docs".into()], data_open: true, data: vec!["runs".into()] });
-        book.insert(key_of(8), opened(2.0, &["notes"]));
+        book.insert(key_of(id), Opened { seen: 1.0, tree: vec!["docs".into()], data_open: true, data: vec!["runs".into()] });
         let text = serde_json::to_string(&book).unwrap();
-        assert_eq!(
-            text,
-            r#"{"7":{"seen":1.0,"tree":["docs"],"data_open":true,"data":["runs"]},"8":{"seen":2.0,"tree":["notes"]}}"#
-        );
+        assert_eq!(text, r#"{"q8w2e4r6t0yu":{"seen":1.0,"tree":["docs"],"data_open":true,"data":["runs"]}}"#);
         assert_eq!(parse(Some(&text)), book);
+    }
+
+    // What a device kept before identifiers, each conversation under its old number, comes back under the identifier
+    // made from it; kept under both, what showed last wins.
+    #[test]
+    fn what_was_kept_before_identifiers_comes_back() {
+        let text = format!(r#"{{"7":{{"seen":1.0,"tree":["docs"]}},"8":{{"seen":3.0,"tree":["old"]}},"{}":{{"seen":2.0,"tree":["new"]}}}}"#, c(8));
+        let book = parse(Some(&text));
+        assert_eq!(book.len(), 2);
+        assert_eq!(book.get(&key_of(c(7))), Some(&opened(1.0, &["docs"])));
+        assert_eq!(book.get(&key_of(c(8))), Some(&opened(3.0, &["old"])));
     }
 
     #[test]
@@ -177,8 +203,8 @@ mod tests {
         assert!(parse(Some("[1, 2]")).is_empty());
         assert!(parse(Some("{not json")).is_empty());
         // A field it does not know (a later version's) is no reason to lose the rest.
-        let book = parse(Some(r#"{"3":{"seen":5.0,"tree":["a"],"later":true}}"#));
-        assert_eq!(book.get("3"), Some(&opened(5.0, &["a"])));
+        let book = parse(Some(r#"{"q8w2e4r6t0yu":{"seen":5.0,"tree":["a"],"later":true}}"#));
+        assert_eq!(book.get("q8w2e4r6t0yu"), Some(&opened(5.0, &["a"])));
     }
 
     #[test]

@@ -32,7 +32,10 @@ use polybius_protocol::{
     Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
 };
 
-use crate::{AppState, db::Db};
+use crate::{
+    AppState,
+    db::{Db, RowIds},
+};
 
 /// How long a party may stay connected without being active before they show as idle.
 pub const IDLE_AFTER: i64 = 5 * 60 * 1000;
@@ -65,7 +68,7 @@ impl From<Device> for OpenOn {
 
 /// The other party of a direct conversation, and whether it is an agent (and the writer one too: agents between
 /// themselves): what decides the words for someone writing there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Party {
     pub id: Id,
     pub agent: bool,
@@ -91,7 +94,7 @@ impl From<Arc<[Id]>> for Audience {
 /// writer is one too); in the writer's notes to self, the writer. None in a channel, or for someone not in it.
 pub async fn other_party(db: &Db, channel: &Channel, writer: Id) -> Option<Party> {
     if own_notes(channel, writer) {
-        return Some(Party { id: writer, ..Party::default() });
+        return Some(Party { id: writer, agent: false, agents: false });
     }
     let other = other_member(channel, writer)?;
     let is_agent = async |id| crate::auth::user_by_id(db, id).await.ok().flatten().map(|user| user.is_agent);
@@ -127,7 +130,7 @@ struct Doing {
 
 /// A party's status as the tracker keeps it: as everyone sees it, but for to whom they write, which each one looking
 /// sees in their own terms (`seen_by`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     /// The status, without `writing_to`.
     pub shown: PartyStatus,
@@ -258,7 +261,7 @@ impl Tracker {
     /// (to store it only when it did).
     pub fn offline_to_keep(&self) -> (u64, Vec<(Id, Timestamp)>) {
         let mut offline: Vec<(Id, Timestamp)> = self.offline_since.iter().map(|(u, at)| (*u, *at)).collect();
-        offline.sort_unstable();
+        offline.sort_by(|a, b| crate::ids::fixed_order(&a.0, &b.0));
         (self.offline_changes, offline)
     }
 
@@ -358,7 +361,7 @@ impl Tracker {
             }
         }
         let mut uses: Vec<(Id, Timestamp)> = uses.into_iter().collect();
-        uses.sort_unstable();
+        uses.sort_by(|a, b| crate::ids::fixed_order(&a.0, &b.0));
         uses
     }
 
@@ -532,7 +535,7 @@ impl Tracker {
         if let Some(shown) = activity {
             let writing = self.doing.iter().filter(|(a, _)| a.user_id == user && a.activity == shown);
             with = writing.filter_map(|(_, doing)| doing.with).collect();
-            with.sort_unstable();
+            with.sort_by(|a, b| crate::ids::fixed_order(&a.id, &b.id).then((a.agent, a.agents).cmp(&(b.agent, b.agents))));
             with.dedup();
         }
         let shown = PartyStatus {
@@ -558,7 +561,11 @@ impl Tracker {
     pub fn activities_for(&self, user: Id) -> Vec<PlaceActivity> {
         let mut list: Vec<PlaceActivity> =
             self.doing.iter().filter(|(_, d)| d.audience.contains(&user)).map(|(a, _)| *a).collect();
-        list.sort_by_key(|a| (a.channel_id, a.thread_root, a.user_id, a.activity));
+        // (In a steady order: an identifier says nothing of when what it names began.)
+        let key = |a: &PlaceActivity| {
+            (a.channel_id.to_string(), a.thread_root.map(|t| t.to_string()), a.user_id.to_string(), a.activity)
+        };
+        list.sort_by_cached_key(key);
         list
     }
 
@@ -601,7 +608,7 @@ impl Tracker {
         users.extend(self.ready.iter().copied());
         users.extend(self.elsewhere.iter().copied());
         let mut users: Vec<Id> = users.into_iter().collect();
-        users.sort_unstable();
+        users.sort_by(crate::ids::fixed_order);
         let mut statuses = Vec::new();
         let mut left = left;
         for user in users {
@@ -645,16 +652,14 @@ async fn ready_agents(state: &AppState) -> HashSet<Id> {
 /// `subagents` counts them for its limit, in live sessions and other work alike: never background commands). Only its
 /// work in this workspace (`here`): what it does in another is told there alone.
 fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
-    let ours = |seat: &crate::jobs::Seat| here.holds(seat.place.0);
-    let jobs = crate::jobs::snapshot()
+    let jobs = crate::jobs::snapshot_in(here.id)
         .into_iter()
-        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting))
-        .filter(|(seat, _)| ours(seat));
+        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting));
     let jobs: Vec<(crate::jobs::Seat, bool)> = jobs.collect();
     // (An agent's session is its own, wherever it is asked: what it does counts here when it works here.)
     let here_agents: HashSet<Id> = jobs.iter().map(|(seat, _)| seat.agent).collect();
     let activity = crate::resident::activity().into_iter().filter(|(agent, ..)| here_agents.contains(agent)).collect();
-    let using_tools = crate::jobs::using_tools().into_iter().filter(|(seat, _)| ours(seat)).collect();
+    let using_tools = crate::jobs::using_tools_in(here.id);
     let mut agents = at_work_among(activity, jobs, using_tools);
     for (agent, doing) in crate::agent_jobs::background(here.id) {
         agents.entry(agent).or_default().jobs = Some(doing);
@@ -681,7 +686,9 @@ pub(crate) fn at_work_among(
         *seats.entry(seat).or_default() |= !waiting;
     }
     let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
-    seats.sort_unstable_by_key(|(seat, _)| (seat.place, seat.agent));
+    seats.sort_by_cached_key(|(seat, _)| {
+        (seat.place.0.to_string(), seat.place.1.map(|t| t.to_string()), seat.agent.to_string())
+    });
     let mut agents: HashMap<Id, AtWork> = HashMap::new();
     // (Its subagents counted once, however many places it works in.)
     let mut counted: HashSet<Id> = HashSet::new();
@@ -726,7 +733,7 @@ async fn elsewhere(state: &AppState) -> Changes {
         let conn = state.db.conn().await;
         if let Ok(mut rows) = conn.query("SELECT id FROM users", ()).await {
             while let Ok(Some(row)) = rows.next().await {
-                if let Ok(id) = row.get::<Id>(0)
+                if let Ok(id) = row.id(0)
                     && others.contains(&id)
                 {
                     ours.insert(id);
@@ -745,7 +752,7 @@ async fn stored(db: &Db) -> Vec<(Id, Timestamp)> {
     };
     let mut seen = Vec::new();
     while let Ok(Some(row)) = rows.next().await {
-        if let (Ok(id), Ok(at)) = (row.get::<Id>(0), row.get::<Timestamp>(1)) {
+        if let (Ok(id), Ok(at)) = (row.id(0), row.get::<Timestamp>(1)) {
             seen.push((id, at));
         }
     }
@@ -851,12 +858,14 @@ mod tests {
     use polybius_protocol::Activity;
 
     use super::*;
+    use polybius_protocol::Id;
+    use crate::ids::{c, u};
 
-    const CY: Id = 1;
-    const ADA: Id = 2;
-    const AGENT: Id = 3;
-    const BO: Id = 4;
-    const ROBOT: Id = 5;
+    const CY: Id = crate::ids::PARTY[0];
+    const ADA: Id = crate::ids::PARTY[1];
+    const AGENT: Id = crate::ids::PARTY[2];
+    const BO: Id = crate::ids::PARTY[3];
+    const ROBOT: Id = crate::ids::PARTY[4];
 
     fn typing(user: Id, channel_id: Id) -> PlaceActivity {
         PlaceActivity { channel_id, thread_root: None, user_id: user, activity: Activity::Typing }
@@ -871,10 +880,10 @@ mod tests {
         // In the other workspace: Cy's page open, writing, and an agent at work.
         let mut there = Tracker::default();
         there.connect(1, CY, Device::Laptop, 1_000);
-        writes(&mut there, CY, 10, Some(person(ADA)), true);
-        there.agents(HashMap::from([(40, AtWork { thinking: true, ..AtWork::default() })]), 1_000);
+        writes(&mut there, CY, c(10), Some(person(ADA)), true);
+        there.agents(HashMap::from([(u(40), AtWork { thinking: true, ..AtWork::default() })]), 1_000);
         let connected = there.connected();
-        assert_eq!(connected, HashSet::from([CY, 40]));
+        assert_eq!(connected, HashSet::from([CY, u(40)]));
         // Here: both show elsewhere, told once, with nothing of what they do there.
         let mut here = Tracker::default();
         let changes = here.elsewhere(connected.clone(), 2_000);
@@ -891,13 +900,13 @@ mod tests {
         assert_eq!(here.status(CY, ADA, 4_000).presence, Presence::Online);
         // Gone from the other workspace: offline.
         here.elsewhere(HashSet::new(), 5_000);
-        assert!(!here.status(40, ADA, 5_000).elsewhere);
+        assert!(!here.status(u(40), ADA, 5_000).elsewhere);
     }
 
     #[test]
     fn an_agent_ready_to_work_shows_available_while_offline() {
         let mut tracker = Tracker::default();
-        let agent = 40;
+        let agent = u(40);
         assert!(!tracker.status(agent, ADA, 0).ready);
         // Set up and ready: available, told once.
         let changes = tracker.ready(HashSet::from([agent]), 1_000);
@@ -991,11 +1000,11 @@ mod tests {
         assert!(tracker.status(CY, ADA, 0).on.is_empty());
 
         // A phone only, then a laptop too: each said as it changes.
-        assert_eq!(kinds(&tracker.connect(1, CY, device(10, Phone, "iPhone"), 1_000).statuses[0].shown), [Phone]);
-        assert_eq!(kinds(&tracker.connect(2, CY, device(11, Laptop, "Mac"), 2_000).statuses[0].shown), [Phone, Laptop]);
+        assert_eq!(kinds(&tracker.connect(1, CY, device(u(10), Phone, "iPhone"), 1_000).statuses[0].shown), [Phone]);
+        assert_eq!(kinds(&tracker.connect(2, CY, device(u(11), Laptop, "Mac"), 2_000).statuses[0].shown), [Phone, Laptop]);
         // A second page on the same phone changes nothing; a second phone counts.
-        assert!(tracker.connect(3, CY, device(10, Phone, "iPhone"), 3_000).statuses.is_empty());
-        let two = tracker.connect(4, CY, device(12, Phone, "Pixel"), 3_000);
+        assert!(tracker.connect(3, CY, device(u(10), Phone, "iPhone"), 3_000).statuses.is_empty());
+        let two = tracker.connect(4, CY, device(u(12), Phone, "Pixel"), 3_000);
         assert_eq!(kinds(&two.statuses[0].shown), [Phone, Phone, Laptop]);
         // In order of kind, then name.
         let names: Vec<&str> = two.statuses[0].shown.on.iter().map(|d| d.name.as_str()).collect();
@@ -1018,7 +1027,7 @@ mod tests {
         assert_eq!(kinds(&idle.statuses[0].shown), [Phone, Laptop]);
 
         // The laptop said to be a desktop, renamed: its pages say so.
-        let (open, changes) = tracker.relabel(11, Desktop, "Studio", 700_000);
+        let (open, changes) = tracker.relabel(u(11), Desktop, "Studio", 700_000);
         assert_eq!(open, [2]);
         assert_eq!(changes.statuses[0].shown.on[1], OnDevice { kind: Desktop, name: "Studio".into() });
 
@@ -1039,39 +1048,39 @@ mod tests {
         let mut tracker = Tracker::default();
         let on = |id: Id, key: &str| OpenOn { id: Some(id), kind: Phone, name: "iPhone".into(), key: Some(key.into()) };
         // Safari and the home-screen app, kept as two devices of one phone: two shown.
-        tracker.connect(1, CY, on(10, "safari-key"), 1_000);
-        tracker.connect(2, CY, on(11, "app-key"), 1_000);
+        tracker.connect(1, CY, on(u(10), "safari-key"), 1_000);
+        tracker.connect(2, CY, on(u(11), "app-key"), 1_000);
         assert_eq!(tracker.status(CY, ADA, 1_000).on.len(), 2);
         // Made one: both pages are on it, one device shown.
-        let (open, _) = tracker.repoint(11, None, 10, Phone, "iPhone", 2_000);
+        let (open, _) = tracker.repoint(u(11), None, u(10), Phone, "iPhone", 2_000);
         assert_eq!(open, [2]);
         assert_eq!(tracker.status(CY, ADA, 2_000).on, [OnDevice { kind: Phone, name: "iPhone".into() }]);
-        assert_eq!(tracker.device(11, 2_000), None);
-        assert_eq!(tracker.device(10, 2_000), Some((Presence::Online, 1_000)));
+        assert_eq!(tracker.device(u(11), 2_000), None);
+        assert_eq!(tracker.device(u(10), 2_000), Some((Presence::Online, 1_000)));
         // The app split off again, as a device named apart: only its page moves.
-        let (open, _) = tracker.repoint(10, Some("app-key"), 12, Phone, "iPhone app", 3_000);
+        let (open, _) = tracker.repoint(u(10), Some("app-key"), u(12), Phone, "iPhone app", 3_000);
         assert_eq!(open, [2]);
         assert_eq!(tracker.status(CY, ADA, 3_000).on.len(), 2);
-        assert!(tracker.repoint(10, Some("no-such-key"), 13, Phone, "iPhone", 3_000).0.is_empty());
+        assert!(tracker.repoint(u(10), Some("no-such-key"), u(13), Phone, "iPhone", 3_000).0.is_empty());
     }
 
     #[test]
     fn each_device_open_or_not_and_when_last_used() {
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.device(10, 0), None);
-        tracker.connect(1, CY, device(10, Device::Phone, "iPhone"), 1_000);
-        tracker.connect(2, CY, device(10, Device::Phone, "iPhone"), 2_000);
+        assert_eq!(tracker.device(u(10), 0), None);
+        tracker.connect(1, CY, device(u(10), Device::Phone, "iPhone"), 1_000);
+        tracker.connect(2, CY, device(u(10), Device::Phone, "iPhone"), 2_000);
         tracker.connect(3, CY, Device::Laptop, 2_000);
-        assert_eq!(tracker.device(10, 3_000), Some((Presence::Online, 2_000)));
-        assert_eq!(tracker.device(10, 2_000 + IDLE_AFTER), Some((Presence::Idle, 2_000)));
+        assert_eq!(tracker.device(u(10), 3_000), Some((Presence::Online, 2_000)));
+        assert_eq!(tracker.device(u(10), 2_000 + IDLE_AFTER), Some((Presence::Idle, 2_000)));
         tracker.used(1, 5_000);
         // (A page that named no device is no device of record.)
-        assert_eq!(tracker.device_uses(), [(10, 5_000)]);
-        assert_eq!(tracker.connection_use(1), Some((10, 5_000)));
+        assert_eq!(tracker.device_uses(), [(u(10), 5_000)]);
+        assert_eq!(tracker.connection_use(1), Some((u(10), 5_000)));
         assert_eq!(tracker.connection_use(3), None);
         tracker.disconnect(1, 6_000);
         tracker.disconnect(2, 6_000);
-        assert_eq!(tracker.device(10, 6_000), None);
+        assert_eq!(tracker.device(u(10), 6_000), None);
     }
 
     #[test]
@@ -1102,7 +1111,7 @@ mod tests {
         // A client that says nothing, or something unknown: a laptop.
         assert_eq!(Device::named(None), Device::Laptop);
         assert_eq!(Device::named(Some("tablet")), Device::Laptop);
-        let new = serde_json::to_value(PartyStatus { presence: Presence::Idle, ..PartyStatus::default() }).unwrap();
+        let new = serde_json::to_value(PartyStatus { presence: Presence::Idle, ..PartyStatus::of(CY) }).unwrap();
         assert_eq!(new["presence"], "idle");
     }
 
@@ -1135,16 +1144,16 @@ mod tests {
     fn typing_lapses_unless_renewed() {
         let mut tracker = Tracker::default();
         tracker.connect(1, CY, Device::Laptop, 0);
-        let began = tracker.activity(typing(CY, 7), true, members(), 1_000);
+        let began = tracker.activity(typing(CY, c(7)), true, members(), 1_000);
         assert_eq!(began.activities.len(), 1);
         assert!(began.activities[0].1);
         assert_eq!(&*began.activities[0].2, &[CY, ADA]);
         assert_eq!(began.statuses[0].shown.activity, Some(Activity::Typing));
-        assert_eq!(tracker.activities_for(ADA), vec![typing(CY, 7)]);
+        assert_eq!(tracker.activities_for(ADA), vec![typing(CY, c(7))]);
         assert!(tracker.activities_for(AGENT).is_empty());
 
         // Renewed, it says nothing new and lasts on.
-        assert_eq!(tracker.activity(typing(CY, 7), true, members(), 6_000), Changes::default());
+        assert_eq!(tracker.activity(typing(CY, c(7)), true, members(), 6_000), Changes::default());
         assert_eq!(tracker.sweep(1_000 + ACTIVITY_LASTS), Changes::default());
         // Not renewed, it lapses: its members hear it ended, and everyone that it did.
         let lapsed = tracker.sweep(6_000 + ACTIVITY_LASTS);
@@ -1154,18 +1163,18 @@ mod tests {
         assert!(tracker.activities_for(ADA).is_empty());
 
         // Ended by the client, it ends at once; ending it again says nothing.
-        tracker.activity(typing(CY, 7), true, members(), 20_000);
-        let ended = tracker.activity(typing(CY, 7), false, members(), 21_000);
+        tracker.activity(typing(CY, c(7)), true, members(), 20_000);
+        let ended = tracker.activity(typing(CY, c(7)), false, members(), 21_000);
         assert_eq!(ended.activities.len(), 1);
-        assert_eq!(tracker.activity(typing(CY, 7), false, members(), 22_000), Changes::default());
+        assert_eq!(tracker.activity(typing(CY, c(7)), false, members(), 22_000), Changes::default());
     }
 
     #[test]
     fn what_shows_first_and_what_leaving_ends() {
         let mut tracker = Tracker::default();
         tracker.connect(1, CY, Device::Laptop, 0);
-        tracker.activity(typing(CY, 7), true, members(), 1_000);
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 8) };
+        tracker.activity(typing(CY, c(7)), true, members(), 1_000);
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, c(8)) };
         let changes = tracker.activity(recording, true, members(), 1_000);
         assert_eq!(changes.statuses[0].shown.activity, Some(Activity::Recording));
         // Leaving ends all they were doing.
@@ -1204,9 +1213,10 @@ mod tests {
         assert_eq!((idle.statuses[0].shown.thinking, idle.statuses[0].shown.subagents), (false, 0));
         assert_eq!(tracker.agents(HashMap::new(), 8), Changes::default());
         // A kind a page does not know (one open since before an update) reads as working.
-        let new = serde_json::to_value(PartyStatus { tool: Some(ToolUse::Delegating), ..PartyStatus::default() }).unwrap();
+        let new = serde_json::to_value(PartyStatus { tool: Some(ToolUse::Delegating), ..PartyStatus::of(CY) }).unwrap();
         assert_eq!(new["tool"], "delegating");
-        let unknown: PartyStatus = serde_json::from_str(r#"{"user_id":3,"presence":"online","tool":"juggling"}"#).unwrap();
+        let unknown: PartyStatus =
+            serde_json::from_value(serde_json::json!({"user_id": AGENT, "presence": "online", "tool": "juggling"})).unwrap();
         assert_eq!(unknown.tool, Some(ToolUse::Working));
     }
 
@@ -1284,11 +1294,11 @@ mod tests {
         let shown = &ended.statuses[0].shown;
         assert_eq!((shown.presence, shown.thinking, shown.tool), (Presence::Online, false, Some(ToolUse::Building)));
         tracker.agents(building, 2_000 + 2 * IDLE_AFTER);
-        assert_eq!(tracker.status(AGENT, 1, 2_000 + 2 * IDLE_AFTER).presence, Presence::Online);
+        assert_eq!(tracker.status(AGENT, u(1), 2_000 + 2 * IDLE_AFTER).presence, Presence::Online);
         // A turn of its running meanwhile shows its own doing.
         let both = HashMap::from([(AGENT, AtWork { thinking: true, jobs: Some(ToolUse::Running), ..AtWork::default() })]);
         tracker.agents(both, 3_000 + 2 * IDLE_AFTER);
-        assert_eq!(tracker.status(AGENT, 1, 3_000 + 2 * IDLE_AFTER).tool, None);
+        assert_eq!(tracker.status(AGENT, u(1), 3_000 + 2 * IDLE_AFTER).tool, None);
         // The job ends with the turn: offline, last online then.
         let gone = tracker.agents(HashMap::new(), 4_000 + 2 * IDLE_AFTER);
         assert_eq!(gone.statuses[0].shown.presence, Presence::Offline);
@@ -1314,7 +1324,7 @@ mod tests {
         assert_eq!(tracker.status(AGENT, CY, 1_000).last_online, Some(500));
         // Writing through its draft as its turn ends: online while it shows.
         tracker.agents(at_work(true, 0), 1_000);
-        tracker.activity(typing(AGENT, 7), true, members(), 1_500);
+        tracker.activity(typing(AGENT, c(7)), true, members(), 1_500);
         let turn_over = tracker.agents(HashMap::new(), 2_000);
         assert_eq!(turn_over.statuses[0].shown.presence, Presence::Online);
         assert!(turn_over.left.is_empty());
@@ -1326,8 +1336,8 @@ mod tests {
 
         // Writing that ends before its turn does: last online as the turn ended.
         tracker.agents(at_work(true, 0), 20_000);
-        tracker.activity(typing(AGENT, 7), true, members(), 21_000);
-        tracker.activity(typing(AGENT, 7), false, members(), 22_000);
+        tracker.activity(typing(AGENT, c(7)), true, members(), 21_000);
+        tracker.activity(typing(AGENT, c(7)), false, members(), 22_000);
         assert_eq!(tracker.agents(HashMap::new(), 25_000).left, vec![(AGENT, 25_000)]);
     }
 
@@ -1338,8 +1348,8 @@ mod tests {
         let reading = HashMap::from([(AGENT, AtWork { thinking: true, tool: Some(ToolUse::Reading), ..AtWork::default() })]);
         tracker.agents(reading, 1_000);
         // Its draft changed, twice: writing shows first, as long after the last change as a person's.
-        tracker.activity_for(typing(AGENT, 7), true, members(), 2_000, lasts);
-        tracker.activity_for(typing(AGENT, 7), true, members(), 3_000, lasts);
+        tracker.activity_for(typing(AGENT, c(7)), true, members(), 2_000, lasts);
+        tracker.activity_for(typing(AGENT, c(7)), true, members(), 3_000, lasts);
         assert_eq!(tracker.status(AGENT, CY, 3_000).activity, Some(Activity::Typing));
         assert!(tracker.sweep(2_000 + lasts).statuses.is_empty());
         // Untouched since, it lapses while its turn goes on: what its turn does shows again.
@@ -1355,18 +1365,16 @@ mod tests {
         tracker.used(1, 2_000);
         tracker.agents(at_work(true, 1), 3_000);
         // When each was last active: a person's last use; an agent's now, while its turn runs.
-        let mut kept = tracker.to_keep(4_000);
-        kept.sort_unstable();
-        assert_eq!(kept, vec![(CY, 2_000), (AGENT, 4_000)]);
+        let kept: HashSet<(Id, Timestamp)> = tracker.to_keep(4_000).into_iter().collect();
+        assert_eq!(kept, [(CY, 2_000), (AGENT, 4_000)].into());
         // Its turn over, its subagent still at work: when its turn ended.
         tracker.agents(at_work(false, 1), 5_000);
-        let mut kept = tracker.to_keep(9_000);
-        kept.sort_unstable();
-        assert_eq!(kept, vec![(CY, 2_000), (AGENT, 5_000)]);
+        let kept: HashSet<(Id, Timestamp)> = tracker.to_keep(9_000).into_iter().collect();
+        assert_eq!(kept, [(CY, 2_000), (AGENT, 5_000)].into());
     }
 
     fn person(id: Id) -> Party {
-        Party { id, ..Party::default() }
+        Party { id, agent: false, agents: false }
     }
 
     fn agent(id: Id) -> Party {
@@ -1407,7 +1415,8 @@ mod tests {
     }
 
     fn conversation(kind: &str, members: &[Id]) -> Channel {
-        let channel = serde_json::json!({ "id": 7, "kind": kind, "name": "", "topic": "", "members": members });
+        let channel =
+            serde_json::json!({ "id": c(7), "kind": kind, "name": "", "topic": "", "created_by": CY, "members": members });
         serde_json::from_value(channel).unwrap()
     }
 
@@ -1443,7 +1452,7 @@ mod tests {
         assert_eq!(words(&tracker, CY, ADA), None);
 
         // Cy writes to Ada: Ada is written to, everyone else sees him write to others.
-        let changes = writes(&mut tracker, CY, 10, Some(person(ADA)), true);
+        let changes = writes(&mut tracker, CY, c(10), Some(person(ADA)), true);
         assert_eq!(changes.statuses[0].seen_by(ADA).writing_to, Some(WritingTo::You));
         assert_eq!(changes.statuses[0].seen_by(BO).writing_to, Some(WritingTo::Others));
         // (What everyone is told the same way never says to whom.)
@@ -1451,34 +1460,34 @@ mod tests {
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::Others));
 
         // And to the agent at once: Ada still first, the agent written to, the others see him write to an agent.
-        writes(&mut tracker, CY, 11, Some(agent(AGENT)), true);
+        writes(&mut tracker, CY, c(11), Some(agent(AGENT)), true);
         assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::You));
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
 
         // In a channel only: a channel, for all.
-        writes(&mut tracker, CY, 10, None, false);
-        writes(&mut tracker, CY, 11, None, false);
-        let changes = writes(&mut tracker, CY, 12, None, true);
+        writes(&mut tracker, CY, c(10), None, false);
+        writes(&mut tracker, CY, c(11), None, false);
+        let changes = writes(&mut tracker, CY, c(12), None, true);
         for viewer in [ADA, AGENT, BO] {
             assert_eq!(changes.statuses[0].seen_by(viewer).writing_to, Some(WritingTo::Channel));
         }
         // Recording somewhere shows before writing, and says for whom it records, not to whom he writes: here, in a
         // channel.
-        writes(&mut tracker, CY, 10, Some(person(ADA)), true);
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 13) };
+        writes(&mut tracker, CY, c(10), Some(person(ADA)), true);
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, c(13)) };
         tracker.activity(recording, true, members(), 1_000);
         assert_eq!(tracker.status(CY, ADA, 1_000).activity, Some(Activity::Recording));
         assert_eq!(words(&tracker, CY, ADA), Some(WritingTo::Channel));
         // Recording for an agent, or attaching a file for it: for an agent, as writing to it.
         tracker.activity(recording, false, members(), 1_000);
         let for_agent = Audience { members: Arc::from(vec![CY, AGENT]), with: Some(agent(AGENT)) };
-        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, 11) };
+        let recording = PlaceActivity { activity: Activity::Recording, ..typing(CY, c(11)) };
         tracker.activity(recording, true, for_agent.clone(), 1_000);
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
         assert_eq!(words(&tracker, CY, AGENT), Some(WritingTo::You));
         tracker.activity(recording, false, for_agent.clone(), 1_000);
-        let attaching = PlaceActivity { activity: Activity::Attaching, ..typing(CY, 11) };
+        let attaching = PlaceActivity { activity: Activity::Attaching, ..typing(CY, c(11)) };
         tracker.activity(attaching, true, for_agent, 1_000);
         assert_eq!(tracker.status(CY, BO, 1_000).activity, Some(Activity::Attaching));
         assert_eq!(words(&tracker, CY, BO), Some(WritingTo::Agent));
@@ -1488,12 +1497,12 @@ mod tests {
     fn an_agent_writes_through_its_draft_like_anyone() {
         let mut tracker = Tracker::default();
         // To another agent: huddling for people, written to for that agent.
-        writes(&mut tracker, AGENT, 20, Some(fellow(ROBOT)), true);
+        writes(&mut tracker, AGENT, c(20), Some(fellow(ROBOT)), true);
         assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::Agents));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::You));
         // To Cy instead: written to for him, to others for Ada and the other agent.
-        writes(&mut tracker, AGENT, 20, None, false);
-        writes(&mut tracker, AGENT, 21, Some(person(CY)), true);
+        writes(&mut tracker, AGENT, c(20), None, false);
+        writes(&mut tracker, AGENT, c(21), Some(person(CY)), true);
         assert_eq!(words(&tracker, AGENT, CY), Some(WritingTo::You));
         assert_eq!(words(&tracker, AGENT, ADA), Some(WritingTo::Others));
         assert_eq!(words(&tracker, AGENT, ROBOT), Some(WritingTo::Others));
@@ -1503,11 +1512,11 @@ mod tests {
     fn moving_elsewhere_is_a_change_to_tell() {
         // Writing to Ada, then to Bo as well, then to Bo only: writing all along, but Ada and Bo each see it change.
         let mut tracker = Tracker::default();
-        writes(&mut tracker, CY, 10, Some(person(ADA)), true);
-        let changes = writes(&mut tracker, CY, 14, Some(person(BO)), true);
+        writes(&mut tracker, CY, c(10), Some(person(ADA)), true);
+        let changes = writes(&mut tracker, CY, c(14), Some(person(BO)), true);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].seen_by(BO).writing_to, Some(WritingTo::You));
-        let changes = writes(&mut tracker, CY, 10, None, false);
+        let changes = writes(&mut tracker, CY, c(10), None, false);
         assert_eq!(changes.statuses.len(), 1);
         assert_eq!(changes.statuses[0].shown.activity, Some(Activity::Typing));
         assert_eq!(changes.statuses[0].seen_by(ADA).writing_to, Some(WritingTo::Others));
@@ -1530,14 +1539,14 @@ mod tests {
         let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         {
             let conn = db.conn().await;
-            conn.execute("INSERT INTO users (id, username, display_name, created_at) VALUES (1, 'cy', 'Cy', 0)", ())
+            conn.execute("INSERT INTO users (id, username, display_name, created_at) VALUES (?1, 'cy', 'Cy', 0)", [u(1)])
                 .await
                 .unwrap();
         }
         assert!(stored(&db).await.is_empty());
-        store(&db, &[(1, 5_000)]).await;
-        store(&db, &[(1, 4_000)]).await;
-        assert_eq!(stored(&db).await, vec![(1, 5_000)]);
+        store(&db, &[(u(1), 5_000)]).await;
+        store(&db, &[(u(1), 4_000)]).await;
+        assert_eq!(stored(&db).await, vec![(u(1), 5_000)]);
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }

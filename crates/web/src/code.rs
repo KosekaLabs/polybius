@@ -304,7 +304,7 @@ enum Shape {
 /// The conversation's repository, inside the Files pane's content: a code file, a folder of any branch, the history,
 /// a commit, the pull requests.
 pub fn repository(store: Store) -> View {
-    let channel = store.current.get_untracked().unwrap_or_default();
+    let Some(channel) = store.current.get_untracked() else { return view! {} };
     let repository = create_selector(move || store.channel(channel).and_then(|c| c.repository));
     let info = create_signal(Load::<RepositoryView>::Loading);
     // A note saves as one types: the repository is read again once this channel's files have been quiet a while, so

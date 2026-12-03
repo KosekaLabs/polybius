@@ -132,16 +132,23 @@ async fn a_workspace_from_the_first_schema_migrates_to_the_current_one_with_its_
         .unwrap();
     }
     let db = migrate_used(&path, crate::db::MIGRATIONS, OLDEST).await;
-    assert_eq!(texts(&db, "SELECT username || ' ' || display_name FROM users WHERE id IN (1, 2) ORDER BY id").await, [
-        "ada Ada", "bo Bo"
-    ]);
-    assert_eq!(texts(&db, "SELECT name || ' · ' || topic FROM channels WHERE id = 1").await, ["design · Shapes and colours"]);
-    assert_eq!(texts(&db, "SELECT user_id FROM members WHERE channel_id = 1 ORDER BY user_id").await, ["1", "2"]);
-    assert_eq!(
-        texts(&db, "SELECT author_id || ': ' || body || ' (' || coalesce(thread_root, '-') || ')' FROM messages WHERE id IN (1, 2) ORDER BY id")
-            .await,
-        ["1: Hello, Bo. (-)", "2: Hello, Ada! (1)"]
+    // (People named by identifiers since, the ones made from their numbers, as the accounts name them.)
+    let (ada, bo) = (crate::ids::u(1), crate::ids::u(2));
+    let sql = format!("SELECT username || ' ' || display_name FROM users WHERE id IN ('{ada}', '{bo}') ORDER BY created_at");
+    assert_eq!(texts(&db, &sql).await, ["ada Ada", "bo Bo"]);
+    // (Channels named by identifiers since, the ones made from their numbers.)
+    let design = crate::ids::c(1);
+    let sql = format!("SELECT name || ' · ' || topic FROM channels WHERE id = '{design}'");
+    assert_eq!(texts(&db, &sql).await, ["design · Shapes and colours"]);
+    let sql = format!("SELECT user_id FROM members WHERE channel_id = '{design}' ORDER BY joined_at");
+    assert_eq!(texts(&db, &sql).await, [ada.to_string(), bo.to_string()]);
+    // (Messages named by identifiers since, the ones made from their numbers.)
+    let (one, two) = (crate::ids::m(1), crate::ids::m(2));
+    let sql = format!(
+        "SELECT author_id || ': ' || body || ' (' || coalesce(thread_root, '-') || ')' FROM messages
+         WHERE id IN ('{one}', '{two}') ORDER BY created_at"
     );
+    assert_eq!(texts(&db, &sql).await, [format!("{ada}: Hello, Bo. (-)"), format!("{bo}: Hello, Ada! ({one})")]);
     drop(db);
     // And every row of every table reads, as an update's rehearsal reads them.
     let read = Db::rehearse(&path, crate::db::MIGRATIONS).await.unwrap();
@@ -169,15 +176,14 @@ async fn the_accounts_from_the_first_schema_migrate_to_the_current_one_with_thei
         .unwrap();
     }
     let db = migrate_used(&path, ACCOUNT_MIGRATIONS, OLDEST).await;
-    assert_eq!(texts(&db, "SELECT slug || ' ' || name || ' ' || folder FROM workspaces WHERE id = 1").await, [
-        "main Main abcdefghijkl"
-    ]);
-    assert_eq!(texts(&db, "SELECT username || ' ' || is_agent FROM users WHERE id IN (1, 2) ORDER BY id").await, [
-        "ada 0", "claude 1"
-    ]);
-    assert_eq!(texts(&db, "SELECT user_id || ' ' || role FROM workspace_members WHERE workspace_id = 1 ORDER BY user_id").await, [
-        "1 head", "2 agent"
-    ]);
+    // (Named by identifiers since, the ones made from their numbers, as each workspace names its people.)
+    let (main, ada, claude) = (crate::ids::w(1), crate::ids::u(1), crate::ids::u(2));
+    let sql = format!("SELECT slug || ' ' || name || ' ' || folder FROM workspaces WHERE id = '{main}'");
+    assert_eq!(texts(&db, &sql).await, ["main Main abcdefghijkl"]);
+    let sql = format!("SELECT username || ' ' || is_agent FROM users WHERE id IN ('{ada}', '{claude}') ORDER BY created_at");
+    assert_eq!(texts(&db, &sql).await, ["ada 0", "claude 1"]);
+    let sql = format!("SELECT user_id || ' ' || role FROM workspace_members WHERE workspace_id = '{main}' ORDER BY joined_at");
+    assert_eq!(texts(&db, &sql).await, [format!("{ada} head"), format!("{claude} agent")]);
     drop(db);
     let read = Db::rehearse(&path, ACCOUNT_MIGRATIONS).await.unwrap();
     assert_eq!(read.after, ACCOUNT_MIGRATIONS.len());

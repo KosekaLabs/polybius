@@ -7,7 +7,7 @@
 //! a separate program it runs stays separate. Every command gets a clean environment (no system or global config, no
 //! prompt) and only arguments checked here, so nothing a person types becomes an option.
 
-use polybius_protocol::words::words;
+use polybius_protocol::{Id, words::words};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::IpAddr,
@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use polybius_protocol::{
-    ChangeKind, Channel, ChannelKind, CommitDetail, CommitPage, CommitSummary, Compare, FileChange, GitRef, Id,
+    ChangeKind, Channel, ChannelKind, CommitDetail, CommitPage, CommitSummary, Compare, FileChange, GitRef,
     ImportRepository, Mergeable, Repository, RepositoryView, Tree, TreeEntry, TreeEntryKind, User,
 };
 use serde::Deserialize;
@@ -38,7 +38,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     chat::{accessible_channel, channel_by_id},
-    db::now,
+    db::{RowIds, now},
     error::{ApiError, ApiResult, to_completion},
     layout::Layout,
 };
@@ -266,7 +266,7 @@ impl Git {
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut found: Vec<(Id, PathBuf)> =
             paths.iter().filter(|(_, path)| path.is_dir()).map(|(id, path)| (*id, path.clone())).collect();
-        found.sort();
+        found.sort_by(|a, b| crate::ids::fixed_order(&a.0, &b.0));
         found
     }
 
@@ -1100,8 +1100,8 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
     repository_name_among(&channel.name, channel.kind, channel.id, &taken).ok_or(ApiError::Internal)
 }
 
-/// The name a repository takes from its conversation's slug `slug` (its kind `kind`, its number `id`), when the other
-/// repositories have the names `taken`: the slug as letters, digits and hyphens, else with the conversation's number,
+/// The name a repository takes from its conversation's slug `slug` (its kind `kind`, its identifier `id`), when the other
+/// repositories have the names `taken`: the slug as letters, digits and hyphens, else with the conversation's identifier,
 /// else with a counter after that, the first that is free. None when none is.
 pub(crate) fn repository_name_among(slug: &str, kind: ChannelKind, id: Id, taken: &HashSet<String>) -> Option<String> {
     let mut name = String::new();
@@ -1197,7 +1197,7 @@ pub async fn place_all(db: &crate::db::Db, git: &Git) -> ApiResult<()> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT id FROM channels", ()).await?;
     while let Some(row) = rows.next().await? {
-        git.place(row.get(0)?);
+        git.place(row.id(0)?);
     }
     Ok(())
 }
@@ -1212,7 +1212,7 @@ pub async fn establish_all(state: &AppState) -> ApiResult<()> {
         let mut rows = conn.query("SELECT id FROM channels", ()).await?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            ids.push(row.get(0)?);
+            ids.push(row.id(0)?);
         }
         ids
     };
@@ -1297,9 +1297,10 @@ fn import_source(raw: &str) -> ApiResult<(String, String, u16)> {
 pub async fn import(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<ImportRepository>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let (url, host, port) = import_source(&form.url)?;
         let token = form.token.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -1425,8 +1426,9 @@ pub async fn import(
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<RepositoryView>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, repository, path) = hosted(&state, id, &me).await?;
     let ran = state
         .git
@@ -1476,9 +1478,10 @@ pub struct At {
 pub async fn tree(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(at): Query<At>,
 ) -> ApiResult<Json<Tree>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let commit = state.git.resolve(&repo, at.rev.as_deref().unwrap_or("HEAD")).await?;
     let path = clean_path(at.path.as_deref().unwrap_or_default())?;
@@ -1523,9 +1526,10 @@ pub async fn tree(
 pub async fn blob(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(at): Query<At>,
 ) -> ApiResult<Response> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let commit = state.git.resolve(&repo, at.rev.as_deref().unwrap_or("HEAD")).await?;
     let path = clean_path(at.path.as_deref().unwrap_or_default())?;
@@ -1578,9 +1582,10 @@ pub struct History {
 pub async fn commits(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(history): Query<History>,
 ) -> ApiResult<Json<CommitPage>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let commit = state.git.resolve(&repo, history.rev.as_deref().unwrap_or("HEAD")).await?;
     let path = clean_path(history.path.as_deref().unwrap_or_default())?;
@@ -1603,8 +1608,9 @@ pub async fn commits(
 pub async fn commit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path((id, rev)): Path<(Id, String)>,
+    Path((id, rev)): Path<(polybius_protocol::Named, String)>,
 ) -> ApiResult<Json<CommitDetail>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let commit = state.git.resolve(&repo, &rev).await?;
     let meta = state
@@ -1665,9 +1671,10 @@ pub struct Branches {
 pub async fn compare(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Query(branches): Query<Branches>,
 ) -> ApiResult<Json<Compare>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let target = state.git.branch(&repo, &branches.target).await?;
     let source = state.git.branch(&repo, &branches.source).await?;
@@ -1768,6 +1775,7 @@ fn split_patches(text: &str) -> Vec<Patch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     #[test]
     fn imports_reach_only_the_internet() {
@@ -1874,7 +1882,7 @@ mod tests {
 
     fn someone(github: Option<(&str, i64)>) -> User {
         User {
-            id: 7,
+            id: u(7),
             username: "ada".into(),
             display_name: "Ada <Lovelace>".into(),
             role: polybius_protocol::Role::Member,
@@ -1962,24 +1970,23 @@ mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0)",
-                (),
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES (?1, 'ada', 'Ada', 'head', 0, 1)",
+                [u(1)],
             )
             .await
             .unwrap();
-        let ada = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
+        let ada = crate::auth::user_by_id(&state.db, u(1)).await.unwrap().unwrap();
         (state, ada)
     }
 
     /// A channel, its repository made.
     async fn channel(state: &AppState, name: &str) -> Id {
         let conn = state.db.conn().await;
-        conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
-            .await
-            .unwrap();
+        let made = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', ?2, ?3, 0)";
+        conn.execute(made, (crate::ids::new(), name, u(1))).await.unwrap();
         let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
-        let id: Id = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        let id = rows.next().await.unwrap().unwrap().id(0).unwrap();
         drop(rows);
         drop(conn);
         establish(state, id).await.unwrap();

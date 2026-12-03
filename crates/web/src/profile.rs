@@ -1259,7 +1259,7 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
     };
     let scope = if store.may(access::Act::ReachEveryChannel) {
         tr("As a head, you see all of their projects and conversations.")
-    } else if store.me_id() == data.party {
+    } else if store.is_me(data.party) {
         tr("Others see only what they share with you.")
     } else {
         tr("Only the projects and conversations you share with them count.")
@@ -1271,13 +1271,14 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::u;
 
     #[test]
     fn a_profile_says_what_they_run_as_far_as_one_shares_it() {
-        let user = |id: Id, role: Role| User {
-            id,
-            username: format!("u{id}"),
-            display_name: format!("U{id}"),
+        let user = |n: i64, role: Role| User {
+            id: u(n),
+            username: format!("u{n}"),
+            display_name: format!("U{n}"),
             role,
             is_agent: role == Role::Agent,
             avatar: None,
@@ -1287,17 +1288,17 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let channel = |id: Id, name: &str, members: &[Id], leads: &[Id]| Channel {
-            id,
+        let channel = |n: i64, name: &str, members: &[i64], leads: &[i64]| Channel {
+            id: polybius_protocol::testing::c(n),
             kind: ChannelKind::Channel,
             name: name.to_lowercase(),
             display_name: name.to_owned(),
             topic: String::new(),
-            members: members.to_vec(),
+            members: members.iter().copied().map(u).collect(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
-            leads: leads.to_vec(),
+            leads: leads.iter().copied().map(u).collect(),
             picture: None,
             archived_at: None,
             versioning: Default::default(),

@@ -22,6 +22,7 @@ use super::{
     run::{Out, run},
 };
 use crate::{
+    ids::{c, m},
     harness::{Harness, HarnessEvent, SessionSpec, ToolKind},
     providers::Api,
 };
@@ -409,7 +410,7 @@ async fn a_resident_session_runs_through_polybius_as_claude_codes_does() {
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command.args(["harness::native::tests::native_harness_process", "--exact", "--test-threads=1", "-q"]);
     command.env("POLYBIUS_NATIVE_CONFIG", &path);
-    let place: crate::jobs::Place = (91, None);
+    let place: crate::jobs::Place = (c(91), None);
     let seat = crate::jobs::Seat::new(place, users[3].id);
     let _turn = crate::resident::tests::agent_turn(users[3].id).await;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -882,8 +883,8 @@ async fn an_anthropic_conversation_compacted_with_its_cache_and_the_open_request
     let (state, data, users) = crate::agent_tools::tests::workspace("native-compact-anthropic").await;
     let (bo, claude) = (&users[1], &users[3]);
     // Bo asked the agent in #team's thread of message 1: the request is open.
-    crate::pending::accept(&state.db, 2, (3, Some(1)), bo.id, claude.id).await;
-    let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
+    crate::pending::accept(&state.db, m(2), (c(3), Some(m(1))), bo.id, claude.id).await;
+    let caller = crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
     let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();
     let folder = folder("compact-anthropic");
     earlier(&folder, 8, 0, 20_000);
@@ -930,7 +931,12 @@ async fn an_anthropic_conversation_compacted_with_its_cache_and_the_open_request
     // The conversation went on from the summary, the request open listed as the server keeps it.
     let first = going_on["messages"][0]["content"][0]["text"].as_str().unwrap();
     assert!(first.starts_with("<summary>\nSummarised.\n</summary>"), "{first}");
-    assert!(first.contains("The requests open for you, as Polybius lists them:\n- message 2 in #team, thread 1, from @bo, open since "), "{first}");
+    let open = format!(
+        "The requests open for you, as Polybius lists them:\n- message {} in #team, thread {}, from @bo, open since ",
+        crate::ids::m(2),
+        crate::ids::m(1)
+    );
+    assert!(first.contains(&open), "{first}");
     // What the summary's request took, measured, is counted as any request, and with the turn.
     let spent = crate::harness::Spent { message: Some("msg_s".into()), input: 12, cache_read: 45_000, cache_write: 300, output: 900, subagent: false };
     assert!(events.contains(&HarnessEvent::Spent(spent)), "{events:?}");
@@ -948,17 +954,19 @@ async fn an_anthropic_conversation_compacted_with_its_cache_and_the_open_request
 async fn the_server_lists_the_requests_open_for_a_session() {
     let (state, data, users) = crate::agent_tools::tests::workspace("native-requests").await;
     let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
-    crate::pending::accept(&state.db, 2, (3, Some(1)), bo.id, claude.id).await;
-    crate::pending::accept(&state.db, 3, (3, Some(1)), ada.id, claude.id).await;
-    crate::pending::accept(&state.db, 4, (1, None), ada.id, claude.id).await;
-    crate::pending::accept(&state.db, 5, (3, Some(1)), ada.id, 99).await;
-    let caller = crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) };
+    crate::pending::accept(&state.db, m(2), (c(3), Some(m(1))), bo.id, claude.id).await;
+    crate::pending::accept(&state.db, m(3), (c(3), Some(m(1))), ada.id, claude.id).await;
+    crate::pending::accept(&state.db, m(4), (c(1), None), ada.id, claude.id).await;
+    crate::pending::accept(&state.db, m(5), (c(3), Some(m(1))), ada.id, crate::ids::u(99)).await;
+    let caller = crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) };
     let answer = crate::context::requests(&state, &caller).await;
     assert_eq!(answer["ok"], true);
     // (The agent's one session's, whatever place; never another agent's.)
     let listed = answer["requests"].as_array().unwrap();
-    assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 3, 4]);
-    assert_eq!((listed[0]["place"].as_str(), listed[0]["asker"].as_str()), (Some("#team, thread 1"), Some("@bo")));
+    let messages: Vec<&str> = listed.iter().map(|r| r["message"].as_str().unwrap()).collect();
+    assert_eq!(messages, [m(2).as_str(), m(3).as_str(), m(4).as_str()]);
+    let thread = format!("#team, thread {}", m(1));
+    assert_eq!((listed[0]["place"].as_str(), listed[0]["asker"].as_str()), (Some(thread.as_str()), Some("@bo")));
     assert_eq!(listed[2]["place"].as_str(), Some("#general"));
     assert!(listed[0]["since"].as_str().unwrap().contains('('));
     // Over the socket, as the harness asks it.
@@ -967,8 +975,8 @@ async fn the_server_lists_the_requests_open_for_a_session() {
     let over = workspace.ask(json!({ "gate": "requests" }), Some(Duration::from_secs(10))).await.unwrap();
     assert_eq!(over["requests"], answer["requests"]);
     // Answered, a request is no longer open.
-    crate::pending::answered(&state.db, claude.id, &[2]).await;
-    let answer = crate::context::requests(&state, &crate::agent_tools::Caller { place: Some((3, Some(1))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
+    crate::pending::answered(&state.db, claude.id, &[m(2)]).await;
+    let answer = crate::context::requests(&state, &crate::agent_tools::Caller { place: Some((c(3), Some(m(1)))), ..crate::agent_tools::tests::caller(&users, 1) }).await;
     assert_eq!(answer["requests"].as_array().unwrap().len(), 2);
     // From wherever the session is asked: the same.
     assert_eq!(crate::context::requests(&state, &crate::agent_tools::tests::caller(&users, 1)).await["requests"], answer["requests"]);
@@ -1095,14 +1103,15 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review").await;
     // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
     // have the same ids, in workspaces of their own.)
-    let agent = 9_931;
+    let agent = crate::ids::u(9_931);
     let seat = agent;
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r1" })).await;
     assert_eq!(gate["ok"], true);
     for event in &events {
         crate::subagents::took(seat, event);
     }
-    let review = crate::subagents::review_for(seat, 0, "k3j9x0aq2m7b").expect("counted as a review");
+    let task = polybius_protocol::Id::constant("k3j9x0aq2m7b");
+    let review = crate::subagents::review_for(seat, 0, task).expect("counted as a review");
     assert_eq!(review.description, "Review the change");
     crate::subagents::ended(seat);
     drop(state);
@@ -1126,14 +1135,15 @@ async fn a_review_that_fails_counts_as_no_review() {
     let (state, data, _) = crate::agent_tools::tests::workspace("native-review-failed").await;
     // (An agent of this test's own: the gate counts each agent's subagents wherever they run, and other tests' agents
     // have the same ids, in workspaces of their own.)
-    let agent = 9_932;
+    let agent = crate::ids::u(9_932);
     let seat = agent;
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r2" })).await;
     assert_eq!(gate["ok"], true);
     for event in &events {
         crate::subagents::took(seat, event);
     }
-    assert_eq!(crate::subagents::review_for(seat, 0, "k3j9x0aq2m7b"), None, "a failed review is no review");
+    let task = polybius_protocol::Id::constant("k3j9x0aq2m7b");
+    assert_eq!(crate::subagents::review_for(seat, 0, task), None, "a failed review is no review");
     // Nor does it hold a seat against the limit any more.
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r3" })).await;
     assert_eq!(gate["ok"], true);

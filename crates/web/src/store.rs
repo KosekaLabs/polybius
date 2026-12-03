@@ -11,7 +11,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
-    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, User, Workspace,
+    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, Timestamp, User, Workspace,
     access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
@@ -349,13 +349,15 @@ pub struct Store {
     /// reads their list again.
     pub terminals_version: Signal<u32>,
     /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
-    pub browser_tabs_version: Signal<(Id, u32)>,
+    /// The agent whose tabs changed last (none yet), and how many changes there were.
+    pub browser_tabs_version: Signal<(Option<Id>, u32)>,
     /// The calls under way in one's conversations, by conversation (`calls.rs`).
     pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
     /// The call this page is in, if any.
     pub in_call: Signal<Option<crate::calls::InCall>>,
-    /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
-    pub devices_changed: Signal<(Id, u32)>,
+    /// The person whose devices changed last (none yet), and how many changes there were: what lists their devices
+    /// reads them again.
+    pub devices_changed: Signal<(Option<Id>, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
     pub code_focus: Signal<Option<Id>>,
     /// The comments on lines being written, by pull request.
@@ -504,9 +506,10 @@ impl Shown {
     }
 }
 
-/// A page of a place's messages, oldest first: its latest, or those before the message `before`.
-async fn page(place: Place, before: Option<Id>) -> api::ApiResult<Vec<Message>> {
-    let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
+/// A page of a place's messages, oldest first: its latest, or those posted before the moment `before` (a message's
+/// `created_at`, its place in the order).
+async fn page(place: Place, before: Option<Timestamp>) -> api::ApiResult<Vec<Message>> {
+    let before = before.map(|at| format!("&before={at}")).unwrap_or_default();
     page_where(place, &before).await
 }
 
@@ -529,12 +532,13 @@ pub fn narrow() -> bool {
 /// The latest page of a conversation in place of what showed further back, with what arrived live after it while it
 /// loaded (nothing of what showed before it: there is no hole).
 fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Message> {
-    let last = latest.last().map_or(0, |m| m.id);
-    let newer: Vec<Message> = std::mem::take(shown).into_iter().filter(|m| m.id > last).collect();
+    let last = latest.last().map_or(0, |m| m.created_at);
+    let newer: Vec<Message> = std::mem::take(shown).into_iter().filter(|m| m.created_at > last).collect();
     merge(latest, newer)
 }
 
-/// Messages merged by id, oldest first: what was loaded, and what arrived live meanwhile.
+/// Messages merged by id, oldest first (by the moment each was posted): what was loaded, and what arrived live
+/// meanwhile.
 fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
     for message in more {
         match into.iter_mut().find(|m| m.id == message.id) {
@@ -542,7 +546,7 @@ fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec
             None => into.push(message),
         }
     }
-    into.sort_by_key(|m| m.id);
+    into.sort_by_key(|m| m.created_at);
     into
 }
 
@@ -589,10 +593,10 @@ impl Store {
             comments_version: create_signal(0),
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
-            browser_tabs_version: create_signal((0, 0)),
+            browser_tabs_version: create_signal((None, 0)),
             calls: create_signal(HashMap::new()),
             in_call: create_signal(None),
-            devices_changed: create_signal((0, 0)),
+            devices_changed: create_signal((None, 0)),
             code_focus: create_signal(None),
             review_drafts: create_signal(HashMap::new()),
             resolve_drafts: create_signal(HashMap::new()),
@@ -623,8 +627,14 @@ impl Store {
         }
     }
 
-    pub fn me_id(&self) -> Id {
-        self.me.with(|me| me.as_ref().map_or(0, |u| u.id))
+    /// The person signed in, if anyone is.
+    pub fn me_id(&self) -> Option<Id> {
+        self.me.with(|me| me.as_ref().map(|u| u.id))
+    }
+
+    /// Whether `id` names the person signed in.
+    pub fn is_me(&self, id: Id) -> bool {
+        self.me_id() == Some(id)
     }
 
     pub fn user(&self, id: Id) -> Option<User> {
@@ -651,11 +661,10 @@ impl Store {
         match channel.kind {
             ChannelKind::Channel => channel.shown_name().to_owned(),
             ChannelKind::Direct => {
-                let me = self.me_id();
                 let others: Vec<String> = channel
                     .members
                     .iter()
-                    .filter(|id| **id != me)
+                    .filter(|id| !self.is_me(**id))
                     .filter_map(|id| self.user(*id).map(|u| u.display_name))
                     .collect();
                 if others.is_empty() {
@@ -671,8 +680,7 @@ impl Store {
 
     /// The other person in a direct conversation (none for notes to self).
     pub fn other_member(&self, channel: &Channel) -> Option<Id> {
-        let me = self.me_id();
-        channel.members.iter().copied().find(|id| *id != me)
+        channel.members.iter().copied().find(|id| !self.is_me(*id))
     }
 
     /// Where the person signed in stands: their role in the workspace and their powers (tracked), if anyone is.
@@ -819,7 +827,7 @@ impl Store {
         let me = workspace.me.id;
         // What this device keeps is the person's in this workspace (its id: a channel's id is only its workspace's).
         let slugs: Vec<&str> = workspace.workspaces.iter().map(|w| w.slug.as_str()).collect();
-        let here = workspace.workspaces.iter().find(|w| w.slug == workspace.slug).map_or(0, |w| w.id);
+        let here = workspace.workspaces.iter().find(|w| w.slug == workspace.slug).map(|w| w.id);
         crate::keep::set_owner(me, here);
         crate::keep::take_in_old(me, &workspace.slug, &slugs);
         self.me.set(Some(workspace.me));
@@ -881,7 +889,7 @@ impl Store {
         // A tapped notification opened the app on its conversation (and thread); else the one open last time here.
         let notified = crate::notify::opened_from_address().filter(|(id, _)| self.channel(*id).is_some());
         let remembered =
-            storage().and_then(|s| s.get_item(LAST_CHANNEL_KEY).ok().flatten()).and_then(|id| id.parse::<Id>().ok());
+            storage().and_then(|s| s.get_item(LAST_CHANNEL_KEY).ok().flatten()).and_then(|id| crate::keep::parse_channel(&id));
         let open = notified
             .map(|(id, _)| id)
             .or_else(|| remembered.filter(|id| self.channel(*id).is_some()))
@@ -957,15 +965,15 @@ impl Store {
                 && self.current.get_untracked() == Some(id)
                 && !self.conversation.more_after.get_untracked()
             {
-                let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
-                let oldest_fetched = messages.first().map(|m| m.id);
+                let newest_shown = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.created_at));
+                let oldest_fetched = messages.first().map(|m| m.created_at);
                 let gap = messages.len() == PAGE && matches!((newest_shown, oldest_fetched), (Some(n), Some(o)) if o > n);
                 if gap {
                     // The page, and any message that arrived live while it loaded.
-                    let newest_fetched = messages.last().map_or(0, |m| m.id);
+                    let newest_fetched = messages.last().map_or(0, |m| m.created_at);
                     self.conversation.more_before.set(true);
                     self.conversation.messages.update(|shown| {
-                        let live: Vec<Message> = shown.iter().filter(|m| m.id > newest_fetched).cloned().collect();
+                        let live: Vec<Message> = shown.iter().filter(|m| m.created_at > newest_fetched).cloned().collect();
                         *shown = merge(messages, live);
                     });
                 } else {
@@ -982,9 +990,8 @@ impl Store {
             if let Ok(marks) = api::get::<Vec<ReadMark>>(&format!("/api/channels/{id}/reads")).await
                 && self.current.get_untracked() == Some(id)
             {
-                let me = self.me_id();
-                for mine in marks.iter().filter(|m| m.user_id == me) {
-                    self.standing.update(|s| s.read_to((id, mine.thread_root), mine.message_id));
+                for mine in marks.iter().filter(|m| self.is_me(m.user_id)) {
+                    self.standing.update(|s| s.read_to((id, mine.thread_root), mine.message));
                 }
                 self.reads.update(|known| {
                     for mark in marks {
@@ -1072,8 +1079,10 @@ impl Store {
             match page_where((id, None), &format!("&around={at}")).await {
                 Ok(messages) if self.current.get_untracked() == Some(id) => {
                     let half = PAGE / 2;
-                    let before = messages.iter().filter(|m| m.id < at).count();
-                    let after = messages.iter().filter(|m| m.id > at).count();
+                    // (Placed by the moment it was posted, as the page is.)
+                    let moment = messages.iter().find(|m| m.id == at).map(|m| m.created_at);
+                    let before = messages.iter().filter(|m| moment.is_some_and(|t| m.created_at < t)).count();
+                    let after = messages.iter().filter(|m| moment.is_some_and(|t| m.created_at > t)).count();
                     self.conversation.more_before.set(before >= half);
                     self.conversation.more_after.set(after >= half);
                     self.conversation.target.set(Some(at));
@@ -1153,7 +1162,7 @@ impl Store {
     /// Loads the page of messages after the last one shown, when it is shown from further back (once at a time);
     /// once it reaches the latest, new messages join it again as they come.
     pub fn load_newer(self) {
-        let last = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.id));
+        let last = self.conversation.messages.with_untracked(|m| m.last().map(|m| m.created_at));
         let (Some(id), Some(last)) = (self.current.get_untracked(), last) else {
             return;
         };
@@ -1181,7 +1190,7 @@ impl Store {
 
     /// Loads the page of messages before the first one shown (once at a time).
     pub fn load_older(self) {
-        let first = self.conversation.messages.with_untracked(|m| m.first().map(|m| m.id));
+        let first = self.conversation.messages.with_untracked(|m| m.first().map(|m| m.created_at));
         let (Some(id), Some(first)) = (self.current.get_untracked(), first) else {
             return;
         };
@@ -1210,7 +1219,7 @@ impl Store {
         spawn_local(async move {
             let mut messages: Vec<Message> = Vec::new();
             loop {
-                match page((channel, Some(root)), messages.first().map(|m| m.id)).await {
+                match page((channel, Some(root)), messages.first().map(|m| m.created_at)).await {
                     Ok(older) => {
                         let last = older.len() < PAGE;
                         messages = merge(older, messages);
@@ -1244,7 +1253,7 @@ impl Store {
             Some(existing) => *existing = message.clone(),
             None => {
                 list.push(message.clone());
-                list.sort_by_key(|m| m.id);
+                list.sort_by_key(|m| m.created_at);
             }
         }
     }
@@ -1296,8 +1305,9 @@ impl Store {
     /// Takes in an event from the server.
     pub fn apply(&self, event: Event) {
         // What is unread for the person: someone else's message, the person's own mark (from this device or another).
-        if crate::reads::Standing::moved_by(&event) {
-            let me = self.me_id();
+        if crate::reads::Standing::moved_by(&event)
+            && let Some(me) = self.me_id()
+        {
             let handle = self.me.with_untracked(|me| me.as_ref().map(|u| u.username.clone()).unwrap_or_default());
             let channel = match &event {
                 Event::MessagePosted { message, .. } => Some(message.channel_id),
@@ -1317,7 +1327,7 @@ impl Store {
                 // Its agent answering in a place takes the place's error bar away.
                 let place = (message.channel_id, message.thread_root);
                 // (One's own message seen arriving: the sending keys kept there are done with.)
-                if message.author_id == self.me_id() {
+                if self.is_me(message.author_id) {
                     crate::composer::forget_send_keys(place);
                 }
                 if !message.by_polybius
@@ -1421,7 +1431,7 @@ impl Store {
             Event::FolderChanged { channel_id, path, content: false } => self.folder_changed.set(Some((channel_id, path))),
             Event::FolderChanged { channel_id, path, content: true } => self.note_saved.set(Some((channel_id, path))),
             Event::UserJoined(user) | Event::UserUpdated(user) => {
-                if self.me_id() == user.id {
+                if self.is_me(user.id) {
                     self.me.set(Some(user.clone()));
                 }
                 // Renamed: the messages shown mention them by their new handle (as they read once loaded again).
@@ -1466,7 +1476,7 @@ impl Store {
             }),
             Event::Draft(draft) => {
                 // (The person's own, written on another device of theirs: their box here shows it.)
-                if draft.user_id == self.me_id() {
+                if self.is_me(draft.user_id) {
                     crate::drafts::take_own(*self, &draft);
                 } else {
                     self.shared_drafts.update(|all| {
@@ -1485,7 +1495,7 @@ impl Store {
             }
             Event::DraftTaken { channel_id, thread_root, revision } => crate::drafts::taken((channel_id, thread_root), revision),
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
-                if user_id == self.me_id() {
+                if self.is_me(user_id) {
                     crate::drafts::take_own_ended(*self, (channel_id, thread_root));
                 }
                 self.shared_drafts.update(|all| {
@@ -1501,7 +1511,9 @@ impl Store {
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             // (Heard above, by `waiting::heard` and `tasks::heard`.)
             Event::WaitingChanged | Event::TasksChanged { .. } => {}
-            Event::BrowserTabsChanged { agent } => self.browser_tabs_version.update(|v| *v = (agent, v.1.wrapping_add(1))),
+            Event::BrowserTabsChanged { agent } => {
+                self.browser_tabs_version.update(|v| *v = (Some(agent), v.1.wrapping_add(1)));
+            }
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),
             Event::CallJoined { channel_id, leg, others } => crate::calls::joined(*self, channel_id, leg, &others),
@@ -1535,7 +1547,7 @@ impl Store {
                 }
             }
             Event::DevicesChanged { user_id } => {
-                self.devices_changed.update(|(who, n)| (*who, *n) = (user_id, n.wrapping_add(1)))
+                self.devices_changed.update(|(who, n)| (*who, *n) = (Some(user_id), n.wrapping_add(1)))
             }
             Event::WorkspacesChanged(list) => {
                 // The workspace this page shows, renamed: its slug follows its name, and so does the page's address.
@@ -1594,11 +1606,11 @@ impl Store {
     }
 }
 
-/// Puts the conversations in their order: the direct ones first (by when they were made), then the channels in
-/// `order`, a channel it misses at the end (by when it was made).
+/// Puts the conversations in their order: the direct ones first, then the channels in `order`, a channel it misses at
+/// the end; those the order does not part stay as the list had them (as the server listed them, then as they came).
 fn arrange(list: &mut [Channel], order: &[Id]) {
     let place: HashMap<Id, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-    list.sort_by_key(|c| (c.kind == ChannelKind::Channel, place.get(&c.id).copied().unwrap_or(usize::MAX), c.id));
+    list.sort_by_key(|c| (c.kind == ChannelKind::Channel, place.get(&c.id).copied().unwrap_or(usize::MAX)));
 }
 
 #[cfg(test)]
@@ -1606,11 +1618,12 @@ mod tests {
     use polybius_protocol::AttachmentKind;
 
     use super::*;
+    use polybius_protocol::testing::{c, f, u};
 
-    fn file(id: Id) -> DraftFile {
+    fn file(n: i64) -> DraftFile {
         DraftFile::Uploaded(Attachment {
-            id,
-            name: format!("{id}.txt"),
+            id: f(n),
+            name: format!("{n}.txt"),
             mime: "text/plain".into(),
             size: 1,
             kind: AttachmentKind::File,
@@ -1627,16 +1640,16 @@ mod tests {
         files.iter().map(|a| a.id).collect()
     }
 
-    fn conversation(id: Id, kind: ChannelKind) -> Channel {
+    fn conversation(n: i64, kind: ChannelKind) -> Channel {
         Channel {
-            id,
+            id: c(n),
             kind,
-            name: format!("c{id}"),
+            name: format!("c{n}"),
             display_name: String::new(),
             topic: String::new(),
             members: Vec::new(),
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
             leads: Vec::new(),
             picture: None,
@@ -1655,9 +1668,9 @@ mod tests {
             conversation(3, ChannelKind::Direct),
             conversation(8, ChannelKind::Channel),
         ];
-        // 8 is not in the order yet (just joined): it goes at the end.
-        arrange(&mut list, &[7, 2, 5]);
-        assert_eq!(list.iter().map(|c| c.id).collect::<Vec<_>>(), [3, 9, 7, 2, 5, 8]);
+        // 8 is not in the order yet (just joined): it goes at the end. The direct ones stay as they were listed.
+        arrange(&mut list, &[c(7), c(2), c(5)]);
+        assert_eq!(list.iter().map(|c| c.id).collect::<Vec<_>>(), [c(9), c(3), c(7), c(2), c(5), c(8)]);
     }
 
     #[test]
@@ -1665,7 +1678,7 @@ mod tests {
         let draft = Draft { text: "a\u{FFFC}b\u{FFFC}c\u{FFFC}".into(), files: vec![file(1), uploading("u1"), file(3)] };
         let (text, files) = draft.uploaded();
         assert_eq!(text, "a\u{FFFC}bc\u{FFFC}");
-        assert_eq!(ids(&files), vec![1, 3]);
+        assert_eq!(ids(&files), vec![f(1), f(3)]);
         // A draft written before files sat in the text: their places at the end.
         let old = Draft { text: "Hi".into(), files: vec![file(4)] };
         assert_eq!(old.uploaded().0, "Hi\u{FFFC}");

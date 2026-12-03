@@ -401,10 +401,15 @@ mod tests {
 
     /// An installation one migration behind: its accounts, and the workspace `ada`.
     async fn older_installation(name: &str) -> PathBuf {
+        older_installation_before(name, MIGRATIONS.len()).await
+    }
+
+    /// An installation whose workspace is as it was before the migration numbered `before` (from 1).
+    async fn older_installation_before(name: &str, before: usize) -> PathBuf {
         let data = folder(name);
         let workspace = data.join("workspaces/ada");
         std::fs::create_dir_all(&workspace).unwrap();
-        drop(Db::open_before(&workspace.join("workspace.db").to_string_lossy(), MIGRATIONS.len()).await.unwrap());
+        drop(Db::open_before(&workspace.join("workspace.db").to_string_lossy(), before).await.unwrap());
         let accounts = data.join(crate::accounts::FILE);
         drop(Db::open_with(&accounts.to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await.unwrap());
         data
@@ -456,9 +461,12 @@ mod tests {
     async fn the_slugs_a_start_would_move_are_said() {
         let data = older_installation("slugs").await;
         let live = data.join("workspaces/ada/workspace.db");
-        let insert = "INSERT INTO channels (kind, name, display_name, created_by, created_at) VALUES
-                      ('channel', 'fixture-old', 'Fixture new', 1, 0), ('channel', 'fixture-kept-2', 'Fixture kept', 1, 0)";
-        Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute(insert, ()).await.unwrap();
+        // (Its channels named by identifiers, its people still by their numbers.)
+        let insert = "INSERT INTO channels (id, kind, name, display_name, created_by, created_at) VALUES
+                      (?1, 'channel', 'fixture-old', 'Fixture new', 1, 0),
+                      (?2, 'channel', 'fixture-kept-2', 'Fixture kept', 1, 0)";
+        let ids = (crate::ids::new(), crate::ids::new());
+        Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute(insert, ids).await.unwrap();
         let copies = data.join(format!("{PREFIX}test"));
         new_folder(&copies).unwrap();
         copy_installation(&data, &copies).await.unwrap();
@@ -468,7 +476,7 @@ mod tests {
         assert_eq!(said[5], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
         let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
         let conn = copy.conn().await;
-        let mut rows = conn.query("SELECT name FROM channels ORDER BY id", ()).await.unwrap();
+        let mut rows = conn.query("SELECT name FROM channels ORDER BY rowid", ()).await.unwrap();
         let mut names = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
             names.push(row.get::<String>(0).unwrap());
@@ -486,7 +494,9 @@ mod tests {
     #[tokio::test]
     async fn a_start_s_conversions_are_rehearsed() {
         use crate::message_edits::delta;
-        let data = older_installation("conversions").await;
+        // (As it was before messages were named by identifiers: their conversions are made on their numbers.)
+        let before = MIGRATIONS.iter().position(|step| step.sql() == crate::renumber::messages::SQL).unwrap() + 1;
+        let data = older_installation_before("conversions", before).await;
         let live = data.join("workspaces/ada/workspace.db");
         let fix = delta::to_json(&delta::between("@bo, fix it?", "@bo, fixed it."));
         let write = async |sql: String| {
@@ -523,7 +533,9 @@ mod tests {
             .to_owned())
         .await;
         let failed = rehearse("broken").await.unwrap_err();
-        assert!(failed.contains("1 messages' histories cannot be read back: message 3 (it has no first version)"), "{failed}");
+        // (Named by its identifier since, the one made from its number.)
+        let lost = format!("1 messages' histories cannot be read back: message {} (it has no first version)", crate::ids::m(3));
+        assert!(failed.contains(&lost), "{failed}");
         // The live data was never converted.
         let db = Db::open_as_is(&live.to_string_lossy()).await.unwrap();
         let conn = db.conn().await;

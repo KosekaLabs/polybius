@@ -6,34 +6,37 @@
 //! Bytes written in hexadecimal are here too (`hex`, `sha256_hex`, `random_hex`): the one way Polybius writes a
 //! fingerprint, a checksum or a name drawn at random in hexadecimal.
 
+use polybius_protocol::Id;
 use sha2::{Digest, Sha256};
 
-/// The characters an identifier is made of.
-const CHARS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-/// How many characters an identifier has.
-const LENGTH: usize = 12;
-
-/// A new identifier, drawn at random: never digits alone (drawn again in the rare case), so it never reads as a number.
-pub fn random() -> String {
-    loop {
-        let mut bytes = [0_u8; LENGTH];
+/// A new identifier, drawn at random (see `Id::drawn`).
+pub fn new() -> Id {
+    Id::drawn(|| {
+        let mut bytes = [0_u8; Id::LENGTH];
         drawn(&mut bytes);
-        let id = of_bytes(&bytes);
-        if id.bytes().any(|b| b.is_ascii_lowercase()) {
-            return id;
-        }
-    }
+        bytes
+    })
 }
 
-/// The identifier made from `seed` (the same each time, another for another seed): for what is already named once and
-/// for all by something else, so that nothing needs to keep it.
-pub fn made_from(seed: &str) -> String {
-    of_bytes(&Sha256::digest(seed.as_bytes())[..LENGTH])
+/// A new identifier, drawn at random, as text: never digits alone, so it never reads as a number.
+pub fn random() -> String {
+    new().to_string()
 }
 
-/// Twelve bytes as an identifier.
-fn of_bytes(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| char::from(CHARS[usize::from(*b) % CHARS.len()])).collect()
+/// The identifiers the tests name records by: the one the record once numbered `n` carries (`u(n)` a party, `c(n)` a
+/// channel, `m(n)` a message…), the same in the web's tests (see `polybius_protocol::testing`).
+#[cfg(test)]
+pub use polybius_protocol::testing::{PARTY, c, device, f, m, memory, provider, terminal, u, w};
+
+/// Two identifiers in a fixed order that means nothing (see `Id::fixed_order`), as `sort_by` takes it.
+pub fn fixed_order(a: &Id, b: &Id) -> std::cmp::Ordering {
+    a.fixed_order(b)
+}
+
+/// `ids` with each identifier once, where it first stands.
+pub fn each_once(ids: &mut Vec<Id>) {
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
 }
 
 /// Fills `bytes` at random.
@@ -70,10 +73,10 @@ pub fn random_hex(n: usize) -> String {
     hex(&bytes)
 }
 
-/// Whether `name` is such an identifier.
+/// Whether `name` is such an identifier, written as Polybius writes them (lowercase).
 #[cfg(test)]
 pub fn is_id(name: &str) -> bool {
-    name.len() == LENGTH && name.bytes().all(|b| CHARS.contains(&b))
+    Id::parse(name).is_some_and(|id| id.as_str() == name)
 }
 
 #[cfg(test)]
@@ -97,9 +100,9 @@ mod tests {
     #[test]
     fn identifiers_are_drawn_anew_or_made_the_same_each_time() {
         assert_ne!(random(), random());
-        assert_eq!(made_from("polybius channel 7"), made_from("polybius channel 7"));
-        assert_ne!(made_from("polybius channel 7"), made_from("polybius channel 8"));
-        for name in [random(), made_from("anything")] {
+        assert_eq!(Id::made_from("polybius channel 7"), Id::made_from("polybius channel 7"));
+        assert_ne!(Id::made_from("polybius channel 7"), Id::made_from("polybius channel 8"));
+        for name in [random(), Id::made_from("anything").to_string()] {
             assert!(is_id(&name), "{name}");
         }
         assert!((0..1000).map(|_| random()).all(|id| id.parse::<u64>().is_err()), "a drawn identifier is never a number");

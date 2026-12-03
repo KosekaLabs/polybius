@@ -512,7 +512,10 @@ await test("the record button says the record key, as the device has it, and onl
 // (Objects from the box's own realm, compared as plain data.)
 const plain = (value) => JSON.parse(JSON.stringify(value))
 
-const voiceOf = (id, ms = 76000) => ({key: `v${id}`, id, name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
+// A file's identifier, as the server gives it: the file once numbered `n`, as a test names one.
+const fileId = (n) => `file${String(n).padStart(8, "0")}`
+
+const voiceOf = (n, ms = 76000) => ({key: `v${n}`, id: fileId(n), name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
 
 // A box in a conversation's look, its callbacks heard: `heard` lists [name, ...arguments] as they come.
 function mountVoice(P, text, files, extra = {}) {
@@ -551,7 +554,7 @@ await test("a voice message in the box is the element its message shows: play wi
 	const b = mountVoice(linux, "hi @F", [voiceOf(5)])
 	const chip = b.editor.querySelector(".pbx-chip")
 	assert.ok(chip.classList.contains("pbx-voice"))
-	assert.equal(chip.getAttribute("data-voice") ?? chip.dataset.voice, "5")
+	assert.equal(chip.getAttribute("data-voice") ?? chip.dataset.voice, fileId(5))
 	assert.deepEqual(b.parts(chip), ["play", "left", "bars", "speed", "text"])
 	// (No total beside it: what is left, its length before it plays, says how long it is, in play.)
 	assert.equal(b.part(chip, "left").textContent, "1:16")
@@ -564,7 +567,7 @@ await test("a voice message in the box is the element its message shows: play wi
 	for (const line of lines) assert.equal(line.children.length, 28)
 	// Still one character of the text, a file of the content.
 	assert.equal(b.shown(), "hi @F")
-	assert.equal(b.box.getContent().files[0].id, 5)
+	assert.equal(b.box.getContent().files[0].id, fileId(5))
 	b.box.destroy()
 })
 
@@ -573,9 +576,9 @@ await test("a voice message's parts act in the box: play, speed, its transcript 
 	const chip = b.editor.querySelector(".pbx-chip")
 	const preview = b.host.querySelector(".pbx-preview")
 	b.click(b.part(chip, "play"))
-	assert.deepEqual(b.named("onPlay").map(([, file]) => file.id), [5])
+	assert.deepEqual(b.named("onPlay").map(([, file]) => file.id), [fileId(5)])
 	b.click(b.part(chip, "speed"))
-	assert.deepEqual(b.named("onSpeed").map(([, file]) => file.id), [5])
+	assert.deepEqual(b.named("onSpeed").map(([, file]) => file.id), [fileId(5)])
 	assert.equal(b.named("onPlay").length, 1, "the speed plays nothing")
 	// The transcript's button opens its menu, and closes it.
 	b.click(b.part(chip, "text"))
@@ -606,7 +609,7 @@ await test("a voice message's parts act in the box: play, speed, its transcript 
 	document.dispatch("pointermove", {pointerId: 4, clientX: 200, clientY: 10, preventDefault() {}})
 	document.dispatch("pointerup", {pointerId: 3})
 	document.dispatch("pointermove", {pointerId: 3, clientX: 200, clientY: 10, preventDefault() {}})
-	assert.deepEqual(b.named("onSeek").map(([, file, fraction]) => [file.id, fraction]), [[5, 0.25], [5, 1]])
+	assert.deepEqual(b.named("onSeek").map(([, file, fraction]) => [file.id, fraction]), [[fileId(5), 0.25], [fileId(5), 1]])
 	assert.ok(!chip.hasAttribute("data-dragging"))
 	b.click(bars)
 	assert.equal(b.named("onPlay").length, 2, "the bars' click plays nothing")
@@ -656,7 +659,7 @@ await test("in the box, before it is sent, a voice message's transcript is corre
 	text.textContent = "hello, there"
 	const keep = preview.dispatch("keydown", {target: text, key: "Enter", stopPropagation() {}})
 	assert.ok(keep.defaultPrevented, "Enter adds no line")
-	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[6, "hello, there"]])
+	assert.deepEqual(corrections.map((file) => [file.id, file.transcript]), [[fileId(6), "hello, there"]])
 	assert.equal(preview.hidden, true, "Enter closes the menu")
 	// Saved by the host: the menu, shown again, shows the new one.
 	box2.box.updateFile("v6", {transcript: "hello, there"})
@@ -846,9 +849,9 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	assert.equal(b.box.getContent().files[0].key, "u1")
 	assert.equal(b.box.getContent().voiceAt, undefined)
 	// Uploaded: the same chip, now playable.
-	b.box.updateFile("u1", {id: 12, pending: false})
+	b.box.updateFile("u1", {id: fileId(12), pending: false})
 	b.click(b.part(b.editor.querySelector(".pbx-voice"), "play"))
-	assert.deepEqual(b.named("onPlay").map(([, file]) => file.id), [12])
+	assert.deepEqual(b.named("onPlay").map(([, file]) => file.id), [fileId(12)])
 	// Undone and redone: the voice message, never the recording.
 	const undo = () => b.editor.dispatch("keydown", {key: "z", ctrlKey: true, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
 	const redo = () => b.editor.dispatch("keydown", {key: "z", ctrlKey: true, shiftKey: true, metaKey: false, altKey: false, isComposing: false, keyCode: 0})
@@ -857,7 +860,7 @@ await test("stopped, a recording becomes its voice message in its place; undo ne
 	redo()
 	assert.equal(b.shown(), "hello@F world")
 	assert.equal(b.editor.querySelector(".pbx-rec-chip"), null)
-	assert.equal(b.box.getContent().files[0].id, 12)
+	assert.equal(b.box.getContent().files[0].id, fileId(12))
 	// Another voice message after it goes where the caret is, as files do.
 	b.box.insertFile(voiceOf(13, 2000))
 	assert.equal(b.editor.querySelectorAll(".pbx-voice").length, 2)
@@ -880,7 +883,7 @@ await test("what is heard of a recording shows in its transcript's menu as it gr
 	// Stopped, its voice message takes its place, what was heard still shown until its transcript comes.
 	b.box.setRecording({state: "idle", label: ""})
 	b.box.insertFile({key: "u1", name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: 20000, pending: true})
-	b.box.updateFile("u1", {id: 21, pending: false})
+	b.box.updateFile("u1", {id: fileId(21), pending: false})
 	// (Its menu stays open, on the same element.)
 	assert.equal(preview.querySelector(".voice-said-text").textContent, "First words and more")
 	b.box.updateFile("u1", {transcript: "First words, and more."})
@@ -1099,8 +1102,8 @@ await test("a picture or a video stands as a miniature, sound as its player, any
 	const files = [
 		imageOf(1),
 		{key: "d", name: "site.zip", mime: "application/octet-stream", size: 9, kind: "file"},
-		{key: "v", id: 5, name: "clip.mp4", mime: "video/mp4", size: 9, kind: "file", url: "/api/files/5"},
-		{key: "s", id: 6, name: "song.mp3", mime: "audio/mpeg", size: 9, kind: "file", url: "/api/files/6", audio_ms: 3_725_000},
+		{key: "v", id: fileId(5), name: "clip.mp4", mime: "video/mp4", size: 9, kind: "file", url: `/api/files/${fileId(5)}`},
+		{key: "s", id: fileId(6), name: "song.mp3", mime: "audio/mpeg", size: 9, kind: "file", url: `/api/files/${fileId(6)}`, audio_ms: 3_725_000},
 	]
 	const b = mountVoice(linux, "a @F b @F c @F d @F", files)
 	const [picture, archive, video, sound] = b.editor.querySelectorAll(".pbx-chip")
@@ -1109,9 +1112,9 @@ await test("a picture or a video stands as a miniature, sound as its player, any
 	assert.ok(archive.classList.contains("pbx-tile") && !archive.classList.contains("pbx-shot"))
 	assert.equal(archive.querySelector(".pbx-tile-type").textContent, "ZIP")
 	assert.ok(video.classList.contains("pbx-shot") && video.classList.contains("pbx-video"))
-	assert.equal(video.querySelector("video").src, "/api/files/5#t=0.1")
+	assert.equal(video.querySelector("video").src, `/api/files/${fileId(5)}#t=0.1`)
 	assert.ok(sound.classList.contains("pbx-audio") && !sound.classList.contains("pbx-voice"))
-	assert.equal(sound.dataset.audio, "/api/files/6")
+	assert.equal(sound.dataset.audio, `/api/files/${fileId(6)}`)
 	assert.equal(sound.querySelector('[data-part="total"]').textContent, "1:02:05", "no limit to its length")
 	assert.ok(sound.querySelector('[data-part="track"]') && sound.querySelector('[data-part="speed"]'))
 	assert.ok(!sound.querySelector('[data-part="text"]'), "no transcript")
@@ -1126,19 +1129,19 @@ await test("a Markdown document or a PDF, once uploaded, stands as a small page"
 		return {ok: true, text: async () => "# Plan\nFirst steps"}
 	}
 	try {
-		const pdf = {key: "a1", id: 1, name: "deck.pdf", mime: "application/pdf", size: 9, kind: "file", page: "/api/files/1/page"}
-		const md = {key: "a2", id: 2, name: "Plan.md", mime: "text/markdown", size: 9, kind: "file", page: "/api/files/2/page"}
+		const pdf = {key: "a1", id: fileId(1), name: "deck.pdf", mime: "application/pdf", size: 9, kind: "file", page: `/api/files/${fileId(1)}/page`}
+		const md = {key: "a2", id: fileId(2), name: "Plan.md", mime: "text/markdown", size: 9, kind: "file", page: `/api/files/${fileId(2)}/page`}
 		const uploading = {key: "u3", name: "Draft.md", mime: "text/markdown", size: 9, kind: "file", pending: true}
 		const b = mountVoice(linux, "a @F b @F c @F", [pdf, md, uploading])
 		const [first, second, third] = b.editor.querySelectorAll(".pbx-chip")
 		assert.ok(first.classList.contains("pbx-shot") && first.classList.contains("pbx-page"))
 		assert.ok(first.querySelector(".pbx-page-pdf"))
-		assert.equal(first.querySelector("img").src, "/api/files/1/page")
+		assert.equal(first.querySelector("img").src, `/api/files/${fileId(1)}/page`)
 		assert.ok(first.querySelector(".pbx-icon"), "its icon under it, in case it cannot be drawn")
 		assert.ok(second.classList.contains("pbx-page"))
 		await sleep(0)
 		assert.equal(second.querySelector(".pbx-page-text").textContent, "# Plan\nFirst steps")
-		assert.deepEqual(fetched, ["/api/files/2/page"])
+		assert.deepEqual(fetched, [`/api/files/${fileId(2)}/page`])
 		assert.ok(third.classList.contains("pbx-tile") && !third.classList.contains("pbx-page"), "a square while it uploads")
 		b.box.destroy()
 	} finally {

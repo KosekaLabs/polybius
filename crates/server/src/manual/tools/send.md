@@ -6,4 +6,4 @@ What you send is all anyone sees of your answer: text you write outside a tool c
 
 If you sent a short acknowledgment first while you worked, your answer is a new draft and a new send in the same place.
 
-Example: after `draft` and `attach`, `send` `to` "@ada" → `{"id": 4665, "to": "@ada", "thread": null, "files": 1}`.
+Example: after `draft` and `attach`, `send` `to` "@ada" → `{"id": "r2d8n5w1hc6e", "to": "@ada", "thread": null, "files": 1}`.

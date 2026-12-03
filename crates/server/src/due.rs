@@ -101,12 +101,14 @@ fn words(memory: &Memory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     fn fact(due: Option<Timestamp>) -> Memory {
         let mut memory: Memory = serde_json::from_value(serde_json::json!({
-            "id": 7, "agent_id": 3, "kind": "fact", "key": "release.check", "text": "Look at the release's build.",
-            "audience": "member", "audience_id": 1, "subject_id": null, "source_channel": 9, "source_thread": null,
-            "source_message": null, "asked_by": 1, "written_by": 3, "pinned": false, "status": "active",
+            "id": crate::ids::memory(7), "agent_id": u(3), "kind": "fact", "key": "release.check",
+            "text": "Look at the release's build.",
+            "audience": "member", "audience_id": u(1), "subject_id": null, "source_channel": c(9), "source_thread": null,
+            "source_message": null, "asked_by": u(1), "written_by": u(3), "pinned": false, "status": "active",
             "revision": 1, "created_at": 0, "updated_at": 0,
         }))
         .unwrap();

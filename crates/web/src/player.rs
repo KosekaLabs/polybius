@@ -19,7 +19,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
 };
 
 use gloo_timers::callback::Timeout;
@@ -319,7 +319,7 @@ fn to_ms(seconds: f64) -> i64 {
 /// cut off all the same, as a browser may, is no error of the app's: WebKit took one a reload cancelled for a crash.
 /// Its answer, or its failure, is awaited by who sends it.
 fn place_request(attachment: Id, ms: i64) -> Option<js_sys::Promise> {
-    let form = VoicePosition { attachment_id: attachment, position_ms: ms };
+    let form = VoicePosition { attachment_id: Some(attachment), position_ms: ms };
     let (window, body, headers) = (web_sys::window()?, serde_json::to_string(&form).ok()?, web_sys::Headers::new().ok()?);
     let _ = headers.set("content-type", "application/json");
     let _ = headers.set(api::FROM_POLYBIUS.0, api::FROM_POLYBIUS.1);
@@ -511,12 +511,7 @@ impl Player {
                     save(attachment, ms);
                 }
             } else {
-                let channels: Vec<Id> = SHOWN.with_borrow(|s| {
-                    let mut channels: Vec<Id> = s.values().map(|(channel, _)| *channel).collect();
-                    channels.sort_unstable();
-                    channels.dedup();
-                    channels
-                });
+                let channels: HashSet<Id> = SHOWN.with_borrow(|s| s.values().map(|(channel, _)| *channel).collect());
                 for channel in channels {
                     self.read_places(channel, true);
                 }
@@ -738,8 +733,10 @@ impl Player {
                 return;
             };
             #[allow(clippy::cast_precision_loss)]
-            let mut found: HashMap<Id, Option<f64>> =
-                list.iter().map(|p| (p.attachment_id, Some(p.position_ms as f64 / 1000.0))).collect();
+            let mut found: HashMap<Id, Option<f64>> = list
+                .iter()
+                .filter_map(|p| Some((p.attachment_id?, Some(p.position_ms as f64 / 1000.0))))
+                .collect();
             // Those shown here that the server does not list are at their start.
             SHOWN.with_borrow(|shown| {
                 for (attachment, (at, _)) in shown {
@@ -798,7 +795,7 @@ pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'stati
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     let label = move || match from.get() {
-        Some(author) if author == store.me_id() => tr("Stop your voice message").to_owned(),
+        Some(author) if store.is_me(author) => tr("Stop your voice message").to_owned(),
         Some(author) => match store.user(author) {
             Some(user) => trf("Stop the voice message from {name}", &[("name", &user.display_name)]),
             None => tr("Stop the voice message").to_owned(),
@@ -873,10 +870,12 @@ type Origin = (Id, Id);
 /// draft, where it does not play).
 fn voice_of(chip: &web_sys::Element) -> Option<(Id, f64, Option<Origin>)> {
     let number = |name: &str| chip.get_attribute(name).and_then(|v| v.parse::<i64>().ok());
-    let id = number("data-voice")?;
+    let id = chip.get_attribute("data-voice").and_then(|v| Id::parse(&v))?;
     #[allow(clippy::cast_precision_loss)]
     let recorded = number("data-ms").unwrap_or(0) as f64 / 1000.0;
-    Some((id, recorded, number("data-channel").zip(number("data-author"))))
+    let channel = chip.get_attribute("data-channel").and_then(|v| Id::parse(&v));
+    let author = chip.get_attribute("data-author").and_then(|v| Id::parse(&v));
+    Some((id, recorded, channel.zip(author)))
 }
 
 /// The part of a voice message's element an event happened on (`play`, `bars`, `speed`, `text`…), and the element.

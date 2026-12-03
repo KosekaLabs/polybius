@@ -16,6 +16,7 @@
 
 use std::cell::RefCell;
 
+use polybius_protocol::{Id, Kind, Named};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
 
@@ -195,10 +196,14 @@ fn named_in(url: &str, origin: Option<&str>, name: &str) -> Option<(Option<Strin
 }
 
 /// A message's address, as a link or the page's own address has it (`/?m=<id>`, `w` if it names the workspace), on
-/// this server (`origin`, when written out in full) or relative: the workspace it names, and the message.
-pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, polybius_protocol::Id)> {
+/// this server (`origin`, when written out in full) or relative: the workspace it names, and the message. An old link,
+/// naming it by the number it had before identifiers, names the identifier made from that number (`Id::of_number`).
+pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, Id)> {
     let (workspace, message) = named_in(url, origin, "m")?;
-    let message = message.parse::<polybius_protocol::Id>().ok().filter(|id| *id > 0)?;
+    let message = match Named::parse(&message)? {
+        Named::Number(n) if n < 1 => return None,
+        named => named.id(Kind::Message),
+    };
     Some((workspace, message))
 }
 
@@ -222,7 +227,7 @@ pub fn absolute(address: &str) -> String {
 }
 
 /// A message's address, relative to the server: `/?w=<workspace>&m=<id>` (the workspace the page shows).
-pub fn message_address(id: polybius_protocol::Id) -> String {
+pub fn message_address(id: Id) -> String {
     match crate::api::workspace() {
         Some(workspace) => format!("/?w={}&m={id}", encode(&workspace)),
         None => format!("/?m={id}"),
@@ -241,7 +246,7 @@ pub fn task_address(id: &str) -> String {
 /// workspace, the page goes there); with Ctrl or ⌘, in a new tab.
 pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
     let Some((workspace, id)) = parse_message_address(href, origin().as_deref()) else { return false };
-    follow_named(href, e, workspace, OPEN_MESSAGE_EVENT, &JsValue::from_f64(id as f64))
+    follow_named(href, e, workspace, OPEN_MESSAGE_EVENT, &JsValue::from_str(id.as_str()))
 }
 
 /// Follows a link to a task clicked anywhere (`notes::follow_link`): the Tasks show it here (in another workspace, the
@@ -273,7 +278,7 @@ fn follow_named(href: &str, e: &web_sys::MouseEvent, workspace: Option<String>, 
 
 /// The message named in the page's address (`?m=…`), if any, taken out of it (the workspace stays named): shown once
 /// the workspace is in.
-pub fn message_in_address() -> Option<polybius_protocol::Id> {
+pub fn message_in_address() -> Option<Id> {
     let (_, id) = parse_message_address(&web_sys::window()?.location().search().ok()?, None)?;
     forget_in_address("m");
     Some(id)
@@ -386,8 +391,7 @@ pub fn listen(store: Store) {
     let _ = window.add_event_listener_with_callback(OPEN_DOC_EVENT, on_open.as_ref().unchecked_ref());
     on_open.forget(); // lives as long as the page
     let on_message = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
-        #[allow(clippy::cast_possible_truncation)]
-        let Some(id) = e.detail().as_f64().map(|id| id as polybius_protocol::Id) else { return };
+        let Some(id) = e.detail().as_string().and_then(|id| Id::parse(&id)) else { return };
         store.go_to_message(id);
     });
     let _ = window.add_event_listener_with_callback(OPEN_MESSAGE_EVENT, on_message.as_ref().unchecked_ref());
@@ -413,9 +417,11 @@ pub fn open(store: Store, link: DocLink) {
 
 /// The channel of a document, by its id, when the person is in it.
 pub fn channel_of(store: Store, link: &DocLink) -> Option<polybius_protocol::Id> {
-    let me = store.me_id();
     store.channels.with_untracked(|channels| {
-        channels.iter().find(|c| c.name.eq_ignore_ascii_case(&link.channel) && c.members.contains(&me)).map(|c| c.id)
+        channels
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&link.channel) && c.members.iter().any(|m| store.is_me(*m)))
+            .map(|c| c.id)
     })
 }
 
@@ -530,9 +536,12 @@ mod tests {
     #[test]
     fn a_message_s_address_names_it_on_this_server_only() {
         let origin = Some("https://polybius.example");
-        assert_eq!(parse_message_address("/?m=4942", None), Some((None, 4942)));
-        assert_eq!(parse_message_address("?w=team&m=12", None), Some((Some("team".into()), 12)));
-        assert_eq!(parse_message_address("https://polybius.example/?m=7", origin), Some((None, 7)));
+        let old = |n| Id::of_number(Kind::Message, n);
+        assert_eq!(parse_message_address("/?m=4942", None), Some((None, old(4942))));
+        assert_eq!(parse_message_address("?w=team&m=12", None), Some((Some("team".into()), old(12))));
+        assert_eq!(parse_message_address("https://polybius.example/?m=7", origin), Some((None, old(7))));
+        let id = Id::parse("k3j9x0aq2m7b").unwrap();
+        assert_eq!(parse_message_address("/?m=K3J9X0AQ2M7B", None), Some((None, id)));
         assert_eq!(parse_message_address("https://elsewhere.example/?m=7", origin), None);
         assert_eq!(parse_message_address("/?m=nope", None), None);
         assert_eq!(parse_message_address("/?c=hq&file=Base.md", None), None);

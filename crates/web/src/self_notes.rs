@@ -18,7 +18,7 @@ use std::{
 
 use gloo_timers::callback::Timeout;
 use polybius_protocol::{
-    Attachment, AttachmentKind, EditMessage, Id, Message, NewMessage, Timestamp,
+    Attachment, AttachmentKind, EditMessage, Id, Kind, Message, Named, NewMessage, Timestamp,
     marks::{self, Part},
 };
 use serde::{Deserialize, Serialize};
@@ -118,9 +118,11 @@ fn is_note(message: &Message, me: Id) -> bool {
 
 /// The notes among the messages loaded, the latest changed first.
 pub fn note_order(messages: &[Message], me: Id) -> Vec<Id> {
-    let mut notes: Vec<(Timestamp, Id)> = messages.iter().filter(|m| is_note(m, me)).map(|m| (changed_at(m), m.id)).collect();
-    notes.sort_unstable_by(|a, b| b.cmp(a));
-    notes.into_iter().map(|(_, id)| id).collect()
+    let mut notes: Vec<(Timestamp, Timestamp, Id)> =
+        messages.iter().filter(|m| is_note(m, me)).map(|m| (changed_at(m), m.created_at, m.id)).collect();
+    // (Two changed at the same moment: the one posted later first.)
+    notes.sort_unstable_by_key(|&(changed, posted, _)| std::cmp::Reverse((changed, posted)));
+    notes.into_iter().map(|(_, _, id)| id).collect()
 }
 
 /// What a note's card shows: its title, the start of its text, when it last changed, and its voice recordings and
@@ -198,7 +200,7 @@ pub fn notes(store: Store, channel_id: Id) -> View {
 /// The grid of note cards, the latest changed first, and the pill that writes a new one.
 fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy + 'static) -> View {
     let order = create_selector(move || {
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return Vec::new() };
         store.conversation.messages.with(|all| note_order(all, me))
     });
     // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
@@ -469,14 +471,65 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-/// Where this device keeps the note being written in a conversation, for the person signed in.
+/// Where this device keeps the note being written in a conversation, for the person signed in, in the workspace shown
+/// (`keep::owner`): under a prefix of its own, which nothing else this device keeps moves or forgets.
 fn backup_item(store: Store, channel_id: Id) -> String {
-    format!("polybius-note-{}-{channel_id}", store.me_id())
+    let owner = crate::keep::owner().unwrap_or_else(|| store.me_id().map_or_else(String::new, |me| me.to_string()));
+    format!("{BACKUP_PREFIX}{owner}-{channel_id}")
+}
+
+/// What the key of a note being written begins with.
+const BACKUP_PREFIX: &str = "polybius-self-note-";
+
+/// The key, among `keys`, of the note being written in the conversation `channel_id` that this device kept as an
+/// earlier version did: `polybius-note-<me>-<conversation>`, the person by their old number, the conversation by its
+/// identifier or its old number, or the same with the owner in the person's place (`owner`, or as it was named by old
+/// numbers: `keep::names_owner`), where the keys of drafts took it (`keep::take_in_old`).
+fn earlier_backup_item(keys: impl IntoIterator<Item = String>, me: Id, owner: &str, channel_id: Id) -> Option<String> {
+    keys.into_iter().find(|key| {
+        let Some((whose, conversation)) = key.strip_prefix("polybius-note-").and_then(|rest| rest.split_once('-')) else {
+            return false;
+        };
+        let mine = crate::keep::names_owner(whose, owner)
+            || matches!(Named::parse(whose), Some(named @ Named::Number(_)) if named.id(Kind::User) == me);
+        mine && crate::keep::parse_channel(conversation) == Some(channel_id)
+    })
+}
+
+/// Moves the note being written that this device kept as an earlier version did (`earlier_backup_item`) under the key
+/// it has now, unless one is kept there already.
+fn take_in_earlier_backup(store: Store, channel_id: Id) {
+    let Some(storage) = storage() else { return };
+    let Some(owner) = crate::keep::owner() else { return };
+    let keys = (0..storage.length().unwrap_or(0)).filter_map(|index| storage.key(index).ok().flatten());
+    let Some(me) = store.me_id() else { return };
+    let Some(old) = earlier_backup_item(keys, me, &owner, channel_id) else { return };
+    let item = backup_item(store, channel_id);
+    if let Ok(Some(json)) = storage.get_item(&old)
+        && storage.get_item(&item).ok().flatten().is_none()
+    {
+        let _ = storage.set_item(&item, &json);
+    }
+    let _ = storage.remove_item(&old);
 }
 
 fn read_backup(store: Store, channel_id: Id) -> Option<Backup> {
-    let json = storage()?.get_item(&backup_item(store, channel_id)).ok().flatten()?;
-    serde_json::from_str(&json).ok()
+    backup_of(&storage()?.get_item(&backup_item(store, channel_id)).ok().flatten()?)
+}
+
+/// The note being written, as this device kept it (`json`).
+fn backup_of(json: &str) -> Option<Backup> {
+    let mut kept: serde_json::Value = serde_json::from_str(json).ok()?;
+    // (Kept before identifiers: the note and its files by their old numbers.)
+    if let Some(id) = kept.get_mut("id") {
+        polybius_protocol::id::name_kept_number(id, Kind::Message);
+    }
+    for list in ["files", "removed"] {
+        for id in kept.get_mut(list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+            polybius_protocol::id::name_kept_number(id, Kind::Attachment);
+        }
+    }
+    serde_json::from_value(kept).ok()
 }
 
 fn write_backup(store: Store, channel_id: Id, backup: &Backup) {
@@ -501,7 +554,7 @@ fn show(store: Store, message: &Message) {
         Some(known) => *known = message.clone(),
         None => {
             all.push(message.clone());
-            all.sort_by_key(|m| m.id);
+            all.sort_by_key(|m| m.created_at);
         }
     });
 }
@@ -1070,6 +1123,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
 /// Sends the note this device kept from before (the page went before the server had it): into its note if that note
 /// has not changed since, else as a note of its own, so nothing written is lost and nothing newer overwritten.
 fn send_backup(store: Store, channel_id: Id) {
+    take_in_earlier_backup(store, channel_id);
     let Some(backup) = read_backup(store, channel_id) else { return };
     spawn_local(async move {
         let body = compose_note(&backup.title, &backup.text);
@@ -1079,15 +1133,12 @@ fn send_backup(store: Store, channel_id: Id) {
             return;
         }
         let into = match backup.id {
-            // (The note itself: the first message of the thread it would begin, and nothing after it.)
-            Some(id) => {
-                let itself = format!("/api/channels/{channel_id}/messages?thread={id}&before={}&limit=1", id + 1);
-                match api::get::<Vec<Message>>(&itself).await {
-                    Ok(found) => found.into_iter().find(|m| m.id == id),
-                    Err(e) if e.status == 404 => None,
-                    Err(e) => return store.fail(e),
-                }
-            }
+            // (The note itself, if it is still there, in these notes.)
+            Some(id) => match api::get::<Message>(&format!("/api/messages/{id}")).await {
+                Ok(found) => Some(found).filter(|m| m.channel_id == channel_id && m.thread_root.is_none()),
+                Err(e) if e.status == 404 => None,
+                Err(e) => return store.fail(e),
+            },
             None => None,
         };
         // (Of the files deleted from it, those it still carries.)
@@ -1157,6 +1208,7 @@ mod tests {
     use polybius_protocol::{Attachment, marks::mark};
 
     use super::*;
+    use polybius_protocol::testing::{c, f, m, u, w};
 
     #[test]
     fn a_notes_title_is_its_first_heading() {
@@ -1185,14 +1237,14 @@ mod tests {
 
     #[test]
     fn a_notes_files_show_after_its_text() {
-        assert_eq!(without_marks(&format!("See {} here", mark(4))), "See  here");
+        assert_eq!(without_marks(&format!("See {} here", mark(f(4)))), "See  here");
         assert_eq!(without_marks("Plain"), "Plain");
     }
 
-    fn message(id: Id, author: Id, created: Timestamp, edited: Option<Timestamp>) -> Message {
+    fn message(n: i64, author: i64, created: Timestamp, edited: Option<Timestamp>) -> Message {
         serde_json::from_value(serde_json::json!({
-            "id": id, "channel_id": 1, "author_id": author, "thread_root": null, "body": "x", "created_at": created,
-            "edited_at": edited, "reply_count": 0,
+            "id": m(n), "channel_id": c(1), "author_id": u(author), "thread_root": null, "body": "x",
+            "created_at": created, "edited_at": edited, "reply_count": 0,
         }))
         .unwrap()
     }
@@ -1201,14 +1253,14 @@ mod tests {
     fn the_latest_changed_note_comes_first() {
         let messages = [message(1, 2, 10, Some(50)), message(2, 2, 20, None), message(3, 2, 30, None), message(4, 9, 60, None)];
         // (Someone else's message is no note of one's own.)
-        assert_eq!(note_order(&messages, 2), [1, 3, 2]);
-        assert!(note_order(&[], 2).is_empty());
+        assert_eq!(note_order(&messages, u(2)), [m(1), m(3), m(2)]);
+        assert!(note_order(&[], u(2)).is_empty());
     }
 
     #[test]
     fn a_card_shows_the_start_of_a_note() {
         let mut note = message(1, 2, 10, None);
-        note.body = format!("# Plan\n\nFirst {} then", mark(7));
+        note.body = format!("# Plan\n\nFirst {} then", mark(f(7)));
         let shown = Preview::of(&note);
         assert_eq!(shown.title.as_deref(), Some("Plan"));
         assert_eq!(shown.text, "First  then");
@@ -1217,9 +1269,9 @@ mod tests {
         assert_eq!(length_text(5_000), "0:05");
     }
 
-    fn attachment(id: Id, kind: &str, name: &str, duration: Option<i64>, transcript: Option<&str>) -> Attachment {
+    fn attachment(n: i64, kind: &str, name: &str, duration: Option<i64>, transcript: Option<&str>) -> Attachment {
         serde_json::from_value(serde_json::json!({
-            "id": id, "name": name, "mime": "audio/webm", "size": 10, "kind": kind, "duration_ms": duration,
+            "id": f(n), "name": name, "mime": "audio/webm", "size": 10, "kind": kind, "duration_ms": duration,
             "transcript": transcript,
         }))
         .unwrap()
@@ -1255,15 +1307,15 @@ mod tests {
     #[test]
     fn only_ones_own_words_are_notes() {
         let mine = message(1, 2, 10, None);
-        assert!(is_note(&mine, 2));
+        assert!(is_note(&mine, u(2)));
         let mut reply = message(2, 2, 20, None);
-        reply.thread_root = Some(1);
-        assert!(!is_note(&reply, 2), "replies are not shown in notes");
+        reply.thread_root = Some(m(1));
+        assert!(!is_note(&reply, u(2)), "replies are not shown in notes");
         let mut said = message(3, 2, 30, None);
         said.by_polybius = true;
-        assert!(!is_note(&said, 2), "a notice is no note");
-        assert!(!is_note(&mine, 9));
-        assert_eq!(note_order(&[mine, reply, said], 2), [1]);
+        assert!(!is_note(&said, u(2)), "a notice is no note");
+        assert!(!is_note(&mine, u(9)));
+        assert_eq!(note_order(&[mine, reply, said], u(2)), [m(1)]);
     }
 
     #[test]
@@ -1277,7 +1329,27 @@ mod tests {
             Backup { id: None, title: "T".into(), text: "x".into(), files: Vec::new(), removed: Vec::new(), base: None };
         assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&empty).unwrap()).unwrap(), empty);
         let kept =
-            Backup { id: Some(4), title: String::new(), text: "y".into(), files: vec![7], removed: vec![3], base: Some(99) };
-        assert_eq!(serde_json::from_str::<Backup>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
+            Backup { id: Some(m(4)), title: String::new(), text: "y".into(), files: vec![f(7)], removed: vec![f(3)], base: Some(99) };
+        assert_eq!(backup_of(&serde_json::to_string(&kept).unwrap()), Some(kept.clone()));
+        // Kept before identifiers, by the numbers the note and its files had: the same note.
+        let old = r#"{"id":4,"title":"","text":"y","files":[7],"removed":[3],"base":99}"#;
+        assert_eq!(backup_of(old), Some(kept));
+        assert_eq!(backup_of("[4]"), None, "what is no note is no note, and breaks nothing");
+        // Kept as an earlier version did, by the conversation's old number or its identifier, before or after the
+        // drafts' keys took the workspace in: found, and only for that conversation and that person.
+        let keys = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let ada = crate::keep::owner_of(u(5), w(2));
+        let earlier = keys(&["polybius-note-5@2-4-0", "polybius-note-6-4", "polybius-note-5-4"]);
+        let found = earlier_backup_item(earlier, u(5), &ada, c(4));
+        assert_eq!(found.as_deref(), Some("polybius-note-5-4"));
+        let found = earlier_backup_item(keys(&["polybius-note-5@3-4", "polybius-note-5@2-4"]), u(5), &ada, c(4));
+        assert_eq!(found.as_deref(), Some("polybius-note-5@2-4"), "moved by the drafts' keys, in this workspace only");
+        let by_id = format!("polybius-note-{ada}-{}", c(4));
+        assert_eq!(earlier_backup_item([by_id.clone()], u(5), &ada, c(4)), Some(by_id));
+        let elsewhere = format!("polybius-note-{}-{}", crate::keep::owner_of(u(5), w(3)), c(4));
+        assert_eq!(earlier_backup_item([elsewhere], u(5), &ada, c(4)), None, "the same person in another workspace");
+        assert_eq!(earlier_backup_item(keys(&["polybius-note-5-3", "polybius-note-55-4"]), u(5), &ada, c(4)), None);
+        let repository = keys(&["polybius-note-5@2-/api/channels/4/note?path=a.md"]);
+        assert_eq!(earlier_backup_item(repository, u(5), &ada, c(4)), None);
     }
 }

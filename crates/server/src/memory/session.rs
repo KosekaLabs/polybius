@@ -282,6 +282,7 @@ mod tests {
             .unwrap();
         drop(older);
         let db = crate::db::Db::open(path.to_str().unwrap()).await.unwrap();
-        assert_eq!(crate::db::setting(&db, "agent_memory_1").await.unwrap().as_deref(), Some("own"));
+        let kept = format!("agent_memory_{}", crate::ids::u(1));
+        assert_eq!(crate::db::setting(&db, &kept).await.unwrap().as_deref(), Some("own"));
     }
 }

@@ -10,25 +10,21 @@
 //!
 //! Its schema is its own list of migrations (`ACCOUNT_MIGRATIONS`), like a workspace's. It lives beside the workspaces:
 //! the data folder's `accounts.db` (`~/polybius/accounts.db`). At its first start, the workspace it opens with becomes
-//! the installation's first (its ids from 0: see `first_workspace`).
+//! the installation's first (see `first_workspace`).
 //!
-//! A workspace's own ids (channels, messages, files, pull requests, memories…) are unique across the installation:
-//! workspace number `n` gives them from `(n - 1) · 2^40` (`ID_SPAN`), so an id from one never names anything in
-//! another, and the installation can tell a channel's workspace by its number alone (`workspace_of_id`).
+//! Everything is named by an identifier (`polybius_protocol::Id`), drawn at random: unique across the installation, so
+//! that one from a workspace never names anything in another.
 
 use polybius_protocol::{Id, Role, User};
 
 use crate::{
-    db::{Db, Step, now},
+    db::{Db, RowIds, Step, now},
     error::{ApiError, ApiResult},
     layout::Layout,
 };
 
 /// The file, in the data folder.
 pub const FILE: &str = "accounts.db";
-
-/// How many ids each workspace has for its own (`2^40`): workspace `n` starts at `(n - 1) · ID_SPAN`.
-pub const ID_SPAN: i64 = 1 << 40;
 
 /// Makes one, for each person, of the phones kept twice from before devices were matched by their signature: those of
 /// one kind (a phone) and one name (`iPhone`, as their pages guessed it, or a name the person gave each). The oldest
@@ -317,6 +313,9 @@ pub const ACCOUNT_MIGRATIONS: &[Step] = &[
         created_at INTEGER NOT NULL
     );
     "),
+    // 14: each person and agent, workspace, device, model provider and workspace's move named by an identifier, never
+    // by a number; each workspace's range of ids gone: see `renumber::accounts`.
+    Step::Prepared(crate::renumber::accounts::prepare, crate::renumber::accounts::SQL),
 ];
 
 /// The powers over the server, kept here.
@@ -330,20 +329,20 @@ pub struct WorkspaceRow {
     pub name: String,
     /// Its folder in the data folder's `workspaces/`.
     pub folder: String,
-    /// The first of its own ids.
-    pub id_base: Id,
+    /// When it was made: the installation's first was made first.
+    pub created_at: i64,
     pub archived_at: Option<i64>,
 }
 
-const WORKSPACE_COLUMNS: &str = "id, slug, name, folder, id_base, archived_at";
+const WORKSPACE_COLUMNS: &str = "id, slug, name, folder, created_at, archived_at";
 
 fn workspace_from(row: &turso::Row) -> turso::Result<WorkspaceRow> {
     Ok(WorkspaceRow {
-        id: row.get(0)?,
+        id: row.id(0)?,
         slug: row.get(1)?,
         name: row.get(2)?,
         folder: row.get(3)?,
-        id_base: row.get(4)?,
+        created_at: row.get(4)?,
         archived_at: row.get(5)?,
     })
 }
@@ -385,7 +384,7 @@ pub async fn workspace_for_layout(accounts: &Db, layout: &Layout) -> ApiResult<O
 /// Every workspace of the installation, the first first.
 pub async fn workspaces(accounts: &Db) -> ApiResult<Vec<WorkspaceRow>> {
     let conn = accounts.conn().await;
-    let mut rows = conn.query(format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces ORDER BY id"), ()).await?;
+    let mut rows = conn.query(format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces ORDER BY created_at, id"), ()).await?;
     let mut all = Vec::new();
     while let Some(row) = rows.next().await? {
         all.push(workspace_from(&row)?);
@@ -393,25 +392,17 @@ pub async fn workspaces(accounts: &Db) -> ApiResult<Vec<WorkspaceRow>> {
     Ok(all)
 }
 
-/// The workspace whose ids hold `id` (a channel's, a message's, a file's), by its number alone.
-pub fn workspace_of_id(id: Id) -> Id {
-    id.div_euclid(ID_SPAN) + 1
-}
-
 /// The workspaces `user` is in, with their role in each, the first first.
 pub async fn memberships(accounts: &Db, user: Id) -> ApiResult<Vec<(WorkspaceRow, Role)>> {
     let all = workspaces(accounts).await?;
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT workspace_id, role FROM workspace_members WHERE user_id = ?1", [user]).await?;
-    let mut found = Vec::new();
+    let mut roles = std::collections::HashMap::new();
     while let Some(row) = rows.next().await? {
-        let (workspace, role): (Id, String) = (row.get(0)?, row.get(1)?);
-        if let Some(w) = all.iter().find(|w| w.id == workspace && w.archived_at.is_none()) {
-            found.push((w.clone(), role_of(&role)));
-        }
+        roles.insert(row.id(0)?, role_of(&row.get::<String>(1)?));
     }
-    found.sort_by_key(|(w, _)| w.id);
-    Ok(found)
+    let live = all.into_iter().filter(|w| w.archived_at.is_none());
+    Ok(live.filter_map(|w| Some((roles.get(&w.id).copied()?, w))).map(|(role, w)| (w, role)).collect())
 }
 
 /// A role as kept (`head`, `member`, `agent`); anything else is a member's.
@@ -424,7 +415,8 @@ pub fn role_of(id: &str) -> Role {
 }
 
 /// Makes the workspace laid out as `layout`, its database `db`, the first of an installation that has none yet: its
-/// name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
+/// name the workspace's own, its slug its name's, its folder the layout's, its identifier the one the first workspace
+/// always had (`Id::of_number`: what installations made before identifiers numbered 1).
 async fn first_workspace(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<()> {
     let name = crate::space::space(db).await?.name;
     let slug = crate::workspaces::slug_of(&name);
@@ -432,9 +424,8 @@ async fn first_workspace(accounts: &Db, db: &Db, layout: &Layout) -> ApiResult<(
         .conn()
         .await
         .execute(
-            "INSERT INTO workspaces (id, slug, name, folder, id_base, created_by, created_at)
-             VALUES (1, ?1, ?2, ?3, 0, NULL, ?4)",
-            (slug.as_str(), name.as_str(), layout.workspace(), now()),
+            "INSERT INTO workspaces (id, slug, name, folder, created_by, created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            (Id::of_number(polybius_protocol::Kind::Workspace, 1), slug.as_str(), name.as_str(), layout.workspace(), now()),
         )
         .await?;
     tracing::info!("The workspace {slug} is the installation's first.");
@@ -465,7 +456,7 @@ pub async fn take_in(state: &crate::AppState) -> ApiResult<()> {
     let users = read_rows(
         db,
         "SELECT id, username, display_name, is_agent, avatar, github_login, github_id, bio, created_at, role
-         FROM users ORDER BY id",
+         FROM users ORDER BY created_at, id",
         10,
     )
     .await?;
@@ -481,7 +472,7 @@ pub async fn take_in(state: &crate::AppState) -> ApiResult<()> {
                 u[1].clone(),
                 u[2].clone(),
                 turso::Value::Integer(i64::from(is_agent)),
-                if is_agent { turso::Value::Integer(workspace) } else { turso::Value::Null },
+                if is_agent { workspace.into() } else { turso::Value::Null },
                 u[4].clone(),
                 u[5].clone(),
                 u[6].clone(),
@@ -492,7 +483,7 @@ pub async fn take_in(state: &crate::AppState) -> ApiResult<()> {
         .await?;
         conn.execute(
             "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
-            turso::params_from_iter([turso::Value::Integer(workspace), u[0].clone(), u[9].clone(), u[8].clone()]),
+            turso::params_from_iter([workspace.into(), u[0].clone(), u[9].clone(), u[8].clone()]),
         )
         .await?;
     }
@@ -529,7 +520,7 @@ const PARTY_COLUMNS: &str = "u.id, u.username, u.display_name, u.is_agent, u.ava
 
 fn party_from(row: &turso::Row) -> turso::Result<Party> {
     Ok(Party {
-        id: row.get(0)?,
+        id: row.id(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
         is_agent: row.get::<i64>(3)? != 0,
@@ -547,7 +538,7 @@ async fn parties(accounts: &Db, workspace: Id, only: Option<Id>) -> ApiResult<Ve
     let conn = accounts.conn().await;
     let sql = format!(
         "SELECT {PARTY_COLUMNS} FROM users u JOIN workspace_members m ON m.user_id = u.id
-         WHERE m.workspace_id = ?1 AND (?2 IS NULL OR u.id = ?2) ORDER BY u.id"
+         WHERE m.workspace_id = ?1 AND (?2 IS NULL OR u.id = ?2) ORDER BY u.created_at, u.id"
     );
     let mut rows = conn.query(sql, (workspace, only)).await?;
     let mut all = Vec::new();
@@ -642,7 +633,7 @@ pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Opti
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT id FROM users WHERE username = ?1 AND is_agent = 0", [username]).await?;
     Ok(match rows.next().await? {
-        Some(row) => Some(row.get(0)?),
+        Some(row) => Some(row.id(0)?),
         None => None,
     })
 }
@@ -653,7 +644,7 @@ pub async fn username_taken(accounts: &Db, username: &str, except: Option<Id>) -
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT id FROM users WHERE username = ?1", [username]).await?;
     while let Some(row) = rows.next().await? {
-        if Some(row.get::<Id>(0)?) != except {
+        if Some(row.id(0)?) != except {
             return Ok(true);
         }
     }
@@ -755,12 +746,12 @@ pub async fn add_person(
     role: Role,
     created: i64,
 ) -> turso::Result<Id> {
+    let id = crate::ids::new();
     conn.execute(
-        "INSERT INTO users (username, display_name, is_agent, created_at) VALUES (?1, ?2, 0, ?3)",
-        (username, display_name, created),
+        "INSERT INTO users (id, username, display_name, is_agent, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
+        (id, username, display_name, created),
     )
     .await?;
-    let id = conn.last_insert_rowid();
     crate::handle_history::taken(conn, id, username, created, None).await?;
     conn.execute(
         "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, ?3, ?4)",
@@ -777,7 +768,7 @@ pub async fn join(accounts: &Db, workspace: Id, user: Id, role: Role) -> ApiResu
     let mut rows = conn.query("SELECT is_agent, workspace_id FROM users WHERE id = ?1", [user]).await?;
     if let Some(row) = rows.next().await?
         && row.get::<i64>(0)? != 0
-        && row.get::<Option<Id>>(1)? != Some(workspace)
+        && row.id_if_any(1)? != Some(workspace)
     {
         return Err(ApiError::Forbidden("An agent belongs to one workspace only: it cannot join another.".into()));
     }
@@ -812,10 +803,11 @@ pub async fn agent_handle_taken(accounts: &Db, handle: &str) -> ApiResult<bool> 
 /// The agents of `workspace`, by id.
 pub async fn agents_of(accounts: &Db, workspace: Id) -> ApiResult<Vec<Id>> {
     let conn = accounts.conn().await;
-    let mut rows = conn.query("SELECT id FROM users WHERE is_agent = 1 AND workspace_id = ?1 ORDER BY id", [workspace]).await?;
+    let mut rows =
+        conn.query("SELECT id FROM users WHERE is_agent = 1 AND workspace_id = ?1 ORDER BY created_at, id", [workspace]).await?;
     let mut all = Vec::new();
     while let Some(row) = rows.next().await? {
-        all.push(row.get(0)?);
+        all.push(row.id(0)?);
     }
     Ok(all)
 }
@@ -826,12 +818,12 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
     let conn = accounts.conn().await;
     conn.execute("BEGIN", ()).await?;
     let made = async {
+        let id = crate::ids::new();
         conn.execute(
-            "INSERT INTO users (username, display_name, is_agent, workspace_id, created_at) VALUES (?1, ?2, 1, ?3, ?4)",
-            (username, display_name, workspace, created),
+            "INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+            (id, username, display_name, workspace, created),
         )
         .await?;
-        let id = conn.last_insert_rowid();
         crate::handle_history::taken(&conn, id, username, created, Some(workspace)).await?;
         conn.execute(
             "INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?1, ?2, 'agent', ?3)",
@@ -905,7 +897,7 @@ pub async fn user(accounts: &Db, workspace: Option<Id>, id: Id) -> ApiResult<Opt
     let is_agent = row.get::<i64>(3)? != 0;
     let role = if is_agent { Role::Agent } else { row.get::<Option<String>>(8)?.as_deref().map_or(Role::Member, role_of) };
     Ok(Some(User {
-        id: row.get(0)?,
+        id: row.id(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
         role,
@@ -927,7 +919,7 @@ pub async fn session_user(accounts: &Db, hash: &str) -> ApiResult<Option<Id>> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2", (hash, now())).await?;
     Ok(match rows.next().await? {
-        Some(row) => Some(row.get(0)?),
+        Some(row) => Some(row.id(0)?),
         None => None,
     })
 }
@@ -939,41 +931,10 @@ pub async fn open_invite(accounts: &Db, hash: &str) -> ApiResult<Option<Id>> {
         .query("SELECT workspace_id FROM invites WHERE token_hash = ?1 AND used_by IS NULL AND expires_at > ?2", (hash, now()))
         .await?;
     Ok(match rows.next().await? {
-        Some(row) => Some(row.get(0)?),
+        Some(row) => Some(row.id(0)?),
         None => None,
     })
 }
-
-/// Makes the ids a new workspace's database gives start at its own (`id_base`): each table with ids of its own is told
-/// it gave `id_base` last.
-pub async fn seed_ids(db: &Db, id_base: Id) -> ApiResult<()> {
-    if id_base == 0 {
-        return Ok(());
-    }
-    let conn = db.conn().await;
-    for table in ID_TABLES {
-        let mut rows = conn.query("SELECT seq FROM sqlite_sequence WHERE name = ?1", [*table]).await?;
-        let seq: Option<i64> = match rows.next().await? {
-            Some(row) => Some(row.get(0)?),
-            None => None,
-        };
-        drop(rows);
-        match seq {
-            Some(seq) if seq >= id_base => {}
-            Some(_) => {
-                conn.execute("UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1", (*table, id_base)).await?;
-            }
-            None => {
-                conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)", (*table, id_base)).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The tables of a workspace's database whose ids show outside it (each `AUTOINCREMENT`, so they follow its
-/// `sqlite_sequence`).
-const ID_TABLES: &[&str] = &["channels", "messages", "attachments", "pull_requests", "memories"];
 
 /// The error a request outside the workspaces one is in gets.
 pub fn not_in_workspace() -> ApiError {
@@ -983,6 +944,22 @@ pub fn not_in_workspace() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{provider, w};
+
+    /// No account, workspace or anything of theirs is named by a number once the accounts are migrated (see
+    /// `db::numbered_columns`): what is listed holds no record's name (the day a use is counted for, GitHub's number for
+    /// someone, the old numbers kept to say which identifier replaced each).
+    #[tokio::test]
+    async fn nothing_in_the_accounts_is_named_by_a_number() {
+        let folder = std::env::temp_dir().join(format!("polybius-accounts-numbered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = Db::open_with(&folder.join(FILE).to_string_lossy(), ACCOUNT_MIGRATIONS).await.unwrap();
+        let named_by_no_record = ["legacy_ids.number", "provider_usage.day", "users.github_id"];
+        assert_eq!(crate::db::numbered_columns(&db).await, named_by_no_record);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     /// What a query counting rows answers.
     async fn count(db: &Db, sql: &str) -> i64 {
@@ -1005,44 +982,19 @@ mod tests {
         assert!(!layout.accounts().exists());
         std::fs::remove_dir(&aside).unwrap();
         let state = crate::open_workspace(layout.clone()).await.unwrap();
-        // Its name the workspace's own, its slug its name's, its folder the layout's, its ids from 0.
+        // Its name the workspace's own, its slug its name's, its folder the layout's, the first workspace's identifier.
         let name = crate::space::space(&state.db).await.unwrap().name;
         let slug = crate::workspaces::slug_of(&name);
-        assert_eq!(
-            workspaces(&state.accounts).await.unwrap(),
-            [WorkspaceRow { id: 1, slug: slug.clone(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
-        );
-        assert_eq!((state.workspace.id, state.workspace.slug(), state.workspace.id_base), (1, slug, 0));
+        let made = workspaces(&state.accounts).await.unwrap();
+        let created_at = made[0].created_at;
+        let first = WorkspaceRow { id: w(1), slug: slug.clone(), name, folder: "atlas".into(), created_at, archived_at: None };
+        assert_eq!(made, [first]);
+        assert_eq!((state.workspace.id, state.workspace.slug()), (w(1), slug));
         // A second start makes none again.
         drop(state);
         let state = crate::open_workspace(layout).await.unwrap();
         assert_eq!(count(&state.accounts, "SELECT COUNT(*) FROM workspaces").await, 1);
         drop(state);
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    #[tokio::test]
-    async fn a_workspace_after_the_first_numbers_from_its_own_range() {
-        let folder = std::env::temp_dir().join(format!("polybius-id-range-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let db = Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
-        seed_ids(&db, ID_SPAN).await.unwrap();
-        // (Again: nothing changes.)
-        seed_ids(&db, ID_SPAN).await.unwrap();
-        db.conn()
-            .await
-            .execute_batch(
-                "INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'one', 1, 0);
-                 INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, 1, 'Hi.', 0);",
-            )
-            .await
-            .unwrap();
-        assert_eq!(count(&db, "SELECT MAX(id) FROM channels").await, ID_SPAN + 1);
-        assert_eq!(count(&db, "SELECT MAX(id) FROM messages").await, ID_SPAN + 1);
-        assert_eq!(workspace_of_id(ID_SPAN + 1), 2);
-        assert_eq!(workspace_of_id(42), 1);
-        drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -1068,16 +1020,18 @@ mod tests {
             .unwrap();
         drop(older);
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
-        assert_eq!(person_by_username(&accounts, "bo").await.unwrap(), Some(2));
+        assert_eq!(person_by_username(&accounts, "bo").await.unwrap(), Some(crate::ids::u(2)));
         assert_eq!(people_count(&accounts).await.unwrap(), 2);
         let conn = accounts.conn().await;
         assert!(conn.query("SELECT password_hash FROM users", ()).await.is_err());
-        // An id is still never given twice, and a username still taken once.
-        let cy = add_person(&conn, "cy", "Cy", 1, Role::Member, 4).await.unwrap();
-        assert_eq!(cy, 4);
-        assert!(add_person(&conn, "cy", "Cy", 1, Role::Member, 5).await.is_err());
+        // An identifier is still never given twice (not even the one of the agent removed), and a username still taken
+        // once.
+        let cy = add_person(&conn, "cy", "Cy", w(1), Role::Member, 4).await.unwrap();
+        assert!(![1, 2, 3].map(crate::ids::u).contains(&cy));
+        assert!(add_person(&conn, "cy", "Cy", w(1), Role::Member, 5).await.is_err());
         drop(conn);
-        assert!(add_agent(&accounts, 1, "claude", "Claude").await.unwrap() > cy);
+        let claude = add_agent(&accounts, w(1), "claude", "Claude").await.unwrap();
+        assert!(![1, 2, 3].map(crate::ids::u).contains(&claude) && claude != cy);
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -1090,34 +1044,47 @@ mod tests {
         let path = folder.join(FILE).to_string_lossy().into_owned();
         // Before migration 10: an agent given two (two heads at once), another one, and two of before (no agent).
         let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 10).await.unwrap();
-        let row = |id: Id, workspace: Id, agent: &str| {
+        // (Each value as SQL writes it: numbers before identifiers, identifiers quoted after.)
+        let row = |id: &str, workspace: &str, agent: &str| {
             format!(
                 "INSERT INTO providers (id, workspace_id, agent_id, name, kind, url, created_by, created_at, updated_at)
-                 VALUES ({id}, {workspace}, {agent}, 'P', 'ollama', 'http://127.0.0.1:11434/v1', 1, 0, 0);"
+                 VALUES ({id}, {workspace}, {agent}, 'P', 'ollama', 'http://127.0.0.1:11434/v1', NULL, 0, 0);"
             )
         };
-        let rows = [row(1, 1, "7"), row(2, 1, "7"), row(3, 1, "8"), row(4, 2, "7"), row(5, 1, "NULL"), row(6, 1, "NULL")];
+        let rows = [
+            row("1", "1", "7"),
+            row("2", "1", "7"),
+            row("3", "1", "8"),
+            row("4", "2", "7"),
+            row("5", "1", "NULL"),
+            row("6", "1", "NULL"),
+        ];
         older.conn().await.execute_batch(&rows.concat()).await.unwrap();
         drop(older);
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
         let ids = async || {
             let conn = accounts.conn().await;
-            let mut rows = conn.query("SELECT id FROM providers ORDER BY id", ()).await.unwrap();
-            let mut ids = Vec::new();
+            let mut rows = conn.query("SELECT id FROM providers", ()).await.unwrap();
+            let mut ids = std::collections::HashSet::new();
             while let Some(row) = rows.next().await.unwrap() {
-                ids.push(row.get::<Id>(0).unwrap());
+                ids.insert(row.id(0).unwrap());
             }
             ids
         };
-        assert_eq!(ids().await, [1, 3, 4, 5, 6], "its first stays");
+        let providers = |numbers: &[i64]| numbers.iter().map(|n| provider(*n)).collect();
+        assert_eq!(ids().await, providers(&[1, 3, 4, 5, 6]), "its first stays");
         // A second for the same agent is refused; one of before (no agent) is not.
         let conn = accounts.conn().await;
-        assert!(conn.execute_batch(&row(7, 1, "8")).await.is_err());
-        conn.execute_batch(&row(8, 1, "NULL")).await.unwrap();
-        conn.execute_batch(&row(9, 2, "8")).await.unwrap();
-        assert!(conn.execute("UPDATE providers SET agent_id = 7 WHERE id = 8", ()).await.is_err());
+        let quoted = |id: Id| format!("'{id}'");
+        let (one, two) = (quoted(w(1)), quoted(w(2)));
+        let p = |n| quoted(provider(n));
+        assert!(conn.execute_batch(&row(&p(7), &one, &quoted(crate::ids::u(8)))).await.is_err());
+        conn.execute_batch(&row(&p(8), &one, "NULL")).await.unwrap();
+        conn.execute_batch(&row(&p(9), &two, &quoted(crate::ids::u(8)))).await.unwrap();
+        let taken = conn.execute("UPDATE providers SET agent_id = ?1 WHERE id = ?2", (crate::ids::u(7), provider(8)));
+        assert!(taken.await.is_err());
         drop(conn);
-        assert_eq!(ids().await, [1, 3, 4, 5, 6, 8, 9]);
+        assert_eq!(ids().await, providers(&[1, 3, 4, 5, 6, 8, 9]));
         drop(accounts);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -1184,7 +1151,9 @@ mod tests {
         // Each row: whose, the handle, since, until, whether from the account's making, whether its end was guessed, and
         // the agent's workspace.
         type Row = (Id, String, i64, Option<i64>, bool, bool, Option<Id>);
-        type Given<'a> = (Id, &'a str, i64, Option<i64>, bool, bool, Option<Id>);
+        type Given<'a> = (i64, &'a str, i64, Option<i64>, bool, bool, Option<i64>);
+        // (In a fixed order: by whose, then since.)
+        let order = |a: &Row, b: &Row| crate::ids::fixed_order(&a.0, &b.0).then(a.2.cmp(&b.2));
         let held = async || {
             let mut rows = accounts
                 .conn()
@@ -1195,28 +1164,34 @@ mod tests {
             let mut held: Vec<Row> = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
                 held.push((
-                    row.get(0).unwrap(),
+                    row.id(0).unwrap(),
                     row.get(1).unwrap(),
                     row.get(2).unwrap(),
                     row.get(3).unwrap(),
                     row.get::<i64>(4).unwrap() == 1,
                     row.get::<i64>(5).unwrap() == 1,
-                    row.get(6).unwrap(),
+                    row.id_if_any(6).unwrap(),
                 ));
             }
-            held.sort_by_key(|a| (a.0, a.2));
+            held.sort_by(order);
             held
         };
+        // (The parties by their numbers before identifiers, no one's as 0; the workspace as 1.)
         let rows = |rows: &[Given]| -> Vec<Row> {
-            rows.iter()
+            let mut rows: Vec<Row> = rows
+                .iter()
                 .map(|(user, handle, since, until, first, guessed, workspace)| {
-                    (*user, (*handle).to_owned(), *since, *until, *first, *guessed, *workspace)
+                    let user = if *user == 0 { crate::handle_history::UNKNOWN } else { crate::ids::u(*user) };
+                    (user, (*handle).to_owned(), *since, *until, *first, *guessed, workspace.map(crate::ids::w))
                 })
-                .collect()
+                .collect();
+            rows.sort_by(order);
+            rows
         };
+        let (u, w) = (crate::ids::u, crate::ids::w);
         // The removed agents, and their workspaces, as the workspaces' own data tell them.
-        let mut removed = std::collections::HashMap::from([(3, 6500), (7, 5000)]);
-        let homes = std::collections::HashMap::from([(3, 1), (5, 1), (7, 1)]);
+        let mut removed = std::collections::HashMap::from([(u(3), 6500), (u(7), 5000)]);
+        let homes = std::collections::HashMap::from([(u(3), w(1)), (u(5), w(1)), (u(7), w(1))]);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 10_000).await.unwrap(), 8);
         // (Each party's first row begun as their account was made, but not as the handle it was made with: nothing
         // tells it, no signing key of theirs, so what was made under it before is no one's. Each agent's rows in its
@@ -1253,17 +1228,21 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "UPDATE users SET username = 'adele' WHERE id = 1;
-                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('ada', 1, NULL, {});
-                 UPDATE users SET username = 'bobby' WHERE id = 2;
-                 UPDATE users SET username = 'aria~4', workspace_id = NULL WHERE id = 4;
+                "UPDATE users SET username = 'adele' WHERE id = '{ada}';
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('ada', '{ada}', NULL, {until});
+                 UPDATE users SET username = 'bobby' WHERE id = '{bo}';
+                 UPDATE users SET username = 'aria~4', workspace_id = NULL WHERE id = '{aria}';
                  INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
-                    (8, 'aria', 'Aria', 0, NULL, 14000);",
-                12_000 + month
+                    ('{person}', 'aria', 'Aria', 0, NULL, 14000);",
+                ada = u(1),
+                bo = u(2),
+                aria = u(4),
+                person = u(8),
+                until = 12_000 + month
             ))
             .await
             .unwrap();
-        removed.insert(4, 13_000);
+        removed.insert(u(4), 13_000);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 20_000).await.unwrap(), 5);
         let expected = [
             (0, "x", 5000, Some(10_000), false, false, Some(1)),
@@ -1299,17 +1278,18 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO users (id, username, display_name, is_agent, workspace_id, created_at) VALUES
-                    (9, 'gill', 'Gil', 0, NULL, 1000);
+                    ('{gil}', 'gill', 'Gil', 0, NULL, 1000);
                  INSERT INTO handle_history (user_id, handle, since, until) VALUES
-                    (9, 'gil', 1000, 21500), (9, 'gill', 21500, NULL);
-                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('g', 9, NULL, {});",
-                4000 + month
+                    ('{gil}', 'gil', 1000, 21500), ('{gil}', 'gill', 21500, NULL);
+                 INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES ('g', '{gil}', NULL, {until});",
+                gil = u(9),
+                until = 4000 + month
             ))
             .await
             .unwrap();
-        removed.insert(5, 8000);
+        removed.insert(u(5), 8000);
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 22_000).await.unwrap(), 2);
-        let put_right: Vec<_> = held().await.into_iter().filter(|h| h.0 == 5 || h.0 == 9).collect();
+        let put_right: Vec<_> = held().await.into_iter().filter(|h| h.0 == u(5) || h.0 == u(9)).collect();
         let expected = [
             (5, "eve", 1600, Some(8000), false, false, Some(1)),
             (5, "eve~5", 8000, None, false, false, Some(1)),
@@ -1320,7 +1300,7 @@ mod tests {
         assert_eq!(put_right, rows(&expected));
         assert_eq!(crate::handle_history::reconcile(&accounts, &removed, &homes, &[], 23_000).await.unwrap(), 0);
         // From then on, every change is kept as it is made.
-        let cy = add_person(&*accounts.conn().await, "cy", "Cy", 1, Role::Member, 30_000).await.unwrap();
+        let cy = add_person(&*accounts.conn().await, "cy", "Cy", w(1), Role::Member, 30_000).await.unwrap();
         change(&accounts, cy, Change { username: Some("cyd"), ..Default::default() }).await.unwrap();
         let cy_held: Vec<(String, bool, bool)> = crate::handle_history::all(&accounts)
             .await
@@ -1358,12 +1338,14 @@ mod tests {
         drop(older);
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
         let signs = [
-            Sign { user: 1, handle: "zed".into(), at: 1010, first: true },
-            Sign { user: 2, handle: "bo".into(), at: 5020, first: true },
+            Sign { user: crate::ids::u(1), handle: "zed".into(), at: 1010, first: true },
+            Sign { user: crate::ids::u(2), handle: "bo".into(), at: 5020, first: true },
         ];
         // Each row: whose, the handle, since, until, whether its end was guessed, whether from the account's making, and
         // when a start last saw it held.
         type Row = (Id, String, i64, Option<i64>, bool, bool, Option<i64>);
+        // (In a fixed order: by whose, then the handle, then since.)
+        let order = |a: &Row, b: &Row| crate::ids::fixed_order(&a.0, &b.0).then_with(|| (&a.1, a.2).cmp(&(&b.1, b.2)));
         let held = async || {
             let conn = accounts.conn().await;
             let mut rows = conn
@@ -1373,7 +1355,7 @@ mod tests {
             let mut held: Vec<Row> = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
                 held.push((
-                    row.get(0).unwrap(),
+                    row.id(0).unwrap(),
                     row.get(1).unwrap(),
                     row.get(2).unwrap(),
                     row.get(3).unwrap(),
@@ -1382,22 +1364,24 @@ mod tests {
                     row.get(6).unwrap(),
                 ));
             }
-            held.sort();
+            held.sort_by(order);
             held
         };
         let expected = |seen: i64| -> Vec<Row> {
-            [
+            let mut rows: Vec<Row> = [
                 (UNKNOWN, "zed", 5000, Some(NOW), false, false, None),
-                (1, "cyd", 1011, None, false, false, Some(seen)),
-                (1, "zed", 1000, Some(1011), true, true, None),
-                (2, "bo", 5000, Some(NOW), true, true, None),
-                (2, "zed", NOW, None, false, false, Some(seen)),
-                (3, "ada", 500, Some(4000), false, false, None),
-                (3, "ann", 4000, None, false, false, Some(seen)),
+                (crate::ids::u(1), "cyd", 1011, None, false, false, Some(seen)),
+                (crate::ids::u(1), "zed", 1000, Some(1011), true, true, None),
+                (crate::ids::u(2), "bo", 5000, Some(NOW), true, true, None),
+                (crate::ids::u(2), "zed", NOW, None, false, false, Some(seen)),
+                (crate::ids::u(3), "ada", 500, Some(4000), false, false, None),
+                (crate::ids::u(3), "ann", 4000, None, false, false, Some(seen)),
             ]
             .into_iter()
             .map(|(user, handle, since, until, guessed, first, seen)| (user, handle.to_owned(), since, until, guessed, first, seen))
-            .collect()
+            .collect();
+            rows.sort_by(order);
+            rows
         };
         const NOW: i64 = 100_000_000;
         let (none, homes) = (std::collections::HashMap::new(), std::collections::HashMap::new());
@@ -1429,13 +1413,14 @@ mod tests {
             .conn()
             .await
             .execute_batch(&format!(
-                "UPDATE users SET created_at = 0 WHERE id = {aria};
-                 DELETE FROM handle_history WHERE user_id = {aria};
+                "UPDATE users SET created_at = 0 WHERE id = '{aria}';
+                 DELETE FROM handle_history WHERE user_id = '{aria}';
                  INSERT INTO retired_handles (handle, user_id, workspace_id, until) VALUES
-                    ('bob', {bo}, NULL, {until}), ('ari', {aria}, 1, {until}), ('zed', {bo}, NULL, {until}),
-                    ('anc', {ada}, NULL, {anc})",
+                    ('bob', '{bo}', NULL, {until}), ('ari', '{aria}', '{here}', {until}), ('zed', '{bo}', NULL, {until}),
+                    ('anc', '{ada}', NULL, {anc})",
                 bo = bo.id,
                 ada = ada.id,
+                here = state.workspace.id,
                 anc = 1 + 30 * day,
             ))
             .await

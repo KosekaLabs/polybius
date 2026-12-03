@@ -84,7 +84,7 @@ pub fn tabs_section(store: Store, agent: Id) -> View {
     let asked = create_signal(0_u32);
     let changed = create_selector(move || {
         let (who, count) = store.browser_tabs_version.get();
-        if who == agent { count } else { 0 }
+        if who == Some(agent) { count } else { 0 }
     });
     create_effect(move || {
         changed.track();

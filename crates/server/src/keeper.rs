@@ -734,12 +734,10 @@ fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
         .any(|pair| pair[0] == b"session-keeper" && Path::new(std::ffi::OsStr::from_bytes(pair[1])).starts_with(sockets))
 }
 
-/// The agent a session's folder of sockets is named after (`<agent>`, see `Layout::session_sockets`).
+/// The agent a session's folder of sockets is named after (`<agent>`, see `Layout::session_sockets`): by its
+/// identifier, or by its number for a session begun before agents had identifiers.
 fn agent_named(name: &str) -> Option<polybius_protocol::Id> {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    name.parse().ok()
+    polybius_protocol::Named::parse(name).map(|named| named.id(polybius_protocol::Kind::User))
 }
 
 /// `systemd-run`, when the server runs under the user's systemd (its `XDG_RUNTIME_DIR` holds the user manager's bus):
@@ -759,17 +757,18 @@ fn scope_program() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     #[test]
     fn a_folder_of_sockets_names_its_agent() {
-        assert_eq!(agent_named("7"), Some(7));
+        assert_eq!(agent_named("7"), Some(u(7)));
         for other in ["", "120-45", "7-120-0", "a", "+7", "-7", "7a"] {
             assert_eq!(agent_named(other), None, "{other:?}");
         }
         let layout = crate::layout::Layout::within("/data");
-        let sockets = layout.session_sockets(7);
+        let sockets = layout.session_sockets(u(7));
         let name = sockets.file_name().unwrap().to_str().unwrap();
-        assert_eq!(agent_named(name.strip_prefix("session-").unwrap()), Some(7));
+        assert_eq!(agent_named(name.strip_prefix("session-").unwrap()), Some(u(7)));
     }
 
     /// A keeper for `script` (a shell's), in this process, on a socket in `folder`.
@@ -870,8 +869,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let keep = std::collections::HashSet::from([held.id()]);
-        assert_eq!(keeper_of(&std::fs::read(format!("/proc/{}/cmdline", theirs.id())).unwrap(), &sockets), Some(2));
-        assert_eq!(sweep(&sockets, &std::collections::HashSet::from([1]), &keep), 1);
+        assert_eq!(keeper_of(&std::fs::read(format!("/proc/{}/cmdline", theirs.id())).unwrap(), &sockets), Some(u(2)));
+        assert_eq!(sweep(&sockets, &std::collections::HashSet::from([u(1)]), &keep), 1);
         let since = std::time::Instant::now();
         let ended = loop {
             if let Some(status) = left.try_wait().unwrap() {

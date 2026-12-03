@@ -30,8 +30,8 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message,
-    NewMessage, User, mentions,
+    AgentCode, AgentSetup, AgentSignIn, Channel, ChannelKind, Choice, EditAgent, Event, HarnessChoice, Id, LineAnchor, Message, MessageAt,
+    NewMessage, Timestamp, User, mentions,
     words::{phrase, words},
 };
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ use tokio::io::AsyncWriteExt;
 use crate::{
     AppState,
     auth::{CurrentUser, user_where},
+    db::RowIds,
     ended::Ending,
     error::{ApiError, ApiResult},
     harness::Kind,
@@ -1131,7 +1132,7 @@ async fn no_answer_words(state: &AppState, channel: &Channel, message: &Message)
         (ChannelKind::Direct, Some(a)) => format!("@{}", a.username),
         _ => format!("#{}", channel.name),
     };
-    let thread = message.thread_root.map(|t| format!(", \"thread\": {t}")).unwrap_or_default();
+    let thread = message.thread_root.map(|t| format!(", \"thread\": \"{t}\"")).unwrap_or_default();
     format!(
         "{who} wrote to you (message {id}), saying it needs no answer: it starts no turn of yours. Read it when it suits \
          you with `read`: {{\"from\": \"{from}\", \"new\": true{thread}}}.",
@@ -1184,7 +1185,7 @@ pub(crate) async fn asker_of(state: &AppState, message: &Message) -> Result<User
         let conn = state.db.conn().await;
         match conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [message.id]).await {
             Ok(mut rows) => match rows.next().await {
-                Ok(Some(row)) => row.get::<Id>(0).ok(),
+                Ok(Some(row)) => row.id(0).ok(),
                 _ => None,
             },
             Err(_) => None,
@@ -1466,22 +1467,22 @@ async fn transcript(state: &AppState, reader: Id, channel: &Channel, message: &M
 }
 
 /// The conversation as the agent `reader` reads it (the thread, or the channel's recent messages), only what came after
-/// the message `after` if given, up to the request, and the newest message in it. With an `inbox` (to work), the files
-/// attached to them are given to the agent there, and it is told where. The agent has read the place up to the request
-/// then (its read receipt).
+/// the position `after` if given (see `MessageAt`), up to the request, and the newest message in it. With an `inbox`
+/// (to work), the files attached to them are given to the agent there, and it is told where. The agent has read the
+/// place up to the request then (its read receipt).
 pub async fn transcript_since(
     state: &AppState,
     reader: Id,
     channel: &Channel,
     message: &Message,
-    after: Option<Id>,
+    after: Option<Timestamp>,
     inbox: Option<&mut crate::inbox::Inbox>,
-) -> Result<(String, Id), String> {
+) -> Result<(String, MessageAt), String> {
     let mut messages = place_messages(state, channel, message).await?;
     // Up to the request itself: what came after it is the next piece of work's, read then (a request waiting its turn
     // must not act on a later message, someone else's maybe, with this asker's rights).
-    messages.retain(|m| after.is_none_or(|after| m.id > after) && m.id <= message.id);
-    let newest = message.id;
+    messages.retain(|m| after.is_none_or(|after| m.created_at > after) && m.created_at <= message.created_at);
+    let newest = message.at();
     let inbox = inbox.map(|inbox| {
         inbox.replan(&messages);
         &*inbox
@@ -1491,13 +1492,14 @@ pub async fn transcript_since(
     Ok((rendered, newest))
 }
 
-/// The messages of the place a message is in, up to `seen`, edited after `seen_at`: what a session read there and
-/// has changed since, rendered as `transcript_since` renders them, each after a line saying so. Empty when none was.
+/// The messages of the place a message is in, up to the position `seen`, edited after `seen_at`: what a session read
+/// there and has changed since, rendered as `transcript_since` renders them, each after a line saying so. Empty when
+/// none was.
 pub async fn edited_since(
     state: &AppState,
     channel: &Channel,
     message: &Message,
-    seen: Id,
+    seen: Timestamp,
     seen_at: i64,
 ) -> Result<String, String> {
     let mut messages = place_messages(state, channel, message).await?;
@@ -1510,9 +1512,9 @@ pub async fn edited_since(
     Ok(out)
 }
 
-/// Whether a message was read up to `seen` and edited after `seen_at`.
-fn edited(message: &Message, seen: Id, seen_at: i64) -> bool {
-    message.id <= seen && message.edited_at.is_some_and(|at| at > seen_at)
+/// Whether a message was read up to the position `seen` and edited after `seen_at`.
+fn edited(message: &Message, seen: Timestamp, seen_at: i64) -> bool {
+    message.created_at <= seen && message.edited_at.is_some_and(|at| at > seen_at)
 }
 
 /// The messages of the place a message is in: its thread, whole, or the conversation's latest outside threads.
@@ -1780,6 +1782,7 @@ async fn openai(url: &str, key: Option<&str>, model: &str, system: &str, prompt:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, f, u};
     use polybius_protocol::ChannelKind;
 
     use crate::providers::Api;
@@ -1787,8 +1790,8 @@ mod tests {
     #[test]
     fn files_are_read_where_they_were_placed() {
         use polybius_protocol::{Attachment, AttachmentKind, marks::mark};
-        let file = |id: Id, name: &str, kind: AttachmentKind| Attachment {
-            id,
+        let file = |n: i64, name: &str, kind: AttachmentKind| Attachment {
+            id: f(n),
             name: name.into(),
             mime: String::new(),
             size: 1,
@@ -1797,11 +1800,11 @@ mod tests {
             transcript: (kind == AttachmentKind::Voice).then(|| "Hello".into()),
         };
         let message = Message {
-            id: 9,
-            channel_id: 1,
-            author_id: 1,
+            id: crate::ids::m(9),
+            channel_id: c(1),
+            author_id: u(1),
             thread_root: None,
-            body: format!("Look at this {} and tell me.", mark(1)),
+            body: format!("Look at this {} and tell me.", mark(f(1))),
             created_at: 0,
             edited_at: None,
             rewritten_at: None,
@@ -1830,14 +1833,14 @@ mod tests {
 
     fn channel(kind: ChannelKind, members: Vec<Id>) -> Channel {
         Channel {
-            id: 1,
+            id: c(1),
             kind,
             name: "general".into(),
             display_name: "General".into(),
             topic: String::new(),
             members,
             icon: None,
-            created_by: 1,
+            created_by: u(1),
             repository: None,
             leads: Vec::new(),
             picture: None,
@@ -1851,7 +1854,7 @@ mod tests {
         use polybius_protocol::{LineAnchor, LineKind, PatchLine, Side};
         let line = |kind, text: &str| PatchLine { kind, old: None, new: Some(1), text: text.into() };
         let anchor = LineAnchor {
-            pull_id: 1,
+            pull_id: u(1),
             path: "README.md".into(),
             side: Side::New,
             line: 2,
@@ -1887,34 +1890,34 @@ mod tests {
 
     #[test]
     fn mentions_and_directs() {
-        let general = channel(ChannelKind::Channel, vec![1, 2, 9]);
-        assert!(addressed("hey @claude, help", &general, 9, "claude"));
-        assert!(addressed("@Claude?", &general, 9, "claude"));
-        assert!(!addressed("mail me at me@claude.ai", &general, 9, "claude"));
-        assert!(!addressed("@claudette hi", &general, 9, "claude"));
-        assert!(!addressed("@claude.smith can you review it?", &general, 9, "claude"));
-        assert!(addressed("thanks @claude.", &general, 9, "claude"));
-        assert!(!addressed("hello", &general, 9, "claude"));
-        assert!(addressed("hello", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
+        let general = channel(ChannelKind::Channel, vec![u(1), u(2), u(9)]);
+        assert!(addressed("hey @claude, help", &general, u(9), "claude"));
+        assert!(addressed("@Claude?", &general, u(9), "claude"));
+        assert!(!addressed("mail me at me@claude.ai", &general, u(9), "claude"));
+        assert!(!addressed("@claudette hi", &general, u(9), "claude"));
+        assert!(!addressed("@claude.smith can you review it?", &general, u(9), "claude"));
+        assert!(addressed("thanks @claude.", &general, u(9), "claude"));
+        assert!(!addressed("hello", &general, u(9), "claude"));
+        assert!(addressed("hello", &channel(ChannelKind::Direct, vec![u(1), u(9)]), u(9), "claude"));
         // A direct conversation between people never reaches it, mention or not.
-        assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![1, 2]), 9, "claude"));
+        assert!(!addressed("@claude what do you think?", &channel(ChannelKind::Direct, vec![u(1), u(2)]), u(9), "claude"));
         // Nor a channel it is not a member of: a mention there asks it nothing.
-        let theirs = channel(ChannelKind::Channel, vec![1, 2]);
-        assert!(!addressed("ask @aria", &theirs, 8, "aria"));
+        let theirs = channel(ChannelKind::Channel, vec![u(1), u(2)]);
+        assert!(!addressed("ask @aria", &theirs, u(8), "aria"));
     }
 
     #[test]
     fn edits_that_add_a_mention() {
-        let general = channel(ChannelKind::Channel, vec![1, 2, 9]);
-        assert!(newly_addressed("can you help?", "@claude can you help?", &general, 9, "claude"));
+        let general = channel(ChannelKind::Channel, vec![u(1), u(2), u(9)]);
+        assert!(newly_addressed("can you help?", "@claude can you help?", &general, u(9), "claude"));
         // Already asked, or no longer asked: nothing new.
-        assert!(!newly_addressed("@claude help", "@claude, help please", &general, 9, "claude"));
-        assert!(!newly_addressed("@claude help", "help", &general, 9, "claude"));
-        assert!(!newly_addressed("help", "@claude.smith help", &general, 9, "claude"));
+        assert!(!newly_addressed("@claude help", "@claude, help please", &general, u(9), "claude"));
+        assert!(!newly_addressed("@claude help", "help", &general, u(9), "claude"));
+        assert!(!newly_addressed("help", "@claude.smith help", &general, u(9), "claude"));
         // In a direct conversation every message already asks it.
-        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![1, 9]), 9, "claude"));
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Direct, vec![u(1), u(9)]), u(9), "claude"));
         // In a channel it is not in, a new mention asks it nothing.
-        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Channel, vec![1, 2]), 9, "claude"));
+        assert!(!newly_addressed("help", "@claude help", &channel(ChannelKind::Channel, vec![u(1), u(2)]), u(9), "claude"));
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -1947,13 +1950,14 @@ mod tests {
 
     #[test]
     fn edited_messages_are_read_again() {
-        let message = |id: Id, edited_at: Option<i64>| Message {
-            id,
-            channel_id: 1,
-            author_id: 1,
+        // (The message numbered `n` before identifiers, posted at the moment `n`.)
+        let message = |n: i64, edited_at: Option<i64>| Message {
+            id: crate::ids::m(n),
+            channel_id: c(1),
+            author_id: u(1),
             thread_root: None,
             body: "Hello".into(),
-            created_at: 1_000,
+            created_at: n,
             edited_at,
             rewritten_at: None,
             edits: 0,
@@ -1991,18 +1995,18 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let agents = [agent(9, "claude"), agent(10, "aria")];
+        let agents = [agent(u(9), "claude"), agent(u(10), "aria")];
         let asked = |body: &str, channel: &Channel| -> Vec<Id> {
             agents.iter().filter(|a| addressed(body, channel, a.id, &a.username)).map(|a| a.id).collect()
         };
-        let general = channel(ChannelKind::Channel, vec![1, 2, 9, 10]);
+        let general = channel(ChannelKind::Channel, vec![u(1), u(2), u(9), u(10)]);
         // In a channel, the agent mentioned, every agent mentioned, or none.
-        assert_eq!(asked("@aria can you look?", &general), [10]);
-        assert_eq!(asked("@claude and @aria, together", &general), [9, 10]);
+        assert_eq!(asked("@aria can you look?", &general), [u(10)]);
+        assert_eq!(asked("@claude and @aria, together", &general), [u(9), u(10)]);
         assert!(asked("no one in particular", &general).is_empty());
         // In a direct conversation, its own agent, mention or not.
-        assert_eq!(asked("hello", &channel(ChannelKind::Direct, vec![1, 10])), [10]);
-        assert_eq!(asked("@claude hello", &channel(ChannelKind::Direct, vec![1, 10])), [10]);
+        assert_eq!(asked("hello", &channel(ChannelKind::Direct, vec![u(1), u(10)])), [u(10)]);
+        assert_eq!(asked("@claude hello", &channel(ChannelKind::Direct, vec![u(1), u(10)])), [u(10)]);
     }
 
     #[tokio::test]
@@ -2032,7 +2036,7 @@ mod tests {
         assert_eq!(hers.agent_home(), state.layout.root().join("agents/aria/home"));
         assert_ne!(mine.claude_config(), hers.claude_config());
         assert_ne!(mine.agent_session(), hers.agent_session());
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         assert_ne!(mine.copy_of(&general, None), hers.copy_of(&general, None));
         assert_eq!(mine.build_lock(), hers.build_lock(), "one build slot for all");
         // Its own choices from the start, not the first agent's, each filled in so it works at once.
@@ -2051,9 +2055,10 @@ mod tests {
         crate::db::set_setting(&state.db, &format!("agent_gpu_{}", aria.id), Some("1")).await.unwrap();
         assert!(crate::agent_access::gpu_on(&state, aria.id).await && !crate::agent_access::gpu_on(&state, claude.id).await);
         // Its sessions are its own, in the same place.
-        crate::jobs::keep(&state.db, (1, Some(5)), aria.id, "s-aria", 5, 0).await;
-        assert!(crate::jobs::session(&state.db, (1, Some(5)), claude.id).await.is_none());
-        assert_eq!(crate::jobs::session(&state.db, (1, Some(5)), aria.id).await.unwrap().id, "s-aria");
+        let five = crate::ids::m(5);
+        crate::jobs::keep(&state.db, (c(1), Some(five)), aria.id, "s-aria", Some(MessageAt { id: five, at: 5 }), 0).await;
+        assert!(crate::jobs::session(&state.db, (c(1), Some(five)), claude.id).await.is_none());
+        assert_eq!(crate::jobs::session(&state.db, (c(1), Some(five)), aria.id).await.unwrap().id, "s-aria");
         // Its memory is its own.
         let memory = crate::memory::New {
             agent_id: aria.id,

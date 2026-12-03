@@ -164,9 +164,10 @@ pub struct InThread {
 pub async fn close(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(channel_id): Path<Id>,
+    Path(channel_id): Path<polybius_protocol::Named>,
     Query(place): Query<InThread>,
 ) -> ApiResult<Json<()>> {
+    let channel_id = channel_id.id(polybius_protocol::Kind::Channel);
     let channel = crate::chat::accessible_channel(&state.db, channel_id, &me).await?;
     clear(&state, &channel, place.thread, None);
     Ok(Json(()))

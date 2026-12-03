@@ -7,13 +7,13 @@
 //! none for an agent); after 30 days the minutes are folded into their hours, and after 400 days they go.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     time::Duration,
 };
 
 use polybius_protocol::{Device, Id, Timestamp};
 
-use crate::{AppState, db::Db};
+use crate::{AppState, db::{Db, RowIds}};
 
 /// How often time is credited.
 const TICK: Duration = Duration::from_secs(5);
@@ -40,13 +40,13 @@ struct Page {
     viewing: Option<Id>,
 }
 
-/// A bucket of time: whose, its start (a minute's, or an hour's once folded), the conversation shown (0: none) and the
-/// kind of device (empty for an agent).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A bucket of time: whose, its start (a minute's, or an hour's once folded), the conversation shown (none: none, kept
+/// as `''`) and the kind of device (empty for an agent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Bucket {
     pub user: Id,
     pub start: Timestamp,
-    pub channel: Id,
+    pub channel: Option<Id>,
     pub device: &'static str,
 }
 
@@ -99,16 +99,16 @@ impl Screens {
         if now <= since {
             return;
         }
-        let mut shown: BTreeMap<Id, HashSet<(Id, &'static str)>> = BTreeMap::new();
+        let mut shown: HashMap<Id, HashSet<(Option<Id>, &'static str)>> = HashMap::new();
         for page in self.pages.values().filter(|p| p.visible) {
-            shown.entry(page.user).or_default().insert((page.viewing.unwrap_or(0), page.device.as_str()));
+            shown.entry(page.user).or_default().insert((page.viewing, page.device.as_str()));
         }
         for (agent, channel) in agents {
-            shown.entry(*agent).or_default().insert((*channel, ""));
+            shown.entry(*agent).or_default().insert((Some(*channel), ""));
         }
         for (user, places) in shown {
-            let mut places: Vec<(Id, &'static str)> = places.into_iter().collect();
-            places.sort_unstable();
+            let mut places: Vec<(Option<Id>, &'static str)> = places.into_iter().collect();
+            places.sort_unstable_by(|a, b| (a.0.as_ref().map(Id::as_str), a.1).cmp(&(b.0.as_ref().map(Id::as_str), b.1)));
             for (minute, ms) in spread(since, now) {
                 for (place, share) in places.iter().zip(shares(ms, places.len())) {
                     if share > 0 {
@@ -123,9 +123,14 @@ impl Screens {
     /// The time credited since last asked, to write.
     pub fn take(&mut self) -> Vec<(Bucket, i64)> {
         let mut taken: Vec<(Bucket, i64)> = self.pending.drain().collect();
-        taken.sort_unstable();
+        taken.sort_unstable_by(|(a, _), (b, _)| order(a).cmp(&order(b)));
         taken
     }
+}
+
+/// A bucket's place in a fixed order: by whose, its start, its conversation and its kind of device.
+fn order(bucket: &Bucket) -> (&str, Timestamp, Option<&str>, &'static str) {
+    (bucket.user.as_str(), bucket.start, bucket.channel.as_ref().map(Id::as_str), bucket.device)
 }
 
 /// The minutes from `start` to `end`, each with how many of its milliseconds fall between them.
@@ -151,12 +156,12 @@ fn shares(total: i64, parts: usize) -> Vec<i64> {
 /// session only while a turn runs there (or a message waits for one); in this workspace (`here`) alone.
 fn agents_at_work(here: &crate::workspaces::Here) -> Vec<(Id, Id)> {
     let turns: HashMap<Id, bool> = crate::resident::activity().into_iter().map(|(agent, turn, _, _)| (agent, turn)).collect();
-    let mut working: Vec<(Id, Id)> = crate::jobs::snapshot()
+    let mut working: Vec<(Id, Id)> = crate::jobs::snapshot_in(here.id)
         .into_iter()
-        .filter(|job| here.holds(job.channel_id) && !job.waiting && turns.get(&job.user_id).copied().unwrap_or(true))
+        .filter(|job| !job.waiting && turns.get(&job.user_id).copied().unwrap_or(true))
         .map(|job| (job.user_id, job.channel_id))
         .collect();
-    working.sort_unstable();
+    working.sort_unstable_by(|a, b| crate::ids::fixed_order(&a.0, &b.0).then_with(|| crate::ids::fixed_order(&a.1, &b.1)));
     working.dedup();
     working
 }
@@ -168,11 +173,11 @@ pub async fn store(db: &Db, buckets: &[(Bucket, i64)]) {
     }
     let conn = db.conn().await;
     for (bucket, ms) in buckets {
-        let key = (bucket.user, bucket.start, bucket.channel, bucket.device);
+        let key = (bucket.user, bucket.start, crate::db::key_of(bucket.channel), bucket.device);
         let added = conn
             .execute(
                 "UPDATE connected_time SET ms = ms + ?5 WHERE user_id = ?1 AND start = ?2 AND channel_id = ?3 AND device = ?4",
-                (key.0, key.1, key.2, key.3, *ms),
+                (key.0, key.1, key.2.clone(), key.3, *ms),
             )
             .await;
         let stored = match added {
@@ -195,7 +200,7 @@ pub async fn store(db: &Db, buckets: &[(Bucket, i64)]) {
 /// Folds the minutes older than 30 days into their hours, and forgets what is older than 400 days.
 pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
     let cutoff = now - MINUTES_KEPT;
-    let mut hours: HashMap<(Id, Timestamp, Id, String), i64> = HashMap::new();
+    let mut hours: HashMap<(Id, Timestamp, String, String), i64> = HashMap::new();
     {
         let conn = db.conn().await;
         let mut rows = conn
@@ -206,7 +211,7 @@ pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
             .await?;
         while let Some(row) = rows.next().await? {
             let start: Timestamp = row.get(1)?;
-            let key = (row.get(0)?, start - start.rem_euclid(HOUR), row.get(2)?, row.get(3)?);
+            let key = (row.id(0)?, start - start.rem_euclid(HOUR), row.get(2)?, row.get(3)?);
             *hours.entry(key).or_default() += row.get::<i64>(4)?;
         }
     }
@@ -214,7 +219,7 @@ pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
     conn.execute("BEGIN", ()).await?;
     let folded = async {
         for ((user, hour, channel, device), ms) in &hours {
-            let key = (*user, *hour, *channel, device.as_str(), *ms);
+            let key = (*user, *hour, channel.as_str(), device.as_str(), *ms);
             let changed = conn
                 .execute(
                     "UPDATE connected_time SET ms = ms + ?5
@@ -254,7 +259,7 @@ pub async fn read(
     user: Id,
     from: Timestamp,
     to: Timestamp,
-) -> crate::error::ApiResult<Vec<(Timestamp, Id, String, i64)>> {
+) -> crate::error::ApiResult<Vec<(Timestamp, Option<Id>, String, i64)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -265,19 +270,19 @@ pub async fn read(
         .await?;
     let mut buckets = Vec::new();
     while let Some(row) = rows.next().await? {
-        buckets.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+        buckets.push((row.get(0)?, row.id_if_any(1)?, row.get(2)?, row.get(3)?));
     }
     Ok(buckets)
 }
 
-/// When a party's earliest time kept falls, in each conversation (0: none).
-pub async fn firsts(db: &Db, user: Id) -> crate::error::ApiResult<Vec<(Id, Timestamp)>> {
+/// When a party's earliest time kept falls, in each conversation (or none).
+pub async fn firsts(db: &Db, user: Id) -> crate::error::ApiResult<Vec<(Option<Id>, Timestamp)>> {
     let conn = db.conn().await;
     let mut rows =
         conn.query("SELECT channel_id, MIN(start) FROM connected_time WHERE user_id = ?1 GROUP BY channel_id", [user]).await?;
     let mut firsts = Vec::new();
     while let Some(row) = rows.next().await? {
-        firsts.push((row.get(0)?, row.get(1)?));
+        firsts.push((row.id_if_any(0)?, row.get(1)?));
     }
     Ok(firsts)
 }
@@ -324,15 +329,16 @@ pub async fn start(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
-    const CY: Id = 1;
-    const ADA: Id = 2;
-    const AGENT: Id = 3;
+    const CY: Id = crate::ids::PARTY[0];
+    const ADA: Id = crate::ids::PARTY[1];
+    const AGENT: Id = crate::ids::PARTY[2];
     /// A moment on a minute's start.
     const T: Timestamp = 1_800_000_000_000 - 1_800_000_000_000 % HOUR;
 
-    fn totals(taken: &[(Bucket, i64)]) -> BTreeMap<(Id, Id, &'static str), i64> {
-        let mut sums = BTreeMap::new();
+    fn totals(taken: &[(Bucket, i64)]) -> HashMap<(Id, Option<Id>, &'static str), i64> {
+        let mut sums = HashMap::new();
         for (bucket, ms) in taken {
             *sums.entry((bucket.user, bucket.channel, bucket.device)).or_default() += ms;
         }
@@ -343,12 +349,13 @@ mod tests {
     fn the_conversation_shown_is_told_apart_from_other_signals() {
         use polybius_protocol::{DraftSignal, ViewingSignal};
         let read = |text: &str| serde_json::from_str::<ViewingSignal>(text).ok();
-        assert_eq!(read(r#"{"viewing":12}"#), Some(ViewingSignal { viewing: Some(12) }));
+        let viewing = format!(r#"{{"viewing":"{}"}}"#, c(12));
+        assert_eq!(read(&viewing), Some(ViewingSignal { viewing: Some(c(12)) }));
         assert_eq!(read(r#"{"viewing":null}"#), Some(ViewingSignal { viewing: None }));
         // A draft, or what a person does, is never taken for it.
-        assert_eq!(read(r#"{"draft":{"channel_id":12,"body":"hi"}}"#), None);
-        assert_eq!(read(r#"{"channel_id":12,"activity":"typing","active":true}"#), None);
-        assert!(serde_json::from_str::<DraftSignal>(r#"{"viewing":12}"#).is_err());
+        assert_eq!(read(&format!(r#"{{"draft":{{"channel_id":"{}","body":"hi"}}}}"#, c(12))), None);
+        assert_eq!(read(&format!(r#"{{"channel_id":"{}","activity":"typing","active":true}}"#, c(12))), None);
+        assert!(serde_json::from_str::<DraftSignal>(&viewing).is_err());
     }
 
     #[test]
@@ -368,10 +375,10 @@ mod tests {
         screens.credit(T, &[]);
         // Nothing before the first credit.
         assert!(screens.take().is_empty());
-        screens.view(1, Some(10));
+        screens.view(1, Some(c(10)));
         screens.credit(T + 5_000, &[]);
         screens.credit(T + 10_000, &[]);
-        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 10, "laptop"), 10_000)]));
+        assert_eq!(totals(&screens.take()), HashMap::from([((CY, Some(c(10)), "laptop"), 10_000)]));
         // Hidden, it counts no more; shown again, it does, in no conversation.
         screens.visible(1, false);
         screens.credit(T + 15_000, &[]);
@@ -379,7 +386,7 @@ mod tests {
         screens.visible(1, true);
         screens.view(1, None);
         screens.credit(T + 20_000, &[]);
-        assert_eq!(totals(&screens.take()), BTreeMap::from([((CY, 0, "laptop"), 5_000)]));
+        assert_eq!(totals(&screens.take()), HashMap::from([((CY, None, "laptop"), 5_000)]));
         // Closed, nothing.
         screens.close(1);
         screens.credit(T + 25_000, &[]);
@@ -392,17 +399,17 @@ mod tests {
         screens.open(1, CY, Device::Laptop);
         screens.open(2, CY, Device::Phone);
         screens.open(3, CY, Device::Laptop);
-        screens.view(1, Some(10));
-        screens.view(2, Some(11));
-        screens.view(3, Some(10));
+        screens.view(1, Some(c(10)));
+        screens.view(2, Some(c(11)));
+        screens.view(3, Some(c(10)));
         screens.open(4, ADA, Device::Phone);
         screens.credit(T, &[]);
         screens.credit(T + 6_000, &[]);
         let sums = totals(&screens.take());
         // Cy's six seconds, half on each of the two things on his screens (two pages on the same count once).
-        assert_eq!(sums[&(CY, 10, "laptop")], 3_000);
-        assert_eq!(sums[&(CY, 11, "phone")], 3_000);
-        assert_eq!(sums[&(ADA, 0, "phone")], 6_000);
+        assert_eq!(sums[&(CY, Some(c(10)), "laptop")], 3_000);
+        assert_eq!(sums[&(CY, Some(c(11)), "phone")], 3_000);
+        assert_eq!(sums[&(ADA, None, "phone")], 6_000);
         assert_eq!(sums.len(), 3);
     }
 
@@ -410,10 +417,10 @@ mod tests {
     fn an_agent_counts_while_its_turns_run() {
         let mut screens = Screens::default();
         screens.credit(T, &[]);
-        screens.credit(T + 4_000, &[(AGENT, 10), (AGENT, 12)]);
+        screens.credit(T + 4_000, &[(AGENT, c(10)), (AGENT, c(12))]);
         screens.credit(T + 8_000, &[]);
         let sums = totals(&screens.take());
-        assert_eq!(sums, BTreeMap::from([((AGENT, 10, ""), 2_000), ((AGENT, 12, ""), 2_000)]));
+        assert_eq!(sums, HashMap::from([((AGENT, Some(c(10)), ""), 2_000), ((AGENT, Some(c(12)), ""), 2_000)]));
     }
 
     #[test]
@@ -422,10 +429,17 @@ mod tests {
         screens.open(1, CY, Device::Laptop);
         screens.credit(T, &[]);
         screens.credit(T + 10 * MINUTE, &[]);
-        assert_eq!(totals(&screens.take())[&(CY, 0, "laptop")], MAX_GAP);
+        assert_eq!(totals(&screens.take())[&(CY, None, "laptop")], MAX_GAP);
         // A clock going back credits nothing.
         screens.credit(T, &[]);
         assert!(screens.take().is_empty());
+    }
+
+    /// Buckets as `read` gives them, in a fixed order: by their start, their conversation, their device, their time.
+    fn in_order(mut buckets: Vec<(Timestamp, Option<Id>, String, i64)>) -> Vec<(Timestamp, Option<Id>, String, i64)> {
+        let key = |b: &(Timestamp, Option<Id>, String, i64)| (b.0, b.1.map(|c| c.to_string()), b.2.clone(), b.3);
+        buckets.sort_by_key(key);
+        buckets
     }
 
     async fn workspace(name: &str) -> (Db, std::path::PathBuf) {
@@ -442,30 +456,28 @@ mod tests {
         let now = T + 40 * DAY;
         let old = T + 3 * HOUR; // more than 30 days before now
         let bucket = |start, channel| Bucket { user: CY, start, channel, device: "laptop" };
-        store(&db, &[(bucket(old + MINUTE, 10), 20_000), (bucket(old + 2 * MINUTE, 10), 30_000)]).await;
-        store(&db, &[(bucket(old + 2 * MINUTE, 10), 10_000), (bucket(old, 10), 5_000)]).await;
-        store(&db, &[(bucket(old + 5 * MINUTE, 11), 1_000), (bucket(now - MINUTE, 10), 60_000)]).await;
+        store(&db, &[(bucket(old + MINUTE, Some(c(10))), 20_000), (bucket(old + 2 * MINUTE, Some(c(10))), 30_000)]).await;
+        store(&db, &[(bucket(old + 2 * MINUTE, Some(c(10))), 10_000), (bucket(old, Some(c(10))), 5_000)]).await;
+        store(&db, &[(bucket(old + 5 * MINUTE, Some(c(11))), 1_000), (bucket(now - MINUTE, Some(c(10))), 60_000)]).await;
         // Something older than 400 days.
-        store(&db, &[(bucket(now - KEPT - HOUR, 10), 9_000)]).await;
+        store(&db, &[(bucket(now - KEPT - HOUR, Some(c(10))), 9_000)]).await;
         assert_eq!(read(&db, CY, old, i64::MAX).await.unwrap().len(), 5);
 
         fold(&db, now).await.unwrap();
-        let mut kept = read(&db, CY, 0, i64::MAX).await.unwrap();
-        kept.sort();
+        let kept = in_order(read(&db, CY, 0, i64::MAX).await.unwrap());
         // The old minutes of each conversation are now their hour (the hour's own first minute included), the recent
         // ones stay minutes, and the oldest are gone.
         assert_eq!(
             kept,
-            [
-                (old, 10, "laptop".to_owned(), 65_000),
-                (old, 11, "laptop".to_owned(), 1_000),
-                (now - MINUTE, 10, "laptop".to_owned(), 60_000)
-            ]
+            in_order(vec![
+                (old, Some(c(10)), "laptop".to_owned(), 65_000),
+                (old, Some(c(11)), "laptop".to_owned(), 1_000),
+                (now - MINUTE, Some(c(10)), "laptop".to_owned(), 60_000)
+            ])
         );
         // Folding again changes nothing.
         fold(&db, now).await.unwrap();
-        let mut again = read(&db, CY, 0, i64::MAX).await.unwrap();
-        again.sort();
+        let again = in_order(read(&db, CY, 0, i64::MAX).await.unwrap());
         assert_eq!(again, kept);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

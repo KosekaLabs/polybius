@@ -15,7 +15,10 @@ use std::collections::{HashMap, HashSet};
 
 use polybius_protocol::{Id, Timestamp};
 
-use crate::{db::Db, error::ApiResult};
+use crate::{
+    db::{Db, RowIds},
+    error::ApiResult,
+};
 
 /// A handle a party held, and when: from `since`, until `until` (none: they hold it now). In lowercase.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,12 +61,12 @@ pub async fn all(accounts: &Db) -> ApiResult<Vec<Held>> {
     let mut all = Vec::new();
     while let Some(row) = rows.next().await? {
         all.push(Held {
-            user: row.get(0)?,
+            user: row.id(0)?,
             handle: row.get(1)?,
             since: row.get(2)?,
             until: row.get(3)?,
             at_creation: row.get::<i64>(4)? != 0,
-            workspace: row.get(5)?,
+            workspace: row.id_if_any(5)?,
         });
     }
     Ok(all)
@@ -118,7 +121,7 @@ pub async fn changed(conn: &turso::Connection, user: Id, old: &str, new: &str, a
 
 /// Who held a handle, in the rows `reconcile` brings in where nothing tells whose it was (see `between`): no account
 /// has this id, so it names no one, and what was made under the handle then is no one's.
-pub const UNKNOWN: Id = 0;
+pub const UNKNOWN: Id = Id::constant("nobody000000");
 
 /// How soon after an account was made its first signing key was made, at most, for it to be the one its sign-up made
 /// (see `Sign::made_with`).
@@ -175,7 +178,7 @@ pub fn signs_in(folder: &std::path::Path) -> Vec<Sign> {
             first: !rotated.contains(&user),
         });
     }
-    found.sort_by_key(|s| s.user);
+    found.sort_by(|a, b| crate::ids::fixed_order(&a.user, &b.user));
     found
 }
 
@@ -246,7 +249,12 @@ pub(crate) async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<T
     let mut rows = conn.query("SELECT id, removed_at FROM users WHERE is_agent = 1", ()).await?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
-        found.push((row.get(0)?, row.get(1)?));
+        // (An archived workspace is read as it is, never migrated: its people may still be named by their numbers.)
+        let id = match row.get_value(0)? {
+            turso::Value::Integer(number) => Id::of_number(polybius_protocol::Kind::User, number),
+            _ => row.id(0)?,
+        };
+        found.push((id, row.get(1)?));
     }
     Ok(found)
 }
@@ -294,10 +302,10 @@ pub async fn reconcile(
     let mut users = Vec::new();
     let mut rows = conn.query("SELECT id, lower(username), created_at, is_agent, workspace_id FROM users", ()).await?;
     while let Some(row) = rows.next().await? {
-        let id: Id = row.get(0)?;
+        let id: Id = row.id(0)?;
         let home = match row.get::<i64>(3)? {
             0 => None,
-            _ => row.get::<Option<Id>>(4)?.or_else(|| homes.get(&id).copied()),
+            _ => row.id_if_any(4)?.or_else(|| homes.get(&id).copied()),
         };
         users.push(Account { id, handle: row.get(1)?, created: row.get(2)?, home });
     }
@@ -312,14 +320,14 @@ pub async fn reconcile(
         .await?;
     while let Some(row) = rows.next().await? {
         stored.push(Span {
-            user: row.get(0)?,
+            user: row.id(0)?,
             handle: row.get(1)?,
             since: row.get(2)?,
             until: row.get(3)?,
             guessed: row.get::<i64>(4)? != 0,
             start_guessed: false,
             from_creation: row.get::<i64>(5)? != 0,
-            workspace: row.get(6)?,
+            workspace: row.id_if_any(6)?,
             seen: row.get(7)?,
         });
     }
@@ -327,7 +335,7 @@ pub async fn reconcile(
     let mut renames = Vec::new();
     let mut rows = conn.query("SELECT user_id, lower(handle), until FROM retired_handles", ()).await?;
     while let Some(row) = rows.next().await? {
-        renames.push((row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?.saturating_sub(KEPT_BEFORE)));
+        renames.push((row.id(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?.saturating_sub(KEPT_BEFORE)));
     }
     drop(rows);
     let rebuilt = rebuilt(&users, &stored, &renames, removed, signs, now);
@@ -449,7 +457,7 @@ fn spans_of(spans: &[Span], user: Id) -> Vec<Written<'_>> {
         .filter(|s| s.user == user)
         .map(|s| (s.handle.as_str(), s.since, s.until, s.guessed, s.from_creation, s.workspace))
         .collect();
-    found.sort();
+    found.sort_by_key(|w| (w.0, w.1, w.2, w.3, w.4, w.5.map(|id| id.to_string())));
     found
 }
 
@@ -658,6 +666,12 @@ fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
     }
 }
 
+/// Rows in the order of their handles, then of when each began (then of whose: in a fixed order, see
+/// `ids::fixed_order`).
+fn by_handle(a: &Span, b: &Span) -> std::cmp::Ordering {
+    (a.handle.as_str(), a.since).cmp(&(b.handle.as_str(), b.since)).then_with(|| crate::ids::fixed_order(&a.user, &b.user))
+}
+
 /// Makes sure no two parties hold one handle at once (but agents of two workspaces, see `may_share`): where a row of a
 /// handle ends after another party's row of it begins, the earlier row ends then if its end was guessed, else the
 /// later begins when the earlier ended (a row left empty goes). An open row (held now) begun before another party's
@@ -665,7 +679,7 @@ fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
 /// of when. Two rows open (two parties holding one handle now) are left as they are.
 fn untangle(spans: &mut Vec<Span>) {
     loop {
-        spans.sort_by(|a, b| (a.handle.as_str(), a.since, a.user).cmp(&(b.handle.as_str(), b.since, b.user)));
+        spans.sort_by(by_handle);
         let mut changed = false;
         for i in 0..spans.len() {
             for j in i + 1..spans.len() {
@@ -709,7 +723,7 @@ fn untangle(spans: &mut Vec<Span>) {
 /// first, and it is left free (what was made under it then is the first's). Where only the first's end was guessed,
 /// the next's start tells it (see `untangle`).
 fn between(spans: &mut Vec<Span>, signs: &[Sign], created: &HashMap<Id, Timestamp>, now: Timestamp) {
-    spans.sort_by(|a, b| (a.handle.as_str(), a.since, a.user).cmp(&(b.handle.as_str(), b.since, b.user)));
+    spans.sort_by(by_handle);
     let mut unknown = Vec::new();
     for i in 0..spans.len() {
         let Some(until) = spans[i].until.filter(|_| spans[i].user != UNKNOWN) else { continue };
@@ -756,7 +770,7 @@ fn told<'a>(span: &'a Span, signs: &'a [Sign], now: Timestamp) -> impl Iterator<
 /// of its handle stands in the way: they held one of them then, and nothing tells another held it.
 fn close_gaps(spans: &mut [Span]) {
     let mut order: Vec<usize> = (0..spans.len()).filter(|i| spans[*i].user != UNKNOWN).collect();
-    order.sort_by_key(|i| (spans[*i].user, spans[*i].since));
+    order.sort_by(|i, j| crate::ids::fixed_order(&spans[*i].user, &spans[*j].user).then(spans[*i].since.cmp(&spans[*j].since)));
     for pair in order.windows(2) {
         let (p, q) = (pair[0], pair[1]);
         if spans[p].user != spans[q].user {
@@ -830,7 +844,7 @@ impl Holders {
             }
         }
         for rows in by_handle.values_mut() {
-            rows.sort_by_key(|h| (h.since, h.user));
+            rows.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| crate::ids::fixed_order(&a.user, &b.user)));
         }
         Self { by_handle, parties: parties.iter().map(|(id, _)| *id).collect() }
     }
@@ -945,14 +959,15 @@ impl Holders {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{u, w};
 
     fn held(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
         Held { user, handle: handle.into(), since, until, at_creation, workspace: None }
     }
 
-    /// An agent's row, in `workspace`.
-    fn agent(user: Id, workspace: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
-        Held { workspace: Some(workspace), ..held(user, handle, since, until, at_creation) }
+    /// The agent numbered `agent`'s row, in the workspace numbered `workspace` (see `ids::u`, `ids::w`).
+    fn agent(agent: i64, workspace: i64, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
+        Held { workspace: Some(w(workspace)), ..held(u(agent), handle, since, until, at_creation) }
     }
 
     #[test]
@@ -969,39 +984,39 @@ mod tests {
             agent(6, 2, "x", 400, None, true),
             agent(8, 1, "z", 100, Some(300), true),
             agent(8, 1, "zed", 300, None, false),
-            held(9, "z", 400, None, false),
+            held(u(9), "z", 400, None, false),
         ];
-        let first = Holders::of(&history, &[(1, "ari"), (5, "xi"), (8, "zed")]);
-        let second = Holders::of(&history, &[(2, "aria"), (6, "x"), (9, "z")]);
+        let first = Holders::of(&history, &[(u(1), "ari"), (u(5), "xi"), (u(8), "zed")]);
+        let second = Holders::of(&history, &[(u(2), "aria"), (u(6), "x"), (u(9), "z")]);
         // Each workspace's handle its own agent's, the other's holding it too.
-        assert_eq!((first.holder("aria", 300), second.holder("aria", 300)), (Some(1), Some(2)));
-        assert_eq!((first.holder("aria", 600), second.holder("aria", 600)), (None, Some(2)));
+        assert_eq!((first.holder("aria", 300), second.holder("aria", 300)), (Some(u(1)), Some(u(2))));
+        assert_eq!((first.holder("aria", 600), second.holder("aria", 600)), (None, Some(u(2))));
         // Before either was made, each its own's, as the handle it was made with (the other's row could be held at
         // once).
-        assert_eq!((first.holder("aria", 50), second.holder("aria", 150)), (Some(1), Some(2)));
-        assert_eq!((first.held_by(1, 50), second.held_by(2, 150)), (Some("aria"), Some("aria")));
+        assert_eq!((first.holder("aria", 50), second.holder("aria", 150)), (Some(u(1)), Some(u(2))));
+        assert_eq!((first.held_by(u(1), 50), second.held_by(u(2), 150)), (Some("aria"), Some("aria")));
         // What Xi still makes under @x is its own: the other workspace's agent taking it takes nothing of the first's.
-        assert_eq!(first.gave_up("x", 500), Some(5));
+        assert_eq!(first.gave_up("x", 500), Some(u(5)));
         // But a person taking @z did: no one's in the first workspace from then on, Zed's still before (what it made
         // under it after it gave it up, and before Pat took it).
-        assert_eq!((first.gave_up("z", 350), first.gave_up("z", 500), first.holder("z", 500)), (Some(8), None, None));
+        assert_eq!((first.gave_up("z", 350), first.gave_up("z", 500), first.holder("z", 500)), (Some(u(8)), None, None));
         // Across the workspaces (the signers' list), each agent's @aria its first.
-        let both = Holders::of(&history, &[(1, "ari"), (2, "aria")]);
+        let both = Holders::of(&history, &[(u(1), "ari"), (u(2), "aria")]);
         assert_eq!(
-            both.of_user(2).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect::<Vec<_>>(),
+            both.of_user(u(2)).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect::<Vec<_>>(),
             [("aria", true)]
         );
-        assert!(both.of_user(1)[0].1);
+        assert!(both.of_user(u(1))[0].1);
         // Their rows stay as they are, as do a guessed end's.
         let mut spans = vec![
-            Span { workspace: Some(1), ..span(1, "aria", 100, Some(500), false) },
-            Span { workspace: Some(2), ..span(2, "aria", 200, None, false) },
-            Span { workspace: Some(1), ..span(1, "q", 100, Some(1000), true) },
-            Span { workspace: Some(2), ..span(2, "q", 700, None, false) },
+            Span { workspace: Some(u(1)), ..span(u(1), "aria", 100, Some(500), false) },
+            Span { workspace: Some(u(2)), ..span(u(2), "aria", 200, None, false) },
+            Span { workspace: Some(u(1)), ..span(u(1), "q", 100, Some(1000), true) },
+            Span { workspace: Some(u(2)), ..span(u(2), "q", 700, None, false) },
         ];
         let before = spans.clone();
         untangle(&mut spans);
-        spans.sort_by_key(|s| (s.handle.clone(), s.user));
+        spans.sort_by(|a, b| a.handle.cmp(&b.handle).then_with(|| crate::ids::fixed_order(&a.user, &b.user)));
         assert_eq!(spans, before);
     }
 
@@ -1010,42 +1025,42 @@ mod tests {
         // Aria (1), made at 100 as @aria, is @ari since 200; Bo (2) took @aria at 300; Cy (3) has no row; Di (4), made
         // at 50 under a handle no row tells, is @di since 400; Eve (5) is no party here.
         let history = [
-            held(1, "aria", 100, Some(200), true),
-            held(1, "ari", 200, None, false),
-            held(2, "aria", 300, None, false),
-            held(4, "di", 400, None, false),
-            held(5, "eve", 10, None, true),
+            held(u(1), "aria", 100, Some(200), true),
+            held(u(1), "ari", 200, None, false),
+            held(u(2), "aria", 300, None, false),
+            held(u(4), "di", 400, None, false),
+            held(u(5), "eve", 10, None, true),
         ];
-        let holders = Holders::of(&history, &[(1, "ari"), (2, "aria"), (3, "cy"), (4, "di")]);
-        assert_eq!(holders.holder("aria", 150), Some(1));
-        assert_eq!(holders.holder("ARIA", 199), Some(1));
+        let holders = Holders::of(&history, &[(u(1), "ari"), (u(2), "aria"), (u(3), "cy"), (u(4), "di")]);
+        assert_eq!(holders.holder("aria", 150), Some(u(1)));
+        assert_eq!(holders.holder("ARIA", 199), Some(u(1)));
         // Free between: no one's; then Bo's.
         assert_eq!(holders.holder("aria", 250), None);
-        assert_eq!(holders.holder("aria", 300), Some(2));
-        assert_eq!(holders.holder("ari", 250), Some(1));
+        assert_eq!(holders.holder("aria", 300), Some(u(2)));
+        assert_eq!(holders.holder("ari", 250), Some(u(1)));
         // Before anyone held it: its first holder's if their account was made with it, else no one's (who held it
         // before them is not known).
-        assert_eq!(holders.holder("aria", 0), Some(1));
+        assert_eq!(holders.holder("aria", 0), Some(u(1)));
         assert_eq!(holders.holder("ari", 0), None);
         assert_eq!(holders.holder("di", 100), None);
         // A party with no row has always had their handle; a handle no one held is no one's, and one held only by
         // someone who is no party here, no one's here.
-        assert_eq!(holders.holder("cy", 0), Some(3));
+        assert_eq!(holders.holder("cy", 0), Some(u(3)));
         assert_eq!(holders.holder("nobody", 0), None);
         assert_eq!(holders.holder("eve", 20), None);
         assert!(holders.known("aria") && !holders.known("nobody") && !holders.known("eve"));
         // Free between Aria and Bo: held by no one since Aria gave it up, until Bo took it, and what was made under it
         // then is hers (her last).
-        assert_eq!((holders.gave_up("aria", 250), holders.named("aria", 250)), (Some(1), Some(1)));
+        assert_eq!((holders.gave_up("aria", 250), holders.named("aria", 250)), (Some(u(1)), Some(u(1))));
         assert_eq!((holders.gave_up("aria", 150), holders.gave_up("aria", 300), holders.gave_up("ari", 0)), (None, None, None));
-        let aria: Vec<(&str, bool)> = holders.of_user(1).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect();
+        let aria: Vec<(&str, bool)> = holders.of_user(u(1)).into_iter().map(|(h, first)| (h.handle.as_str(), first)).collect();
         assert_eq!(aria, [("aria", true), ("ari", false)]);
-        assert_eq!(holders.of_user(2).into_iter().map(|(_, first)| first).collect::<Vec<_>>(), [false]);
+        assert_eq!(holders.of_user(u(2)).into_iter().map(|(_, first)| first).collect::<Vec<_>>(), [false]);
         // Only the parties given are told of, though the rows of others still say when a handle was theirs.
-        let bo_alone = Holders::of(&history, &[(2, "aria")]);
+        let bo_alone = Holders::of(&history, &[(u(2), "aria")]);
         assert_eq!(bo_alone.holder("aria", 150), None);
         assert_eq!(bo_alone.holder("aria", 0), None);
-        assert_eq!(bo_alone.holder("aria", 300), Some(2));
+        assert_eq!(bo_alone.holder("aria", 300), Some(u(2)));
     }
 
     #[test]
@@ -1053,21 +1068,21 @@ mod tests {
         // Ada (1) holds @x now, since a time guessed (her account's making, at 100); Bo (2) held it from 300 until 500,
         // as recorded. Ada took it once Bo gave it up: whom the signers' list names for a commit of 400 is whom the
         // credit names, Bo.
-        let mut spans = vec![span(1, "x", 100, None, false), span(2, "x", 300, Some(500), false)];
+        let mut spans = vec![span(u(1), "x", 100, None, false), span(u(2), "x", 300, Some(500), false)];
         untangle(&mut spans);
         let rows: Vec<_> = spans.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until)).collect();
-        assert_eq!(rows, [(2, "x", 300, Some(500)), (1, "x", 500, None)]);
-        let history: Vec<Held> = spans.iter().map(|s| held(s.user, &s.handle, s.since, s.until, s.user == 2)).collect();
-        let holders = Holders::of(&history, &[(1, "x"), (2, "bo")]);
-        assert_eq!((holders.holder("x", 400), holders.holder("x", 600)), (Some(2), Some(1)));
-        let ada: Vec<_> = holders.of_user(1).into_iter().map(|(h, _)| (h.since, h.until)).collect();
+        assert_eq!(rows, [(u(2), "x", 300, Some(500)), (u(1), "x", 500, None)]);
+        let history: Vec<Held> = spans.iter().map(|s| held(s.user, &s.handle, s.since, s.until, s.user == u(2))).collect();
+        let holders = Holders::of(&history, &[(u(1), "x"), (u(2), "bo")]);
+        assert_eq!((holders.holder("x", 400), holders.holder("x", 600)), (Some(u(2)), Some(u(1))));
+        let ada: Vec<_> = holders.of_user(u(1)).into_iter().map(|(h, _)| (h.since, h.until)).collect();
         assert_eq!(ada, [(500, None)]);
         // Two open (two parties holding it now) stay as they are, as do another workspace's agent's.
         let mut spans = vec![
-            span(3, "y", 100, None, false),
-            span(4, "y", 300, None, false),
-            Span { workspace: Some(1), ..span(5, "z", 100, None, false) },
-            Span { workspace: Some(2), ..span(6, "z", 300, Some(500), false) },
+            span(u(3), "y", 100, None, false),
+            span(u(4), "y", 300, None, false),
+            Span { workspace: Some(u(1)), ..span(u(5), "z", 100, None, false) },
+            Span { workspace: Some(u(2)), ..span(u(6), "z", 300, Some(500), false) },
         ];
         let before = spans.clone();
         untangle(&mut spans);
@@ -1077,49 +1092,49 @@ mod tests {
     #[test]
     fn a_handle_given_up_names_its_last_holder_until_the_next_took_it() {
         // Ada (1), made @ada at 100, is @adele since 1000. Bo (2) takes @ada at 2000.
-        let given_up = [held(1, "ada", 100, Some(1000), true), held(1, "adele", 1000, None, false)];
-        let holders = Holders::of(&given_up, &[(1, "adele"), (2, "bo")]);
+        let given_up = [held(u(1), "ada", 100, Some(1000), true), held(u(1), "adele", 1000, None, false)];
+        let holders = Holders::of(&given_up, &[(u(1), "adele"), (u(2), "bo")]);
         // While no one has taken it, what is made under it is hers (a session begun before her rename still writes it).
         assert_eq!(
             (holders.holder("ada", 1500), holders.gave_up("ada", 1500), holders.named("ada", 1500)),
-            (None, Some(1), Some(1))
+            (None, Some(u(1)), Some(u(1)))
         );
-        assert_eq!((holders.gave_up("ada", 999), holders.named("ada", 999)), (None, Some(1)));
+        assert_eq!((holders.gave_up("ada", 999), holders.named("ada", 999)), (None, Some(u(1))));
         let mut retaken = given_up.to_vec();
-        retaken.push(held(2, "ada", 2000, None, false));
-        let holders = Holders::of(&retaken, &[(1, "adele"), (2, "bo")]);
+        retaken.push(held(u(2), "ada", 2000, None, false));
+        let holders = Holders::of(&retaken, &[(u(1), "adele"), (u(2), "bo")]);
         // Once Bo took it, what was made under it before he did is still hers, as it was the moment it was made: whose
         // a commit is never changes after. Bo's from when he took it.
-        assert_eq!((holders.gave_up("ada", 1500), holders.named("ada", 1500)), (Some(1), Some(1)));
-        assert_eq!((holders.gave_up("ada", 1999), holders.named("ada", 2000)), (Some(1), Some(2)));
-        assert_eq!((holders.gave_up("ada", 2500), holders.named("ada", 2500)), (None, Some(2)));
-        assert_eq!(holders.named("ada", 500), Some(1));
+        assert_eq!((holders.gave_up("ada", 1500), holders.named("ada", 1500)), (Some(u(1)), Some(u(1))));
+        assert_eq!((holders.gave_up("ada", 1999), holders.named("ada", 2000)), (Some(u(1)), Some(u(2))));
+        assert_eq!((holders.gave_up("ada", 2500), holders.named("ada", 2500)), (None, Some(u(2))));
+        assert_eq!(holders.named("ada", 500), Some(u(1)));
         // Bo giving it up in turn: his from then, Ada's before he took it.
         retaken[2].until = Some(3000);
-        let holders = Holders::of(&retaken, &[(1, "adele"), (2, "bo")]);
-        assert_eq!((holders.named("ada", 1500), holders.named("ada", 3500)), (Some(1), Some(2)));
+        let holders = Holders::of(&retaken, &[(u(1), "adele"), (u(2), "bo")]);
+        assert_eq!((holders.named("ada", 1500), holders.named("ada", 3500)), (Some(u(1)), Some(u(2))));
         // Someone who is no party here taking it ends hers all the same: from then, no one's here.
         let mut elsewhere = given_up.to_vec();
-        elsewhere.push(held(5, "ada", 2000, None, false));
-        let holders = Holders::of(&elsewhere, &[(1, "adele"), (2, "bo")]);
-        assert_eq!((holders.named("ada", 1500), holders.named("ada", 2500)), (Some(1), None));
+        elsewhere.push(held(u(5), "ada", 2000, None, false));
+        let holders = Holders::of(&elsewhere, &[(u(1), "adele"), (u(2), "bo")]);
+        assert_eq!((holders.named("ada", 1500), holders.named("ada", 2500)), (Some(u(1)), None));
     }
 
     #[test]
     fn a_handle_taken_back_by_its_holder_stays_theirs_in_between() {
         // Ada (1), made @ada at 100, is @adele from 1000 until 2000, then @ada again.
         let history = [
-            held(1, "ada", 100, Some(1000), true),
-            held(1, "adele", 1000, Some(2000), false),
-            held(1, "ada", 2000, None, false),
+            held(u(1), "ada", 100, Some(1000), true),
+            held(u(1), "adele", 1000, Some(2000), false),
+            held(u(1), "ada", 2000, None, false),
         ];
-        let holders = Holders::of(&history, &[(1, "ada"), (2, "bo")]);
+        let holders = Holders::of(&history, &[(u(1), "ada"), (u(2), "bo")]);
         // A commit made as @ada while she was @adele (a session begun before) is hers: her own later row of it takes
         // nothing from her.
-        assert_eq!((holders.holder("ada", 1500), holders.named("ada", 1500)), (None, Some(1)));
+        assert_eq!((holders.holder("ada", 1500), holders.named("ada", 1500)), (None, Some(u(1))));
         assert_eq!(
             (holders.named("ada", 500), holders.named("ada", 2500), holders.named("adele", 2500)),
-            (Some(1), Some(1), Some(1))
+            (Some(u(1)), Some(u(1)), Some(u(1)))
         );
     }
 
@@ -1130,21 +1145,18 @@ mod tests {
         // it now; Eve (3), made at 6000, is @eve, as her key made a day later says.
         const NOW: Timestamp = 100_000_000;
         let users = [
-            Account { id: 1, handle: "cyd".into(), created: 1000, home: None },
-            Account { id: 2, handle: "zed".into(), created: 5000, home: None },
-            Account { id: 3, handle: "eve".into(), created: 6000, home: None },
+            Account { id: u(1), handle: "cyd".into(), created: 1000, home: None },
+            Account { id: u(2), handle: "zed".into(), created: 5000, home: None },
+            Account { id: u(3), handle: "eve".into(), created: 6000, home: None },
         ];
         let signs = [
-            Sign { user: 1, handle: "zed".into(), at: 1010, first: true },
-            Sign { user: 2, handle: "bo".into(), at: 5020, first: true },
+            Sign { user: u(1), handle: "zed".into(), at: 1010, first: true },
+            Sign { user: u(2), handle: "bo".into(), at: 5020, first: true },
             // (Made a day after her account: it tells what she held then, not what her account was made with.)
-            Sign { user: 3, handle: "eve".into(), at: 6000 + 86_400_000, first: true },
+            Sign { user: u(3), handle: "eve".into(), at: 6000 + 86_400_000, first: true },
         ];
-        fn rows(spans: &[Span]) -> Vec<(Id, &str, Timestamp, Option<Timestamp>, bool)> {
-            let mut rows: Vec<_> =
-                spans.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until, s.from_creation)).collect();
-            rows.sort();
-            rows
+        fn rows(spans: &[Span]) -> HashSet<(Id, &str, Timestamp, Option<Timestamp>, bool)> {
+            spans.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until, s.from_creation)).collect()
         }
         let holders = |spans: &[Span]| {
             let history: Vec<Held> = spans
@@ -1158,44 +1170,46 @@ mod tests {
                     workspace: s.workspace,
                 })
                 .collect();
-            Holders::of(&history, &[(1, "cyd"), (2, "zed"), (3, "eve")])
+            Holders::of(&history, &[(u(1), "cyd"), (u(2), "zed"), (u(3), "eve")])
         };
         // Nothing tells but the accounts: each holds their handle since their account was made, never as the one it
         // was made with, so what was made under it before is no one's.
         let alone = rebuilt(&users, &[], &[], &HashMap::new(), &[], NOW);
-        assert_eq!(rows(&alone), [(1, "cyd", 1000, None, false), (2, "zed", 5000, None, false), (3, "eve", 6000, None, false)]);
+        let each_their_own =
+            [(u(1), "cyd", 1000, None, false), (u(2), "zed", 5000, None, false), (u(3), "eve", 6000, None, false)];
+        assert_eq!(rows(&alone), HashSet::from(each_their_own));
         assert_eq!(holders(&alone).named("zed", 4000), None);
-        assert_eq!(holders(&alone).named("zed", 6000), Some(2));
+        assert_eq!(holders(&alone).named("zed", 6000), Some(u(2)));
         // Their keys tell more: Cy was made @zed, and held it at least until her key was made (then @cyd, nothing
         // telling when she took it nor that anyone else held it), and no one else could have before Bo's account was
         // made; Bo was made @bo, and holds @zed now. Whose @zed was between is not known: no one's.
         let told = rebuilt(&users, &[], &[], &HashMap::new(), &signs, NOW);
         assert_eq!(
             rows(&told),
-            [
+            HashSet::from([
                 (UNKNOWN, "zed", 5000, Some(NOW), false),
-                (1, "cyd", 1011, None, false),
-                (1, "zed", 1000, Some(1011), true),
-                (2, "bo", 5000, Some(NOW), true),
-                (2, "zed", NOW, None, false),
-                (3, "eve", 6000, None, false)
-            ]
+                (u(1), "cyd", 1011, None, false),
+                (u(1), "zed", 1000, Some(1011), true),
+                (u(2), "bo", 5000, Some(NOW), true),
+                (u(2), "zed", NOW, None, false),
+                (u(3), "eve", 6000, None, false)
+            ])
         );
         let named = holders(&told);
         for (handle, at, whose) in [
-            ("zed", 500, Some(1)),
-            ("zed", 1005, Some(1)),
-            ("zed", 1500, Some(1)),
-            ("zed", 4999, Some(1)),
+            ("zed", 500, Some(u(1))),
+            ("zed", 1005, Some(u(1))),
+            ("zed", 1500, Some(u(1))),
+            ("zed", 4999, Some(u(1))),
             ("zed", 5000, None),
             ("zed", 6000, None),
-            ("zed", NOW + 1, Some(2)),
-            ("bo", 4000, Some(2)),
-            ("bo", 6000, Some(2)),
+            ("zed", NOW + 1, Some(u(2))),
+            ("bo", 4000, Some(u(2))),
+            ("bo", 6000, Some(u(2))),
             ("cyd", 1005, None),
-            ("cyd", 2000, Some(1)),
+            ("cyd", 2000, Some(u(1))),
             ("eve", 5000, None),
-            ("eve", 7000, Some(3)),
+            ("eve", 7000, Some(u(3))),
         ] {
             assert_eq!(named.named(handle, at), whose, "{handle} at {at}");
         }
@@ -1203,7 +1217,7 @@ mod tests {
         let written: Vec<Span> = told.iter().map(|s| Span { start_guessed: false, ..s.clone() }).collect();
         for now in [NOW, NOW + 1000] {
             let again = rebuilt(&users, &written, &[], &HashMap::new(), &signs, now);
-            for user in [UNKNOWN, 1, 2, 3] {
+            for user in [UNKNOWN, u(1), u(2), u(3)] {
                 assert_eq!(spans_of(&again, user), spans_of(&told, user), "{user} at {now}");
             }
         }
@@ -1216,31 +1230,30 @@ mod tests {
         // @dee when nothing recorded, a handle no one else held.
         const NOW: Timestamp = 100_000_000;
         let users = [
-            Account { id: 1, handle: "ann".into(), created: 1000, home: None },
-            Account { id: 2, handle: "ada".into(), created: 2000, home: None },
-            Account { id: 3, handle: "dee".into(), created: 7000, home: None },
+            Account { id: u(1), handle: "ann".into(), created: 1000, home: None },
+            Account { id: u(2), handle: "ada".into(), created: 2000, home: None },
+            Account { id: u(3), handle: "dee".into(), created: 7000, home: None },
         ];
         let signs = [
-            Sign { user: 2, handle: "bo".into(), at: 2010, first: true },
-            Sign { user: 3, handle: "di".into(), at: 7005, first: true },
+            Sign { user: u(2), handle: "bo".into(), at: 2010, first: true },
+            Sign { user: u(3), handle: "di".into(), at: 7005, first: true },
         ];
-        let renames = [(1, "ada".to_owned(), 5000)];
+        let renames = [(u(1), "ada".to_owned(), 5000)];
         let told = rebuilt(&users, &[], &renames, &HashMap::new(), &signs, NOW);
-        let mut rows: Vec<_> = told.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until, s.from_creation)).collect();
-        rows.sort();
+        let rows: HashSet<_> = told.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until, s.from_creation)).collect();
         // Di holds @dee from just after her last key as @di: nothing tells anyone else held it. Bo took @ada once Ada
         // gave it up, but when is not known: no one's until now, the first time something tells it was his.
         assert_eq!(
             rows,
-            [
+            HashSet::from([
                 (UNKNOWN, "ada", 5000, Some(NOW), false),
-                (1, "ada", 1000, Some(5000), false),
-                (1, "ann", 5000, None, false),
-                (2, "ada", NOW, None, false),
-                (2, "bo", 2000, Some(NOW), true),
-                (3, "dee", 7006, None, false),
-                (3, "di", 7000, Some(7006), true),
-            ]
+                (u(1), "ada", 1000, Some(5000), false),
+                (u(1), "ann", 5000, None, false),
+                (u(2), "ada", NOW, None, false),
+                (u(2), "bo", 2000, Some(NOW), true),
+                (u(3), "dee", 7006, None, false),
+                (u(3), "di", 7000, Some(7006), true),
+            ])
         );
         let history: Vec<Held> = told
             .iter()
@@ -1253,16 +1266,16 @@ mod tests {
                 workspace: s.workspace,
             })
             .collect();
-        let named = Holders::of(&history, &[(1, "ann"), (2, "ada"), (3, "dee")]);
+        let named = Holders::of(&history, &[(u(1), "ann"), (u(2), "ada"), (u(3), "dee")]);
         for (handle, at, whose) in [
-            ("ada", 3000, Some(1)),
+            ("ada", 3000, Some(u(1))),
             // (Not Ada's once she gave it up, a session of hers begun before, say: it may have been Bo's.)
             ("ada", 6000, None),
-            ("ada", NOW, Some(2)),
-            ("bo", 50_000, Some(2)),
-            ("di", 7003, Some(3)),
-            ("dee", 7006, Some(3)),
-            ("dee", 50_000, Some(3)),
+            ("ada", NOW, Some(u(2))),
+            ("bo", 50_000, Some(u(2))),
+            ("di", 7003, Some(u(3))),
+            ("dee", 7006, Some(u(3))),
+            ("dee", 50_000, Some(u(3))),
         ] {
             assert_eq!(named.named(handle, at), whose, "{handle} at {at}");
         }
@@ -1274,30 +1287,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join("retired")).unwrap();
         let at = |ms: u64| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        let (one, two) = (u(1), u(2));
         for (name, text, written) in [
-            ("1.pub", "ssh-ed25519 AAAAone polybius signing Zed\n", 1_000_000),
-            ("2.pub", "ssh-ed25519 AAAAtwo polybius signing bo\n", 2_000_000),
-            ("retired/2-1500000.pub", "ssh-ed25519 AAAAold polybius signing b\n", 1_500_000),
-            // (A private half, a key of something else, and one being made, tell nothing.)
-            ("3", "-----BEGIN OPENSSH PRIVATE KEY-----\n", 3_000_000),
-            ("4.pub", "ssh-ed25519 AAAAfour someone@elsewhere\n", 3_000_000),
-            (".new-5-1.pub", "ssh-ed25519 AAAAfive polybius signing cy\n", 3_000_000),
+            (format!("{one}.pub"), "ssh-ed25519 AAAAone polybius signing Zed\n", 1_000_000),
+            (format!("{two}.pub"), "ssh-ed25519 AAAAtwo polybius signing bo\n", 2_000_000),
+            (format!("retired/{two}-1500000.pub"), "ssh-ed25519 AAAAold polybius signing b\n", 1_500_000),
+            // (A private half, a key of something else, one being made, and a name kept from before (a link to the
+            // key named by its identifier, for a rollback), tell nothing.)
+            (format!("{}", u(3)), "-----BEGIN OPENSSH PRIVATE KEY-----\n", 3_000_000),
+            (format!("{}.pub", u(4)), "ssh-ed25519 AAAAfour someone@elsewhere\n", 3_000_000),
+            (format!(".new-{}-1.pub", u(5)), "ssh-ed25519 AAAAfive polybius signing cy\n", 3_000_000),
+            ("6.pub".to_owned(), "ssh-ed25519 AAAAsix polybius signing di\n", 3_000_000),
         ] {
-            std::fs::write(folder.join(name), text).unwrap();
-            std::fs::File::options().write(true).open(folder.join(name)).unwrap().set_modified(at(written)).unwrap();
+            std::fs::write(folder.join(&name), text).unwrap();
+            std::fs::File::options().write(true).open(folder.join(&name)).unwrap().set_modified(at(written)).unwrap();
         }
-        assert_eq!(
-            signs_in(&folder),
-            [
-                Sign { user: 1, handle: "zed".into(), at: 1_000_000, first: true },
-                Sign { user: 2, handle: "bo".into(), at: 2_000_000, first: false }
-            ]
-        );
+        let mut told = [
+            Sign { user: one, handle: "zed".into(), at: 1_000_000, first: true },
+            Sign { user: two, handle: "bo".into(), at: 2_000_000, first: false },
+        ];
+        told.sort_by(|a, b| crate::ids::fixed_order(&a.user, &b.user));
+        assert_eq!(signs_in(&folder), told);
         // Made as the account was (at most a minute after), a first key tells the handle it was made with.
-        let first = &signs_in(&folder)[0];
+        let of = |user: Id| signs_in(&folder).into_iter().find(|s| s.user == user).unwrap();
+        let first = of(one);
         assert!(first.made_with(1_000_000 - MADE_WITH) && first.made_with(1_000_000));
         assert!(!first.made_with(1_000_000 - MADE_WITH - 1) && !first.made_with(1_000_001));
-        assert!(!signs_in(&folder)[1].made_with(2_000_000));
+        assert!(!of(two).made_with(2_000_000));
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -1307,30 +1323,27 @@ mod tests {
         // still. Then a version before, brought back, renamed Ada @y and Bo @x, with nothing recorded.
         const NOW: Timestamp = 100_000;
         let users = [
-            Account { id: 1, handle: "y".into(), created: 1000, home: None },
-            Account { id: 2, handle: "x".into(), created: 2000, home: None },
+            Account { id: u(1), handle: "y".into(), created: 1000, home: None },
+            Account { id: u(2), handle: "x".into(), created: 2000, home: None },
         ];
         let written =
-            |seen| [Span { seen, ..span(1, "x", 1000, None, false) }, Span { seen, ..span(2, "z", 2000, None, false) }];
-        let rows = |spans: Vec<Span>| {
-            let mut rows: Vec<_> = spans.into_iter().map(|s| (s.user, s.handle, s.since, s.until)).collect();
-            rows.sort();
-            rows
-        };
+            |seen| [Span { seen, ..span(u(1), "x", 1000, None, false) }, Span { seen, ..span(u(2), "z", 2000, None, false) }];
+        let rows = |spans: Vec<Span>| spans.into_iter().map(|s| (s.user, s.handle, s.since, s.until)).collect::<HashSet<_>>();
         // What that start saw tells Ada held @x until then at least: whose it was after is not known.
         assert_eq!(
             rows(rebuilt(&users, &written(Some(50_000)), &[], &HashMap::new(), &[], NOW)),
-            [
+            HashSet::from([
                 (UNKNOWN, "x".into(), 50_001, Some(NOW)),
-                (1, "x".into(), 1000, Some(50_001)),
-                (1, "y".into(), 50_001, None),
-                (2, "x".into(), NOW, None),
-                (2, "z".into(), 2000, Some(NOW)),
-            ]
+                (u(1), "x".into(), 1000, Some(50_001)),
+                (u(1), "y".into(), 50_001, None),
+                (u(2), "x".into(), NOW, None),
+                (u(2), "z".into(), 2000, Some(NOW)),
+            ])
         );
         // Without it, only her row's start would tell: she held it until Bo's account was made, as no one could have
         // taken it before.
-        assert_eq!(rows(rebuilt(&users, &written(None), &[], &HashMap::new(), &[], NOW))[1], (1, "x".into(), 1000, Some(2000)));
+        let without = rows(rebuilt(&users, &written(None), &[], &HashMap::new(), &[], NOW));
+        assert!(without.contains(&(u(1), "x".into(), 1000, Some(2000))));
     }
 
     fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
@@ -1342,23 +1355,23 @@ mod tests {
         // Known times win over guessed ones: Ada's @x until now was guessed, Bo took it at 700; Cy's @y until 500 is
         // known, Di's @y since 100 was taken since her account was made.
         let mut spans = vec![
-            span(1, "x", 100, Some(1000), true),
-            span(2, "x", 700, None, false),
-            span(3, "y", 50, Some(500), false),
-            span(4, "y", 100, None, false),
-            span(5, "z", 10, Some(20), false),
-            span(6, "z", 15, Some(18), false),
+            span(u(1), "x", 100, Some(1000), true),
+            span(u(2), "x", 700, None, false),
+            span(u(3), "y", 50, Some(500), false),
+            span(u(4), "y", 100, None, false),
+            span(u(5), "z", 10, Some(20), false),
+            span(u(6), "z", 15, Some(18), false),
         ];
         untangle(&mut spans);
         let rows: Vec<_> = spans.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until)).collect();
         assert_eq!(
             rows,
             [
-                (1, "x", 100, Some(700)),
-                (2, "x", 700, None),
-                (3, "y", 50, Some(500)),
-                (4, "y", 500, None),
-                (5, "z", 10, Some(20))
+                (u(1), "x", 100, Some(700)),
+                (u(2), "x", 700, None),
+                (u(3), "y", 50, Some(500)),
+                (u(4), "y", 500, None),
+                (u(5), "z", 10, Some(20))
             ]
         );
     }

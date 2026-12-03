@@ -1,7 +1,7 @@
 //! The interface's small parts, shared by every screen: icons (Solar, drawn in the text's colour), people's pictures
 //! (their profile picture, or a person on a gradient of the theme), channel badges, and the floating dialog.
 
-use polybius_protocol::Id;
+use polybius_protocol::{Id};
 use sycamore::{prelude::*, web::StringAttribute};
 use wasm_bindgen::JsCast;
 
@@ -23,6 +23,12 @@ pub fn icon(name: impl AsRef<str>, class: &str) -> View {
 /// The person drawn for someone without a picture.
 pub const PERSON: &str = "user-rounded";
 
+/// Which of the theme's three gradients someone without a picture shows on (`g0` to `g2`): the same for them
+/// everywhere and every time, drawn from their identifier's characters (a name, not a number: no order is read in it).
+pub fn tone_of(user_id: Id) -> u32 {
+    user_id.as_str().bytes().map(u32::from).sum::<u32>() % 3
+}
+
 /// Someone's picture: their profile picture, or a person (never initials, whatever their name holds) on one of the
 /// theme's gradients (an agent's: a star on the accent). The person is not the profile's own icon (`user-circle`). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
 pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
@@ -37,7 +43,7 @@ pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
                 span(class=format!("avatar agent {size}"), title=name) { (icon("stars-minimalistic", "h-[55%] w-[55%]")) }
             },
             Some((name, None, false)) => {
-                let class = format!("avatar g{} {size}", user_id.rem_euclid(3));
+                let class = format!("avatar g{} {size}", tone_of(user_id));
                 view! { span(class=class, title=name) { (icon(PERSON, "h-[55%] w-[55%]")) } }
             }
             None => view! { span(class=format!("avatar g0 {size}")) { (icon(PERSON, "h-[55%] w-[55%]")) } },

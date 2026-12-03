@@ -66,10 +66,10 @@ pub struct Place {
 }
 
 impl Calls {
-    /// The calls under way in `me`'s conversations.
+    /// The calls under way in `me`'s conversations, the oldest first.
     pub fn of(&self, me: Id) -> Vec<Call> {
         let mut calls: Vec<Call> = self.running.values().filter(|r| r.members.contains(&me)).map(|r| r.call.clone()).collect();
-        calls.sort_by_key(|c| c.channel_id);
+        calls.sort_by(|a, b| (a.started_at, a.channel_id.as_str()).cmp(&(b.started_at, b.channel_id.as_str())));
         calls
     }
 
@@ -191,7 +191,7 @@ impl Calls {
     pub fn gone(&mut self, leg: u64) -> Vec<Out> {
         let mut places: Vec<Id> =
             self.running.iter().filter(|(_, r)| r.call.legs.iter().any(|l| l.leg == leg)).map(|(id, _)| *id).collect();
-        places.sort_unstable();
+        places.sort_unstable_by(crate::ids::fixed_order);
         places.into_iter().flat_map(|channel_id| self.leave(channel_id, leg)).collect()
     }
 
@@ -213,10 +213,7 @@ impl Calls {
 
 /// How many people are in a call (one with two devices in it counts once).
 fn people_in(call: &Call) -> usize {
-    let mut people: Vec<Id> = call.legs.iter().map(|l| l.user_id).collect();
-    people.sort_unstable();
-    people.dedup();
-    people.len()
+    call.legs.iter().map(|l| l.user_id).collect::<std::collections::HashSet<Id>>().len()
 }
 
 /// The conversation `channel_id`, as a call needs it, if `me` is one of its people.
@@ -351,18 +348,19 @@ fn ice_servers(given: Option<&str>, username: Option<String>, password: Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
-    const ADA: Id = 1;
-    const BO: Id = 2;
-    const CY: Id = 3;
-    const AGENT: Id = 9;
+    const ADA: Id = crate::ids::PARTY[0];
+    const BO: Id = crate::ids::PARTY[1];
+    const CY: Id = crate::ids::PARTY[2];
+    const AGENT: Id = crate::ids::PARTY[8];
 
     fn direct() -> Place {
-        Place { channel_id: 10, direct: true, members: vec![ADA, BO], people: vec![ADA, BO] }
+        Place { channel_id: c(10), direct: true, members: vec![ADA, BO], people: vec![ADA, BO] }
     }
 
     fn channel() -> Place {
-        Place { channel_id: 20, direct: false, members: vec![ADA, BO, CY, AGENT], people: vec![ADA, BO, CY] }
+        Place { channel_id: c(20), direct: false, members: vec![ADA, BO, CY, AGENT], people: vec![ADA, BO, CY] }
     }
 
     fn ended(out: &[Out]) -> bool {
@@ -373,27 +371,27 @@ mod tests {
     fn a_call_rings_the_others_and_the_one_who_answers_offers_to_those_in_it() {
         let mut calls = Calls::default();
         let out = calls.start(&channel(), ADA, 100, false, 5);
-        assert_eq!(out[0], Out::Joined { leg: 100, channel_id: 20, others: vec![] });
+        assert_eq!(out[0], Out::Joined { leg: 100, channel_id: c(20), others: vec![] });
         // Its people are rung, never its agent nor the caller.
         assert!(matches!(&out[2], Out::Ring { rung, caller: ADA, .. } if *rung == vec![BO, CY]));
-        assert_eq!(calls.call(20).unwrap().ringing, [BO, CY]);
+        assert_eq!(calls.call(c(20)).unwrap().ringing, [BO, CY]);
         // Everyone in the conversation is told, its agent too (its page shows the call).
         assert!(matches!(&out[1], Out::Changed { members, .. } if members.len() == 4));
 
-        let out = calls.join(20, BO, 200, true);
-        assert_eq!(out[0], Out::Joined { leg: 200, channel_id: 20, others: vec![100] });
-        let call = calls.call(20).unwrap();
+        let out = calls.join(c(20), BO, 200, true);
+        assert_eq!(out[0], Out::Joined { leg: 200, channel_id: c(20), others: vec![100] });
+        let call = calls.call(c(20)).unwrap();
         assert_eq!(call.ringing, [CY]);
         assert_eq!(call.legs[1], CallLeg { leg: 200, user_id: BO, audio: true, video: true });
 
         // Starting where a call runs joins it.
         let out = calls.start(&channel(), CY, 300, false, 9);
-        assert_eq!(out[0], Out::Joined { leg: 300, channel_id: 20, others: vec![100, 200] });
-        assert_eq!(calls.call(20).unwrap().started_by, ADA);
+        assert_eq!(out[0], Out::Joined { leg: 300, channel_id: c(20), others: vec![100, 200] });
+        assert_eq!(calls.call(c(20)).unwrap().started_by, ADA);
         assert!(!out.iter().any(|o| matches!(o, Out::Ring { .. })));
         // A page joins once; one not of its people never.
-        assert!(calls.join(20, CY, 300, false).is_empty());
-        assert!(calls.join(20, 42, 400, false).is_empty());
+        assert!(calls.join(c(20), CY, 300, false).is_empty());
+        assert!(calls.join(c(20), u(42), 400, false).is_empty());
     }
 
     #[test]
@@ -401,29 +399,29 @@ mod tests {
         let mut calls = Calls::default();
         let out = calls.start(&channel(), ADA, 100, false, 5);
         let Some(Out::Ring { serial, .. }) = out.last() else { panic!() };
-        calls.join(20, BO, 200, false);
-        calls.join(20, CY, 300, false);
+        calls.join(c(20), BO, 200, false);
+        calls.join(c(20), CY, 300, false);
         // Three in it: one hangs up, the two others go on.
-        assert!(!ended(&calls.leave(20, 100)));
+        assert!(!ended(&calls.leave(c(20), 100)));
         // A second hangs up: the last one is not left alone in it.
-        assert!(ended(&calls.leave(20, 300)));
-        assert!(calls.call(20).is_none());
+        assert!(ended(&calls.leave(c(20), 300)));
+        assert!(calls.call(c(20)).is_none());
 
         // While someone is still rung, the one left waits for them; the ring over, the call ends.
         let out = calls.start(&channel(), ADA, 100, false, 5);
         let Some(Out::Ring { serial: later, .. }) = out.last() else { panic!() };
         assert_ne!(serial, later);
-        calls.join(20, BO, 200, false);
-        assert!(!ended(&calls.leave(20, 200)), "Cy is still rung");
-        assert!(ended(&calls.ring_over(20, *later)));
+        calls.join(c(20), BO, 200, false);
+        assert!(!ended(&calls.leave(c(20), 200)), "Cy is still rung");
+        assert!(ended(&calls.ring_over(c(20), *later)));
 
         // Two pages of one person count once: the other leaving ends it.
         calls.start(&channel(), ADA, 100, false, 5);
-        calls.join(20, ADA, 101, false);
-        calls.join(20, BO, 200, false);
-        calls.join(20, CY, 300, false);
-        assert!(!ended(&calls.leave(20, 200)));
-        assert!(ended(&calls.leave(20, 300)), "Ada alone, on two pages");
+        calls.join(c(20), ADA, 101, false);
+        calls.join(c(20), BO, 200, false);
+        calls.join(c(20), CY, 300, false);
+        assert!(!ended(&calls.leave(c(20), 200)));
+        assert!(ended(&calls.leave(c(20), 300)), "Ada alone, on two pages");
     }
 
     #[test]
@@ -431,29 +429,29 @@ mod tests {
         let mut calls = Calls::default();
         let out = calls.start(&channel(), ADA, 100, false, 5);
         let Some(Out::Ring { serial, .. }) = out.last() else { panic!() };
-        assert!(!ended(&calls.ring_over(20, *serial)));
+        assert!(!ended(&calls.ring_over(c(20), *serial)));
         // The caller stays, for others to join, until they hang up.
-        assert!(ended(&calls.leave(20, 100)));
+        assert!(ended(&calls.leave(c(20), 100)));
     }
 
     #[test]
     fn a_direct_call_ends_when_either_leaves_declines_or_does_not_answer() {
         let mut calls = Calls::default();
         calls.start(&direct(), ADA, 100, false, 5);
-        calls.join(10, BO, 200, false);
-        assert!(ended(&calls.leave(10, 200)), "one hung up after answering");
+        calls.join(c(10), BO, 200, false);
+        assert!(ended(&calls.leave(c(10), 200)), "one hung up after answering");
 
         calls.start(&direct(), ADA, 100, false, 5);
-        assert!(calls.decline(10, ADA).is_empty(), "the caller is not rung");
-        assert!(ended(&calls.decline(10, BO)), "declined");
+        assert!(calls.decline(c(10), ADA).is_empty(), "the caller is not rung");
+        assert!(ended(&calls.decline(c(10), BO)), "declined");
 
         let out = calls.start(&direct(), ADA, 100, true, 5);
         let Some(Out::Ring { serial, .. }) = out.last() else { panic!("{out:?}") };
-        assert!(calls.ring_over(10, serial + 1).is_empty(), "an older call's ring never ends a newer call");
-        assert!(ended(&calls.ring_over(10, *serial)), "not answered");
+        assert!(calls.ring_over(c(10), serial + 1).is_empty(), "an older call's ring never ends a newer call");
+        assert!(ended(&calls.ring_over(c(10), *serial)), "not answered");
 
         calls.start(&direct(), ADA, 100, false, 5);
-        assert!(ended(&calls.leave(10, 100)), "the caller gave up");
+        assert!(ended(&calls.leave(c(10), 100)), "the caller gave up");
     }
 
     #[test]
@@ -461,39 +459,39 @@ mod tests {
         let mut calls = Calls::default();
         let out = calls.start(&channel(), ADA, 100, false, 5);
         let Some(Out::Ring { serial, .. }) = out.last() else { panic!() };
-        let out = calls.ring_over(20, *serial);
+        let out = calls.ring_over(c(20), *serial);
         assert!(!ended(&out));
-        assert!(calls.call(20).unwrap().ringing.is_empty());
+        assert!(calls.call(c(20)).unwrap().ringing.is_empty());
     }
 
     #[test]
     fn pages_speak_only_to_pages_in_the_same_call() {
         let mut calls = Calls::default();
         calls.start(&channel(), ADA, 100, false, 5);
-        calls.join(20, BO, 200, false);
+        calls.join(c(20), BO, 200, false);
         assert_eq!(
-            calls.relay(20, 100, 200, "x".into()),
-            [Out::Relay { to: 200, channel_id: 20, from: 100, data: "x".into() }]
+            calls.relay(c(20), 100, 200, "x".into()),
+            [Out::Relay { to: 200, channel_id: c(20), from: 100, data: "x".into() }]
         );
-        assert!(calls.relay(20, 100, 999, "x".into()).is_empty());
-        assert!(calls.relay(20, 999, 100, "x".into()).is_empty());
-        assert!(calls.relay(10, 100, 200, "x".into()).is_empty());
+        assert!(calls.relay(c(20), 100, 999, "x".into()).is_empty());
+        assert!(calls.relay(c(20), 999, 100, "x".into()).is_empty());
+        assert!(calls.relay(c(10), 100, 200, "x".into()).is_empty());
     }
 
     #[test]
     fn sound_and_camera_are_told_and_a_closed_page_leaves() {
         let mut calls = Calls::default();
         calls.start(&channel(), ADA, 100, false, 5);
-        calls.join(20, BO, 200, false);
-        assert_eq!(calls.media(20, 100, false, true).len(), 1);
-        assert!(calls.media(20, 100, false, true).is_empty(), "nothing changed");
-        assert!(calls.media(20, 999, true, true).is_empty());
-        let leg = calls.call(20).unwrap().legs[0];
+        calls.join(c(20), BO, 200, false);
+        assert_eq!(calls.media(c(20), 100, false, true).len(), 1);
+        assert!(calls.media(c(20), 100, false, true).is_empty(), "nothing changed");
+        assert!(calls.media(c(20), 999, true, true).is_empty());
+        let leg = calls.call(c(20)).unwrap().legs[0];
         assert_eq!((leg.audio, leg.video), (false, true));
         calls.gone(200);
-        assert_eq!(calls.call(20).unwrap().legs.len(), 1);
+        assert_eq!(calls.call(c(20)).unwrap().legs.len(), 1);
         assert_eq!(calls.of(BO).len(), 1, "its people still see it");
-        assert!(calls.of(42).is_empty());
+        assert!(calls.of(u(42)).is_empty());
     }
 
     #[test]

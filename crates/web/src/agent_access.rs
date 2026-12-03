@@ -255,16 +255,17 @@ pub fn archiving_switch(store: Store, agent: Id) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::c;
 
     #[test]
     fn each_way_to_have_a_folder_reads_back() {
         let path = || "/srv/runs".to_owned();
-        for access in [Access::ReadOnly, Access::Admin, Access::Channel(7)] {
+        for access in [Access::ReadOnly, Access::Admin, Access::Channel(c(7))] {
             assert_eq!(Access::of(&access.folder(path())), access);
         }
         // (A folder read only for a channel is read only.)
-        assert_eq!(Access::of(&AgentFolder { path: path(), writable: false, channel: Some(7) }), Access::ReadOnly);
-        let words: Vec<String> = access_choices(&[(7, "Design".into())]).into_iter().map(|c| c.label).collect();
+        assert_eq!(Access::of(&AgentFolder { path: path(), writable: false, channel: Some(c(7)) }), Access::ReadOnly);
+        let words: Vec<String> = access_choices(&[(c(7), "Design".into())]).into_iter().map(|c| c.label).collect();
         assert_eq!(words, ["Read only", "Read and write for you", "Read and write for the people of Design"]);
     }
 }

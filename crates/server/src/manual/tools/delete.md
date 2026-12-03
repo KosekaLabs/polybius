@@ -6,4 +6,4 @@ It answers `deleted` (the id), `in` (the place) and `thread`.
 
 Deleting is not undone. If what you posted in the wrong place must reach the right one, post it there first, then delete the stray one.
 
-Example: a status meant for #site posted in #data: `post` it in #site, then `delete` with `message` 4659.
+Example: a status meant for #site posted in #data: `post` it in #site, then `delete` with `message` "v9h3c6j2xq8n".

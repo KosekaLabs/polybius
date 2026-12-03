@@ -23,7 +23,7 @@ use polybius_protocol::{AgentUsage, Id, UsageDay, UsagePlace};
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::ApiResult,
     harness::Spent,
     jobs::Place,
@@ -86,7 +86,7 @@ pub async fn spent(db: &Db, agent: Id, place: Place, spent: &Spent) {
                 turso::Value::from(agent),
                 day_of(now()).into(),
                 place.0.into(),
-                place.1.unwrap_or(0).into(),
+                crate::db::key_of(place.1),
                 tokens(spent.input).into(),
                 tokens(spent.cache_read).into(),
                 tokens(spent.cache_write).into(),
@@ -164,7 +164,7 @@ pub async fn of_agent(state: &AppState, agent: Id) -> ApiResult<AgentUsage> {
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            places.push((row.get::<Id>(0)?, row.get::<Id>(1)?, Counts::of(&row, 2)?));
+            places.push((row.id(0)?, row.id_if_any(1)?, Counts::of(&row, 2)?));
         }
         (days, places)
     };
@@ -188,7 +188,7 @@ pub async fn of_agent(state: &AppState, agent: Id) -> ApiResult<AgentUsage> {
         named.push(UsagePlace {
             place,
             channel_id,
-            thread_root: (thread != 0).then_some(thread),
+            thread_root: thread,
             requests: counts.requests,
             read: counts.read(),
             written: counts.output,
@@ -219,6 +219,7 @@ mod tests {
         let agent = users[3].id;
         let (direct, _) = crate::chat::direct_between(&state, agent, users[0].id).await.unwrap();
         let here = (direct.id, None);
+        let nine = crate::ids::m(9);
         let one =
             Spent { message: Some("m1".into()), input: 4, cache_read: 1000, cache_write: 96, output: 80, subagent: false };
         // Told in two events (two content blocks), it counts once.
@@ -227,7 +228,7 @@ mod tests {
         let theirs = Spent { message: Some("m2".into()), input: 10, output: 5, subagent: true, ..Default::default() };
         spent(&state.db, agent, here, &theirs).await;
         // Another place, its own row.
-        spent(&state.db, agent, (direct.id, Some(9)), &Spent { input: 1, ..Default::default() }).await;
+        spent(&state.db, agent, (direct.id, Some(nine)), &Spent { input: 1, ..Default::default() }).await;
         let used = of_agent(&state, agent).await.unwrap();
         assert_eq!(used.days.len(), 1);
         let today = &used.days[0];
@@ -235,7 +236,7 @@ mod tests {
         assert_eq!((today.subagent_requests, today.subagent_tokens), (1, 15));
         assert_eq!(used.places.len(), 2);
         assert_eq!((used.places[0].place.as_str(), used.places[0].requests, used.places[0].read), ("@ada", 2, 1110));
-        assert_eq!(used.places[1].thread_root, Some(9));
+        assert_eq!(used.places[1].thread_root, Some(nine));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

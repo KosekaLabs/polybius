@@ -105,7 +105,7 @@ pub fn listing() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "integer", "description": "The memory's id." },
+                    "id": { "type": "string", "description": "The memory's id." },
                     "reason": { "type": "string", "description": "Why, in a few words." },
                 },
                 "required": ["id", "reason"],
@@ -200,7 +200,10 @@ fn channel_named<'a>(channels: &'a [Channel], name: &str) -> Option<&'a Channel>
         .filter(open)
         .find(|c| c.name.eq_ignore_ascii_case(name))
         .or_else(|| channels.iter().filter(open).find(|c| c.shown_name().eq_ignore_ascii_case(name)))
-        .or_else(|| name.parse::<Id>().ok().and_then(|id| channels.iter().filter(open).find(|c| c.id == id)))
+        .or_else(|| {
+            let id = polybius_protocol::Named::parse(name)?.id(polybius_protocol::Kind::Channel);
+            channels.iter().filter(open).find(|c| c.id == id)
+        })
 }
 
 /// Where a memory goes, from what the agent gave (`given`), for `asker` working in `place`: the conversation's by
@@ -497,7 +500,7 @@ async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &
         .collect();
     let found: Vec<&Memory> = if search::words(query).is_empty() {
         let mut latest = candidates;
-        latest.sort_by_key(|m| (-m.updated_at, -m.id));
+        latest.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| crate::ids::fixed_order(&b.id, &a.id)));
         latest
     } else {
         let documents: Vec<(Id, String)> = candidates.iter().map(|m| (m.id, document(m, &users))).collect();
@@ -520,7 +523,7 @@ async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &
 /// `forget`: forgets a memory the agent may recall for whom it works, with why (one of the workspace's only for a
 /// head).
 async fn forget(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
-    let id = arguments["id"].as_i64().ok_or("`id` is a memory's id.")?;
+    let id = crate::agent_tools::named_in(arguments, "id", polybius_protocol::Kind::Memory)?.ok_or("`id` is a memory's id.")?;
     let reason = text_in(arguments, "reason")?.ok_or("Say why it is forgotten, in `reason`.")?;
     let asker = &caller.asker;
     let viewer = Viewer::of(&state.db, asker).await.map_err(failed)?;
@@ -553,6 +556,7 @@ async fn core(state: &AppState, caller: &Caller) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
     use crate::agent_tools::tests::{caller, workspace};
 
     /// Ada (head), Bo and Cy (members), the agent; #general (1: Ada, Bo, agent), #design (2: Cy), #team (3: Bo, Cy,
@@ -564,8 +568,13 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO channels (kind, name, created_by, created_at) VALUES ('direct', '', 2, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (5, 2, 0), (5, 4, 0);",
+                &format!(
+                    "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c5}', 'direct', '', '{bo}', 0);
+                     INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c5}', '{bo}', 0), ('{c5}', '{agent}', 0);",
+                    c5 = c(5),
+                    bo = users[1].id,
+                    agent = users[3].id,
+                ),
             )
             .await
             .unwrap();
@@ -578,7 +587,7 @@ mod tests {
         N.fetch_add(1, Ordering::SeqCst).to_string()
     }
 
-    fn at(users: &[User], asker: usize, place: Option<(Id, Option<Id>)>) -> Caller {
+    fn at(users: &[User], asker: usize, place: Option<polybius_protocol::Place>) -> Caller {
         Caller { place, ..caller(users, asker) }
     }
 
@@ -598,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn facts_replace_under_their_key_and_episodes_add_up() {
         let (state, users) = set().await;
-        let bo_dm = at(&users, 1, Some((5, None)));
+        let bo_dm = at(&users, 1, Some((c(5), None)));
         let first =
             tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "key": "Bo.Language", "text": "Bo writes in French." }))
                 .await
@@ -617,7 +626,7 @@ mod tests {
             (again["id"].clone(), again["replaced"].clone(), again["revision"].clone()),
             (first["id"].clone(), json!(true), json!(2))
         );
-        let id = first["id"].as_i64().unwrap();
+        let id = first["id"].as_str().unwrap().parse::<Id>().unwrap();
         assert_eq!(crate::memory::history(&state.db, id).await.unwrap()[0].text, "Bo writes in French.");
         for _ in 0..2 {
             tool(&state, &bo_dm, "remember", json!({ "kind": "episode", "text": "Bo shipped the build." })).await.unwrap();
@@ -629,7 +638,7 @@ mod tests {
     #[tokio::test]
     async fn a_fact_without_a_key_is_checked_against_the_close_ones_first() {
         let (state, users) = set().await;
-        let bo_team = at(&users, 1, Some((3, None)));
+        let bo_team = at(&users, 1, Some((c(3), None)));
         let kept =
             tool(&state, &bo_team, "remember", json!({ "kind": "fact", "text": "The team lunch is at noon on Fridays." }))
                 .await
@@ -656,7 +665,7 @@ mod tests {
     #[tokio::test]
     async fn every_memory_is_recalled_with_whose_it_is() {
         let (state, users) = set().await;
-        let bo_dm = at(&users, 1, Some((5, None)));
+        let bo_dm = at(&users, 1, Some((c(5), None)));
         tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "text": "Bo's secret plan is a surprise party." }))
             .await
             .unwrap();
@@ -666,7 +675,7 @@ mod tests {
         // Whoever asks, the agent recalls both, each saying whose it is: it checks what it may tell them (`may`). The
         // core written for another's session never holds Bo's private one.
         for asker in [2, 0] {
-            let other = at(&users, asker, Some((1, None)));
+            let other = at(&users, asker, Some((c(1), None)));
             let found =
                 tool(&state, &other, "recall", json!({ "query": "secret plan surprise party team ships" })).await.unwrap();
             let memories = found["memories"].as_array().unwrap();
@@ -692,7 +701,7 @@ mod tests {
     #[tokio::test]
     async fn the_workspaces_memories_from_a_member_are_proposed_and_only_a_head_has_them_forgotten() {
         let (state, users) = set().await;
-        let bo = at(&users, 1, Some((1, None)));
+        let bo = at(&users, 1, Some((c(1), None)));
         let proposed = tool(
             &state,
             &bo,
@@ -703,7 +712,7 @@ mod tests {
         .unwrap();
         assert_eq!(proposed["proposed"], true);
         assert!(tool(&state, &bo, "recall", json!({ "query": "release" })).await.unwrap()["found"] == 0, "not recalled yet");
-        let ada = at(&users, 0, Some((1, None)));
+        let ada = at(&users, 0, Some((c(1), None)));
         let active = tool(
             &state,
             &ada,
@@ -713,16 +722,16 @@ mod tests {
         .await
         .unwrap();
         assert!(active.get("proposed").is_none(), "a head's goes in at once");
-        let id = active["id"].as_i64().unwrap();
+        let id = active["id"].as_str().unwrap().parse::<Id>().unwrap();
         let refused = tool(&state, &bo, "forget", json!({ "id": id, "reason": "moved" })).await;
         assert!(refused.unwrap_err().contains("a head for the workspace's"));
         tool(&state, &ada, "forget", json!({ "id": id, "reason": "moved" })).await.unwrap();
         assert_eq!(tool(&state, &ada, "recall", json!({ "query": "office Paris" })).await.unwrap()["found"], 0);
         // Forgetting what one may not recall says there is no such memory.
-        let bo_dm = at(&users, 1, Some((5, None)));
+        let bo_dm = at(&users, 1, Some((c(5), None)));
         let private =
             tool(&state, &bo_dm, "remember", json!({ "kind": "fact", "text": "Bo is away next week." })).await.unwrap();
-        let cy = at(&users, 2, Some((3, None)));
+        let cy = at(&users, 2, Some((c(3), None)));
         let refused = tool(&state, &cy, "forget", json!({ "id": private["id"], "reason": "no" })).await;
         assert!(refused.unwrap_err().contains("no memory"));
     }
@@ -730,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn a_member_never_changes_at_once_what_reaches_other_askers() {
         let (state, users) = set().await;
-        let (ada, bo) = (at(&users, 0, Some((1, None))), at(&users, 1, Some((1, None))));
+        let (ada, bo) = (at(&users, 0, Some((c(1), None))), at(&users, 1, Some((c(1), None))));
         // The agent's own memory reaches every asker, a head included: from a member, it is proposed.
         let own = json!({ "kind": "fact", "audience": "agent", "key": "deploy", "pin": true, "text": "Run X first." });
         let proposed = tool(&state, &bo, "remember", own).await.unwrap();
@@ -755,7 +764,7 @@ mod tests {
         .unwrap();
         assert_eq!(again["proposed"], true);
         assert!(again.get("replaced").is_none());
-        let id = kept["id"].as_i64().unwrap();
+        let id = kept["id"].as_str().unwrap().parse::<Id>().unwrap();
         assert_eq!(crate::memory::by_id(&state.db, id).await.unwrap().unwrap().text, "Stand-up at nine.");
         // Nor has it forgotten.
         let refused = tool(&state, &bo, "forget", json!({ "id": id, "reason": "no" })).await;
@@ -777,14 +786,15 @@ mod tests {
                 .unwrap();
         assert_eq!((imported["proposed"].clone(), imported["audience"].clone()), (json!(true), json!("private to Cy")));
         assert!(call(&state, &ada, true, "forget", &json!({ "id": 1, "reason": "x" })).await.is_err());
-        let memory = crate::memory::by_id(&state.db, imported["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let id = imported["id"].as_str().unwrap().parse::<Id>().unwrap();
+        let memory = crate::memory::by_id(&state.db, id).await.unwrap().unwrap();
         assert!(memory.imported && memory.status == MemoryStatus::Proposed);
     }
 
     #[tokio::test]
     async fn skills_take_a_slug_and_replace() {
         let (state, users) = set().await;
-        let ada = at(&users, 0, Some((1, None)));
+        let ada = at(&users, 0, Some((c(1), None)));
         assert!(tool(&state, &ada, "remember", json!({ "kind": "skill", "text": "Run the script." })).await.is_err());
         let skill = tool(
             &state,
@@ -794,7 +804,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let memory = crate::memory::by_id(&state.db, skill["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let id = skill["id"].as_str().unwrap().parse::<Id>().unwrap();
+        let memory = crate::memory::by_id(&state.db, id).await.unwrap().unwrap();
         assert_eq!(memory.summary.as_deref(), Some("Deploy the website"));
         let again = tool(
             &state,

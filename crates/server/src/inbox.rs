@@ -105,7 +105,7 @@ fn places_in(messages: &[Message]) -> HashMap<Id, Option<PathBuf>> {
             if fits {
                 total += attachment.size;
             }
-            places.insert(attachment.id, fits.then(|| FsPath::new(&message.id.to_string()).join(name)));
+            places.insert(attachment.id, fits.then(|| FsPath::new(message.id.as_str()).join(name)));
         }
     }
     places
@@ -199,9 +199,12 @@ fn safe_name(attachment: &Attachment) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, f, m, u};
 
-    fn attachment(id: Id, name: &str, kind: AttachmentKind, mime: &str, size: i64) -> Attachment {
-        Attachment { id, name: name.into(), mime: mime.into(), size, kind, duration_ms: None, transcript: None }
+
+
+    fn attachment(n: i64, name: &str, kind: AttachmentKind, mime: &str, size: i64) -> Attachment {
+        Attachment { id: f(n), name: name.into(), mime: mime.into(), size, kind, duration_ms: None, transcript: None }
     }
 
     fn file(name: &str) -> String {
@@ -232,10 +235,10 @@ mod tests {
     #[test]
     fn the_newest_files_come_first() {
         let data = &Layout::within("/data");
-        let message = |id: Id, attachments: Vec<Attachment>| Message {
-            id,
-            channel_id: 1,
-            author_id: 1,
+        let message = |n: i64, attachments: Vec<Attachment>| Message {
+            id: m(n),
+            channel_id: c(1),
+            author_id: u(1),
             thread_root: None,
             body: String::new(),
             created_at: 0,
@@ -267,14 +270,14 @@ mod tests {
         ];
         let mut inbox = Inbox::of_agent(data, FsPath::new("/home/claude/inbox"));
         inbox.replan(&messages);
-        assert_eq!(inbox.places[&12].as_deref(), Some(FsPath::new("3/a.png")));
-        assert_eq!(inbox.places[&13].as_deref(), Some(FsPath::new("3/13-a.png")));
-        assert!(inbox.places[&14].is_some(), "a voice message's recording is given too");
-        assert_eq!(inbox.places[&11], None);
+        assert_eq!(inbox.places[&f(12)].as_deref(), Some(FsPath::new(&format!("{}/a.png", m(3)))));
+        assert_eq!(inbox.places[&f(13)].as_deref(), Some(FsPath::new(&format!("{}/{}-a.png", m(3), f(13)))));
+        assert!(inbox.places[&f(14)].is_some(), "a voice message's recording is given too");
+        assert_eq!(inbox.places[&f(11)], None);
         // The oldest file no longer fits once the newer ones are in.
-        assert_eq!(inbox.places[&10], None);
+        assert_eq!(inbox.places[&f(10)], None);
         let said = said(Some(&inbox), &messages[2].attachments[0]);
-        assert_eq!(said, " [attached: a.png, at /home/claude/inbox/3/a.png]", "where its container shows it");
+        assert_eq!(said, format!(" [attached: a.png, at /home/claude/inbox/{}/a.png]", m(3)), "where its container shows it");
         assert_eq!(super::said(None, &messages[2].attachments[0]), " [attached: a.png]");
     }
 
@@ -282,10 +285,10 @@ mod tests {
     fn the_agent_has_an_inbox_of_its_own() {
         let data = std::env::temp_dir().join(format!("polybius-inbox-{}", std::process::id()));
         let message = Message {
-            id: 3,
-            channel_id: 4,
-            author_id: 1,
-            thread_root: Some(9),
+            id: m(3),
+            channel_id: c(4),
+            author_id: u(1),
+            thread_root: Some(m(9)),
             body: String::new(),
             created_at: 0,
             edited_at: None,
@@ -305,7 +308,7 @@ mod tests {
         let layout = Layout::within(&data);
         let mut inbox = Inbox::of_agent(&layout, FsPath::new("/home/claude/inbox"));
         inbox.replan(&[message]);
-        assert_eq!(inbox.own.join(inbox.places[&12].as_ref().unwrap()), layout.agent_inbox().join("3/a.png"));
+        assert_eq!(inbox.own.join(inbox.places[&f(12)].as_ref().unwrap()), layout.agent_inbox().join(format!("{}/a.png", m(3))));
         // Emptied, it keeps its folder: its session sees it where it was given.
         let own = layout.agent_inbox();
         std::fs::create_dir_all(own.join("3")).unwrap();

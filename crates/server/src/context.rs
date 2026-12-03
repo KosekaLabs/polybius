@@ -503,6 +503,7 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, m, u};
     use crate::harness::Kind;
 
     #[test]
@@ -605,10 +606,10 @@ mod tests {
     /// compacts at the mark by itself, and is never asked.
     #[test]
     fn an_idle_session_past_its_mark_is_asked_to_compact_once() {
-        let agent = 78_004;
-        measured(78_000, 300_000);
-        assert_eq!(idle_compaction(78_000, 250_000), None, "no harness known: it never began");
-        assert_eq!(idle_compaction(78_003, 250_000), None, "no session kept");
+        let agent = u(78_004);
+        measured(u(78_000), 300_000);
+        assert_eq!(idle_compaction(u(78_000), 250_000), None, "no harness known: it never began");
+        assert_eq!(idle_compaction(u(78_003), 250_000), None, "no session kept");
         began(agent, "c1", Kind::ClaudeCode);
         assert_eq!(idle_compaction(agent, 250_000), None, "not measured");
         measured(agent, 200_000);
@@ -633,7 +634,7 @@ mod tests {
         assert_eq!(idle_compaction(agent, 250_000), None, "not measured since it began");
         measured(agent, 280_000);
         assert!(idle_compaction(agent, 250_000).is_some());
-        let native = 78_005;
+        let native = u(78_005);
         began(native, "n1", Kind::Polybius);
         measured(native, 900_000);
         assert_eq!(idle_compaction(native, 250_000), None, "it compacts at the mark by itself");
@@ -649,9 +650,9 @@ mod tests {
         measured(agent.id, 300_000);
         assert_eq!(status(&state, agent).await["tokens"], 300_000);
         assert!(idle_compaction(agent.id, 250_000).is_some());
-        compacted(&state, agent.id, Some((1, None)), "manual", 300_000).await;
+        compacted(&state, agent.id, Some((c(1), None)), "manual", 300_000).await;
         compacted(&state, agent.id, None, "auto", 880_400).await;
-        compacted(&state, agent.id, Some((1, None)), "auto", 880_400).await;
+        compacted(&state, agent.id, Some((c(1), None)), "auto", 880_400).await;
         let shown = status(&state, agent).await;
         assert_eq!(shown["compactions_since_polybius_started"], 3);
         assert!(shown["last_compacted"].as_str().unwrap().ends_with(" UTC"), "{shown}");
@@ -659,7 +660,7 @@ mod tests {
         // Compacted, it may be asked again at the mark.
         measured(agent.id, 300_000);
         assert!(idle_compaction(agent.id, 250_000).is_some());
-        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let folder = crate::logbook::Book::of(&channel).folder(&state).unwrap();
         let logged: String =
             std::fs::read_dir(&folder).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
@@ -677,22 +678,23 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("context-requests").await;
         let (ada, bo) = (&users[0], &users[1]);
         let agent = users[3].id;
-        crate::pending::accept(&state.db, 41, (1, None), bo.id, agent).await;
-        crate::pending::accept(&state.db, 42, (1, None), ada.id, agent).await;
-        crate::pending::accept(&state.db, 43, (1, Some(7)), bo.id, agent).await;
+        crate::pending::accept(&state.db, m(41), (c(1), None), bo.id, agent).await;
+        crate::pending::accept(&state.db, m(42), (c(1), None), ada.id, agent).await;
+        crate::pending::accept(&state.db, m(43), (c(1), Some(m(7))), bo.id, agent).await;
         // Another agent's is not this session's.
-        crate::pending::accept(&state.db, 44, (1, None), bo.id, ada.id).await;
-        let caller = crate::agent_tools::Caller { place: Some((1, None)), ..crate::agent_tools::tests::caller(&users, 1) };
+        crate::pending::accept(&state.db, m(44), (c(1), None), bo.id, ada.id).await;
+        let caller = crate::agent_tools::Caller { place: Some((c(1), None)), ..crate::agent_tools::tests::caller(&users, 1) };
         let answer = requests(&state, &caller).await;
         assert_eq!(answer["ok"], true);
         let listed = answer["requests"].as_array().unwrap();
-        assert_eq!(listed.iter().map(|r| r["message"].as_i64().unwrap()).collect::<Vec<_>>(), [41, 42, 43]);
+        let messages: Vec<&str> = listed.iter().map(|r| r["message"].as_str().unwrap()).collect();
+        assert_eq!(messages, [m(41).as_str(), m(42).as_str(), m(43).as_str()]);
         assert_eq!((listed[0]["place"].as_str(), listed[0]["asker"].as_str()), (Some("#general"), Some("@bo")));
         assert_eq!(listed[1]["asker"], "@ada");
-        assert_eq!(listed[2]["place"], "#general, thread 7");
+        assert_eq!(listed[2]["place"], format!("#general, thread {}", m(7)));
         assert!(listed[0]["since"].as_str().is_some_and(|s| !s.is_empty()));
         // From wherever the session is asked, or no place at all: the same.
-        let elsewhere = crate::agent_tools::Caller { place: Some((1, Some(7))), ..caller.clone() };
+        let elsewhere = crate::agent_tools::Caller { place: Some((c(1), Some(m(7)))), ..caller.clone() };
         assert_eq!(requests(&state, &elsewhere).await["requests"], answer["requests"]);
         let nowhere = crate::agent_tools::Caller { place: None, ..caller.clone() };
         assert_eq!(requests(&state, &nowhere).await["requests"], answer["requests"]);
@@ -701,9 +703,10 @@ mod tests {
         assert_eq!(output["hookSpecificOutput"]["hookEventName"], "SessionStart");
         let context = output["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
         assert!(context.starts_with("Your context was just compacted."), "{context}");
-        assert!(context.contains("- message 41 in #general, from @bo, open since "), "{context}");
-        assert!(context.contains("- message 42 in #general, from @ada, open since "), "{context}");
-        assert!(context.contains("- message 43 in #general, thread 7, from @bo, open since "), "{context}");
+        assert!(context.contains(&format!("- message {} in #general, from @bo, open since ", m(41))), "{context}");
+        assert!(context.contains(&format!("- message {} in #general, from @ada, open since ", m(42))), "{context}");
+        let in_thread = format!("- message {} in #general, thread {}, from @bo, open since ", m(43), m(7));
+        assert!(context.contains(&in_thread), "{context}");
         let none: Value = serde_json::from_str(&hook_output(Some(&json!({ "ok": true, "requests": [] })))).unwrap();
         assert!(none["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("None: Polybius lists no request"));
         let unasked: Value = serde_json::from_str(&hook_output(None)).unwrap();

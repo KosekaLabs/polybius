@@ -614,10 +614,10 @@ async fn taken(
 
 /// The channel whose repository is called `name`, if it is a channel (not a direct conversation) still there.
 async fn channel_of_repository(state: &AppState, name: &str) -> Option<Channel> {
-    let id: Id = {
+    let id = {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT channel_id FROM repositories WHERE name = ?1", [name]).await.ok()?;
-        rows.next().await.ok()??.get(0).ok()?
+        crate::db::RowIds::id(&rows.next().await.ok()??, 0).ok()?
     };
     let channel = crate::chat::channel_by_id(&state.db, id).await.ok()??;
     (channel.kind == polybius_protocol::ChannelKind::Channel && channel.archived_at.is_none()).then_some(channel)
@@ -626,6 +626,7 @@ async fn channel_of_repository(state: &AppState, name: &str) -> Option<Channel> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn a_channels_proposal_is_found_by_its_repositorys_folder() {
@@ -800,7 +801,7 @@ mod tests {
         let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         let (state, data, users) = crate::agent_tools::tests::workspace("instructions-default-edits").await;
         let (ada, agent) = (users[0].clone(), users[3].clone());
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let place = crate::approvals::Place { channel: general, thread_root: None, asker: ada, agent: agent.clone() };
         std::fs::write(state.layout.instructions(), compose("# Ours\n")).unwrap();
         let cards = || async {

@@ -1,15 +1,18 @@
-//! Messages an agent names by their numbers. People never see a message's number: "message 4942" tells them nothing,
-//! and leads nowhere. So an agent's message (`post`, `send`, `edit`) that names a message by its number is refused,
-//! saying which, before anyone sees it, and saying how to link the message instead (`[your message of 28 Nov](/?m=4942)`,
-//! which shows as a link that takes them to it): a rule the agent may forget is kept here. What is in code (`` `…` ``,
-//! fenced blocks) is left alone.
+//! Messages an agent names by their identifiers, or by the numbers they had before. People never see either: "message
+//! k3j9x0aq2m7b" or "message 4942" tells them nothing, and leads nowhere. So an agent's message (`post`, `send`, `edit`)
+//! that names a message so is refused, saying which, before anyone sees it, and saying how to link the message instead
+//! (`[your message of 28 Nov](/?m=k3j9x0aq2m7b)`, which shows as a link that takes them to it): a rule the agent may
+//! forget is kept here. What is in code (`` `…` ``, fenced blocks) is left alone.
+
+use polybius_protocol::Id;
 
 /// The words that name a message, before its number (in English and in French).
 const WORDS: [&str; 4] = ["messages", "message", "msgs", "msg"];
 
-/// The messages `text` names by their numbers, as written (the first few): one of `WORDS`, then its number of three
+/// The messages `text` names by their identifiers or numbers, as written (the first few): one of `WORDS`, then an
+/// identifier with a digit in it (`message k3j9x0aq2m7b`: a word of as many letters is not one) or a number of three
 /// digits or more (`message 4942`, `msg #4942`, `messages 4942`).
-pub fn message_numbers(text: &str) -> Vec<&str> {
+pub fn messages_named(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut at = 0;
@@ -46,7 +49,7 @@ pub fn message_numbers(text: &str) -> Vec<&str> {
     found
 }
 
-/// Where a message named by its number ends, when `text` starts with one.
+/// Where a message named by its identifier or number ends, when `text` starts with one.
 fn numbered(text: &str) -> Option<usize> {
     let mut end = text.len().min(9);
     while !text.is_char_boundary(end) {
@@ -68,37 +71,46 @@ fn numbered(text: &str) -> Option<usize> {
             break;
         }
     }
+    let ends = |at: usize| !after[at..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == ':');
+    let named = after.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let identifier = named == Id::LENGTH
+        && after[..named].bytes().any(|b| b.is_ascii_digit())
+        && Id::parse(&after[..named]).is_some();
+    if identifier && ends(named) {
+        return Some(used + named);
+    }
     let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-    let next = after[digits..].chars().next();
-    (digits >= 3 && !next.is_some_and(|c| c.is_alphanumeric() || c == ':')).then_some(used + digits)
+    (digits >= 3 && ends(digits)).then_some(used + digits)
 }
 
-/// The refusal for a message that names messages by their numbers, or nothing when it names none.
+/// The refusal for a message that names messages by their identifiers or numbers, or nothing when it names none.
 pub fn refused(text: &str, what: &str) -> Result<(), String> {
-    let named = message_numbers(text);
+    let named = messages_named(text);
     if named.is_empty() {
         return Ok(());
     }
     let listed = named.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
-    let number: String = named[0].chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+    let link = named[0].rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default().to_ascii_lowercase();
     Err(format!(
-        "Not {what}: it names {listed}. People never see messages' numbers: a number tells them nothing. Say whose \
-         message it was, when and what it was about, and link it: \"[your message of 28 Nov, about the report](/?m={number})\" \
-         shows as a link that takes them to it, however far back. Only what is not a message's number goes in \
-         backticks, which this check skips."
+        "Not {what}: it names {listed}. People never see messages' identifiers or numbers: they tell them nothing. Say \
+         whose message it was, when and what it was about, and link it: \"[your message of 28 Nov, about the \
+         report](/?m={link})\" shows as a link that takes them to it, however far back. Only what does not name a \
+         message goes in backticks, which this check skips."
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{message_numbers, refused};
+    use super::{messages_named, refused};
 
     #[test]
     fn a_message_named_by_its_number_is_found() {
-        assert_eq!(message_numbers("In my message 4942, I said so."), ["message 4942"]);
-        assert_eq!(message_numbers("See msg #3513 and Message 3519, then messages 3525."), ["msg #3513", "Message 3519", "messages 3525"]);
-        assert_eq!(message_numbers("Mon message n° 4942 le dit."), ["message n° 4942"]);
+        assert_eq!(messages_named("In my message 4942, I said so."), ["message 4942"]);
+        assert_eq!(messages_named("See msg #3513 and Message 3519, then messages 3525."), ["msg #3513", "Message 3519", "messages 3525"]);
+        assert_eq!(messages_named("Mon message n° 4942 le dit."), ["message n° 4942"]);
         assert!(refused("my msg 4942", "posted").unwrap_err().contains("(/?m=4942)"));
+        assert_eq!(messages_named("As message k3j9x0aq2m7b says, and msg #K3J9X0AQ2M7B."), ["message k3j9x0aq2m7b", "msg #K3J9X0AQ2M7B"]);
+        assert!(refused("my message k3j9x0aq2m7b", "posted").unwrap_err().contains("(/?m=k3j9x0aq2m7b)"));
     }
 
     #[test]
@@ -108,9 +120,11 @@ mod tests {
             "The second message 2 of 3, a message of 12 lines, messages: 1200 of them.",
             "Run `read before=4942 message 4942` and\n```\nmessage 4942\n```\n.",
             "A message4942 id, the messaging 4942, message 12:30.",
+            "A message notification, a message acknowledged, message k3j9x0aq2m7bx, message k3j9x0.",
+            "See [your message of 28 Nov](/?m=k3j9x0aq2m7b).",
             "",
         ] {
-            assert!(message_numbers(text).is_empty(), "{text}: {:?}", message_numbers(text));
+            assert!(messages_named(text).is_empty(), "{text}: {:?}", messages_named(text));
         }
     }
 
@@ -127,13 +141,13 @@ mod tests {
             "Ton msg 4942 👍",
         ] {
             for end in (0..=text.len()).filter(|i| text.is_char_boundary(*i)) {
-                let _ = message_numbers(&text[..end]);
+                let _ = messages_named(&text[..end]);
                 let _ = refused(&text[..end], "posted");
             }
         }
-        assert_eq!(message_numbers("Ton msg 4942 👍, déjà vu"), ["msg 4942"]);
-        assert_eq!(message_numbers("Voilà — message #4942."), ["message #4942"]);
-        assert!(message_numbers("émessage 4942").is_empty(), "inside a word, whatever its letters");
-        assert!(message_numbers("msg 4942é").is_empty(), "a number run on into a word");
+        assert_eq!(messages_named("Ton msg 4942 👍, déjà vu"), ["msg 4942"]);
+        assert_eq!(messages_named("Voilà — message #4942."), ["message #4942"]);
+        assert!(messages_named("émessage 4942").is_empty(), "inside a word, whatever its letters");
+        assert!(messages_named("msg 4942é").is_empty(), "a number run on into a word");
     }
 }

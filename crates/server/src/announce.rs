@@ -103,8 +103,7 @@ pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) 
 fn by_author(push: Push, made_by: Id, poster: impl Fn(&CommitSummary) -> Id) -> Vec<(Id, Push)> {
     let Push { repository, refs, more, merged, made_by: changed_by } = push;
     let mut posters: Vec<Id> = refs.iter().flat_map(|u| u.commits.iter().map(&poster)).collect();
-    posters.sort_unstable();
-    posters.dedup();
+    crate::ids::each_once(&mut posters);
     let alone = match posters[..] {
         [one] => one,
         _ => made_by,
@@ -243,6 +242,7 @@ pub fn describe(push: &Push) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     #[test]
     fn a_commit_made_for_someone_names_both() {
@@ -303,25 +303,25 @@ mod tests {
 
     #[test]
     fn one_author_s_commits_make_one_notice_as_theirs() {
-        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', Some(1)), by('a', Some(1))], 2)], 9);
+        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', Some(u(1))), by('a', Some(u(1)))], 2)], u(9));
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].0, 1);
+        assert_eq!(notices[0].0, u(1));
         assert_eq!(notices[0].1.refs[0].total, 2);
         assert_eq!(notices[0].1.more, 3);
         // By no party: as from whoever made the change, as before.
-        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', None), by('a', None)], 2)], 9);
-        assert_eq!(notices.iter().map(|n| n.0).collect::<Vec<_>>(), [9]);
+        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', None), by('a', None)], 2)], u(9));
+        assert_eq!(notices.iter().map(|n| n.0).collect::<Vec<_>>(), [u(9)]);
         // No commit at all (a tag, a branch deleted): as from whoever made it.
         let tag = RefUpdate { tag: true, ..branch(None, 't', Vec::new(), 0) };
-        assert_eq!(split(vec![tag], 9).iter().map(|n| n.0).collect::<Vec<_>>(), [9]);
+        assert_eq!(split(vec![tag], u(9)).iter().map(|n| n.0).collect::<Vec<_>>(), [u(9)]);
     }
 
     #[test]
     fn each_author_has_their_own_notices_in_order() {
         // Oldest first: a and b by 1, c by 2, d by 1 (git lists the newest first), and two older ones only counted.
-        let commits = vec![by('d', Some(1)), by('c', Some(2)), by('b', Some(1)), by('a', Some(1))];
-        let notices = split(vec![branch(Some('0'), 'd', commits, 6)], 9);
-        assert_eq!(notices.iter().map(|n| n.0).collect::<Vec<_>>(), [1, 2, 1]);
+        let commits = vec![by('d', Some(u(1))), by('c', Some(u(2))), by('b', Some(u(1))), by('a', Some(u(1)))];
+        let notices = split(vec![branch(Some('0'), 'd', commits, 6)], u(9));
+        assert_eq!(notices.iter().map(|n| n.0).collect::<Vec<_>>(), [u(1), u(2), u(1)]);
         let refs: Vec<&RefUpdate> = notices.iter().map(|n| &n.1.refs[0]).collect();
         // Each run moves the branch from where the one before left it.
         let id = |c: char| Some(c.to_string().repeat(40));
@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(notices.iter().map(|n| n.1.more).collect::<Vec<_>>(), [0, 0, 3]);
         assert_eq!(describe(&notices[1].1), "Pushed 1 commit to dev in engine:\n- ccccccc commit c (Someone)");
         // A branch created: only its first run creates it.
-        let created = split(vec![branch(None, 'b', vec![by('b', Some(2)), by('a', Some(1))], 2)], 9);
+        let created = split(vec![branch(None, 'b', vec![by('b', Some(u(2))), by('a', Some(u(1)))], 2)], u(9));
         assert!(describe(&created[0].1).starts_with("Created the branch dev in engine with 1 commit:"));
         assert!(describe(&created[1].1).starts_with("Pushed 1 commit to dev in engine:"));
     }
@@ -365,10 +365,9 @@ mod tests {
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
         let channel = {
             let conn = state.db.conn().await;
-            conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'engine', 1, 0)", ())
-                .await
-                .unwrap();
-            let id = conn.last_insert_rowid();
+            let id = crate::ids::new();
+            let made = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'engine', ?2, 0)";
+            conn.execute(made, (id, ada.id)).await.unwrap();
             for user in [ada, bo, claude] {
                 conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (id, user.id))
                     .await
@@ -424,7 +423,7 @@ mod tests {
         for who in [ada, bo] {
             let standing = crate::reads::states(&state.db, who.id).await.unwrap();
             let newest = standing.at((channel, None)).and_then(|s| s.newest);
-            assert_eq!(newest, Some(said[2].id));
+            assert_eq!(newest, Some(said[2].at()));
         }
 
         drop(state);
@@ -434,10 +433,10 @@ mod tests {
     #[test]
     fn a_tag_goes_with_the_one_author_or_whoever_made_the_change() {
         let tag = RefUpdate { name: "v1".into(), tag: true, ..branch(None, 'b', Vec::new(), 0) };
-        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', Some(1))], 1), tag.clone()], 9);
+        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', Some(u(1)))], 1), tag.clone()], u(9));
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].1.refs.len(), 2);
-        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', Some(1)), by('a', Some(2))], 2), tag], 9);
-        assert_eq!(notices.iter().map(|n| n.0).collect::<Vec<_>>(), [2, 1, 9]);
+        let notices = split(vec![branch(Some('0'), 'b', vec![by('b', Some(u(1))), by('a', Some(u(2)))], 2), tag], u(9));
+        assert_eq!(notices.iter().map(|n| n.0).collect::<Vec<_>>(), [u(2), u(1), u(9)]);
     }
 }

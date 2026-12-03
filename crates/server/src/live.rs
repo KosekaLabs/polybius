@@ -29,8 +29,8 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{
-    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, Id, PartyStatus, PlaceActivity, ViewingSignal,
+use polybius_protocol::{Id, 
+    ActivitySignal, AppearanceSignal, CallSignal, Device, DraftSignal, Event, PartyStatus, PlaceActivity, ViewingSignal,
 };
 use tokio::sync::broadcast;
 
@@ -533,11 +533,13 @@ mod tests {
     use polybius_protocol::{Activity, WritingTo};
 
     use super::*;
+
+    use crate::ids::c;
     use crate::presence::Party;
 
-    const CY: Id = 1;
-    const ADA: Id = 2;
-    const BO: Id = 3;
+    const CY: Id = crate::ids::PARTY[0];
+    const ADA: Id = crate::ids::PARTY[1];
+    const BO: Id = crate::ids::PARTY[2];
 
     /// Cy types in place `channel_id`, with its other party if it is a direct conversation, and it is told.
     fn cy_writes(live: &Live, channel_id: Id, with: Option<Party>, active: bool) {
@@ -571,12 +573,12 @@ mod tests {
         let live = Live::new();
         let mut heard = live.listen();
         let (mut page, mut other_page, mut someone) = (Reader::on(ADA, 7), Reader::on(ADA, 8), Reader::on(BO, 9));
-        live.send_to(7, Event::CallEnded { channel_id: 1 });
-        live.send(Some(vec![ADA, BO]), Event::CallEnded { channel_id: 2 });
+        live.send_to(7, Event::CallEnded { channel_id: c(1) });
+        live.send(Some(vec![ADA, BO]), Event::CallEnded { channel_id: c(2) });
         let sent = sent(&mut heard);
-        assert_eq!(read(&mut page, &sent), [Event::CallEnded { channel_id: 1 }, Event::CallEnded { channel_id: 2 }]);
-        assert_eq!(read(&mut other_page, &sent), [Event::CallEnded { channel_id: 2 }], "another page of the same person");
-        assert_eq!(read(&mut someone, &sent), [Event::CallEnded { channel_id: 2 }]);
+        assert_eq!(read(&mut page, &sent), [Event::CallEnded { channel_id: c(1) }, Event::CallEnded { channel_id: c(2) }]);
+        assert_eq!(read(&mut other_page, &sent), [Event::CallEnded { channel_id: c(2) }], "another page of the same person");
+        assert_eq!(read(&mut someone, &sent), [Event::CallEnded { channel_id: c(2) }]);
     }
 
     #[test]
@@ -586,7 +588,7 @@ mod tests {
         let (mut ada, mut bo) = (Reader::new(ADA), Reader::new(BO));
 
         // Cy writes to Ada: she reads he writes to her, Bo that he writes to others.
-        cy_writes(&live, 10, Some(Party { id: ADA, ..Party::default() }), true);
+        cy_writes(&live, c(10), Some(Party { id: ADA, agent: false, agents: false }), true);
         let began = sent(&mut heard);
         let (to_ada, to_bo) = (read(&mut ada, &began), read(&mut bo, &began));
         assert_eq!(words(&to_ada), [Some(WritingTo::You)]);
@@ -598,20 +600,20 @@ mod tests {
         }
 
         // He moves to a channel: both hear it changed, to a channel.
-        cy_writes(&live, 11, None, true);
-        cy_writes(&live, 10, None, false);
+        cy_writes(&live, c(11), None, true);
+        cy_writes(&live, c(10), None, false);
         let moved = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &moved)), [Some(WritingTo::Channel)]);
         assert_eq!(words(&read(&mut bo, &moved)), [Some(WritingTo::Channel)]);
 
         // He stops: both hear it.
-        cy_writes(&live, 11, None, false);
+        cy_writes(&live, c(11), None, false);
         let stopped = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &stopped)), [None]);
         assert_eq!(words(&read(&mut bo, &stopped)), [None]);
 
         // He writes to Bo: Ada hears he writes to another person, Bo that he writes to him.
-        cy_writes(&live, 12, Some(Party { id: BO, ..Party::default() }), true);
+        cy_writes(&live, c(12), Some(Party { id: BO, agent: false, agents: false }), true);
         let to_bo = sent(&mut heard);
         assert_eq!(words(&read(&mut ada, &to_bo)), [Some(WritingTo::Others)]);
         assert_eq!(words(&read(&mut bo, &to_bo)), [Some(WritingTo::You)]);

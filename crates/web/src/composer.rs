@@ -287,7 +287,7 @@ struct Party {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<String>,
-    tone: i64,
+    tone: u32,
     agent: bool,
 }
 
@@ -299,7 +299,7 @@ impl Party {
             name: user.display_name.clone(),
             role,
             picture: user.avatar.map(|version| crate::api::ws_path(&format!("/api/users/{}/avatar?v={version}", user.id))),
-            tone: user.id.rem_euclid(3),
+            tone: crate::ui::tone_of(user.id),
             agent: user.is_agent,
         }
     }
@@ -321,12 +321,11 @@ fn role_badge(role: polybius_protocol::access::Role) -> &'static str {
 /// them, in its settings), and an agent not in a channel can neither read nor answer there. It all comes from the
 /// workspace the client holds, which lists only the conversations its person is in.
 fn parties(store: Store, channel_id: Id) -> Vec<Party> {
-    let me = store.me_id();
     let Some(members) = store.channels.with(|cs| cs.iter().find(|c| c.id == channel_id).map(|c| c.members.clone())) else {
         return Vec::new();
     };
     store.users.with(|users| {
-        users.iter().filter(|u| u.id != me && !u.removed && members.contains(&u.id)).map(Party::of).collect()
+        users.iter().filter(|u| !store.is_me(u.id) && !u.removed && members.contains(&u.id)).map(Party::of).collect()
     })
 }
 
@@ -968,9 +967,10 @@ fn stop_taken_out(player: crate::player::Player, held: &std::cell::RefCell<Vec<I
 }
 
 /// A voice message's chip pressed in a message box (`value`, its file as the island describes it): it plays, or pauses,
-/// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom).
-fn play_in_box(player: crate::player::Player, channel: Id, author: Id, value: &JsValue) {
-    let Some(file) = from_js::<FileRef>(value) else { return };
+/// in the one player, once it is uploaded (`channel` and `author`: where it is written, and by whom, the person signed
+/// in: with no one signed in, nothing plays).
+fn play_in_box(player: crate::player::Player, channel: Id, author: Option<Id>, value: &JsValue) {
+    let (Some(author), Some(file)) = (author, from_js::<FileRef>(value)) else { return };
     if let (Some(attachment), Some(ms)) = (file.id, file.voice_ms) {
         player.toggle(crate::player::Loaded { attachment, channel, author }, ms);
     }
@@ -1600,11 +1600,12 @@ mod tests {
     use polybius_protocol::marks::mark;
 
     use super::*;
+    use polybius_protocol::testing::f;
 
-    fn file(id: Id, kind: AttachmentKind) -> Attachment {
+    fn file(n: i64, kind: AttachmentKind) -> Attachment {
         Attachment {
-            id,
-            name: format!("{id}.png"),
+            id: f(n),
+            name: format!("{n}.png"),
             mime: "image/png".into(),
             size: 1,
             kind,
@@ -1645,7 +1646,7 @@ mod tests {
         let written =
             Content { text: " Look at \u{FFFC} and tell me \u{FFFC}\n".into(), files: vec![picture, voice], voice_at: None };
         // (A voice message too, where it was recorded.)
-        assert_eq!(written.marked(), format!("Look at {} and tell me {}", mark(4), mark(5)));
+        assert_eq!(written.marked(), format!("Look at {} and tell me {}", mark(f(4)), mark(f(5))));
     }
 
     #[test]
@@ -1661,17 +1662,17 @@ mod tests {
             .unwrap();
         assert_eq!(written.voice_at, Some(7));
         let sent = written.with_voice(&voice);
-        assert_eq!(sent.marked(), format!("Look é {}{} then", mark(5), mark(4)));
+        assert_eq!(sent.marked(), format!("Look é {}{} then", mark(f(5)), mark(f(4))));
         assert_eq!(sent.voice_at, None);
         // After everything written.
         let at_end = Content { text: "Hi \u{FFFC}".into(), files: vec![picture.clone()], voice_at: Some(4) };
-        assert_eq!(at_end.with_voice(&voice).marked(), format!("Hi {}{}", mark(4), mark(5)));
+        assert_eq!(at_end.with_voice(&voice).marked(), format!("Hi {}{}", mark(f(4)), mark(f(5))));
         // Past the end (the text changed meanwhile), at the end.
         let past = Content { text: "Hi".into(), files: vec![], voice_at: Some(40) };
-        assert_eq!(past.with_voice(&voice).marked(), format!("Hi{}", mark(5)));
+        assert_eq!(past.with_voice(&voice).marked(), format!("Hi{}", mark(f(5))));
         // At the start.
         let first = Content { text: "Hi".into(), files: vec![], voice_at: Some(0) };
-        assert_eq!(first.with_voice(&voice).marked(), format!("{}Hi", mark(5)));
+        assert_eq!(first.with_voice(&voice).marked(), format!("{}Hi", mark(f(5))));
         // With no place said (its chip was undone away), not placed: it shows apart, as a voice message does.
         let nowhere = Content { text: "Hi".into(), files: vec![], voice_at: None };
         assert_eq!(nowhere.with_voice(&voice).marked(), "Hi");
@@ -1682,11 +1683,11 @@ mod tests {
     #[test]
     fn a_message_edited_shows_its_files_where_they_sit() {
         let files = [file(4, AttachmentKind::Image), file(5, AttachmentKind::Voice), file(6, AttachmentKind::File)];
-        let body = format!("{} first, {} then {} and {}", mark(6), mark(5), mark(4), mark(9));
+        let body = format!("{} first, {} then {} and {}", mark(f(6)), mark(f(5)), mark(f(4)), mark(f(9)));
         let content = Content::of_message(&body, &files);
         assert_eq!(content.text, "\u{FFFC} first, \u{FFFC} then \u{FFFC} and ");
-        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(6), Some(5), Some(4)]);
+        assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(f(6)), Some(f(5)), Some(f(4))]);
         // Saved as it was, its marks come back.
-        assert_eq!(content.marked(), format!("{} first, {} then {} and", mark(6), mark(5), mark(4)));
+        assert_eq!(content.marked(), format!("{} first, {} then {} and", mark(f(6)), mark(f(5)), mark(f(4))));
     }
 }

@@ -1329,6 +1329,7 @@ async fn run(agent: Id, mut output: Output, session: Arc<Session>, events: mpsc:
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::u;
     use serde_json::Value;
 
     /// What a line of Claude Code's means to a session (read through its driver, see `harness::claude_code`).
@@ -1380,9 +1381,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A request of `asker`'s to the agent `agent` (in a place of the agent's own number).
+    /// A request of `asker`'s to the agent `agent` (in a place made from the agent's identifier).
     pub(crate) fn asked(agent: Id, asker: Id) -> Context {
-        Context::new((agent, None), asker, None)
+        Context::new((Id::made_from(&format!("place of {agent}")), None), asker, None)
     }
 
     pub(crate) fn state(agent: Id) -> Option<State> {
@@ -1748,7 +1749,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_waiting_on_its_background_task_is_kept_warm_for_a_while_unseen() {
-        let place = 9031007;
+        let place = u(9031007);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(30),
@@ -1756,7 +1757,7 @@ pub(crate) mod tests {
             warm_for: Duration::from_millis(2500),
             ..QUICK
         };
-        spawn_with(place, asked(place, 7), fake_claude("warm"), sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("warm"), sender, limits).unwrap();
         send(Queued::for_tests(), place, "hold").await.unwrap();
         while next(&mut events).await != (Happening::Result { text: "Started it.".into(), is_error: false }) {}
         // Its task runs: pinged once its last request is old enough, it answers quiet, never shown at work.
@@ -1790,7 +1791,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_kept_apart_by_its_keeper_works_as_any_other() {
-        let place = 9020017;
+        let place = u(9020017);
         let (sender, mut events) = mpsc::unbounded_channel();
         // Its keeper, in this process: the session's process its child, on a socket in the session's folder.
         let sockets = folder("kept").join("sockets");
@@ -1803,7 +1804,7 @@ pub(crate) mod tests {
         let keeper = tokio::spawn(crate::keeper::serve(listener, child));
         use crate::harness::Harness;
         let protocol = crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol();
-        attach(place, asked(place, 7), protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        attach(place, asked(place, u(7)), protocol, sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_live(place));
         send(Queued::for_tests(), place, "hello").await.unwrap();
         assert!(began(place).await);
@@ -1825,7 +1826,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_kept_session_let_go_for_a_restart_is_taken_back_where_it_was() {
-        let place = 9021007;
+        let place = u(9021007);
         let (sender, mut events) = mpsc::unbounded_channel();
         let sockets = folder("kept-restart").join("sockets");
         std::fs::create_dir_all(&sockets).unwrap();
@@ -1836,7 +1837,7 @@ pub(crate) mod tests {
         let keeper = tokio::spawn(crate::keeper::serve(listener, command.spawn().unwrap()));
         use crate::harness::Harness;
         let protocol = || crate::harness::claude_code::ClaudeCode::at(std::path::Path::new("claude")).protocol();
-        attach(place, asked(place, 7), protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
+        attach(place, asked(place, u(7)), protocol(), sender, QUICK, &socket, State::new(Instant::now()), false).await.unwrap();
         assert!(is_kept(place));
         // It starts a task in the background, answers, and is let go while the task runs.
         send(Queued::for_tests(), place, "go on in the background").await.unwrap();
@@ -1853,7 +1854,7 @@ pub(crate) mod tests {
         // Meanwhile its task ends and it says so to no one: its keeper keeps it.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (sender, mut events) = mpsc::unbounded_channel();
-        adopt(place, asked(place, 7), protocol(), sender, QUICK, &socket, kept, age).await.unwrap();
+        adopt(place, asked(place, u(7)), protocol(), sender, QUICK, &socket, kept, age).await.unwrap();
         assert!(is_live(place) && is_kept(place));
         assert!(state(place).unwrap().began);
         // What it said while no server was there comes now, and it goes on: idle, it closes.
@@ -1873,12 +1874,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_answers_works_in_the_background_and_closes_when_idle() {
-        let place = 9001017;
+        let place = u(9001017);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("idle"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("idle"), sender, QUICK).unwrap();
         assert!(is_live(place));
-        assert_eq!(focus(place).map(|f| f.asker), Some(7));
-        assert!(spawn_with(place, asked(place, 7), fake_claude("idle"), mpsc::unbounded_channel().0, QUICK).is_err());
+        assert_eq!(focus(place).map(|f| f.asker), Some(u(7)));
+        assert!(spawn_with(place, asked(place, u(7)), fake_claude("idle"), mpsc::unbounded_channel().0, QUICK).is_err());
 
         send(Queued::for_tests(), place, "hello").await.unwrap();
         assert!(began(place).await);
@@ -1915,9 +1916,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_note_goes_only_into_a_turn_and_the_context_is_measured() {
-        let place = 9013007;
+        let place = u(9013007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("roll"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("roll"), sender, QUICK).unwrap();
         // With no turn under way, what may only go into one is refused: it begins none.
         assert_eq!(slip(Queued::for_tests(), place, "A notice.").await, Err(Refused::NoTurn));
         send(Queued::for_tests(), place, "fill").await.unwrap();
@@ -1938,9 +1939,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_stops_or_ends_on_its_own() {
-        let place = 9002007;
+        let place = u(9002007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("stop"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("stop"), sender, QUICK).unwrap();
         send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         assert_eq!(next(&mut events).await, Happening::Taken);
@@ -1959,9 +1960,9 @@ pub(crate) mod tests {
             }
         }
 
-        let place = 9002027;
+        let place = u(9002027);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("exit"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("exit"), sender, QUICK).unwrap();
         send(Queued::for_tests(), place, "exit").await.unwrap();
         loop {
             if let Happening::Closed { why } = next(&mut events).await {
@@ -1977,13 +1978,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn two_agents_keep_their_own_sessions_in_one_place() {
         // Two agents in one thread (or in their own direct conversation): each has its own session there.
-        let (one, other) = (9015027, 9015028);
+        let (one, other) = (u(9015027), u(9015028));
         let (sender, mut events) = mpsc::unbounded_channel();
         let patient = Limits { idle: Duration::from_secs(30), ..QUICK };
-        spawn_with(one, asked(one, 1), fake_claude("two-agents"), sender.clone(), patient).unwrap();
-        spawn_with(other, asked(other, 2), fake_claude("two-agents-other"), sender, patient).unwrap();
+        spawn_with(one, asked(one, u(1)), fake_claude("two-agents"), sender.clone(), patient).unwrap();
+        spawn_with(other, asked(other, u(2)), fake_claude("two-agents-other"), sender, patient).unwrap();
         assert!(is_live(one) && is_live(other));
-        assert_eq!((focus(one).map(|f| f.asker), focus(other).map(|f| f.asker)), (Some(1), Some(2)));
+        assert_eq!((focus(one).map(|f| f.asker), focus(other).map(|f| f.asker)), (Some(u(1)), Some(u(2))));
         assert_eq!(live_agents().iter().filter(|agent| [one, other].contains(agent)).count(), 2);
         // A message goes into the agent it is sent to, and only its events come back.
         send(Queued::for_tests(), other, "hello").await.unwrap();
@@ -2007,14 +2008,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_near_its_limit_takes_no_message() {
-        let place = 9003007;
+        let place = u(9003007);
         let (sender, _events) = mpsc::unbounded_channel();
         let limits = Limits { last_call: Duration::from_secs(60), ..QUICK };
-        spawn_with(place, asked(place, 7), fake_claude("last-call"), sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("last-call"), sender, limits).unwrap();
         assert_eq!(send(Queued::for_tests(), place, "hello").await, Err(Refused::Ending));
-        assert_eq!(send(Queued::for_tests(), 9007047, "hello").await, Err(Refused::Gone));
+        assert_eq!(send(Queued::for_tests(), u(9007047), "hello").await, Err(Refused::Gone));
         // (Nor another agent's.)
-        assert_eq!(send(Queued::for_tests(), 9003008, "hello").await, Err(Refused::Gone));
+        assert_eq!(send(Queued::for_tests(), u(9003008), "hello").await, Err(Refused::Gone));
         // Polybius's own word still goes in.
         assert_eq!(tell(Queued::for_tests(), place, "Polybius restarts soon.").await, Ok(()));
         close(place).await;
@@ -2023,9 +2024,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_retiring_session_answers_then_closes() {
-        let place = 9004007;
+        let place = u(9004007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("retire"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("retire"), sender, QUICK).unwrap();
         send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         assert_eq!(next(&mut events).await, Happening::Turn);
         let retiring = tokio::spawn(retire(place));
@@ -2049,9 +2050,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_renewing_session_takes_messages_until_it_is_idle() {
-        let place = 9016007;
+        let place = u(9016007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("renew"), sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("renew"), sender, QUICK).unwrap();
         // Taken back from another version while its background task runs: it renews itself once idle, and meanwhile
         // still takes messages (its background tasks may run for hours).
         send(Queued::for_tests(), place, "hold it in the background").await.unwrap();
@@ -2081,12 +2082,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_stuck_write_never_holds_a_stop_back() {
-        let place = 9005007;
+        let place = u(9005007);
         let (sender, mut events) = mpsc::unbounded_channel();
         // It never reads its input, so a long message fills the pipe and its write hangs.
         let mut deaf = Command::new("sleep");
         deaf.arg("30");
-        spawn_with(place, asked(place, 7), deaf, sender, QUICK).unwrap();
+        spawn_with(place, asked(place, u(7)), deaf, sender, QUICK).unwrap();
         let long = "x".repeat(1 << 20);
         let writing = tokio::spawn(async move { send(Queued::for_tests(), place, &long).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2097,14 +2098,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_write_cut_off_midway_ends_the_session_and_is_not_given() {
-        let place = 9005008;
+        let place = u(9005008);
         let (sender, mut events) = mpsc::unbounded_channel();
         // It lives but never reads its input, so a long message fills the pipe and its write is cut off in time, maybe
         // partly written.
         let mut deaf = Command::new("sleep");
         deaf.arg("30");
         let limits = Limits { write: Duration::from_millis(300), ..QUICK };
-        spawn_with(place, asked(place, 7), deaf, sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), deaf, sender, limits).unwrap();
         let long = "x".repeat(1 << 20);
         assert_eq!(send(Queued::for_tests(), place, &long).await, Err(Refused::Cut("it took too long".into())));
         assert_eq!(next(&mut events).await, Happening::Closed { why: Some(Why::Cut) });
@@ -2113,12 +2114,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_closing_session_still_answers_what_it_was_given() {
-        let place = 9006007;
+        let place = u(9006007);
         let (sender, mut events) = mpsc::unbounded_channel();
         // It reaches its limit while its background task runs: its input is closed, and its answer still read.
         let limits =
             Limits { limit: Some(Duration::from_millis(500)), last_call: Duration::ZERO, overtime: Duration::ZERO, ..QUICK };
-        spawn_with(place, asked(place, 7), fake_claude("limit"), sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("limit"), sender, limits).unwrap();
         send(Queued::for_tests(), place, "go on in the background").await.unwrap();
         let mut seen = Vec::new();
         loop {
@@ -2145,7 +2146,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_at_work_is_told_before_its_limit_and_at_it_then_has_its_overtime() {
-        let place = 9010007;
+        let place = u(9010007);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(5),
@@ -2155,7 +2156,7 @@ pub(crate) mod tests {
             ..QUICK
         };
         let spawned = Instant::now();
-        spawn_with(place, asked(place, 7), fake_claude("overtime"), sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("overtime"), sender, limits).unwrap();
         // It leaves a task running: at work, and told nothing yet.
         send(Queued::for_tests(), place, "hold it").await.unwrap();
         // Near its limit: told to round things up, with when it comes; it takes no more messages.
@@ -2180,7 +2181,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_told_to_finish_closes_once_it_has() {
-        let place = 9011007;
+        let place = u(9011007);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits {
             idle: Duration::from_secs(5),
@@ -2189,7 +2190,7 @@ pub(crate) mod tests {
             overtime: Duration::from_secs(20),
             ..QUICK
         };
-        spawn_with(place, asked(place, 7), fake_claude("finish"), sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("finish"), sender, limits).unwrap();
         send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert!(matches!(limit_news(&mut events).await.0, Happening::Nearing { .. }));
         let (reached, at) = limit_news(&mut events).await;
@@ -2213,10 +2214,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_limit_changed_applies_to_the_session_running() {
-        let place = 9012007;
+        let place = u(9012007);
         let (sender, mut events) = mpsc::unbounded_channel();
         let limits = Limits { idle: Duration::from_secs(5), last_call: Duration::from_millis(800), ..QUICK };
-        spawn_with(place, asked(place, 7), fake_claude("changed"), sender, limits).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("changed"), sender, limits).unwrap();
         send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Lowered below its age, it is not cut off: it has its time to round things up, from now.
@@ -2264,9 +2265,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_subagent_finishing_in_the_background_leaves_nothing_at_work() {
-        let place = 9007007;
+        let place = u(9007007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("subagent"), sender, WATCHFUL).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("subagent"), sender, WATCHFUL).unwrap();
         send(Queued::for_tests(), place, "ask a subagent").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // Its steps come while no turn runs: only its task keeps the session at work.
@@ -2292,9 +2293,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_message_sent_as_a_background_task_ends() {
-        let place = 9008007;
+        let place = u(9008007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("race"), sender, WATCHFUL).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("race"), sender, WATCHFUL).unwrap();
         send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         // The message's turn, then the one it begins by itself for the task.
@@ -2307,9 +2308,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_message_and_news_during_a_turn_go_into_it() {
-        let place = 9009007;
+        let place = u(9009007);
         let (sender, mut events) = mpsc::unbounded_channel();
-        spawn_with(place, asked(place, 7), fake_claude("fold"), sender, WATCHFUL).unwrap();
+        spawn_with(place, asked(place, u(7)), fake_claude("fold"), sender, WATCHFUL).unwrap();
         send(Queued::for_tests(), place, "hold it").await.unwrap();
         assert_eq!(until_answered(&mut events, 1).await, ["Started it."]);
         send(Queued::for_tests(), place, "slow down").await.unwrap();

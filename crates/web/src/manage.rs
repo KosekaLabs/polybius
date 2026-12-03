@@ -33,9 +33,9 @@ const WORK_EVERY_MS: u32 = 3_000;
 
 /// The parties listed in a card, in the order they joined: the agents (`Role::Agent`), or the people, heads and members
 /// alike (any other), never `me`, whose profile is their own card.
-pub(crate) fn listed(users: &[User], me: Id, role: Role) -> Vec<Id> {
+pub(crate) fn listed(users: &[User], me: Option<Id>, role: Role) -> Vec<Id> {
     let agents = role == Role::Agent;
-    users.iter().filter(|u| u.id != me && u.is_agent == agents && !u.removed).map(|u| u.id).collect()
+    users.iter().filter(|u| Some(u.id) != me && u.is_agent == agents && !u.removed).map(|u| u.id).collect()
 }
 
 /// How many channels a party is in, in words.
@@ -76,7 +76,8 @@ impl Work {
             store.statuses.with(|all| {
                 let mut busy: Vec<(Id, u32)> =
                     all.values().filter(|s| s.thinking || s.subagents > 0).map(|s| (s.user_id, s.subagents)).collect();
-                busy.sort_unstable();
+                // (In a fixed order, whatever the map's, so that the same work compares the same.)
+                busy.sort_unstable_by(|a, b| a.0.fixed_order(&b.0));
                 busy
             })
         });
@@ -118,7 +119,7 @@ impl Work {
     fn of(self, agent: Id) -> AgentWork {
         self.list
             .with(|all| all.iter().find(|w| w.user_id == agent).cloned())
-            .unwrap_or(AgentWork { user_id: agent, ..AgentWork::default() })
+            .unwrap_or(AgentWork { user_id: agent, places: 0, stopping: 0 })
     }
 }
 
@@ -405,7 +406,7 @@ pub fn open_settings(store: Store, id: Id) {
 pub fn party_settings(store: Store, id: Id) -> View {
     let (agent, me) = (store.user(id).is_some_and(|u| u.is_agent), store.me_id());
     let may = untrack(|| if agent { store.may(Act::ManageAgent) } else { store.may(Act::SeeParties) });
-    if !may || id == me {
+    if !may || Some(id) == me {
         return view! {};
     }
     let body = if agent {
@@ -1188,7 +1189,7 @@ pub fn admins_card(store: Store) -> View {
     let admins = create_selector(move || store.admins.get_clone());
     let row = move |id: Id| {
         let (name, handle) = store.user(id).map(|u| (u.display_name, format!("@{}", u.username))).unwrap_or_default();
-        let name_shown = if id == me { trf("{name} (you)", &[("name", &name)]) } else { name };
+        let name_shown = if Some(id) == me { trf("{name} (you)", &[("name", &name)]) } else { name };
         view! {
             li(class="setting-row py-1/2") {
                 span(class="flex min-w-0 items-center gap-1") {
@@ -1229,12 +1230,13 @@ pub fn admins_card(store: Store) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use polybius_protocol::testing::u;
 
-    fn party(id: Id, role: Role) -> User {
+    fn party(n: i64, role: Role) -> User {
         User {
-            id,
-            username: format!("p{id}"),
-            display_name: format!("P{id}"),
+            id: u(n),
+            username: format!("p{n}"),
+            display_name: format!("P{n}"),
             role,
             is_agent: role == Role::Agent,
             avatar: None,
@@ -1250,14 +1252,14 @@ mod tests {
     fn each_list_holds_its_people_or_its_agents_never_oneself() {
         let users = [party(1, Role::Head), party(2, Role::Member), party(3, Role::Agent), party(4, Role::Head)];
         // The people, heads and members alike, but oneself; the agents apart.
-        assert_eq!(listed(&users, 1, Role::Member), [2, 4]);
-        assert_eq!(listed(&users, 2, Role::Head), [1, 4]);
-        assert_eq!(listed(&users, 1, Role::Agent), [3]);
-        assert!(listed(&[party(1, Role::Head)], 1, Role::Member).is_empty());
+        assert_eq!(listed(&users, Some(u(1)), Role::Member), [u(2), u(4)]);
+        assert_eq!(listed(&users, Some(u(2)), Role::Head), [u(1), u(4)]);
+        assert_eq!(listed(&users, Some(u(1)), Role::Agent), [u(3)]);
+        assert!(listed(&[party(1, Role::Head)], Some(u(1)), Role::Member).is_empty());
         // Several agents, each listed; one a head removed is not.
         let gone = User { removed: true, ..party(6, Role::Agent) };
         let users = [party(1, Role::Head), party(3, Role::Agent), party(5, Role::Agent), gone];
-        assert_eq!(listed(&users, 1, Role::Agent), [3, 5]);
+        assert_eq!(listed(&users, Some(u(1)), Role::Agent), [u(3), u(5)]);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Call, CallAction, CallSignal, ChannelKind, Id};
+use polybius_protocol::{Call, CallAction, CallSignal, ChannelKind, Id, Timestamp};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -481,7 +481,7 @@ fn panel(store: Store) -> View {
     let now = crate::parties::clock();
     let tiles = create_memo(move || {
         let Some(current) = store.in_call.get() else { return Vec::new() };
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return Vec::new() };
         let mut tiles = vec![Tile { leg: None, user_id: me }];
         let mine = current.leg;
         store.calls.with(|calls| {
@@ -590,17 +590,18 @@ fn panel(store: Store) -> View {
 /// The calls ringing for this person, not the one this page is in: a card for each, to answer or decline.
 fn rings(store: Store) -> View {
     let ringing = create_memo(move || {
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return Vec::new() };
         let here = store.in_call.with(|c| c.map(|c| c.channel_id));
-        let mut calls: Vec<(Id, Id)> = store.calls.with(|calls| {
+        // (The oldest first, as the calls began.)
+        let mut calls: Vec<(Timestamp, Id, Id)> = store.calls.with(|calls| {
             calls
                 .values()
                 .filter(|c| c.ringing.contains(&me) && Some(c.channel_id) != here)
-                .map(|c| (c.channel_id, c.started_by))
+                .map(|c| (c.started_at, c.channel_id, c.started_by))
                 .collect()
         });
-        calls.sort_unstable();
-        calls
+        calls.sort_unstable_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+        calls.into_iter().map(|(_, channel, by)| (channel, by)).collect::<Vec<_>>()
     });
     // The page rings while a call rings for it, unless it is in a call already.
     create_effect(move || {

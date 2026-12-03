@@ -23,7 +23,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     chat::{accessible_channel, announce, insert_record, retell},
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult, to_completion},
     repos::{Identity, Refs, hosted},
 };
@@ -56,18 +56,18 @@ fn verdict_text(verdict: Verdict) -> &'static str {
 
 fn pull_from(row: &turso::Row) -> turso::Result<PullRequest> {
     Ok(PullRequest {
-        id: row.get(0)?,
-        channel_id: row.get(1)?,
+        id: row.id(0)?,
+        channel_id: row.id(1)?,
         number: row.get(2)?,
-        message_id: row.get(3)?,
-        author_id: row.get(4)?,
+        message_id: crate::db::RowIds::id(row, 3)?,
+        author_id: row.id(4)?,
         title: row.get(5)?,
         body: row.get(6)?,
         source: row.get(7)?,
         target: row.get(8)?,
         state: state_from(&row.get::<String>(9)?),
         reviews: Vec::new(),
-        merged_by: row.get(10)?,
+        merged_by: row.id_if_any(10)?,
         merge_commit: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
@@ -101,9 +101,9 @@ async fn pulls_where(db: &Db, condition: &str, params: Vec<turso::Value>) -> Api
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let pull_id: Id = row.get(0)?;
+        let pull_id: Id = row.id(0)?;
         let review = Review {
-            user_id: row.get(1)?,
+            user_id: row.id(1)?,
             verdict: verdict_from(&row.get::<String>(2)?),
             commit: row.get(3)?,
             at: row.get(4)?,
@@ -174,8 +174,9 @@ fn card_text(number: i64, title: &str, source: &str, target: &str, body: &str) -
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<Vec<PullRequest>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     accessible_channel(&state.db, id, &me).await?;
     Ok(Json(pulls_where(&state.db, "channel_id = ? ORDER BY number DESC LIMIT 300", vec![id.into()]).await?))
 }
@@ -184,9 +185,10 @@ pub async fn list(
 pub async fn create(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<NewPull>,
 ) -> ApiResult<(StatusCode, Json<PullRequest>)> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let title = clean_title(&form.title)?;
         let body = clean_description(&form.body)?;
@@ -231,11 +233,12 @@ pub async fn create(
         let message_id = insert_record(&state.db, id, me.id, &text, None).await?;
         let created = now();
         let pull_id = {
+            let pull_id = crate::ids::new();
             let conn = state.db.conn().await;
             conn.execute(
-                "INSERT INTO pull_requests (channel_id, number, message_id, author_id, title, body, source, target, state,
+                "INSERT INTO pull_requests (id, channel_id, number, message_id, author_id, title, body, source, target, state,
                                             created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?9)",
+                 VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?9)",
                 (
                     id,
                     number,
@@ -246,10 +249,11 @@ pub async fn create(
                     form.source.as_str(),
                     form.target.as_str(),
                     created,
+                    pull_id,
                 ),
             )
             .await?;
-            conn.last_insert_rowid()
+            pull_id
         };
         let message = announce(&state, &channel, message_id).await?;
         // Those its description mentions hear of it.

@@ -49,7 +49,7 @@ use serde::Deserialize;
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
     logbook::{self, Book, Entry},
 };
@@ -66,7 +66,7 @@ pub const CLOSED_SHOWN: usize = 50;
 /// Each list's lock, by its workspace and its key (see `changing`).
 static CHANGING: std::sync::LazyLock<std::sync::Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
 
-type Locks = std::collections::HashMap<(Id, Id), std::sync::Arc<tokio::sync::Mutex<()>>>;
+type Locks = std::collections::HashMap<(Id, Option<Id>), std::sync::Arc<tokio::sync::Mutex<()>>>;
 
 /// Holds `list` while its ranks change, so two changes of it at once never leave a gap or a rank twice; other lists,
 /// those of other workspaces too, change meanwhile.
@@ -115,12 +115,9 @@ pub enum List {
 }
 
 impl List {
-    /// The list's key in the table: the channel's id, 0 for the workspace's.
-    pub fn key(&self) -> Id {
-        match self {
-            List::Workspace => 0,
-            List::Channel(channel) => channel.id,
-        }
+    /// The list's key: its channel's identifier, none for the workspace's (empty in the table, see `db::key_of`).
+    pub fn key(&self) -> Option<Id> {
+        self.channel_id()
     }
 
     pub fn channel(&self) -> Option<&Channel> {
@@ -150,12 +147,10 @@ impl List {
     }
 }
 
-/// The list kept under `key` (0: the workspace's), as it is now; a channel that is gone, or no channel's (a direct
+/// The list kept under `key` (none: the workspace's), as it is now; a channel that is gone, or no channel's (a direct
 /// conversation has none), is not found.
-pub async fn list_of(db: &Db, key: Id) -> ApiResult<List> {
-    if key == 0 {
-        return Ok(List::Workspace);
-    }
+pub async fn list_of(db: &Db, key: Option<Id>) -> ApiResult<List> {
+    let Some(key) = key else { return Ok(List::Workspace) };
     let channel = crate::chat::channel_by_id(db, key)
         .await?
         .filter(|c| c.kind == ChannelKind::Channel && c.archived_at.is_none())
@@ -222,37 +217,37 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
     let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM tasks WHERE {condition}"), params).await?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
-        let channel: Id = row.get(1)?;
+        let channel = row.id_if_any(1)?;
         let rank: i64 = row.get(2)?;
         let state: String = row.get(9)?;
         let outcome: Option<String> = row.get(13)?;
         let patched_at: Option<i64> = row.get(18)?;
-        let patch = match patched_at {
-            Some(at) => Some(TaskPatch {
+        let patch = match (patched_at, row.id_if_any(19)?) {
+            (Some(at), Some(by)) => Some(TaskPatch {
                 at,
-                by: row.get::<Option<Id>>(19)?.unwrap_or_default(),
+                by,
                 landed: row.get(20)?,
                 final_solution: row.get(21)?,
-                agreed_in: row.get(22)?,
+                agreed_in: row.id_if_any(22)?,
             }),
-            None => None,
+            _ => None,
         };
         found.push(Task {
-            id: row.get(0)?,
-            channel_id: (channel != 0).then_some(channel),
+            id: row.id(0)?,
+            channel_id: channel,
             rank: u32::try_from(rank).unwrap_or(0),
             title: row.get(3)?,
             text: row.get(4)?,
-            asked_by: row.get(5)?,
-            added_by: row.get(6)?,
+            asked_by: row.id(5)?,
+            added_by: row.id(6)?,
             created_at: row.get(7)?,
-            message_id: row.get(8)?,
+            message_id: row.id_if_any(8)?,
             state: state_of(&state),
-            agent_id: row.get(10)?,
+            agent_id: row.id_if_any(10)?,
             waiting_on: row.get(11)?,
             updated_at: row.get(12)?,
             outcome: outcome.map(|o| if o == "dropped" { TaskOutcome::Dropped } else { TaskOutcome::Done }),
-            closed_by: row.get(14)?,
+            closed_by: row.id_if_any(14)?,
             closed_at: row.get(15)?,
             note: row.get(16)?,
             started_at: row.get(17)?,
@@ -263,13 +258,13 @@ async fn select(db: &Db, condition: &str, params: impl turso::IntoParams) -> Api
 }
 
 /// The task `id` (its identifier), if there is one.
-pub async fn task(db: &Db, id: &str) -> ApiResult<Option<Task>> {
+pub async fn task(db: &Db, id: Id) -> ApiResult<Option<Task>> {
     Ok(select(db, "id = ?1", [id]).await?.pop())
 }
 
 /// A task's identifier, as a link that opens it in the app's Tasks (`/?t=<id>`): never said alone, but with its rank
 /// in its list and its title (see `cite`), or, in its list's log, with what changed (its rank before and after).
-pub fn link(id: &str) -> String {
+pub fn link(id: Id) -> String {
     format!("[{id}](/?t={id})")
 }
 
@@ -281,16 +276,16 @@ pub fn cite(task: &Task, list: &List) -> String {
         Some(TaskOutcome::Done) => format!("done, in {}", list.name()),
         Some(TaskOutcome::Dropped) => format!("dropped, in {}", list.name()),
     };
-    format!("{}, {place}: {}", link(&task.id), task.title)
+    format!("{}, {place}: {}", link(task.id), task.title)
 }
 
 /// The identifier that replaced the task number `number`, from before tasks had identifiers (see `cite_old_numbers`),
 /// if a task had it.
-pub async fn renumbered(db: &Db, number: i64) -> ApiResult<Option<String>> {
+pub async fn renumbered(db: &Db, number: i64) -> ApiResult<Option<Id>> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT id FROM task_numbers WHERE number = ?1", [number]).await?;
     Ok(match rows.next().await? {
-        Some(row) => Some(row.get(0)?),
+        Some(row) => Some(row.id(0)?),
         None => None,
     })
 }
@@ -320,7 +315,7 @@ async fn cite_old_numbers_in(state: &AppState) -> ApiResult<()> {
         };
         let mut lines = Vec::new();
         for (number, id) in &cited {
-            if let Some(task) = task(&state.db, id).await? {
+            if let Some(task) = task(&state.db, *id).await? {
                 lines.push(format!("- task {number} is now {}", cite(&task, &list)));
             }
         }
@@ -350,8 +345,8 @@ enum Citing {
 
 /// Each list's old numbers not written yet in its log, by the list's key, each with the identifier of the task that
 /// had it, and what a start does with them.
-async fn uncited(db: &Db) -> ApiResult<Vec<(Citing, Vec<(i64, String)>)>> {
-    let mut by_list: std::collections::BTreeMap<Id, Vec<(i64, String)>> = std::collections::BTreeMap::new();
+async fn uncited(db: &Db) -> ApiResult<Vec<(Citing, Vec<(i64, Id)>)>> {
+    let mut by_list: std::collections::BTreeMap<String, Vec<(i64, Id)>> = std::collections::BTreeMap::new();
     {
         let conn = db.conn().await;
         let mut rows = conn
@@ -362,21 +357,21 @@ async fn uncited(db: &Db) -> ApiResult<Vec<(Citing, Vec<(i64, String)>)>> {
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            by_list.entry(row.get(2)?).or_default().push((row.get(0)?, row.get(1)?));
+            by_list.entry(row.get(2)?).or_default().push((row.get(0)?, row.id(1)?));
         }
     }
     let mut found = Vec::new();
     for (key, cited) in by_list {
-        let citing = if key == 0 {
-            Citing::Log(List::Workspace)
-        } else {
-            match crate::chat::channel_by_id(db, key).await? {
+        let citing = match Id::parse(&key) {
+            None if key.is_empty() => Citing::Log(List::Workspace),
+            None => Citing::Gone,
+            Some(key) => match crate::chat::channel_by_id(db, key).await? {
                 Some(channel) if channel.kind == ChannelKind::Channel && channel.archived_at.is_none() => {
                     Citing::Log(List::Channel(Box::new(channel)))
                 }
                 Some(channel) if channel.kind == ChannelKind::Channel => Citing::Archived(format!("#{}", channel.name)),
                 _ => Citing::Gone,
-            }
+            },
         };
         found.push((citing, cited));
     }
@@ -419,7 +414,7 @@ pub async fn old_numbers_planned(db: &Db) -> ApiResult<String> {
 }
 
 /// Marks the old numbers `cited` (`cite_old_numbers`) written in their list's log.
-async fn mark_cited(db: &Db, cited: &[(i64, String)]) -> ApiResult<()> {
+async fn mark_cited(db: &Db, cited: &[(i64, Id)]) -> ApiResult<()> {
     let numbers = cited.iter().map(|(number, _)| number.to_string()).collect::<Vec<_>>().join(", ");
     db.conn().await.execute(&format!("UPDATE task_numbers SET logged = 1 WHERE number IN ({numbers})"), ()).await?;
     Ok(())
@@ -427,14 +422,14 @@ async fn mark_cited(db: &Db, cited: &[(i64, String)]) -> ApiResult<()> {
 
 /// `list`'s open tasks, in their order.
 pub async fn open(db: &Db, list: &List) -> ApiResult<Vec<Task>> {
-    select(db, "channel_id = ?1 AND outcome IS NULL ORDER BY rank, created_at, id", [list.key()]).await
+    select(db, "channel_id = ?1 AND outcome IS NULL ORDER BY rank, created_at, id", [crate::db::key_of(list.key())]).await
 }
 
 /// `list`'s latest closed tasks (at most `limit`), the latest first.
 pub async fn closed(db: &Db, list: &List, limit: usize) -> ApiResult<Vec<Task>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let condition = "channel_id = ?1 AND outcome IS NOT NULL ORDER BY closed_at DESC, created_at DESC LIMIT ?2";
-    select(db, condition, (list.key(), limit)).await
+    select(db, condition, (crate::db::key_of(list.key()), limit)).await
 }
 
 /// Every list `user` sees: the workspace's, then each channel's they may see, in the channels' order.
@@ -592,8 +587,8 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
         let _changing = changing(state, list).await;
         // (An identifier no task has: drawn again in the unlikely case one has it.)
         let id = loop {
-            let id = crate::ids::random();
-            if task(&state.db, &id).await?.is_none() {
+            let id = crate::ids::new();
+            if task(&state.db, id).await?.is_none() {
                 break id;
             }
         };
@@ -610,22 +605,22 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
             vec![
                 (
                     "UPDATE tasks SET rank = rank + 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank >= ?2".into(),
-                    vec![V::Integer(list.key()), V::Integer(i64::from(rank))],
+                    vec![crate::db::key_of(list.key()), V::Integer(i64::from(rank))],
                 ),
                 (
                     "INSERT INTO tasks (id, channel_id, rank, title, text, asked_by, added_by, created_at, message_id,
                      updated_at) VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)"
                         .into(),
                     vec![
-                        V::Integer(list.key()),
+                        crate::db::key_of(list.key()),
                         V::Integer(i64::from(rank)),
                         V::Text(title.clone()),
                         V::Text(text.clone()),
-                        V::Integer(person.id),
-                        V::Integer(agent.map_or(person.id, |a| a.id)),
+                        person.id.into(),
+                        agent.map_or(person.id, |a| a.id).into(),
                         V::Integer(at),
-                        adding.message.map_or(V::Null, V::Integer),
-                        V::Text(id.clone()),
+                        adding.message.into(),
+                        id.into(),
                     ],
                 ),
             ],
@@ -633,9 +628,9 @@ pub async fn add(state: &AppState, person: &User, agent: Option<&User>, adding: 
         .await?;
         id
     };
-    let task = task(&state.db, &id).await?.ok_or(ApiError::Internal)?;
+    let task = task(&state.db, id).await?.ok_or(ApiError::Internal)?;
     let said =
-        format!("Task {} added, at rank {}, asked by {}: {}", link(&task.id), task.rank, person.display_name, task.title);
+        format!("Task {} added, at rank {}, asked by {}: {}", link(task.id), task.rank, person.display_name, task.title);
     changed(state, list, &who(person, agent), said).await;
     Ok(task)
 }
@@ -657,26 +652,26 @@ pub async fn move_to(
     }
     let (from, to) = {
         let _changing = changing(state, list).await;
-        let mut order: Vec<String> = open(&state.db, list).await?.into_iter().map(|t| t.id).collect();
+        let mut order: Vec<Id> = open(&state.db, list).await?.into_iter().map(|t| t.id).collect();
         let Some(from) = order.iter().position(|id| *id == task.id) else {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
         };
         order.remove(from);
         let to = usize::try_from(rank.max(1) - 1).unwrap_or(usize::MAX).min(order.len());
-        order.insert(to, task.id.clone());
+        order.insert(to, task.id);
         rank_all(&state.db, &order).await?;
         (from + 1, to + 1)
     };
-    let moved = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
+    let moved = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
     if from != to {
-        let said = format!("Task {} moved from rank {from} to {to}: {}", link(&moved.id), moved.title);
+        let said = format!("Task {} moved from rank {from} to {to}: {}", link(moved.id), moved.title);
         changed(state, list, &who(person, agent), said).await;
     }
     Ok(moved)
 }
 
 /// Gives the tasks `order` (by their identifiers) their ranks, 1 to its length, in its order.
-async fn rank_all(db: &Db, order: &[String]) -> ApiResult<()> {
+async fn rank_all(db: &Db, order: &[Id]) -> ApiResult<()> {
     use turso::Value as V;
     let at = now();
     let statements = order
@@ -686,7 +681,7 @@ async fn rank_all(db: &Db, order: &[String]) -> ApiResult<()> {
             let rank = i64::try_from(index + 1).unwrap_or(i64::MAX);
             (
                 "UPDATE tasks SET rank = ?1, updated_at = ?2 WHERE id = ?3 AND rank <> ?1".to_owned(),
-                vec![V::Integer(rank), V::Integer(at), V::Text(id.clone())],
+                vec![V::Integer(rank), V::Integer(at), V::Text(id.to_string())],
             )
         })
         .collect();
@@ -696,19 +691,15 @@ async fn rank_all(db: &Db, order: &[String]) -> ApiResult<()> {
 
 /// Orders `list`'s open tasks as `ids` (their identifiers) says (every one of them, each once), for `person`, who may
 /// set the order.
-pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[String]) -> ApiResult<Vec<Task>> {
+pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[Id]) -> ApiResult<Vec<Task>> {
     if !may_rank(person, list) {
         return Err(refused_rank());
     }
     let moved = {
         let _changing = changing(state, list).await;
-        let before: Vec<String> = open(&state.db, list).await?.into_iter().map(|t| t.id).collect();
-        let mut given = ids.to_vec();
-        given.sort_unstable();
-        given.dedup();
-        let mut there = before.clone();
-        there.sort_unstable();
-        if given != there || ids.len() != before.len() {
+        let before: Vec<Id> = open(&state.db, list).await?.into_iter().map(|t| t.id).collect();
+        let given: std::collections::HashSet<&Id> = ids.iter().collect();
+        if given != before.iter().collect() || ids.len() != before.len() {
             return Err(ApiError::Conflict("The list changed meanwhile: look at it again, then order it.".into()));
         }
         rank_all(&state.db, ids).await?;
@@ -717,7 +708,7 @@ pub async fn reorder(state: &AppState, person: &User, list: &List, ids: &[String
     let tasks = open(&state.db, list).await?;
     if moved {
         let order =
-            tasks.iter().map(|t| format!("{}. {} (task {})", t.rank, t.title, link(&t.id))).collect::<Vec<_>>().join("\n");
+            tasks.iter().map(|t| format!("{}. {} (task {})", t.rank, t.title, link(t.id))).collect::<Vec<_>>().join("\n");
         changed(state, list, &person.display_name, format!("The tasks ordered anew:\n{order}")).await;
     }
     Ok(tasks)
@@ -767,11 +758,11 @@ pub async fn edit(
     if changed_rows == 0 {
         return Err(ApiError::Conflict("This task has left its list already: it is kept as it was.".into()));
     }
-    let edited = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
+    let edited = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
     let said = if title == task.title {
-        format!("Task {}, at rank {}, edited: {}", link(&task.id), edited.rank, title)
+        format!("Task {}, at rank {}, edited: {}", link(task.id), edited.rank, title)
     } else {
-        format!("Task {}, at rank {}, edited: {} (was: {})", link(&task.id), edited.rank, title, task.title)
+        format!("Task {}, at rank {}, edited: {} (was: {})", link(task.id), edited.rank, title, task.title)
     };
     changed(state, list, &who(person, agent), said).await;
     Ok(edited)
@@ -827,8 +818,8 @@ pub async fn set_state(
     if changed_rows == 0 {
         return Err(ApiError::Conflict("This task has left its list already.".into()));
     }
-    let now_is = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
-    let (cited, rank) = (link(&task.id), now_is.rank);
+    let now_is = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
+    let (cited, rank) = (link(task.id), now_is.rank);
     let said = match to {
         TaskState::UnderWay => format!("Task {cited}, at rank {rank}, under way: {}", task.title),
         TaskState::Waiting => format!("Task {cited}, at rank {rank}, waits on {waiting_on}: {}", task.title),
@@ -945,10 +936,10 @@ pub async fn patch(
     if changed_rows == 0 {
         return Err(ApiError::Conflict("This task has left its list already.".into()));
     }
-    let patched = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
+    let patched = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
     let said = format!(
         "Task {}, at rank {}, patched, for now: {}\n\n{landed}\n\nThe final solution, still to come: {final_solution}",
-        link(&task.id),
+        link(task.id),
         patched.rank,
         task.title
     );
@@ -1003,7 +994,7 @@ pub async fn close(
             let since = task.started_at.unwrap_or(task.created_at);
             let seat = place.map(|place| crate::jobs::Seat::new(place, agent.id));
             let Some((seat, finished)) =
-                seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat.agent, since, &task.id)?)))
+                seat.and_then(|seat| Some((seat, crate::subagents::review_for(seat.agent, since, task.id)?)))
             else {
                 return Err(ApiError::Conflict(
                     "No subagent of yours has reviewed this task's work since it began, here, for this task alone: \
@@ -1019,12 +1010,12 @@ pub async fn close(
     };
     let taken = take_out(state, person, list, task, outcome, &note).await;
     if let (Err(_), Some((agent, seat, ..))) = (&taken, &reviewed) {
-        crate::subagents::unreview(*agent, &task.id);
+        crate::subagents::unreview(*agent, task.id);
         crate::work::reviews_kept(state, *seat).await;
     }
     let (closed, taken_from) = taken?;
     // (Its rank as it left the list.)
-    let (cited, rank) = (link(&task.id), taken_from);
+    let (cited, rank) = (link(task.id), taken_from);
     let mut said = match outcome {
         TaskOutcome::Done => format!("Task {cited} done, from rank {rank}: {}", task.title),
         TaskOutcome::Dropped => format!("Task {cited} dropped, from rank {rank}: {}", task.title),
@@ -1053,7 +1044,7 @@ async fn take_out(
     let rank = {
         let _changing = changing(state, list).await;
         // (Its rank as it is now: the list may have moved since it was read.)
-        let current = self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?;
+        let current = self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?;
         if current.outcome.is_some() {
             return Err(ApiError::Conflict("This task has left its list already.".into()));
         }
@@ -1069,34 +1060,45 @@ async fn take_out(
                         .into(),
                     vec![
                         V::Text(kept_outcome(outcome).to_owned()),
-                        V::Integer(person.id),
+                        person.id.into(),
                         V::Integer(at),
                         V::Text(note.to_owned()),
-                        V::Text(task.id.clone()),
+                        V::Text(task.id.to_string()),
                     ],
                 ),
                 (
                     "UPDATE tasks SET rank = rank - 1 WHERE channel_id = ?1 AND outcome IS NULL AND rank > ?2".into(),
-                    vec![V::Integer(list.key()), V::Integer(rank)],
+                    vec![crate::db::key_of(list.key()), V::Integer(rank)],
                 ),
             ],
         )
         .await?;
         current.rank
     };
-    Ok((self::task(&state.db, &task.id).await?.ok_or(ApiError::Internal)?, rank))
+    Ok((self::task(&state.db, task.id).await?.ok_or(ApiError::Internal)?, rank))
 }
 
 // What the app asks.
 
 #[derive(Debug, Deserialize)]
 pub struct Listing {
-    /// The list: a channel's id, 0 for the workspace's; none for every list one sees.
+    /// The list: a channel's identifier (or the number it had), `workspace` for the workspace's; none for every list
+    /// one sees.
     #[serde(default)]
-    pub channel: Option<Id>,
+    pub channel: Option<String>,
     /// true: the latest closed ones, rather than the open.
     #[serde(default)]
     pub closed: bool,
+}
+
+/// The list a query names (see `Listing::channel`): none for the workspace's.
+fn list_key(given: &str) -> ApiResult<Option<Id>> {
+    match given {
+        "workspace" => Ok(None),
+        given => polybius_protocol::Named::parse(given)
+            .map(|named| Some(named.id(polybius_protocol::Kind::Channel)))
+            .ok_or_else(|| ApiError::NotFound("This channel does not exist.".into())),
+    }
 }
 
 fn person(me: &User) -> ApiResult<()> {
@@ -1107,7 +1109,7 @@ fn person(me: &User) -> ApiResult<()> {
 }
 
 /// A list `me` sees, by its key, or not found.
-async fn seen_list(db: &Db, me: &User, key: Id) -> ApiResult<List> {
+async fn seen_list(db: &Db, me: &User, key: Option<Id>) -> ApiResult<List> {
     let list = list_of(db, key).await?;
     if !may_see(me, &list) {
         return Err(ApiError::NotFound("This channel does not exist.".into()));
@@ -1123,7 +1125,7 @@ pub async fn view(
 ) -> ApiResult<Json<Vec<Task>>> {
     person(&me)?;
     let lists = match listing.channel {
-        Some(key) => vec![seen_list(&state.db, &me, key).await?],
+        Some(key) => vec![seen_list(&state.db, &me, list_key(&key)?).await?],
         None => lists_for(&state.db, &me).await?,
     };
     let mut all = Vec::new();
@@ -1144,7 +1146,7 @@ pub async fn create(
     Json(form): Json<NewTask>,
 ) -> ApiResult<Json<Task>> {
     person(&me)?;
-    let list = seen_list(&state.db, &me, form.channel_id.unwrap_or(0)).await?;
+    let list = seen_list(&state.db, &me, form.channel_id).await?;
     let adding = Adding { list: &list, title: &form.title, text: &form.text, rank: form.rank, message: None };
     Ok(Json(add(&state, &me, None, adding).await?))
 }
@@ -1153,8 +1155,12 @@ pub async fn create(
 /// one `me` may see). Anything else that fails (the database) fails as it is.
 async fn seen_task(db: &Db, me: &User, id: &str) -> ApiResult<(Task, List)> {
     let gone = || ApiError::NotFound("This task does not exist.".into());
-    let found = task(db, id).await?.ok_or_else(gone)?;
-    let list = seen_list(db, me, found.channel_id.unwrap_or(0)).await.map_err(|e| match e {
+    let found = match Id::parse(id) {
+        Some(id) => task(db, id).await?,
+        None => None,
+    };
+    let found = found.ok_or_else(gone)?;
+    let list = seen_list(db, me, found.channel_id).await.map_err(|e| match e {
         ApiError::NotFound(_) | ApiError::Forbidden(_) => gone(),
         e => e,
     })?;
@@ -1197,7 +1203,7 @@ pub async fn order(
     Json(form): Json<TaskOrder>,
 ) -> ApiResult<Json<Vec<Task>>> {
     person(&me)?;
-    let list = seen_list(&state.db, &me, form.channel_id.unwrap_or(0)).await?;
+    let list = seen_list(&state.db, &me, form.channel_id).await?;
     Ok(Json(reorder(&state, &me, &list, &form.ids).await?))
 }
 
@@ -1207,6 +1213,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    use crate::ids::c;
     use crate::agent_tools::{
         Calls, call,
         tests::{caller, workspace},
@@ -1219,10 +1227,10 @@ mod tests {
             .db
             .conn()
             .await
-            .execute("UPDATE members SET role = 'lead' WHERE channel_id = 3 AND user_id = 2", ())
+            .execute("UPDATE members SET role = 'lead' WHERE channel_id = ?1 AND user_id = ?2", (c(3), crate::ids::u(2)))
             .await
             .unwrap();
-        let team = list_of(&state.db, 3).await.unwrap();
+        let team = list_of(&state.db, Some(c(3))).await.unwrap();
         (state, data, users, team)
     }
 
@@ -1240,7 +1248,7 @@ mod tests {
         let soon = std::time::Duration::from_millis(200);
         let held = changing(&state, &team).await;
         // Another list changes meanwhile: the workspace's, another channel's.
-        let design = list_of(&state.db, 2).await.unwrap();
+        let design = list_of(&state.db, Some(c(2))).await.unwrap();
         assert!(tokio::time::timeout(soon, changing(&state, &List::Workspace)).await.is_ok());
         assert!(tokio::time::timeout(soon, changing(&state, &design)).await.is_ok());
         // The same list waits for it.
@@ -1267,7 +1275,7 @@ mod tests {
         );
         // (Told to those who see #team's list: its members and the heads, never the workspace at large.)
         let told: Vec<_> =
-            heard.drain().into_iter().filter(|(_, e)| *e == Event::TasksChanged { channel_id: Some(3) }).collect();
+            heard.drain().into_iter().filter(|(_, e)| *e == Event::TasksChanged { channel_id: Some(c(3)) }).collect();
         assert!(!told.is_empty());
         assert!(told.iter().all(|(to, _)| to.as_ref().is_some_and(|to| to.contains(&cy.id) && to.contains(&ada.id))));
         // Cy may not place one, nor move one; asking for the last place is no ranking.
@@ -1281,7 +1289,7 @@ mod tests {
         let now = open(&state.db, &team).await.unwrap();
         assert_eq!(titles(&now), [(1, "The search"), (2, "Urgent"), (3, "The header, redone"), (4, "The footer"), (5, "Last")]);
         // Ordered whole, by a lead: every open task, each once.
-        let mut ids: Vec<String> = now.iter().map(|t| t.id.clone()).rev().collect();
+        let mut ids: Vec<Id> = now.iter().map(|t| t.id).rev().collect();
         let ordered = reorder(&state, bo, &team, &ids).await.unwrap();
         assert_eq!(titles(&ordered)[0], (1, "Last"));
         assert!(reorder(&state, cy, &team, &ids).await.is_err());
@@ -1310,16 +1318,16 @@ mod tests {
         let first = add(&state, cy, None, adding(&team, "The header", None)).await.unwrap();
         let second = add(&state, cy, None, adding(&team, "The footer", None)).await.unwrap();
         // Letters and digits, never a number that would read as a rank; each task its own.
-        assert!(crate::ids::is_id(&first.id) && crate::ids::is_id(&second.id));
-        assert!(first.id.parse::<i64>().is_err() && first.id != second.id);
+        assert!(crate::ids::is_id(first.id.as_str()) && crate::ids::is_id(second.id.as_str()));
+        assert!(first.id.as_str().parse::<i64>().is_err() && first.id != second.id);
         // Moved, edited, under way, done: still the same.
         let moved = move_to(&state, bo, None, &team, &second, 1).await.unwrap();
         let edited = edit(&state, cy, None, &team, &first, Some("The header, redone"), None).await.unwrap();
         let started = set_state(&state, cy, None, &team, &edited, TaskState::UnderWay, "").await.unwrap();
         let closing = Closing { outcome: TaskOutcome::Done, note: "In 1a2b3c4.", review: None, place: None };
         let done = close(&state, cy, None, &team, &started, closing).await.unwrap();
-        assert_eq!((moved.id.as_str(), done.id.as_str()), (second.id.as_str(), first.id.as_str()));
-        assert_eq!(task(&state.db, &first.id).await.unwrap().map(|t| t.rank), Some(0));
+        assert_eq!((moved.id, done.id), (second.id, first.id));
+        assert_eq!(task(&state.db, first.id).await.unwrap().map(|t| t.rank), Some(0));
         assert_eq!(closed(&state.db, &team, 10).await.unwrap()[0].id, first.id);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -1329,7 +1337,7 @@ mod tests {
     async fn only_who_may_add_and_only_their_asker_or_a_lead_edits_or_drops() {
         let (state, data, users, _) = team("tasks-rights").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        let design = list_of(&state.db, 2).await.unwrap();
+        let design = list_of(&state.db, Some(c(2))).await.unwrap();
         // Bo is not in #design: neither sees nor adds to its list. Ada, a head, does; an agent never adds as itself.
         assert!(!may_see(bo, &design) && may_see(ada, &design));
         assert!(add(&state, bo, None, adding(&design, "Colours", None)).await.is_err());
@@ -1383,7 +1391,7 @@ mod tests {
         let (state, data, users, team) = team("tasks-review").await;
         let calls = Calls::default();
         // Claude works for Bo, in #team.
-        let in_team = crate::agent_tools::Caller { place: Some((3, None)), ..caller(&users, 1) };
+        let in_team = crate::agent_tools::Caller { place: Some((c(3), None)), ..caller(&users, 1) };
         let task = async |arguments: Value| call(&state, &in_team, &calls, "task", &arguments).await;
         let tasks = async |arguments: Value| call(&state, &in_team, &calls, "tasks", &arguments).await;
         let added =
@@ -1421,13 +1429,14 @@ mod tests {
         the_request["agreed"] = json!(1);
         assert!(task(the_request).await.unwrap_err().contains("ask them first"));
         let conn = state.db.conn().await;
+        let okay = crate::ids::new();
         conn.execute(
-            "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (3, 2, NULL, 'OK for now.', ?1)",
-            [crate::db::now() + 1],
+            "INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
+             VALUES (?2, ?3, ?4, NULL, 'OK for now.', ?1)",
+            (crate::db::now() + 1, okay, c(3), crate::ids::u(2)),
         )
         .await
         .unwrap();
-        let okay = conn.last_insert_rowid();
         drop(conn);
         let mut agreed = patch;
         agreed["agreed"] = json!(okay);
@@ -1458,7 +1467,7 @@ mod tests {
         // One task, whole; one Bo cannot see is refused.
         assert_eq!(tasks(json!({ "task": id })).await.unwrap()["task"]["text"], "In the header.");
         let design =
-            add(&state, &users[2], None, adding(&list_of(&state.db, 2).await.unwrap(), "Colours", None)).await.unwrap();
+            add(&state, &users[2], None, adding(&list_of(&state.db, Some(c(2))).await.unwrap(), "Colours", None)).await.unwrap();
         // (As one there is not: nothing says it exists.)
         assert_eq!(tasks(json!({ "task": design.id })).await.unwrap_err(), format!("There is no task {}.", design.id));
         assert!(task(json!({ "action": "fly", "task": id })).await.unwrap_err().contains("There is no action fly"));
@@ -1477,19 +1486,19 @@ mod tests {
         use axum::{http::StatusCode, response::IntoResponse};
         let (state, data, users, _) = team("tasks-one").await;
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
-        let design = list_of(&state.db, 2).await.unwrap();
+        let design = list_of(&state.db, Some(c(2))).await.unwrap();
         let colours = add(&state, cy, None, adding(&design, "Colours", None)).await.unwrap();
         let read = async |who: &User, id: &str| {
             let read = one(State(state.clone()), CurrentUser(who.clone()), Path(id.to_owned())).await;
             read.map(|Json(task)| task.title).map_err(|e| e.into_response().status())
         };
         // In #design: Cy reads it, and Ada, a head, who reaches every channel.
-        assert_eq!(read(cy, &colours.id).await, Ok("Colours".to_owned()));
-        assert_eq!(read(ada, &colours.id).await, Ok("Colours".to_owned()));
+        assert_eq!(read(cy, colours.id.as_str()).await, Ok("Colours".to_owned()));
+        assert_eq!(read(ada, colours.id.as_str()).await, Ok("Colours".to_owned()));
         // Bo, outside #design, is told it does not exist, as for a task there is not; an agent uses its own tools.
-        assert_eq!(read(bo, &colours.id).await, Err(StatusCode::NOT_FOUND));
+        assert_eq!(read(bo, colours.id.as_str()).await, Err(StatusCode::NOT_FOUND));
         assert_eq!(read(cy, "k3j9x0aq2m7b").await, Err(StatusCode::NOT_FOUND));
-        assert_eq!(read(claude, &colours.id).await, Err(StatusCode::FORBIDDEN));
+        assert_eq!(read(claude, colours.id.as_str()).await, Err(StatusCode::FORBIDDEN));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1499,7 +1508,7 @@ mod tests {
         let (state, data, users, team) = team("tasks-numbers").await;
         let lunch = add(&state, &users[0], None, adding(&List::Workspace, "A team lunch", None)).await.unwrap();
         let search = add(&state, &users[1], None, adding(&team, "The search", None)).await.unwrap();
-        let design = list_of(&state.db, 2).await.unwrap();
+        let design = list_of(&state.db, Some(c(2))).await.unwrap();
         let colours = add(&state, &users[2], None, adding(&design, "Colours", None)).await.unwrap();
         // As the migration that gave the tasks their IDs left them: the number each had (see `db::TASK_IDS`).
         let numbers = format!(
@@ -1527,7 +1536,7 @@ mod tests {
         assert_eq!((by_polybius(&team.book()).await.len(), by_polybius(&Book::Workspace).await.len()), (1, 1));
         // The agents' tools, given an old number, say which ID replaced it, to whoever sees its list.
         let calls = Calls::default();
-        let for_bo = crate::agent_tools::Caller { place: Some((3, None)), ..caller(&users, 1) };
+        let for_bo = crate::agent_tools::Caller { place: Some((c(3), None)), ..caller(&users, 1) };
         for given in [json!(31), json!("31"), json!("#31")] {
             let starting = json!({ "action": "start", "task": given });
             let refused = call(&state, &for_bo, &calls, "task", &starting).await.unwrap_err();
@@ -1537,7 +1546,7 @@ mod tests {
         }
         // Bo does not see #design: its old number says nothing of it.
         let refused = call(&state, &for_bo, &calls, "tasks", &json!({ "task": 40 })).await.unwrap_err();
-        assert!(refused.contains("never its rank") && !refused.contains(&colours.id), "{refused}");
+        assert!(refused.contains("never its rank") && !refused.contains(colours.id.as_str()), "{refused}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1547,14 +1556,14 @@ mod tests {
         let (state, data, users, team) = team("tasks-numbers-later").await;
         let lunch = add(&state, &users[0], None, adding(&List::Workspace, "A team lunch", None)).await.unwrap();
         let search = add(&state, &users[1], None, adding(&team, "The search", None)).await.unwrap();
-        let design = list_of(&state.db, 2).await.unwrap();
+        let design = list_of(&state.db, Some(c(2))).await.unwrap();
         let colours = add(&state, &users[2], None, adding(&design, "Colours", None)).await.unwrap();
         let fonts = add(&state, &users[2], None, adding(&design, "Fonts", None)).await.unwrap();
         let numbers = format!(
             "INSERT INTO task_numbers (number, id) VALUES (12, '{}'), (31, '{}'), (40, '{}'), (41, '{}');
-             UPDATE tasks SET channel_id = 77 WHERE id = '{}';
-             UPDATE channels SET archived_at = 1 WHERE id = 2;",
-            lunch.id, search.id, colours.id, fonts.id, fonts.id
+             UPDATE tasks SET channel_id = '{}' WHERE id = '{}';
+             UPDATE channels SET archived_at = 1 WHERE id = '{}';",
+            lunch.id, search.id, colours.id, fonts.id, c(77), fonts.id, c(2)
         );
         state.db.conn().await.execute_batch(&numbers).await.unwrap();
         // #team's log cannot be written: a file stands where its folder would.
@@ -1575,7 +1584,7 @@ mod tests {
         // of a channel that is gone has no log to wait for.
         assert_eq!(logged().await, [(12, true), (31, false), (40, false), (41, true)]);
         std::fs::remove_file(&folder).unwrap();
-        state.db.conn().await.execute("UPDATE channels SET archived_at = NULL WHERE id = 2", ()).await.unwrap();
+        state.db.conn().await.execute("UPDATE channels SET archived_at = NULL WHERE id = ?1", [c(2)]).await.unwrap();
         cite_old_numbers(&state).await;
         assert_eq!(logged().await, [(12, true), (31, true), (40, true), (41, true)]);
         let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &["task".to_owned()], last: 100 };

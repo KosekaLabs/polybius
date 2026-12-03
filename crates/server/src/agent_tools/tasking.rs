@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Id, Task, TaskOutcome, TaskState, User};
+use polybius_protocol::{Id, Named, Task, TaskOutcome, TaskState, User};
 use serde_json::{Value, json};
 
 use super::{Caller, Target, failed, target};
@@ -32,7 +32,7 @@ async fn list_named(state: &AppState, given: &str) -> Result<List, String> {
     }
     match target(state, given).await? {
         Target::Channel(channel) if channel.kind == polybius_protocol::ChannelKind::Channel => {
-            tasks::list_of(&state.db, channel.id).await.map_err(said)
+            tasks::list_of(&state.db, Some(channel.id)).await.map_err(said)
         }
         _ => Err("A list of tasks is a channel's (`#name`) or the workspace's (`workspace`): a direct conversation's \
                   requests go into the workspace's (which everyone sees), or into the channel they are about."
@@ -40,17 +40,9 @@ async fn list_named(state: &AppState, given: &str) -> Result<List, String> {
     }
 }
 
-/// How a tool names a task (`task`).
-#[derive(Debug, PartialEq, Eq)]
-enum Named {
-    /// By its identifier (lowercase).
-    Id(String),
-    /// By a number: never a task's name, but maybe one it had before tasks had identifiers (see `tasks::renumbered`).
-    Number(i64),
-}
-
 /// What `given` names: a task's identifier, in any case, or a link to it (`/?t=<id>`, as `cite` gives it, or the whole
-/// address), as the identifier; digits alone (`31`, `#31`), or a number, as a number. Nothing, if it is empty.
+/// address), as the identifier; digits alone (`31`, `#31`), or a number, as a number. Nothing, if it is empty or no
+/// identifier.
 fn named(given: &Value) -> Option<Named> {
     if let Some(number) = given.as_i64() {
         return Some(Named::Number(number));
@@ -62,13 +54,8 @@ fn named(given: &Value) -> Option<Named> {
         Some((at, _)) => given[at + 2..].split(|c: char| !alphanumeric(c)).next().unwrap_or_default(),
         None => given.trim_matches(|c: char| !alphanumeric(c)),
     };
-    if name.is_empty() {
-        return None;
-    }
-    Some(match name.parse::<i64>() {
-        Ok(number) => Named::Number(number),
-        Err(_) => Named::Id(name.to_ascii_lowercase()),
-    })
+    // (A number is never a task's name, but maybe one it had before tasks had identifiers: see `tasks::renumbered`.)
+    Named::parse(name)
 }
 
 /// The task a tool names by its identifier, with its list, if the person the agent works for sees it: one they do not
@@ -76,9 +63,9 @@ fn named(given: &Value) -> Option<Named> {
 /// identifiers (and they see it), citing that task whole, so an agent that meant a rank sees it is another task.
 async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(Task, List), String> {
     let no_id = "Give the task's ID (`task`), as `tasks` shows it: letters and digits, never its rank.";
-    let seen = async |id: &str| -> Result<Option<(Task, List)>, String> {
+    let seen = async |id: Id| -> Result<Option<(Task, List)>, String> {
         let Some(task) = tasks::task(&state.db, id).await.map_err(said)? else { return Ok(None) };
-        let Ok(list) = tasks::list_of(&state.db, task.channel_id.unwrap_or(0)).await else { return Ok(None) };
+        let Ok(list) = tasks::list_of(&state.db, task.channel_id).await else { return Ok(None) };
         Ok(tasks::may_see(&caller.asker, &list).then_some((task, list)))
     };
     let id = match named(&args["task"]) {
@@ -86,7 +73,7 @@ async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(
         Some(Named::Id(id)) => id,
         Some(Named::Number(number)) => {
             let Some(id) = tasks::renumbered(&state.db, number).await.map_err(said)? else { return Err(no_id.into()) };
-            let Some((task, list)) = seen(&id).await? else { return Err(no_id.into()) };
+            let Some((task, list)) = seen(id).await? else { return Err(no_id.into()) };
             return Err(format!(
                 "Task {number} is now {}. That is the task numbered {number} before tasks had IDs, which may not be the \
                  one you mean: a number is never a rank, so \"task {number}\" never names the task at rank {number} of a \
@@ -96,7 +83,7 @@ async fn task_named(state: &AppState, caller: &Caller, args: &Value) -> Result<(
             ));
         }
     };
-    let Some((task, list)) = seen(&id).await? else { return Err(format!("There is no task {id}.")) };
+    let Some((task, list)) = seen(id).await? else { return Err(format!("There is no task {id}.")) };
     of_its_channel(state, caller, &list).await?;
     Ok((task, list))
 }
@@ -208,7 +195,8 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
             let title = text("title").unwrap_or_default();
             let body = text("text").unwrap_or_default();
             // (The message it was asked in, only one the person sees.)
-            if let Some(id) = args["message"].as_i64() {
+            let message = super::id_in(args, "message")?;
+            if let Some(id) = message {
                 super::lookups::message_for(state, caller, id).await?;
             }
             let adding = tasks::Adding {
@@ -216,7 +204,7 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
                 title: &title,
                 text: &body,
                 rank: rank_of(args)?,
-                message: args["message"].as_i64(),
+                message,
             };
             let added = tasks::add(state, person, agent, adding).await.map_err(said)?;
             (added, list)
@@ -251,8 +239,8 @@ pub async fn task(state: &AppState, caller: &Caller, args: &Value) -> Result<Val
         "patch" => {
             let (task, list) = task_named(state, caller, args).await?;
             let (landed, final_solution) = (text("note").unwrap_or_default(), text("final").unwrap_or_default());
-            let patching =
-                tasks::Patching { landed: &landed, final_solution: &final_solution, agreed_in: args["agreed"].as_i64() };
+            let agreed_in = super::id_in(args, "agreed")?;
+            let patching = tasks::Patching { landed: &landed, final_solution: &final_solution, agreed_in };
             let patched = tasks::patch(state, person, agent, &list, &task, patching).await.map_err(said)?;
             (patched, list)
         }
@@ -339,11 +327,13 @@ pub async fn tasks(state: &AppState, caller: &Caller, args: &Value) -> Result<Va
 mod tests {
     use serde_json::json;
 
-    use super::{Named, named};
+    use polybius_protocol::{Id, Named};
+
+    use super::named;
 
     #[test]
     fn a_task_is_named_by_its_identifier_in_any_case_or_its_link_and_a_number_is_said_as_one() {
-        let id = || Some(Named::Id("k3j9x0aq2m7b".to_owned()));
+        let id = || Some(Named::Id(Id::constant("k3j9x0aq2m7b")));
         for given in [
             "k3j9x0aq2m7b",
             " K3J9X0AQ2M7B ",
@@ -357,7 +347,7 @@ mod tests {
         for (given, number) in [(json!(31), 31), (json!("31"), 31), (json!("#31"), 31), (json!("/?t=7"), 7)] {
             assert_eq!(named(&given), Some(Named::Number(number)), "{given}");
         }
-        for nothing in [json!(""), json!("  "), json!(null), json!(true), json!("/?t=")] {
+        for nothing in [json!(""), json!("  "), json!(null), json!(true), json!("/?t="), json!("no-such-task")] {
             assert_eq!(named(&nothing), None, "{nothing}");
         }
     }

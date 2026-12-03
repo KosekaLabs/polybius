@@ -9,7 +9,9 @@ use std::{
 };
 
 use gloo_timers::callback::Timeout;
-use polybius_protocol::{Activity, Channel, ChannelKind, EditMessage, Id, Message, ReadMark, Via, access::Act};
+use polybius_protocol::{
+    Activity, Channel, ChannelKind, EditMessage, Id, Message, MessageAt, ReadMark, Timestamp, Via, access::Act,
+};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -112,9 +114,11 @@ pub fn listen_for_reorder(store: Store) {
         scope.run_in(|| {
             match list.as_deref() {
                 Some("channels") if store.may_untracked(Act::OrderChannels) => {
-                    store.reorder_channels(ids.iter().filter_map(|id| id.parse::<Id>().ok()).collect())
+                    store.reorder_channels(ids.iter().filter_map(|id| Id::parse(id)).collect())
                 }
-                Some(list) if list.starts_with("tasks:") => crate::tasks::reordered(store, list, ids),
+                Some(list) if list.starts_with("tasks:") => {
+                    crate::tasks::reordered(store, list, ids.iter().filter_map(|id| Id::parse(id)).collect())
+                }
                 _ => {}
             }
         });
@@ -174,9 +178,8 @@ fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let held = hold_to_open(store, Held::Details(id));
     let line = create_selector(move || {
-        let me = store.me_id();
         let doing: Vec<(Id, Activity)> = store.activities.with(|all| {
-            all.iter().filter(|a| a.channel_id == id && a.user_id != me).map(|a| (a.user_id, a.activity)).collect()
+            all.iter().filter(|a| a.channel_id == id && !store.is_me(a.user_id)).map(|a| (a.user_id, a.activity)).collect()
         });
         let named: Vec<(String, Activity)> =
             doing.into_iter().filter_map(|(user, activity)| store.user(user).map(|u| (u.display_name, activity))).collect();
@@ -281,7 +284,8 @@ pub fn section_count(count: impl Fn() -> usize + 'static) -> View {
 #[component]
 pub fn Sidebar() -> View {
     let store = use_context::<Store>();
-    let me = store.me_id();
+    // (Shown once someone is signed in.)
+    let Some(me) = store.me_id() else { return view! {} };
     let channels = create_selector(move || store.channels.with(|cs| listed_channels(cs)));
     // (A selector, so that what hangs on it is made again only when the right changes: one's profile and powers are
     // refreshed as the page settles, and a button made again under the mouse loses the click it was taking.)
@@ -471,7 +475,7 @@ fn message_view(
         store.shared_drafts.with(|all| crate::drafts::writers_in(all, channel_id, Some(id), store.me_id()))
     });
     let name = create_selector(move || store.user(author).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name));
-    let mine = author == store.me.with_untracked(|me| me.as_ref().map_or(0, |u| u.id));
+    let mine = store.me.with_untracked(|me| me.as_ref().is_some_and(|u| u.id == author));
     // Written by an agent in its author's name, at their request: theirs, and shown, on the message itself, as written
     // through that agent (its frame, the agent's picture on theirs, the agent named beside them).
     let via = initial.via;
@@ -1094,12 +1098,12 @@ const OLDER_AHEAD_SCREENS: i32 = 2;
 fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
     let element = move || list.try_get().and_then(|n| n.dyn_into::<web_sys::Element>().ok());
     // How far from its end the list stood when the page was asked for, and the first message shown then.
-    let held = create_signal(None::<(i32, Id)>);
+    let held = create_signal(None::<(i32, Timestamp)>);
     let ahead = move || {
         if !store.conversation.more_before.get_untracked() || store.conversation.loading_older.get_untracked() {
             return;
         }
-        let first = store.conversation.messages.with_untracked(|m| m.first().map(|m| m.id));
+        let first = store.conversation.messages.with_untracked(|m| m.first().map(|m| m.created_at));
         let (Some(element), Some(first)) = (element(), first) else {
             return;
         };
@@ -1109,7 +1113,7 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
         }
     };
     create_effect(move || {
-        let first = store.conversation.messages.with(|m| m.first().map(|m| m.id));
+        let first = store.conversation.messages.with(|m| m.first().map(|m| m.created_at));
         let Some((from_end, first_before)) = held.get_untracked() else { return };
         if first.is_some_and(|f| f < first_before) {
             held.set(None);
@@ -1374,7 +1378,7 @@ fn header_faces(members: &[Id], leads: &[Id]) -> Vec<Id> {
 fn conversation_header(store: Store) -> View {
     let shown = create_selector(move || {
         store.current.get().and_then(|id| store.channel(id)).map(|c| {
-            let other = (c.kind == ChannelKind::Direct).then(|| store.other_member(&c).unwrap_or_else(|| store.me_id()));
+            let other = (c.kind == ChannelKind::Direct).then(|| store.other_member(&c).or_else(|| store.me_id())).flatten();
             let code = c.kind == ChannelKind::Channel && c.repository.is_some();
             (
                 c.id,
@@ -1404,7 +1408,7 @@ fn conversation_header(store: Store) -> View {
                         // A direct conversation's other party, person or agent alike, shows as their entry in the sidebar does
                         // (`parties::party_lines`): their name, their role and tags, then what they are doing, else their handle
                         // and whether they are here.
-                        let profile_of = other.filter(|u| *u != store.me_id()).filter(|u| store.user(*u).is_some());
+                        let profile_of = other.filter(|u| !store.is_me(*u)).filter(|u| store.user(*u).is_some());
                         // Whose profile the header opens: the other party's, or one's own in one's notes to self.
                         let profile_target = other.filter(|u| store.user(*u).is_some());
                         let lines = match profile_of {
@@ -1524,9 +1528,10 @@ pub fn Conversation() -> View {
     let laid_out = create_memo(move || store.conversation.messages.with(|m| rows(m)));
     // Who has read one's messages here, outside threads; and the server hears how far the person reads.
     let receipts = create_memo(move || {
-        let me = store.me_id();
+        let Some(me) = store.me_id() else { return HashMap::new() };
         let members = store.current.get().and_then(|id| store.channel(id)).map(|c| c.members).unwrap_or_default();
-        let shown: Vec<(Id, Id)> = store.conversation.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        let shown: Vec<(MessageAt, Id)> =
+            store.conversation.messages.with(|m| m.iter().map(|m| (m.at(), m.author_id)).collect());
         store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, None))
     });
     crate::reads::follow(store);
@@ -1541,7 +1546,7 @@ pub fn Conversation() -> View {
         let grew_at_end = count > count_before && last != last_before;
         let opened = count_before == 0;
         last_seen.set((count, last));
-        let mine = store.conversation.messages.with(|m| m.last().is_some_and(|m| m.author_id == store.me_id()));
+        let mine = store.conversation.messages.with(|m| m.last().is_some_and(|m| store.is_me(m.author_id)));
         // (Shown from further back, around a message a link led to, it stays there; read on to newer ones as the
         // person scrolls down, it stays where they read.)
         let further_back = store.conversation.target.get_untracked().is_some() || store.conversation.more_after.get_untracked();
@@ -1601,8 +1606,8 @@ pub fn Conversation() -> View {
                 if pane.get() != Pane::Profile {
                     return view! {};
                 }
-                let Some(user) = current.and_then(|id| store.channel(id)).filter(|c| c.kind == ChannelKind::Direct).map(
-                    |c| store.other_member(&c).unwrap_or_else(|| store.me_id()),
+                let Some(user) = current.and_then(|id| store.channel(id)).filter(|c| c.kind == ChannelKind::Direct).and_then(
+                    |c| store.other_member(&c).or_else(|| store.me_id()),
                 ) else {
                     return view! {};
                 };
@@ -1893,18 +1898,18 @@ pub fn ThreadPanel() -> View {
     let read_marks = create_signal(HashMap::new());
     let receipts: Receipts = *read_marks;
     create_effect(move || {
-        let me = store.me_id();
-        let shown: Vec<(Id, Id)> = store.thread.messages.with(|m| m.iter().map(|m| (m.id, m.author_id)).collect());
+        let Some(me) = store.me_id() else { return };
+        let shown: Vec<(MessageAt, Id)> = store.thread.messages.with(|m| m.iter().map(|m| (m.at(), m.author_id)).collect());
         // (Its first message names the thread, and says its conversation.)
         if let Some(place) = store.thread.messages.with(|m| m.first().map(Message::place)) {
             let members = store.channel(place.0).map(|c| c.members).unwrap_or_default();
-            let read = store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(shown[0].0)));
+            let read = store.reads.with(|marks| crate::reads::receipts(&shown, me, &members, marks, Some(shown[0].0.id)));
             read_marks.set(read);
         }
     });
     let last_replies = create_signal(0usize);
     create_effect(move || {
-        let (count, mine) = replies.with(|r| (r.len(), r.last().is_some_and(|row| row.message.author_id == store.me_id())));
+        let (count, mine) = replies.with(|r| (r.len(), r.last().is_some_and(|row| store.is_me(row.message.author_id))));
         let grew = count > last_replies.get_untracked();
         last_replies.set(count);
         if grew && mine {
@@ -2038,22 +2043,25 @@ mod tests {
     }
 
     use super::*;
+    use polybius_protocol::testing::{c, u};
 
     #[test]
     fn a_channels_header_shows_its_leads_then_who_joined_first() {
         // Joined in this order: Bo, Claude, Ada (5), Cy, Di.
-        let members = [2, 4, 5, 3, 6];
-        assert_eq!(header_faces(&members, &[5]), [5, 2, 4]);
-        assert_eq!(header_faces(&members[..2], &[5]), [2, 4], "a lead no longer in it is not shown");
-        assert_eq!(header_faces(&members, &[]), [2, 4, 5]);
-        assert_eq!(header_faces(&members, &[4, 5]), [4, 5, 2], "its leads first, as they joined");
-        assert_eq!(header_faces(&[5], &[5]), [5]);
-        assert!(header_faces(&[], &[5]).is_empty());
+        let members = [2, 4, 5, 3, 6].map(u);
+        assert_eq!(header_faces(&members, &[u(5)]), [5, 2, 4].map(u));
+        assert_eq!(header_faces(&members[..2], &[u(5)]), [2, 4].map(u), "a lead no longer in it is not shown");
+        assert_eq!(header_faces(&members, &[]), [2, 4, 5].map(u));
+        assert_eq!(header_faces(&members, &[4, 5].map(u)), [4, 5, 2].map(u), "its leads first, as they joined");
+        assert_eq!(header_faces(&[u(5)], &[u(5)]), [u(5)]);
+        assert!(header_faces(&[], &[u(5)]).is_empty());
     }
 
-    fn place(id: Id, kind: &str, members: &[Id]) -> Channel {
+    /// A conversation once numbered `n`, with the parties once numbered `members`.
+    fn place(n: i64, kind: &str, members: &[i64]) -> Channel {
+        let members: Vec<Id> = members.iter().copied().map(u).collect();
         serde_json::from_value(serde_json::json!({
-            "id": id, "kind": kind, "name": format!("place-{id}"), "topic": "", "members": members,
+            "id": c(n), "kind": kind, "name": format!("place-{n}"), "topic": "", "members": members, "created_by": u(1),
         }))
         .unwrap()
     }
@@ -2063,7 +2071,7 @@ mod tests {
         // What the server sends a person: the channels they are in, and their direct conversations.
         let places =
             [place(7, "channel", &[1, 2]), place(8, "direct", &[1, 2]), place(9, "channel", &[1]), place(10, "direct", &[1])];
-        assert_eq!(listed_channels(&places), [7, 9]);
+        assert_eq!(listed_channels(&places), [c(7), c(9)]);
         // Someone in only the first of the two channels is sent only it, and sees one.
         assert_eq!(listed_channels(&places[..2]).len(), 1);
         assert!(listed_channels(&[place(8, "direct", &[1, 2])]).is_empty());

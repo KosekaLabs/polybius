@@ -51,13 +51,13 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
     let id = id_in(arguments, "message")?.ok_or("Give the message's id, as `message`.")?;
     let text = arguments["text"].as_str().unwrap_or_default().trim();
     super::clock::refused(text, "edited")?;
-    super::numbers::refused(text, "edited")?;
+    super::message_names::refused(text, "edited")?;
     let (message, said) = own(state, caller, id).await?;
     if text.is_empty() && message.attachments.is_empty() {
         return Err("A message cannot be left empty: delete it instead.".into());
     }
     let form = EditMessage { body: marks_back(text, &message.attachments), attachments: Vec::new(), remove: Vec::new() };
-    let edited = crate::chat::edit_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(id), Json(form))
+    let edited = crate::chat::edit_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(polybius_protocol::Named::Id(id)), Json(form))
         .await
         .map_err(|e| format!("It could not be edited: {e}"))?
         .0;
@@ -91,7 +91,7 @@ pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value)
             "Others replied in its thread ({others}): deleting it would delete their replies too. Edit it instead."
         ));
     }
-    crate::chat::delete_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(id))
+    crate::chat::delete_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(polybius_protocol::Named::Id(id)))
         .await
         .map_err(|e| format!("It could not be deleted: {e}"))?;
     Ok(json!({ "deleted": id, "in": said, "thread": message.thread_root }))
@@ -102,6 +102,8 @@ mod tests {
     use polybius_protocol::NewMessage;
 
     use super::*;
+
+    use crate::ids::c;
     use crate::agent_tools::tests::caller;
 
     #[tokio::test]
@@ -115,8 +117,8 @@ mod tests {
             anchor: None,
         };
         // In #team (Bo, Cy, the agent): the agent's message, and Bo's.
-        let (mine, _) = crate::chat::post_anchored(&state, 3, agent, say("The build is red.", None), None).await.unwrap();
-        let (theirs, _) = crate::chat::post_anchored(&state, 3, bo, say("Thanks.", None), None).await.unwrap();
+        let (mine, _) = crate::chat::post_anchored(&state, c(3), agent, say("The build is red.", None), None).await.unwrap();
+        let (theirs, _) = crate::chat::post_anchored(&state, c(3), bo, say("Thanks.", None), None).await.unwrap();
         let ask = caller(&users, 1);
         let edited = edit(&state, &ask, &json!({ "message": mine.id, "text": "The build is green." })).await.unwrap();
         assert_eq!((edited["edited"].as_bool(), edited["in"].as_str()), (Some(true), Some("#team")));
@@ -133,15 +135,15 @@ mod tests {
         assert!(delete(&state, &ask, &json!({ "message": theirs.id })).await.unwrap_err().contains("not yours"));
         // A thread of its own with Bo's reply in it stays; its own reply goes.
         let (reply, _) =
-            crate::chat::post_anchored(&state, 3, agent, say("Fixed in a1b2c3.", Some(mine.id)), None).await.unwrap();
-        let (_, _) = crate::chat::post_anchored(&state, 3, bo, say("Great.", Some(mine.id)), None).await.unwrap();
+            crate::chat::post_anchored(&state, c(3), agent, say("Fixed in a1b2c3.", Some(mine.id)), None).await.unwrap();
+        let (_, _) = crate::chat::post_anchored(&state, c(3), bo, say("Great.", Some(mine.id)), None).await.unwrap();
         let kept = delete(&state, &ask, &json!({ "message": mine.id })).await.unwrap_err();
         assert!(kept.contains("their replies"), "{kept}");
         let gone = delete(&state, &ask, &json!({ "message": reply.id })).await.unwrap();
-        assert_eq!((gone["deleted"].as_i64(), gone["thread"].as_i64()), (Some(reply.id), Some(mine.id)));
+        assert_eq!((gone["deleted"].as_str(), gone["thread"].as_str()), (Some(reply.id.as_str()), Some(mine.id.as_str())));
         assert!(crate::chat::message_by_id(&state.db, reply.id).await.unwrap().is_none());
         // A message of its own with no one else's reply goes.
-        let (alone, _) = crate::chat::post_anchored(&state, 3, agent, say("Wrong place.", None), None).await.unwrap();
+        let (alone, _) = crate::chat::post_anchored(&state, c(3), agent, say("Wrong place.", None), None).await.unwrap();
         delete(&state, &ask, &json!({ "message": alone.id })).await.unwrap();
         assert!(crate::chat::message_by_id(&state.db, alone.id).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(data);
@@ -149,8 +151,9 @@ mod tests {
 
     #[test]
     fn files_named_in_the_text_go_back_to_their_marks() {
+        let seven = crate::ids::f(7);
         let files = [Attachment {
-            id: 7,
+            id: seven,
             name: "plan.png".into(),
             mime: "image/png".into(),
             size: 1,
@@ -158,7 +161,7 @@ mod tests {
             duration_ms: None,
             transcript: None,
         }];
-        let mark = marks::mark(7);
+        let mark = marks::mark(seven);
         assert_eq!(marks_back("See [attached: plan.png] here", &files), format!("See {mark} here"));
         assert_eq!(marks_back("See [attached: plan.png, at /in/plan.png].", &files), format!("See {mark}."));
         assert_eq!(marks_back("[attached: other.png] and [x", &files), "[attached: other.png] and [x");

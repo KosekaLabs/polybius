@@ -444,6 +444,7 @@ pub fn gpu_told(args: &[OsString], instructions: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     #[test]
     fn the_cards_devices_and_what_drivers_read_are_given() {
@@ -566,7 +567,7 @@ mod tests {
         assert_eq!(kept[3].channel, None, "read only, it needs no channel");
         let twice = vec![folder(&root.join("srv/runs"), false, None), folder(&root.join("srv/latest"), true, None)];
         assert!(cleaned(twice, &[], &channels, &state.layout, Some(&home), &[]).unwrap_err().contains("twice"));
-        let nowhere = vec![folder(&root.join("srv/runs"), true, Some(4))];
+        let nowhere = vec![folder(&root.join("srv/runs"), true, Some(c(4)))];
         assert!(cleaned(nowhere, &[], &channels, &state.layout, Some(&home), &[]).is_err(), "a direct conversation is no channel");
         assert!(cleaned(vec![folder(&data, false, None)], &[], &channels, &state.layout, Some(&home), &[]).is_err());
         // A folder given before that may no longer be given (here the workspace's own, as a folder that moved into it
@@ -657,7 +658,7 @@ mod tests {
         let spec = format!("{tools}:rw");
         assert_eq!(folders_with(&state, agent.id, Some(&spec)).await.unwrap().len(), 1);
         assert_eq!(folders_with(&state, agent.id, Some(&format!("{runs},{tools}"))).await.unwrap().len(), 1);
-        assert!(folders_with(&state, 99, Some(&spec)).await.unwrap().is_empty(), "another agent starts with none");
+        assert!(folders_with(&state, u(99), Some(&spec)).await.unwrap().is_empty(), "another agent starts with none");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);

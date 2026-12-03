@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Message};
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Kind, Message, Named};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
@@ -25,7 +25,7 @@ use tower_http::services::ServeFile;
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
 };
 
@@ -301,17 +301,17 @@ pub async fn store_from(
         }
     };
     let size = i64::try_from(size).unwrap_or(i64::MAX);
-    let id = {
+    let id = crate::ids::new();
+    {
         let conn = state.db.conn().await;
         conn.execute(
-            "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
-            (uploader, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
+            "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+            (id, uploader, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, now()),
         )
         .await
         .map_err(|e| format!("The file could not be kept ({e})."))?;
-        conn.last_insert_rowid()
-    };
+    }
     if let Err(e) = temporary.persist(&file_path(&state.layout.files(), id)).await {
         tracing::error!("Could not store the agent's file {id}: {e}");
         let _ = state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await;
@@ -345,7 +345,7 @@ fn kind_name(kind: AttachmentKind) -> &'static str {
 
 fn attachment_from(row: &turso::Row) -> turso::Result<Attachment> {
     Ok(Attachment {
-        id: row.get(0)?,
+        id: row.id(0)?,
         name: row.get(1)?,
         mime: row.get(2)?,
         size: row.get(3)?,
@@ -357,7 +357,24 @@ fn attachment_from(row: &turso::Row) -> turso::Result<Attachment> {
 
 /// Where an attachment's bytes live.
 pub fn file_path(files: &FsPath, id: Id) -> PathBuf {
-    files.join(id.to_string())
+    files.join(id.as_str())
+}
+
+/// Gives each attachment's stored file (and its page, drawn or not) the name of its identifier where it still has the
+/// name of the number it had before identifiers (see `renumber::messages`), its old name kept as a link to it (for a
+/// version before, put back by a rollback), as every file named by a number is (see `layout`). Run as the server
+/// starts, before anything reads a file; never writes over a file, and leaves what is not an attachment's.
+pub fn name_files_by_identifier(files: &FsPath) {
+    crate::layout::rename_keeping_links(
+        files,
+        |name| {
+            let rest = name.trim_start_matches(|c: char| c.is_ascii_digit());
+            matches!(rest, "" | ".page.png" | ".page.none")
+                .then(|| crate::layout::file_named_by_identifier(name, "", polybius_protocol::Kind::Attachment))
+                .flatten()
+        },
+        std::fs::FileType::is_file,
+    );
 }
 
 /// Fills in the attachments of `messages`, read in one query.
@@ -368,16 +385,18 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     let ids: Vec<Id> = messages.iter().map(|m| m.id).collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
     let conn = db.conn().await;
+    // (In the order they were uploaded.)
     let mut rows = conn
         .query(
             format!(
-                "SELECT {ATTACHMENT_COLUMNS}, message_id FROM attachments WHERE message_id IN ({placeholders}) ORDER BY id"
+                "SELECT {ATTACHMENT_COLUMNS}, message_id FROM attachments WHERE message_id IN ({placeholders})
+                 ORDER BY created_at, rowid"
             ),
             turso::params_from_iter(ids),
         )
         .await?;
     while let Some(row) = rows.next().await? {
-        let message_id: Id = row.get(7)?;
+        let message_id = row.id(7)?;
         let attachment = attachment_from(&row)?;
         if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
             message.attachments.push(attachment);
@@ -457,7 +476,7 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            ids.push(row.get::<Id>(0)?);
+            ids.push(row.id(0)?);
         }
         drop(rows);
         // (Where people stopped in its voice messages goes with them, and who fetched them.)
@@ -489,7 +508,7 @@ pub(crate) async fn take_off_channel(conn: &turso::Connection, channel_id: Id) -
     let mut ids = Vec::new();
     let mut rows = conn.query(of_channel, [channel_id]).await?;
     while let Some(row) = rows.next().await? {
-        ids.push(row.get::<Id>(0)?);
+        ids.push(row.id(0)?);
     }
     drop(rows);
     for table in KEPT_OF_ATTACHMENTS {
@@ -603,21 +622,17 @@ pub async fn upload(
         _ => file_length,
     };
 
-    let inserted = {
+    let id = crate::ids::new();
+    {
         let conn = state.db.conn().await;
-        match conn
-            .execute(
-                "INSERT INTO attachments (uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                (me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, i64::from(measured.is_some() || kind == AttachmentKind::File), now()),
-            )
-            .await
-        {
-            Ok(_) => Ok(conn.last_insert_rowid()),
-            Err(e) => Err(e),
-        }
-    };
-    let id = inserted?;
+        let measured = i64::from(measured.is_some() || kind == AttachmentKind::File);
+        conn.execute(
+            "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, duration_ms, length_measured, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (id, me.id, name.as_str(), mime.as_str(), size, kind_name(kind), duration_ms, measured, now()),
+        )
+        .await?;
+    }
     if let Err(e) = temporary.persist(&file_path(&state.layout.files(), id)).await {
         tracing::error!("Could not store the upload {id}: {e}");
         state.db.conn().await.execute("DELETE FROM attachments WHERE id = ?1", [id]).await?;
@@ -637,7 +652,7 @@ pub(crate) async fn attachment_by_id(db: &Db, id: Id) -> ApiResult<Option<(Attac
         .query(format!("SELECT {ATTACHMENT_COLUMNS}, uploader_id, message_id FROM attachments WHERE id = ?1"), [id])
         .await?;
     Ok(match rows.next().await? {
-        Some(row) => Some((attachment_from(&row)?, row.get(7)?, row.get(8)?)),
+        Some(row) => Some((attachment_from(&row)?, row.id(7)?, row.id_if_any(8)?)),
         None => None,
     })
 }
@@ -660,9 +675,10 @@ pub async fn in_draft_for(state: &AppState, uploader: Id, id: Id, reader: Id) ->
 pub async fn serve(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {
@@ -756,7 +772,8 @@ static DRAWING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// `GET /api/files/{id}/page`: a document's page, for its miniature and its preview, to whoever may read the file: a
 /// Markdown document's beginning (as text, the app renders it), a PDF's first page (a PNG, drawn once and kept beside
 /// the file). Not a download: it is not counted as one.
-pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
+pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Named>) -> ApiResult<Response> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {
@@ -859,9 +876,10 @@ fn first_page(bytes: Vec<u8>) -> Option<Vec<u8>> {
 pub async fn edit_transcript(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     Json(form): Json<EditTranscript>,
 ) -> ApiResult<Json<Attachment>> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     if uploader != me.id {
@@ -887,8 +905,9 @@ pub async fn edit_transcript(
 pub async fn attachment(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
 ) -> ApiResult<Json<Attachment>> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {
@@ -935,6 +954,33 @@ pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::f;
+
+    /// A stored file named by its attachment's number before identifiers is named by its identifier, its page too, the
+    /// old names kept as links to them; what is no attachment's stays as it is.
+    #[test]
+    fn stored_files_are_named_by_their_identifiers_their_old_names_kept_as_links() {
+        let files = std::env::temp_dir().join(format!("polybius-files-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&files);
+        std::fs::create_dir_all(&files).unwrap();
+        for (name, text) in [("7", "bytes"), ("7.page.png", "page"), ("notes.txt", "other"), ("0", "none")] {
+            std::fs::write(files.join(name), text).unwrap();
+        }
+        name_files_by_identifier(&files);
+        assert_eq!(std::fs::read_to_string(file_path(&files, f(7))).unwrap(), "bytes");
+        assert_eq!(std::fs::read_to_string(files.join(format!("{}.page.png", f(7)))).unwrap(), "page");
+        for old in ["7", "7.page.png"] {
+            assert!(std::fs::symlink_metadata(files.join(old)).unwrap().is_symlink(), "{old}");
+        }
+        assert_eq!(std::fs::read_to_string(files.join("7")).unwrap(), "bytes", "a version before still reads it");
+        for kept in ["notes.txt", "0"] {
+            assert!(std::fs::symlink_metadata(files.join(kept)).unwrap().is_file(), "{kept}");
+        }
+        // (Once more, at the next start: nothing changes.)
+        name_files_by_identifier(&files);
+        assert_eq!(std::fs::read_to_string(file_path(&files, f(7))).unwrap(), "bytes");
+        let _ = std::fs::remove_dir_all(&files);
+    }
 
     #[test]
     fn an_svg_is_told_by_its_start_and_shown_as_a_picture() {
@@ -999,23 +1045,23 @@ mod tests {
         let (good, bad) = (files.join("1"), files.join("2"));
         std::fs::write(&good, one_page_pdf()).unwrap();
         std::fs::write(&bad, b"not a pdf").unwrap();
-        let drawn = pdf_page(files, 1, &good).await.expect("drawn");
-        assert_eq!(std::fs::read(page_path(files, 1)).unwrap(), drawn, "kept beside the file");
+        let drawn = pdf_page(files, f(1), &good).await.expect("drawn");
+        assert_eq!(std::fs::read(page_path(files, f(1))).unwrap(), drawn, "kept beside the file");
         // Kept: the file itself changed, the page is what was drawn.
         std::fs::write(&good, b"changed").unwrap();
-        assert_eq!(pdf_page(files, 1, &good).await, Some(drawn));
-        assert_eq!(pdf_page(files, 2, &bad).await, None);
-        assert!(no_page_path(files, 2).exists());
+        assert_eq!(pdf_page(files, f(1), &good).await, Some(drawn));
+        assert_eq!(pdf_page(files, f(2), &bad).await, None);
+        assert!(no_page_path(files, f(2)).exists());
         // Its file removed, its page goes with it.
-        remove_stored(files, &[1, 2]).await;
-        assert!(!page_path(files, 1).exists() && !no_page_path(files, 2).exists());
+        remove_stored(files, &[f(1), f(2)]).await;
+        assert!(!page_path(files, f(1)).exists() && !no_page_path(files, f(2)).exists());
         let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn markdown_and_pdf_files_show_as_pages() {
         let file = |name: &str, mime: &str| Attachment {
-            id: 1,
+            id: f(1),
             name: name.into(),
             mime: mime.into(),
             size: 1,

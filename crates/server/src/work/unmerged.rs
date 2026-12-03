@@ -12,7 +12,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use polybius_protocol::{Id, User};
 
-use crate::{AppState, jobs::Place};
+use crate::{AppState, db::RowIds, jobs::Place};
 
 /// How many branches the agent is told of at once (the others are counted).
 const TOLD_AT_MOST: usize = 20;
@@ -36,7 +36,6 @@ pub(crate) struct Unmerged {
 
 /// Keeps a branch the agent's work went onto.
 pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
-    let (place_channel, place_thread) = unmerged.place.map_or((0, 0), |(channel, thread)| (channel, thread.unwrap_or(0)));
     let conn = state.db.conn().await;
     let kept = conn
         .execute(
@@ -47,8 +46,8 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
                 unmerged.branch.as_str(),
                 unmerged.why.as_str(),
                 unmerged.files.join("\n"),
-                place_channel,
-                place_thread,
+                crate::db::key_of(unmerged.place.map(|p| p.0)),
+                crate::db::key_of(unmerged.place.and_then(|p| p.1)),
                 crate::db::now(),
             ),
         )
@@ -91,8 +90,8 @@ async fn kept(state: &AppState, channel: Option<Id>) -> Vec<Unmerged> {
     let rows = conn
         .query(
             "SELECT channel_id, branch, why, files, place_channel, place_thread FROM agent_branches
-             WHERE ?1 = 0 OR channel_id = ?1 ORDER BY created_at, branch",
-            [channel.unwrap_or(0)],
+             WHERE ?1 = '' OR channel_id = ?1 ORDER BY created_at, branch",
+            [crate::db::key_of(channel)],
         )
         .await;
     let mut rows = match rows {
@@ -106,13 +105,13 @@ async fn kept(state: &AppState, channel: Option<Id>) -> Vec<Unmerged> {
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> Result<Unmerged, turso::Error> {
             let files: String = row.get(3)?;
-            let (place_channel, place_thread): (Id, Id) = (row.get(4)?, row.get(5)?);
+            let (place_channel, place_thread) = (row.id_if_any(4)?, row.id_if_any(5)?);
             Ok(Unmerged {
-                channel: row.get(0)?,
+                channel: row.id(0)?,
                 branch: row.get(1)?,
                 why: row.get(2)?,
                 files: files.lines().filter(|f| !f.is_empty()).map(str::to_owned).collect(),
-                place: (place_channel != 0).then_some((place_channel, (place_thread != 0).then_some(place_thread))),
+                place: place_channel.map(|channel| (channel, place_thread)),
             })
         };
         match read() {

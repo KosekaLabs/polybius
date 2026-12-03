@@ -1472,7 +1472,7 @@ fn contained(
     set("POLYBIUS_BUILD_LOCK", view::BUILD_LOCK.as_ref());
     set("POLYBIUS_WORK", view::WORKSPACE.as_ref());
     if session {
-        set("POLYBIUS_SESSION", format!("{}-{}", place.0, place.1.unwrap_or(0)).as_ref());
+        set("POLYBIUS_SESSION", crate::layout::place_name(place).as_ref());
     }
     // This program, read only, for the MCP server the container runs it as (the workspace tools), and its socket.
     if let Some(agent_tools) = agent_tools {
@@ -1844,10 +1844,12 @@ pub async fn end_agent_work(agent: Id, who: &str, within: Duration) {
 /// transcripts, and `inbox/<channel>-<thread>`, its messages' files), which hold its messages too. Nothing is followed
 /// through a link an agent left there.
 pub async fn forget_copies(state: &AppState, channel: &Channel) {
-    let (copies, agents, id) = (state.layout.channel_copies(channel), state.layout.agents(), channel.id);
+    let (copies, agents) = (state.layout.channel_copies(channel), state.layout.agents());
+    // (An earlier version named those by the channel's number.)
+    let number = crate::renumber::number_of(&state.db, polybius_protocol::Kind::Channel, channel.id).await;
     let removed = tokio::task::spawn_blocking(move || {
         let mut doomed = vec![copies];
-        doomed.extend(places_of_before(&agents, id));
+        doomed.extend(number.map(|n| places_of_before(&agents, n)).unwrap_or_default());
         let mut whole = true;
         for path in doomed {
             // (A link is removed, never followed; a folder is emptied without following the links in it.)
@@ -1865,20 +1867,21 @@ pub async fn forget_copies(state: &AppState, channel: &Channel) {
     })
     .await;
     if !matches!(removed, Ok(true)) {
-        tracing::error!("The agents' copies of channel {id} could not all be removed");
+        tracing::error!("The agents' copies of channel {} could not all be removed", channel.id);
     }
 }
 
-/// The folders an earlier version's per-place sessions kept for the places of channel `id`, in each agent's folder
-/// under `agents`: `sessions/<id>-<thread>` and `inbox/<id>-<thread>` (never `inbox/session`, the one session's own).
-fn places_of_before(agents: &FsPath, id: Id) -> Vec<PathBuf> {
+/// The folders an earlier version's per-place sessions kept for the places of the channel numbered `number` then, in
+/// each agent's folder under `agents`: `sessions/<number>-<thread>` and `inbox/<number>-<thread>` (never
+/// `inbox/session`, the one session's own).
+fn places_of_before(agents: &FsPath, number: i64) -> Vec<PathBuf> {
     let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(folder)
             .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
             .unwrap_or_default()
     };
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let prefix = format!("{id}-");
+    let prefix = format!("{number}-");
     let mut found = Vec::new();
     for (_, agent) in entries(agents) {
         if !std::fs::symlink_metadata(&agent).is_ok_and(|m| m.is_dir()) {
@@ -2723,6 +2726,7 @@ fn merged_in_words(subjects: &[String], agent: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::ids::{c, m, u};
     #[test]
     fn a_deleted_channels_places_of_before_are_found_in_every_agents_folder() {
         let root = std::env::temp_dir().join(format!("polybius-places-before-{}", std::process::id()));
@@ -2832,7 +2836,7 @@ pub(crate) mod tests {
     /// Who git writes as when the agent (3) commits, as the author `author` (none: itself), with the agent the
     /// committer.
     async fn agent_as(state: &AppState, author: Option<&Identity>) -> Vec<(String, String)> {
-        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let agent = Identity::of(&me, &state.public_origin);
         agent.making(author.unwrap_or(&agent))
     }
@@ -2847,11 +2851,15 @@ pub(crate) mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('claude', 'Claude', 'agent', 1, 0);
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'claude', 'Claude', 'agent', 1, 3);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';",
-            )
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
+            ))
             .await
             .unwrap();
         (state, data)
@@ -2859,17 +2867,13 @@ pub(crate) mod tests {
 
     /// A channel (with its admin in it) whose repository holds `files` on dev, a working tree of it, and the commit.
     pub(super) async fn channel_with(state: &AppState, name: &str, files: &[(&str, &str)]) -> (Channel, PathBuf, PathBuf, String) {
-        let id = {
+        let id = crate::ids::new();
+        {
             let conn = state.db.conn().await;
-            conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
-                .await
-                .unwrap();
-            let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
-            let id: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-            drop(rows);
-            conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 1, 0)", [id]).await.unwrap();
-            id
-        };
+            let made = "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', ?2, ?3, 0)";
+            conn.execute(made, (id, name, u(1))).await.unwrap();
+            conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (id, u(1))).await.unwrap();
+        }
         let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
         let repo = state.git.path_of(id);
         state.git.init(&repo, "dev").await.unwrap();
@@ -2919,7 +2923,7 @@ pub(crate) mod tests {
         landing: Landing,
         place: crate::jobs::Place,
     ) -> Landed {
-        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let copy = Copy {
             channel: channel.clone(),
             repo: repo.to_path_buf(),
@@ -2966,7 +2970,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_agents_work_lands_on_dev_fast_forward_or_merged_logs_and_all() {
         let (state, data) = landing_workspace("main").await;
-        let place = (1, None);
+        let place = (c(1), None);
         let start = [("Log.md", LOG), ("notes/DevLog.md", LOG), ("a.rs", "fn a() {}\n"), ("b.md", "b\n")];
 
         // Nothing moved on dev: its branch moves forward to the agent's commits.
@@ -3045,7 +3049,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_real_clash_goes_onto_a_branch_said_loudly_and_listed_until_merged() {
         let (state, data) = landing_workspace("clash").await;
-        let (here, elsewhere) = ((1, Some(40)), (1, None));
+        let (here, elsewhere) = ((c(1), Some(m(40))), (c(1), None));
         let start = [("Log.md", LOG), ("a.rs", "fn a() {}\n")];
         let (channel, repo, tree, base) = channel_with(&state, "polybius", &start).await;
         let ours = format!("{LOG}\n## Two\n\n- the agent's\n");
@@ -3101,9 +3105,9 @@ pub(crate) mod tests {
 
         // The agent is told of both as its turns begin, where it may change the channel; the one from where it is now
         // marked as such.
-        let admin = crate::auth::user_by_id(&state.db, 1).await.unwrap().unwrap();
-        let member = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let admin = crate::auth::user_by_id(&state.db, u(1)).await.unwrap().unwrap();
+        let member = crate::auth::user_by_id(&state.db, u(2)).await.unwrap().unwrap();
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let told = unmerged::told(&state, &claude, &admin, here).await.unwrap();
         // (Its repository as the agent's container shows it.)
         let shown = view::repository(&view::name(&channel));
@@ -3152,7 +3156,7 @@ pub(crate) mod tests {
         let told_of = |words: &'static str| {
             let state = state.clone();
             async move {
-                crate::told::logged(&state, 3, None, None, 50)
+                crate::told::logged(&state, u(3), None, None, 50)
                     .await
                     .into_iter()
                     .filter(|n| n.words.contains(words))
@@ -3234,7 +3238,7 @@ pub(crate) mod tests {
         place: crate::jobs::Place,
         asked_for: Option<&User>,
     ) -> Landed {
-        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let copy = Copy {
             channel: channel.clone(),
             repo: repo.to_path_buf(),
@@ -3277,13 +3281,13 @@ pub(crate) mod tests {
         // Bo leads the channel; Cy is a member of it, and neither is a head.
         {
             let conn = state.db.conn().await;
-            conn.execute("INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('cy', 'Cy', 'member', 0, 0)", ())
-                .await
-                .unwrap();
-            conn.execute("INSERT INTO members (channel_id, user_id, joined_at, role) VALUES (?1, 2, 0, 'lead')", [channel.id])
-                .await
-                .unwrap();
-            conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 4, 0)", [channel.id]).await.unwrap();
+            let cy = "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                      VALUES (?1, 'cy', 'Cy', 'member', 0, 4)";
+            conn.execute(cy, [u(4)]).await.unwrap();
+            let lead = "INSERT INTO members (channel_id, user_id, joined_at, role) VALUES (?1, ?2, 0, 'lead')";
+            conn.execute(lead, (channel.id, u(2))).await.unwrap();
+            let member = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+            conn.execute(member, (channel.id, u(4))).await.unwrap();
         }
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
@@ -3302,7 +3306,7 @@ pub(crate) mod tests {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
-                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
+                crate::told::logged(&state, u(3), None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
             }
         };
         let own = agent_as(&state, None).await;
@@ -3411,8 +3415,8 @@ pub(crate) mod tests {
         };
         let (state, data) = landing_workspace("guard").await;
         let (channel, repo, tree, base) = channel_with(&state, "guard", &[("a.rs", "fn a() {}\n")]).await;
-        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
-        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+        state.db.conn().await.execute(joined, (channel.id, u(2))).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
@@ -3511,7 +3515,7 @@ pub(crate) mod tests {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
-                crate::told::logged(&state, 3, None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
+                crate::told::logged(&state, u(3), None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
             }
         };
         let told = decided_told(id).await.unwrap();
@@ -3639,7 +3643,7 @@ pub(crate) mod tests {
         let (channel, repo, tree, base) = channel_with(&state, "rights", &[("a.md", "a\n")]).await;
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (&users[0], &users[1], &users[2]);
-        let place = (channel.id, Some(77));
+        let place = (channel.id, Some(m(77)));
         let identity = Identity::of(claude, &state.public_origin);
         let as_agent = agent_as(&state, None).await;
         let repo_text = repo.to_string_lossy().into_owned();
@@ -3709,12 +3713,12 @@ pub(crate) mod tests {
     async fn the_agents_commits_come_in_signed_by_whom_they_are_for_or_by_itself() {
         let (state, data) = landing_workspace("signed").await;
         let (channel, repo, tree, base) = channel_with(&state, "signed", &[("a.rs", "fn a() {}\n")]).await;
-        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
-        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+        state.db.conn().await.execute(joined, (channel.id, u(2))).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
         let (bo, claude) = (
-            crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap(),
-            crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, u(2)).await.unwrap().unwrap(),
+            crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap(),
         );
         let place = (channel.id, None);
         let repo_text = repo.to_string_lossy().into_owned();
@@ -3830,10 +3834,10 @@ pub(crate) mod tests {
     async fn the_handles_in_the_agents_commits_name_whoever_held_them_when_each_was_made() {
         let (state, data) = landing_workspace("renamed").await;
         let (channel, repo, tree, base) = channel_with(&state, "renamed", &[("a.rs", "fn a() {}\n")]).await;
-        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
-        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+        state.db.conn().await.execute(joined, (channel.id, u(2))).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
-        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, u(2)).await.unwrap().unwrap();
         let host = crate::repos::host_of(&state.public_origin).to_owned();
         // The agent's session began as @claude; its commits are made an hour ago. The agent was renamed @claudia a
         // minute before them, Bo @bob a minute after.
@@ -3847,13 +3851,15 @@ pub(crate) mod tests {
             .await
             .execute(
                 "INSERT INTO handle_history (user_id, handle, since, until) VALUES
-                    (2, 'bo', 0, ?1), (2, 'bob', ?1, NULL), (3, 'claude', 0, ?2), (3, 'claudia', ?2, NULL)",
-                (bo_until, claude_until),
+                    (?3, 'bo', 0, ?1), (?3, 'bob', ?1, NULL), (?4, 'claude', 0, ?2), (?4, 'claudia', ?2, NULL)",
+                (bo_until, claude_until, u(2), u(3)),
             )
             .await
             .unwrap();
-        let renamed = "UPDATE users SET username = 'bob' WHERE id = 2; UPDATE users SET username = 'claudia' WHERE id = 3;";
-        state.db.conn().await.execute_batch(renamed).await.unwrap();
+        let renamed = "UPDATE users SET username = ?2 WHERE id = ?1";
+        for (who, handle) in [(u(2), "bob"), (u(3), "claudia")] {
+            state.db.conn().await.execute(renamed, (who, handle)).await.unwrap();
+        }
         crate::signing::write_allowed_signers(&state).await;
         let place = (channel.id, None);
 
@@ -3879,10 +3885,10 @@ pub(crate) mod tests {
     async fn a_commit_dated_when_someone_else_held_a_handle_is_never_theirs() {
         let (state, data) = landing_workspace("backdated").await;
         let (channel, repo, tree, base) = channel_with(&state, "backdated", &[("a.rs", "fn a() {}\n")]).await;
-        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
-        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+        state.db.conn().await.execute(joined, (channel.id, u(2))).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
-        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, u(2)).await.unwrap().unwrap();
         let host = crate::repos::host_of(&state.public_origin).to_owned();
         // Ada held @bo until a minute ago, when she became @ada and Bo (once @b) took it. A commit for Bo as
         // `bo@host`, dated an hour before, is not Bo's: its address was Ada's then.
@@ -3893,8 +3899,8 @@ pub(crate) mod tests {
             .await
             .execute(
                 "INSERT INTO handle_history (user_id, handle, since, until, from_creation) VALUES
-                    (1, 'bo', 0, ?1, 1), (1, 'ada', ?1, NULL, 0), (2, 'b', 0, ?1, 1), (2, 'bo', ?1, NULL, 0)",
-                [took],
+                    (?2, 'bo', 0, ?1, 1), (?2, 'ada', ?1, NULL, 0), (?3, 'b', 0, ?1, 1), (?3, 'bo', ?1, NULL, 0)",
+                (took, u(1), u(2)),
             )
             .await
             .unwrap();
@@ -3925,19 +3931,19 @@ pub(crate) mod tests {
         // hour ago.
         let now = crate::db::now();
         let (made, renamed) = (now - 2 * 3_600_000, now - 3_600_000);
-        let (here, other) = (state.workspace.id, state.workspace.id + 1);
+        let (here, other) = (state.workspace.id, crate::ids::w(2));
         state
             .accounts
             .conn()
             .await
             .execute(
                 "INSERT INTO handle_history (user_id, handle, since, until, from_creation, workspace_id) VALUES
-                    (3, 'claude', ?1, ?2, 1, ?3), (3, 'claudia', ?2, NULL, 0, ?3), (99, 'claude', ?4, NULL, 1, ?5)",
-                (made, renamed, here, now - 3 * 3_600_000, other),
+                    (?6, 'claude', ?1, ?2, 1, ?3), (?6, 'claudia', ?2, NULL, 0, ?3), (?7, 'claude', ?4, NULL, 1, ?5)",
+                (made, renamed, here, now - 3 * 3_600_000, other, u(3), u(99)),
             )
             .await
             .unwrap();
-        state.db.conn().await.execute("UPDATE users SET username = 'claudia' WHERE id = 3", ()).await.unwrap();
+        state.db.conn().await.execute("UPDATE users SET username = 'claudia' WHERE id = ?1", [u(3)]).await.unwrap();
         crate::signing::write_allowed_signers(&state).await;
         let place = (channel.id, None);
         // Its work as @claude, dated `at` (seconds), from a session begun before its rename.
@@ -4004,17 +4010,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_session_another_agent_started_brings_a_persons_commits_in_in_their_name() {
         let (state, data) = landing_workspace("for-everyone").await;
-        let added = "INSERT INTO users (username, display_name, role, is_agent, created_at) VALUES ('aria', 'Aria', 'agent', 1, 0)";
-        state.db.conn().await.execute(added, ()).await.unwrap();
+        let added = "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                     VALUES (?1, 'aria', 'Aria', 'agent', 1, 4)";
+        state.db.conn().await.execute(added, [u(4)]).await.unwrap();
         let (channel, repo, tree, base) = channel_with(&state, "everyone", &[("a.rs", "fn a() {}\n")]).await;
-        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
-        state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
+        let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
+        state.db.conn().await.execute(joined, (channel.id, u(2))).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
         let user = |id: Id| {
             let state = &state;
             async move { crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap() }
         };
-        let (bo, claude, aria) = (user(2).await, user(3).await, user(4).await);
+        let (bo, claude, aria) = (user(u(2)).await, user(u(3)).await, user(u(4)).await);
         let place = (channel.id, None);
         // The session's process began with another agent's message, Aria's: its copy as `set_up_with` makes it.
         let mut copy = Copy {
@@ -4056,11 +4063,11 @@ pub(crate) mod tests {
             extract::{Path, State},
         };
         let (state, data) = landing_workspace("credit").await;
-        let added = "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                     VALUES ('cy', 'Cy', 'member', 0, 0)";
-        state.db.conn().await.execute(added, ()).await.unwrap();
+        let added = "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                     VALUES (?1, 'cy', 'Cy', 'member', 0, 4)";
+        state.db.conn().await.execute(added, [u(4)]).await.unwrap();
         let (channel, repo, tree, base) = channel_with(&state, "credit", &[("a.rs", "fn a() {}\n")]).await;
-        for user in [2, 4] {
+        for user in [u(2), u(4)] {
             let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
             state.db.conn().await.execute(joined, (channel.id, user)).await.unwrap();
         }
@@ -4193,8 +4200,8 @@ pub(crate) mod tests {
         // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes", &[("a.rs", "fn a() {}\n")]).await;
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let place = (channel.id, Some(7));
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let place = (channel.id, Some(m(7)));
         let made = async || prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
         let lanes_of = async |copy: &Copy| {
             let listed = copy_git(&state, &copy.path, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[])
@@ -4252,9 +4259,9 @@ pub(crate) mod tests {
         // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-two", &[("a.rs", "fn a() {}\n")]).await;
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let made = async |thread: Id| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let made = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let lanes_of = async |copy: &Copy| {
             let listed = copy_git(&state, &copy.path, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], &[])
@@ -4263,7 +4270,7 @@ pub(crate) mod tests {
             listed.lines().map(str::to_owned).collect::<Vec<_>>()
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(5))))).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4313,9 +4320,9 @@ pub(crate) mod tests {
         // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-stay", &[("a.rs", "fn a() {}\n")]).await;
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: Id| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let own = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let shared = async || prepare_in(&state, &claude, channel.clone(), true, None).await.unwrap().unwrap();
         let at = async |copy: &Copy, lane: &str| {
@@ -4379,9 +4386,9 @@ pub(crate) mod tests {
         // (The agent's folders, which the chores' container shows: a piece of work's set-up makes them first.)
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-newest", &[("a.rs", "fn a() {}\n")]).await;
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: Id| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let own = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
         let at = async |copy: &Copy, lane: &str| git(copy, &["rev-parse", &format!("refs/heads/{lane}")]).await.ok();
@@ -4406,7 +4413,7 @@ pub(crate) mod tests {
             std::fs::write(records.join("commondir"), "../..\n").unwrap();
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(5))))).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4462,9 +4469,9 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("lanes-worktree").await;
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-worktree", &[("a.rs", "fn a() {}\n")]).await;
-        let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: Id| {
-            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let own = async |thread: i64| {
+            prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(thread))))).await.unwrap().unwrap()
         };
         let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
         let at = async |copy: &Copy, lane: &str| git(copy, &["rev-parse", &format!("refs/heads/{lane}")]).await.unwrap();
@@ -4485,7 +4492,7 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(&copy.path).unwrap();
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
-        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(5)))).await {
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(m(5))))).await {
             assert!(problem.contains("namespace"), "{problem}");
             eprintln!("Skipped: the chores' container cannot run here ({problem}).");
             return;
@@ -4583,7 +4590,7 @@ pub(crate) mod tests {
     async fn for_whom_a_copy_works_is_noted_so_work_kept_from_it_is_theirs() {
         let (state, data) = landing_workspace("noted").await;
         let (channel, repo, _, base) = channel_with(&state, "noted", &[("a.rs", "fn a() {}\n")]).await;
-        let bo = crate::auth::user_by_id(&state.db, 2).await.unwrap().unwrap();
+        let bo = crate::auth::user_by_id(&state.db, u(2)).await.unwrap().unwrap();
         let path = state.layout.copy_of(&channel, None);
         let id = channel.id;
         let mut copy = Copy {
@@ -4605,8 +4612,8 @@ pub(crate) mod tests {
         note_asked_for(&state, &copy).await;
         assert_eq!(asked_for_earlier(&state, &copy).await.map(|u| u.id), Some(bo.id));
         assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}"));
-        copy.own = Some((id, Some(9)));
-        assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}@{id}-9"));
+        copy.own = Some((id, Some(m(9))));
+        assert_eq!(asked_for_key(&copy), format!("agent_copy_for:{id}@{id}-{}", m(9)));
         copy.own = None;
         // A scheduled wake-up's work is no one's: nothing is noted.
         (copy.author, copy.asked_for) = (None, None);
@@ -4727,7 +4734,7 @@ pub(crate) mod tests {
             args: Vec::new(),
         };
         let args = |tools: &[crate::tools::Given]| -> Vec<String> {
-            let command = super::contained(FsPath::new("/usr/bin/bwrap"), &launch, &plain, &identity, &[], None, tools, (1, None), false);
+            let command = super::contained(FsPath::new("/usr/bin/bwrap"), &launch, &plain, &identity, &[], None, tools, (c(1), None), false);
             command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         let node = crate::tools::given(crate::tools::tool("node").unwrap(), "24.11.1", FsPath::new("/srv/p/tools/node/24.11.1"));
@@ -4806,7 +4813,7 @@ pub(crate) mod tests {
         let claude = FsPath::new("/opt/claude/versions/1/claude");
         let bwrap = FsPath::new("/usr/bin/bwrap");
         let plain = plain_view(layout, &[], &[]);
-        let command = contained(bwrap, claude, &plain, &identity, &[], None, (1, None), false);
+        let command = contained(bwrap, claude, &plain, &identity, &[], None, (c(1), None), false);
         let got = args(&command);
         let start = ["-n", "10", "/usr/bin/bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"];
         assert_eq!(got[..start.len()], start);
@@ -4837,7 +4844,7 @@ pub(crate) mod tests {
         assert!(!got.iter().any(|a| a == "--dev-bind" || a.starts_with("/sys")), "{got:?}");
         let gpu: Vec<std::ffi::OsString> =
             ["--dev-bind", "/dev/nvidia0", "/dev/nvidia0", "--ro-bind", "/sys/bus", "/sys/bus"].map(Into::into).to_vec();
-        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, (1, None), false));
+        let with = args(&contained(bwrap, claude, &plain, &identity, &gpu, None, (c(1), None), false));
         let dev = with.windows(2).position(|w| w == ["--dev", "/dev"]).unwrap();
         assert_eq!(
             with[dev + 4..dev + 10],
@@ -4845,24 +4852,25 @@ pub(crate) mod tests {
         );
         assert_eq!(with.len(), got.len() + gpu.len(), "only the cards are added");
         // A channel's data folder, beside its copy: written to, or read only.
-        let channel = |id: Id, slug: &str| -> Channel {
+        let channel = |id: polybius_protocol::Id, slug: &str| -> Channel {
             serde_json::from_value(serde_json::json!({
-                "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
+                "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": u(1), "created_at": 0, "members": [],
             }))
             .unwrap()
         };
         let runs = layout.root().join("channels/engine/data");
         let notes = layout.root().join("channels/design/data");
         let folders = [
-            (channel(7, "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
-            (channel(8, "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
+            (channel(crate::ids::c(7), "engine"), Mount { path: runs.clone(), writable: true, only_for: None }),
+            (channel(crate::ids::c(8), "design"), Mount { path: notes.clone(), writable: false, only_for: None }),
         ];
         let shown = plain_view(layout, &[], &folders);
-        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, (1, None), true));
+        let with = args(&contained(bwrap, claude, &shown, &identity, &[], None, (c(1), None), true));
         let (runs, notes) = (runs.display().to_string(), notes.display().to_string());
-        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), "/workspace/7.data"]), "{with:?}");
-        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), "/workspace/8.data"]), "{with:?}");
-        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", "1-0"]), "the session's name");
+        let (engine, design, session) = (format!("/workspace/{}.data", c(7)), format!("/workspace/{}.data", c(8)), format!("{}-0", c(1)));
+        assert!(with.windows(3).any(|w| w == ["--bind", runs.as_str(), engine.as_str()]), "{with:?}");
+        assert!(with.windows(3).any(|w| w == ["--ro-bind", notes.as_str(), design.as_str()]), "{with:?}");
+        assert!(with.windows(2).any(|w| w == ["POLYBIUS_SESSION", session.as_str()]), "the session's name");
     }
 
     #[test]
@@ -4925,7 +4933,7 @@ pub(crate) mod tests {
         // In the container, its program comes last, its command line after it.
         let identity = Identity { name: "Claude".into(), address: "claude@host.example".into() };
         let command =
-            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, &[], (1, None), false);
+            super::contained(FsPath::new("/usr/bin/bwrap"), &new, &plain, &identity, &[], None, &[], (c(1), None), false);
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = args.iter().position(|a| a == "/opt/claude/versions/1/claude").unwrap();
         assert_eq!(args[at + 1..], expected);
@@ -4938,13 +4946,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with nothing given (for other
+    /// The view of a piece of work in `layout`'s workspace, in the place `(c(1), None)`, with nothing given (for other
     /// modules' tests).
     pub(crate) fn bare_view(layout: &Layout) -> view::View {
         plain_view(layout, &[], &[])
     }
 
-    /// The view of a piece of work in `layout`'s workspace, in the place `(1, None)`, with `copies` and the data
+    /// The view of a piece of work in `layout`'s workspace, in the place `(c(1), None)`, with `copies` and the data
     /// folders `data`.
     fn plain_view(layout: &Layout, copies: &[Copy], data: &[(Channel, Mount)]) -> view::View {
         let sessions = layout.agent_session();
@@ -4976,11 +4984,12 @@ pub(crate) mod tests {
             }
         };
         // Ada and the agent in #ours; #theirs has neither.
-        member(ours.id, 1).await;
-        member(ours.id, 3).await;
-        state.db.conn().await.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = 3", [theirs.id]).await.unwrap();
+        member(ours.id, u(1)).await;
+        member(ours.id, u(3)).await;
+        let gone = "DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2";
+        state.db.conn().await.execute(gone, (theirs.id, u(3))).await.unwrap();
         let ours = crate::chat::channel_by_id(&state.db, ours.id).await.unwrap().unwrap();
-        let agent = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let agent = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let given = |list: Vec<(Channel, bool)>| list.iter().map(|(c, w)| (c.id, *w)).collect::<Vec<_>>();
         let copied = given(copied_channels(&state, &agent).await.unwrap());
         assert!(copied.contains(&(ours.id, true)) && !copied.iter().any(|(id, _)| *id == theirs.id), "{copied:?}");
@@ -5018,7 +5027,7 @@ pub(crate) mod tests {
             assert_eq!(shown.shown(hidden), None, "{}", hidden.display());
         }
         // Made a member of #theirs, it is given it too, its data folder written to, whoever asks.
-        member(theirs.id, 3).await;
+        member(theirs.id, u(3)).await;
         let copied = given(copied_channels(&state, &agent).await.unwrap());
         assert!(copied.contains(&(ours.id, true)) && copied.contains(&(theirs.id, true)), "{copied:?}");
         let data_given = given(data_channels(&state, &agent).await.unwrap());
@@ -5084,7 +5093,7 @@ pub(crate) mod tests {
     async fn the_agent_is_told_each_copys_own_main_branch() {
         let (state, data) = landing_workspace("told").await;
         let (channel, ..) = channel_with(&state, "engine", &[("a.md", "a\n")]).await;
-        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let copy = Copy {
             repo: state.git.path_of(channel.id),
             name: "engine".into(),
@@ -5163,7 +5172,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn with_its_tools_the_agent_is_told_messages_come_as_notices() {
         let (state, data) = landing_workspace("notices").await;
-        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let agent = Agent {
             backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
             username: "claude".into(),
@@ -5202,7 +5211,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_manual_comes_first_and_the_rest_follows() {
         let (state, data) = landing_workspace("conduct").await;
-        let me = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
+        let me = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
         let agent = Agent {
             backend: Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None },
             username: "claude".into(),
@@ -5354,11 +5363,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
-        let (busy, other): (Id, Id) = (9101, 9104);
+        let (busy, other): (Id, Id) = (u(9101), u(9104));
         // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
         let _bare = (Queued::bare(busy), Queued::bare(other));
         let (sender, mut events) = mpsc::unbounded_channel();
-        resident::spawn_with(busy, crate::jobs::Context::new((9101, None), 7, None), fake_claude("safe-point"), sender, QUICK).unwrap();
+        let asked = |channel| crate::jobs::Context::new((channel, None), u(7), None);
+        resident::spawn_with(busy, asked(c(9101)), fake_claude("safe-point"), sender, QUICK).unwrap();
         // A request let in before the restart begins: the restart waits for it to show as under way.
         let early = starting().expect("no restart waits yet");
         resident::send(crate::work::Queued::for_tests(), busy, "go on in the background").await.unwrap();
@@ -5366,7 +5376,7 @@ pub(crate) mod tests {
         let waiting = {
             let told = told.clone();
             tokio::spawn(async move {
-                let wait = quick_wait(|agent| agent == 9101 || agent == 9104, Duration::from_secs(20));
+                let wait = quick_wait(|agent| agent == u(9101) || agent == u(9104), Duration::from_secs(20));
                 safe_point(&wait, move |stage| told.lock().unwrap().push(stage)).await
             })
         };
@@ -5376,7 +5386,7 @@ pub(crate) mod tests {
         assert!(!paused());
         drop(starting().expect("a request is let in while the restart waits"));
         let (sender, mut other_events) = mpsc::unbounded_channel();
-        resident::spawn_with(other, crate::jobs::Context::new((9104, None), 7, None), fake_claude("safe-point-other"), sender, QUICK).unwrap();
+        resident::spawn_with(other, asked(c(9104)), fake_claude("safe-point-other"), sender, QUICK).unwrap();
         resident::send(crate::work::Queued::for_tests(), other, "hello").await.unwrap();
         loop {
             if let Happening::Result { text, .. } = next(&mut other_events).await {
@@ -5422,17 +5432,18 @@ pub(crate) mod tests {
     async fn a_restart_past_its_cap_tells_the_sessions_then_stops_them() {
         let _one = one_restart_at_a_time().await;
         // One session holds a background task until its next message; the other never reads what it is sent.
-        let (held, deaf): (Id, Id) = (9102, 9103);
+        let (held, deaf): (Id, Id) = (u(9102), u(9103));
         // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
         let _bare = (Queued::bare(held), Queued::bare(deaf));
         let (sender, mut held_events) = mpsc::unbounded_channel();
         // (It would close on its own once idle, before the end of the wait, with the quick limits.)
         let patient = resident::Limits { idle: Duration::from_secs(30), ..QUICK };
-        resident::spawn_with(held, crate::jobs::Context::new((9102, None), 7, None), fake_claude("cap"), sender, patient).unwrap();
+        let asked = |channel| crate::jobs::Context::new((channel, None), u(7), None);
+        resident::spawn_with(held, asked(c(9102)), fake_claude("cap"), sender, patient).unwrap();
         let (sender, mut deaf_events) = mpsc::unbounded_channel();
         let mut never_reads = tokio::process::Command::new("sleep");
         never_reads.arg("30");
-        resident::spawn_with(deaf, crate::jobs::Context::new((9103, None), 7, None), never_reads, sender, QUICK).unwrap();
+        resident::spawn_with(deaf, asked(c(9103)), never_reads, sender, QUICK).unwrap();
         resident::send(crate::work::Queued::for_tests(), held, "hold it").await.unwrap();
         resident::send(crate::work::Queued::for_tests(), deaf, "hello").await.unwrap();
         loop {
@@ -5443,7 +5454,7 @@ pub(crate) mod tests {
         }
         let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let started = Instant::now();
-        let wait = quick_wait(|agent| agent == 9102 || agent == 9103, Duration::from_millis(500));
+        let wait = quick_wait(|agent| agent == u(9102) || agent == u(9103), Duration::from_millis(500));
         let quiet = {
             let told = told.clone();
             safe_point(&wait, move |stage| told.lock().unwrap().push(stage)).await

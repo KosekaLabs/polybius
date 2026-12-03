@@ -6,4 +6,4 @@ A read mark moves when someone opens the conversation and scrolls to the message
 
 A message in a conversation you cannot read is refused, as is an id that is no message.
 
-Example: `seen` with `message` 4657 → `{"read": [{"username": "ada", "up_to": 4660, "at": "2026-11-27 18:02 UTC"}], "not_read": [{"username": "bo", …}]}`.
+Example: `seen` with `message` "q7c2m9x4ka1b" → `{"read": [{"username": "ada", "up_to": "t4f1k8p3zb5m", "at": "2026-11-27 18:02 UTC"}], "not_read": [{"username": "bo", …}]}`.

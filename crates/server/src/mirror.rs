@@ -51,8 +51,8 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{
-    Channel, ChannelKind, Id,
+use polybius_protocol::{Id, 
+    Channel, ChannelKind,
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
@@ -221,7 +221,7 @@ fn deploy_key(layout: &Layout, channel: Id) -> PathBuf {
     layout.mirror_keys().join(channel.to_string())
 }
 
-/// The workspace's key, among the channels' deploy keys (a channel's is named by its number alone).
+/// The workspace's key, among the channels' deploy keys (a channel's is named by its identifier alone).
 fn workspace_key(state: &AppState) -> PathBuf {
     state.layout.mirror_keys().join(format!("workspace-{}", state.workspace.id))
 }
@@ -1049,7 +1049,8 @@ fn may_see(access: &Access) -> ApiResult<()> {
 }
 
 /// `GET /api/channels/{id}/mirror`: how the channel's code is published.
-pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<Mirror>> {
+pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<polybius_protocol::Named>) -> ApiResult<Json<Mirror>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
     Ok(Json(view_of(&state, &channel, &access.standing).await))
@@ -1155,9 +1156,10 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
 pub async fn edit(
     State(state): State<AppState>,
     access: Access,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<EditMirror>,
 ) -> ApiResult<Json<Mirror>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
     to_completion(async move {
@@ -1168,7 +1170,8 @@ pub async fn edit(
 }
 
 /// `POST /api/channels/{id}/mirror/key`: makes the channel's deploy key (a new one, if it had one).
-pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<Mirror>> {
+pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Path<polybius_protocol::Named>) -> ApiResult<Json<Mirror>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     access.require(Act::AllowMirror)?;
     let channel = hosted(&state, id).await?;
     to_completion(async move {
@@ -1182,7 +1185,8 @@ pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Pa
 }
 
 /// `POST /api/channels/{id}/mirror/dry-run`: what publishing now would push, and the scan of it.
-pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<MirrorPlan>> {
+pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id): Path<polybius_protocol::Named>) -> ApiResult<Json<MirrorPlan>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
     to_completion(async move { dry_run(&state, &channel).await.map(Json).map_err(|e| ApiError::BadRequest(e.into())) }).await
@@ -1193,9 +1197,10 @@ pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id)
 pub async fn publish_by_hand(
     State(state): State<AppState>,
     access: Access,
-    Path(id): Path<Id>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<PublishMirror>,
 ) -> ApiResult<Json<Mirror>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
     let admin = access::may(&access.standing, Act::AllowMirror, None);
@@ -1217,7 +1222,7 @@ async fn set_channels(state: &AppState) -> Result<Vec<Id>, String> {
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
         let key: String = row.get(0).map_err(|e| e.to_string())?;
-        if let Some(id) = key.strip_prefix("mirror:").and_then(|i| i.parse::<Id>().ok()) {
+        if let Some(id) = key.strip_prefix("mirror:").and_then(Id::parse) {
             ids.push(id);
         }
     }

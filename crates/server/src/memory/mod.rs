@@ -31,7 +31,7 @@ use polybius_protocol::{
 };
 
 use crate::{
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
 };
 
@@ -51,27 +51,26 @@ const COLUMNS: &str = "id, agent_id, kind, key, summary, text, audience, audienc
 fn from_row(row: &turso::Row) -> Result<Memory, turso::Error> {
     let kind: String = row.get(2)?;
     let audience: String = row.get(6)?;
-    let audience_id: i64 = row.get(7)?;
     let status: String = row.get(16)?;
     let pinned: i64 = row.get(15)?;
     let imported: i64 = row.get(17)?;
     let revision: i64 = row.get(18)?;
     Ok(Memory {
-        id: row.get(0)?,
-        agent_id: row.get(1)?,
+        id: row.id(0)?,
+        agent_id: row.id(1)?,
         kind: MemoryKind::from_id(&kind).unwrap_or(MemoryKind::Fact),
         key: row.get(3)?,
         summary: row.get(4)?,
         text: row.get(5)?,
         audience: Audience::from_id(&audience).unwrap_or(Audience::Agent),
-        audience_id: (audience_id != 0).then_some(audience_id),
-        subject_id: row.get(8)?,
+        audience_id: row.id_if_any(7)?,
+        subject_id: row.id_if_any(8)?,
         due_at: row.get(9)?,
-        source_channel: row.get(10)?,
-        source_thread: row.get(11)?,
-        source_message: row.get(12)?,
-        asked_by: row.get(13)?,
-        written_by: row.get(14)?,
+        source_channel: row.id_if_any(10)?,
+        source_thread: row.id_if_any(11)?,
+        source_message: row.id_if_any(12)?,
+        asked_by: row.id_if_any(13)?,
+        written_by: row.id_if_any(14)?,
         pinned: pinned != 0,
         status: MemoryStatus::from_id(&status).unwrap_or(MemoryStatus::Forgotten),
         imported: imported != 0,
@@ -89,7 +88,8 @@ fn from_row(row: &turso::Row) -> Result<Memory, turso::Error> {
 /// see each is worked out from them, here, rather than in each query.)
 pub async fn of_agent(db: &Db, agent: Id) -> ApiResult<Vec<Memory>> {
     let conn = db.conn().await;
-    let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM memories WHERE agent_id = ?1 ORDER BY id"), [agent]).await?;
+    let sql = format!("SELECT {COLUMNS} FROM memories WHERE agent_id = ?1 ORDER BY created_at, id");
+    let mut rows = conn.query(&sql, [agent]).await?;
     let mut memories = Vec::new();
     while let Some(row) = rows.next().await? {
         memories.push(from_row(&row)?);
@@ -100,7 +100,7 @@ pub async fn of_agent(db: &Db, agent: Id) -> ApiResult<Vec<Memory>> {
 /// Every memory of every agent, forgotten ones too, oldest first.
 async fn every(db: &Db) -> ApiResult<Vec<Memory>> {
     let conn = db.conn().await;
-    let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM memories ORDER BY id"), ()).await?;
+    let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM memories ORDER BY created_at, id"), ()).await?;
     let mut memories = Vec::new();
     while let Some(row) = rows.next().await? {
         memories.push(from_row(&row)?);
@@ -135,9 +135,9 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
             revision: u32::try_from(revision).unwrap_or(1),
             text: row.get(1)?,
             summary: row.get(2)?,
-            written_by: row.get(3)?,
+            written_by: row.id_if_any(3)?,
             written_at: row.get(4)?,
-            replaced_by: row.get(5)?,
+            replaced_by: row.id_if_any(5)?,
             replaced_at: row.get(6)?,
             reason: row.get(7)?,
             by_polybius: row.get::<i64>(8)? != 0,
@@ -148,7 +148,7 @@ pub async fn history(db: &Db, id: Id) -> ApiResult<Vec<MemoryRevision>> {
 
 /// Who is looking at memories, or for whom the agent recalls them: who they are, whether they are a head, the channels
 /// they are in and those they lead.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Viewer {
     pub id: Id,
     pub head: bool,
@@ -254,19 +254,21 @@ pub struct New {
     pub imported: bool,
 }
 
-/// Writes a new memory as it is given. Answers it.
+/// Writes a new memory as it is given: its identifier drawn, its moment now, or a millisecond after the newest memory's
+/// if that is not later (its place in the order memories were written in, no two the same, as a message's: see
+/// `chat::insert_message`). Answers it.
 pub async fn insert(db: &Db, new: &New) -> ApiResult<Memory> {
     let at = now();
     let id = {
         let conn = db.conn().await;
-        let values: Vec<turso::Value> = vec![
+        let mut values: Vec<turso::Value> = vec![
             new.agent_id.into(),
             new.kind.id().into(),
             new.key.clone().into(),
             new.summary.clone().into(),
             new.text.clone().into(),
             new.audience.id().into(),
-            new.audience_id.unwrap_or(0).into(),
+            crate::db::key_of(new.audience_id),
             new.subject_id.into(),
             new.due_at.into(),
             new.source.0.into(),
@@ -279,15 +281,18 @@ pub async fn insert(db: &Db, new: &New) -> ApiResult<Memory> {
             i64::from(new.imported).into(),
             at.into(),
         ];
+        let id = crate::ids::new();
+        values.insert(0, id.into());
         conn.execute(
-            "INSERT INTO memories (agent_id, kind, key, summary, text, audience, audience_id, subject_id, due_at,
+            "INSERT INTO memories (id, agent_id, kind, key, summary, text, audience, audience_id, subject_id, due_at,
                  source_channel, source_thread, source_message, asked_by, written_by, pinned, status, imported, revision,
                  created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18, ?18)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 1,
+                     MAX(?19, COALESCE((SELECT MAX(created_at) FROM memories), 0) + 1), ?19)",
             values,
         )
         .await?;
-        conn.last_insert_rowid()
+        id
     };
     by_id(db, id).await?.ok_or(ApiError::Internal)
 }
@@ -539,14 +544,15 @@ pub async fn erase_all(db: &Db, agent: Id) -> ApiResult<usize> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     /// A memory of agent 4's, active, written now, to change in each test.
-    pub(crate) fn memory(id: Id, kind: MemoryKind, audience: Audience, audience_id: Option<Id>, text: &str) -> Memory {
+    pub(crate) fn memory(n: i64, kind: MemoryKind, audience: Audience, audience_id: Option<Id>, text: &str) -> Memory {
         Memory {
-            id,
-            agent_id: 4,
+            id: crate::ids::memory(n),
+            agent_id: u(4),
             kind,
-            key: (kind != MemoryKind::Episode).then(|| format!("k{id}")),
+            key: (kind != MemoryKind::Episode).then(|| format!("k{n}")),
             summary: None,
             text: text.to_owned(),
             audience,
@@ -557,14 +563,14 @@ pub(crate) mod tests {
             source_thread: None,
             source_message: None,
             asked_by: None,
-            written_by: Some(4),
+            written_by: Some(u(4)),
             pinned: false,
             status: MemoryStatus::Active,
             imported: false,
             revision: 1,
             reason: None,
-            created_at: id * 1000,
-            updated_at: id * 1000,
+            created_at: n * 1000,
+            updated_at: n * 1000,
             may_edit: false,
             may_erase: false,
             may_decide: false,
@@ -573,21 +579,21 @@ pub(crate) mod tests {
 
     /// Ada (a head, id 1), Bo (2, in #general and #team) and Cy (3, in #design and #team, which Bo leads), as viewers.
     pub(crate) fn viewers() -> (Viewer, Viewer, Viewer) {
-        let ada = Viewer { id: 1, head: true, channels: [1].into(), leads: [1].into() };
-        let bo = Viewer { id: 2, head: false, channels: [1, 3].into(), leads: [3].into() };
-        let cy = Viewer { id: 3, head: false, channels: [2, 3].into(), leads: HashSet::new() };
+        let ada = Viewer { id: u(1), head: true, channels: [c(1)].into(), leads: [c(1)].into() };
+        let bo = Viewer { id: u(2), head: false, channels: [c(1), c(3)].into(), leads: [c(3)].into() };
+        let cy = Viewer { id: u(3), head: false, channels: [c(2), c(3)].into(), leads: HashSet::new() };
         (ada, bo, cy)
     }
 
     #[test]
     fn no_private_memory_is_recalled_for_anyone_else() {
         let (ada, bo, cy) = viewers();
-        let bo_private = memory(1, MemoryKind::Fact, Audience::Member, Some(2), "Bo prefers French.");
+        let bo_private = memory(1, MemoryKind::Fact, Audience::Member, Some(u(2)), "Bo prefers French.");
         assert!(recalls(&bo_private, &bo));
         assert!(!recalls(&bo_private, &cy), "another member never gets it");
         assert!(!recalls(&bo_private, &ada), "nor a head");
         // About Cy, it shows to Cy in the app (they may correct or erase it), but is still not recalled for them.
-        let about_cy = Memory { subject_id: Some(3), ..bo_private.clone() };
+        let about_cy = Memory { subject_id: Some(u(3)), ..bo_private.clone() };
         assert!(!recalls(&about_cy, &cy));
         assert!(reads(&about_cy, &cy) && edits(&about_cy, &cy) && erases(&about_cy, &cy));
         assert!(!reads(&bo_private, &ada), "a head never reads a member's private memory");
@@ -597,12 +603,12 @@ pub(crate) mod tests {
     #[test]
     fn channels_memories_go_to_their_members_and_the_heads() {
         let (ada, bo, cy) = viewers();
-        let design = memory(1, MemoryKind::Fact, Audience::Channel, Some(2), "The logo is final.");
+        let design = memory(1, MemoryKind::Fact, Audience::Channel, Some(c(2)), "The logo is final.");
         assert!(recalls(&design, &cy) && reads(&design, &cy));
         assert!(!recalls(&design, &bo) && !reads(&design, &bo), "Bo is not in #design");
         assert!(recalls(&design, &ada) && reads(&design, &ada), "a head reaches every channel");
         assert!(!edits(&design, &cy), "a member reads, a lead or a head changes");
-        let team = memory(2, MemoryKind::Fact, Audience::Channel, Some(3), "Lunch at noon.");
+        let team = memory(2, MemoryKind::Fact, Audience::Channel, Some(c(3)), "Lunch at noon.");
         assert!(edits(&team, &bo) && !edits(&team, &cy) && edits(&team, &ada));
     }
 

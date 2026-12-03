@@ -96,13 +96,14 @@ async fn tell(state: &AppState, writer: Id, channel_id: Id, thread_root: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{c, u};
 
     #[tokio::test]
     async fn the_notice_says_who_writes_where_and_that_it_is_not_sent() {
         let (state, data, users) = crate::agent_tools::tests::workspace("writing").await;
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
         let at = crate::db::now();
-        let told = words(&users[1], &team, "#team", Some(1), at);
+        let told = words(&users[1], &team, "#team", Some(crate::ids::m(1)), at);
         let expected = format!(
             "Polybius tells you, for you alone (no one sees this): Bo started writing to you in a thread of #team, a \
              message that mentions you, at {}. It is not sent yet",
@@ -119,10 +120,10 @@ mod tests {
 
     #[test]
     fn only_a_new_mention_of_an_agent_tells_it() {
-        let agents = [(9, "claude".to_owned()), (10, "aria".to_owned())];
+        let agents = [(u(9), "claude".to_owned()), (u(10), "aria".to_owned())];
         assert_eq!(newly_mentioned(&agents, "", "hello"), Vec::<Id>::new());
-        assert_eq!(newly_mentioned(&agents, "hello", "hello @claude"), [9]);
-        assert_eq!(newly_mentioned(&agents, "hello @claude", "hello @claude and @aria"), [10]);
+        assert_eq!(newly_mentioned(&agents, "hello", "hello @claude"), [u(9)]);
+        assert_eq!(newly_mentioned(&agents, "hello @claude", "hello @claude and @aria"), [u(10)]);
         assert_eq!(newly_mentioned(&agents, "hello @claude and @aria", "hello @claude and @aria!"), Vec::<Id>::new());
         assert_eq!(newly_mentioned(&agents, "", "@claudette"), Vec::<Id>::new());
     }

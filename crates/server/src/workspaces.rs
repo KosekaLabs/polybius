@@ -7,9 +7,8 @@
 //! first workspace of the person signed in, else to the installation's first. What belongs to the installation (signing
 //! in, one's account, devices, the server's settings) reads the accounts whichever workspace's router answers.
 //!
-//! Each workspace's ids are its own range (see `accounts::ID_SPAN`), so a channel's number alone tells its workspace
-//! (`accounts::workspace_of_id`), and a request in one workspace never finds anything of another: everything it reads is
-//! in its own database, and only its parties are there (anyone else gets `404`).
+//! A request in one workspace never finds anything of another: everything it reads is in its own database, and only
+//! its parties are there (anyone else gets `404`).
 
 use polybius_protocol::words::words;
 use std::sync::{Arc, RwLock};
@@ -26,32 +25,27 @@ use tower::ServiceExt;
 use crate::{
     AppState,
     accounts::{self, WorkspaceRow},
-    db::Db,
+    db::{Db, RowIds},
     error::{ApiError, ApiResult},
 };
 
-/// Which workspace a state is: its number, its slug (which follows its name: see `follow_name`), and the first of its
-/// own ids.
+/// Which workspace a state is: its identifier and its slug (which follows its name: see `follow_name`).
 #[derive(Clone, Debug)]
 pub struct Here {
     pub id: Id,
+    /// When it was made (Unix milliseconds): workspaces are listed in that order.
+    pub created_at: i64,
     slug: Arc<std::sync::RwLock<String>>,
-    pub id_base: Id,
 }
 
 impl Here {
     pub fn of(row: &WorkspaceRow) -> Self {
-        Here { id: row.id, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())), id_base: row.id_base }
+        Here { id: row.id, created_at: row.created_at, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())) }
     }
 
     /// Its slug, as its addresses have it now (`/api/w/<slug>/`, `?w=<slug>`).
     pub fn slug(&self) -> String {
         self.slug.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    /// Whether `id` (a channel's, a message's…) is one of this workspace's: its ids are its own range (`ID_SPAN`).
-    pub fn holds(&self, id: Id) -> bool {
-        (self.id_base..self.id_base.saturating_add(accounts::ID_SPAN)).contains(&id)
     }
 
     fn set_slug(&self, slug: &str) {
@@ -61,7 +55,7 @@ impl Here {
 
 impl PartialEq for Here {
     fn eq(&self, other: &Self) -> bool {
-        (self.id, self.slug(), self.id_base) == (other.id, other.slug(), other.id_base)
+        (self.id, self.slug()) == (other.id, other.slug())
     }
 }
 
@@ -155,7 +149,10 @@ impl Installation {
         let mut served = self.served.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         served.retain(|s| s.state.workspace.id != state.workspace.id);
         served.push(Served { state, router });
-        served.sort_by_key(|s| s.state.workspace.id);
+        served.sort_by(|a, b| {
+            let (a, b) = (&a.state.workspace, &b.state.workspace);
+            a.created_at.cmp(&b.created_at).then_with(|| crate::ids::fixed_order(&a.id, &b.id))
+        });
     }
 
     fn served(&self) -> Vec<Served> {
@@ -180,7 +177,7 @@ impl Installation {
         self.served().into_iter().next().map(|s| Self::handed(s.state))
     }
 
-    /// A workspace served, by its number.
+    /// A workspace served, by its identifier.
     pub fn by_id(&self, id: Id) -> Option<AppState> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| Self::handed(s.state))
     }
@@ -407,18 +404,18 @@ pub async fn create(install: &Arc<Installation>, by: Option<&polybius_protocol::
             break folder;
         }
     };
-    // Its row: its number, then its ids' range from it.
     let row = {
-        let conn = install.accounts.conn().await;
-        conn.execute(
-            "INSERT INTO workspaces (slug, name, folder, id_base, created_by, created_at) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-            (slug.as_str(), name, folder.as_str(), by.map(|u| u.id), crate::db::now()),
-        )
-        .await?;
-        let id = conn.last_insert_rowid();
-        let id_base = (id - 1).saturating_mul(accounts::ID_SPAN);
-        conn.execute("UPDATE workspaces SET id_base = ?1 WHERE id = ?2", (id_base, id)).await?;
-        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder, id_base, archived_at: None }
+        let (id, created_at) = (crate::ids::new(), crate::db::now());
+        install
+            .accounts
+            .conn()
+            .await
+            .execute(
+                "INSERT INTO workspaces (id, slug, name, folder, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (id, slug.as_str(), name, folder.as_str(), by.map(|u| u.id), created_at),
+            )
+            .await?;
+        WorkspaceRow { id, slug: slug.clone(), name: name.to_owned(), folder, created_at, archived_at: None }
     };
     if let Some(by) = by {
         accounts::join(&install.accounts, row.id, by.id, polybius_protocol::Role::Head).await?;
@@ -622,7 +619,7 @@ pub async fn invite_info(
         let conn = state.accounts.conn().await;
         let mut rows = conn.query("SELECT workspace_id FROM invites WHERE token_hash = ?1", [hash.as_str()]).await?;
         match rows.next().await? {
-            Some(row) => Some(row.get::<Id>(0)?),
+            Some(row) => Some(row.id(0)?),
             None => None,
         }
     };
@@ -679,6 +676,7 @@ pub async fn accept_invite(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
     use axum::body::Body;
     use polybius_protocol::{Role, User};
 
@@ -693,8 +691,8 @@ pub(crate) mod tests {
         pub ada: User,
         pub bo: User,
         pub cy: User,
-        pub lab: Id,
-        pub file: Id,
+        pub lab: polybius_protocol::Id,
+        pub file: polybius_protocol::Id,
     }
 
     impl Drop for Two {
@@ -732,10 +730,10 @@ pub(crate) mod tests {
         ));
         let id = {
             let conn = second.db.conn().await;
-            let sql = "INSERT INTO messages (channel_id, author_id, body, created_at, edited_at)
-                       VALUES (?1, ?2, '@cy, see /?w=first&c=fixture-old', 0, 1000)";
-            conn.execute(sql, (two.lab, two.ada.id)).await.unwrap();
-            let id = conn.last_insert_rowid();
+            let id = crate::ids::new();
+            let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at, edited_at)
+                       VALUES (?3, ?1, ?2, '@cy, see /?w=first&c=fixture-old', 1, 1000)";
+            conn.execute(sql, (two.lab, two.ada.id, id)).await.unwrap();
             let sql = "INSERT INTO message_edits (message_id, n, at, change)
                        VALUES (?1, 0, 0, '@cy, see it?'), (?1, 1, 1000, ?2)";
             conn.execute(sql, (id, fix)).await.unwrap();
@@ -784,12 +782,17 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                 VALUES ('channel', 'general', 'General', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES (1, 1, 0, 'lead'), (1, 2, 0, 'member');",
+                 INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', 'General', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES ('{c1}', '{u1}', 0, 'lead'),
+                                                                                   ('{c1}', '{u2}', 0, 'member');",
+                    c1 = c(1),
+                    u1 = crate::ids::u(1),
+                    u2 = crate::ids::u(2),
+                ),
             )
             .await
             .unwrap();
@@ -820,16 +823,17 @@ pub(crate) mod tests {
         let message = crate::chat::insert_record(&second.db, lab, cy.id, "In the lab.", None).await.unwrap();
         let file = {
             let conn = second.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, created_at)
-                 VALUES (?1, ?2, 'plan.txt', 'text/plain', 5, 'file', 0)",
-                (message, cy.id),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, created_at)
+                 VALUES (?3, ?1, ?2, 'plan.txt', 'text/plain', 5, 'file', 0)",
+                (message, cy.id, id),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
-        std::fs::write(second.layout.files().join(file.to_string()), "plan.").unwrap();
+        std::fs::write(crate::files::file_path(&second.layout.files(), file), "plan.").unwrap();
         let far = crate::db::now() + 86_400_000;
         for (person, token) in [(&ada, "token-ada"), (&bo, "token-bo"), (&cy, "token-cy")] {
             first
@@ -876,13 +880,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_second_workspace_has_its_own_people_ids_and_folders() {
         let two = two("own").await;
-        // Its row, its range of ids, its folder beside the first's.
+        // Its row, after the first's, its identifier drawn, its folder beside the first's.
         let rows = accounts::workspaces(&two.install.accounts).await.unwrap();
-        assert_eq!(
-            rows.iter().map(|r| (r.slug.as_str(), r.id_base)).collect::<Vec<_>>(),
-            [("first", 0), ("second", accounts::ID_SPAN)]
-        );
-        assert!(two.lab > accounts::ID_SPAN && two.file > accounts::ID_SPAN);
+        assert_eq!(rows.iter().map(|r| r.slug.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(rows[0].id == crate::ids::w(1) && rows[1].id != rows[0].id);
+        assert!(crate::chat::channel_by_id(&two.first.db, two.lab).await.unwrap().is_none(), "the second's channels are its own");
         // (Its folder named by an identifier, drawn as it was made.)
         let folder = two.second.layout.workspace().to_owned();
         assert!(crate::ids::is_id(&folder) && rows[1].folder == folder);
@@ -978,20 +980,21 @@ pub(crate) mod tests {
         let body = format!("See {origin}/?w=second&c=lab&file=Base.md and ?w=secondary&c=x&file=y");
         let posted = {
             let conn = two.first.db.conn().await;
+            let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, 0)",
-                (two.ada.id, body.as_str()),
+                &format!("INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, '{c1}', ?1, ?2, 1)", c1 = c(1)),
+                (two.ada.id, body.as_str(), id),
             )
             .await
             .unwrap();
-            conn.last_insert_rowid()
+            id
         };
         {
             let conn = two.first.db.conn().await;
             conn.execute(
-                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
-                 VALUES (?1, 'fact', 'lab', 'The lab: ?w=second&c=lab', 'agent', 'active', 5, 5)",
-                [two.ada.id],
+                "INSERT INTO memories (id, agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (?2, ?1, 'fact', 'lab', 'The lab: ?w=second&c=lab', 'agent', 'active', 5, 5)",
+                [two.ada.id, crate::ids::new()],
             )
             .await
             .unwrap();
@@ -1011,7 +1014,7 @@ pub(crate) mod tests {
         let edit = "See ?w=atlas&c=lab&file=Base.md";
         let form = polybius_protocol::EditMessage { body: edit.into(), attachments: Vec::new(), remove: Vec::new() };
         let (first, ada) = (axum::extract::State(two.first.clone()), crate::auth::CurrentUser(two.ada.clone()));
-        let _ = crate::chat::edit_message(first, ada, axum::extract::Path(posted), axum::Json(form)).await.unwrap();
+        let _ = crate::chat::edit_message(first, ada, axum::extract::Path(polybius_protocol::Named::Id(posted)), axum::Json(form)).await.unwrap();
         let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
         let versions = crate::message_edits::history(&two.first.db, &message).await.unwrap().versions().unwrap();
         let kept: Vec<(&str, bool)> = versions.iter().map(|v| (v.text.as_str(), v.by_polybius)).collect();
@@ -1125,8 +1128,7 @@ pub(crate) mod tests {
         let entry: polybius_protocol::WorkspaceEntry = serde_json::from_str(&body).unwrap();
         assert_eq!((entry.slug.as_str(), entry.name.as_str(), entry.role), ("third", "Third", Role::Head));
         assert_eq!(two.ask("ada", "GET", "/api/w/third/workspace", None).await.0, 200);
-        let third = two.install.by_slug("third").unwrap();
-        assert_eq!(third.workspace.id_base, 2 * accounts::ID_SPAN);
+        assert!(two.install.by_slug("third").is_some());
         let (_, body) = two.ask("ada", "GET", "/api/w/first/workspaces", None).await;
         let listed: Vec<polybius_protocol::WorkspaceEntry> = serde_json::from_str(&body).unwrap();
         assert_eq!(listed.iter().map(|w| w.slug.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);

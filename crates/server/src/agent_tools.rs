@@ -52,7 +52,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, Id, Message, NewMessage, PlaceActivity, User, access};
+use polybius_protocol::{
+    Activity, AttachmentKind, Channel, ChannelKind, Id, Kind, Message, Named, NewMessage, PlaceActivity, User, access,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -60,7 +62,7 @@ use crate::{AppState, db::now, jobs::Place};
 
 mod browsing;
 mod clock;
-mod numbers;
+mod message_names;
 mod drafting;
 mod history;
 mod lookups;
@@ -581,7 +583,7 @@ pub async fn place_name(state: &AppState, channel: &Channel, agent: Id) -> Optio
 pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Id) -> Option<String> {
     let to = place_name(state, channel, agent).await?;
     Some(match thread_root {
-        Some(root) => format!("`to` {to} with `thread` {root}"),
+        Some(root) => format!("`to` {to} with `thread` \"{root}\""),
         None => format!("`to` {to}"),
     })
 }
@@ -764,12 +766,9 @@ async fn for_request(
     let in_name = matches!(tool, "post" | "send") && arguments["in_their_name"] == true;
     // (With no one's request to act for: the agent's own rights, where its session is.)
     let on_its_own = || Caller { asker: caller.agent.clone(), request: None, ..caller.clone() };
-    let named = match arguments.get("for") {
-        None | Some(Value::Null) => None,
-        Some(given) => Some(given.as_i64().ok_or_else(|| {
-            format!("`for` is the message of a request, as each notice names it (a whole number), not {given}.")
-        })?),
-    };
+    let refused = |given: &Value| format!("`for` is the message of a request, its id as each notice names it, not {given}.");
+    // (A message by its id, or, as an agent may still name one it was told of before identifiers, by its number.)
+    let named = named_in(arguments, "for", Kind::Message).map_err(|_| refused(&arguments["for"]))?;
     if let Some(id) = named {
         if let Some(found) = open.iter().find(|o| !o.follow_up && o.message == Some(id)) {
             return as_asker_of(state, caller, Some((found.asker, found.place, Some(id)))).await;
@@ -801,8 +800,8 @@ async fn for_request(
         return as_asker_of(state, caller, Some((asker, place, Some(id)))).await;
     }
     let mut whose: Vec<(Place, Id)> = counted.iter().map(|o| (o.place, o.asker)).collect();
-    whose.sort_unstable();
-    whose.dedup();
+    let mut once = HashSet::new();
+    whose.retain(|one| once.insert(*one));
     // (One person's requests in one place: whichever is named, the call is for them, there.)
     if let ([_], Some(last)) = (whose.as_slice(), counted.last()) {
         return as_asker_of(state, caller, Some((last.asker, last.place, last.message))).await;
@@ -823,7 +822,8 @@ async fn for_request(
     }
     if for_someone(tool) || in_name {
         let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-        let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+        let named =
+            |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
         let listed: Vec<String> = counted
             .iter()
             .filter_map(|o| {
@@ -1062,21 +1062,33 @@ fn find_channel(channels: Vec<Channel>, name: &str) -> Result<Channel, String> {
             _ => return Err(format!("Several channels are called #{name}: name one by its id (#ID), from `channels`.")),
         }
     }
-    name.parse::<Id>()
-        .ok()
+    polybius_protocol::Named::parse(name)
+        .map(|named| named.id(polybius_protocol::Kind::Channel))
         .and_then(|id| channels.into_iter().find(|c| c.id == id))
         .ok_or_else(|| format!("There is no channel #{name}: `channels` lists them."))
 }
 
-/// A message id a tool is given, if any.
+/// A message's id a tool is given, if any: its identifier, or the number that named it before identifiers (which old
+/// notes and links still carry).
 fn id_in(arguments: &Value, key: &str) -> Result<Option<Id>, String> {
+    named_in(arguments, key, Kind::Message)
+}
+
+/// The id of a record of `kind` a tool is given as `key`, if any: its identifier, or its old number.
+pub(crate) fn named_in(arguments: &Value, key: &str, kind: Kind) -> Result<Option<Id>, String> {
+    let wrong = || format!("`{key}` is an id (twelve letters and digits).");
     match &arguments[key] {
         Value::Null => Ok(None),
-        Value::Number(n) => n.as_i64().map(Some).ok_or_else(|| format!("`{key}` is a message id.")),
+        Value::Number(n) => n.as_i64().map(|n| Some(Id::of_number(kind, n))).ok_or_else(wrong),
         Value::String(s) if s.trim().is_empty() => Ok(None),
-        Value::String(s) => s.trim().parse().map(Some).map_err(|_| format!("`{key}` is a message id.")),
-        _ => Err(format!("`{key}` is a message id.")),
+        Value::String(s) => Named::parse(s).map(|named| Some(named.id(kind))).ok_or_else(wrong),
+        _ => Err(wrong()),
     }
+}
+
+/// The position of the message `id` (given as `key`), for paging (see `MessageAt`): an unknown one is refused.
+async fn position(state: &AppState, id: Id, key: &str) -> Result<polybius_protocol::Timestamp, String> {
+    crate::chat::position_of(&state.db, id).await.map_err(failed)?.ok_or_else(|| format!("There is no message {id} (`{key}`)."))
 }
 
 /// The thread `root` names in `channel`: its first message's id (a reply's thread, if a reply is given).
@@ -1189,7 +1201,7 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
         return Err("A message cannot be empty.".into());
     }
     clock::refused(text, "posted")?;
-    numbers::refused(text, "posted")?;
+    message_names::refused(text, "posted")?;
     let to = arguments["to"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
     let place = target(state, to).await?;
@@ -1552,7 +1564,13 @@ async fn readable(state: &AppState, caller: &Caller, from: &str) -> Result<(Opti
 async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let from = arguments["from"].as_str().unwrap_or_default();
     let thread = id_in(arguments, "thread")?;
-    let before = id_in(arguments, "before")?;
+    let before = match (id_in(arguments, "before")?, id_in(arguments, "through")?) {
+        (Some(_), Some(_)) => return Err("`before` reads older than a message, `through` up to one: give one.".into()),
+        (Some(before), None) => Some(position(state, before, "before").await?),
+        // (Up to it and itself: before the next position, as no two messages share one.)
+        (None, Some(through)) => Some(position(state, through, "through").await? + 1),
+        (None, None) => None,
+    };
     let limit = arguments["limit"].as_i64().unwrap_or(READ_DEFAULT).clamp(1, READ_MAX);
     let asked = match &arguments["new"] {
         Value::Null => None,
@@ -1560,7 +1578,7 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
         _ => return Err("`new` is true or false.".into()),
     };
     if asked == Some(true) && before.is_some() {
-        return Err("`new` gives what is new there, `before` pages back: ask for one or the other.".into());
+        return Err("`new` gives what is new there, `before` and `through` page back: ask for one or the other.".into());
     }
     let whole = match &arguments["whole"] {
         Value::Null => false,
@@ -1592,14 +1610,14 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
         }
         None => {
             // (One more than asked says whether there are older ones.)
-            let before = before.unwrap_or(Id::MAX);
+            let before = before.unwrap_or(polybius_protocol::Timestamp::MAX);
             let mut messages =
                 crate::chat::messages_before(&state.db, channel.id, thread_root, before, limit + 1).await.map_err(failed)?;
             if messages.len() as i64 > limit {
                 messages.remove(0);
             }
             if let Some(newest) = messages.last() {
-                crate::reads::mark(state, agent, &channel, thread_root, newest.id).await;
+                crate::reads::mark(state, agent, &channel, thread_root, newest.at()).await;
             }
             (messages, HashSet::new(), 0)
         }
@@ -1615,8 +1633,9 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
             }
         }
     }
-    let first = messages.first().map_or(Id::MAX, |m| m.id);
-    let older = !crate::chat::messages_before(&state.db, channel.id, thread_root, first, 1).await.map_err(failed)?.is_empty();
+    let first = messages.first().map(Message::at);
+    let oldest = first.map_or(polybius_protocol::Timestamp::MAX, |m| m.at);
+    let older = !crate::chat::messages_before(&state.db, channel.id, thread_root, oldest, 1).await.map_err(failed)?.is_empty();
     let inbox = given(state, caller, &messages).await;
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     let shown: Vec<Value> = messages
@@ -1637,8 +1656,9 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
         answer["note"] = json!("Nothing is new there since you last read it.");
     } else if left_out > 0 {
         answer["left_out"] = json!(left_out);
+        let first = first.map(|m| m.id.to_string()).unwrap_or_default();
         answer["note"] = json!(format!(
-            "{left_out} older new {} not shown: page back with `before` {first}.",
+            "{left_out} older new {} not shown: page back with `before` \"{first}\".",
             if left_out == 1 { "message is" } else { "messages are" }
         ));
     }
@@ -1658,7 +1678,10 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
         return Err(format!("Look for {SEARCH_WORDS} words at most."));
     }
     let limit = arguments["limit"].as_i64().unwrap_or(SEARCH_DEFAULT).clamp(1, SEARCH_MAX);
-    let before = id_in(arguments, "before")?.unwrap_or(Id::MAX);
+    let before = match id_in(arguments, "before")? {
+        Some(before) => Some(position(state, before, "before").await?),
+        None => None,
+    };
     let agent = caller.agent.id;
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // Where it looks, each with how `read` names it.
@@ -1682,7 +1705,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
     let older = found.len() as i64 > limit;
     found.truncate(limit as usize);
     let mut messages = crate::chat::messages_by_ids(&state.db, &found).await.map_err(failed)?;
-    messages.sort_by_key(|m| std::cmp::Reverse(m.id));
+    messages.sort_by_key(|m| std::cmp::Reverse(m.created_at));
     let shown: Vec<Value> = messages
         .iter()
         .map(|m| {
@@ -1710,8 +1733,8 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
     if shown.is_empty() {
         answer["note"] = json!("No message holds all those words there.");
     } else if older {
-        let last = found.last().copied().unwrap_or_default();
-        answer["note"] = json!(format!("There are older ones: ask again with `before` {last}."));
+        let last = messages.last().map(|m| m.id.to_string()).unwrap_or_default();
+        answer["note"] = json!(format!("There are older ones: ask again with `before` \"{last}\"."));
     }
     Ok(answer)
 }
@@ -1734,8 +1757,8 @@ fn edited_since(shown: &Value, id: Id, count: i64) -> Value {
         "edited_since_you_read": true,
         "edits_since_you_read": count,
         "note": format!(
-            "Edited {times} since you read it: `edits` shows what changed ({{\"message\": {id}}}); `read` with `whole` \
-             true gives its whole text."
+            "Edited {times} since you read it: `edits` shows what changed ({{\"message\": \"{id}\"}}); `read` with \
+             `whole` true gives its whole text."
         ),
     });
     for key in ["author", "username", "role", "time", "replies", "edits", "kind"] {
@@ -1906,7 +1929,7 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
 /// `for_request`), as each call of them goes through it.
 fn with_for(tools: &mut [Value]) {
     for tool in tools {
-        tool["inputSchema"]["properties"]["for"] = json!({ "type": "integer", "description": FOR });
+        tool["inputSchema"]["properties"]["for"] = json!({ "type": "string", "description": FOR });
     }
 }
 
@@ -1925,11 +1948,11 @@ pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
 }
 
 /// What the request's `for` is, on every tool that reaches Polybius (see `with_for`).
-const FOR: &str = "The message of the request this call is for (each notice names it): its person's rights, in its \
-    place. Without it, the one request open, else the one you work on now while it is open, else your own rights only; \
-    with several people's requests open, a call that acts for someone needs it. It names a request still open, or one \
-    answered in the last day (to follow it up; the one a job or a watch was set for, however long ago, in the turn its \
-    end begins), but update, terminal, the server tools, archive, release, location and a message in someone's name \
+const FOR: &str = "The message of the request this call is for, its id (each notice names it): its person's rights, in \
+    its place. Without it, the one request open, else the one you work on now while it is open, else your own rights \
+    only; with several people's requests open, a call that acts for someone needs it. It names a request still open, or \
+    one answered in the last day (to follow it up; the one a job or a watch was set for, however long ago, in the turn \
+    its end begins), but update, terminal, the server tools, archive, release, location and a message in someone's name \
     need one still open.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
@@ -1942,7 +1965,7 @@ pub fn every_tool() -> Value {
 fn workspace_listing() -> Value {
     let place = "`@username` for your direct conversation with that party, or `#channel` (its short name, or its \
                  display name when no other channel has it, or `#ID`)";
-    let thread = json!({ "type": "integer", "description": "A thread's first message id, for that thread." });
+    let thread = json!({ "type": "string", "description": "A thread's first message id, for that thread." });
     let wake = json!({ "type": "boolean", "description": "false: another agent it addresses is only told of it, \
         with its next input or into its turn under way, and starts no turn for it (for what needs no answer). true if \
         not given: it is asked, as by a person." });
@@ -1969,7 +1992,8 @@ fn workspace_listing() -> Value {
                 channel you are in, or a thread in either. Only what the person you work for can see too; and the \
                 archived channels the heads let you read. With `new`, what is new there since you last read it (your \
                 own messages included, and what you had read and was edited since): what a notice tells you of, with \
-                the arguments it gives. Without `new` or `before`, what is new if anything is, else the latest messages. \
+                the arguments it gives. Without `new`, `before` or `through`, what is new if anything is, else the latest \
+                messages. \
                 Each message comes with its author, their role and the time, its files where you find them \
                 (`[attached: name, at path]`) and its voice messages' transcripts (timed blocks, a line each: \
                 `[0:12–0:31] what was said`, `[0:31–0:36] …` for a pause, the quiet at the start and end included; one \
@@ -1980,12 +2004,14 @@ fn workspace_listing() -> Value {
                 "type": "object",
                 "properties": {
                     "from": { "type": "string", "description": format!("Where to read: {place}.") },
-                    "thread": { "type": "integer", "description": "A thread's first message id, to read that thread." },
+                    "thread": { "type": "string", "description": "A thread's first message id, to read that thread." },
                     "new": { "type": "boolean", "description": "true: only what is new there since you last read it; \
                         false: the latest messages, read or not." },
                     "limit": { "type": "integer", "description": "How many messages, 50 if not given, at most 200 (with \
                         `new`, the newest of what is new)." },
-                    "before": { "type": "integer", "description": "Only messages older than this message id, to page back." },
+                    "before": { "type": "string", "description": "Only messages older than this message (its id), to page back." },
+                    "through": { "type": "string", "description": "Only messages up to and including this one (its id): to \
+                        read from a message back." },
                     "whole": { "type": "boolean", "description": "true: the whole text of messages you had read and \
                         were edited since, too, not only how many times they were edited." },
                 },
@@ -1997,7 +2023,7 @@ fn workspace_listing() -> Value {
             "description": "Finds the messages holding every word you give (in their text, or a voice message's \
                 transcript; letters' case aside), in one conversation you may read (`in`, as with `read`) or in every \
                 conversation and channel you are in, newest first. Each comes as `read` shows it, with where it is \
-                (`in`) and its thread, if it is in one: `read` takes it from there (with `before` its id plus one, or \
+                (`in`) and its thread, if it is in one: `read` takes it from there (with `through` its id, or \
                 `thread`). Marks nothing read.",
             "inputSchema": {
                 "type": "object",
@@ -2006,7 +2032,7 @@ fn workspace_listing() -> Value {
                         (8 at most): `release day`, `Ada passkey`." },
                     "in": { "type": "string", "description": format!("Where to look, if in one place only: {place}.") },
                     "limit": { "type": "integer", "description": "How many messages, 20 if not given, at most 50." },
-                    "before": { "type": "integer", "description": "Only messages older than this message id, to page back." },
+                    "before": { "type": "string", "description": "Only messages older than this message (its id), to page back." },
                 },
                 "required": ["text"],
             },
@@ -2024,7 +2050,7 @@ fn workspace_listing() -> Value {
                 "properties": {
                     "to": { "type": "string", "description": format!("Where to post: {place}.") },
                     "text": { "type": "string", "description": "The message, in Markdown." },
-                    "thread": { "type": "integer", "description": "A thread's first message id, to answer in that thread." },
+                    "thread": { "type": "string", "description": "A thread's first message id, to answer in that thread." },
                     "wake": wake,
                     "in_their_name": {
                         "type": "boolean",
@@ -2230,7 +2256,7 @@ fn workspace_listing() -> Value {
                 yet (its author left out). Works in direct conversations, channels and threads.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "message": { "type": "integer", "description": "The message's id." } },
+                "properties": { "message": { "type": "string", "description": "The message's id." } },
                 "required": ["message"],
             },
         },
@@ -2243,8 +2269,8 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "description": "A message you sent with files: all of them." },
-                    "file": { "type": ["integer", "string"], "description": "One file: its id, or its name (in \
+                    "message": { "type": "string", "description": "A message you sent with files: all of them." },
+                    "file": { "type": "string", "description": "One file: its id, or its name (in \
                         `message` if given, else the newest you sent with that name)." },
                 },
             },
@@ -2294,7 +2320,7 @@ fn workspace_listing() -> Value {
                     "see": { "type": "string", "description": format!("A conversation: {place}.") },
                     "change": { "type": "string", "description": "A channel, as #name: whether they may have its \
                         repository changed." },
-                    "memory": { "type": "integer", "description": "One of your memories, by its id: whether they may know it." },
+                    "memory": { "type": "string", "description": "One of your memories, by its id: whether they may know it." },
                 },
                 "required": ["party"],
             },
@@ -2338,13 +2364,13 @@ fn workspace_listing() -> Value {
             "name": "notices",
             "description": "What Polybius told you on its own lately, oldest first: the notices of people's messages, \
                 your scheduled wake-ups, what it told you for you alone (someone back online, a download), the notes of a \
-                restart or of your session's limit, and the reminders that came with them. Each with its number, time, \
+                restart or of your session's limit, and the reminders that came with them. Each with its id, time, \
                 place, kind and words. Only those of work asked by the person you work for (all, for a head).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "since": { "type": ["integer", "string"], "description": "Only those after this notice's number, \
-                        or from this time (UTC, as `2026-11-16 22:50`)." },
+                    "since": { "type": "string", "description": "Only those after this notice (its id), or from this \
+                        time (UTC, as `2026-11-16 22:50`)." },
                     "limit": { "type": "integer", "description": "How many, the newest: 20 if not given, at most 100." },
                 },
             },
@@ -2359,7 +2385,7 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "description": "The message's id." },
+                    "message": { "type": "string", "description": "The message's id." },
                     "text": { "type": "boolean", "description": "true: its whole text now, too." },
                 },
                 "required": ["message"],
@@ -2386,7 +2412,7 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "description": "The message's id." },
+                    "message": { "type": "string", "description": "The message's id." },
                     "file": { "type": "string", "description": "One of the message's files, by its name: an audio or \
                         video file to transcribe (without it, the message's voice recordings)." },
                     "path": { "type": "string", "description": "An audio or video file in your own folders (your \
@@ -2409,7 +2435,7 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "description": "The message's id." },
+                    "message": { "type": "string", "description": "The message's id." },
                     "file": { "type": "string", "description": "The archive among the message's files, by its name \
                         (not needed when it holds one file)." },
                     "path": { "type": "string", "description": "An archive in your own folders (your copies, your \
@@ -2427,7 +2453,7 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "description": "Your message's id (as `post` or `send` answered)." },
+                    "message": { "type": "string", "description": "Your message's id (as `post` or `send` answered)." },
                     "text": { "type": "string", "description": "Its whole new text, in Markdown." },
                 },
                 "required": ["message", "text"],
@@ -2441,7 +2467,7 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "description": "Your message's id." },
+                    "message": { "type": "string", "description": "Your message's id." },
                 },
                 "required": ["message"],
             },
@@ -2450,7 +2476,7 @@ fn workspace_listing() -> Value {
             "name": "requests",
             "description": "Your requests and what became of them, newest first: your proposals for an AGENTS.md (the \
                 workspace's or a channel's) and your commits held for a head (and, from before agents worked \
-                unrestricted, what you asked to do as you worked and your reads of a terminal). Each with its number, \
+                unrestricted, what you asked to do as you worked and your reads of a terminal). Each with its id, \
                 what it asks, where, for whom, whether it waits or was approved or denied, by whom and when; a terminal's \
                 read approved then keeps its snapshot (ask for that request alone to read it). Cards never expire: what \
                 Polybius tells you of a decision, you find here too. Only those of work asked by the person you work for \
@@ -2458,7 +2484,7 @@ fn workspace_listing() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "request": { "type": "integer", "description": "One request, by its number: with its snapshot, for a \
+                    "request": { "type": "string", "description": "One request, by its id: with its snapshot, for a \
                         terminal's read approved." },
                     "open": { "type": "boolean", "description": "true: only those still waiting." },
                     "limit": { "type": "integer", "description": "How many, the newest: 20 if not given, at most 50." },
@@ -2493,14 +2519,14 @@ fn workspace_listing() -> Value {
                         most): enough for whoever does it, without the conversation." },
                     "rank": { "type": "integer", "description": "Its place (1: first), for `add` or `move`: heads and \
                         leads only." },
-                    "message": { "type": "integer", "description": "For `add`: the message it was asked in, as `read` gives \
+                    "message": { "type": "string", "description": "For `add`: the message it was asked in, as `read` gives \
                         its id." },
                     "waiting_on": { "type": "string", "description": "For `wait`: what it waits for, in a few words." },
                     "note": { "type": "string", "description": "For `done`: what landed (commits, where it is, what is \
                         left); for `patch`: what landed for now and what it leaves out; for `drop`: why, and who \
                         decided." },
                     "final": { "type": "string", "description": "For `patch`: the final, clean solution still to come." },
-                    "agreed": { "type": "integer", "description": "For `patch`: the message in which whoever asked for \
+                    "agreed": { "type": "string", "description": "For `patch`: the message in which whoever asked for \
                         the task agreed to a temporary solution, as `read` gives its id." },
                     "review": { "type": "string", "description": "For `done`: what your subagent's review found, what it \
                         ran (the tests, the rehearsal) and what you changed after it." },
@@ -2590,7 +2616,7 @@ fn workspace_listing() -> Value {
                 here quietly.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "stop": { "type": "integer", "description": "A job's number, to stop it." } },
+                "properties": { "stop": { "type": "string", "description": "A job's id, to stop it." } },
             },
         },
         {
@@ -2622,7 +2648,7 @@ fn workspace_listing() -> Value {
                 or stops one (`stop`).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "stop": { "type": "integer", "description": "A watch's number, to stop it." } },
+                "properties": { "stop": { "type": "string", "description": "A watch's id, to stop it." } },
             },
         },
     ] })
@@ -2880,6 +2906,18 @@ fn call_through(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::{c, f, m, u};
+
+
+    /// The id a tool answered (a message's, a thread's, a file's), as its JSON gives it.
+    pub(crate) fn id_of(value: &Value) -> Id {
+        value.as_str().and_then(Id::parse).unwrap_or_else(|| panic!("no id: {value}"))
+    }
+
+    /// The workspace's message `n` (1 to 3, see `m`) as a read mark names it, at its position.
+    pub(crate) fn at(n: i64) -> polybius_protocol::MessageAt {
+        polybius_protocol::MessageAt { id: m(n), at: [0, 1000, 1001][usize::try_from(n - 1).unwrap()] }
+    }
 
     #[test]
     fn no_tool_has_a_for_of_its_own_as_every_tool_s_for_names_its_request() {
@@ -2936,19 +2974,32 @@ pub(crate) mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
-                 VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0),
-                        ('claude', 'Claude', 'agent', 1, 0);
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'bo', 'Bo', 'member', 0, 2),
+                        ('{u3}', 'cy', 'Cy', 'member', 0, 3), ('{u4}', 'claude', 'Claude', 'agent', 1, 4);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at)
-                 VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0), ('channel', 'team', 2, 0),
-                        ('direct', '', 2, 0);
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', '{u1}', 0), ('{c2}', 'channel', 'design', '{u3}', 0),
+                        ('{c3}', 'channel', 'team', '{u2}', 0), ('{c4}', 'direct', '', '{u2}', 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES (1, 1, 0), (1, 2, 0), (1, 4, 0), (2, 3, 0), (3, 2, 0), (3, 3, 0), (3, 4, 0), (4, 2, 0), (4, 3, 0);
-                 INSERT INTO messages (channel_id, author_id, thread_root, body, created_at)
-                 VALUES (3, 2, NULL, 'Lunch?', 0), (3, 3, 1, 'Yes.', 1000), (4, 2, NULL, 'Between us.', 0);",
-            )
+                 VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0), ('{c1}', '{u4}', 0), ('{c2}', '{u3}', 0),
+                        ('{c3}', '{u2}', 0), ('{c3}', '{u3}', 0), ('{c3}', '{u4}', 0), ('{c4}', '{u2}', 0), ('{c4}', '{u3}', 0);
+                 INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
+                 VALUES ('{one}', '{c3}', '{u2}', NULL, 'Lunch?', 10), ('{two}', '{c3}', '{u3}', '{one}', 'Yes.', 1000),
+                        ('{three}', '{c4}', '{u2}', NULL, 'Between us.', 1001);",
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
+                u4 = u(4),
+                one = m(1),
+                two = m(2),
+                three = m(3),
+                c1 = c(1),
+                c2 = c(2),
+                c3 = c(3),
+                c4 = c(4),
+            ))
             .await
             .unwrap();
         crate::accounts::take_in(&state).await.unwrap();
@@ -2968,7 +3019,7 @@ pub(crate) mod tests {
         // (Its session's handle, for a wake-up, is the agent's: no other test's meanwhile.)
         let _turn = crate::resident::tests::agent_turn(agent.id).await;
         // Its session works for Cy now (its focus), in #team.
-        let working = Caller { place: Some((3, None)), ..caller(&users, 2) };
+        let working = Caller { place: Some((c(3), None)), ..caller(&users, 2) };
         let call = |tool: &'static str, arguments: Value| {
             let (state, working, calls) = (&state, working.clone(), &calls);
             async move { for_request(state, &working, calls, tool, &arguments).await }
@@ -2978,7 +3029,7 @@ pub(crate) mod tests {
         // writes included.
         for tool in ["read", "post", "recall", "memory_core", "search"] {
             let got = call(tool, json!({})).await.unwrap();
-            assert_eq!((got.asker.id, got.place), (agent.id, Some((3, None))), "{tool}");
+            assert_eq!((got.asker.id, got.place), (agent.id, Some((c(3), None))), "{tool}");
         }
         for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP) {
             assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
@@ -2987,38 +3038,38 @@ pub(crate) mod tests {
         assert!(call("post", json!({ "in_their_name": true })).await.err().unwrap_or_default().contains("No request"));
         // Within a scheduled wake-up's turn, for the head who set it, where it was set: with their rights, every call,
         // until that turn ends.
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
-        let open = crate::work::OpenAsks::new(&state, &general, (1, Some(9)), agent);
-        open.wake_up((1, Some(9)), ada.id);
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let open = crate::work::OpenAsks::new(&state, &general, (c(1), Some(m(9))), agent);
+        open.wake_up((c(1), Some(m(9))), ada.id);
         for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "recall"]) {
             let got = call(tool, json!({})).await.unwrap();
-            assert_eq!((got.asker.id, got.place), (ada.id, Some((1, Some(9)))), "{tool}");
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((c(1), Some(m(9))))), "{tool}");
         }
         open.all_answered();
         assert!(call("server_run", json!({})).await.err().unwrap_or_default().contains("No request of yours is open"));
         assert_eq!(call("recall", json!({})).await.unwrap().asker.id, agent.id);
         // A request accepted but not given to its session yet lends nothing.
-        crate::pending::accept(&state.db, 101, (3, Some(5)), ada.id, agent.id).await;
+        crate::pending::accept(&state.db, m(101), (c(3), Some(m(5))), ada.id, agent.id).await;
         assert!(call("server_run", json!({})).await.err().unwrap_or_default().contains("No request of yours is open"));
         assert_eq!(call("post", json!({})).await.unwrap().asker.id, agent.id);
         // Given, one open: that one's person and place, and that request.
-        open.request(101, (3, Some(5)), ada.id);
+        open.request(m(101), (c(3), Some(m(5))), ada.id);
         let got = call("post", json!({})).await.unwrap();
-        assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((3, Some(5))), Some(101)));
+        assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((c(3), Some(m(5)))), Some(m(101))));
         // Two of the same person's in the same place: theirs too, for every tool, never the focus.
-        crate::pending::accept(&state.db, 100, (3, Some(5)), ada.id, agent.id).await;
-        open.request(100, (3, Some(5)), ada.id);
+        crate::pending::accept(&state.db, m(100), (c(3), Some(m(5))), ada.id, agent.id).await;
+        open.request(m(100), (c(3), Some(m(5))), ada.id);
         for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP).chain(["read", "post"]) {
             let got = call(tool, json!({})).await.unwrap();
-            assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))), "{tool}");
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((c(3), Some(m(5))))), "{tool}");
         }
-        crate::pending::answered(&state.db, agent.id, &[100]).await;
-        open.answered(100);
+        crate::pending::answered(&state.db, agent.id, &[m(100)]).await;
+        open.answered(m(100));
         // Two people's open: what acts for someone needs `for`, whichever group it is in; anything else goes on with
         // its focus while that person's request is open there (Bo's, in #team), else with its own rights only (Cy's
         // is not).
-        crate::pending::accept(&state.db, 102, (3, None), bo.id, agent.id).await;
-        open.request(102, (3, None), bo.id);
+        crate::pending::accept(&state.db, m(102), (c(3), None), bo.id, agent.id).await;
+        open.request(m(102), (c(3), None), bo.id);
         for tool in WITH_ASKERS_RIGHTS.into_iter().chain(FOLLOWING_UP) {
             assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("say which one this call is for"), "{tool}");
         }
@@ -3026,18 +3077,19 @@ pub(crate) mod tests {
         assert_eq!(call("read", json!({})).await.unwrap().asker.id, agent.id);
         let on_bos = Caller { asker: bo.clone(), ..working.clone() };
         assert_eq!(for_request(&state, &on_bos, &calls, "read", &json!({})).await.unwrap().asker.id, bo.id);
-        let got = call("task", json!({ "for": 102 })).await.unwrap();
-        assert_eq!((got.asker.id, got.place), (bo.id, Some((3, None))));
+        let got = call("task", json!({ "for": m(102) })).await.unwrap();
+        assert_eq!((got.asker.id, got.place), (bo.id, Some((c(3), None))));
         // A message that is no request of its: refused.
         assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
         // A `for` that is no whole number is refused, never taken as none.
-        for odd in [json!("102"), json!(102.5), json!([102])] {
-            assert!(call("read", json!({ "for": odd })).await.err().unwrap_or_default().contains("a whole number"), "{odd}");
+        for odd in [json!("no message"), json!(102.5), json!([102])] {
+            let refused = call("read", json!({ "for": odd })).await.err().unwrap_or_default();
+            assert!(refused.contains("its id as each notice"), "{odd}: {refused}");
         }
         // Answered, a request may still be named, for what follows an answer (its task closed, the log written), but
         // never to write in someone's name, nor for what acts with its asker's rights.
-        crate::pending::answered(&state.db, agent.id, &[101]).await;
-        open.answered(101);
+        crate::pending::answered(&state.db, agent.id, &[m(101)]).await;
+        open.answered(m(101));
         assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
         assert!(call("post", json!({ "for": 101, "in_their_name": true })).await.err().unwrap_or_default().contains("is answered"));
         for tool in WITH_ASKERS_RIGHTS {
@@ -3045,10 +3097,10 @@ pub(crate) mod tests {
         }
         for tool in FOLLOWING_UP {
             let got = call(tool, json!({ "for": 101 })).await.unwrap();
-            assert_eq!((got.asker.id, got.place), (ada.id, Some((3, Some(5)))), "{tool}");
+            assert_eq!((got.asker.id, got.place), (ada.id, Some((c(3), Some(m(5))))), "{tool}");
         }
         // Hours after, still within the day: the same.
-        crate::pending::backdate(&state.db, agent.id, 101, 3 * 3_600_000).await;
+        crate::pending::backdate(&state.db, agent.id, m(101), 3 * 3_600_000).await;
         assert_eq!(call("read", json!({ "for": 101 })).await.unwrap().asker.id, ada.id);
         for tool in WITH_ASKERS_RIGHTS {
             assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("acts with its asker's rights"), "{tool}");
@@ -3057,16 +3109,16 @@ pub(crate) mod tests {
             assert_eq!(call(tool, json!({ "for": 101 })).await.unwrap().asker.id, ada.id, "{tool}");
         }
         // Past the day, it is no request of the agent's any more, for any tool.
-        crate::pending::backdate(&state.db, agent.id, 101, 22 * 3_600_000).await;
+        crate::pending::backdate(&state.db, agent.id, m(101), 22 * 3_600_000).await;
         for tool in ["read", "log", "task", "server_read"] {
             assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("no request of yours"), "{tool}");
         }
         // A follow-up of it open (a job set for it ended), even past the day: what follows it up names it, and acts for
         // Ada there; nothing else does, and nothing acts with her rights.
-        open.follow_up((3, Some(5)), ada.id, Some(101));
+        open.follow_up((c(3), Some(m(5))), ada.id, Some(m(101)));
         for tool in FOLLOWING_UP {
             let got = call(tool, json!({ "for": 101 })).await.unwrap();
-            assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((3, Some(5))), Some(101)), "{tool}");
+            assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((c(3), Some(m(5)))), Some(m(101))), "{tool}");
             assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("say which one"), "{tool}: Bo's is open");
         }
         for tool in WITH_ASKERS_RIGHTS {
@@ -3076,12 +3128,12 @@ pub(crate) mod tests {
         assert_eq!(call("server_read", json!({ "for": 102 })).await.unwrap().asker.id, bo.id);
         // Once Bo's is answered too, nothing is open: a later turn (a job's end) acts with no one's rights, Ada's (who
         // asked last) no more than his, even working for him.
-        crate::pending::answered(&state.db, agent.id, &[102]).await;
-        open.answered(102);
+        crate::pending::answered(&state.db, agent.id, &[m(102)]).await;
+        open.answered(m(102));
         // With only the follow-up open, what follows a request up acts for Ada, named or not; nothing else does.
         for tool in FOLLOWING_UP {
             let got = call(tool, json!({})).await.unwrap();
-            assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((3, Some(5))), Some(101)), "{tool}");
+            assert_eq!((got.asker.id, got.place, got.request), (ada.id, Some((c(3), Some(m(5)))), Some(m(101))), "{tool}");
         }
         for tool in WITH_ASKERS_RIGHTS {
             assert!(call(tool, json!({})).await.err().unwrap_or_default().contains("No request of yours is open"), "{tool}");
@@ -3104,29 +3156,33 @@ pub(crate) mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "UPDATE channels SET display_name = 'Website redesign' WHERE id = 2;
-                 UPDATE channels SET display_name = 'Crew' WHERE id IN (1, 3);",
-            )
+            .execute_batch(&format!(
+                "UPDATE channels SET display_name = 'Website redesign' WHERE id = '{}';
+                 UPDATE channels SET display_name = 'Crew' WHERE id IN ('{}', '{}');",
+                c(2),
+                c(1),
+                c(3)
+            ))
             .await
             .unwrap();
         let channels = crate::chat::all_channels(&state.db).await.unwrap();
         let found = |name: &str| find_channel(channels.clone(), name).map(|c| c.id);
         // By its slug, as written or in any case.
-        assert_eq!(found("design"), Ok(2));
-        assert_eq!(found("DESIGN"), Ok(2));
-        assert_eq!(found("general"), Ok(1));
+        assert_eq!(found("design"), Ok(c(2)));
+        assert_eq!(found("DESIGN"), Ok(c(2)));
+        assert_eq!(found("general"), Ok(c(1)));
         // By its display name, when no other channel has it.
-        assert_eq!(found("Website redesign"), Ok(2));
-        assert_eq!(found("website REDESIGN"), Ok(2));
+        assert_eq!(found("Website redesign"), Ok(c(2)));
+        assert_eq!(found("website REDESIGN"), Ok(c(2)));
         assert!(found("Crew").unwrap_err().contains("Several channels"));
-        // By its id, else not at all.
-        assert_eq!(found("3"), Ok(3));
+        // By its id (or the number it had), else not at all.
+        assert_eq!(found(c(3).as_str()), Ok(c(3)));
+        assert_eq!(found("3"), Ok(c(3)));
         assert!(found("nowhere").unwrap_err().contains("There is no channel"));
         // The channels' list names each by its slug, and by the name people see.
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let listed = super::channels(&state, &caller(&users, 0)).await.unwrap();
-        let design = listed["channels"].as_array().unwrap().iter().find(|c| c["id"] == 2).unwrap().clone();
+        let design = listed["channels"].as_array().unwrap().iter().find(|ch| ch["id"] == c(2).as_str()).unwrap().clone();
         assert_eq!((design["name"].as_str(), design["display_name"].as_str()), (Some("#design"), Some("Website redesign")));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -3172,7 +3228,7 @@ pub(crate) mod tests {
     #[test]
     fn a_voice_message_placed_reads_in_place() {
         let voice = |transcript: Option<&str>| polybius_protocol::Attachment {
-            id: 3,
+            id: f(3),
             name: "voice.webm".into(),
             mime: "audio/webm".into(),
             size: 1,
@@ -3180,7 +3236,7 @@ pub(crate) mod tests {
             duration_ms: Some(72_400),
             transcript: transcript.map(str::to_owned),
         };
-        let body = format!("Listen {} please.", polybius_protocol::marks::mark(3));
+        let body = format!("Listen {} please.", polybius_protocol::marks::mark(f(3)));
         let shown = |a| polybius_protocol::marks::replace(&body, |_| Some(placed(&a, None)));
         assert_eq!(shown(voice(Some(" Call Bo. "))), "Listen [voice 1:12: \"Call Bo.\"] please.");
         assert_eq!(shown(voice(None)), "Listen [voice 1:12, no transcript yet] please.");
@@ -3391,7 +3447,7 @@ pub(crate) mod tests {
         let may: Vec<bool> = got["parties"].as_array().unwrap().iter().map(|p| p["may_update"].as_bool().unwrap()).collect();
         assert_eq!(may, [true, false, false, true]);
         // Not while its own background tasks run (the restart would wait for them): it is told to wait, or to say so.
-        let place = crate::jobs::Seat::new((9301, None), ada.agent.id);
+        let place = crate::jobs::Seat::new((c(9301), None), ada.agent.id);
         let _turn = crate::resident::tests::agent_turn(ada.agent.id).await;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let focus = crate::jobs::Context::new(place.place, users[0].id, None);
@@ -3402,7 +3458,7 @@ pub(crate) mod tests {
         let refused = update(&busy).await;
         assert!(refused.starts_with("Not now: your subagents") && refused.ends_with("say so to Ada."), "{refused}");
         // (Its one session's tasks, wherever it is asked.)
-        let elsewhere = Caller { place: Some((9302, None)), ..ada.clone() };
+        let elsewhere = Caller { place: Some((c(9302), None)), ..ada.clone() };
         assert!(update(&elsewhere).await.starts_with("Not now: your subagents"));
         // Once they are done, it goes on as before.
         crate::resident::close(place.agent).await;
@@ -3410,7 +3466,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(folder("update"));
         // Asked for once its turn ends, it waits for it: nothing starts now, and the turn's end starts it (here, it
         // stops at the source, which the session hears with its next input). A turn that failed drops it.
-        let later = Caller { place: Some((9303, None)), ..ada.clone() };
+        let later = Caller { place: Some((c(9303), None)), ..ada.clone() };
         let seat = later.seat().unwrap();
         let waits = call(&state, &later, &calls, "update", &json!({ "after_turn": true })).await.unwrap();
         assert_eq!(waits["updating"], "once this turn ends");
@@ -3436,12 +3492,12 @@ pub(crate) mod tests {
     async fn the_agent_reads_the_archived_channels_it_is_let_read() {
         let (state, data, users) = workspace("archived").await;
         let calls = Calls::default();
-        crate::archive::archive(&state, &users[0], 3).await.unwrap();
+        crate::archive::archive(&state, &users[0], c(3)).await.unwrap();
         let (ada, bo) = (caller(&users, 0), caller(&users, 1));
         let from_team = json!({ "from": "#team" });
         // Not until the admin lets it.
         assert!(call(&state, &ada, &calls, "read", &from_team).await.is_err());
-        crate::db::set_setting(&state.db, "agent_archived_4", Some("all")).await.unwrap();
+        crate::db::set_setting(&state.db, &format!("agent_archived_{}", users[3].id), Some("all")).await.unwrap();
         let got = call(&state, &ada, &calls, "read", &from_team).await.unwrap();
         assert_eq!(got["from"], "#team (archived)");
         assert_eq!(got["messages"][0]["text"], "Lunch?", "{got}");
@@ -3507,7 +3563,7 @@ pub(crate) mod tests {
         let bo = caller(&users, 1);
         // The agent writes for Bo: an agent asked by that message works for Bo, with Bo's rights, and is told who wrote.
         let sent = call(&state, &bo, &calls, "post", &json!({ "to": "@cy", "text": "Bo asks: have a look?" })).await.unwrap();
-        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let message = crate::chat::message_by_id(&state.db, id_of(&sent["id"])).await.unwrap().unwrap();
         assert_eq!(message.author_id, users[3].id);
         assert_eq!(crate::agents::asker_of(&state, &message).await.unwrap().id, users[1].id);
         let who = crate::notices::writer(&state, &users[1], &message).await;
@@ -3531,16 +3587,16 @@ pub(crate) mod tests {
         assert!(crate::chat::direct_of(&state.db, users[3].id, users[2].id).await.unwrap().is_none());
         let sent = call(&state, &bo, &calls, "post", &post("@cy", "Bo likes your picture.")).await.unwrap();
         let direct = crate::chat::direct_of(&state.db, users[3].id, users[2].id).await.unwrap().unwrap();
-        let id = sent["id"].as_i64().unwrap();
+        let id = id_of(&sent["id"]);
         let message = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
         assert_eq!(
             (message.channel_id, message.author_id, message.body.as_str()),
             (direct.id, users[3].id, "Bo likes your picture.")
         );
-        let asked: i64 = {
+        let asked: Id = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT asked_by FROM agent_posts WHERE message_id = ?1", [id]).await.unwrap();
-            rows.next().await.unwrap().unwrap().get(0).unwrap()
+            crate::db::RowIds::id(&rows.next().await.unwrap().unwrap(), 0).unwrap()
         };
         assert_eq!(asked, users[1].id);
         // The same conversation the next time.
@@ -3548,12 +3604,12 @@ pub(crate) mod tests {
         assert_eq!(crate::chat::direct_of(&state.db, users[3].id, users[2].id).await.unwrap().unwrap().id, direct.id);
         // In a channel the asker is in, in a thread too.
         call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2 })).await.unwrap();
-        let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
+        let thread = crate::chat::messages_in(&state.db, c(3), Some(m(1)), None).await.unwrap();
         assert_eq!(thread.last().unwrap().body, "Me too.");
         // Never in a channel it is not in, whoever asked: its access to a channel is its own membership.
         let refused = call(&state, &bo, &calls, "post", &post("#design", "Done.")).await.unwrap_err();
         assert!(refused.contains("You are not in #design"), "{refused}");
-        let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
+        let design = crate::chat::channel_by_id(&state.db, c(2)).await.unwrap().unwrap();
         assert!(!design.members.contains(&users[3].id));
         // Never empty, nor to itself, nor anywhere unknown.
         assert!(call(&state, &bo, &calls, "post", &post("@cy", "  ")).await.is_err());
@@ -3580,7 +3636,7 @@ pub(crate) mod tests {
         let as_bo = |to: &str, text: &str| json!({ "to": to, "text": text, "in_their_name": true });
         // To Cy, in Bo's own conversation with Cy: Bo's message, written through the agent, never Bo's own doing.
         let sent = call(&state, &bo, &calls, "post", &as_bo("@cy", "Lunch at noon?")).await.unwrap();
-        let message = crate::chat::message_by_id(&state.db, sent["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        let message = crate::chat::message_by_id(&state.db, id_of(&sent["id"])).await.unwrap().unwrap();
         let direct = crate::chat::direct_of(&state.db, users[1].id, users[2].id).await.unwrap().unwrap();
         assert_eq!((message.channel_id, message.author_id), (direct.id, users[1].id));
         assert_eq!(message.via.map(|v| v.agent_id), Some(users[3].id));
@@ -3594,9 +3650,9 @@ pub(crate) mod tests {
         call(&state, &bo, &calls, "post", &json!({ "to": "#team", "text": "Me too.", "thread": 2, "in_their_name": true }))
             .await
             .unwrap();
-        let thread = crate::chat::messages_in(&state.db, 3, Some(1), None).await.unwrap();
+        let thread = crate::chat::messages_in(&state.db, c(3), Some(m(1)), None).await.unwrap();
         assert_eq!((thread.last().unwrap().author_id, thread.last().unwrap().via.is_some()), (users[1].id, true));
-        let design = crate::chat::channel_by_id(&state.db, 2).await.unwrap().unwrap();
+        let design = crate::chat::channel_by_id(&state.db, c(2)).await.unwrap().unwrap();
         if !design.members.contains(&users[1].id) {
             assert!(call(&state, &bo, &calls, "post", &as_bo("#design", "Hi")).await.is_err());
         }
@@ -3647,7 +3703,7 @@ pub(crate) mod tests {
         assert_eq!(got["messages"][0]["time"], "1970-01-01 00:00 UTC");
         let got = call(&state, &cy, &calls, "read", &json!({ "from": "#team", "thread": 2 })).await.unwrap();
         let texts: Vec<&str> = got["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
-        assert_eq!((texts, got["thread"].as_i64()), (vec!["Lunch?", "Yes."], Some(1)));
+        assert_eq!((texts, got["thread"].as_str()), (vec!["Lunch?", "Yes."], Some(m(1).as_str())));
         // Paged: the newest first, then what came before.
         let got = call(&state, &cy, &calls, "read", &json!({ "from": "#team", "thread": 1, "limit": 1 })).await.unwrap();
         assert_eq!((got["messages"][0]["text"].as_str(), got["older"].as_bool()), (Some("Yes."), Some(true)));
@@ -3655,8 +3711,8 @@ pub(crate) mod tests {
         assert_eq!((got["messages"][0]["text"].as_str(), got["older"].as_bool()), (Some("Lunch?"), Some(false)));
         // It has read each place up to the newest message it was given there (an older page moves nothing back).
         let marks: Vec<(Option<Id>, Id)> =
-            crate::reads::marks(&state.db, 3).await.unwrap().iter().map(|m| (m.thread_root, m.message_id)).collect();
-        assert_eq!(marks, [(None, 1), (Some(1), 2)]);
+            crate::reads::marks(&state.db, c(3)).await.unwrap().iter().map(|mark| (mark.thread_root, mark.message.id)).collect();
+        assert_eq!(marks, [(None, m(1)), (Some(m(1)), m(2))]);
         // Any channel the agent is in, whoever asks (it reads with its own rights, and checks what it may tell them);
         // never one it is not in.
         assert!(call(&state, &caller(&users, 2), &calls, "read", &from("#general")).await.is_ok());
@@ -3694,7 +3750,7 @@ pub(crate) mod tests {
         let got = search(json!({ "text": "LUNCH" })).await.unwrap();
         assert_eq!((texts(&got), got["messages"][0]["in"].as_str()), (vec!["Lunch?".to_owned()], Some("#team")));
         let got = search(json!({ "text": "yes" })).await.unwrap();
-        assert_eq!((got["messages"][0]["in"].as_str(), got["messages"][0]["thread"].as_i64()), (Some("#team"), Some(1)));
+        assert_eq!((got["messages"][0]["in"].as_str(), got["messages"][0]["thread"].as_str()), (Some("#team"), Some(m(1).as_str())));
         // Never where it is not.
         assert_eq!(texts(&search(json!({ "text": "between" })).await.unwrap()), Vec::<String>::new());
         // Its direct conversations too, newest first; every word, anywhere in the message.
@@ -3710,8 +3766,8 @@ pub(crate) mod tests {
         // Paged back.
         let got = search(json!({ "text": "lunch", "limit": 1 })).await.unwrap();
         assert_eq!(got["older"], true);
-        let last = got["messages"][0]["id"].as_i64().unwrap();
-        assert!(got["note"].as_str().unwrap().contains(&format!("`before` {last}")));
+        let last = id_of(&got["messages"][0]["id"]);
+        assert!(got["note"].as_str().unwrap().contains(&format!("`before` \"{last}\"")));
         let got = search(json!({ "text": "lunch", "before": last })).await.unwrap();
         assert_eq!((texts(&got), got["older"].as_bool()), (vec!["Lunch?".to_owned()], Some(false)));
         // A voice message, by its transcript; and it marks nothing read.
@@ -3720,15 +3776,15 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO attachments (message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
-                 VALUES (1, 2, 'voice.webm', 'audio/webm', 10, 'voice', 3000, 'Pizza on Friday', 0)",
-                (),
+                "INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, transcript, created_at)
+                 VALUES (?1, ?2, ?3, 'voice.webm', 'audio/webm', 10, 'voice', 3000, 'Pizza on Friday', 0)",
+                (f(1), m(1), crate::ids::u(2)),
             )
             .await
             .unwrap();
         let got = search(json!({ "text": "pizza friday" })).await.unwrap();
-        assert_eq!(got["messages"][0]["id"], 1);
-        assert!(crate::reads::marks(&state.db, 4).await.unwrap().is_empty());
+        assert_eq!(got["messages"][0]["id"], m(1).as_str());
+        assert!(crate::reads::marks(&state.db, c(4)).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -3746,18 +3802,21 @@ pub(crate) mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO attachments (uploader_id, name, mime, size, kind, transcript, created_at)
-                 VALUES (1, 'plan.png', 'image/png', 3, 'image', NULL, 0),
-                        (1, 'voice.webm', 'audio/webm', 3, 'voice', 'Call me.', 0);",
-            )
+            .execute_batch(&format!(
+                "INSERT INTO attachments (id, uploader_id, name, mime, size, kind, transcript, created_at)
+                 VALUES ('{}', '{u1}', 'plan.png', 'image/png', 3, 'image', NULL, 0),
+                        ('{}', '{u1}', 'voice.webm', 'audio/webm', 3, 'voice', 'Call me.', 0);",
+                f(1),
+                f(2),
+                u1 = crate::ids::u(1),
+            ))
             .await
             .unwrap();
         std::fs::create_dir_all(state.layout.files()).unwrap();
-        std::fs::write(crate::files::file_path(&state.layout.files(), 1), "png").unwrap();
+        std::fs::write(crate::files::file_path(&state.layout.files(), f(1)), "png").unwrap();
         let say = |body: String, attachments: Vec<Id>| NewMessage { body, thread_root: None, attachments, anchor: None };
         let (hello, _) = crate::chat::post_anchored(&state, direct.id, &ada, say("Hello.".into(), vec![]), None).await.unwrap();
-        let look = say(format!("Look at {} please.", mark(1)), vec![1, 2]);
+        let look = say(format!("Look at {} please.", mark(f(1))), vec![f(1), f(2)]);
         let (looked, _) = crate::chat::post_anchored(&state, direct.id, &ada, look, None).await.unwrap();
         // Read in a piece of work there: what is new, oldest first, each file where it sits and where to find it.
         let ada_asks = Caller { place: Some(place), ..caller(&users, 0) };
@@ -3766,7 +3825,7 @@ pub(crate) mod tests {
             async move { call(&state, &caller, &Calls::default(), "read", &arguments).await }
         };
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
-        let inbox = state.layout.agent_inbox().join(looked.id.to_string()).join("plan.png");
+        let inbox = state.layout.agent_inbox().join(looked.id.as_str()).join("plan.png");
         // (Told where its container shows it.)
         let shown = crate::work::view::home(&state.layout, &users[3].username).join(format!("inbox/{}/plan.png", looked.id));
         assert_eq!((got["new"].as_bool(), got["older"].as_bool()), (Some(true), Some(false)));
@@ -3783,7 +3842,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "png");
         // Its mark moved there (its read receipt): nothing is new any more.
         let read_up_to = |state: AppState| async move {
-            crate::reads::last_read(&state.db, 4, direct.id, None).await.unwrap().map(|(at, _)| at)
+            crate::reads::last_read(&state.db, u(4), direct.id, None).await.unwrap().map(|(mark, _)| mark.id)
         };
         assert_eq!(read_up_to(state.clone()).await, Some(looked.id));
         let got = read(json!({ "from": "@ada", "new": true })).await.unwrap();
@@ -3817,9 +3876,9 @@ pub(crate) mod tests {
         let got = read(json!({ "from": "@ada", "new": true, "limit": 2 })).await.unwrap();
         let texts: Vec<&str> = got["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
         assert_eq!((texts, got["left_out"].as_i64()), (vec!["More 1.", "More 2."], Some(1)));
-        let first = got["messages"][0]["id"].as_i64().unwrap();
-        assert_eq!(got["note"], format!("1 older new message is not shown: page back with `before` {first}."));
-        assert!(third.id < first);
+        let first = id_of(&got["messages"][0]["id"]);
+        assert_eq!(got["note"], format!("1 older new message is not shown: page back with `before` \"{first}\"."));
+        assert!(third.created_at < crate::chat::position_of(&state.db, first).await.unwrap().unwrap());
         // `new` pages nothing back.
         assert!(read(json!({ "from": "@ada", "new": true, "before": first })).await.unwrap_err().contains("one or the other"));
         assert!(read(json!({ "from": "@ada", "new": "yes" })).await.is_err());
@@ -3848,13 +3907,13 @@ pub(crate) mod tests {
         let (answer, _) = crate::chat::post_anchored(&state, direct.id, &cy, say("Thanks, tell him."), None).await.unwrap();
         // That place's session reads what was said since, the post among it, as its own answer.
         let (read, newest) =
-            crate::agents::transcript_since(&state, agent.id, &direct, &answer, Some(first.id), None).await.unwrap();
-        assert_eq!(newest, answer.id);
+            crate::agents::transcript_since(&state, agent.id, &direct, &answer, Some(first.created_at), None).await.unwrap();
+        assert_eq!(newest, answer.at());
         let lines: Vec<&str> = read.lines().collect();
         assert_eq!(lines.len(), 2, "{read}");
         assert!(lines[0].starts_with("Claude (") && lines[0].ends_with("From Bo: nice picture."), "{read}");
         assert!(lines[1].ends_with("Thanks, tell him."), "{read}");
-        assert!(sent["id"].as_i64().unwrap() > first.id);
+        assert!(crate::chat::position_of(&state.db, id_of(&sent["id"])).await.unwrap().unwrap() > first.created_at);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

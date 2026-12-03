@@ -603,6 +603,7 @@ pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     fn verdict(command: &str) -> Verdict {
         judge(&json!({ "command": command }), CEILING_MS)
@@ -729,8 +730,8 @@ mod tests {
             kind: kind.to_owned(),
             description: format!("Do {id}"),
         };
-        let seat: Id = 9_911_077;
-        let other: Id = 9_912_077;
+        let seat: Id = u(9_911_077);
+        let other: Id = u(9_912_077);
         let now = crate::db::now();
         cut(seat, vec![(task("b1", "local_bash"), now - 5 * 60_000), (task("a1", "local_agent"), now)]);
         cut(other, vec![(task("a2", "local_agent"), now)]);

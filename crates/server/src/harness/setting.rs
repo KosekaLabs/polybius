@@ -118,7 +118,9 @@ pub async fn read(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Choi
 /// its id, whatever harness it named (one Polybius no longer has, OpenCode, too: the provider, its key with it, stays the
 /// agent's, for when it works through an API again), until it is settled. Its error if it could not be read.
 pub async fn provider_named_before(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Option<Id>> {
-    Ok(read(db, agent).await?.provider_before.and_then(|p| p.parse::<Id>().ok()))
+    // (Named by its number by the versions before providers had identifiers.)
+    let named = read(db, agent).await?.provider_before.and_then(|p| polybius_protocol::Named::parse(&p));
+    Ok(named.map(|named| named.id(polybius_protocol::Kind::Provider)))
 }
 
 /// The agent `agent` was given its own provider from the one its setting named before (or none could be): its setting
@@ -230,7 +232,7 @@ mod tests {
         assert_eq!(kept, r#"{"provider":"4"}"#, "the provider it named stays until settled");
         // A change keeps it too; once settled, it is named no more.
         change(db, "claude", |choice| choice.effort = Some("low".into())).await.unwrap();
-        assert_eq!(provider_named_before(db, claude.id).await.unwrap(), Some(4));
+        assert_eq!(provider_named_before(db, claude.id).await.unwrap(), Some(crate::ids::provider(4)));
         settled(db, claude.id).await.unwrap();
         assert_eq!(provider_named_before(db, claude.id).await.unwrap(), None);
         let kept = crate::db::setting(db, &key(claude.id)).await.unwrap().unwrap();
