@@ -1,7 +1,7 @@
 //! The voice messages' one player, above every view: a voice message playing goes on while the person opens another
 //! conversation, Files or the settings, and starting another stops it. Meanwhile the sidebar entry of the conversation
-//! it comes from shows a stop over its picture (a party's, for a direct conversation; a channel's; one's own, for notes
-//! to self), which stops it there, without opening the conversation.
+//! it comes from shows a small playing mark beside its name (a party's, for a direct conversation; a channel's; one's
+//! own, for notes to self), which stops it there, without opening the conversation; its picture is never covered.
 //!
 //! Each voice message remembers, for its listener alone, where they stopped (`voice_positions` on the server): saved
 //! when it is paused or stopped, every few seconds while it plays, when the knob is dragged, and as the page is hidden
@@ -776,22 +776,43 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
     })
 }
 
-/// The veil a sidebar entry's picture wears while a voice message from its conversation plays: the picture dimmed, a
-/// stop square in the accent over it, fading in and out. It goes inside the picture's frame (under a person's presence
-/// dot), with `stop_over_picture` as the button that stops it.
-pub fn stop_veil(channel: impl Fn() -> Option<Id> + 'static) -> View {
+/// The mark beside a sidebar entry's name while a voice message from its conversation plays, as light as a recording's
+/// red dot (`attachments::recording_mark`): three small bars in the accent, moving as sound does, which turn into a stop
+/// square under the pointer. A press on it stops the message without opening the conversation (`mark_press`, in the
+/// entry's own press); the picture is never covered. For the keyboard and screen readers, `stop_button` beside the
+/// entry says and does the same.
+pub fn playing_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     view! {
-        span(class=move || if from.with(Option::is_some) { "voice-veil on" } else { "voice-veil" }, aria-hidden="true") {
-            (icon("bold/stop", "h-3.5 w-3.5"))
+        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true") {
+            span(class="play-mark-bars") { i() i() i() }
+            (icon("bold/stop", "h-3 w-3"))
         }
     }
 }
 
-/// The button over a sidebar entry's picture that stops the voice message playing from its conversation, there while
-/// one does: a sibling just before the entry's row (whose press would open the conversation). See `stop_veil`.
-pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> View {
+/// What a press on a sidebar entry does first: one on its playing mark (`playing_mark`) stops the voice message playing,
+/// and says so (true), so that the entry's own press (opening the conversation) does nothing more.
+pub fn mark_press() -> impl Fn(&web_sys::MouseEvent) -> bool + Copy {
+    let player = use_context::<Player>();
+    move |e: &web_sys::MouseEvent| {
+        let on_mark = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(".play-mark.on").ok().flatten())
+            .is_some();
+        if on_mark {
+            player.stop();
+        }
+        on_mark
+    }
+}
+
+/// The button that stops the voice message playing from a sidebar entry's conversation, there while one does, for the
+/// keyboard and screen readers (a pointer presses the mark itself, `playing_mark`): unseen, a sibling just before the
+/// entry's row (whose press would open the conversation), its focus shown as a ring around the mark.
+pub fn stop_button(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     let label = move || match from.get() {

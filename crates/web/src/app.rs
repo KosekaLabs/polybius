@@ -447,6 +447,7 @@ pub fn App() -> View {
         }
     });
     close_on_escape(store);
+    crate::search::shortcut(store);
     swipe_for_sidebar(store);
     crate::version::watch(store);
     crate::stillness::watch();

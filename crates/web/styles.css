@@ -2076,31 +2076,6 @@
 		transform: none;
 	}
 
-	/* A voice message playing from a conversation: its entry's picture goes under the glass, with a stop square in the
-	 * accent, fading in and out (the veil, inside the picture's frame, under a person's presence dot), and a press on
-	 * the picture stops it without opening the conversation (a button over the picture, apart from the entry's row,
-	 * before it). The veil is the one glass, as every see-through thing over content. */
-	.voice-veil {
-		position: absolute;
-		inset: 0;
-		display: grid;
-		place-items: center;
-		border-radius: 9999px;
-		background-color: var(--glass);
-		-webkit-backdrop-filter: var(--blur);
-		backdrop-filter: var(--blur);
-		color: rgb(var(--accent));
-		opacity: 0;
-		pointer-events: none;
-		transition:
-			opacity 0.2s var(--ease-out),
-			color 0.2s var(--ease-out);
-	}
-
-	.voice-veil.on {
-		opacity: 1;
-	}
-
 	/* A voice message recording in the entry's conversation (attachments.rs, `recording_mark`): a red dot on the
 	   picture's lower left, beating softly, while it goes on and the person looks elsewhere. */
 	.rec-mark {
@@ -2139,57 +2114,122 @@
 		}
 	}
 
-	.voice-veil > .icon {
-		transition: transform 0.2s var(--ease-out);
+	/* A voice message playing from a conversation (player.rs, `playing_mark`): a mark beside its entry's name, as light
+	   as a recording's red dot, never over the picture: three small bars in the accent, moving as sound does. Under the
+	   pointer they give way to a stop square, and a press stops the message without opening the conversation. For the
+	   keyboard, an unseen button before the entry's row does the same (`stop_button`), its focus a ring around the mark. */
+	.play-mark {
+		display: none;
+		flex: none;
+		width: 1.125rem;
+		height: 1.125rem;
+		place-items: center;
+		border-radius: 9999px;
+		color: rgb(var(--accent));
+		cursor: pointer;
 	}
 
+	.play-mark.on {
+		display: inline-grid;
+	}
+
+	.play-mark > * {
+		grid-area: 1 / 1;
+	}
+
+	.play-mark-bars {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		height: 10px;
+	}
+
+	.play-mark-bars > i {
+		width: 2px;
+		height: 100%;
+		border-radius: 1px;
+		background-color: currentColor;
+		animation: play-mark-beat 1s ease-in-out infinite;
+	}
+
+	.play-mark-bars > i:nth-child(2) {
+		animation-delay: -0.35s;
+	}
+
+	.play-mark-bars > i:nth-child(3) {
+		animation-delay: -0.7s;
+	}
+
+	@keyframes play-mark-beat {
+		0%,
+		100% {
+			transform: scaleY(0.4);
+		}
+
+		50% {
+			transform: none;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.play-mark-bars > i {
+			animation: none;
+		}
+	}
+
+	.play-mark > .icon {
+		opacity: 0;
+		transform: scale(0.8);
+		transition:
+			opacity var(--fast) var(--ease),
+			transform var(--fast) var(--ease);
+	}
+
+	.play-mark-bars {
+		transition: opacity var(--fast) var(--ease);
+	}
+
+	@media (hover: hover) {
+		.play-mark:hover > .play-mark-bars {
+			opacity: 0;
+		}
+
+		.play-mark:hover > .icon {
+			opacity: 1;
+			transform: none;
+		}
+	}
+
+	.play-mark:active > .icon {
+		transform: scale(0.9);
+	}
+
+	.voice-stop:focus-visible + .side-row .play-mark {
+		box-shadow: 0 0 0 2px rgb(var(--accent) / 0.55);
+	}
+
+	.voice-stop:focus-visible + .side-row .play-mark > .play-mark-bars {
+		opacity: 0;
+	}
+
+	.voice-stop:focus-visible + .side-row .play-mark > .icon {
+		opacity: 1;
+		transform: none;
+	}
+
+	/* (Unseen, before the entry's row: the keyboard's way to the mark's stop. Gone while nothing plays.) */
 	.voice-stop {
 		position: absolute;
-		z-index: 1;
-		top: 0;
-		bottom: 0;
-		left: var(--space-1-2);
-		width: 2.25rem;
-		height: 2.25rem;
-		margin: auto 0;
-		border-radius: 9999px;
-		cursor: pointer;
-		/* Gone once the veil has faded out. */
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 		visibility: hidden;
-		transition: visibility 0s linear 0.2s;
 	}
 
 	.voice-stop.on {
 		visibility: visible;
-		transition-delay: 0s;
-	}
-
-	.voice-stop:focus-visible {
-		outline: none;
-		box-shadow: 0 0 0 2px rgb(var(--accent) / 0.55);
-	}
-
-	@media (hover: hover) {
-		.voice-stop:hover + .side-row .voice-veil {
-			color: var(--accent-strong);
-		}
-
-		.voice-stop:hover + .side-row .voice-veil > .icon {
-			transform: scale(1.15);
-		}
-	}
-
-	.voice-stop:active + .side-row .voice-veil > .icon {
-		transform: scale(0.9);
-	}
-
-	/* On a phone, a finger's target: 44 pixels, centred on the picture. */
-	@media (max-width: 767px) {
-		.voice-stop {
-			left: calc(var(--space-1-2) - 0.25rem);
-			width: 2.75rem;
-			height: 2.75rem;
-		}
 	}
 
 	/* The settings' gear, a target apart from the element it sits in: a circle of its own and a turn on hover. */
@@ -2376,9 +2416,8 @@
 	/* The dot has no ring of its own: the picture gives way around it, a circle 2px wider than the dot cut out of it
 	   (a mask), so whatever lies behind shows in the gap: the sidebar's glass, a row's hover, any theme. The dot's
 	   centre is 3px in from the picture's corner (it stands 1px past its edges); the same cut goes through the unread
-	   ring around the picture (4px out, so 7px in from its own corner) and a voice message's veil over it. */
-	.face.present > :not(.presence),
-	.ring-frame:has(> .face.present) > .voice-veil {
+	   ring around the picture (4px out, so 7px in from its own corner). */
+	.face.present > :not(.presence) {
 		-webkit-mask: radial-gradient(circle 6.25px at calc(100% - 3px) calc(100% - 3px), #0000 5.75px, #000 6.25px);
 		mask: radial-gradient(circle 6.25px at calc(100% - 3px) calc(100% - 3px), #0000 5.75px, #000 6.25px);
 	}
@@ -6362,28 +6401,18 @@
 		color: rgb(var(--record));
 	}
 
-	/* Search in the workspace's pill, accented while its view shows; for a head, left of the workspace's gear, the
-	 * pill's name keeping clear of both. */
-	.search-button[aria-pressed="true"] {
-		color: rgb(var(--accent));
-	}
-
-	.side-entry:has(> .workspace-gear) > .side-action.search-button {
-		right: calc(var(--side-axis) - 1.125rem + 2.25rem + var(--space-1-3));
-	}
-
-	.side-entry:has(> .workspace-gear) > .side-row.has-action {
-		padding-right: calc(4.5rem + var(--space-1-3) + var(--space));
-	}
-
-	@media (max-width: 767px) {
-		.side-entry:has(> .workspace-gear) > .side-action.search-button {
-			right: calc(var(--side-axis) - 1.375rem + 2.75rem);
-		}
-
-		.side-entry:has(> .workspace-gear) > .side-row.has-action {
-			padding-right: calc(5.5rem + var(--space-1-2));
-		}
+	/* A shortcut's keys at a pill's end (Search's ⌘K or Ctrl K): small and faint, as a count is at its place. */
+	.key-hint {
+		flex: none;
+		margin-left: auto;
+		padding: 0 var(--space-1-2);
+		border-radius: 9999px;
+		color: rgb(var(--faint));
+		font-family: inherit;
+		font-size: 0.6875rem;
+		font-weight: 500;
+		line-height: 1.25rem;
+		box-shadow: inset 0 0 0 1px var(--glass-edge);
 	}
 
 	/* The server's own pill, under the workspace's (an admin's): its icon in a soft circle, as a channel's, and the
@@ -6441,6 +6470,24 @@
 		min-width: 0;
 		flex: 0 1 auto;
 		justify-content: flex-end;
+	}
+
+	/* A past search, while the field is empty: the row makes it again, its cross at its end forgets it. */
+	.search-past {
+		position: relative;
+	}
+
+	.search-past > .search-row {
+		align-items: center;
+		padding-right: calc(2.25rem + var(--space));
+	}
+
+	.search-past > .search-forget {
+		position: absolute;
+		top: 0;
+		right: var(--space-1-2);
+		bottom: 0;
+		margin: auto 0;
 	}
 
 	.search-section {

@@ -2228,6 +2228,9 @@ pub enum Event {
     /// The one told turned their suggestions in the message box off, or on again (sent to them alone, so that every
     /// device of theirs follows at once).
     SuggestionsChanged(Suggestions),
+    /// The one told kept a search in their history, or forgot one or all: their past searches now, the latest first
+    /// (sent to them alone, so that every device of theirs follows at once).
+    SearchHistory(Vec<PastSearch>),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
@@ -3820,6 +3823,22 @@ pub struct SearchResults {
     pub messages: Vec<Message>,
     pub files: Vec<FoundFile>,
     pub commits: Vec<FoundCommit>,
+}
+
+/// A search one made, kept for them alone (on the server, so that every device of theirs lists it): its words, and when
+/// it was last made. `GET /api/search/history` lists them, the latest first; `POST` keeps one, `DELETE` forgets one or
+/// all.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastSearch {
+    pub id: Id,
+    pub query: String,
+    pub searched_at: Timestamp,
+}
+
+/// A search to keep in one's history (`POST /api/search/history`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepSearch {
+    pub query: String,
 }
 
 /// A file of a channel's repository found by a search: its path, and the first line holding the words, if its content

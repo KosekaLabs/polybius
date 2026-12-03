@@ -1700,6 +1700,8 @@ function mount(host, options) {
 
 	let caretFrame = 0
 	let caretFollow = false
+	let caretReveal = false // the system's caret (a touch screen's own keyboard) to be brought into view at the next frame
+	let caretSeen = null // the sizes the caret was last placed against, as it read them: the box's and its text's
 	let caretShown = false
 	let caretX = 0
 	let caretY = 0
@@ -2531,14 +2533,20 @@ function mount(host, options) {
 
 	// ---- The caret, on devices with a mouse ------------------------------------------------------------------------
 
-	function scheduleCaret(follow) {
+	// The caret's work, done once a frame whatever asked for it (a key, the selection, the keyboard, a click): where it
+	// is (`caretSpot`), the text scrolled to it when asked (`follow`, or `reveal` for the system's caret), and the drawn
+	// caret placed there. Each of these reads the page's layout: asked twice in a frame, it is still done once.
+	function scheduleCaret(follow, reveal = false) {
 		if (follow) caretFollow = true
+		if (reveal) caretReveal = true
 		if (caretFrame || destroyed) return
 		caretFrame = requestAnimationFrame(() => {
 			caretFrame = 0
 			const keep = caretFollow
+			const show = caretReveal
 			caretFollow = false
-			placeCaret(keep)
+			caretReveal = false
+			placeCaret(keep, show)
 		})
 	}
 
@@ -2765,20 +2773,30 @@ function mount(host, options) {
 		return editor.scrollTop !== before
 	}
 
-	function placeCaret(follow) {
+	// Places the drawn caret where the selection is (scrolling the text to it first with `follow`), or hides it where the
+	// box draws none; with `reveal`, brings the system's caret into view where the box draws none (a touch screen's own
+	// keyboard), as the browser does for its own typing.
+	function placeCaret(follow, reveal = false) {
 		if (destroyed) return
-		if ((isTouch() && !drawsCaret) || lifting || !focused()) return hideCaret()
+		caretSeen = null
+		if (lifting || !focused()) return hideCaret()
+		const drawn = !(isTouch() && !drawsCaret)
 		const selection = selectionInEditor()
-		if (!selection || !selection.isCollapsed) return hideCaret()
+		if (!selection || (drawn && !selection.isCollapsed) || (!drawn && !reveal)) return hideCaret()
 		const state = scan()
 		const offset = offsetOf(state, selection.focusNode, selection.focusOffset)
 		let spot = caretSpot(state, offset)
-		if (follow && keepInView(spot)) spot = caretSpot(state, offset)
+		if (!drawn) {
+			keepInView(spot)
+			return hideCaret()
+		}
+		if ((follow || reveal) && keepInView(spot)) spot = caretSpot(state, offset)
 		const view = editor.getBoundingClientRect()
 		// (Within the box's own edges, not the text's: past them, the text is under the bands' blur.)
 		const past = reach()
 		if (spot.top < view.top + past - 1 || spot.top + spot.height > view.bottom - past + 1) return hideCaret()
 		const box = root.getBoundingClientRect()
+		caretSeen = {root: [box.width, box.height], editor: [view.width, view.height]}
 		// Never past the text's own sides: a space where a line wraps hangs past the right one (and a browser may
 		// measure it there), and the caret after it went out of the box, out of sight.
 		const inner = view.left + (editor.clientLeft || 0)
@@ -2822,15 +2840,10 @@ function mount(host, options) {
 		scheduleCaret(false)
 	}
 
-	// Scrolls the text so the caret is in view, as the browser does for its own typing.
+	// Scrolls the text so the caret is in view, as the browser does for its own typing, at the next frame (with the
+	// caret's other work, see `scheduleCaret`).
 	function revealCaret() {
-		requestAnimationFrame(() => {
-			if (destroyed || !focused()) return
-			const selection = selectionInEditor()
-			if (!selection) return
-			const state = scan()
-			keepInView(caretSpot(state, offsetOf(state, selection.focusNode, selection.focusOffset)))
-		})
+		scheduleCaret(false, true)
 	}
 
 	// After the keyboard changed the text: the list of parties follows, the caret stays in view.
@@ -2984,14 +2997,22 @@ function mount(host, options) {
 
 	// ---- Layout: the text's insets, the bands and the caret follow every change of size, in the same frame ---------
 
-	function layout() {
+	// (`entries`: the sizes the observer saw change, when it calls; none when called for a change it cannot see.)
+	function layout(entries) {
 		if (destroyed) return
 		const left = takesFiles ? tools.offsetWidth || 64 : 0
 		const value = `${left}px`
-		if (root.style.getPropertyValue("--pbx-left") !== value) root.style.setProperty("--pbx-left", value)
+		// (Whether the text moved inside the box: its insets, or where its blurred edges begin.)
+		let moved = false
+		if (root.style.getPropertyValue("--pbx-left") !== value) {
+			root.style.setProperty("--pbx-left", value)
+			moved = true
+		}
 		const flat = editor.clientHeight === 0
 		// (Its size changed: whether its text scrolls may have too, its stylesheet just in, say.)
+		const overflowed = root.hasAttribute("data-overflows")
 		markOverflow()
+		if (root.hasAttribute("data-overflows") !== overflowed) moved = true
 		const style = getComputedStyle(root)
 		// How far the text goes on past the box's edges: two lines, and never less than the blur needs to grow to its
 		// full strength. Its echo in the bands goes on twice as far, melting into the conversation (prompt.css).
@@ -3002,15 +3023,30 @@ function mount(host, options) {
 		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
 			root.style.setProperty("--pbx-fade-depth", depth)
 			scrollEdge = null
+			moved = true
 		}
 		for (const state of bandStates) {
 			state.band.hidden = flat
 			if (!flat) paintEcho(state, depthPx, style)
 		}
 		refreshEcho()
-		placeCaret(false)
+		// The caret, placed again only if it was not placed against these sizes already, in this frame's caret work (a
+		// key that adds a line places it, then the box grows to that line): its reads are done once a frame.
+		if (moved || !placedAgainst(entries)) placeCaret(false)
 		placeMentions()
 		placePreview()
+	}
+
+	// Whether the caret was last placed against the sizes `entries` say the box and its text have now (the tools' own
+	// size moves the text only through its insets, which `layout` sees).
+	function placedAgainst(entries) {
+		if (!caretSeen || !entries?.length) return false
+		return entries.every((entry) => {
+			if (entry.target === tools) return true
+			const was = entry.target === root ? caretSeen.root : entry.target === editor ? caretSeen.editor : null
+			const size = entry.borderBoxSize?.[0]
+			return !!was && !!size && Math.abs(size.inlineSize - was[0]) < 0.5 && Math.abs(size.blockSize - was[1]) < 0.5
+		})
 	}
 
 	const sizes = new ResizeObserver(layout)

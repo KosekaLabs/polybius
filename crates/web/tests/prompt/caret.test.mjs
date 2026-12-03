@@ -177,5 +177,39 @@ for (const lineFeeds of [true, false]) {
 	})
 }
 
+// The caret's own reads of the layout (where it is, the text scrolled to it, the drawn caret placed) are done once a
+// frame, whatever asks for them in it: the selection moved again and again, then the box grown to the line a key added.
+test("the caret reads the layout once a frame", () => {
+	measuresLineFeeds = true
+	caretAt("hello there", 5)
+	const observer = P.observers.at(-1)
+	const root = editor.closest(".pbx")
+	// (As an observer does once it begins to watch: the box laid out at its first sizes.)
+	observer.callback([])
+	let reads = 0
+	const counted = FakeElement.prototype.getBoundingClientRect
+	FakeElement.prototype.getBoundingClientRect = function () {
+		if (this === editor) reads++
+		return counted.call(this)
+	}
+	try {
+		const point = P.pointIn(editor, P.scanEditor(editor), 3)
+		selection.collapse(point.node, point.offset)
+		for (let i = 0; i < 3; i++) document.dispatch("selectionchange")
+		for (const frame of P.frames.splice(0)) frame()
+		assert.equal(reads, 1, "placed once for three moves of the selection in a frame")
+		// The box (and its text) at the sizes the caret was just placed against: nothing to place again.
+		const size = (target, box) => ({target, borderBoxSize: [{inlineSize: box.width, blockSize: box.height}]})
+		const sized = (target) => size(target, counted.call(target))
+		observer.callback([sized(root), sized(editor)])
+		assert.equal(reads, 1, "not placed again for the sizes it was placed against")
+		// The text grown since: placed again.
+		observer.callback([size(editor, {width: 600, height: 624})])
+		assert.equal(reads, 2, "placed again once the text's size changed")
+	} finally {
+		FakeElement.prototype.getBoundingClientRect = counted
+	}
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)
