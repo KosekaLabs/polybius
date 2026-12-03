@@ -104,9 +104,6 @@ impl Mode {
     }
 }
 
-/// The number a record was identified by before identifiers (see `id`): what is still to become an `Id`.
-pub type OldId = i64;
-
 /// A moment, in milliseconds since the Unix epoch (UTC).
 pub type Timestamp = i64;
 

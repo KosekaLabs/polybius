@@ -946,6 +946,21 @@ mod tests {
     use super::*;
     use crate::ids::{provider, w};
 
+    /// No account, workspace or anything of theirs is named by a number once the accounts are migrated (see
+    /// `db::numbered_columns`): what is listed holds no record's name (the day a use is counted for, GitHub's number for
+    /// someone, the old numbers kept to say which identifier replaced each).
+    #[tokio::test]
+    async fn nothing_in_the_accounts_is_named_by_a_number() {
+        let folder = std::env::temp_dir().join(format!("polybius-accounts-numbered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = Db::open_with(&folder.join(FILE).to_string_lossy(), ACCOUNT_MIGRATIONS).await.unwrap();
+        let named_by_no_record = ["legacy_ids.number", "provider_usage.day", "users.github_id"];
+        assert_eq!(crate::db::numbered_columns(&db).await, named_by_no_record);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// What a query counting rows answers.
     async fn count(db: &Db, sql: &str) -> i64 {
         let conn = db.conn().await;
