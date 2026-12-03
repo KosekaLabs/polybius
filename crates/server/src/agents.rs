@@ -495,7 +495,7 @@ async fn catalog_of(state: &AppState, provider: &crate::providers::Stored) -> Re
         tracing::error!("Provider {}'s key could not be opened: {e}", provider.id);
         "its key cannot be opened on this server: give it again".to_owned()
     })?;
-    crate::providers::catalog(&provider.kind, provider.kind().style, &provider.url, key.as_deref()).await
+    crate::providers::catalog(&provider.kind, provider.kind().api, &provider.url, key.as_deref()).await
 }
 
 /// The agent's setup, as a request answers it.
@@ -1782,6 +1782,8 @@ mod tests {
     use super::*;
     use polybius_protocol::ChannelKind;
 
+    use crate::providers::Api;
+
     #[test]
     fn files_are_read_where_they_were_placed() {
         use polybius_protocol::{Attachment, AttachmentKind, marks::mark};
@@ -2194,7 +2196,7 @@ mod tests {
         // A model chosen with what is known of it; an effort it offers, not another.
         choose_with(&state, claude, &code, Some("kimi-k3.1-pro"), None).await.unwrap();
         let facts = choice().await.facts.unwrap();
-        assert_eq!(facts.api.as_deref(), Some("openai"));
+        assert_eq!(facts.api, Some(Api::OpenAi));
         let site = zen.trim_end_matches("/v1").to_owned();
         assert_eq!(facts.endpoint, Some(format!("{site}/inference/openai/v1")));
         assert_eq!((facts.reasoning_field.as_deref(), facts.thinking.as_deref()), (Some("reasoning_content"), None));
@@ -2207,7 +2209,7 @@ mod tests {
         choose_with(&state, claude, &code, Some("claude-opus-5-5"), None).await.unwrap();
         let now = choice().await;
         let facts = now.facts.clone().unwrap();
-        assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("anthropic"), Some(format!("{site}/inference/anthropic/v1"))));
+        assert_eq!((facts.api, facts.endpoint), (Some(Api::Anthropic), Some(format!("{site}/inference/anthropic/v1"))));
         assert_eq!(facts.thinking.as_deref(), Some("adaptive"), "an Anthropic model that sets its own effort thinks adaptively");
         assert_eq!(now.effort, None);
         // What the harness is given: through the gateway, its token for that model and address alone.
@@ -2227,7 +2229,7 @@ mod tests {
         // it; one whose APIs Polybius speaks none of is never chosen.
         choose_with(&state, claude, &code, Some("gemini-4-neon"), Some("xhigh")).await.unwrap();
         let facts = choice().await.facts.unwrap();
-        assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("gemini"), Some(format!("{site}/inference/google/v1beta"))));
+        assert_eq!((facts.api, facts.endpoint), (Some(Api::Gemini), Some(format!("{site}/inference/google/v1beta"))));
         let endpoint = crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"].clone();
         let said = |key: &str| endpoint[key].as_str().map(str::to_owned);
         let api = (said("api"), said("thinking"), said("effort"));
@@ -2235,7 +2237,7 @@ mod tests {
         assert_eq!((endpoint["window"].as_u64(), endpoint["output"].as_u64()), (Some(1_048_576), Some(65_536)));
         choose_with(&state, claude, &code, Some("gpt-5.5"), None).await.unwrap();
         let facts = choice().await.facts.unwrap();
-        assert_eq!((facts.api.as_deref(), facts.endpoint), (Some("responses"), Some(format!("{site}/inference/openai/v1"))));
+        assert_eq!((facts.api, facts.endpoint), (Some(Api::Responses), Some(format!("{site}/inference/openai/v1"))));
         let endpoint = crate::harness::native::gate(&state, claude.id, &calls, false).await["endpoint"].clone();
         assert_eq!((endpoint["api"].as_str(), endpoint["thinking"].as_str()), (Some("responses"), Some("summarized")));
         // (Its window holds what it writes too: what it reads, apart; the efforts it offers, for its summaries.)

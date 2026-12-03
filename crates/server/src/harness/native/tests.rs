@@ -16,12 +16,15 @@ use super::{
     Config, Native, WorkspaceSocket, compact,
     conversation::{Block, Conversation, Message, Role},
     model::{
-        Api, Endpoint,
+        Endpoint,
         tests::{fake_model, gemini_chunks, openai_events, responses_events},
     },
     run::{Out, run},
 };
-use crate::harness::{Harness, HarnessEvent, SessionSpec, ToolKind};
+use crate::{
+    harness::{Harness, HarnessEvent, SessionSpec, ToolKind},
+    providers::Api,
+};
 
 /// One of Polybius's own tools, by the name its model calls it.
 fn own(tool: &str) -> String {

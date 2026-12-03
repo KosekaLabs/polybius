@@ -522,7 +522,7 @@ impl Agent {
     /// tokens (`compact::Marks::room`): none when its provider refused a most (an OpenAI-compatible server whose model
     /// writes less than asked: its own most then holds).
     fn room(&self, endpoint: &Endpoint, context: u64) -> Option<u64> {
-        if self.unlimited && endpoint.api == model::Api::OpenAi {
+        if self.unlimited && endpoint.api == crate::providers::Api::OpenAi {
             return None;
         }
         Some(self.marks(endpoint).room(context, model::most_output(endpoint)))

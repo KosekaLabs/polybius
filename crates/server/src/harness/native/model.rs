@@ -51,20 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::conversation::{Block, Image, Message, Role, Seal};
-
-/// The APIs the harness speaks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Api {
-    /// OpenAI's chat completions (and every server compatible with it).
-    #[default]
-    OpenAi,
-    Anthropic,
-    /// OpenAI's Responses.
-    Responses,
-    /// Google's Gemini (its `generateContent`).
-    Gemini,
-}
+use crate::providers::Api;
 
 /// Where the model is reached, and how: the gateway's address and the session's token for it (never a key), the API,
 /// the model and its effort, and what is known of the model (its window, the most it reads, the most it writes,
