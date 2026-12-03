@@ -56,7 +56,7 @@ const EMOJI_DATA = new URL("emoji.js", import.meta.url).href
 // Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed.
 const KEY = "polybius-keyboard"
 // What an older version kept of the symbols and emoji typed most, on this device: no longer used, removed as the page
-// loads (nothing, once it is gone).
+// loads (nothing, once it is gone). Its removal can go once every device has loaded a version without it (2027).
 const USED_BEFORE = "polybius-keyboard-used"
 const CHANGED = "polybius-keyboard"
 
@@ -1723,7 +1723,7 @@ function show(hooks) {
 			state.layer = "letters"
 			drawKeys()
 		} else if (fresh) setLayer("letters")
-		else if (panel.hidden && state.layer !== "letters") drawKeys() // (its most used, as they stand now)
+		else if (panel.hidden && state.layer !== "letters") drawKeys() // (the emoji as they stand now: they may have come while a key was held)
 		watchOutside(true)
 		if (drag) drag = null
 		settleBack()

@@ -51,7 +51,8 @@ mod kept;
 /// How long a new session may take to begin.
 const BEGINNING: Duration = Duration::from_secs(120);
 
-/// A place among the agents at work (see `places`), held while a session is at work.
+/// A place among the agents at work (see `places`), held while a session is at work: a slot in this file, where a
+/// place is where work is asked.
 type Slot = crate::places::Place;
 
 /// What the server keeps of a live session, beside its process.

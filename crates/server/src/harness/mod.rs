@@ -1,8 +1,9 @@
 //! The harness layer. Polybius runs its agents through coding harnesses, which give models tools for code: Claude Code,
 //! for a Claude subscription (models work best in their own), and Polybius's own (`native`), for a model of an API.
 //! Every harness runs through one interface, `Harness`, so what belongs to Polybius (resident sessions, their limits
-//! and stuck detection, safe points, Stop, slots, the build slot, landing and signing commits, the agents' memory and
-//! the workspace) is written once, above them, and reads `HarnessEvent`, never a harness's own words.
+//! and stuck detection, safe points, Stop, the places among the agents at work, the build slot, landing and signing
+//! commits, the agents' memory and the workspace) is written once, above them, and reads `HarnessEvent`, never a
+//! harness's own words.
 //!
 //! A driver does three things:
 //! - `launch`: what a session needs in the agent's container (its program and the folder it is in, its environment,

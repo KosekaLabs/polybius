@@ -7,9 +7,9 @@
 # holding no budget, and each build's measure is the median of its rounds' (ROUNDS, 3 if not given). Fails when this
 # commit is noticeably slower on any measure: a median more than SLOWER percent (20 if not given) above the live one's,
 # and by more than its slack: SLACK ms (17, a frame) for the reactions, timed in the page from frame to frame, so
-# moving by frames; KEY_SLACK ms (5) for the keys and the scroll, timed by the millisecond. Every measure must come from every round of both
-# builds (both run this commit's steps): one missing means a run broke, and fails, unless it is new in this commit
-# and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
+# moving by frames; KEY_SLACK ms (5) for the keys and the scroll, timed by the millisecond. Every measure must come
+# from every round of both builds (both run this commit's steps): one missing means a run broke, and fails, unless it
+# is new in this commit and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
 # POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three.
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
 # The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
