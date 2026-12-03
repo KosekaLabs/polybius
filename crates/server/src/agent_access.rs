@@ -33,7 +33,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, OldId, MAX_AGENT_FOLDERS, User, access::Act};
+use polybius_protocol::{AgentFolder, AgentFolders, AgentGpu, Channel, ChannelKind, Id, MAX_AGENT_FOLDERS, OldId, User, access::Act};
 
 use crate::{
     AppState,
@@ -267,7 +267,7 @@ pub fn mounts(layout: &Layout, agent: &str, channels: &[Channel], folders: &[Age
 
 /// Takes a deleted channel out of the agents' server folders: a folder written to for its people becomes read only (its
 /// number may come again, for another channel).
-pub async fn forget_channel(state: &AppState, channel: OldId) {
+pub async fn forget_channel(state: &AppState, channel: Id) {
     let keys: Vec<String> = {
         let conn = state.db.conn().await;
         let Ok(mut rows) = conn.query("SELECT key FROM settings WHERE key LIKE 'agent_folders_%'", ()).await else {
@@ -444,6 +444,7 @@ pub fn gpu_told(args: &[OsString], instructions: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn the_cards_devices_and_what_drivers_read_are_given() {
@@ -504,7 +505,7 @@ mod tests {
         std::fs::canonicalize(&root).unwrap()
     }
 
-    fn folder(path: &FsPath, writable: bool, channel: Option<OldId>) -> AgentFolder {
+    fn folder(path: &FsPath, writable: bool, channel: Option<Id>) -> AgentFolder {
         AgentFolder { path: path.display().to_string(), writable, channel }
     }
 
@@ -566,7 +567,7 @@ mod tests {
         assert_eq!(kept[3].channel, None, "read only, it needs no channel");
         let twice = vec![folder(&root.join("srv/runs"), false, None), folder(&root.join("srv/latest"), true, None)];
         assert!(cleaned(twice, &[], &channels, &state.layout, Some(&home), &[]).unwrap_err().contains("twice"));
-        let nowhere = vec![folder(&root.join("srv/runs"), true, Some(4))];
+        let nowhere = vec![folder(&root.join("srv/runs"), true, Some(c(4)))];
         assert!(cleaned(nowhere, &[], &channels, &state.layout, Some(&home), &[]).is_err(), "a direct conversation is no channel");
         assert!(cleaned(vec![folder(&data, false, None)], &[], &channels, &state.layout, Some(&home), &[]).is_err());
         // A folder given before that may no longer be given (here the workspace's own, as a folder that moved into it

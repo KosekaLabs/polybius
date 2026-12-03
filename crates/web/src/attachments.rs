@@ -402,7 +402,7 @@ pub(crate) fn long_clock_text(seconds: f64) -> String {
 /// It plays in the app's one player (`player::listen_for_voice_chips`), which keeps it showing as it goes; `from`:
 /// its message's conversation and author (none in a live draft, where it does not play). Each part says what it is
 /// (`data-part`).
-pub fn voice_chip_html(attachment: &Attachment, from: Option<(OldId, OldId)>) -> String {
+pub fn voice_chip_html(attachment: &Attachment, from: Option<(Id, OldId)>) -> String {
     use crate::markdown::escape;
     #[allow(clippy::cast_precision_loss)]
     let seconds = attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0).max(0.0);
@@ -1062,7 +1062,7 @@ fn bar_heights(seed: u64) -> Vec<f64> {
 /// (`voice_chip_html`), the same as one placed in a text, on a line of its own. It plays in the app's one player
 /// (`player.rs`), so it goes on while the person looks elsewhere, and it starts where they last stopped (`channel`
 /// and `author` are its message's). A transcript that arrives (or is corrected) shows in it as it comes.
-pub(crate) fn voice_player(attachment: Attachment, (channel, author): (OldId, OldId), current: ReadSignal<Option<Message>>) -> View {
+pub(crate) fn voice_player(attachment: Attachment, (channel, author): (Id, OldId), current: ReadSignal<Option<Message>>) -> View {
     let player = use_context::<Player>();
     let id = attachment.id;
     player.shown(id, channel);
@@ -1736,7 +1736,7 @@ impl Recorder {
 
 /// Over a sidebar entry's picture, a red dot while the page's recorder records in its conversation (`channel`, or a
 /// thread in it): it goes on while the person looks elsewhere, and this says where (styles.css, `.rec-mark`).
-pub fn recording_mark(channel: impl Fn() -> Option<OldId> + 'static) -> View {
+pub fn recording_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
     let Some(recorder) = try_use_context::<Recorder>() else { return view! {} };
     let on = create_selector(move || recorder.recording_in().is_some_and(|(id, _)| Some(id) == channel()));
     view! { span(class=move || if on.get() { "rec-mark on" } else { "rec-mark" }, aria-hidden="true") }
@@ -1802,11 +1802,12 @@ mod tests {
 
     #[test]
     fn a_voice_message_has_one_element_wherever_it_shows() {
-        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((7, 8)));
+        let html = voice_chip_html(&voice(Some("Say <b>\"hi\"</b>")), Some((crate::test_ids::c(7), 8)));
         assert!(
             html.starts_with(&format!(
-                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="7" data-author="8""#,
-                crate::test_ids::f(9)
+                r#"<span class="voice-chip" role="group" data-voice="{}" data-ms="76000" data-channel="{}" data-author="8""#,
+                crate::test_ids::f(9),
+                crate::test_ids::c(7)
             )),
             "{html}"
         );

@@ -127,11 +127,11 @@ Prints one person's or agent's public signing key, to add to GitHub as a signing
 
 ### `polybius channels`
 
-Lists the channels, with their numbers (what the commands below take, besides names).
+Lists the channels, with their identifiers (what the commands below take, besides names; the number a channel had before identifiers still finds it).
 
 ### `polybius channel archive CHANNEL`
 
-Archives a channel, by number or name: it keeps everything, but everyone is taken out of it and no one sees it listed. Who was in it is kept.
+Archives a channel, by identifier or name: it keeps everything, but everyone is taken out of it and no one sees it listed. Who was in it is kept.
 
 ### `polybius channel unarchive CHANNEL`
 
@@ -143,7 +143,7 @@ Deletes a channel for good: its messages, files and repository. It asks first, u
 
 ### `polybius import CHANNEL PATH`
 
-Brings a project into a channel, by number or name (a name no channel has makes the channel): a git repository's folder or a bundle file (`git bundle create x.bundle --all`), with its history and branches, or a plain folder's files. Imported again, the channel's branches follow the project.
+Brings a project into a channel, by identifier or name (a name no channel has makes the channel): a git repository's folder or a bundle file (`git bundle create x.bundle --all`), with its history and branches, or a plain folder's files. Imported again, the channel's branches follow the project.
 
 ### `polybius export CHANNEL FILE`
 

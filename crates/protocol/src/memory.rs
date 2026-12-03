@@ -134,14 +134,14 @@ pub struct Memory {
     pub text: String,
     pub audience: Audience,
     /// The channel of a channel's memory, the member of a private one.
-    pub audience_id: Option<OldId>,
+    pub audience_id: Option<Id>,
     /// Whom it is about, if anyone: they can always see, correct and erase it.
     pub subject_id: Option<OldId>,
     /// When a commitment comes due ("tell Bo when the build passes"), if it is one.
     #[serde(default)]
     pub due_at: Option<Timestamp>,
     /// Where it was written: the conversation, its thread, a message.
-    pub source_channel: Option<OldId>,
+    pub source_channel: Option<Id>,
     pub source_thread: Option<Id>,
     pub source_message: Option<Id>,
     /// For whom the agent was working when it wrote it.

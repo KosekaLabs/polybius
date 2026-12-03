@@ -254,6 +254,17 @@ impl<'de> Deserialize<'de> for Named {
     }
 }
 
+/// A channel as a record kept before channels had identifiers may name it: by its identifier, or by its old number
+/// (`#[serde(deserialize_with = "polybius_protocol::id::channel_as_kept")]`, for what is kept, never what people send).
+pub fn channel_as_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Id, D::Error> {
+    Ok(Named::deserialize(kept)?.id(Kind::Channel))
+}
+
+/// A channel or none, as `channel_as_kept` reads it (with `#[serde(default)]`, a record without it has none).
+pub fn channel_if_kept<'de, D: Deserializer<'de>>(kept: D) -> Result<Option<Id>, D::Error> {
+    Ok(Option::<Named>::deserialize(kept)?.map(|named| named.id(Kind::Channel)))
+}
+
 #[cfg(feature = "turso")]
 impl From<Id> for turso::Value {
     fn from(id: Id) -> turso::Value {

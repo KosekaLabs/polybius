@@ -244,11 +244,8 @@ mod tests {
         assert!(!first_connection(&state, cy.id).await);
         assert_eq!(crate::db::setting(&state.db, &untold_key(cy.id)).await.unwrap(), None);
 
-        // (A place of its own: the jobs and the live sessions are the process's, and other tests work in the direct
-        // conversation their workspace opens first, channel 5. So the agent's conversation with Cy is channel 9501.)
-        let place_of_its_own =
-            "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (9500, 'channel', 'joined', 1, 0)";
-        state.db.conn().await.execute(place_of_its_own, ()).await.unwrap();
+        // (A place of its own, as the jobs and the live sessions are the process's: the agent's conversation with Cy, made
+        // now, has an identifier no other test's has.)
         // Told in their direct conversation with the agent, for Cy, nothing posted when quiet.
         let mut given = None;
         let delivered = tell(&state, agent, cy, by.as_ref(), 1_000, Duration::ZERO, async |channel, job, words| {
@@ -260,7 +257,7 @@ mod tests {
         assert_eq!(delivered, Delivered::Ran);
         let (channel, place, asker, words) = given.unwrap();
         let direct = crate::chat::direct_of(&state.db, agent.id, cy.id).await.unwrap().unwrap();
-        assert_eq!((channel, place, asker), (9501, (9501, None), cy.id));
+        assert_eq!((channel, place, asker), (direct.id, (direct.id, None), cy.id));
         assert!(words.starts_with("Cy (@cy) joined the workspace, invited by Ada (@ada)."), "{words}");
         assert!(crate::chat::messages_after(&state.db, direct.id, None, 0, 50).await.unwrap().is_empty());
 

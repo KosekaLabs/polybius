@@ -180,7 +180,7 @@ async fn hunks_between(state: &AppState, repo: &std::path::Path, from: &str, to:
 /// as they stood, once merged or closed), and the line one of theirs.
 pub async fn resolve(
     state: &AppState,
-    channel_id: OldId,
+    channel_id: Id,
     me: &User,
     thread_root: Option<Id>,
     new: &NewAnchor,

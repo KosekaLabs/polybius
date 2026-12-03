@@ -370,7 +370,7 @@ mod tests {
 
     fn channel(members: &[OldId], leads: &[OldId]) -> Channel {
         Channel {
-            id: 9,
+            id: crate::Id::of_number(crate::Kind::Channel, 9),
             kind: ChannelKind::Channel,
             name: "plans".into(),
             display_name: "Plans".into(),
@@ -478,7 +478,7 @@ mod tests {
         let member = Standing::of(&party(3, Role::Member));
         let agent = Standing::new(&party(4, Role::Agent), Powers { admin: true, ..Powers::default() });
         let mut elsewhere = channel(&[1, 2, 3], &[3]);
-        elsewhere.id = 10;
+        elsewhere.id = crate::Id::of_number(crate::Kind::Channel, 10);
         for act in CHANNEL {
             assert!(may(&head, act, Some(&plans)) && may(&head, act, Some(&elsewhere)), "{act:?}");
             assert!(may(&lead, act, Some(&plans)), "{act:?}");

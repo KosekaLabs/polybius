@@ -1001,6 +1001,8 @@ Retired: agents no longer ask for this, so nothing was done.'
     // 57: each message and each file named by an identifier, never by a number; messages kept in the order they were
     // posted by their moments, no two the same: see `renumber::messages`.
     Step::Prepared(crate::renumber::messages::prepare, crate::renumber::messages::SQL),
+    // 58: each channel named by an identifier, the one its folder was named by already: see `renumber::channels`.
+    Step::Prepared(crate::renumber::channels::prepare, crate::renumber::channels::SQL),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
@@ -1312,6 +1314,7 @@ pub async fn set_setting(db: &Db, key: &str, value: Option<&str>) -> crate::erro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     /// What a query counting rows answers.
     async fn count(db: &Db, sql: &str) -> i64 {
@@ -1369,7 +1372,7 @@ mod tests {
         let people = crate::auth::all_users(&db).await.unwrap();
         let roles: Vec<_> = people.iter().map(|u| (u.username.as_str(), u.role)).collect();
         assert_eq!(roles, [("ada", polybius_protocol::Role::Head), ("bo", polybius_protocol::Role::Member)]);
-        let channel = crate::chat::channel_by_id(&db, 1).await.unwrap().unwrap();
+        let channel = crate::chat::channel_by_id(&db, c(1)).await.unwrap().unwrap();
         assert_eq!((channel.display_name.as_str(), channel.members.as_slice()), ("Plans", &[1, 2][..]));
         assert_eq!(channel.leads, [1]);
         assert_eq!(channel.repository.map(|r| r.name).as_deref(), Some("plans"));
@@ -1454,8 +1457,13 @@ mod tests {
         assert_eq!(titles, ["A team lunch", "The search", "The header"]);
         assert!(tasks.iter().all(|(id, _)| crate::ids::is_id(id)), "{tasks:?}");
         assert!(tasks[0].0 != tasks[1].0 && tasks[1].0 != tasks[2].0 && tasks[0].0 != tasks[2].0);
-        let header = crate::tasks::task(&db, &tasks[2].0).await.unwrap().unwrap();
-        assert_eq!((header.title.as_str(), header.channel_id, header.closed_at), ("The header", Some(3), Some(40)));
+        // (Its channel still by its number: channels are named by identifiers at a later step, `renumber::channels`.)
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT title, channel_id, closed_at FROM tasks WHERE id = ?1", [tasks[2].0.as_str()]).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let header: (String, i64, Option<i64>) = (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap());
+        drop((row, rows, conn));
+        assert_eq!(header, ("The header".to_owned(), 3, Some(40)));
         // No number is left, nor its counter, nor what the step made on its way.
         assert_eq!(count(&db, "SELECT COUNT(*) FROM tasks WHERE typeof(id) <> 'text'").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'tasks'").await, 0);

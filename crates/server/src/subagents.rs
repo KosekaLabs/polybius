@@ -487,6 +487,8 @@ mod tests {
     }
 
     use super::*;
+
+    use crate::ids::c;
     use crate::error::ApiError;
 
     impl Ledger {
@@ -763,7 +765,7 @@ mod tests {
             asker: ada.clone(),
             agent: claude.clone(),
             folders: crate::agent_tools::Folders::default(),
-            place: Some((9_902, None)),
+            place: Some((c(9_902), None)),
             request: None,
         };
         let tools = crate::agent_tools::Tools::open(&state, caller).unwrap();

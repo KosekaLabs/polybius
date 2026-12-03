@@ -105,7 +105,7 @@ mod tests {
     fn fact(due: Option<Timestamp>) -> Memory {
         let mut memory: Memory = serde_json::from_value(serde_json::json!({
             "id": 7, "agent_id": 3, "kind": "fact", "key": "release.check", "text": "Look at the release's build.",
-            "audience": "member", "audience_id": 1, "subject_id": null, "source_channel": 9, "source_thread": null,
+            "audience": "member", "audience_id": crate::ids::person(1), "subject_id": null, "source_channel": crate::ids::c(9), "source_thread": null,
             "source_message": null, "asked_by": 1, "written_by": 3, "pinned": false, "status": "active",
             "revision": 1, "created_at": 0, "updated_at": 0,
         }))

@@ -255,7 +255,7 @@ pub async fn set_position(
 }
 
 /// Where `user_id` stopped in the voice messages of a conversation (its threads too), those not at their start.
-async fn positions_in(db: &Db, user_id: OldId, channel_id: OldId) -> ApiResult<Vec<VoicePosition>> {
+async fn positions_in(db: &Db, user_id: OldId, channel_id: Id) -> ApiResult<Vec<VoicePosition>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -277,8 +277,9 @@ async fn positions_in(db: &Db, user_id: OldId, channel_id: OldId) -> ApiResult<V
 pub async fn positions(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<Vec<VoicePosition>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     crate::chat::accessible_channel(&state.db, id, &me).await?;
     Ok(Json(positions_in(&state.db, me.id, id).await?))
 }
@@ -289,7 +290,7 @@ mod tests {
 
     use super::*;
     use crate::db::RowIds;
-    use crate::ids::{f, m};
+    use crate::ids::{c, f, m};
 
     // A regression (2026-11-22): a live transcription that went amiss left the voice message with no transcript.
     #[test]
@@ -348,17 +349,19 @@ mod tests {
                 "INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0), ('cy', 'Cy', 'member', 0, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, created_by, created_at)
-                 VALUES ('channel', 'general', 1, 0), ('channel', 'design', 3, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0), (2, 3, 0);
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', 1, 0), ('{c2}', 'channel', 'design', 3, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0), ('{c1}', 2, 0), ('{c2}', 3, 0);
                  INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
-                 VALUES ('{m1}', 1, 1, NULL, '', 1), ('{m2}', 1, 2, NULL, 'Here.', 1000), ('{m3}', 2, 3, NULL, '', 500),
-                        ('{m4}', 1, 2, '{m1}', '', 2000);
+                 VALUES ('{m1}', '{c1}', 1, NULL, '', 1), ('{m2}', '{c1}', 2, NULL, 'Here.', 1000),
+                        ('{m3}', '{c2}', 3, NULL, '', 500), ('{m4}', '{c1}', 2, '{m1}', '', 2000);
                  INSERT INTO attachments (id, message_id, uploader_id, name, mime, size, kind, duration_ms, created_at)
                  VALUES ('{f1}', '{m1}', 1, 'voice.webm', 'audio/webm', 9, 'voice', 120000, 0),
                         ('{f2}', '{m2}', 2, 'notes.pdf', 'application/pdf', 9, 'file', NULL, 1),
                         ('{f3}', '{m3}', 3, 'voice.webm', 'audio/webm', 9, 'voice', 5000, 2),
                         ('{f4}', '{m4}', 2, 'voice.webm', 'audio/webm', 9, 'voice', 8000, 3);",
+                c1 = c(1),
+                c2 = c(2),
                 m1 = m(1),
                 m2 = m(2),
                 m3 = m(3),
@@ -380,8 +383,8 @@ mod tests {
         set_position(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(attachment)), Json(form)).await
     }
 
-    async fn listed(state: &AppState, who: &User, channel: OldId) -> ApiResult<Vec<(Id, i64)>> {
-        let Json(list) = positions(State(state.clone()), CurrentUser(who.clone()), Path(channel)).await?;
+    async fn listed(state: &AppState, who: &User, channel: Id) -> ApiResult<Vec<(Id, i64)>> {
+        let Json(list) = positions(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(channel))).await?;
         Ok(list.into_iter().map(|p| (p.attachment_id.expect("each listed with its voice message"), p.position_ms)).collect())
     }
 
@@ -392,19 +395,19 @@ mod tests {
 
         assert_eq!(set(&state, bo, f(1), 62_000).await.unwrap(), StatusCode::NO_CONTENT);
         set(&state, bo, f(4), 3_000).await.unwrap();
-        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(f(1), 62_000), (f(4), 3_000)]);
+        assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(1), 62_000), (f(4), 3_000)]);
         // Ada's are her own.
-        assert!(listed(&state, ada, 1).await.unwrap().is_empty());
+        assert!(listed(&state, ada, c(1)).await.unwrap().is_empty());
         set(&state, ada, f(1), 1_000).await.unwrap();
-        assert_eq!(listed(&state, ada, 1).await.unwrap(), [(f(1), 1_000)]);
+        assert_eq!(listed(&state, ada, c(1)).await.unwrap(), [(f(1), 1_000)]);
 
         // A later place replaces the earlier; back to the start (or before it), it is forgotten.
         set(&state, bo, f(1), 90_000).await.unwrap();
-        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(f(1), 90_000), (f(4), 3_000)]);
+        assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(1), 90_000), (f(4), 3_000)]);
         set(&state, bo, f(1), 0).await.unwrap();
         set(&state, bo, f(4), -5).await.unwrap();
-        assert!(listed(&state, bo, 1).await.unwrap().is_empty());
-        assert_eq!(listed(&state, ada, 1).await.unwrap(), [(f(1), 1_000)]);
+        assert!(listed(&state, bo, c(1)).await.unwrap().is_empty());
+        assert_eq!(listed(&state, ada, c(1)).await.unwrap(), [(f(1), 1_000)]);
         let _ = std::fs::remove_dir_all(data);
     }
 
@@ -450,13 +453,13 @@ mod tests {
 
         // Not in #general: neither its voice messages nor its list.
         assert!(matches!(set(&state, cy, f(1), 1_000).await, Err(ApiError::NotFound(_))));
-        assert!(matches!(listed(&state, cy, 1).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(listed(&state, cy, c(1)).await, Err(ApiError::NotFound(_))));
         // A file has no place, and an attachment that does not exist neither.
         assert!(matches!(set(&state, bo, f(2), 1_000).await, Err(ApiError::BadRequest(_))));
         assert!(matches!(set(&state, bo, f(99), 1_000).await, Err(ApiError::NotFound(_))));
         // Each conversation lists its own.
         set(&state, cy, f(3), 2_000).await.unwrap();
-        assert_eq!(listed(&state, cy, 2).await.unwrap(), [(f(3), 2_000)]);
+        assert_eq!(listed(&state, cy, c(2)).await.unwrap(), [(f(3), 2_000)]);
         let _ = std::fs::remove_dir_all(data);
     }
 
@@ -469,8 +472,8 @@ mod tests {
         set(&state, bo, f(4), 3_000).await.unwrap();
 
         crate::files::delete_for(&state.db, &state.layout.files(), &[m(1)]).await.unwrap();
-        assert!(listed(&state, ada, 1).await.unwrap().is_empty());
-        assert_eq!(listed(&state, bo, 1).await.unwrap(), [(f(4), 3_000)]);
+        assert!(listed(&state, ada, c(1)).await.unwrap().is_empty());
+        assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(4), 3_000)]);
         let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM voice_positions", ()).await.unwrap();
         let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(count, 1);

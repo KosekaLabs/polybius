@@ -3,7 +3,7 @@
 //! channel), and the server's graphics cards. Each change is saved at once, and applies from the agent's next piece of
 //! work; the server refuses a folder no agent may be given, and says why.
 
-use polybius_protocol::{AgentArchiving, AgentFolder, AgentFolders, AgentGpu, ChannelKind, OldId};
+use polybius_protocol::{AgentArchiving, AgentFolder, AgentFolders, AgentGpu, ChannelKind, Id, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -21,7 +21,7 @@ use crate::{
 enum Access {
     ReadOnly,
     Admin,
-    Channel(OldId),
+    Channel(Id),
 }
 
 impl Access {
@@ -45,7 +45,7 @@ impl Access {
 
 /// The ways to have a folder: read only, written to for the admin, or for each channel's people (`channels`: their ids
 /// and names).
-fn access_choices(channels: &[(OldId, String)]) -> Vec<Choice<Access>> {
+fn access_choices(channels: &[(Id, String)]) -> Vec<Choice<Access>> {
     let mut choices =
         vec![Choice::new(Access::ReadOnly, tr("Read only")), Choice::new(Access::Admin, tr("Read and write for you"))];
     choices.extend(channels.iter().map(|(id, name)| {
@@ -255,16 +255,17 @@ pub fn archiving_switch(store: Store, agent: OldId) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ids::c;
 
     #[test]
     fn each_way_to_have_a_folder_reads_back() {
         let path = || "/srv/runs".to_owned();
-        for access in [Access::ReadOnly, Access::Admin, Access::Channel(7)] {
+        for access in [Access::ReadOnly, Access::Admin, Access::Channel(c(7))] {
             assert_eq!(Access::of(&access.folder(path())), access);
         }
         // (A folder read only for a channel is read only.)
-        assert_eq!(Access::of(&AgentFolder { path: path(), writable: false, channel: Some(7) }), Access::ReadOnly);
-        let words: Vec<String> = access_choices(&[(7, "Design".into())]).into_iter().map(|c| c.label).collect();
+        assert_eq!(Access::of(&AgentFolder { path: path(), writable: false, channel: Some(c(7)) }), Access::ReadOnly);
+        let words: Vec<String> = access_choices(&[(c(7), "Design".into())]).into_iter().map(|c| c.label).collect();
         assert_eq!(words, ["Read only", "Read and write for you", "Read and write for the people of Design"]);
     }
 }

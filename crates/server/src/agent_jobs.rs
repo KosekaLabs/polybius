@@ -438,7 +438,7 @@ async fn rows(state: &AppState, filter: &str, agent: Option<OldId>) -> Vec<Stand
             found.push(Standing {
                 id: row.get(0)?,
                 agent: row.get(1)?,
-                place: (row.get(2)?, row.id_if_any(3)?),
+                place: (row.id(2)?, row.id_if_any(3)?),
                 asker: row.get(4)?,
                 request: row.id_if_any(11)?,
                 spec,
@@ -1259,7 +1259,7 @@ pub fn stop_all(agent: OldId, who: &str) -> usize {
 /// the container no longer shows it (see `withdraw`). A job set before its folder on the server was kept has it worked
 /// out through `jail`, its session's as it was before the channel was taken from it (see `Standing::lies_in`). Their
 /// ends are told to it quietly, never waking it (see `tell`). Answers how many there were.
-pub fn stop_in(agent: OldId, channel: OldId, folders: &[PathBuf], jail: Option<&Jail>, why: &str) -> usize {
+pub fn stop_in(agent: OldId, channel: Id, folders: &[PathBuf], jail: Option<&Jail>, why: &str) -> usize {
     stop_where(agent, |standing| standing.place.0 == channel || standing.lies_in(folders, jail), why)
 }
 
@@ -1339,7 +1339,7 @@ fn purpose_in(arguments: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::m;
+    use crate::ids::{c, m};
 
     #[test]
     fn a_job_is_for_what_its_purpose_says() {
@@ -1361,17 +1361,17 @@ mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('kit', 'Kit', 'agent', 1, 0);
-                 INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'general', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at) VALUES (1, 1, 0), (1, 2, 0);",
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', 1, 0), ('{c1}', 2, 0);", c1 = c(1)),
             )
             .await
             .unwrap();
         let user = async |id: OldId| crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
         let (ada, kit) = (user(1).await, user(2).await);
         assert_eq!((ada.username.as_str(), kit.username.as_str()), ("ada", "kit"));
-        let place = (1, Some(m(40)));
+        let place = (c(1), Some(m(40)));
         let standing = |request| Standing {
             id: 1,
             agent: kit.id,
@@ -1424,7 +1424,7 @@ mod tests {
         assert_eq!((asker.id, request), (kit.id, None));
         assert!(text.contains("no longer in the workspace"), "{text}");
         // Its asker taken out of the channel it was set in: the agent's own.
-        let out = "DELETE FROM members WHERE channel_id = 1 AND user_id = ?1";
+        let out = &format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = ?1", c(1));
         state.db.conn().await.execute(out, [ada.id]).await.unwrap();
         let (asker, request, text) = told(None).await;
         assert_eq!((asker.id, request), (kit.id, None));
@@ -1612,7 +1612,7 @@ mod tests {
         };
         let (state, data, users) = workspace("agent-jobs").await;
         // (Set for a request of Ada's: its end follows it up.)
-        let here = Caller { place: Some((1, None)), request: Some(m(77)), ..caller(&users, 0) };
+        let here = Caller { place: Some((c(1), None)), request: Some(m(77)), ..caller(&users, 0) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         // No container, no jobs.
@@ -1647,12 +1647,12 @@ mod tests {
         // One stopped: it says so; and its keeper's folder is gone.
         let long = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "a long one" })).await;
         let long = long.unwrap()["job"].as_i64().unwrap();
-        assert!(runs_from(here.agent.id, (1, None)), "a job runs from here");
-        assert!(!runs_from(here.agent.id, (2, None)) && !runs_from(users[0].id, (1, None)));
+        assert!(runs_from(here.agent.id, (c(1), None)), "a job runs from here");
+        assert!(!runs_from(here.agent.id, (c(2), None)) && !runs_from(users[0].id, (c(1), None)));
         assert!(run(&calls, "jobs", json!({ "stop": 999 })).await.is_err());
         run(&calls, "jobs", json!({ "stop": long })).await.unwrap();
         assert_eq!(ended(long).await["state"], "was stopped: you stopped it");
-        assert!(!runs_from(here.agent.id, (1, None)), "no job runs from here any more");
+        assert!(!runs_from(here.agent.id, (c(1), None)), "no job runs from here any more");
         assert!(!state.layout.job_sockets().join(format!("job-{}-{long}", users[3].id)).exists());
         // Taken out of a channel: a job working in its folder stops, wherever it was set; one elsewhere goes on.
         let channel = root.join("channel");
@@ -1662,7 +1662,7 @@ mod tests {
         let elsewhere = json!({ "command": "sleep 600", "purpose": "elsewhere", "folder": root.join("home") });
         let outside = run(&calls, "job", elsewhere).await;
         let outside = outside.unwrap()["job"].as_i64().unwrap();
-        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
+        assert_eq!(stop_in(here.agent.id, c(99), std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
         assert_eq!(ended(inside).await["state"], "was stopped: Ada took you out of #garden");
         // One set before its folder on the server was kept: worked out through its session's jail.
         let before = run(&calls, "job", json!({ "command": "sleep 600", "purpose": "from before", "folder": channel })).await;
@@ -1671,8 +1671,8 @@ mod tests {
             job.folder_host = None;
         }
         let (folders, why) = (std::slice::from_ref(&channel), "Ada took you out of #garden");
-        assert_eq!(stop_in(here.agent.id, 99, folders, None, why), 0, "no jail: told only by where it was set");
-        assert_eq!(stop_in(here.agent.id, 99, folders, Some(&bare(&root)), why), 1);
+        assert_eq!(stop_in(here.agent.id, c(99), folders, None, why), 0, "no jail: told only by where it was set");
+        assert_eq!(stop_in(here.agent.id, c(99), folders, Some(&bare(&root)), why), 1);
         assert_eq!(ended(before).await["state"], "was stopped: Ada took you out of #garden");
         calls.set_jail(Some(bare(&root)));
         let listed = run(&calls, "jobs", json!({})).await.unwrap();
@@ -1694,7 +1694,7 @@ mod tests {
         let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 2000)";
         state.db.conn().await.execute(apart, ()).await.unwrap();
         // (From #team, for Bo: the test above tells whether a job runs from #general.)
-        let here = Caller { place: Some((3, None)), ..caller(&users, 1) };
+        let here = Caller { place: Some((c(3), None)), ..caller(&users, 1) };
         let calls = Calls::default();
         let run = async |calls: &Calls, tool: &str, arguments: Value| call(&state, &here, calls, tool, &arguments).await;
         let ended = async |id: i64| {
@@ -1786,7 +1786,7 @@ mod tests {
         // this one's watches are numbered apart from the jobs of the test above.)
         let apart = "INSERT INTO sqlite_sequence (name, seq) VALUES ('agent_jobs', 1000)";
         state.db.conn().await.execute(apart, ()).await.unwrap();
-        let here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let here = Caller { place: Some((c(1), None)), ..caller(&users, 0) };
         let calls = Calls::default();
         let root = data.join("jail");
         std::fs::create_dir_all(root.join("home")).unwrap();
@@ -1813,7 +1813,7 @@ mod tests {
         std::fs::create_dir_all(&channel).unwrap();
         let inside = run("watch", json!({ "path": channel.join("out.json") })).await.unwrap()["watch"].as_i64().unwrap();
         let outside = run("watch", json!({ "path": root.join("kept.json") })).await.unwrap()["watch"].as_i64().unwrap();
-        assert_eq!(stop_in(here.agent.id, 99, std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
+        assert_eq!(stop_in(here.agent.id, c(99), std::slice::from_ref(&channel), None, "Ada took you out of #garden"), 1);
         let state_of = async |id: i64| {
             for _ in 0..100 {
                 let listed = run("watches", json!({})).await.unwrap();

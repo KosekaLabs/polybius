@@ -53,7 +53,7 @@ pub fn role_tag_of(store: Store, user_id: OldId) -> View {
 
 /// A party's role tag in the channel `channel` (`lead` when they lead it, else their role in the workspace), or in the
 /// workspace for none (`access::role_in`), as it is now.
-pub fn role_tag_in(store: Store, user_id: OldId, channel: Option<OldId>) -> View {
+pub fn role_tag_in(store: Store, user_id: OldId, channel: Option<Id>) -> View {
     let role = create_selector(move || store.role_of(user_id, channel));
     view! {
         (match role.get() {
@@ -438,7 +438,7 @@ fn people_doing(activity: Activity, names: &[&str]) -> String {
 }
 
 /// One's direct conversation with someone, once there is one (with oneself: one's notes to self).
-pub fn direct_with(store: Store, user_id: OldId) -> Option<OldId> {
+pub fn direct_with(store: Store, user_id: OldId) -> Option<Id> {
     let me = store.me_id();
     store.channels.with(|cs| {
         cs.iter()
@@ -688,7 +688,7 @@ pub fn shown_above_bubble(kind: ChannelKind, thread_root: Option<Id>) -> bool {
 
 /// What others are doing in a place (a conversation, or a thread in it), above its editable bubble: those whose draft
 /// shows there say it themselves, in their own bubble. Nothing in a direct conversation itself (`shown_above_bubble`).
-pub fn here(store: Store, channel_id: OldId, thread_root: Option<Id>) -> View {
+pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     let kind = untrack(|| store.channel(channel_id).map(|c| c.kind));
     if kind.is_some_and(|kind| !shown_above_bubble(kind, thread_root)) {
         return view! {};

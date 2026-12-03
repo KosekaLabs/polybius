@@ -34,7 +34,6 @@ const PACE_MS: f64 = 250.0;
 const QUIET_MS: f64 = 3_000.0;
 
 /// What is told of a place's draft, and when.
-#[derive(Default)]
 struct Place {
     /// The draft as the person has it now.
     current: DraftUpdate,
@@ -45,6 +44,13 @@ struct Place {
     waiting: bool,
     /// The revision of the server's copy this page last heard of (`DraftUpdate::base`): none for a draft begun here.
     base: Option<u64>,
+}
+
+impl Place {
+    /// A place whose draft is `current`, the server told `sent`.
+    fn new(current: DraftUpdate, sent: Option<DraftUpdate>) -> Place {
+        Place { current, sent, sent_at: 0.0, waiting: false, base: None }
+    }
 }
 
 /// What to do after a change: send an update now, or wait this long and send what the draft is then.
@@ -60,20 +66,16 @@ enum Next {
 struct Outbox(HashMap<DraftKey, Place>);
 
 /// Where a draft is, as the drafts told the server are ordered: by conversation, then thread.
-fn place_order(update: &DraftUpdate) -> (OldId, Option<&str>) {
-    (update.channel_id, update.thread_root.as_ref().map(Id::as_str))
-}
-
-fn empty_update(key: DraftKey) -> DraftUpdate {
-    DraftUpdate { channel_id: key.0, thread_root: key.1, ..DraftUpdate::default() }
+fn place_order(update: &DraftUpdate) -> (&str, Option<&str>) {
+    (update.channel_id.as_str(), update.thread_root.as_ref().map(Id::as_str))
 }
 
 impl Outbox {
     /// Changes a place's draft: it goes now if the last update went long enough ago, else when its turn comes.
     fn change(&mut self, key: DraftKey, change: impl FnOnce(&mut DraftUpdate), now: f64) -> Next {
-        let place = self.0.entry(key).or_insert_with(|| Place { current: empty_update(key), ..Place::default() });
+        let place = self.0.entry(key).or_insert_with(|| Place::new(DraftUpdate::empty_in(key), None));
         change(&mut place.current);
-        let told = place.sent.as_ref().map_or_else(|| place.current == empty_update(key), |sent| *sent == place.current);
+        let told = place.sent.as_ref().map_or_else(|| place.current == DraftUpdate::empty_in(key), |sent| *sent == place.current);
         if told || place.waiting {
             return Next::Nothing;
         }
@@ -122,7 +124,7 @@ impl Outbox {
                 place.current.clone()
             })
             .collect();
-        self.0.retain(|key, place| place.waiting || place.current != empty_update(*key));
+        self.0.retain(|key, place| place.waiting || place.current != DraftUpdate::empty_in(*key));
         list.sort_by(|a, b| place_order(a).cmp(&place_order(b)));
         list
     }
@@ -184,7 +186,7 @@ impl Outbox {
 
     /// Takes in a place's draft as another device of the person's wrote it: the server knows it already.
     fn told_elsewhere(&mut self, key: DraftKey, update: DraftUpdate) {
-        let place = self.0.entry(key).or_insert_with(|| Place { current: empty_update(key), ..Place::default() });
+        let place = self.0.entry(key).or_insert_with(|| Place::new(DraftUpdate::empty_in(key), None));
         place.current = update.clone();
         place.sent = Some(update);
     }
@@ -195,14 +197,14 @@ impl Outbox {
         if self.holds(key) {
             return false;
         }
-        self.0.insert(key, Place { current: update.clone(), sent: Some(update), ..Place::default() });
+        self.0.insert(key, Place::new(update.clone(), Some(update)));
         true
     }
 
     /// Takes in a draft this device kept that the server may not have (`server`: what it has), for the server to hear
     /// when the connection opens.
     fn restored(&mut self, key: DraftKey, update: DraftUpdate, server: Option<DraftUpdate>) {
-        self.0.insert(key, Place { current: update, sent: server, ..Place::default() });
+        self.0.insert(key, Place::new(update, server));
     }
 }
 
@@ -220,7 +222,7 @@ fn send(update: DraftUpdate, told: bool) {
     let recording_shown = update.recording_shown.clone().map(|shown| polybius_protocol::RecordingShown { page: page.clone(), ..shown });
     let signal = DraftUpdate { base: OUTBOX.with(|o| o.borrow().base(key)), page, recording_shown, ..update.clone() };
     // (Emptied here, or sent: what is written next is a draft begun here.)
-    if update == empty_update(key) {
+    if update == DraftUpdate::empty_in(key) {
         OUTBOX.with(|o| o.borrow_mut().heard(key, None));
     }
     let Ok(text) = serde_json::to_string(&DraftSignal { draft: signal }) else { return };
@@ -343,13 +345,7 @@ pub fn resend() {
 }
 
 fn update_of(key: DraftKey, body: String, attachments: &[Attachment]) -> DraftUpdate {
-    DraftUpdate {
-        channel_id: key.0,
-        thread_root: key.1,
-        body,
-        attachments: attachments.iter().map(|a| a.id).collect(),
-        ..DraftUpdate::default()
-    }
+    DraftUpdate { body, attachments: attachments.iter().map(|a| a.id).collect(), ..DraftUpdate::empty_in(key) }
 }
 
 /// Takes in the person's drafts the server kept: each place this page knows nothing of gets its draft back (after a
@@ -459,7 +455,7 @@ pub fn take_stale(store: Store, key: DraftKey, draft: Option<&SharedDraft>) {
             update_of(key, draft.body.clone(), &draft.attachments),
             Draft { text: draft.body.clone(), files: draft.attachments.iter().cloned().map(DraftFile::Uploaded).collect() },
         ),
-        None => (empty_update(key), Draft::default()),
+        None => (DraftUpdate::empty_in(key), Draft::default()),
     };
     OUTBOX.with(|o| {
         let mut outbox = o.borrow_mut();
@@ -488,7 +484,7 @@ fn shown_elsewhere(key: DraftKey, draft: &SharedDraft) -> Option<polybius_protoc
 /// empties too, unless the person is writing there now.
 pub fn take_own_ended(store: Store, key: DraftKey) {
     recorded_elsewhere(store, key, None);
-    take_elsewhere(store, key, empty_update(key), Draft::default());
+    take_elsewhere(store, key, DraftUpdate::empty_in(key), Draft::default());
     OUTBOX.with(|o| o.borrow_mut().heard(key, None));
 }
 
@@ -552,7 +548,7 @@ pub fn readable(body: &str, files: &[Attachment]) -> String {
 }
 
 /// The others' drafts in a place, by when they began (their writers, in that order).
-pub fn writers_in(drafts: &[SharedDraft], channel_id: OldId, thread_root: Option<Id>, me: OldId) -> Vec<OldId> {
+pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id>, me: OldId) -> Vec<OldId> {
     let mut here: Vec<&SharedDraft> =
         drafts.iter().filter(|d| d.channel_id == channel_id && d.thread_root == thread_root && d.user_id != me).collect();
     here.sort_by_key(|d| (d.started_at, d.user_id));
@@ -561,7 +557,7 @@ pub fn writers_in(drafts: &[SharedDraft], channel_id: OldId, thread_root: Option
 
 /// One of the others' drafts, live: faded, with its writer's picture, name and role, "Writing…" (or "Recording…"), its
 /// text as it will read once sent, and its files.
-fn bubble(store: Store, channel_id: OldId, thread_root: Option<Id>, user_id: OldId) -> View {
+fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: OldId) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter().find(|d| d.user_id == user_id && d.channel_id == channel_id && d.thread_root == thread_root).cloned()
@@ -626,7 +622,7 @@ fn bubble(store: Store, channel_id: OldId, thread_root: Option<Id>, user_id: Old
 /// Someone's draft in the thread of the message `root`, under that message in the conversation: their picture and
 /// name, "Writing…" (or "Recording…"), the start of what they write, faded; pressed, it opens the thread. It shows from
 /// the draft's first word, so an answer starting a thread is seen, and its thread opened, before it is sent.
-pub fn thread_preview(store: Store, channel_id: OldId, root: Id, user_id: OldId) -> View {
+pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: OldId) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter()
@@ -663,7 +659,7 @@ pub fn thread_preview(store: Store, channel_id: OldId, root: Id, user_id: OldId)
 }
 
 /// The others' drafts in a place (a conversation, or a thread in it), at its bottom.
-pub fn live_bubbles(store: Store, channel_id: OldId, thread_root: Option<Id>) -> View {
+pub fn live_bubbles(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     let writers =
         create_selector(move || store.shared_drafts.with(|all| writers_in(all, channel_id, thread_root, store.me_id())));
     view! {
@@ -675,49 +671,57 @@ pub fn live_bubbles(store: Store, channel_id: OldId, thread_root: Option<Id>) ->
 mod tests {
     use super::*;
 
-    const HERE: DraftKey = (4, None);
+    use crate::test_ids::{c, m};
+
+    /// The place the tests write in.
+    fn here() -> DraftKey {
+        (c(4), None)
+    }
 
     fn with_body(body: &str) -> DraftUpdate {
-        DraftUpdate { body: body.to_owned(), ..empty_update(HERE) }
+        DraftUpdate { body: body.to_owned(), ..DraftUpdate::empty_in(here()) }
     }
 
     #[test]
     fn four_updates_a_second_and_the_last_always() {
         let mut outbox = Outbox::default();
         // The first change goes at once.
-        assert_eq!(outbox.change(HERE, |u| u.body = "H".into(), 1_000.0), Next::Send(with_body("H")));
+        assert_eq!(outbox.change(here(), |u| u.body = "H".into(), 1_000.0), Next::Send(with_body("H")));
         // The next ones wait their turn, once.
-        assert_eq!(outbox.change(HERE, |u| u.body = "He".into(), 1_100.0), Next::Wait(150.0));
-        assert_eq!(outbox.change(HERE, |u| u.body = "Hel".into(), 1_200.0), Next::Nothing);
+        assert_eq!(outbox.change(here(), |u| u.body = "He".into(), 1_100.0), Next::Wait(150.0));
+        assert_eq!(outbox.change(here(), |u| u.body = "Hel".into(), 1_200.0), Next::Nothing);
         // Its turn: what the draft is then.
-        assert_eq!(outbox.due(HERE, 1_250.0), Some(with_body("Hel")));
-        assert_eq!(outbox.due(HERE, 1_300.0), None);
+        assert_eq!(outbox.due(here(), 1_250.0), Some(with_body("Hel")));
+        assert_eq!(outbox.due(here(), 1_300.0), None);
         // Long enough after, a change goes at once again.
-        assert_eq!(outbox.change(HERE, |u| u.body = "Hello".into(), 2_000.0), Next::Send(with_body("Hello")));
+        assert_eq!(outbox.change(here(), |u| u.body = "Hello".into(), 2_000.0), Next::Send(with_body("Hello")));
         // A change back to what was told says nothing.
-        assert_eq!(outbox.change(HERE, |u| u.body = "Hello".into(), 3_000.0), Next::Nothing);
+        assert_eq!(outbox.change(here(), |u| u.body = "Hello".into(), 3_000.0), Next::Nothing);
     }
 
     #[test]
     fn sending_empties_the_draft_at_once() {
         let mut outbox = Outbox::default();
-        outbox.change(HERE, |u| u.body = "Hi".into(), 0.0);
-        assert_eq!(outbox.change(HERE, |u| u.body.clear(), 10.0), Next::Wait(240.0));
+        outbox.change(here(), |u| u.body = "Hi".into(), 0.0);
+        assert_eq!(outbox.change(here(), |u| u.body.clear(), 10.0), Next::Wait(240.0));
         // Flushed before the message goes, not a quarter of a second later.
-        assert_eq!(outbox.flush(HERE, 20.0), Some(empty_update(HERE)));
-        assert_eq!(outbox.due(HERE, 250.0), None);
+        assert_eq!(outbox.flush(here(), 20.0), Some(DraftUpdate::empty_in(here())));
+        assert_eq!(outbox.due(here(), 250.0), None);
         // An empty place never told anything says nothing.
-        assert_eq!(outbox.change((5, Some(crate::test_ids::m(9))), |u| u.body.clear(), 0.0), Next::Nothing);
+        assert_eq!(outbox.change((c(5), Some(m(9))), |u| u.body.clear(), 0.0), Next::Nothing);
     }
 
     #[test]
     fn a_new_connection_hears_every_draft() {
         let mut outbox = Outbox::default();
-        outbox.change(HERE, |u| u.body = "Kept".into(), 0.0);
-        outbox.change((5, None), |u| u.body = "Gone".into(), 0.0);
-        outbox.change((5, None), |u| u.body.clear(), 1_000.0);
+        outbox.change(here(), |u| u.body = "Kept".into(), 0.0);
+        outbox.change((c(5), None), |u| u.body = "Gone".into(), 0.0);
+        outbox.change((c(5), None), |u| u.body.clear(), 1_000.0);
         let all = outbox.all(2_000.0);
-        assert_eq!(all, vec![with_body("Kept"), empty_update((5, None))]);
+        // (In the places' order: by conversation, then thread.)
+        let mut told = vec![with_body("Kept"), DraftUpdate::empty_in((c(5), None))];
+        told.sort_by(|a, b| place_order(a).cmp(&place_order(b)));
+        assert_eq!(all, told);
         // The emptied one is forgotten once told; the other is still known.
         assert_eq!(outbox.all(3_000.0), vec![with_body("Kept")]);
     }
@@ -725,34 +729,34 @@ mod tests {
     #[test]
     fn drafts_kept_by_the_server_come_back_once() {
         let mut outbox = Outbox::default();
-        assert!(outbox.known(HERE, with_body("From before")));
+        assert!(outbox.known(here(), with_body("From before")));
         // The server knows it: nothing to send for it.
-        assert_eq!(outbox.change(HERE, |u| u.body = "From before".into(), 0.0), Next::Nothing);
+        assert_eq!(outbox.change(here(), |u| u.body = "From before".into(), 0.0), Next::Nothing);
         // What this page holds stays.
-        assert!(!outbox.known(HERE, with_body("Older")));
+        assert!(!outbox.known(here(), with_body("Older")));
     }
 
     #[test]
     fn a_page_going_tells_what_waits_at_once() {
         let mut outbox = Outbox::default();
-        outbox.change(HERE, |u| u.body = "H".into(), 0.0);
-        assert_eq!(outbox.change(HERE, |u| u.body = "Hello".into(), 100.0), Next::Wait(150.0));
-        outbox.change((5, None), |u| u.body = "Told".into(), 0.0);
+        outbox.change(here(), |u| u.body = "H".into(), 0.0);
+        assert_eq!(outbox.change(here(), |u| u.body = "Hello".into(), 100.0), Next::Wait(150.0));
+        outbox.change((c(5), None), |u| u.body = "Told".into(), 0.0);
         // Only what waits goes, and its turn then says nothing.
         assert_eq!(outbox.waiting(120.0), vec![with_body("Hello")]);
-        assert_eq!(outbox.due(HERE, 250.0), None);
+        assert_eq!(outbox.due(here(), 250.0), None);
         assert!(outbox.waiting(300.0).is_empty());
         // What changes afterwards goes as usual.
-        assert_eq!(outbox.change(HERE, |u| u.body = "Hello!".into(), 1_000.0), Next::Send(with_body("Hello!")));
+        assert_eq!(outbox.change(here(), |u| u.body = "Hello!".into(), 1_000.0), Next::Send(with_body("Hello!")));
     }
 
     #[test]
     fn a_draft_kept_on_this_device_goes_to_the_server_once_connected() {
         let mut outbox = Outbox::default();
-        outbox.restored(HERE, with_body("Written offline"), Some(with_body("Written")));
-        assert!(outbox.holds(HERE));
+        outbox.restored(here(), with_body("Written offline"), Some(with_body("Written")));
+        assert!(outbox.holds(here()));
         // The server's older copy, read again, does not replace it.
-        assert!(!outbox.known(HERE, with_body("Written")));
+        assert!(!outbox.known(here(), with_body("Written")));
         assert_eq!(outbox.all(0.0), vec![with_body("Written offline")]);
     }
 
@@ -760,7 +764,7 @@ mod tests {
     fn the_others_drafts_in_a_place() {
         let draft = |user_id, thread_root, started_at| SharedDraft {
             user_id,
-            channel_id: 4,
+            channel_id: c(4),
             thread_root,
             body: "x".into(),
             attachments: Vec::new(),
@@ -770,11 +774,11 @@ mod tests {
             updated_at: started_at,
             revision: 0,
         };
-        let all = vec![draft(3, None, 30), draft(1, None, 10), draft(2, None, 20), draft(5, Some(crate::test_ids::m(8)), 5)];
+        let all = vec![draft(3, None, 30), draft(1, None, 10), draft(2, None, 20), draft(5, Some(m(8)), 5)];
         // One's own is left out (one writes in one's own bubble), the thread's are its own.
-        assert_eq!(writers_in(&all, 4, None, 2), vec![1, 3]);
-        assert_eq!(writers_in(&all, 4, Some(crate::test_ids::m(8)), 2), vec![5]);
-        assert!(writers_in(&all, 9, None, 2).is_empty());
+        assert_eq!(writers_in(&all, c(4), None, 2), vec![1, 3]);
+        assert_eq!(writers_in(&all, c(4), Some(m(8)), 2), vec![5]);
+        assert!(writers_in(&all, c(9), None, 2).is_empty());
     }
 
     #[test]

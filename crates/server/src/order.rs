@@ -12,12 +12,12 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::{Json, extract::State};
-use polybius_protocol::{ChannelOrder, Event, OldId, User};
+use polybius_protocol::{ChannelOrder, Event, Id, Kind, Named, OldId, User};
 
 use crate::{
     AppState,
     auth::CurrentUser,
-    db::{Db, set_setting, setting},
+    db::{Db, RowIds, set_setting, setting},
     error::{ApiError, ApiResult, to_completion},
 };
 
@@ -28,36 +28,37 @@ const SETTING: &str = "channel_order";
 /// never lose one another.
 static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The ids a kept order lists, in order (anything else in it is skipped).
-fn parse(raw: &str) -> Vec<OldId> {
-    raw.split(',').filter_map(|id| id.trim().parse().ok()).collect()
+/// The channels a kept order lists, in order, by their identifiers or the numbers they had (anything else in it is
+/// skipped).
+fn parse(raw: &str) -> Vec<Id> {
+    raw.split(',').filter_map(|id| Named::parse(id.trim())).map(|named| named.id(Kind::Channel)).collect()
 }
 
 /// An order as it is kept.
-fn format(order: &[OldId]) -> String {
-    order.iter().map(OldId::to_string).collect::<Vec<_>>().join(",")
+fn format(order: &[Id]) -> String {
+    order.iter().map(Id::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// The order of the channels there are (`by_name`, by their names): those `kept` lists, in its order, then the others,
 /// by their names.
-fn arrange(kept: &[OldId], by_name: &[OldId]) -> Vec<OldId> {
-    let there: HashSet<OldId> = by_name.iter().copied().collect();
+fn arrange(kept: &[Id], by_name: &[Id]) -> Vec<Id> {
+    let there: HashSet<Id> = by_name.iter().copied().collect();
     let mut seen = HashSet::new();
-    let mut order: Vec<OldId> = kept.iter().copied().filter(|id| there.contains(id) && seen.insert(*id)).collect();
+    let mut order: Vec<Id> = kept.iter().copied().filter(|id| there.contains(id) && seen.insert(*id)).collect();
     order.extend(by_name.iter().copied().filter(|id| !seen.contains(id)));
     order
 }
 
 /// Where `moved` (some of the channels of `order`, in a new order) puts them: in the places they held, in their new
 /// order; the others stay where they were.
-fn merge(order: &[OldId], moved: &[OldId]) -> Vec<OldId> {
-    let moving: HashSet<OldId> = moved.iter().copied().collect();
+fn merge(order: &[Id], moved: &[Id]) -> Vec<Id> {
+    let moving: HashSet<Id> = moved.iter().copied().collect();
     let mut next = moved.iter().copied();
     order.iter().map(|id| if moving.contains(id) { next.next().unwrap_or(*id) } else { *id }).collect()
 }
 
 /// The channels there are (not the archived ones), by their names: the order before the admin sets one.
-async fn by_name(db: &Db) -> ApiResult<Vec<OldId>> {
+async fn by_name(db: &Db) -> ApiResult<Vec<Id>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -68,30 +69,30 @@ async fn by_name(db: &Db) -> ApiResult<Vec<OldId>> {
         .await?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await? {
-        ids.push(row.get(0)?);
+        ids.push(row.id(0)?);
     }
     Ok(ids)
 }
 
 /// Every channel of the workspace (the archived ones aside), in order.
-pub async fn order(db: &Db) -> ApiResult<Vec<OldId>> {
+pub async fn order(db: &Db) -> ApiResult<Vec<Id>> {
     let kept = setting(db, SETTING).await?.map(|raw| parse(&raw)).unwrap_or_default();
     Ok(arrange(&kept, &by_name(db).await?))
 }
 
 /// The channels each party is in (direct conversations too: the order skips them).
-async fn memberships(db: &Db) -> ApiResult<HashMap<OldId, HashSet<OldId>>> {
+async fn memberships(db: &Db) -> ApiResult<HashMap<OldId, HashSet<Id>>> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT user_id, channel_id FROM members", ()).await?;
-    let mut all: HashMap<OldId, HashSet<OldId>> = HashMap::new();
+    let mut all: HashMap<OldId, HashSet<Id>> = HashMap::new();
     while let Some(row) = rows.next().await? {
-        all.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        all.entry(row.get(0)?).or_default().insert(row.id(1)?);
     }
     Ok(all)
 }
 
 /// The channels `user` is in, in order.
-pub async fn order_for(db: &Db, user: OldId) -> ApiResult<Vec<OldId>> {
+pub async fn order_for(db: &Db, user: OldId) -> ApiResult<Vec<Id>> {
     let mut theirs = memberships(db).await?.remove(&user).unwrap_or_default();
     Ok(order(db).await?.into_iter().filter(|id| theirs.remove(id)).collect())
 }
@@ -117,7 +118,7 @@ fn logged(done: ApiResult<()>, what: &str) {
 
 /// Puts the channel `id` at the end of the order (a channel just made, or brought back from the archive), and tells
 /// `members` (those in it) their channels in the new order.
-pub async fn put_last(state: &AppState, id: OldId, members: &[OldId]) {
+pub async fn put_last(state: &AppState, id: Id, members: &[OldId]) {
     let moved = async {
         let _changing = CHANGING.lock().await;
         let mut order = order(&state.db).await?;
@@ -131,7 +132,7 @@ pub async fn put_last(state: &AppState, id: OldId, members: &[OldId]) {
 }
 
 /// Takes the channel `id` out of the order (archived or deleted): brought back, it goes at the end.
-pub async fn take_out(db: &Db, id: OldId) {
+pub async fn take_out(db: &Db, id: Id) {
     let taken = async {
         let _changing = CHANGING.lock().await;
         let Some(raw) = setting(db, SETTING).await? else { return Ok(()) };
@@ -139,7 +140,7 @@ pub async fn take_out(db: &Db, id: OldId) {
         if !kept.contains(&id) {
             return Ok(());
         }
-        let order: Vec<OldId> = kept.into_iter().filter(|other| *other != id).collect();
+        let order: Vec<Id> = kept.into_iter().filter(|other| *other != id).collect();
         set_setting(db, SETTING, Some(&format(&order))).await
     }
     .await;
@@ -148,7 +149,7 @@ pub async fn take_out(db: &Db, id: OldId) {
 
 /// Moves the channels `moved` (in their new order) into the places they held, as the admin `me`, and tells everyone
 /// their channels in the new order. Answers the admin's channels in order.
-pub async fn reorder(state: &AppState, me: &User, moved: &[OldId]) -> ApiResult<Vec<OldId>> {
+pub async fn reorder(state: &AppState, me: &User, moved: &[Id]) -> ApiResult<Vec<Id>> {
     crate::access::require_role(me, polybius_protocol::access::Act::OrderChannels)?;
     {
         let _changing = CHANGING.lock().await;
@@ -186,24 +187,27 @@ mod tests {
 
     #[test]
     fn a_kept_order_places_the_channels_and_the_others_follow_by_name() {
+        use crate::ids::c;
         // Nothing kept: by name.
-        assert_eq!(arrange(&[], &[3, 1, 2]), [3, 1, 2]);
+        assert_eq!(arrange(&[], &[c(3), c(1), c(2)]), [c(3), c(1), c(2)]);
         // A channel gone, one twice, one not kept yet.
-        assert_eq!(arrange(&[2, 9, 3, 2], &[3, 1, 2]), [2, 3, 1]);
-        assert_eq!(parse(" 4,x,5,,6 "), [4, 5, 6]);
-        assert_eq!(format(&[4, 5, 6]), "4,5,6");
+        assert_eq!(arrange(&[c(2), c(9), c(3), c(2)], &[c(3), c(1), c(2)]), [c(2), c(3), c(1)]);
+        // Kept as the numbers they had, or as their identifiers.
+        assert_eq!(parse(&format!(" 4,x,{},,6 ", c(5))), [c(4), c(5), c(6)]);
+        assert_eq!(format(&[c(4), c(5), c(6)]), format!("{},{},{}", c(4), c(5), c(6)));
     }
 
     #[test]
     fn channels_moved_take_the_places_they_held() {
-        assert_eq!(merge(&[1, 2, 3, 4], &[3, 1, 2, 4]), [3, 1, 2, 4]);
+        use crate::ids::c;
+        assert_eq!(merge(&[c(1), c(2), c(3), c(4)], &[c(3), c(1), c(2), c(4)]), [c(3), c(1), c(2), c(4)]);
         // The admin is not in 2 and 4: they stay where they were.
-        assert_eq!(merge(&[1, 2, 3, 4, 5], &[5, 3, 1]), [5, 2, 3, 4, 1]);
-        assert_eq!(merge(&[1, 2, 3], &[]), [1, 2, 3]);
+        assert_eq!(merge(&[c(1), c(2), c(3), c(4), c(5)], &[c(5), c(3), c(1)]), [c(5), c(2), c(3), c(4), c(1)]);
+        assert_eq!(merge(&[c(1), c(2), c(3)], &[]), [c(1), c(2), c(3)]);
     }
 
     /// What each party heard of the order, by whom.
-    fn heard(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Vec<OldId>)> {
+    fn heard(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Vec<Id>)> {
         events
             .iter()
             .filter_map(|(to, e)| match (to.as_deref(), e) {
@@ -228,7 +232,7 @@ mod tests {
 
         // Only the admin sets it, with channels there are, each once.
         assert!(matches!(reorder(&state, bo, &[alpha, zed]).await, Err(ApiError::Forbidden(_))));
-        assert!(matches!(reorder(&state, ada, &[alpha, 999]).await, Err(ApiError::BadRequest(_))));
+        assert!(matches!(reorder(&state, ada, &[alpha, crate::ids::c(999)]).await, Err(ApiError::BadRequest(_))));
         assert!(matches!(reorder(&state, ada, &[alpha, alpha]).await, Err(ApiError::BadRequest(_))));
         let mut events = state.live.listen();
         assert_eq!(reorder(&state, ada, &[mid, zed, alpha]).await.unwrap(), [mid, zed, alpha]);
@@ -270,10 +274,14 @@ mod tests {
             .db
             .conn()
             .await
-            .execute_batch(
-                "INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                 VALUES ('channel', 'web', 'Web', 1, 0), ('channel', 'apps', 'Apps', 1, 0), ('direct', '', '', 1, 0);",
-            )
+            .execute_batch(&format!(
+                "INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                 VALUES ('{}', 'channel', 'web', 'Web', 1, 0), ('{}', 'channel', 'apps', 'Apps', 1, 0),
+                        ('{}', 'direct', '', '', 1, 0);",
+                crate::ids::c(1),
+                crate::ids::c(2),
+                crate::ids::c(3),
+            ))
             .await
             .unwrap();
         let ids = by_name(&state.db).await.unwrap();

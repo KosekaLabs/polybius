@@ -511,7 +511,7 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
 /// Takes the attachments of the channel `channel_id`'s messages off, on `conn`, which the caller holds (in its
 /// transaction, deleting the channel): their rows and what is kept of them. Answers their ids: their files are deleted
 /// once the change is in (`remove_stored`), and stay if it is rolled back.
-pub(crate) async fn take_off_channel(conn: &turso::Connection, channel_id: OldId) -> turso::Result<Vec<Id>> {
+pub(crate) async fn take_off_channel(conn: &turso::Connection, channel_id: Id) -> turso::Result<Vec<Id>> {
     let of_channel = "SELECT id FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?1)";
     let mut ids = Vec::new();
     let mut rows = conn.query(of_channel, [channel_id]).await?;

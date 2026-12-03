@@ -416,7 +416,7 @@ pub fn open(store: Store, link: DocLink) {
 }
 
 /// The channel of a document, by its id, when the person is in it.
-pub fn channel_of(store: Store, link: &DocLink) -> Option<polybius_protocol::OldId> {
+pub fn channel_of(store: Store, link: &DocLink) -> Option<polybius_protocol::Id> {
     let me = store.me_id();
     store.channels.with_untracked(|channels| {
         channels.iter().find(|c| c.name.eq_ignore_ascii_case(&link.channel) && c.members.contains(&me)).map(|c| c.id)

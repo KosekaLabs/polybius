@@ -673,7 +673,7 @@ impl Why {
 /// after.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Move {
-    pub channel: OldId,
+    pub channel: Id,
     pub name: String,
     pub pair: Pair,
 }
@@ -683,7 +683,7 @@ pub struct Move {
 #[derive(Clone, Copy, Debug)]
 pub enum Asked<'a> {
     Every,
-    One { channel: OldId, name: &'a str, why: Why },
+    One { channel: Id, name: &'a str, why: Why },
 }
 
 /// Whether a channel renamed `name` keeps its slug `slug`: the slug the name makes, or that slug with a number after it
@@ -701,7 +701,7 @@ fn kept_on_rename(slug: &str, name: &str, held: bool) -> bool {
 /// among the names every other repository holds. A channel with no display name goes by its slug.
 pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<Move>> {
     struct Row {
-        id: OldId,
+        id: Id,
         slug: String,
         display: String,
         archived: bool,
@@ -711,14 +711,14 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
     let mut found = conn
         .query(
             "SELECT c.id, c.name, c.display_name, c.archived_at IS NOT NULL, r.name FROM channels c
-             LEFT JOIN repositories r ON r.channel_id = c.id WHERE c.kind = 'channel' ORDER BY c.id",
+             LEFT JOIN repositories r ON r.channel_id = c.id WHERE c.kind = 'channel' ORDER BY c.created_at, c.id",
             (),
         )
         .await?;
     while let Some(row) = found.next().await? {
         let archived: i64 = row.get(3)?;
         rows.push(Row {
-            id: row.get(0)?,
+            id: row.id(0)?,
             slug: row.get(1)?,
             display: row.get(2)?,
             archived: archived != 0,
@@ -817,7 +817,7 @@ pub async fn plan(conn: &turso::Connection, asked: Asked<'_>) -> ApiResult<Vec<M
 #[derive(Clone, Debug)]
 struct Journaled {
     batch: i64,
-    channel: OldId,
+    channel: Id,
     pair: Pair,
     name: String,
     why: Why,
@@ -938,7 +938,7 @@ async fn journaled(conn: &turso::Connection) -> ApiResult<Vec<Journaled>> {
         let steps: String = row.get(9)?;
         found.push(Journaled {
             batch: row.get(0)?,
-            channel: row.get(1)?,
+            channel: row.id(1)?,
             pair: Pair { from: row.get(2)?, to: row.get(3)?, from_repository: row.get(4)?, to_repository: row.get(5)? },
             name: row.get(6)?,
             why: Why::from_id(&row.get::<String>(7)?),
@@ -1092,16 +1092,16 @@ async fn journal(state: &AppState, moves: &[Move], why: Why, by: &str, tips: Tip
 }
 
 /// Marks the step `step` done for the batch `batch` (only for the channel `channel`, if given), on `conn`.
-async fn mark_on(conn: &turso::Connection, batch: i64, channel: Option<OldId>, step: &str) -> turso::Result<()> {
+async fn mark_on(conn: &turso::Connection, batch: i64, channel: Option<Id>, step: &str) -> turso::Result<()> {
     conn.execute(
-        "UPDATE slug_moves SET steps = steps || ?3 WHERE batch = ?1 AND (?2 = 0 OR channel_id = ?2)",
-        (batch, channel.unwrap_or(0), format!("{step}\n")),
+        "UPDATE slug_moves SET steps = steps || ?3 WHERE batch = ?1 AND (?2 = '' OR channel_id = ?2)",
+        (batch, crate::db::key_of(channel), format!("{step}\n")),
     )
     .await?;
     Ok(())
 }
 
-async fn mark(state: &AppState, batch: i64, channel: Option<OldId>, step: &str) -> ApiResult<()> {
+async fn mark(state: &AppState, batch: i64, channel: Option<Id>, step: &str) -> ApiResult<()> {
     Ok(mark_on(&*state.db.conn().await, batch, channel, step).await?)
 }
 
@@ -1112,9 +1112,9 @@ async fn replace(state: &AppState, batch: i64, replaced: impl Fn(&str) -> bool, 
     conn.execute("BEGIN", ()).await?;
     let done = async {
         let mut rows = conn.query("SELECT channel_id, steps FROM slug_moves WHERE batch = ?1", [batch]).await?;
-        let mut found: Vec<(OldId, String)> = Vec::new();
+        let mut found: Vec<(Id, String)> = Vec::new();
         while let Some(row) = rows.next().await? {
-            found.push((row.get(0)?, row.get(1)?));
+            found.push((row.id(0)?, row.get(1)?));
         }
         drop(rows);
         for (channel, steps) in found {
@@ -1455,7 +1455,7 @@ async fn failed(state: &AppState, moves: &[Journaled], unit: &Unit, e: &ApiError
         tracing::error!("Could not keep that Polybius said a step of the slugs' moves could not follow yet: {e:?}");
         return Some(false);
     }
-    let (told, notice): (Vec<OldId>, Notice) = match unit {
+    let (told, notice): (Vec<Id>, Notice) = match unit {
         Unit::Notes(channel) => (
             vec![channel.id],
             words(
@@ -1599,9 +1599,9 @@ async fn links_in(other: &AppState, origin: OldId, batch: i64, rewrite: &Rewrite
                 let mut values: Vec<turso::Value> = vec![before.into()];
                 values.extend(needles.iter().cloned());
                 let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                let mut drafts: Vec<(OldId, OldId, Option<Id>, String)> = Vec::new();
+                let mut drafts: Vec<(OldId, Id, Option<Id>, String)> = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    drafts.push((row.get(0)?, row.get(1)?, row.id_if_any(2)?, row.get(3)?));
+                    drafts.push((row.get(0)?, row.id(1)?, row.id_if_any(2)?, row.get(3)?));
                 }
                 drop(rows);
                 for (user, channel, thread, body) in drafts {
@@ -1803,19 +1803,19 @@ struct Held {
 }
 
 impl Made {
-    fn prefix(channel: OldId) -> String {
+    fn prefix(channel: Id) -> String {
         format!("notes-made {channel} ")
     }
 
     /// Keeps it for the channel `channel` in the journal of the batch `batch`, in place of the one before.
-    async fn keep(&self, state: &AppState, batch: i64, channel: OldId) -> ApiResult<()> {
+    async fn keep(&self, state: &AppState, batch: i64, channel: Id) -> ApiResult<()> {
         let prefix = Made::prefix(channel);
         let step = format!("{prefix}{}", serde_json::to_string(self).unwrap_or_default());
         replace(state, batch, |s| s.starts_with(&prefix), &step).await
     }
 
     /// What the journal keeps of the channel's notes for this batch, if anything.
-    fn of(first: &Journaled, channel: OldId) -> Option<Made> {
+    fn of(first: &Journaled, channel: Id) -> Option<Made> {
         let prefix = Made::prefix(channel);
         first.steps.iter().rev().find_map(|s| serde_json::from_str(s.strip_prefix(&prefix)?).ok())
     }
@@ -1913,7 +1913,7 @@ async fn notes(state: &AppState, moves: &[Journaled], rewrite: &Rewrite, channel
 /// Whether the commit `commit` kept for `record`, made on `tip`, still leaves the files the channel `channel` publishes
 /// as they are (see `notes`): it changes none of them, and those it held are all still published. Its publication
 /// changed since, the commit is made anew.
-async fn same_split(state: &AppState, channel: OldId, tip: &str, record: &Made, commit: &str) -> ApiResult<bool> {
+async fn same_split(state: &AppState, channel: Id, tip: &str, record: &Made, commit: &str) -> ApiResult<bool> {
     let repo = state.git.path_of(channel);
     let args = ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", tip, commit];
     let changed = state.git.run(&repo, &args, None, 16 * 1024 * 1024).await?;
@@ -2516,7 +2516,7 @@ mod tests {
     }
 
     /// Sets a channel's slug and its repository's name as if they had been left behind by its name.
-    async fn stale(state: &AppState, id: OldId, slug: &str, repository: Option<&str>) {
+    async fn stale(state: &AppState, id: Id, slug: &str, repository: Option<&str>) {
         let conn = state.db.conn().await;
         conn.execute("UPDATE channels SET name = ?1 WHERE id = ?2", (slug, id)).await.unwrap();
         if let Some(repository) = repository {
@@ -2525,7 +2525,7 @@ mod tests {
     }
 
     /// Takes the channels' repositories' names away (for them to take each other's).
-    async fn unname_repositories(state: &AppState, ids: &[OldId]) {
+    async fn unname_repositories(state: &AppState, ids: &[Id]) {
         for id in ids {
             state.db.conn().await.execute("UPDATE repositories SET name = NULL WHERE channel_id = ?1", [*id]).await.unwrap();
         }
@@ -2537,18 +2537,18 @@ mod tests {
         crate::instructions::write(&state.layout, before.as_deref(), text, crate::db::now()).unwrap();
     }
 
-    async fn slug(state: &AppState, id: OldId) -> String {
+    async fn slug(state: &AppState, id: Id) -> String {
         crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap().name
     }
 
-    async fn repository(state: &AppState, id: OldId) -> Option<String> {
+    async fn repository(state: &AppState, id: Id) -> Option<String> {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT name FROM repositories WHERE channel_id = ?1", [id]).await.unwrap();
         rows.next().await.unwrap().and_then(|row| row.get(0).ok())
     }
 
     /// What a channel's log says of its settings (its slug's moves among them).
-    async fn logged(state: &AppState, id: OldId) -> Vec<String> {
+    async fn logged(state: &AppState, id: Id) -> Vec<String> {
         let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
         let kinds = [crate::logbook::kind::SETTINGS.to_owned()];
         let span = crate::logbook::Span { from: 0, to: i64::MAX, kinds: &kinds, last: 100 };
@@ -2556,7 +2556,7 @@ mod tests {
         crate::logbook::read(state, &book, &span, |_| true).await.into_iter().map(|e| e.text).collect()
     }
 
-    async fn post(state: &AppState, channel: OldId, who: &User, body: &str) -> Id {
+    async fn post(state: &AppState, channel: Id, who: &User, body: &str) -> Id {
         let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         crate::chat::post_as(state, channel, who, form).await.unwrap().0.id
     }
@@ -2594,13 +2594,13 @@ mod tests {
     }
 
     /// The tip of the channel's main branch.
-    async fn tip(state: &AppState, id: OldId) -> String {
+    async fn tip(state: &AppState, id: Id) -> String {
         let repo = state.git.path_of(id);
         state.git.run(&repo, &["rev-parse", "refs/heads/dev"], None, 100).await.unwrap().text().trim().to_owned()
     }
 
     /// Commits `files` on the channel's main branch, as `who`.
-    async fn commit(state: &AppState, id: OldId, who: &User, files: &[(&str, &str)]) {
+    async fn commit(state: &AppState, id: Id, who: &User, files: &[(&str, &str)]) {
         let repo = state.git.path_of(id);
         let files: Vec<(String, String)> = files.iter().map(|(p, t)| ((*p).to_owned(), (*t).to_owned())).collect();
         let identity = crate::repos::Identity::of(who, &state.public_origin);
@@ -2608,16 +2608,16 @@ mod tests {
         crate::edits::commit_texts(&state.git, &repo, "dev", &parent, &files, "docs: fixture", &identity).await.unwrap();
     }
 
-    async fn show(state: &AppState, id: OldId, what: &str) -> String {
+    async fn show(state: &AppState, id: Id, what: &str) -> String {
         state.git.run(&state.git.path_of(id), &["show", "-s", what], None, 1 << 20).await.unwrap().text()
     }
 
-    async fn file(state: &AppState, id: OldId, path: &str) -> String {
+    async fn file(state: &AppState, id: Id, path: &str) -> String {
         state.git.run(&state.git.path_of(id), &["show", &format!("dev:{path}")], None, 1 << 20).await.unwrap().text()
     }
 
     /// What Polybius said in a channel, of its own.
-    async fn notices(state: &AppState, channel: OldId) -> Vec<String> {
+    async fn notices(state: &AppState, channel: Id) -> Vec<String> {
         let ids: Vec<Id> = {
             let conn = state.db.conn().await;
             let sql = "SELECT id FROM messages WHERE channel_id = ?1 ORDER BY created_at";
@@ -2840,7 +2840,7 @@ mod tests {
         let renamed = crate::chat::edit_channel(
             axum::extract::State(state.clone()),
             crate::auth::CurrentUser(ada.clone()),
-            axum::extract::Path(alpha.id),
+            axum::extract::Path(polybius_protocol::Named::Id(alpha.id)),
             axum::Json(edit),
         )
         .await
@@ -2973,7 +2973,7 @@ mod tests {
     /// channel, by Ada.
     enum Meanwhile {
         Commit(Vec<(String, String)>),
-        Rename(OldId, String),
+        Rename(Id, String),
     }
 
     static MEANWHILE: std::sync::Mutex<Vec<(std::path::PathBuf, Meanwhile)>> = std::sync::Mutex::new(Vec::new());
@@ -3000,11 +3000,11 @@ mod tests {
         }
     }
 
-    fn list_meanwhile(state: &AppState, id: OldId, what: Meanwhile) {
+    fn list_meanwhile(state: &AppState, id: Id, what: Meanwhile) {
         MEANWHILE.lock().unwrap().push((state.git.path_of(id), what));
     }
 
-    fn move_meanwhile(state: &AppState, id: OldId, times: usize) {
+    fn move_meanwhile(state: &AppState, id: Id, times: usize) {
         for _ in 0..times {
             list_meanwhile(state, id, Meanwhile::Commit(Vec::new()));
         }
@@ -3111,14 +3111,17 @@ mod tests {
         stale(second, doc.id, "fixture-web", Some("fixture-web")).await;
         let named = second.workspace.slug();
         let written = format!("/?w={named}&c=fixture-doc /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
-        let id = crate::chat::insert_record(&first.db, 1, two.ada.id, &written, None).await.unwrap();
+        let id = crate::chat::insert_record(&first.db, crate::ids::c(1), two.ada.id, &written, None).await.unwrap();
 
         let moves = plan(&*second.db.conn().await, Asked::Every).await.unwrap();
         let batch = journal(second, &moves, Why::Aligned, "Polybius", tips(second).await.unwrap()).await.unwrap();
         let rows = journaled(&*second.db.conn().await).await.unwrap();
         let rewrite = Rewrite::new(rows.iter().map(|m| m.pair.clone()).collect(), &named, &second.public_origin);
         let before = rows[0].created_at;
-        assert_eq!(links_in(first, second.workspace.id, batch, &rewrite, false, before).await.unwrap(), [1, 0]);
+        // (One address followed, by Fixture web's move, wherever it is in the batch.)
+        let web_first = rows[0].channel == web.id;
+        let counted = if web_first { [1, 0] } else { [0, 1] };
+        assert_eq!(links_in(first, second.workspace.id, batch, &rewrite, false, before).await.unwrap(), counted);
         let followed = format!("/?w={named}&c=fixture-web /?c=fixture-doc&w=first [[#fixture-doc/a]] /?c=fixture-doc");
         assert_eq!(body(first, id).await, followed);
 
@@ -3273,7 +3276,7 @@ mod tests {
         commit(&state, shelf.id, ada, &[(".polybius/Base.md", "[[#fixture-alpha/a]]\n")]).await;
         write_instructions(&state, "Alpha is #fixture-alpha.\n");
         let written = memory_times(&state, "first").await;
-        let rename = async |id: OldId, name: &str| {
+        let rename = async |id: Id, name: &str| {
             let _writes = state.writes.lock().await;
             let channel = crate::chat::channel_by_id(&state.db, id).await.unwrap().unwrap();
             follow(&state, &channel, name, Why::Renamed, "Ada", None).await.unwrap().unwrap()
@@ -3564,7 +3567,7 @@ mod tests {
     fn the_log_says_what_has_not_followed_yet() {
         let m = Journaled {
             batch: 1,
-            channel: 1,
+            channel: crate::ids::c(1),
             pair: pair("fixture-old", "fixture-new", "", ""),
             name: "Fixture new".into(),
             why: Why::Renamed,

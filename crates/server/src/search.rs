@@ -7,7 +7,7 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use polybius_protocol::{Channel, FoundCommit, FoundFile, OldId, SearchResults};
+use polybius_protocol::{Channel, FoundCommit, FoundFile, Id, SearchResults};
 use serde::Deserialize;
 
 use crate::{
@@ -52,7 +52,7 @@ pub async fn search(
         return Err(ApiError::BadRequest("Look for 200 characters at most.".into()));
     }
     let places = crate::chat::conversations_of(&state.db, me.id).await?;
-    let ids: Vec<OldId> = places.iter().map(|c| c.id).collect();
+    let ids: Vec<Id> = places.iter().map(|c| c.id).collect();
     let found = crate::chat::search_ids(&state, &ids, &words, None, MESSAGES).await?;
     let mut messages = crate::chat::messages_by_ids(&state.db, &found).await?;
     messages.sort_by_key(|m| std::cmp::Reverse(m.created_at));
@@ -81,7 +81,7 @@ pub async fn search(
         listed.sort_by_key(|(_, l)| std::cmp::Reverse(l.commit.time));
         listed.truncate(COMMITS);
         let authors = crate::contributions::Authors::load(&state).await;
-        let (channels, found): (Vec<OldId>, Vec<crate::repos::Listed>) = listed.into_iter().unzip();
+        let (channels, found): (Vec<Id>, Vec<crate::repos::Listed>) = listed.into_iter().unzip();
         commits = channels
             .into_iter()
             .zip(authors.name(found))
@@ -93,7 +93,7 @@ pub async fn search(
 
 /// The files of a repository at `head` whose path holds every word, then those with a line holding them all (its first
 /// such line), `PER_REPOSITORY` at most.
-async fn files_in(state: &AppState, repo: &std::path::Path, head: &str, channel_id: OldId, words: &[String]) -> Vec<FoundFile> {
+async fn files_in(state: &AppState, repo: &std::path::Path, head: &str, channel_id: Id, words: &[String]) -> Vec<FoundFile> {
     let mut found: Vec<FoundFile> = Vec::new();
     if let Ok(listing) = state.git.run(repo, &["ls-tree", "-r", "-z", "--name-only", head], None, 16 << 20).await {
         for path in listing.text().split('\0').filter(|p| !p.is_empty()) {

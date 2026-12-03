@@ -19,7 +19,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
 };
 
 use gloo_timers::callback::Timeout;
@@ -52,7 +52,7 @@ const FETCHING_AT_ONCE: usize = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loaded {
     pub attachment: Id,
-    pub channel: OldId,
+    pub channel: Id,
     pub author: OldId,
 }
 
@@ -157,9 +157,9 @@ thread_local! {
     /// When each place last changed on this page: a place read from the server before that is not taken.
     static CHANGED: RefCell<HashMap<Id, f64>> = RefCell::new(HashMap::new());
     /// The voice messages shown now: their conversation, and how many views show them.
-    static SHOWN: RefCell<HashMap<Id, (OldId, u32)>> = RefCell::new(HashMap::new());
+    static SHOWN: RefCell<HashMap<Id, (Id, u32)>> = RefCell::new(HashMap::new());
     /// When each conversation's places were last read.
-    static READ_AT: RefCell<HashMap<OldId, f64>> = RefCell::new(HashMap::new());
+    static READ_AT: RefCell<HashMap<Id, f64>> = RefCell::new(HashMap::new());
     /// The places set with the knob, each waiting a moment before it is saved.
     static WAITING: RefCell<HashMap<Id, (i64, Timeout)>> = RefCell::new(HashMap::new());
     /// The places to save, one request at a time so they reach the server in order; and whether one is on its way.
@@ -375,7 +375,7 @@ fn listen(audio: &Voice, event: &str, handler: impl FnMut() + 'static) {
 /// A message was deleted in a conversation (its attachments, as far as this page knew them): if the voice message the
 /// player holds was in it, it stops at once (nothing left to hear, and no place to keep). Held from a conversation
 /// whose messages this page does not hold, the server says whether it is still there.
-pub fn message_gone(channel: OldId, attachments: &[Id]) {
+pub fn message_gone(channel: Id, attachments: &[Id]) {
     let Some(player) = PLAYER.get() else { return };
     let Some(loaded) = player.loaded.get_untracked() else { return };
     if attachments.contains(&loaded.attachment) {
@@ -511,12 +511,7 @@ impl Player {
                     save(attachment, ms);
                 }
             } else {
-                let channels: Vec<OldId> = SHOWN.with_borrow(|s| {
-                    let mut channels: Vec<OldId> = s.values().map(|(channel, _)| *channel).collect();
-                    channels.sort_unstable();
-                    channels.dedup();
-                    channels
-                });
+                let channels: HashSet<Id> = SHOWN.with_borrow(|s| s.values().map(|(channel, _)| *channel).collect());
                 for channel in channels {
                     self.read_places(channel, true);
                 }
@@ -706,7 +701,7 @@ impl Player {
     /// A voice message shows, in a conversation: its file is fetched ahead (`preload`), and its place is read with the
     /// conversation's (unless they were read a moment ago), and again whenever the page comes back in front while it
     /// shows.
-    pub fn shown(self, attachment: Id, channel: OldId) {
+    pub fn shown(self, attachment: Id, channel: Id) {
         SHOWN.with_borrow_mut(|shown| shown.entry(attachment).or_insert((channel, 0)).1 += 1);
         preload(attachment);
         self.read_places(channel, false);
@@ -724,7 +719,7 @@ impl Player {
 
     /// Reads where the person stopped in a conversation's voice messages (`again`: even if read a moment ago). A place
     /// changed here since the reading began, and the one the player holds, stay as they are.
-    fn read_places(self, channel: OldId, again: bool) {
+    fn read_places(self, channel: Id, again: bool) {
         let asked = now();
         let fresh = READ_AT.with_borrow(|r| r.get(&channel).is_some_and(|at| asked - at < FRESH_MS));
         if fresh && !again {
@@ -771,7 +766,7 @@ impl Player {
 
 /// Which voice message plays from a conversation now: its sender, while one does (the conversation's id read by
 /// `channel`, none for an entry with no conversation yet).
-fn playing_from(player: Player, channel: impl Fn() -> Option<OldId> + 'static) -> ReadSignal<Option<OldId>> {
+fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> ReadSignal<Option<OldId>> {
     create_selector(move || {
         let here = channel()?;
         if !player.playing.get() {
@@ -784,7 +779,7 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<OldId> + 'static) -
 /// The veil a sidebar entry's picture wears while a voice message from its conversation plays: the picture dimmed, a
 /// stop square in the accent over it, fading in and out. It goes inside the picture's frame (under a person's presence
 /// dot), with `stop_over_picture` as the button that stops it.
-pub fn stop_veil(channel: impl Fn() -> Option<OldId> + 'static) -> View {
+pub fn stop_veil(channel: impl Fn() -> Option<Id> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     view! {
@@ -796,7 +791,7 @@ pub fn stop_veil(channel: impl Fn() -> Option<OldId> + 'static) -> View {
 
 /// The button over a sidebar entry's picture that stops the voice message playing from its conversation, there while
 /// one does: a sibling just before the entry's row (whose press would open the conversation). See `stop_veil`.
-pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<OldId> + 'static) -> View {
+pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
     let label = move || match from.get() {
@@ -869,7 +864,7 @@ fn elements_of(id: Option<Id>) -> Vec<web_sys::HtmlElement> {
 }
 
 /// Where a voice message was sent from: its conversation and its sender.
-type Origin = (OldId, OldId);
+type Origin = (Id, OldId);
 
 /// The voice message an element shows, its length as recorded (seconds), and where it was sent from (none in a live
 /// draft, where it does not play).
@@ -878,7 +873,8 @@ fn voice_of(chip: &web_sys::Element) -> Option<(Id, f64, Option<Origin>)> {
     let id = chip.get_attribute("data-voice").and_then(|v| Id::parse(&v))?;
     #[allow(clippy::cast_precision_loss)]
     let recorded = number("data-ms").unwrap_or(0) as f64 / 1000.0;
-    Some((id, recorded, number("data-channel").zip(number("data-author"))))
+    let channel = chip.get_attribute("data-channel").and_then(|v| Id::parse(&v));
+    Some((id, recorded, channel.zip(number("data-author"))))
 }
 
 /// The part of a voice message's element an event happened on (`play`, `bars`, `speed`, `text`…), and the element.

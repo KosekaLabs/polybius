@@ -410,6 +410,7 @@ pub fn scheme_name(scheme: Versioning) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     fn owned(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -469,7 +470,7 @@ mod tests {
     async fn releases_are_cut_on_the_channels_repository() {
         let (state, _data, users) = crate::agent_tools::tests::workspace("release").await;
         let ada = &users[0];
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         crate::repos::establish(&state, general.id).await.unwrap();
         let path = state.git.path_of(general.id);
         let git = |args: Vec<String>| {
@@ -535,8 +536,8 @@ mod tests {
         assert!(cut(Step::Patch, false).await.is_err(), "the channel follows Phased Versioning");
 
         // Semantic Versioning, on the main branch.
-        state.db.conn().await.execute("UPDATE channels SET versioning = 'semantic' WHERE id = 1", ()).await.unwrap();
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        state.db.conn().await.execute("UPDATE channels SET versioning = 'semantic' WHERE id = ?1", [crate::ids::c(1)]).await.unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let patch = release(&state, &general, &path, Step::Minor, false, ada, None).await.unwrap();
         assert_eq!((patch.version.as_str(), patch.branch.as_str()), ("v0.1.0", main.as_str()));
         assert!(shown("v0.1.0:Cargo.toml").await.contains("version = \"0.1.0\""));

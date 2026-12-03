@@ -122,7 +122,7 @@ impl Standing {
         // A thread it lists nothing new in has nothing new, as far as the server knew: what the page heard past that
         // stays. (Outside threads the person's mark, always listed, says it.)
         let Some(upto) = state.upto else { return };
-        let listed = |channel: OldId| state.at((channel, None)).is_some();
+        let listed = |channel: Id| state.at((channel, None)).is_some();
         let done: Vec<(Place, MessageAt)> = self
             .newest
             .iter()
@@ -136,7 +136,7 @@ impl Standing {
     }
 
     /// Keeps only the conversations the person is in.
-    pub fn keep_only(&mut self, channels: &HashSet<OldId>) {
+    pub fn keep_only(&mut self, channels: &HashSet<Id>) {
         self.read.retain(|place, _| channels.contains(&place.0));
         self.newest.retain(|place, _| channels.contains(&place.0));
     }
@@ -175,14 +175,14 @@ impl Standing {
 
     /// Whether something new to the person came to `channel` past what they read there, outside threads or in one of
     /// their threads: a reply newer than the conversation as they last looked at it (`glanced`).
-    pub fn is_unread(&self, channel: OldId) -> bool {
+    pub fn is_unread(&self, channel: Id) -> bool {
         self.is_place_unread((channel, None)) || self.glanced(channel).is_some()
     }
 
     /// The newest reply new to the person in one of their threads in `channel` that is newer than the conversation as
     /// they last looked at it (its mark outside threads), if one is: shown, the conversation is looked at up to it
     /// (`follow`), and the thread's new replies show as its dot, no longer as the conversation unread.
-    pub fn glanced(&self, channel: OldId) -> Option<MessageAt> {
+    pub fn glanced(&self, channel: Id) -> Option<MessageAt> {
         self.newest
             .iter()
             .filter(|(place, newest)| {
@@ -196,7 +196,7 @@ impl Standing {
     }
 
     /// The conversations unread.
-    pub fn unread(&self) -> HashSet<OldId> {
+    pub fn unread(&self) -> HashSet<Id> {
         self.newest.keys().map(|place| place.0).filter(|id| self.is_unread(*id)).collect()
     }
 
@@ -525,7 +525,7 @@ mod tests {
     use polybius_protocol::PlaceState;
 
     use super::*;
-    use crate::test_ids::{at as at_msg, m};
+    use crate::test_ids::{at as at_msg, c, m};
 
     const ME: OldId = 1;
     const BO: OldId = 2;
@@ -533,7 +533,7 @@ mod tests {
     const GONE: OldId = 4;
 
     fn mark(user_id: OldId, thread_root: Option<i64>, message: i64, at: Timestamp) -> ReadMark {
-        ReadMark { user_id, channel_id: 7, thread_root: thread_root.map(m), message: at_msg(message), at }
+        ReadMark { user_id, channel_id: c(7), thread_root: thread_root.map(m), message: at_msg(message), at }
     }
 
     #[test]
@@ -575,14 +575,14 @@ mod tests {
 
     fn posted(id: i64, author_id: OldId, thread_root: Option<i64>) -> Event {
         let message = serde_json::from_value(serde_json::json!({
-            "id": m(id), "channel_id": 7, "author_id": author_id, "thread_root": thread_root.map(m), "body": "",
+            "id": m(id), "channel_id": c(7), "author_id": author_id, "thread_root": thread_root.map(m), "body": "",
             "created_at": id, "edited_at": null, "reply_count": 0,
         }))
         .unwrap();
         // (A reply comes with its root; the root's own fields do not matter here.)
         let root = thread_root.map(|root| {
             serde_json::from_value(serde_json::json!({
-                "id": m(root), "channel_id": 7, "author_id": BO, "thread_root": null, "body": "",
+                "id": m(root), "channel_id": c(7), "author_id": BO, "thread_root": null, "body": "",
                 "created_at": root, "edited_at": null, "reply_count": 1,
             }))
             .unwrap()
@@ -594,7 +594,7 @@ mod tests {
     /// of Polybius's).
     fn posted_with(id: i64, author_id: OldId, fields: serde_json::Value) -> Event {
         let mut message = serde_json::json!({
-            "id": m(id), "channel_id": 7, "author_id": author_id, "thread_root": null, "body": "",
+            "id": m(id), "channel_id": c(7), "author_id": author_id, "thread_root": null, "body": "",
             "created_at": id, "edited_at": null, "reply_count": 0,
         });
         message.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
@@ -613,22 +613,22 @@ mod tests {
         // One's own push, from one's own git, told as from oneself: not new. Nor a record from before.
         standing.hear(ME, "me", false, &posted_with(6, ME, record(Some(ME))));
         standing.hear(ME, "me", false, &posted_with(7, ME, record(None)));
-        assert!(!standing.is_unread(7));
+        assert!(!standing.is_unread(c(7)));
         // The agent's commits in one's name, landed by Polybius: told as from oneself, still new.
         standing.hear(ME, "me", false, &posted_with(8, ME, record(Some(CLAUDE))));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         // Read here: the page reads it (`follow`), and it is read.
-        standing.read_to((7, None), at_msg(8));
-        assert!(!standing.is_unread(7));
+        standing.read_to((c(7), None), at_msg(8));
+        assert!(!standing.is_unread(c(7)));
         // Someone else's commits merged by oneself: one's own doing.
         standing.hear(ME, "me", false, &posted_with(9, BO, record(Some(ME))));
-        assert!(!standing.is_unread(7));
+        assert!(!standing.is_unread(c(7)));
         // A notice of Polybius's: new to every person there, even told as from them.
         standing.hear(ME, "me", false, &posted_with(10, CLAUDE, serde_json::json!({ "by_polybius": true })));
-        assert!(standing.is_unread(7));
-        standing.read_to((7, None), at_msg(10));
+        assert!(standing.is_unread(c(7)));
+        standing.read_to((c(7), None), at_msg(10));
         standing.hear(ME, "me", false, &posted_with(11, ME, serde_json::json!({ "by_polybius": true })));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
     }
 
     #[test]
@@ -638,14 +638,14 @@ mod tests {
         standing.take(&state(Some(5), None));
         standing.hear(ME, "me", false, &posted(6, BO, None));
         standing.hear(ME, "me", false, &posted_with(7, ME, serde_json::json!({ "notice": { "paragraphs": [] } })));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         // The page reads up to the newest message shown, whoever's (`follow`): both are read.
-        standing.read_to((7, None), at_msg(7));
-        assert!(!standing.is_unread(7));
+        standing.read_to((c(7), None), at_msg(7));
+        assert!(!standing.is_unread(c(7)));
     }
 
     /// Where the person stands in a place, as the server says it: their mark there, and the newest message new to them.
-    fn at(channel_id: OldId, thread_root: Option<i64>, read: Option<i64>, newest: Option<i64>) -> PlaceState {
+    fn at(channel_id: Id, thread_root: Option<i64>, read: Option<i64>, newest: Option<i64>) -> PlaceState {
         PlaceState { channel_id, thread_root: thread_root.map(m), read: read.map(at_msg), newest: newest.map(at_msg) }
     }
 
@@ -656,19 +656,19 @@ mod tests {
 
     /// The server's word of #7 outside threads alone.
     fn state(read: Option<i64>, newest: Option<i64>) -> ReadState {
-        said(&[at(7, None, read, newest)], None)
+        said(&[at(c(7), None, read, newest)], None)
     }
 
     #[test]
     fn reading_on_another_device_clears_what_is_unread_here() {
         // The phone's page: #7 is unread (Bo wrote 8 past the person's mark at 5).
         let mut standing = Standing::default();
-        standing.take(&said(&[at(7, None, Some(5), Some(8)), at(9, None, Some(3), None)], None));
-        assert_eq!(standing.unread(), HashSet::from([7]));
+        standing.take(&said(&[at(c(7), None, Some(5), Some(8)), at(c(9), None, Some(3), None)], None));
+        assert_eq!(standing.unread(), HashSet::from([c(7)]));
         // Someone else reading it, or the person reading a thread there, changes nothing for them.
         assert!(!standing.hear(ME, "me", false, &Event::Read(mark(BO, None, 8, 1))));
         assert!(!standing.hear(ME, "me", false, &Event::Read(mark(ME, Some(2), 8, 1))));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         // The person read it on their computer: their own mark comes to every page of theirs, and the ring goes.
         assert!(!standing.hear(ME, "me", false, &Event::Read(mark(ME, None, 8, 2))));
         assert!(standing.unread().is_empty());
@@ -682,41 +682,41 @@ mod tests {
         standing.hear(ME, "me", false, &posted(11, BO, Some(4)));
         assert!(standing.unread().is_empty());
         standing.hear(ME, "me", false, &posted(12, BO, None));
-        assert_eq!(standing.unread(), HashSet::from([7]));
+        assert_eq!(standing.unread(), HashSet::from([c(7)]));
         // A mark from before that message (read elsewhere while it was on its way) leaves it unread.
         standing.hear(ME, "me", false, &Event::Read(mark(ME, None, 10, 1)));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         // So does the server's word if it left before the message did; a mark past it reads it.
         standing.take(&state(Some(9), None));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         standing.take(&state(Some(12), None));
-        assert!(!standing.is_unread(7));
+        assert!(!standing.is_unread(c(7)));
         // The page reading it itself (`want`) does as well, and a mark from before comes too late to undo it.
         standing.hear(ME, "me", false, &posted(13, CLAUDE, None));
-        standing.read_to((7, None), at_msg(13));
+        standing.read_to((c(7), None), at_msg(13));
         standing.hear(ME, "me", false, &Event::Read(mark(ME, None, 12, 2)));
-        assert!(!standing.is_unread(7));
+        assert!(!standing.is_unread(c(7)));
     }
 
     #[test]
     fn a_deleted_message_is_new_no_more_and_left_conversations_are_forgotten() {
         let mut standing = Standing::default();
         standing.take(&state(Some(5), Some(8)));
-        let deleted = |id| Event::MessageDeleted { channel_id: 7, id: m(id), root: None };
+        let deleted = |id| Event::MessageDeleted { channel_id: c(7), id: m(id), root: None };
         // An older one: nothing changes.
         assert!(!standing.hear(ME, "me", false, &deleted(6)));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         // The newest someone else wrote: read meanwhile, and the server is asked what is still new there.
         assert!(standing.hear(ME, "me", false, &deleted(8)));
-        assert!(!standing.is_unread(7));
+        assert!(!standing.is_unread(c(7)));
         standing.take(&state(Some(5), Some(6)));
-        assert!(standing.is_unread(7));
+        assert!(standing.is_unread(c(7)));
         // A conversation left, or no longer listed, is never unread.
-        standing.hear(ME, "me", false, &Event::ChannelLeft { channel_id: 7 });
+        standing.hear(ME, "me", false, &Event::ChannelLeft { channel_id: c(7) });
         assert!(standing.unread().is_empty());
-        standing.take(&said(&[at(7, None, Some(5), Some(6)), at(9, None, None, Some(2))], None));
-        standing.keep_only(&HashSet::from([9]));
-        assert_eq!(standing.unread(), HashSet::from([9]));
+        standing.take(&said(&[at(c(7), None, Some(5), Some(6)), at(c(9), None, None, Some(2))], None));
+        standing.keep_only(&HashSet::from([c(9)]));
+        assert_eq!(standing.unread(), HashSet::from([c(9)]));
         // Events that do not concern it are not taken in.
         assert!(!Standing::moved_by(&Event::ArchivedChanged));
         assert!(Standing::moved_by(&Event::Read(mark(ME, None, 1, 1))));
@@ -725,12 +725,12 @@ mod tests {
     /// A reply in #7's thread `root` (its first message `root_author`'s), saying `body`.
     fn replied(id: i64, author_id: OldId, root: i64, root_author: OldId, body: &str) -> Event {
         let message = serde_json::from_value(serde_json::json!({
-            "id": m(id), "channel_id": 7, "author_id": author_id, "thread_root": m(root), "body": body,
+            "id": m(id), "channel_id": c(7), "author_id": author_id, "thread_root": m(root), "body": body,
             "created_at": id, "edited_at": null, "reply_count": 0,
         }))
         .unwrap();
         let root = serde_json::from_value(serde_json::json!({
-            "id": m(root), "channel_id": 7, "author_id": root_author, "thread_root": null, "body": "",
+            "id": m(root), "channel_id": c(7), "author_id": root_author, "thread_root": null, "body": "",
             "created_at": root, "edited_at": null, "reply_count": 1,
         }))
         .unwrap();
@@ -743,22 +743,22 @@ mod tests {
         standing.take(&state(Some(5), None));
         // A reply in a thread of a direct conversation, newer than all else there: the conversation is unread.
         standing.hear(ME, "me", true, &replied(20, CLAUDE, 3, CLAUDE, "Session closed."));
-        assert!(standing.is_unread(7) && standing.is_place_unread((7, Some(m(3)))));
-        assert_eq!(standing.glanced(7), Some(at_msg(20)));
+        assert!(standing.is_unread(c(7)) && standing.is_place_unread((c(7), Some(m(3)))));
+        assert_eq!(standing.glanced(c(7)), Some(at_msg(20)));
         // Shown, it is looked at up to that reply: the thread keeps its dot, the conversation rings no more.
-        standing.read_to((7, None), at_msg(20));
-        assert_eq!(standing.glanced(7), None);
-        assert!(!standing.is_unread(7) && standing.is_place_unread((7, Some(m(3)))));
+        standing.read_to((c(7), None), at_msg(20));
+        assert_eq!(standing.glanced(c(7)), None);
+        assert!(!standing.is_unread(c(7)) && standing.is_place_unread((c(7), Some(m(3)))));
         // A newer reply rings it again; the thread read, nothing is new.
         standing.hear(ME, "me", true, &replied(21, CLAUDE, 3, CLAUDE, "Back."));
-        assert!(standing.is_unread(7));
-        standing.read_to((7, Some(m(3))), at_msg(21));
-        assert!(standing.unread().is_empty() && standing.glanced(7).is_none());
+        assert!(standing.is_unread(c(7)));
+        standing.read_to((c(7), Some(m(3))), at_msg(21));
+        assert!(standing.unread().is_empty() && standing.glanced(c(7)).is_none());
         // As the server says it too.
-        let thread = at(7, Some(3), None, Some(21));
-        assert!(said(&[at(7, None, Some(20), None), thread], None).is_unread(7));
-        assert!(!said(&[at(7, None, Some(21), None), thread], None).is_unread(7));
-        assert!(said(&[at(7, None, None, None), thread], None).is_unread(7));
+        let thread = at(c(7), Some(3), None, Some(21));
+        assert!(said(&[at(c(7), None, Some(20), None), thread], None).is_unread(c(7)));
+        assert!(!said(&[at(c(7), None, Some(21), None), thread], None).is_unread(c(7)));
+        assert!(said(&[at(c(7), None, None, None), thread], None).is_unread(c(7)));
     }
 
     #[test]
@@ -770,49 +770,49 @@ mod tests {
         assert!(standing.unread().is_empty());
         // One's own message answered in its thread: new, there and in the conversation.
         standing.hear(ME, "me", false, &replied(11, BO, 5, ME, "Yes."));
-        assert!(standing.is_place_unread((7, Some(m(5)))) && standing.is_unread(7));
-        assert!(!standing.is_place_unread((7, Some(m(4)))));
+        assert!(standing.is_place_unread((c(7), Some(m(5)))) && standing.is_unread(c(7)));
+        assert!(!standing.is_place_unread((c(7), Some(m(4)))));
         // Reading the conversation outside threads leaves it; opening the thread reads it.
-        standing.read_to((7, None), at_msg(9));
-        assert!(standing.is_unread(7));
-        standing.read_to((7, Some(m(5))), at_msg(11));
+        standing.read_to((c(7), None), at_msg(9));
+        assert!(standing.is_unread(c(7)));
+        standing.read_to((c(7), Some(m(5))), at_msg(11));
         assert!(standing.unread().is_empty());
         // One's own reply is never new; a thread one has read in is one's own from then on.
         standing.hear(ME, "me", false, &replied(12, ME, 4, BO, "Me too."));
         standing.hear(ME, "me", false, &Event::Read(mark(ME, Some(4), 12, 3)));
         assert!(standing.unread().is_empty());
         standing.hear(ME, "me", false, &replied(13, CLAUDE, 4, BO, "Noon."));
-        assert!(standing.is_place_unread((7, Some(m(4)))));
+        assert!(standing.is_place_unread((c(7), Some(m(4)))));
         // Read on another device: their mark comes here too.
         standing.hear(ME, "me", false, &Event::Read(mark(ME, Some(4), 13, 4)));
         assert!(standing.unread().is_empty());
         // Mentioned, in any thread; and any thread of a direct conversation.
         standing.hear(ME, "me", false, &replied(14, CLAUDE, 6, BO, "Ask @Me."));
-        assert!(standing.is_place_unread((7, Some(m(6)))));
+        assert!(standing.is_place_unread((c(7), Some(m(6)))));
         // (A longer handle is someone else's.)
         standing.hear(ME, "me", false, &replied(16, CLAUDE, 9, BO, "Ask @Meg."));
-        assert!(!standing.is_place_unread((7, Some(m(9)))));
+        assert!(!standing.is_place_unread((c(7), Some(m(9)))));
         standing.hear(ME, "me", true, &replied(15, CLAUDE, 8, BO, "Done."));
-        assert!(standing.is_place_unread((7, Some(m(8)))));
+        assert!(standing.is_place_unread((c(7), Some(m(8)))));
         // The server's word: what it lists is new; what it knew of and does not list was read elsewhere; what came
         // after it stays.
         standing.hear(ME, "me", true, &replied(30, CLAUDE, 8, BO, "Later."));
-        let read_in = [at(7, Some(4), Some(13), None), at(7, Some(5), Some(11), None)];
-        let places = [at(7, None, Some(9), None), read_in[0], read_in[1], at(7, Some(6), None, Some(14))];
+        let read_in = [at(c(7), Some(4), Some(13), None), at(c(7), Some(5), Some(11), None)];
+        let places = [at(c(7), None, Some(9), None), read_in[0], read_in[1], at(c(7), Some(6), None, Some(14))];
         standing.take(&said(&places, Some(20)));
-        assert!(standing.is_place_unread((7, Some(m(6)))));
-        assert!(standing.is_place_unread((7, Some(m(8)))));
-        standing.read_to((7, Some(m(8))), at_msg(30));
-        standing.take(&said(&[at(7, None, Some(9), None)], Some(20)));
+        assert!(standing.is_place_unread((c(7), Some(m(6)))));
+        assert!(standing.is_place_unread((c(7), Some(m(8)))));
+        standing.read_to((c(7), Some(m(8))), at_msg(30));
+        standing.take(&said(&[at(c(7), None, Some(9), None)], Some(20)));
         assert!(standing.unread().is_empty());
         // A reply deleted, the newest new there: read meanwhile, and the server is asked again.
         standing.hear(ME, "me", false, &replied(31, CLAUDE, 4, BO, "Oops."));
         let root: Message = serde_json::from_value(serde_json::json!({
-            "id": m(4), "channel_id": 7, "author_id": BO, "thread_root": null, "body": "",
+            "id": m(4), "channel_id": c(7), "author_id": BO, "thread_root": null, "body": "",
             "created_at": 4, "edited_at": null, "reply_count": 1,
         }))
         .unwrap();
-        assert!(standing.hear(ME, "me", false, &Event::MessageDeleted { channel_id: 7, id: m(31), root: Some(root) }));
+        assert!(standing.hear(ME, "me", false, &Event::MessageDeleted { channel_id: c(7), id: m(31), root: Some(root) }));
         assert!(standing.unread().is_empty());
     }
 
@@ -824,7 +824,7 @@ mod tests {
         take(&mut marks, mark(BO, None, 8, 3));
         take(&mut marks, mark(BO, Some(5), 6, 4));
         assert_eq!(marks, [mark(BO, None, 8, 3), mark(BO, Some(5), 6, 4)]);
-        assert_eq!(mark_of(&marks, BO, (7, Some(m(5)))), Some(at_msg(6)));
-        assert_eq!(mark_of(&marks, BO, (8, None)), None);
+        assert_eq!(mark_of(&marks, BO, (c(7), Some(m(5)))), Some(at_msg(6)));
+        assert_eq!(mark_of(&marks, BO, (c(8), None)), None);
     }
 }

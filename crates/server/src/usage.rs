@@ -164,7 +164,7 @@ pub async fn of_agent(state: &AppState, agent: OldId) -> ApiResult<AgentUsage> {
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            places.push((row.get::<OldId>(0)?, row.id_if_any(1)?, Counts::of(&row, 2)?));
+            places.push((row.id(0)?, row.id_if_any(1)?, Counts::of(&row, 2)?));
         }
         (days, places)
     };

@@ -503,7 +503,7 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::m;
+    use crate::ids::{c, m};
     use crate::harness::Kind;
 
     #[test]
@@ -650,9 +650,9 @@ mod tests {
         measured(agent.id, 300_000);
         assert_eq!(status(&state, agent).await["tokens"], 300_000);
         assert!(idle_compaction(agent.id, 250_000).is_some());
-        compacted(&state, agent.id, Some((1, None)), "manual", 300_000).await;
+        compacted(&state, agent.id, Some((c(1), None)), "manual", 300_000).await;
         compacted(&state, agent.id, None, "auto", 880_400).await;
-        compacted(&state, agent.id, Some((1, None)), "auto", 880_400).await;
+        compacted(&state, agent.id, Some((c(1), None)), "auto", 880_400).await;
         let shown = status(&state, agent).await;
         assert_eq!(shown["compactions_since_polybius_started"], 3);
         assert!(shown["last_compacted"].as_str().unwrap().ends_with(" UTC"), "{shown}");
@@ -660,7 +660,7 @@ mod tests {
         // Compacted, it may be asked again at the mark.
         measured(agent.id, 300_000);
         assert!(idle_compaction(agent.id, 250_000).is_some());
-        let channel = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let channel = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let folder = crate::logbook::Book::of(&channel).folder(&state).unwrap();
         let logged: String =
             std::fs::read_dir(&folder).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
@@ -678,12 +678,12 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("context-requests").await;
         let (ada, bo) = (&users[0], &users[1]);
         let agent = users[3].id;
-        crate::pending::accept(&state.db, m(41), (1, None), bo.id, agent).await;
-        crate::pending::accept(&state.db, m(42), (1, None), ada.id, agent).await;
-        crate::pending::accept(&state.db, m(43), (1, Some(m(7))), bo.id, agent).await;
+        crate::pending::accept(&state.db, m(41), (c(1), None), bo.id, agent).await;
+        crate::pending::accept(&state.db, m(42), (c(1), None), ada.id, agent).await;
+        crate::pending::accept(&state.db, m(43), (c(1), Some(m(7))), bo.id, agent).await;
         // Another agent's is not this session's.
-        crate::pending::accept(&state.db, m(44), (1, None), bo.id, ada.id).await;
-        let caller = crate::agent_tools::Caller { place: Some((1, None)), ..crate::agent_tools::tests::caller(&users, 1) };
+        crate::pending::accept(&state.db, m(44), (c(1), None), bo.id, ada.id).await;
+        let caller = crate::agent_tools::Caller { place: Some((c(1), None)), ..crate::agent_tools::tests::caller(&users, 1) };
         let answer = requests(&state, &caller).await;
         assert_eq!(answer["ok"], true);
         let listed = answer["requests"].as_array().unwrap();
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(listed[2]["place"], format!("#general, thread {}", m(7)));
         assert!(listed[0]["since"].as_str().is_some_and(|s| !s.is_empty()));
         // From wherever the session is asked, or no place at all: the same.
-        let elsewhere = crate::agent_tools::Caller { place: Some((1, Some(m(7)))), ..caller.clone() };
+        let elsewhere = crate::agent_tools::Caller { place: Some((c(1), Some(m(7)))), ..caller.clone() };
         assert_eq!(requests(&state, &elsewhere).await["requests"], answer["requests"]);
         let nowhere = crate::agent_tools::Caller { place: None, ..caller.clone() };
         assert_eq!(requests(&state, &nowhere).await["requests"], answer["requests"]);

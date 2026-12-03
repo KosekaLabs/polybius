@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{OldId, Timestamp};
+use crate::{Id, OldId, Timestamp};
 
 /// The branches published unless a head chooses others: `dev` and the version branches (`v1`, `v2`…).
 pub const DEFAULT_BRANCHES: [&str; 2] = ["dev", "v[0-9]*"];
@@ -200,7 +200,7 @@ pub struct MirrorRun {
 /// What `GET /api/channels/{id}/mirror` answers (the workspace's heads, and the admins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mirror {
-    pub channel_id: OldId,
+    pub channel_id: Id,
     pub settings: MirrorSettings,
     /// What the settings are by default, to go back to.
     pub defaults: MirrorSettings,
@@ -368,7 +368,7 @@ pub struct MirrorBase {
     /// The channels published under the base now (turned on): changing the base turns each off, until it is turned on
     /// and its first publication to the new repository confirmed.
     #[serde(default)]
-    pub channels: Vec<OldId>,
+    pub channels: Vec<Id>,
 }
 
 /// What `PATCH /api/mirror` takes: what changes (an empty base: none).
@@ -447,7 +447,7 @@ mod tests {
             on: false,
         };
         let mut mirror = Mirror {
-            channel_id: 1,
+            channel_id: crate::Id::of_number(crate::Kind::Channel, 1),
             settings: settings.clone(),
             defaults: settings,
             base: None,

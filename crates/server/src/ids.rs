@@ -18,6 +18,13 @@ pub fn new() -> Id {
     })
 }
 
+/// The identifier the person numbered `user` has where a record names people by identifiers already (a memory's
+/// member, see `memory::Audience::Member`): the one their number gives them (`Id::of_number`), as every person will
+/// have once people are named by identifiers too.
+pub fn person(user: polybius_protocol::OldId) -> Id {
+    Id::of_number(polybius_protocol::Kind::User, user)
+}
+
 /// A new identifier, drawn at random, as text: never digits alone, so it never reads as a number.
 pub fn random() -> String {
     new().to_string()
@@ -31,6 +38,12 @@ pub fn m(n: i64) -> Id {
     Id::of_number(polybius_protocol::Kind::Message, n)
 }
 
+/// The channel the tests number `n` (see `m`).
+#[cfg(test)]
+pub fn c(n: i64) -> Id {
+    Id::of_number(polybius_protocol::Kind::Channel, n)
+}
+
 /// The file the tests number `n` (see `m`).
 #[cfg(test)]
 pub fn f(n: i64) -> Id {
@@ -41,12 +54,6 @@ pub fn f(n: i64) -> Id {
 pub fn each_once(ids: &mut Vec<Id>) {
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
-}
-
-/// The identifier made from `seed` (the same each time, another for another seed), as text: for what is already named
-/// once and for all by something else, so that nothing needs to keep it (see `Id::made_from`).
-pub fn made_from(seed: &str) -> String {
-    Id::made_from(seed).to_string()
 }
 
 /// Fills `bytes` at random.
@@ -110,9 +117,9 @@ mod tests {
     #[test]
     fn identifiers_are_drawn_anew_or_made_the_same_each_time() {
         assert_ne!(random(), random());
-        assert_eq!(made_from("polybius channel 7"), made_from("polybius channel 7"));
-        assert_ne!(made_from("polybius channel 7"), made_from("polybius channel 8"));
-        for name in [random(), made_from("anything")] {
+        assert_eq!(Id::made_from("polybius channel 7"), Id::made_from("polybius channel 7"));
+        assert_ne!(Id::made_from("polybius channel 7"), Id::made_from("polybius channel 8"));
+        for name in [random(), Id::made_from("anything").to_string()] {
             assert!(is_id(&name), "{name}");
         }
         assert!((0..1000).map(|_| random()).all(|id| id.parse::<u64>().is_err()), "a drawn identifier is never a number");

@@ -33,6 +33,12 @@ use crate::{
 /// Where the agent is asked: the conversation, and the thread in it (none for a direct conversation's own flow).
 pub use polybius_protocol::Place;
 
+/// The place of a session whose place is not known (a live process its seat has not been given back yet): no channel is
+/// named by it, as no channel ever had the number 0 its identifier is made from.
+pub fn nowhere() -> Place {
+    (Id::of_number(polybius_protocol::Kind::Channel, 0), None)
+}
+
 /// An agent's seat in a place: each agent has its own session there (live, kept, or a piece of work under way), beside
 /// other agents' (two agents asked in one thread, or talking in their own direct conversation, each keep theirs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -496,21 +502,21 @@ pub fn agent_at_work(agent: OldId) -> bool {
 
 /// Stops every piece of work under way in a channel's places, as `who` (the channel is being archived or deleted).
 /// What each did so far comes in onto a branch of its own, as with any stop.
-pub fn stop_in(channel_id: OldId, who: &str) {
+pub fn stop_in(channel_id: Id, who: &str) {
     for entry in running().iter().filter(|r| r.job.channel_id == channel_id) {
         stop_as(entry, who);
     }
 }
 
 /// Whether a piece of work is under way in one of a channel's places.
-pub fn under_way_in(channel_id: OldId) -> bool {
+pub fn under_way_in(channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id)
 }
 
 /// Stops the agent `agent`'s pieces of work under way in a channel's places, as `who` took it out of the channel: each
 /// ends quietly (see `Job::left`), and its session and its work elsewhere go on. What it did there comes in as its
 /// session lets go of its copy (see `work::agent_left_channel`).
-pub fn stop_agent_in(agent: OldId, channel_id: OldId, who: &str) {
+pub fn stop_agent_in(agent: OldId, channel_id: Id, who: &str) {
     for entry in running().iter_mut().filter(|r| r.job.channel_id == channel_id && r.job.user_id == agent) {
         entry.left = true;
         stop_as(entry, who);
@@ -518,7 +524,7 @@ pub fn stop_agent_in(agent: OldId, channel_id: OldId, who: &str) {
 }
 
 /// Whether the agent `agent` has a piece of work under way in one of a channel's places.
-pub fn agent_under_way_in(agent: OldId, channel_id: OldId) -> bool {
+pub fn agent_under_way_in(agent: OldId, channel_id: Id) -> bool {
     running().iter().any(|r| r.job.channel_id == channel_id && r.job.user_id == agent)
 }
 
@@ -674,7 +680,7 @@ mod tests {
             .unwrap()
         };
         // Work asked for by a member, in a place of its own.
-        let (channel_id, asker, admin) = (987_001, 41, 42);
+        let (channel_id, asker, admin) = (crate::ids::c(987_001), 41, 42);
         let (sender, stopped) = watch::channel(None);
         let job = AgentJob {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -692,7 +698,7 @@ mod tests {
         let (elsewhere, _) = watch::channel(None);
         let mut other = job.clone();
         other.id = NEXT.fetch_add(1, Ordering::Relaxed);
-        other.channel_id = 9005;
+        other.channel_id = crate::ids::c(9005);
         let other_id = other.id;
         running().push(Running {
             id,
@@ -720,7 +726,7 @@ mod tests {
         // Only the workspace's own work is listed, and stopped, there.
         let listed = list(State(state.clone()), CurrentUser(user(asker, false))).await.0;
         assert!(listed.iter().any(|j| j.id == id) && listed.iter().all(|j| j.id != other_id));
-        let there = Json(StopAgent { channel_id: 9005, thread_root: None, id: None });
+        let there = Json(StopAgent { channel_id: crate::ids::c(9005), thread_root: None, id: None });
         let refused = stop(State(state.clone()), CurrentUser(user(admin, true)), there).await;
         assert!(matches!(refused, Err(ApiError::NotFound(_))));
         stop(State(state.clone()), CurrentUser(user(admin, true)), form()).await.unwrap();
@@ -733,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn a_head_stops_all_of_an_agents_work() {
         // (A list of its own: other tests use the server's.)
-        let piece = |agent: OldId, channel_id: OldId, thread_root: Option<i64>, waiting: bool| {
+        let piece = |agent: OldId, channel_id: Id, thread_root: Option<i64>, waiting: bool| {
             let thread_root = thread_root.map(crate::ids::m);
             let (stop, stopped) = watch::channel(None);
             let job = AgentJob {
@@ -749,10 +755,10 @@ mod tests {
             (Running { id: job.id, workspace: 1, job, audience: vec![41], tools: OwnTools::default(), stop, left: false }, stopped)
         };
         // Agent 40 at work in two places (one with a second piece waiting its turn there), agent 50 in one.
-        let (a, a_stopped) = piece(40, 7, None, false);
-        let (b, b_stopped) = piece(40, 8, Some(80), false);
-        let (c, c_stopped) = piece(40, 8, Some(80), true);
-        let (d, d_stopped) = piece(50, 7, Some(70), false);
+        let (a, a_stopped) = piece(40, crate::ids::c(7), None, false);
+        let (b, b_stopped) = piece(40, crate::ids::c(8), Some(80), false);
+        let (c, c_stopped) = piece(40, crate::ids::c(8), Some(80), true);
+        let (d, d_stopped) = piece(50, crate::ids::c(7), Some(70), false);
         let list = vec![a, b, c, d];
         let shown = |agent: OldId| work_of_agents(&list).into_iter().find(|w| w.user_id == agent);
         assert_eq!(shown(40), Some(AgentWork { user_id: 40, places: 2, stopping: 0 }));
@@ -791,7 +797,7 @@ mod tests {
         let db = crate::db::Db::open(&folder.join("workspace.db").to_string_lossy()).await.unwrap();
         // (What a session read: the message numbered `n` before identifiers, posted at the moment `n`.)
         let seen = |n| Some(MessageAt { id: crate::ids::m(n), at: n });
-        let place = (3, Some(crate::ids::m(4)));
+        let place = (crate::ids::c(3), Some(crate::ids::m(4)));
         assert_eq!(session(&db, place, 7).await.map(|s| s.id), None);
         keep(&db, place, 7, "one", None, 50).await;
         assert_eq!(session(&db, place, 7).await.map(|s| (s.seen, s.seen_at)), Some((None, 50)));
@@ -809,8 +815,8 @@ mod tests {
         keep(&db, place, 8, "other", seen(3), 140).await;
         assert_eq!(session(&db, place, 7).await.unwrap().id, "two");
         assert_eq!(session(&db, place, 8).await.unwrap().seen, seen(3));
-        keep(&db, (3, None), 7, "two", seen(2), 150).await;
-        assert_eq!(session(&db, (3, None), 7).await.unwrap().seen, seen(2));
+        keep(&db, (crate::ids::c(3), None), 7, "two", seen(2), 150).await;
+        assert_eq!(session(&db, (crate::ids::c(3), None), 7).await.unwrap().seen, seen(2));
         assert_eq!(session(&db, place, 7).await.unwrap().seen, seen(9));
         // Each agent's one session, kept until a head starts it anew.
         assert_eq!(agent_session(&db, 7).await, None);

@@ -1,7 +1,7 @@
 //! The interface's small parts, shared by every screen: icons (Solar, drawn in the text's colour), people's pictures
 //! (their profile picture, or a person on a gradient of the theme), channel badges, and the floating dialog.
 
-use polybius_protocol::OldId;
+use polybius_protocol::{Id, OldId};
 use sycamore::{prelude::*, web::StringAttribute};
 use wasm_bindgen::JsCast;
 
@@ -70,7 +70,7 @@ pub fn channel_badge(icon_name: Option<String>, size: &'static str, icon_size: &
 
 /// A channel's face: its picture, else its icon in a soft circle of the accent (a hash when it has neither).
 pub fn channel_face(
-    channel_id: OldId,
+    channel_id: Id,
     picture: Option<i64>,
     icon_name: Option<String>,
     size: &'static str,

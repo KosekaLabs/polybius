@@ -212,7 +212,7 @@ impl Test {
 
     /// A session of the stand-in in `place` (a channel's number, and its agent's), with `limits`.
     fn spawn(&self, place: OldId, limits: Limits) -> Result<(Seat, Events), String> {
-        let seat = Seat::new((place, None), place);
+        let seat = Seat::new((polybius_protocol::Id::of_number(polybius_protocol::Kind::Channel, place), None), place);
         let (sender, events) = mpsc::unbounded_channel();
         resident::spawn(seat.agent, asked(seat), self.command(), protocol(), sender, limits)
             .map_err(|e| format!("the session could not start ({e})"))?;
@@ -319,7 +319,7 @@ impl Test {
     }
 
     async fn restart(&self) -> Result<(), String> {
-        let seat = Seat::new((9_000_006, None), 9_000_006);
+        let seat = Seat::new((polybius_protocol::Id::of_number(polybius_protocol::Kind::Channel, 9_000_006), None), 9_000_006);
         let sockets = self.folder.join("sockets");
         std::fs::create_dir_all(&sockets).map_err(|e| e.to_string())?;
         let socket = sockets.join(crate::keeper::SOCKET);

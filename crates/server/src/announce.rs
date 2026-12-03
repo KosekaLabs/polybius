@@ -6,7 +6,7 @@
 
 use std::path::Path as FsPath;
 
-use polybius_protocol::{CommitSummary, OldId, Push, RefUpdate, User};
+use polybius_protocol::{CommitSummary, Id, OldId, Push, RefUpdate, User};
 
 use crate::{AppState, contributions::Authors, repos::Refs};
 
@@ -16,7 +16,7 @@ const MAX_REFS: usize = 50;
 /// Says in the channel what a change to the repository moved (its refs as they were `before`), as whoever made it, points
 /// the repository's `HEAD` at a branch that exists, marks merged the pull requests the change merged, and tells each
 /// agent whose branch the change took onto the main branch, or deleted (see `work::unmerged::after_change`).
-pub async fn said_in_channel(state: &AppState, user: &User, channel_id: OldId, name: &str, path: &FsPath, before: &Refs) {
+pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name: &str, path: &FsPath, before: &Refs) {
     let Ok(after) = state.git.refs(path).await else { return };
     // A channel's repository is the channel: it goes by the name people see (the one given, if it cannot be read).
     let channel_name =
@@ -75,7 +75,7 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: OldId, n
 /// a party of the conversation, else as from `made_by` (who made the change), as is all that holds no commit. Each
 /// notice keeps who made the change: told as from someone else (the agent's work in their name), it is new to them
 /// too (`Message::is_own`).
-pub async fn post(state: &AppState, channel_id: OldId, made_by: &User, push: Push) {
+pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) {
     let push = Push { made_by: Some(made_by.id), ..push };
     // (A branch the channel publishes moved: its publication follows, once changes settle.)
     let moved: Vec<String> = push.refs.iter().filter(|u| !u.tag && u.after.is_some()).map(|u| u.name.clone()).collect();
@@ -365,10 +365,10 @@ mod tests {
         let (ada, bo, cy, claude) = (&users[0], &users[1], &users[2], &users[3]);
         let channel = {
             let conn = state.db.conn().await;
-            conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'engine', 1, 0)", ())
+            let id = crate::ids::new();
+            conn.execute("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'engine', 1, 0)", [id])
                 .await
                 .unwrap();
-            let id = conn.last_insert_rowid();
             for user in [ada, bo, claude] {
                 conn.execute("INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)", (id, user.id))
                     .await

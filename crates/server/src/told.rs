@@ -260,7 +260,7 @@ pub async fn told_for(
     agent: &User,
     asker: OldId,
     request: Option<Id>,
-    channel_id: OldId,
+    channel_id: Id,
 ) -> (User, Option<Id>, Option<String>) {
     let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten();
     let own = |why: String| (agent.clone(), None, Some(why));
@@ -355,7 +355,7 @@ async fn undelivered(state: &AppState) -> Vec<Kept> {
         let read = || -> turso::Result<Kept> {
             let kind: String = row.get(5)?;
             let kind = kind.strip_prefix(UNDELIVERED).unwrap_or(&kind).to_owned();
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.id_if_any(7)?, (row.get(3)?, row.id_if_any(4)?), kind, row.get(6)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.id_if_any(7)?, (row.id(3)?, row.id_if_any(4)?), kind, row.get(6)?))
         };
         if let Ok(notice) = read() {
             found.push(notice);
@@ -415,7 +415,7 @@ pub async fn logged(state: &AppState, agent: OldId, after: Option<OldId>, from: 
             Ok(Logged {
                 id: row.get(0)?,
                 asker: row.get(1)?,
-                place: (row.get(2)?, row.id_if_any(3)?),
+                place: (row.id(2)?, row.id_if_any(3)?),
                 kind: row.get(4)?,
                 words: row.get(5)?,
                 at: row.get(6)?,
@@ -453,28 +453,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::m;
+    use crate::ids::{c, m};
 
 
     #[tokio::test]
     async fn notices_are_kept_newest_last_and_pruned() {
         let (state, data, users) = crate::agent_tools::tests::workspace("told-log").await;
         let (bo, agent) = (users[1].id, users[3].id);
-        log(&state, agent, bo, (3, None), "message", "Bo wrote to you.").await;
-        log(&state, agent, bo, (3, Some(m(1))), "told", &"x".repeat(LONGEST + 5)).await;
-        log(&state, users[2].id, bo, (3, None), "message", "Not the agent's.").await;
+        log(&state, agent, bo, (c(3), None), "message", "Bo wrote to you.").await;
+        log(&state, agent, bo, (c(3), Some(m(1))), "told", &"x".repeat(LONGEST + 5)).await;
+        log(&state, users[2].id, bo, (c(3), None), "message", "Not the agent's.").await;
         let got = logged(&state, agent, None, None, 10).await;
         assert_eq!(got.len(), 2);
-        assert_eq!((got[0].kind.as_str(), got[0].words.as_str(), got[0].place), ("message", "Bo wrote to you.", (3, None)));
+        assert_eq!((got[0].kind.as_str(), got[0].words.as_str(), got[0].place), ("message", "Bo wrote to you.", (c(3), None)));
         assert!(got[1].words.ends_with("… (cut here)") && got[1].words.chars().count() == LONGEST + 12);
-        assert_eq!(got[1].place, (3, Some(m(1))));
+        assert_eq!(got[1].place, (c(3), Some(m(1))));
         // After a notice, or the newest few.
         assert_eq!(logged(&state, agent, Some(got[0].id), None, 10).await.len(), 1);
         assert_eq!(logged(&state, agent, None, None, 1).await[0].id, got[1].id);
         assert!(logged(&state, agent, None, Some(crate::db::now() + 60_000), 10).await.is_empty());
         // Only the newest are kept.
         for n in 0..KEPT {
-            log(&state, agent, bo, (3, None), "message", &format!("Notice {n}.")).await;
+            log(&state, agent, bo, (c(3), None), "message", &format!("Notice {n}.")).await;
         }
         let got = logged(&state, agent, None, None, KEPT + 10).await;
         assert_eq!(got.len() as i64, KEPT);
@@ -492,47 +492,47 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("told-for").await;
         let (bo, agent) = (&users[1], &users[3]);
         let gone = 999;
-        let place = (3, None);
+        let place = (c(3), None);
         // For no request: for its asker, nothing added; its asker gone, the agent's own.
-        let (whom, request, why) = told_for(&state, agent, bo.id, None, 3).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, None, c(3)).await;
         assert_eq!((whom.id, request, why), (bo.id, None, None));
-        let (whom, request, why) = told_for(&state, agent, gone, None, 3).await;
+        let (whom, request, why) = told_for(&state, agent, gone, None, c(3)).await;
         assert_eq!((whom.id, request), (agent.id, None));
         assert!(why.unwrap().contains("no longer in the workspace"));
         // Its asker not in the channel it was set in (taken out of it, or never in it), or that channel gone: the
         // agent's own.
-        let (whom, request, why) = told_for(&state, agent, bo.id, None, 2).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, None, c(2)).await;
         assert_eq!((whom.id, request), (agent.id, None));
         assert!(why.unwrap().contains("@bo, who is no longer in #design"));
-        let (whom, _, why) = told_for(&state, agent, bo.id, None, 99).await;
+        let (whom, _, why) = told_for(&state, agent, bo.id, None, c(99)).await;
         assert!(whom.id == agent.id && why.unwrap().contains("no longer in the conversation it was set in"));
         // For a request open, then answered within the day: it follows it up, for its asker, naming it.
         crate::pending::accept(&state.db, m(41), place, bo.id, agent.id).await;
-        let (whom, request, why) = told_for(&state, agent, bo.id, Some(m(41)), 3).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, Some(m(41)), c(3)).await;
         assert_eq!((whom.id, request), (bo.id, Some(m(41))));
         assert!(why.unwrap().contains(&format!("names it with `for` ({})", m(41))));
         crate::pending::answered(&state.db, agent.id, &[m(41)]).await;
-        assert_eq!(told_for(&state, agent, bo.id, Some(m(41)), 3).await.1, Some(m(41)));
+        assert_eq!(told_for(&state, agent, bo.id, Some(m(41)), c(3)).await.1, Some(m(41)));
         // Its asker gone: the agent's own, though the request is still followed up.
-        let (whom, request, why) = told_for(&state, agent, gone, Some(m(41)), 3).await;
+        let (whom, request, why) = told_for(&state, agent, gone, Some(m(41)), c(3)).await;
         assert_eq!((whom.id, request), (agent.id, None));
         assert!(why.unwrap().contains("someone no longer in the workspace"));
         // Answered more than a day ago (a follow-up never answers it again, so a chain of jobs set from its follow-ups
         // ends there too), or never kept: the agent's own.
         crate::pending::backdate(&state.db, agent.id, m(41), 25 * 3_600_000).await;
-        let (whom, request, why) = told_for(&state, agent, bo.id, Some(m(41)), 3).await;
+        let (whom, request, why) = told_for(&state, agent, bo.id, Some(m(41)), c(3)).await;
         assert_eq!((whom.id, request), (agent.id, None));
         let why = why.unwrap();
         assert!(why.contains("no longer open nor answered in the last day") && !why.contains("names it with"), "{why}");
         crate::pending::answered(&state.db, agent.id, &[m(41)]).await;
-        assert_eq!(told_for(&state, agent, bo.id, Some(m(41)), 3).await.1, None, "answering it again moves nothing");
-        assert_eq!(told_for(&state, agent, bo.id, Some(m(99)), 3).await.1, None);
+        assert_eq!(told_for(&state, agent, bo.id, Some(m(41)), c(3)).await.1, None, "answering it again moves nothing");
+        assert_eq!(told_for(&state, agent, bo.id, Some(m(99)), c(3)).await.1, None);
         // Followed up, but its asker taken out of the channel since: the agent's own.
         crate::pending::accept(&state.db, m(42), place, bo.id, agent.id).await;
-        assert_eq!(told_for(&state, agent, bo.id, Some(m(42)), 3).await.1, Some(m(42)));
-        let out = "DELETE FROM members WHERE channel_id = 3 AND user_id = ?1";
-        state.db.conn().await.execute(out, [bo.id]).await.unwrap();
-        let (whom, request, why) = told_for(&state, agent, bo.id, Some(m(42)), 3).await;
+        assert_eq!(told_for(&state, agent, bo.id, Some(m(42)), c(3)).await.1, Some(m(42)));
+        let out = "DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2";
+        state.db.conn().await.execute(out, (c(3), bo.id)).await.unwrap();
+        let (whom, request, why) = told_for(&state, agent, bo.id, Some(m(42)), c(3)).await;
         assert_eq!((whom.id, request), (agent.id, None));
         assert!(why.unwrap().contains(&format!("@bo's request of message {}, who is no longer in #team", m(42))));
         drop(state);
@@ -543,21 +543,21 @@ mod tests {
     async fn a_notice_no_session_could_take_is_kept_logged_as_an_error_and_given_again_for_a_day() {
         let (state, data, users) = crate::agent_tools::tests::workspace("told-undelivered").await;
         let (bo, agent) = (&users[1], &users[3]);
-        let team = crate::chat::channel_by_id(&state.db, 3).await.unwrap().unwrap();
+        let team = crate::chat::channel_by_id(&state.db, c(3)).await.unwrap().unwrap();
         let words = "A note from Polybius: your watch 7 fired.";
         let kept = Undelivered { asker: bo.id, request: Some(m(7)), thread_root: Some(m(1)), kind: "watch" };
         assert!(keep_undelivered(&state, agent, &team, kept, words, "it could not start").await);
         // Its notices show it, undelivered.
         let got = logged(&state, agent.id, None, None, 10).await;
         assert_eq!((got.len(), got[0].kind.as_str(), got[0].words.as_str()), (1, "undelivered watch", words));
-        assert_eq!(got[0].place, (3, Some(m(1))));
+        assert_eq!(got[0].place, (c(3), Some(m(1))));
         // The workspace's error log says so, in its place.
         let kinds = [crate::logbook::kind::ERROR.to_owned()];
         let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &kinds, last: 10 };
         let errors = crate::logbook::read(&state, &crate::logbook::Book::Workspace, &span, |_| true).await;
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].text.contains("could not be told its watch") && errors[0].text.contains("it could not start"));
-        assert_eq!((errors[0].channel, errors[0].thread), (Some(3), Some(m(1))));
+        assert_eq!((errors[0].channel, errors[0].thread), (Some(c(3)), Some(m(1))));
         // Given again: the agent cannot work here (it is not signed in), so it waits on, given again later.
         let pending = undelivered(&state).await;
         assert_eq!(pending.len(), 1);

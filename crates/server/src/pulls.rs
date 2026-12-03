@@ -13,7 +13,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::words::words;
+use polybius_protocol::{Id, words::words};
 use polybius_protocol::{
     Channel, EditPull, OldId, MergeMethod, MergePull, Mergeable, Message, NewPull, NewReview, PullRef, PullRequest, PullState,
     PullView, Push, RefUpdate, Review, User, Verdict,
@@ -23,7 +23,7 @@ use crate::{
     AppState,
     auth::CurrentUser,
     chat::{accessible_channel, announce, insert_record, retell},
-    db::{Db, now},
+    db::{Db, RowIds, now},
     error::{ApiError, ApiResult, to_completion},
     repos::{Identity, Refs, hosted},
 };
@@ -57,7 +57,7 @@ fn verdict_text(verdict: Verdict) -> &'static str {
 fn pull_from(row: &turso::Row) -> turso::Result<PullRequest> {
     Ok(PullRequest {
         id: row.get(0)?,
-        channel_id: row.get(1)?,
+        channel_id: row.id(1)?,
         number: row.get(2)?,
         message_id: crate::db::RowIds::id(row, 3)?,
         author_id: row.get(4)?,
@@ -174,8 +174,9 @@ fn card_text(number: i64, title: &str, source: &str, target: &str, body: &str) -
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<Json<Vec<PullRequest>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     accessible_channel(&state.db, id, &me).await?;
     Ok(Json(pulls_where(&state.db, "channel_id = ? ORDER BY number DESC LIMIT 300", vec![id.into()]).await?))
 }
@@ -184,9 +185,10 @@ pub async fn list(
 pub async fn create(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<NewPull>,
 ) -> ApiResult<(StatusCode, Json<PullRequest>)> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move {
         let title = clean_title(&form.title)?;
         let body = clean_description(&form.body)?;
@@ -328,7 +330,7 @@ async fn standing(state: &AppState, repo: &std::path::Path, pull: &PullRequest) 
 }
 
 /// When the channel's current repository was added (a pull request older than it belonged to one since removed).
-async fn repository_since(db: &Db, channel_id: OldId) -> ApiResult<Option<i64>> {
+async fn repository_since(db: &Db, channel_id: Id) -> ApiResult<Option<i64>> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT created_at FROM repositories WHERE channel_id = ?1", [channel_id]).await?;
     Ok(match rows.next().await? {
@@ -670,7 +672,7 @@ pub async fn merge(
 pub async fn settle_after_push(
     state: &AppState,
     pusher: &User,
-    channel_id: OldId,
+    channel_id: Id,
     repo: &std::path::Path,
     before: &Refs,
     after: &Refs,

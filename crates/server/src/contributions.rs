@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use polybius_protocol::{OldId, Timestamp, User};
+use polybius_protocol::{Id, OldId, Timestamp, User};
 
 use crate::{
     AppState,
@@ -242,7 +242,7 @@ fn cache() -> &'static Cache {
 
 /// The commits of the last 400 days on the main branch of the channel's hosted repository, merges left out (none if it
 /// has no hosted repository, or no commit yet). Read again only once its head moved.
-pub async fn of_repository(state: &AppState, channel_id: OldId) -> Arc<Vec<Commit>> {
+pub async fn of_repository(state: &AppState, channel_id: Id) -> Arc<Vec<Commit>> {
     let repo = state.git.path_of(channel_id);
     if state.git.available().is_err() || !repo.exists() {
         return Arc::default();
@@ -270,7 +270,7 @@ pub async fn of_repository(state: &AppState, channel_id: OldId) -> Arc<Vec<Commi
 
 /// When each commit of the channels' repositories that counts for `whom` was made, from `from` on: oldest first, each
 /// commit once whatever repositories hold it.
-pub async fn commits(state: &AppState, whom: &Whom, channels: &[OldId], from: Timestamp) -> Vec<Timestamp> {
+pub async fn commits(state: &AppState, whom: &Whom, channels: &[Id], from: Timestamp) -> Vec<Timestamp> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut times = Vec::new();
     for channel in channels {
@@ -531,7 +531,7 @@ mod tests {
         git(&work, &["commit", "--quiet", "--allow-empty", "-m", "Bo's"], bo_at, bo_at);
         git(&work, &["merge", "--quiet", "--no-ff", "-m", "Merge", "side"], ada_at, ada_at);
         // Hosted twice (a second project holds the same history): each commit still counts once.
-        for channel in [601, 602] {
+        for channel in [crate::ids::c(601), crate::ids::c(602)] {
             let bare = state.git.path_of(channel);
             let out =
                 std::process::Command::new("git").args(["clone", "--quiet", "--bare"]).arg(&work).arg(&bare).output().unwrap();
@@ -540,16 +540,16 @@ mod tests {
 
         let ada_whom = Whom::load(&state, ada).await;
         let claude_whom = Whom::load(&state, claude).await;
-        assert_eq!(commits(&state, &ada_whom, &[601, 602], 0).await.len(), 2);
-        assert_eq!(commits(&state, &claude_whom, &[601, 602], 0).await.len(), 1);
-        assert_eq!(commits(&state, &Whom::load(&state, &users[1]).await, &[601], 0).await.len(), 1);
+        assert_eq!(commits(&state, &ada_whom, &[crate::ids::c(601), crate::ids::c(602)], 0).await.len(), 2);
+        assert_eq!(commits(&state, &claude_whom, &[crate::ids::c(601), crate::ids::c(602)], 0).await.len(), 1);
+        assert_eq!(commits(&state, &Whom::load(&state, &users[1]).await, &[crate::ids::c(601)], 0).await.len(), 1);
         // A channel with no repository has none; nothing before `from` counts.
-        assert!(commits(&state, &ada_whom, &[603], 0).await.is_empty());
-        assert!(commits(&state, &ada_whom, &[601], crate::db::now() + 86_400_000).await.is_empty());
+        assert!(commits(&state, &ada_whom, &[crate::ids::c(603)], 0).await.is_empty());
+        assert!(commits(&state, &ada_whom, &[crate::ids::c(601)], crate::db::now() + 86_400_000).await.is_empty());
 
         // The head moves: the repository is read again.
         git(&work, &["commit", "--quiet", "--allow-empty", "-m", "Ada's again"], ada_at, ada_at);
-        let bare = state.git.path_of(601);
+        let bare = state.git.path_of(crate::ids::c(601));
         let out = std::process::Command::new("git")
             .current_dir(&bare)
             .args(["fetch", "--quiet"])
@@ -558,8 +558,8 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(commits(&state, &ada_whom, &[601], 0).await.len(), 3);
-        assert_eq!(commits(&state, &ada_whom, &[601, 602], 0).await.len(), 3);
+        assert_eq!(commits(&state, &ada_whom, &[crate::ids::c(601)], 0).await.len(), 3);
+        assert_eq!(commits(&state, &ada_whom, &[crate::ids::c(601), crate::ids::c(602)], 0).await.len(), 3);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -615,7 +615,7 @@ mod tests {
         // In a day: the same again by the new @claude and the new @bo, under the same addresses and handle.
         git_at(&work, &["commit", "--quiet", "--allow-empty", "-m", "New"], b, c, Some(now + 86_400));
         git_at(&work, &["commit", "--quiet", "--allow-empty", "-m", "New, asked\n\nAsked-by: @bo"], c, c, Some(now + 86_500));
-        let bare = state.git.path_of(611);
+        let bare = state.git.path_of(crate::ids::c(611));
         let out =
             std::process::Command::new("git").args(["clone", "--quiet", "--bare"]).arg(&work).arg(&bare).output().unwrap();
         assert!(out.status.success());
@@ -638,7 +638,7 @@ mod tests {
             let state = state.clone();
             async move {
                 let user = crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();
-                commits(&state, &Whom::load(&state, &user).await, &[611], 0).await
+                commits(&state, &Whom::load(&state, &user).await, &[crate::ids::c(611)], 0).await
             }
         };
         let (old, new) = ([(now - 86_400) * 1000, (now - 86_300) * 1000], [(now + 86_400) * 1000, (now + 86_500) * 1000]);

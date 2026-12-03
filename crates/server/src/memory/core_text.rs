@@ -128,7 +128,7 @@ pub fn render(given: &Given<'_>) -> MemoryCore {
         }
     }
     // 3: the asker's own, pinned first, then the newest.
-    let private = |m: &Memory| m.audience == Audience::Member && m.audience_id == Some(asker.id);
+    let private = |m: &Memory| m.audience == Audience::Member && m.audience_id == Some(crate::ids::person(asker.id));
     let mut own: Vec<&&Memory> = recalled.iter().filter(facts).filter(|m| private(m)).collect();
     own.sort_by_key(|m| (!m.pinned, -m.updated_at));
     for memory in own.into_iter().take(OWN_FACTS) {
@@ -271,6 +271,7 @@ fn in_words(parts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
     use crate::memory::tests::{memory, viewers};
     use polybius_protocol::Role;
 
@@ -290,7 +291,7 @@ mod tests {
         }
     }
 
-    fn channel(id: OldId, name: &str, members: &[OldId]) -> Channel {
+    fn channel(id: polybius_protocol::Id, name: &str, members: &[OldId]) -> Channel {
         Channel {
             id,
             kind: ChannelKind::Channel,
@@ -312,22 +313,22 @@ mod tests {
     fn the_core_holds_what_is_pinned_the_askers_own_what_is_due_and_the_latest_here() {
         let (_, bo_viewer, _) = viewers();
         let users = [person(1, "Ada"), person(2, "Bo"), person(3, "Cy")];
-        let team = channel(3, "team", &[2, 3]);
+        let team = channel(c(3), "team", &[2, 3]);
         let mut memories = vec![
             Memory { pinned: true, ..memory(1, MemoryKind::Fact, Audience::Workspace, None, "We release on Fridays.") },
             memory(2, MemoryKind::Fact, Audience::Workspace, None, "Not pinned: only recall finds it."),
-            Memory { pinned: true, ..memory(3, MemoryKind::Fact, Audience::Channel, Some(3), "Lunch is at noon.") },
-            Memory { pinned: true, ..memory(4, MemoryKind::Fact, Audience::Channel, Some(2), "Another channel's.") },
-            memory(5, MemoryKind::Fact, Audience::Member, Some(2), "Bo prefers French."),
-            memory(6, MemoryKind::Fact, Audience::Member, Some(3), "Cy's own: never shown to Bo."),
+            Memory { pinned: true, ..memory(3, MemoryKind::Fact, Audience::Channel, Some(c(3)), "Lunch is at noon.") },
+            Memory { pinned: true, ..memory(4, MemoryKind::Fact, Audience::Channel, Some(c(2)), "Another channel's.") },
+            memory(5, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(2)), "Bo prefers French."),
+            memory(6, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(3)), "Cy's own: never shown to Bo."),
             Memory { due_at: Some(500), ..memory(7, MemoryKind::Fact, Audience::Workspace, None, "Tell Bo the build passed.") },
             Memory { pinned: true, ..memory(8, MemoryKind::Fact, Audience::Agent, None, "Build with nice -n 19.") },
             memory(9, MemoryKind::Skill, Audience::Workspace, None, "How to release."),
         ];
         for id in 10..17 {
             memories.push(Memory {
-                source_channel: Some(3),
-                ..memory(id, MemoryKind::Episode, Audience::Channel, Some(3), &format!("Episode {id}."))
+                source_channel: Some(c(3)),
+                ..memory(id, MemoryKind::Episode, Audience::Channel, Some(c(3)), &format!("Episode {id}."))
             });
         }
         let core = render(&Given {
@@ -384,7 +385,7 @@ mod tests {
     fn a_preview_for_someone_else_hides_the_askers_private_memories() {
         let (_, bo_viewer, _) = viewers();
         let users = [person(1, "Ada"), person(2, "Bo")];
-        let memories = vec![memory(5, MemoryKind::Fact, Audience::Member, Some(2), "Bo prefers French.")];
+        let memories = vec![memory(5, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(2)), "Bo prefers French.")];
         let core = render(&Given {
             asker: &users[1],
             viewer: &bo_viewer,

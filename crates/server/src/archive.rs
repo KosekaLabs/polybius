@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    ArchivedAccess, ArchivedChannel, ArchivedReading, Channel, ChannelKind, DeleteChannel, Event, FormerMember, OldId, Role,
+    ArchivedAccess, ArchivedChannel, ArchivedReading, Channel, ChannelKind, DeleteChannel, Event, FormerMember, Id, Kind, Named, OldId, Role,
     Unarchive, User,
     access::{Act, Standing},
 };
@@ -51,7 +51,7 @@ async fn told_archived(state: &AppState, also: OldId) -> Vec<OldId> {
 }
 
 /// The channel `id` (not a direct conversation), archived or not.
-async fn channel_of(db: &Db, id: OldId) -> ApiResult<Channel> {
+async fn channel_of(db: &Db, id: Id) -> ApiResult<Channel> {
     channel_by_id(db, id)
         .await?
         .filter(|c| c.kind == ChannelKind::Channel)
@@ -59,7 +59,7 @@ async fn channel_of(db: &Db, id: OldId) -> ApiResult<Channel> {
 }
 
 /// Who was in the channel `id` when it was archived at `archived_at`, by when they joined.
-pub(crate) async fn former_members(db: &Db, id: OldId, archived_at: i64) -> ApiResult<Vec<FormerMember>> {
+pub(crate) async fn former_members(db: &Db, id: Id, archived_at: i64) -> ApiResult<Vec<FormerMember>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -103,7 +103,7 @@ async fn tell_gone(state: &AppState, channel: &Channel, by: OldId) {
 /// Archives the channel `id`, as `me` (one of its leads, or a head): everyone in it is taken out (who they were is
 /// kept, with when), it is listed for no one, and the agent's work there stops. Everything else stays. Answers it as it
 /// was.
-pub async fn archive(state: &AppState, me: &User, id: OldId) -> ApiResult<Channel> {
+pub async fn archive(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     let channel = {
         let _gate = state.writes.lock().await;
         let channel = channel_of(&state.db, id).await?;
@@ -154,7 +154,7 @@ pub async fn archive(state: &AppState, me: &User, id: OldId) -> ApiResult<Channe
 /// Brings the archived channel `id` back, as the head `me`: listed again, with them in it as its lead, and those of its
 /// former members `reinvite` names, its slug in line with its name (`slugs::follow`). No one else comes back: the
 /// others are invited back by hand, if at all.
-pub async fn unarchive(state: &AppState, me: &User, id: OldId, reinvite: &[OldId]) -> ApiResult<Channel> {
+pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[OldId]) -> ApiResult<Channel> {
     heads_only(me, Act::UnarchiveChannel)?;
     // (What its slug's move stops at, read before the writes, so that no one posting waits for it: see `slugs::Tips`.)
     let archived = channel_of(&state.db, id).await?;
@@ -231,7 +231,7 @@ pub async fn unarchive(state: &AppState, me: &User, id: OldId, reinvite: &[OldId
 /// do what was asked of its agents there and their copies of it (on disk, as they were; their sessions let go of
 /// them, nothing of them brought in). What was stopped stays stopped: their pieces of work and jobs there, and what
 /// their containers showed of it, until those are made anew showing it again, once they are idle.
-pub async fn delete(state: &AppState, me: &User, id: OldId) -> ApiResult<Channel> {
+pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
     heads_only(me, Act::DeleteChannel)?;
     // Nothing the agent does there lands in what goes. (Who is in it now: an archived channel's were taken out of it
     // as it was archived.)
@@ -270,7 +270,7 @@ pub async fn delete(state: &AppState, me: &User, id: OldId) -> ApiResult<Channel
                 "DELETE FROM agent_answered WHERE channel_id = ?1".into(),
                 "DELETE FROM agent_branches WHERE channel_id = ?1".into(),
                 // (Work asked here that went onto another channel's branch stays listed there, asked nowhere now.)
-                "UPDATE agent_branches SET place_channel = 0, place_thread = '' WHERE place_channel = ?1".into(),
+                "UPDATE agent_branches SET place_channel = '', place_thread = '' WHERE place_channel = ?1".into(),
                 "DELETE FROM drafts WHERE channel_id = ?1".into(),
                 "DELETE FROM reads WHERE channel_id = ?1".into(),
                 "DELETE FROM members WHERE channel_id = ?1".into(),
@@ -350,7 +350,11 @@ async fn stored_access(db: &Db, agent: OldId) -> ApiResult<ArchivedAccess> {
         "all" => ArchivedAccess { reads: ArchivedReading::All, channels: Vec::new() },
         only if only.starts_with("only:") => ArchivedAccess {
             reads: ArchivedReading::Only,
-            channels: only["only:".len()..].split(',').filter_map(|id| id.trim().parse().ok()).collect(),
+            channels: only["only:".len()..]
+                .split(',')
+                .filter_map(|id| Named::parse(id.trim()))
+                .map(|named| named.id(Kind::Channel))
+                .collect(),
         },
         _ => ArchivedAccess::default(),
     })
@@ -369,7 +373,7 @@ pub async fn readable_archived(state: &AppState, agent: OldId) -> ApiResult<Vec<
 }
 
 /// Forgets a channel deleted from what each agent may read of the archived ones (its number may come again).
-async fn forget_in_access(db: &Db, id: OldId) {
+async fn forget_in_access(db: &Db, id: Id) {
     let keys: Vec<String> = {
         let conn = db.conn().await;
         let Ok(mut rows) = conn.query("SELECT key FROM settings WHERE key LIKE 'agent_archived_%'", ()).await else {
@@ -401,7 +405,7 @@ async fn keep_access(db: &Db, agent: OldId, access: &ArchivedAccess) -> ApiResul
         ArchivedReading::None => None,
         ArchivedReading::All => Some("all".to_owned()),
         ArchivedReading::Only => {
-            Some(format!("only:{}", access.channels.iter().map(OldId::to_string).collect::<Vec<_>>().join(",")))
+            Some(format!("only:{}", access.channels.iter().map(Id::to_string).collect::<Vec<_>>().join(",")))
         }
     };
     crate::db::set_setting(db, &access_key(agent), value.as_deref()).await
@@ -470,8 +474,9 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
 pub async fn archive_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move { archive(&state, &me, id).await.map(|_| StatusCode::NO_CONTENT) }).await
 }
 
@@ -480,9 +485,10 @@ pub async fn archive_channel(
 pub async fn unarchive_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<Unarchive>,
 ) -> ApiResult<Json<Channel>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     to_completion(async move { unarchive(&state, &me, id, &form.reinvite).await.map(Json) }).await
 }
 
@@ -490,9 +496,10 @@ pub async fn unarchive_channel(
 pub async fn delete_channel(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<DeleteChannel>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     heads_only(&me, Act::DeleteChannel)?;
     let channel = channel_of(&state.db, id).await?;
     if form.confirm.trim() != channel.shown_name() {
@@ -508,6 +515,8 @@ mod tests {
     use polybius_protocol::{EditChannel, NewMessage};
 
     use super::*;
+
+    use crate::ids::c;
     use crate::chat::{accessible_channel, all_channels, make_channel};
 
     fn me(who: &User) -> CurrentUser {
@@ -515,25 +524,25 @@ mod tests {
     }
 
     /// What one table holds for a channel.
-    async fn count(state: &AppState, table: &str, id: OldId) -> i64 {
+    async fn count(state: &AppState, table: &str, id: Id) -> i64 {
         let conn = state.db.conn().await;
         let mut rows = conn.query(format!("SELECT COUNT(*) FROM {table} WHERE channel_id = ?1"), [id]).await.unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
     }
 
     /// The channels a party sees listed.
-    async fn listed(state: &AppState, who: &User) -> Vec<OldId> {
+    async fn listed(state: &AppState, who: &User) -> Vec<Id> {
         let Json(workspace) = crate::chat::workspace(State(state.clone()), me(who)).await.unwrap();
         workspace.channels.iter().map(|c| c.id).collect()
     }
 
     /// `by` makes `user` a lead of the channel `id`.
-    async fn make_lead(state: &AppState, by: &User, id: OldId, user: OldId) -> ApiResult<Json<polybius_protocol::Channel>> {
+    async fn make_lead(state: &AppState, by: &User, id: Id, user: OldId) -> ApiResult<Json<polybius_protocol::Channel>> {
         let access = crate::access::tests::as_access(state, by).await;
-        crate::access::grant_lead(State(state.clone()), access, Path((id, user))).await
+        crate::access::grant_lead(State(state.clone()), access, Path((polybius_protocol::Named::Id(id), user))).await
     }
 
-    async fn post(state: &AppState, who: &User, id: OldId, body: &str) -> polybius_protocol::MessageAt {
+    async fn post(state: &AppState, who: &User, id: Id, body: &str) -> polybius_protocol::MessageAt {
         let form = NewMessage { body: body.into(), thread_root: None, attachments: Vec::new(), anchor: None };
         crate::chat::post_as(state, id, who, form).await.unwrap().0.at()
     }
@@ -554,7 +563,7 @@ mod tests {
         // Nor do they, or a lead, delete one or see the archived ones.
         for who in [bo, cy, claude] {
             let refused =
-                delete_channel(State(state.clone()), me(who), Path(id), Json(DeleteChannel { confirm: "Design".into() }));
+                delete_channel(State(state.clone()), me(who), Path(polybius_protocol::Named::Id(id)), Json(DeleteChannel { confirm: "Design".into() }));
             assert!(matches!(refused.await, Err(ApiError::Forbidden(_))));
             assert!(matches!(list(State(state.clone()), me(who)).await, Err(ApiError::Forbidden(_))));
         }
@@ -567,7 +576,7 @@ mod tests {
         assert!(matches!(archive(&state, ada, id).await, Err(ApiError::Conflict(_))));
         // Only a head brings it back, alone in it as its lead.
         assert!(matches!(unarchive(&state, bo, id, &[]).await, Err(ApiError::Forbidden(_))));
-        let refused = unarchive_channel(State(state.clone()), me(claude), Path(id), Json(Unarchive::default())).await;
+        let refused = unarchive_channel(State(state.clone()), me(claude), Path(polybius_protocol::Named::Id(id)), Json(Unarchive::default())).await;
         assert!(matches!(refused, Err(ApiError::Forbidden(_))));
         assert!(channel_of(&state.db, id).await.unwrap().archived_at.is_some());
         let back = unarchive(&state, ada, id, &[]).await.unwrap();
@@ -582,7 +591,7 @@ mod tests {
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
         let channel = make_channel(&state, ada, "Design", "", None, vec![bo.id, cy.id]).await.unwrap();
         let id = channel.id;
-        let remove = |who: &User, user: OldId| crate::chat::remove_member(State(state.clone()), me(who), Path((id, user)));
+        let remove = |who: &User, user: OldId| crate::chat::remove_member(State(state.clone()), me(who), Path((polybius_protocol::Named::Id(id), user)));
         // Ada, its last lead, does not leave it; Bo, a lead but no head, does not take her out.
         assert!(matches!(remove(ada, ada.id).await, Err(ApiError::BadRequest(_))));
         let _ = make_lead(&state, ada, id, bo.id).await.unwrap();
@@ -630,7 +639,7 @@ mod tests {
         assert!(crate::chat::post_as(&state, id, bo, form).await.is_err());
         assert!(crate::chat::add_member(&state, archived.clone(), claude.id).await.is_err());
         let rename = Json(EditChannel { display_name: Some("Old".into()), ..EditChannel::default() });
-        assert!(crate::chat::edit_channel(State(state.clone()), me(ada), Path(id), rename).await.is_err());
+        assert!(crate::chat::edit_channel(State(state.clone()), me(ada), Path(polybius_protocol::Named::Id(id)), rename).await.is_err());
         assert!(make_lead(&state, ada, id, bo.id).await.is_err());
         assert_eq!(count(&state, "members", id).await, 0);
 
@@ -662,7 +671,7 @@ mod tests {
         // Only its former members come back with it, and only those chosen.
         assert!(matches!(unarchive(&state, ada, id, &[claude.id]).await, Err(ApiError::BadRequest(_))));
         assert!(channel_of(&state.db, id).await.unwrap().archived_at.is_some());
-        let Json(back) = unarchive_channel(State(state.clone()), me(ada), Path(id), Json(Unarchive { reinvite: vec![cy.id] }))
+        let Json(back) = unarchive_channel(State(state.clone()), me(ada), Path(polybius_protocol::Named::Id(id)), Json(Unarchive { reinvite: vec![cy.id] }))
             .await
             .unwrap();
         let mut members = back.members.clone();
@@ -731,14 +740,24 @@ mod tests {
         for folder in gone.iter().chain(&stays) {
             std::fs::create_dir_all(copy(folder)).unwrap();
         }
+        // Work asked in it that went onto the other channel's branch, held there for a card.
+        use crate::work::unmerged::{Unmerged, held, record};
+        let asked_here = Unmerged {
+            channel: kept.id,
+            branch: "claude/authorship-1".into(),
+            why: crate::work::authorship::HELD.into(),
+            files: Vec::new(),
+            place: Some((id, None)),
+        };
+        record(&state, &asked_here).await;
 
         // Its name is typed to confirm, as it is shown.
         let typed = |name: &str| Json(DeleteChannel { confirm: name.into() });
-        let refused = delete_channel(State(state.clone()), me(ada), Path(id), typed("design")).await;
+        let refused = delete_channel(State(state.clone()), me(ada), Path(polybius_protocol::Named::Id(id)), typed("design")).await;
         assert!(matches!(refused, Err(ApiError::BadRequest(_))));
         assert!(channel_by_id(&state.db, id).await.unwrap().is_some());
         let mut heard = state.live.listen();
-        delete_channel(State(state.clone()), me(ada), Path(id), typed(" Design ")).await.unwrap();
+        delete_channel(State(state.clone()), me(ada), Path(polybius_protocol::Named::Id(id)), typed(" Design ")).await.unwrap();
 
         // Its rows, its repository and the agent's copies of it are gone.
         assert!(channel_by_id(&state.db, id).await.unwrap().is_none());
@@ -760,11 +779,13 @@ mod tests {
             assert!(copy(folder).exists(), "{folder}");
         }
         assert_eq!(listed(&state, bo).await, [kept.id]);
-        // Gone, it answers as gone; and the next channel never takes its number.
+        // The work asked in it is still listed where it waits, asked nowhere now.
+        assert_eq!(held(&state, kept.id).await, [Unmerged { place: None, ..asked_here }]);
+        // Gone, it answers as gone; and the next channel never takes its identifier.
         assert!(matches!(delete(&state, ada, id).await, Err(ApiError::NotFound(_))));
         assert!(matches!(archive(&state, ada, id).await, Err(ApiError::NotFound(_))));
         let next = make_channel(&state, ada, "Design", "", None, Vec::new()).await.unwrap();
-        assert!(next.id > id && next.id > kept.id);
+        assert!(next.id != id && next.id != kept.id);
         assert_eq!(next.name, "design");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -842,7 +863,7 @@ mod tests {
                 .unwrap();
         }
         let db = Db::open(&path).await.unwrap();
-        let channel = channel_by_id(&db, 1).await.unwrap().unwrap();
+        let channel = channel_by_id(&db, c(1)).await.unwrap().unwrap();
         assert_eq!(
             (channel.name.as_str(), channel.display_name.as_str(), channel.topic.as_str(), channel.icon.as_deref()),
             ("polybius", "Polybius", "The app", Some("linear/code"))
@@ -854,7 +875,7 @@ mod tests {
         // (The admin then, and who managed it, lead it now.)
         assert_eq!((members, leads), (vec![1, 2], vec![1, 2]));
         assert_eq!(channel.repository.map(|r| r.name), Some("polybius".to_owned()));
-        assert_eq!(channel_by_id(&db, 2).await.unwrap().unwrap().kind, ChannelKind::Direct);
+        assert_eq!(channel_by_id(&db, c(2)).await.unwrap().unwrap().kind, ChannelKind::Direct);
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
     }
@@ -868,7 +889,7 @@ mod tests {
         archive(&state, ada, archived.id).await.unwrap();
         // Not for the agent, though it was a member: only the open channels it is in.
         let copies = crate::work::copied_channels(&state, claude).await.unwrap();
-        let ids: Vec<(OldId, bool)> = copies.iter().map(|(c, writable)| (c.id, *writable)).collect();
+        let ids: Vec<(Id, bool)> = copies.iter().map(|(c, writable)| (c.id, *writable)).collect();
         assert!(ids.contains(&(open.id, true)) && !ids.iter().any(|(id, _)| *id == archived.id), "{ids:?}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -887,7 +908,7 @@ mod tests {
             let state = state.clone();
             async move { readable_archived(&state, claude.id).await.unwrap().iter().map(|c| c.id).collect::<Vec<_>>() }
         };
-        let set = |me: &User, reads, channels: Vec<OldId>| {
+        let set = |me: &User, reads, channels: Vec<Id>| {
             let (state, me) = (state.clone(), me.clone());
             async move {
                 let form = Json(ArchivedAccess { reads, channels });

@@ -51,7 +51,6 @@ const COLUMNS: &str = "id, agent_id, kind, key, summary, text, audience, audienc
 fn from_row(row: &turso::Row) -> Result<Memory, turso::Error> {
     let kind: String = row.get(2)?;
     let audience: String = row.get(6)?;
-    let audience_id: i64 = row.get(7)?;
     let status: String = row.get(16)?;
     let pinned: i64 = row.get(15)?;
     let imported: i64 = row.get(17)?;
@@ -64,10 +63,10 @@ fn from_row(row: &turso::Row) -> Result<Memory, turso::Error> {
         summary: row.get(4)?,
         text: row.get(5)?,
         audience: Audience::from_id(&audience).unwrap_or(Audience::Agent),
-        audience_id: (audience_id != 0).then_some(audience_id),
+        audience_id: row.id_if_any(7)?,
         subject_id: row.get(8)?,
         due_at: row.get(9)?,
-        source_channel: row.get(10)?,
+        source_channel: row.id_if_any(10)?,
         source_thread: row.id_if_any(11)?,
         source_message: row.id_if_any(12)?,
         asked_by: row.get(13)?,
@@ -152,8 +151,8 @@ pub async fn history(db: &Db, id: OldId) -> ApiResult<Vec<MemoryRevision>> {
 pub struct Viewer {
     pub id: OldId,
     pub head: bool,
-    pub channels: HashSet<OldId>,
-    pub leads: HashSet<OldId>,
+    pub channels: HashSet<Id>,
+    pub leads: HashSet<Id>,
 }
 
 impl Viewer {
@@ -174,7 +173,7 @@ impl Viewer {
     }
 
     /// Whether they are in the channel `id`, or reach it as a head.
-    fn reaches(&self, id: Option<OldId>) -> bool {
+    fn reaches(&self, id: Option<Id>) -> bool {
         id.is_some_and(|id| self.head || self.channels.contains(&id))
     }
 }
@@ -186,7 +185,7 @@ pub fn recalls(memory: &Memory, asker: &Viewer) -> bool {
         && match memory.audience {
             Audience::Workspace | Audience::Agent => true,
             Audience::Channel => asker.reaches(memory.audience_id),
-            Audience::Member => memory.audience_id == Some(asker.id),
+            Audience::Member => memory.audience_id == Some(crate::ids::person(asker.id)),
         }
 }
 
@@ -196,7 +195,7 @@ pub fn edits(memory: &Memory, viewer: &Viewer) -> bool {
         || match memory.audience {
             Audience::Workspace | Audience::Agent => viewer.head,
             Audience::Channel => viewer.head || memory.audience_id.is_some_and(|c| viewer.leads.contains(&c)),
-            Audience::Member => memory.audience_id == Some(viewer.id),
+            Audience::Member => memory.audience_id == Some(crate::ids::person(viewer.id)),
         }
 }
 
@@ -209,7 +208,7 @@ pub fn reads(memory: &Memory, viewer: &Viewer) -> bool {
     let reached = match memory.audience {
         Audience::Workspace => true,
         Audience::Channel => viewer.reaches(memory.audience_id),
-        Audience::Member => memory.audience_id == Some(viewer.id),
+        Audience::Member => memory.audience_id == Some(crate::ids::person(viewer.id)),
         Audience::Agent => viewer.head,
     };
     reached && (memory.status == MemoryStatus::Active || edits(memory, viewer))
@@ -217,7 +216,7 @@ pub fn reads(memory: &Memory, viewer: &Viewer) -> bool {
 
 /// Whether `viewer` may erase `memory` for good: it is about them, or theirs alone.
 pub fn erases(memory: &Memory, viewer: &Viewer) -> bool {
-    memory.subject_id == Some(viewer.id) || (memory.audience == Audience::Member && memory.audience_id == Some(viewer.id))
+    memory.subject_id == Some(viewer.id) || (memory.audience == Audience::Member && memory.audience_id == Some(crate::ids::person(viewer.id)))
 }
 
 /// Whether `viewer` may change `memory`'s audience: pin it, decide it when proposed (whom it is about may correct,
@@ -243,10 +242,10 @@ pub struct New {
     pub summary: Option<String>,
     pub text: String,
     pub audience: Audience,
-    pub audience_id: Option<OldId>,
+    pub audience_id: Option<Id>,
     pub subject_id: Option<OldId>,
     pub due_at: Option<i64>,
-    pub source: (Option<OldId>, Option<Id>, Option<Id>),
+    pub source: (Option<Id>, Option<Id>, Option<Id>),
     pub asked_by: Option<OldId>,
     pub written_by: Option<OldId>,
     pub pinned: bool,
@@ -266,7 +265,7 @@ pub async fn insert(db: &Db, new: &New) -> ApiResult<Memory> {
             new.summary.clone().into(),
             new.text.clone().into(),
             new.audience.id().into(),
-            new.audience_id.unwrap_or(0).into(),
+            crate::db::key_of(new.audience_id),
             new.subject_id.into(),
             new.due_at.into(),
             new.source.0.into(),
@@ -454,7 +453,7 @@ fn same_key<'a>(
     memories: &'a [Memory],
     agent: OldId,
     kind: MemoryKind,
-    audience: (Audience, Option<OldId>),
+    audience: (Audience, Option<Id>),
     key: &str,
 ) -> Option<&'a Memory> {
     memories.iter().find(|m| {
@@ -522,7 +521,7 @@ pub fn audience_words(memory: &Memory, users: &[User], channels: &[Channel]) -> 
             Some(channel) => format!("#{}", channel.name),
             None => "a channel gone".to_owned(),
         },
-        Audience::Member => match users.iter().find(|u| Some(u.id) == memory.audience_id) {
+        Audience::Member => match users.iter().find(|u| Some(crate::ids::person(u.id)) == memory.audience_id) {
             Some(user) => format!("private to {}", user.display_name),
             None => "private to someone gone".to_owned(),
         },
@@ -539,9 +538,10 @@ pub async fn erase_all(db: &Db, agent: OldId) -> ApiResult<usize> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
 
     /// A memory of agent 4's, active, written now, to change in each test.
-    pub(crate) fn memory(id: OldId, kind: MemoryKind, audience: Audience, audience_id: Option<OldId>, text: &str) -> Memory {
+    pub(crate) fn memory(id: OldId, kind: MemoryKind, audience: Audience, audience_id: Option<Id>, text: &str) -> Memory {
         Memory {
             id,
             agent_id: 4,
@@ -573,16 +573,16 @@ pub(crate) mod tests {
 
     /// Ada (a head, id 1), Bo (2, in #general and #team) and Cy (3, in #design and #team, which Bo leads), as viewers.
     pub(crate) fn viewers() -> (Viewer, Viewer, Viewer) {
-        let ada = Viewer { id: 1, head: true, channels: [1].into(), leads: [1].into() };
-        let bo = Viewer { id: 2, head: false, channels: [1, 3].into(), leads: [3].into() };
-        let cy = Viewer { id: 3, head: false, channels: [2, 3].into(), leads: HashSet::new() };
+        let ada = Viewer { id: 1, head: true, channels: [c(1)].into(), leads: [c(1)].into() };
+        let bo = Viewer { id: 2, head: false, channels: [c(1), c(3)].into(), leads: [c(3)].into() };
+        let cy = Viewer { id: 3, head: false, channels: [c(2), c(3)].into(), leads: HashSet::new() };
         (ada, bo, cy)
     }
 
     #[test]
     fn no_private_memory_is_recalled_for_anyone_else() {
         let (ada, bo, cy) = viewers();
-        let bo_private = memory(1, MemoryKind::Fact, Audience::Member, Some(2), "Bo prefers French.");
+        let bo_private = memory(1, MemoryKind::Fact, Audience::Member, Some(crate::ids::person(2)), "Bo prefers French.");
         assert!(recalls(&bo_private, &bo));
         assert!(!recalls(&bo_private, &cy), "another member never gets it");
         assert!(!recalls(&bo_private, &ada), "nor a head");
@@ -597,12 +597,12 @@ pub(crate) mod tests {
     #[test]
     fn channels_memories_go_to_their_members_and_the_heads() {
         let (ada, bo, cy) = viewers();
-        let design = memory(1, MemoryKind::Fact, Audience::Channel, Some(2), "The logo is final.");
+        let design = memory(1, MemoryKind::Fact, Audience::Channel, Some(c(2)), "The logo is final.");
         assert!(recalls(&design, &cy) && reads(&design, &cy));
         assert!(!recalls(&design, &bo) && !reads(&design, &bo), "Bo is not in #design");
         assert!(recalls(&design, &ada) && reads(&design, &ada), "a head reaches every channel");
         assert!(!edits(&design, &cy), "a member reads, a lead or a head changes");
-        let team = memory(2, MemoryKind::Fact, Audience::Channel, Some(3), "Lunch at noon.");
+        let team = memory(2, MemoryKind::Fact, Audience::Channel, Some(c(3)), "Lunch at noon.");
         assert!(edits(&team, &bo) && !edits(&team, &cy) && edits(&team, &ada));
     }
 

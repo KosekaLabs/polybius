@@ -171,7 +171,7 @@ fn length_text(ms: i64) -> String {
 }
 
 /// One's notes to self, in the conversation's pane in place of its messages.
-pub fn notes(store: Store, channel_id: OldId) -> View {
+pub fn notes(store: Store, channel_id: Id) -> View {
     let open = create_signal(None::<Opened>);
     let next_new = create_signal(0u32);
     // What was being written when the page last went (a note not yet saved), and what the message box held here
@@ -429,7 +429,7 @@ fn note_menu(
 /// was left still lands.
 struct Doc {
     store: Store,
-    channel_id: OldId,
+    channel_id: Id,
     /// Its message, once there is one.
     id: Cell<Option<Id>>,
     title: RefCell<String>,
@@ -471,12 +471,45 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-/// Where this device keeps the note being written in a conversation, for the person signed in.
-fn backup_item(store: Store, channel_id: OldId) -> String {
-    format!("polybius-note-{}-{channel_id}", store.me_id())
+/// Where this device keeps the note being written in a conversation, for the person signed in, in the workspace shown
+/// (`keep::owner`): under a prefix of its own, which nothing else this device keeps moves or forgets.
+fn backup_item(store: Store, channel_id: Id) -> String {
+    let owner = crate::keep::owner().unwrap_or_else(|| store.me_id().to_string());
+    format!("{BACKUP_PREFIX}{owner}-{channel_id}")
 }
 
-fn read_backup(store: Store, channel_id: OldId) -> Option<Backup> {
+/// What the key of a note being written begins with.
+const BACKUP_PREFIX: &str = "polybius-self-note-";
+
+/// The key, among `keys`, of the note being written in the conversation `channel_id` that this device kept as an
+/// earlier version did: `polybius-note-<me>-<conversation>`, the conversation by its identifier or its old number, or
+/// the same with the workspace after the person (`owner`), where the keys of drafts took it (`keep::take_in_old`).
+fn earlier_backup_item(keys: impl IntoIterator<Item = String>, me: OldId, owner: &str, channel_id: Id) -> Option<String> {
+    let prefixes = [format!("polybius-note-{me}-"), format!("polybius-note-{owner}-")];
+    keys.into_iter().find(|key| {
+        prefixes.iter().any(|prefix| {
+            key.strip_prefix(prefix.as_str()).is_some_and(|rest| crate::keep::parse_channel(rest) == Some(channel_id))
+        })
+    })
+}
+
+/// Moves the note being written that this device kept as an earlier version did (`earlier_backup_item`) under the key
+/// it has now, unless one is kept there already.
+fn take_in_earlier_backup(store: Store, channel_id: Id) {
+    let Some(storage) = storage() else { return };
+    let Some(owner) = crate::keep::owner() else { return };
+    let keys = (0..storage.length().unwrap_or(0)).filter_map(|index| storage.key(index).ok().flatten());
+    let Some(old) = earlier_backup_item(keys, store.me_id(), &owner, channel_id) else { return };
+    let item = backup_item(store, channel_id);
+    if let Ok(Some(json)) = storage.get_item(&old)
+        && storage.get_item(&item).ok().flatten().is_none()
+    {
+        let _ = storage.set_item(&item, &json);
+    }
+    let _ = storage.remove_item(&old);
+}
+
+fn read_backup(store: Store, channel_id: Id) -> Option<Backup> {
     backup_of(&storage()?.get_item(&backup_item(store, channel_id)).ok().flatten()?)
 }
 
@@ -495,13 +528,13 @@ fn backup_of(json: &str) -> Option<Backup> {
     serde_json::from_value(kept).ok()
 }
 
-fn write_backup(store: Store, channel_id: OldId, backup: &Backup) {
+fn write_backup(store: Store, channel_id: Id, backup: &Backup) {
     if let (Some(storage), Ok(json)) = (storage(), serde_json::to_string(backup)) {
         let _ = storage.set_item(&backup_item(store, channel_id), &json);
     }
 }
 
-fn forget_backup(store: Store, channel_id: OldId) {
+fn forget_backup(store: Store, channel_id: Id) {
     if let Some(storage) = storage() {
         let _ = storage.remove_item(&backup_item(store, channel_id));
     }
@@ -523,7 +556,7 @@ fn show(store: Store, message: &Message) {
 }
 
 /// Posts a note as a new message.
-async fn post_note(store: Store, channel_id: OldId, body: String, attachments: Vec<Id>) -> api::ApiResult<Message> {
+async fn post_note(store: Store, channel_id: Id, body: String, attachments: Vec<Id>) -> api::ApiResult<Message> {
     let form = NewMessage { body, thread_root: None, attachments, anchor: None };
     let message = api::post::<Message>(&format!("/api/channels/{channel_id}/messages"), &form).await?;
     show(store, &message);
@@ -713,7 +746,7 @@ fn note_files(
 /// A note open, over the grid: a way back, its title and its text written in place, its files and voice recordings
 /// after them (each of which can be deleted from it), and at the bottom the recorder, whose recordings go into the
 /// note.
-fn editor(store: Store, channel_id: OldId, opened: Opened, open: Signal<Option<Opened>>) -> View {
+fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Opened>>) -> View {
     let message = match opened {
         Opened::Note(id) => store.conversation.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
         Opened::New(_) => None,
@@ -1085,7 +1118,8 @@ fn editor(store: Store, channel_id: OldId, opened: Opened, open: Signal<Option<O
 
 /// Sends the note this device kept from before (the page went before the server had it): into its note if that note
 /// has not changed since, else as a note of its own, so nothing written is lost and nothing newer overwritten.
-fn send_backup(store: Store, channel_id: OldId) {
+fn send_backup(store: Store, channel_id: Id) {
+    take_in_earlier_backup(store, channel_id);
     let Some(backup) = read_backup(store, channel_id) else { return };
     spawn_local(async move {
         let body = compose_note(&backup.title, &backup.text);
@@ -1132,7 +1166,7 @@ fn send_backup(store: Store, channel_id: OldId) {
 
 /// What the message box of one's notes to self held (written before notes were shown so, or a voice recording a
 /// reload left behind, which lands there) becomes a note, once its files are in.
-fn adopt_draft(store: Store, channel_id: OldId) {
+fn adopt_draft(store: Store, channel_id: Id) {
     let key: DraftKey = (channel_id, None);
     // (Taken once at a time; a draft that could not be sent waits for the notes to be shown again.)
     let busy = Rc::new(Cell::new(false));
@@ -1170,7 +1204,7 @@ mod tests {
     use polybius_protocol::{Attachment, marks::mark};
 
     use super::*;
-    use crate::test_ids::{f, m};
+    use crate::test_ids::{c, f, m};
 
     #[test]
     fn a_notes_title_is_its_first_heading() {
@@ -1205,7 +1239,7 @@ mod tests {
 
     fn message(n: i64, author: OldId, created: Timestamp, edited: Option<Timestamp>) -> Message {
         serde_json::from_value(serde_json::json!({
-            "id": m(n), "channel_id": 1, "author_id": author, "thread_root": null, "body": "x", "created_at": created,
+            "id": m(n), "channel_id": c(1), "author_id": author, "thread_root": null, "body": "x", "created_at": created,
             "edited_at": edited, "reply_count": 0,
         }))
         .unwrap()
@@ -1297,5 +1331,17 @@ mod tests {
         let old = r#"{"id":4,"title":"","text":"y","files":[7],"removed":[3],"base":99}"#;
         assert_eq!(backup_of(old), Some(kept));
         assert_eq!(backup_of("[4]"), None, "what is no note is no note, and breaks nothing");
+        // Kept as an earlier version did, by the conversation's old number or its identifier, before or after the
+        // drafts' keys took the workspace in: found, and only for that conversation and that person.
+        let keys = |list: &[&str]| list.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let found = earlier_backup_item(keys(&["polybius-note-5@2-4-0", "polybius-note-6-4", "polybius-note-5-4"]), 5, "5@2", c(4));
+        assert_eq!(found.as_deref(), Some("polybius-note-5-4"));
+        let found = earlier_backup_item(keys(&["polybius-note-5@3-4", "polybius-note-5@2-4"]), 5, "5@2", c(4));
+        assert_eq!(found.as_deref(), Some("polybius-note-5@2-4"), "moved by the drafts' keys, in this workspace only");
+        let by_id = format!("polybius-note-5@2-{}", c(4));
+        assert_eq!(earlier_backup_item([by_id.clone()], 5, "5@2", c(4)), Some(by_id));
+        assert_eq!(earlier_backup_item(keys(&["polybius-note-5-3", "polybius-note-55-4"]), 5, "5@2", c(4)), None);
+        // A note of a repository the drafts' keys keep is no note to self.
+        assert_eq!(earlier_backup_item(keys(&["polybius-note-5@2-/api/channels/4/note?path=a.md"]), 5, "5@2", c(4)), None);
     }
 }

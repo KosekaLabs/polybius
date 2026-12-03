@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Channel, ChannelKind, Device, OldId, PartyProfile, Role, TimeConnected, Timestamp, User, access};
+use polybius_protocol::{Channel, ChannelKind, Device, Id, OldId, PartyProfile, Role, TimeConnected, Timestamp, User, access};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -538,7 +538,7 @@ fn tip_of(element: &web_sys::Element, frame: &web_sys::Element) -> Option<Tip> {
 
 /// A party's profile, for the stage.
 pub fn party_profile(store: Store, id: OldId) -> View {
-    let project = create_signal(None::<OldId>);
+    let project = create_signal(None::<Id>);
     let profile = create_signal(None::<PartyProfile>);
     let loading = create_signal(true);
     let problem = create_signal(None::<String>);
@@ -763,7 +763,7 @@ fn header(store: Store, id: OldId) -> View {
 }
 
 /// The one filter above the figures: all the projects shared, or one of them.
-fn filter(project: Signal<Option<OldId>>, profile: Signal<Option<PartyProfile>>) -> View {
+fn filter(project: Signal<Option<Id>>, profile: Signal<Option<PartyProfile>>) -> View {
     let projects = create_selector(move || {
         profile.with(|p| p.as_ref().map(|p| p.projects.iter().map(|c| (c.id, c.name.clone())).collect::<Vec<_>>()))
     });
@@ -1287,8 +1287,8 @@ mod tests {
             bio: String::new(),
             removed: false,
         };
-        let channel = |id: OldId, name: &str, members: &[OldId], leads: &[OldId]| Channel {
-            id,
+        let channel = |n: i64, name: &str, members: &[OldId], leads: &[OldId]| Channel {
+            id: crate::test_ids::c(n),
             kind: ChannelKind::Channel,
             name: name.to_lowercase(),
             display_name: name.to_owned(),

@@ -171,6 +171,7 @@ fn lines_in(given: &Value) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
     use crate::agent_tools::tests::{caller, workspace};
 
     #[tokio::test]
@@ -178,8 +179,8 @@ mod tests {
         let (state, data, users) = workspace("terminal").await;
         let agent = users[3].id;
         let calls = Arc::new(Calls::default());
-        let ada_here = Caller { place: Some((1, None)), ..caller(&users, 0) };
-        let bo_here = Caller { place: Some((1, None)), ..caller(&users, 1) };
+        let ada_here = Caller { place: Some((c(1), None)), ..caller(&users, 0) };
+        let bo_here = Caller { place: Some((c(1), None)), ..caller(&users, 1) };
         let reason = json!({ "reason": "To see the deploy's error.", "lines": 20 });
         let let_it = |on: bool| {
             let (state, key) = (state.clone(), format!("agent_terminals_unasked_{agent}"));
@@ -248,7 +249,7 @@ mod tests {
         let (state, data, users) = workspace("terminal-ended").await;
         let agent = users[3].id;
         let calls = Arc::new(Calls::default());
-        let ada_here = Caller { place: Some((1, None)), ..caller(&users, 0) };
+        let ada_here = Caller { place: Some((c(1), None)), ..caller(&users, 0) };
         let reason = json!({ "reason": "To see the build." });
         let on = Terminals::for_tests(true);
         let id = on.open_running("echo build-$((40 + 2)) failed; exit", "build-42").await;

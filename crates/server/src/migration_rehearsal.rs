@@ -401,10 +401,15 @@ mod tests {
 
     /// An installation one migration behind: its accounts, and the workspace `ada`.
     async fn older_installation(name: &str) -> PathBuf {
+        older_installation_before(name, MIGRATIONS.len()).await
+    }
+
+    /// An installation whose workspace is as it was before the migration numbered `before` (from 1).
+    async fn older_installation_before(name: &str, before: usize) -> PathBuf {
         let data = folder(name);
         let workspace = data.join("workspaces/ada");
         std::fs::create_dir_all(&workspace).unwrap();
-        drop(Db::open_before(&workspace.join("workspace.db").to_string_lossy(), MIGRATIONS.len()).await.unwrap());
+        drop(Db::open_before(&workspace.join("workspace.db").to_string_lossy(), before).await.unwrap());
         let accounts = data.join(crate::accounts::FILE);
         drop(Db::open_with(&accounts.to_string_lossy(), crate::accounts::ACCOUNT_MIGRATIONS).await.unwrap());
         data
@@ -468,7 +473,7 @@ mod tests {
         assert_eq!(said[5], "the workspace ada: its start would move these channels' slugs: #fixture-old to #fixture-new");
         let copy = Db::open_as_is(&copies.join(WORKSPACES).join("ada.db").to_string_lossy()).await.unwrap();
         let conn = copy.conn().await;
-        let mut rows = conn.query("SELECT name FROM channels ORDER BY id", ()).await.unwrap();
+        let mut rows = conn.query("SELECT name FROM channels ORDER BY rowid", ()).await.unwrap();
         let mut names = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
             names.push(row.get::<String>(0).unwrap());
@@ -486,7 +491,9 @@ mod tests {
     #[tokio::test]
     async fn a_start_s_conversions_are_rehearsed() {
         use crate::message_edits::delta;
-        let data = older_installation("conversions").await;
+        // (As it was before messages were named by identifiers: their conversions are made on their numbers.)
+        let before = MIGRATIONS.iter().position(|step| step.sql() == crate::renumber::messages::SQL).unwrap() + 1;
+        let data = older_installation_before("conversions", before).await;
         let live = data.join("workspaces/ada/workspace.db");
         let fix = delta::to_json(&delta::between("@bo, fix it?", "@bo, fixed it."));
         let write = async |sql: String| {

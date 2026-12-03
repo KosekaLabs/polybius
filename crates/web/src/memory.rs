@@ -6,7 +6,7 @@
 //! with each memory, what the one looking may do with it.
 
 use polybius_protocol::{
-    ChannelKind, OldId, Role,
+    ChannelKind, Id, Kind, OldId, Role,
     memory::{
         Audience, DecideMemories, Decided, EditMemory, ForgetMemory, Memory, MemoryCore, MemoryKind, MemoryList,
         MemoryRevision, MemorySource, MemoryStatus,
@@ -32,6 +32,12 @@ pub fn kind_word(kind: MemoryKind) -> &'static str {
     }
 }
 
+/// A person as a member's memory names its audience: by the identifier their number makes (`Id::of_number`), until
+/// people are named by identifiers themselves.
+fn audience_of(user: OldId) -> Id {
+    Id::of_number(Kind::User, user)
+}
+
 /// Whose a memory is, in words: the workspace's, a channel's, someone's alone, or the agent's own.
 fn audience_words(store: Store, memory: &Memory) -> String {
     match memory.audience {
@@ -41,14 +47,16 @@ fn audience_words(store: Store, memory: &Memory) -> String {
             Some(channel) => format!("#{}", channel.shown_name()),
             None => tr("A channel").to_owned(),
         },
-        Audience::Member => match memory.audience_id {
-            Some(id) if id == store.me_id() => tr("Private to you").to_owned(),
-            Some(id) => match store.user(id) {
+        Audience::Member => {
+            let member = memory.audience_id.and_then(|id| {
+                store.users.with(|users| users.iter().find(|u| audience_of(u.id) == id).cloned())
+            });
+            match member {
+                Some(user) if user.id == store.me_id() => tr("Private to you").to_owned(),
                 Some(user) => trf("Private to {name}", &[("name", &user.display_name)]),
                 None => tr("Private to someone gone").to_owned(),
-            },
-            None => tr("Private to someone gone").to_owned(),
-        },
+            }
+        }
     }
 }
 
@@ -698,7 +706,7 @@ fn browse(store: Store, agent: OldId) -> View {
 /// The core the agent `agent` would be given now, for a channel (or none) and a person, shown on asking: a person's
 /// private memories show only when it is oneself.
 fn core_preview(store: Store, agent: OldId) -> View {
-    let channel = create_signal(None::<OldId>);
+    let channel = create_signal(None::<Id>);
     let asker = create_signal(store.me_id());
     let core = create_signal(None::<MemoryCore>);
     let shown = create_signal(false);
@@ -866,7 +874,7 @@ pub fn about_you(store: Store, agent: OldId) -> View {
 }
 
 /// A channel's memories, in its settings: its members read them, its leads and the heads change them; shown on asking.
-pub fn channel_section(store: Store, channel: OldId) -> View {
+pub fn channel_section(store: Store, channel: Id) -> View {
     let open = create_signal(false);
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);

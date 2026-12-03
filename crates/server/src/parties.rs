@@ -129,6 +129,8 @@ mod tests {
 
     use super::*;
 
+    use crate::ids::c;
+
     /// A party as the server reads them for a request.
     async fn as_now(state: &AppState, user: &User) -> CurrentUser {
         CurrentUser(user_by_id(&state.db, user.id).await.unwrap().unwrap())
@@ -208,14 +210,13 @@ mod tests {
             .await
             .execute_batch(&format!(
                 "INSERT INTO channels (id, kind, name, topic, created_by, created_at)
-                 VALUES (501, 'channel', 'design', '', {a}, 0), (502, 'channel', 'build', '', {a}, 0),
-                        (503, 'direct', '', '', {b}, 0);
+                 VALUES ('{c501}', 'channel', 'design', '', {a}, 0), ('{c502}', 'channel', 'build', '', {a}, 0),
+                        ('{c503}', 'direct', '', '', {b}, 0);
                  INSERT INTO members (channel_id, user_id, joined_at)
-                 VALUES (501, {a}, 0), (501, {b}, 0), (502, {b}, 0), (502, {c}, 0), (503, {b}, 0), (503, {c}, 0);",
+                 VALUES ('{c501}', {a}, 0), ('{c501}', {b}, 0), ('{c502}', {b}, 0), ('{c502}', {c}, 0), ('{c503}', {b}, 0), ('{c503}', {c}, 0);",
                 a = ada.id,
                 b = bo.id,
-                c = claude.id,
-            ))
+                c = claude.id, c501 = c(501), c502 = c(502), c503 = c(503)))
             .await
             .unwrap();
         let refused = list(State(state.clone()), as_now(&state, bo).await).await;

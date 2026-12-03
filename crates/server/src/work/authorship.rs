@@ -378,7 +378,7 @@ fn known(refs: &Refs, held: &HashSet<String>) -> String {
 
 /// What a revision list leaves out besides (`known`): the agent's commits of the channel `channel` that came in
 /// before, signed, as the copy still holds them as it made them (see `signed`).
-async fn came_in(state: &AppState, channel: OldId) -> String {
+async fn came_in(state: &AppState, channel: Id) -> String {
     super::signed::brought(state, channel).await.into_iter().map(|id| format!("^{id}\n")).collect()
 }
 
@@ -388,7 +388,7 @@ async fn came_in(state: &AppState, channel: OldId) -> String {
 async fn new_commits(
     state: &AppState,
     repo: &FsPath,
-    channel: OldId,
+    channel: Id,
     tip: &str,
     held: &HashSet<String>,
 ) -> Result<Vec<Commit>, String> {
@@ -410,7 +410,7 @@ async fn new_commits(
 async fn unknown(
     state: &AppState,
     repo: &FsPath,
-    channel: OldId,
+    channel: Id,
     ids: &[String],
     held: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
@@ -692,23 +692,11 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     Ok((!hold.commits.is_empty()).then_some(hold))
 }
 
-/// Where a card's work was asked (`Held::place`), as the card keeps it: its thread by its identifier, or, in a card kept
-/// before identifiers, by its number.
-fn place_as_kept<'de, D: serde::Deserializer<'de>>(kept: D) -> Result<Option<(OldId, Option<Id>)>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Thread {
-        Id(Id),
-        Number(i64),
-    }
-    let place: Option<(OldId, Option<Thread>)> = Option::deserialize(kept)?;
-    Ok(place.map(|(channel, thread)| {
-        let thread = thread.map(|thread| match thread {
-            Thread::Id(id) => id,
-            Thread::Number(n) => Id::of_number(polybius_protocol::Kind::Message, n),
-        });
-        (channel, thread)
-    }))
+/// A place as a card kept it: its channel and thread by their identifiers, or by the numbers they had.
+fn place_as_kept<'de, D: serde::Deserializer<'de>>(kept: D) -> Result<Option<(Id, Option<Id>)>, D::Error> {
+    use polybius_protocol::{Kind, Named};
+    let place: Option<(Named, Option<Named>)> = Option::deserialize(kept)?;
+    Ok(place.map(|(channel, thread)| (channel.id(Kind::Channel), thread.map(|thread| thread.id(Kind::Message)))))
 }
 
 /// Commits held for their authorship, as their card keeps them: what it shows, and what bringing them in needs (the
@@ -716,7 +704,8 @@ fn place_as_kept<'de, D: serde::Deserializer<'de>>(kept: D) -> Result<Option<(Ol
 /// where it was asked).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Held {
-    pub channel: OldId,
+    #[serde(deserialize_with = "polybius_protocol::id::channel_as_kept")]
+    pub channel: Id,
     pub channel_name: String,
     pub branch: String,
     pub tip: String,
@@ -731,7 +720,7 @@ pub(crate) struct Held {
     pub author: Option<OldId>,
     pub agent: OldId,
     #[serde(default, deserialize_with = "place_as_kept")]
-    pub place: Option<(OldId, Option<Id>)>,
+    pub place: Option<(Id, Option<Id>)>,
     pub attributed_to: Vec<String>,
     /// The commits attributed to someone they may not be, every one (full ids).
     pub commits: Vec<HeldCommit>,
@@ -927,7 +916,7 @@ fn unmention(text: &str) -> String {
 }
 
 /// The cards of held commits in a channel: each one's request, state, and what it keeps.
-async fn cards(state: &AppState, channel: OldId) -> Vec<(Id, String, Held)> {
+async fn cards(state: &AppState, channel: Id) -> Vec<(Id, String, Held)> {
     match crate::approvals::held_commits_cards(&state.db).await {
         Ok(cards) => cards
             .into_iter()
@@ -1295,7 +1284,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
 /// After a head approved held commits: a branch held only for commits a card held already, with no card of its own,
 /// is let go once none of its commits waits any more (each is on a branch that holds none for its authorship): the
 /// agent merges it then, as its other branches.
-async fn release(state: &AppState, repo: &FsPath, channel: OldId) {
+async fn release(state: &AppState, repo: &FsPath, channel: Id) {
     let carded: HashSet<String> =
         cards(state, channel).await.into_iter().filter(|(_, d, _)| d == "pending").map(|(_, _, h)| h.branch).collect();
     let held = unmerged::held(state, channel).await;

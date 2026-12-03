@@ -112,7 +112,7 @@ pub fn listen_for_reorder(store: Store) {
         scope.run_in(|| {
             match list.as_deref() {
                 Some("channels") if store.may_untracked(Act::OrderChannels) => {
-                    store.reorder_channels(ids.iter().filter_map(|id| id.parse::<OldId>().ok()).collect())
+                    store.reorder_channels(ids.iter().filter_map(|id| Id::parse(id)).collect())
                 }
                 Some(list) if list.starts_with("tasks:") => crate::tasks::reordered(store, list, ids),
                 _ => {}
@@ -130,7 +130,7 @@ pub fn listen_for_reorder(store: Store) {
 #[derive(Clone, Copy)]
 pub(crate) enum Held {
     /// A channel's details and settings (`channels::open_details`).
-    Details(OldId),
+    Details(Id),
     /// A party's profile, in one's conversation with them (`parties::open_profile`).
     Profile(OldId),
 }
@@ -170,7 +170,7 @@ pub(crate) fn hold_to_open(store: Store, held: Held) -> impl Fn(web_sys::Pointer
 /// and its settings for whoever manages it), as a party's entry opens its profile (a long press does on a touch
 /// screen). A head moves it to another place by holding it and dragging (`public/ui/reorder.js`,
 /// which also opens its settings when a finger holds it and lifts without moving).
-fn sidebar_row(store: Store, id: OldId) -> View {
+fn sidebar_row(store: Store, id: Id) -> View {
     let shown = create_selector(move || store.channel(id).map(|c| (store.title(&c), c.picture, c.icon.clone())));
     let held = hold_to_open(store, Held::Details(id));
     let line = create_selector(move || {
@@ -263,7 +263,7 @@ fn no_channel(store: Store, may_create: bool) -> View {
 
 /// The channels the sidebar lists, as its CHANNELS title counts them: the channels among the places the person is
 /// in (those they see; their direct conversations are under Parties), in the workspace's order.
-fn listed_channels(places: &[Channel]) -> Vec<OldId> {
+fn listed_channels(places: &[Channel]) -> Vec<Id> {
     places.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect()
 }
 
@@ -1142,7 +1142,7 @@ fn load_older_ahead(store: Store, list: NodeRef) -> impl Fn() + Copy + 'static {
 }
 
 /// Keeps the others' live drafts in a place in view as they grow, unless the person scrolled up to read.
-fn follow_drafts(store: Store, channel_id: OldId, thread_root: Option<Id>, list: NodeRef) {
+fn follow_drafts(store: Store, channel_id: Id, thread_root: Option<Id>, list: NodeRef) {
     let size = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter()
@@ -1705,7 +1705,7 @@ fn unread_elsewhere(store: Store) -> bool {
 
 fn conversation_body(
     store: Store,
-    current: Option<OldId>,
+    current: Option<Id>,
     list: NodeRef,
     editing: Editing,
     laid_out: ReadSignal<Vec<Row>>,
@@ -2039,6 +2039,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_ids::c;
 
     #[test]
     fn a_channels_header_shows_its_leads_then_who_joined_first() {
@@ -2052,9 +2053,9 @@ mod tests {
         assert!(header_faces(&[], &[5]).is_empty());
     }
 
-    fn place(id: OldId, kind: &str, members: &[OldId]) -> Channel {
+    fn place(n: i64, kind: &str, members: &[OldId]) -> Channel {
         serde_json::from_value(serde_json::json!({
-            "id": id, "kind": kind, "name": format!("place-{id}"), "topic": "", "members": members,
+            "id": c(n), "kind": kind, "name": format!("place-{n}"), "topic": "", "members": members,
         }))
         .unwrap()
     }
@@ -2064,7 +2065,7 @@ mod tests {
         // What the server sends a person: the channels they are in, and their direct conversations.
         let places =
             [place(7, "channel", &[1, 2]), place(8, "direct", &[1, 2]), place(9, "channel", &[1]), place(10, "direct", &[1])];
-        assert_eq!(listed_channels(&places), [7, 9]);
+        assert_eq!(listed_channels(&places), [c(7), c(9)]);
         // Someone in only the first of the two channels is sent only it, and sees one.
         assert_eq!(listed_channels(&places[..2]).len(), 1);
         assert!(listed_channels(&[place(8, "direct", &[1, 2])]).is_empty());

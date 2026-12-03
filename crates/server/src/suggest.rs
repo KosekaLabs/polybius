@@ -111,9 +111,10 @@ pub async fn edit(
 pub async fn suggest(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<OldId>,
+    Path(id): Path<polybius_protocol::Named>,
     Json(form): Json<SuggestFor>,
 ) -> ApiResult<Json<Suggestion>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
     let nothing = || Ok(Json(Suggestion::default()));
     if me.is_agent {
         return nothing();
@@ -199,7 +200,7 @@ fn tail(text: &str, max: usize) -> String {
 struct Written {
     id: Id,
     at: Timestamp,
-    channel_id: OldId,
+    channel_id: Id,
     thread_root: Option<Id>,
     text: String,
 }
@@ -265,7 +266,7 @@ async fn learn(db: &Db, user: OldId, limits: Limits) -> ApiResult<(Vec<Written>,
             batch.push(Written {
                 id: row.id(0)?,
                 at: row.get(1)?,
-                channel_id: row.get(2)?,
+                channel_id: row.id(2)?,
                 thread_root: row.id_if_any(3)?,
                 text: row.get(4)?,
             });
@@ -523,7 +524,7 @@ enum Change {
     /// A message deleted, whoever wrote it, with its thread.
     Forget(Id),
     /// A conversation deleted.
-    ForgetPlace(OldId),
+    ForgetPlace(Id),
     /// A party's handle now (lowercase).
     Renamed { user: OldId, handle: Box<str> },
 }
@@ -543,7 +544,7 @@ struct Counts {
     /// While it is first learned: the runs counted, gathered before they go into `grams` all at once.
     gathered: Option<Vec<Gram>>,
     /// Each conversation's number in `grams`.
-    places: HashMap<OldId, u32>,
+    places: HashMap<Id, u32>,
     /// The messages learned, by id.
     learned: HashMap<Id, Learnt>,
     /// The same, by their moments: the oldest first.
@@ -667,7 +668,7 @@ impl Counts {
         self.free.push(id);
     }
 
-    fn place(&mut self, channel_id: OldId) -> u32 {
+    fn place(&mut self, channel_id: Id) -> u32 {
         let next = u32::try_from(self.places.len() + 1).unwrap_or(u32::MAX);
         *self.places.entry(channel_id).or_insert(next)
     }
@@ -746,7 +747,7 @@ impl Counts {
     }
 
     /// Takes every message of the conversation `channel_id` out of the counts (its threads' replies are in it too).
-    fn forget_place(&mut self, channel_id: OldId) {
+    fn forget_place(&mut self, channel_id: Id) {
         let Some(place) = self.places.get(&channel_id).copied() else { return };
         let gone: Vec<Id> = self.learned.iter().filter(|(_, l)| l.place == place).map(|(id, _)| *id).collect();
         for id in gone {
@@ -952,7 +953,7 @@ enum Level {
 type Before<'a> = (Option<&'a str>, Option<&'a str>);
 
 /// What is suggested for `asked`, written in the conversation `channel_id`, from `counts`.
-fn answer(counts: &Counts, channel_id: OldId, asked: &Asked<'_>) -> String {
+fn answer(counts: &Counts, channel_id: Id, asked: &Asked<'_>) -> String {
     let place = counts.places.get(&channel_id).copied();
     let keys = &asked.written.keys;
     let before = keys.last().map_or(START_KEY, |k| &**k);
@@ -1306,7 +1307,7 @@ impl Words<'_> {
     }
 
     /// The conversation `channel_id` was deleted, with its messages.
-    pub fn forget_place(&mut self, channel_id: OldId) {
+    pub fn forget_place(&mut self, channel_id: Id) {
         let space = self.here();
         for changes in space.learning.values_mut() {
             changes.push(Change::ForgetPlace(channel_id));
@@ -1317,7 +1318,7 @@ impl Words<'_> {
     }
 
     /// What is suggested to `user` for `asked`, in the conversation `channel_id` (empty: nothing).
-    fn suggest(&mut self, user: OldId, channel_id: OldId, asked: &Asked<'_>) -> String {
+    fn suggest(&mut self, user: OldId, channel_id: Id, asked: &Asked<'_>) -> String {
         let Some(held) = self.here().held.get_mut(&user) else { return String::new() };
         held.used = Instant::now();
         answer(&held.counts, channel_id, asked)

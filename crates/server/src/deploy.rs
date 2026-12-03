@@ -3455,6 +3455,7 @@ pub fn started(state: &AppState) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn what_a_restart_was_reads_within_a_sentence() {
@@ -3640,7 +3641,7 @@ pub(crate) mod tests {
         // The agent is at work in a conversation, with a task in the background.
         let place: polybius_protocol::OldId = 9111;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let focus = crate::jobs::Context::new((9111, None), 7, None);
+        let focus = crate::jobs::Context::new((c(9111), None), 7, None);
         // (Spawned bare, no task following it: what Polybius tells it goes in, queued nowhere.)
         let _bare = crate::work::Queued::bare(place);
         resident::spawn_with(place, focus, fake_claude("restart"), sender, QUICK).unwrap();
@@ -3661,7 +3662,7 @@ pub(crate) mod tests {
         let wait = crate::work::tests::quick_wait(|agent| agent == 9111, Duration::from_secs(20));
         let mut told = Vec::new();
         let mut at_restart = None;
-        let writing = polybius_protocol::DraftUpdate { channel_id: 5, body: "Half a thought".into(), ..Default::default() };
+        let writing = polybius_protocol::DraftUpdate { body: "Half a thought".into(), ..polybius_protocol::DraftUpdate::empty_in((c(5), None)) };
         let backed_up = std::sync::Mutex::new(None::<PathBuf>);
         let backup_copy = data.with_extension("update-backup.db");
         let Unrestarted { problem, halt, swapped, .. } = restart_with(
@@ -3708,7 +3709,7 @@ pub(crate) mod tests {
         // What was written while it waited is kept, for the server it restarts into.
         let kept: String = {
             let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT body FROM drafts WHERE user_id = 1 AND channel_id = 5", ()).await.unwrap();
+            let mut rows = conn.query(&format!("SELECT body FROM drafts WHERE user_id = 1 AND channel_id = '{}'", c(5)), ()).await.unwrap();
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
         assert_eq!(kept, "Half a thought");
@@ -3828,7 +3829,7 @@ pub(crate) mod tests {
             .db
             .conn()
             .await
-            .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'news', 1, 0)", ())
+            .execute("INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?1, 'channel', 'news', 1, 0)", [crate::ids::c(1)])
             .await
             .unwrap();
         let posted = || async {
@@ -3984,14 +3985,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&place).unwrap();
         crate::backups::set(&state, Some(&place.to_string_lossy()), None).await.unwrap();
         let ws = state.layout.root().to_owned();
-        let general = ws.join("channels").join(crate::layout::channel_folder(1));
+        let general = ws.join("channels").join(crate::layout::channel_folder(crate::ids::c(1)));
         std::fs::create_dir_all(general.join("repository.git")).unwrap();
         std::fs::write(general.join("repository.git/HEAD"), "ref: refs/heads/dev\n").unwrap();
         std::fs::create_dir_all(state.layout.files()).unwrap();
         std::fs::write(state.layout.files().join(crate::ids::f(1).as_str()), "an attachment from before").unwrap();
-        let sql = |sql: &'static str| {
-            let state = state.clone();
-            async move { state.db.conn().await.execute_batch(sql).await.unwrap() }
+        let sql = |sql: &str| {
+            let (state, sql) = (state.clone(), sql.to_owned());
+            async move { state.db.conn().await.execute_batch(&sql).await.unwrap() }
         };
         let count = |sql: &'static str| {
             let state = state.clone();
@@ -4020,8 +4021,11 @@ pub(crate) mod tests {
             .unwrap();
         // Then people write: messages, one edited, a task, a channel with its folder, an attachment.
         let later = now() + 1;
-        sql("INSERT INTO messages (id, channel_id, author_id, body, created_at)
-             VALUES ('afterupdate1', 1, 1, 'After the update', 9999999999998), ('afterupdate2', 1, 2, 'Again', 9999999999999);")
+        sql(&format!(
+            "INSERT INTO messages (id, channel_id, author_id, body, created_at)
+             VALUES ('afterupdate1', '{c1}', 1, 'After the update', 9999999999998), ('afterupdate2', '{c1}', 2, 'Again', 9999999999999);",
+            c1 = c(1)
+        ))
         .await;
         state
             .db
@@ -4036,8 +4040,8 @@ pub(crate) mod tests {
             .await
             .execute(
                 "INSERT INTO tasks (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at)
-                 VALUES ('k3j9x0aq2m7b', 1, 1, 'Ship', 1, 1, ?1, ?1)",
-                [later],
+                 VALUES ('k3j9x0aq2m7b', ?2, 1, 'Ship', 1, 1, ?1, ?1)",
+                (later, crate::ids::c(1)),
             )
             .await
             .unwrap();
@@ -4045,7 +4049,10 @@ pub(crate) mod tests {
             .db
             .conn()
             .await
-            .execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'later', 1, ?1)", [later])
+            .execute(
+                "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES (?2, 'channel', 'later', 1, ?1)",
+                (later, crate::ids::new()),
+            )
             .await
             .unwrap();
         state
@@ -4060,7 +4067,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         std::fs::write(state.layout.files().join(crate::ids::f(2).as_str()), "after").unwrap();
-        let made_since = ws.join("channels").join(crate::layout::channel_folder(5));
+        let made_since = ws.join("channels").join(crate::layout::channel_folder(crate::ids::c(5)));
         std::fs::create_dir_all(made_since.join("repository.git")).unwrap();
         std::fs::write(made_since.join("repository.git/HEAD"), "made since").unwrap();
         let messages_now = count("SELECT COUNT(*) FROM messages").await;
@@ -4115,9 +4122,9 @@ pub(crate) mod tests {
         assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM tasks").await, 0);
         assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM channels WHERE name = 'later'").await, 0);
         assert!(restored.files().join(crate::ids::f(1).as_str()).is_file() && !restored.files().join(crate::ids::f(2).as_str()).exists());
-        let general_there = restored.root().join("channels").join(crate::layout::channel_folder(1));
+        let general_there = restored.root().join("channels").join(crate::layout::channel_folder(crate::ids::c(1)));
         assert!(general_there.join("repository.git/HEAD").is_file(), "the repositories stay");
-        assert!(!restored.root().join("channels").join(crate::layout::channel_folder(5)).exists(), "made since: aside");
+        assert!(!restored.root().join("channels").join(crate::layout::channel_folder(crate::ids::c(5))).exists(), "made since: aside");
         let reopened = crate::open_workspace(restored.clone()).await.unwrap();
         drop(reopened);
 
@@ -4148,7 +4155,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(moved.len(), 1);
         let moved_channel = moved[0].join("workspaces").join(state.layout.workspace()).join("channels");
-        assert!(moved_channel.join(crate::layout::channel_folder(5)).join("repository.git/HEAD").is_file());
+        assert!(moved_channel.join(crate::layout::channel_folder(crate::ids::c(5))).join("repository.git/HEAD").is_file());
         let log = std::fs::read_to_string(state.layout.update_log()).unwrap();
         assert!(log.contains("Set aside what was written since") && log.contains("2 new messages"), "{log}");
 

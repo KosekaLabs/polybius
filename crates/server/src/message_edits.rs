@@ -573,6 +573,7 @@ mod tests {
     use polybius_protocol::{EditMessage, NewMessage};
 
     use super::*;
+    use crate::ids::c;
 
     /// The messages whose history's conversion fails as it is written, as a stop would leave it (taken back whole),
     /// once each time listed. (Ids of the tests' own, which no other test's messages have.)
@@ -602,8 +603,8 @@ mod tests {
         {
             let conn = state.db.conn().await;
             for (id, at) in ids.into_iter().zip(posted) {
-                let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, 1, ?2, ?3, ?4)";
-                conn.execute(sql, (id, ada.id, format!("{b}, fixed it."), at)).await.unwrap();
+                let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)";
+                conn.execute(sql, (id, c(1), ada.id, format!("{b}, fixed it."), at)).await.unwrap();
                 let fix = delta::to_json(&delta::between("@bo, fix it?", "@bo, fixed it."));
                 let sql = "INSERT INTO message_edits (message_id, n, at, change)
                            VALUES (?1, 0, 0, '@bo, fix it?'), (?1, 1, 1000, ?2)";
@@ -662,7 +663,7 @@ mod tests {
         let ada = &users[0];
         let say =
             NewMessage { body: "Can you check the build?".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(1), ada, say, None).await.unwrap();
         let edit = |body: &str| {
             crate::chat::edit_message(
                 State(state.clone()),
@@ -733,7 +734,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-old").await;
         let ada = &users[0];
         let say = NewMessage { body: "First.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(1), ada, say, None).await.unwrap();
         let earlier = posted.created_at + 1_000;
         state
             .db
@@ -787,7 +788,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-mentions").await;
         let (ada, bo) = (&users[0], &users[1]);
         let say = NewMessage { body: "@bo, see [[#alpha/a]]".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(1), ada, say, None).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         let edited = edit_as(&state, ada, posted.id, "@bo, please see [[#alpha/a]]").await;
         let at = rewrite_as_polybius(&state, posted.id, |body| body.replace("#alpha", "#beta")).await;
@@ -805,7 +806,7 @@ mod tests {
         let since = edited.edited_at.unwrap();
         assert_eq!(count_since(&state.db, posted.id, since).await.unwrap(), 0);
         assert_eq!(count_since(&state.db, posted.id, 0).await.unwrap(), 1);
-        assert!(crate::chat::edited_after(&state.db, 1, None, posted.created_at, since).await.unwrap().is_empty());
+        assert!(crate::chat::edited_after(&state.db, c(1), None, posted.created_at, since).await.unwrap().is_empty());
         // Bo goes by another handle: every version names him by it, and the next edit keeps the history whole.
         state.db.conn().await.execute("UPDATE users SET username = 'bob' WHERE id = ?1", [bo.id]).await.unwrap();
         let seen = versions_of(&state, ada, posted.id).await.unwrap();
@@ -824,7 +825,7 @@ mod tests {
             ]
         );
         assert_eq!(last.last_edit(), Some((last.edited_at.unwrap(), false)));
-        assert!(!crate::chat::edited_after(&state.db, 1, None, posted.created_at, since).await.unwrap().is_empty());
+        assert!(!crate::chat::edited_after(&state.db, c(1), None, posted.created_at, since).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -836,7 +837,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-same").await;
         let ada = &users[0];
         let say = NewMessage { body: "@bo, look.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(1), ada, say, None).await.unwrap();
         let same = edit_as(&state, ada, posted.id, "@Bo, look.").await;
         assert_eq!((same.body.as_str(), same.edited_at, same.edits), ("@bo, look.", None, 0));
         let kept: i64 = {
@@ -859,7 +860,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-polybius").await;
         let ada = &users[0];
         let say = NewMessage { body: "@bo: [[#alpha/b]]".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(1), ada, say, None).await.unwrap();
         let at = rewrite_as_polybius(&state, posted.id, |body| body.replace("#alpha", "#beta")).await;
         // (The same text again is no edit.)
         rewrite_as_polybius(&state, posted.id, str::to_owned).await;
@@ -885,7 +886,7 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("message-edits-around").await;
         let ada = &users[0];
         let say = NewMessage { body: "May I?".into(), thread_root: None, attachments: Vec::new(), anchor: None };
-        let (posted, _) = crate::chat::post_anchored(&state, 1, ada, say, None).await.unwrap();
+        let (posted, _) = crate::chat::post_anchored(&state, c(1), ada, say, None).await.unwrap();
         edit_as(&state, ada, posted.id, "May I, please?").await;
         let sql = "UPDATE messages SET body = body || ' Approved.' WHERE id = ?1";
         state.db.conn().await.execute(sql, [posted.id]).await.unwrap();
@@ -920,8 +921,8 @@ mod tests {
         let conn = state.db.conn().await;
         let id = crate::ids::new();
         // (At `posted` itself, which its history begins at: each test's its own, never the fixture's 1, 1000 or 1001.)
-        let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, 1, ?2, ?3, ?4)";
-        conn.execute(sql, (id, author, body, posted)).await.unwrap();
+        let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)";
+        conn.execute(sql, (id, c(1), author, body, posted)).await.unwrap();
         for (n, (at, text)) in texts.iter().enumerate() {
             let change = match n {
                 0 => (*text).to_owned(),
@@ -997,8 +998,8 @@ mod tests {
             let conn = state.db.conn().await;
             let id = crate::ids::new();
             let sql = "INSERT INTO messages (id, channel_id, author_id, body, created_at)
-                       VALUES (?1, 1, ?2, 'Three.', (SELECT COALESCE(MAX(created_at), 0) + 1 FROM messages))";
-            conn.execute(sql, (id, ada.id)).await.unwrap();
+                       VALUES (?1, ?2, ?3, 'Three.', (SELECT COALESCE(MAX(created_at), 0) + 1 FROM messages))";
+            conn.execute(sql, (id, crate::ids::c(1), ada.id)).await.unwrap();
             let one = delta::to_json(&delta::between("One.", "Two."));
             for (n, change) in [(0, "One."), (1, one.as_str()), (2, "[100]"), (3, r#"[1,"x"]"#)] {
                 let sql = "INSERT INTO message_edits (message_id, n, at, change) VALUES (?1, ?2, ?3, ?4)";

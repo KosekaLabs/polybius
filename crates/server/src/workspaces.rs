@@ -671,6 +671,7 @@ pub async fn accept_invite(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ids::c;
     use axum::body::Body;
     use polybius_protocol::{Role, User};
 
@@ -685,7 +686,7 @@ pub(crate) mod tests {
         pub ada: User,
         pub bo: User,
         pub cy: User,
-        pub lab: OldId,
+        pub lab: polybius_protocol::Id,
         pub file: polybius_protocol::Id,
     }
 
@@ -776,12 +777,12 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute_batch(
-                "INSERT INTO users (username, display_name, role, is_agent, created_at)
+                &format!("INSERT INTO users (username, display_name, role, is_agent, created_at)
                  VALUES ('ada', 'Ada', 'head', 0, 0), ('bo', 'Bo', 'member', 0, 0);
                  INSERT INTO grants (user_id, power, granted_at) SELECT id, 'admin', 0 FROM users WHERE role = 'head';
-                 INSERT INTO channels (kind, name, display_name, created_by, created_at)
-                 VALUES ('channel', 'general', 'General', 1, 0);
-                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES (1, 1, 0, 'lead'), (1, 2, 0, 'member');",
+                 INSERT INTO channels (id, kind, name, display_name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', 'General', 1, 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role) VALUES ('{c1}', 1, 0, 'lead'), ('{c1}', 2, 0, 'member');", c1 = c(1)),
             )
             .await
             .unwrap();
@@ -875,7 +876,7 @@ pub(crate) mod tests {
             rows.iter().map(|r| (r.slug.as_str(), r.id_base)).collect::<Vec<_>>(),
             [("first", 0), ("second", accounts::ID_SPAN)]
         );
-        assert!(two.lab > accounts::ID_SPAN);
+        assert!(crate::chat::channel_by_id(&two.first.db, two.lab).await.unwrap().is_none(), "the second's channels are its own");
         // (Its folder named by an identifier, drawn as it was made.)
         let folder = two.second.layout.workspace().to_owned();
         assert!(crate::ids::is_id(&folder) && rows[1].folder == folder);
@@ -973,7 +974,7 @@ pub(crate) mod tests {
             let conn = two.first.db.conn().await;
             let id = crate::ids::new();
             conn.execute(
-                "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, 1, ?1, ?2, 1)",
+                &format!("INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES (?3, '{c1}', ?1, ?2, 1)", c1 = c(1)),
                 (two.ada.id, body.as_str(), id),
             )
             .await

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Call, CallAction, CallSignal, ChannelKind, OldId};
+use polybius_protocol::{Call, CallAction, CallSignal, ChannelKind, Id, OldId, Timestamp};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -26,7 +26,7 @@ use crate::{
 /// The call this page is in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InCall {
-    pub channel_id: OldId,
+    pub channel_id: Id,
     /// Its leg, once the server let it in (none while it takes the microphone, or joins again after the live
     /// connection dropped).
     pub leg: Option<u64>,
@@ -85,7 +85,7 @@ impl Default for Choices {
 
 /// Calls the conversation's people (or joins its call), as `choices` says: takes the microphone first (even off, to
 /// turn it on later). `answer`: joins only (a call one is rung for, which may have ended meanwhile).
-pub fn start(store: Store, channel_id: OldId, choices: Choices, answer: bool) {
+pub fn start(store: Store, channel_id: Id, choices: Choices, answer: bool) {
     let Choices { audio, sound, video } = choices;
     if let Some(current) = store.in_call.get_untracked() {
         if current.channel_id == channel_id {
@@ -155,7 +155,7 @@ pub fn hang_up(store: Store) {
     store.in_call.set(None);
 }
 
-fn decline(channel_id: OldId) {
+fn decline(channel_id: Id) {
     say(CallAction::Decline { channel_id });
 }
 
@@ -239,7 +239,7 @@ pub fn changed(store: Store, call: Call) {
 }
 
 /// A call ended.
-pub fn ended(store: Store, channel_id: OldId) {
+pub fn ended(store: Store, channel_id: Id) {
     store.calls.update(|calls| {
         calls.remove(&channel_id);
     });
@@ -250,7 +250,7 @@ pub fn ended(store: Store, channel_id: OldId) {
 }
 
 /// The server let this page into a call.
-pub fn joined(store: Store, channel_id: OldId, leg: u64, others: &[u64]) {
+pub fn joined(store: Store, channel_id: Id, leg: u64, others: &[u64]) {
     match store.in_call.get_untracked() {
         Some(current) if current.channel_id == channel_id => {
             let current = InCall { leg: Some(leg), ..current };
@@ -268,7 +268,7 @@ pub fn joined(store: Store, channel_id: OldId, leg: u64, others: &[u64]) {
 }
 
 /// What another page of the call said to this one.
-pub fn relayed(store: Store, channel_id: OldId, from: u64, data: &str) {
+pub fn relayed(store: Store, channel_id: Id, from: u64, data: &str) {
     if store.in_call.get_untracked().is_some_and(|c| c.channel_id == channel_id && c.leg.is_some()) {
         #[allow(clippy::cast_precision_loss)]
         let _ = run("signal", &[JsValue::from_f64(from as f64), JsValue::from_str(data)]);
@@ -325,14 +325,14 @@ fn listen(store: Store) {
 }
 
 /// What a call is said to be: its conversation's name, for a channel; the person, for a direct one.
-fn call_title(store: Store, channel_id: OldId) -> String {
+fn call_title(store: Store, channel_id: Id) -> String {
     store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default()
 }
 
 /// The button in a conversation's header that calls its people, or joins the call under way there (the microphone and
 /// the call's sound on, the camera off: each turned on or off in the call). While this page is in the call, it brings
 /// its panel back.
-pub fn header_button(store: Store, channel_id: OldId, kind: ChannelKind) -> View {
+pub fn header_button(store: Store, channel_id: Id, kind: ChannelKind) -> View {
     let running = create_selector(move || store.calls.with(|calls| calls.get(&channel_id).map(|c| c.legs.len())));
     let mine = create_selector(move || store.in_call.with(|c| c.is_some_and(|c| c.channel_id == channel_id)));
     let label = move || match (mine.get(), running.get(), kind) {
@@ -592,15 +592,16 @@ fn rings(store: Store) -> View {
     let ringing = create_memo(move || {
         let me = store.me_id();
         let here = store.in_call.with(|c| c.map(|c| c.channel_id));
-        let mut calls: Vec<(OldId, OldId)> = store.calls.with(|calls| {
+        // (The oldest first, as the calls began.)
+        let mut calls: Vec<(Timestamp, Id, OldId)> = store.calls.with(|calls| {
             calls
                 .values()
                 .filter(|c| c.ringing.contains(&me) && Some(c.channel_id) != here)
-                .map(|c| (c.channel_id, c.started_by))
+                .map(|c| (c.started_at, c.channel_id, c.started_by))
                 .collect()
         });
-        calls.sort_unstable();
-        calls
+        calls.sort_unstable_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+        calls.into_iter().map(|(_, channel, by)| (channel, by)).collect::<Vec<_>>()
     });
     // The page rings while a call rings for it, unless it is in a call already.
     create_effect(move || {
@@ -610,7 +611,7 @@ fn rings(store: Store) -> View {
     on_cleanup(|| {
         let _ = run("ring", &[JsValue::from_bool(false)]);
     });
-    let card = move |(channel_id, caller): (OldId, OldId)| {
+    let card = move |(channel_id, caller): (Id, OldId)| {
         let name = store.user(caller).map(|u| u.display_name).unwrap_or_default();
         let direct = store.channel(channel_id).is_some_and(|c| c.kind == ChannelKind::Direct);
         let line = if direct {

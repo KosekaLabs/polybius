@@ -247,6 +247,8 @@ mod tests {
 
     use super::*;
 
+    use crate::ids::c;
+
     #[test]
     fn an_ending_keeps_the_agents_words_and_polybius_apart() {
         let said = vec![words("{agent}'s commit went onto {branch}.").with("agent", "Claude").with("branch", "dev")];
@@ -284,7 +286,7 @@ mod tests {
     async fn a_notice_is_polybiuss_own_and_read_as_such() {
         let (state, root, users) = crate::agent_tools::tests::workspace("polybius-notice").await;
         let (ada, agent) = (&users[0], &users[3]);
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let words = words("{agent}'s commit went onto {branch}.").with("agent", "Claude").with("branch", "dev");
         let said = "Claude's commit went onto dev.";
         let ending = Ending { answer: Some("Here it is.".into()), ended: None, changes: vec![words.clone()] };

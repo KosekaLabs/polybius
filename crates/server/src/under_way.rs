@@ -93,7 +93,7 @@ pub async fn take(db: &Db, agent: OldId, except: impl Fn(Place) -> bool) -> Vec<
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let place: Place = (row.get(0)?, row.id_if_any(1)?);
+            let place: Place = (row.id(0)?, row.id_if_any(1)?);
             if except(place) {
                 continue;
             }
@@ -129,12 +129,13 @@ pub fn running_in(agent: OldId) -> Vec<Subagent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[tokio::test]
     async fn work_under_way_is_kept_until_it_ends_and_taken_once() {
         let (state, data, users) = crate::agent_tools::tests::workspace("under-way").await;
         let (ada, bo, agent) = (users[0].id, users[1].id, users[3].id);
-        let (here, there) = ((5, None), (6, Some(crate::ids::m(60))));
+        let (here, there) = ((c(5), None), (c(6), Some(crate::ids::m(60))));
         begin(&state.db, agent, here, ada).await;
         begin(&state.db, agent, there, ada).await;
         let running = [Subagent { description: "Run the tests".into(), background: true }];
@@ -144,8 +145,8 @@ mod tests {
         // One ended as usual.
         end(&state.db, agent, here).await;
         // (Not where its session was taken back after the restart: its work goes on.)
-        begin(&state.db, agent, (8, None), ada).await;
-        let found = take(&state.db, agent, |place| place == (8, None)).await;
+        begin(&state.db, agent, (c(8), None), ada).await;
+        let found = take(&state.db, agent, |place| place == (c(8), None)).await;
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].place, found[0].asker, found[0].subagents.as_slice()), (there, bo, &running[..]));
         assert!(take(&state.db, agent, |_| true).await.is_empty(), "taken once, and kept where the work goes on");

@@ -967,8 +967,8 @@ pub async fn seed_ids(db: &Db, id_base: OldId) -> ApiResult<()> {
 }
 
 /// The tables of a workspace's database whose numbers show outside it (each `AUTOINCREMENT`, so they follow its
-/// `sqlite_sequence`). Messages and files have identifiers instead, drawn, never numbered.
-const ID_TABLES: &[&str] = &["channels", "pull_requests", "memories"];
+/// `sqlite_sequence`). Channels, messages and files have identifiers instead, drawn, never numbered.
+const ID_TABLES: &[&str] = &["pull_requests", "memories"];
 
 /// The error a request outside the workspaces one is in gets.
 pub fn not_in_workspace() -> ApiError {
@@ -1028,11 +1028,12 @@ mod tests {
         db.conn()
             .await
             .execute_batch(
-                "INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', 'one', 1, 0);",
+                "INSERT INTO memories (agent_id, kind, key, text, audience, status, created_at, updated_at)
+                 VALUES (1, 'fact', 'k', 'One.', 'agent', 'active', 0, 0);",
             )
             .await
             .unwrap();
-        assert_eq!(count(&db, "SELECT MAX(id) FROM channels").await, ID_SPAN + 1);
+        assert_eq!(count(&db, "SELECT MAX(id) FROM memories").await, ID_SPAN + 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }

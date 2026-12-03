@@ -120,6 +120,7 @@ async fn blob(git: &Git, repo: &FsPath, commit: &str, path: &str) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::c;
 
     #[test]
     fn the_changes_are_read_with_their_moves() {
@@ -137,7 +138,7 @@ mod tests {
     #[tokio::test]
     async fn an_agents_notes_come_in_with_their_names_as_titles() {
         let (state, _data, users) = crate::agent_tools::tests::workspace("note-titles-in").await;
-        let general = crate::chat::channel_by_id(&state.db, 1).await.unwrap().unwrap();
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         crate::repos::establish(&state, general.id).await.unwrap();
         let repo = state.git.path_of(general.id);
         let identity = Identity::of(&users[3], &state.public_origin);
