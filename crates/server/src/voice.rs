@@ -13,7 +13,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use polybius_protocol::{AttachmentKind, Id, OldId, VoicePosition};
+use polybius_protocol::{AttachmentKind, Id, Kind, Named, OldId, VoicePosition};
 
 use crate::{
     AppState,
@@ -240,9 +240,10 @@ async fn keep_position(db: &Db, user_id: OldId, attachment_id: Id, position_ms: 
 pub async fn set_position(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     Json(form): Json<VoicePosition>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
     let (attachment, _, message) = crate::files::attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     crate::chat::accessible_message(&state.db, message.ok_or_else(not_found)?, &me).await?;
@@ -376,7 +377,7 @@ mod tests {
 
     async fn set(state: &AppState, who: &User, attachment: Id, position_ms: i64) -> ApiResult<StatusCode> {
         let form = VoicePosition { attachment_id: None, position_ms };
-        set_position(State(state.clone()), CurrentUser(who.clone()), Path(attachment), Json(form)).await
+        set_position(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(attachment)), Json(form)).await
     }
 
     async fn listed(state: &AppState, who: &User, channel: OldId) -> ApiResult<Vec<(Id, i64)>> {
@@ -427,7 +428,7 @@ mod tests {
             .unwrap();
         let correct = |who: &User, id: Id, text: &str| {
             let form = polybius_protocol::EditTranscript { transcript: text.to_owned() };
-            crate::files::edit_transcript(State(state.clone()), CurrentUser(who.clone()), Path(id), Json(form))
+            crate::files::edit_transcript(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(id)), Json(form))
         };
         let Json(corrected) = correct(bo, f(5), "  hello there ").await.unwrap();
         assert_eq!(corrected.id, f(5));

@@ -855,8 +855,9 @@ pub fn place_named_by_identifier(name: &str) -> Option<String> {
 
 /// Gives the sessions' own copies (and those set aside) in every channel's folder of `channels` the names of their
 /// threads' identifiers where they still have the numbers they had before identifiers (see
-/// `place_named_by_identifier`), so that their sessions find them, and remove them as they close. Run as the server
-/// starts; never writes over a folder.
+/// `place_named_by_identifier`), so that their sessions find them, and remove them as they close. A link keeps the old
+/// name, for the version before this one, should the server be rolled back (it puts back no copy): its sessions find
+/// their copies as they left them. Run as the server starts; never writes over a folder.
 pub fn name_copies_by_identifier(channels: &Path) {
     let Ok(folders) = std::fs::read_dir(channels) else { return };
     for folder in folders.flatten() {
@@ -864,13 +865,19 @@ pub fn name_copies_by_identifier(channels: &Path) {
         let Ok(entries) = std::fs::read_dir(&copies) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(renamed) = place_named_by_identifier(&name) else { continue };
-            let to = copies.join(renamed);
+            let real = entry.file_type().is_ok_and(|t| t.is_dir());
+            let Some(renamed) = place_named_by_identifier(&name).filter(|_| real) else { continue };
+            let to = copies.join(&renamed);
             if std::fs::symlink_metadata(&to).is_ok() {
                 continue;
             }
-            if let Err(e) = std::fs::rename(entry.path(), &to) {
-                tracing::warn!("Could not name the copy {} by its thread's identifier: {e}", entry.path().display());
+            match std::fs::rename(entry.path(), &to) {
+                Ok(()) => {
+                    if let Err(e) = std::os::unix::fs::symlink(&renamed, entry.path()) {
+                        tracing::warn!("Could not keep the copy {}'s old name as a link: {e}", to.display());
+                    }
+                }
+                Err(e) => tracing::warn!("Could not name the copy {} by its thread's identifier: {e}", entry.path().display()),
             }
         }
     }
@@ -980,7 +987,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(copies.join("claude@cache")).unwrap();
         name_copies_by_identifier(&channels);
         assert!(copies.join(format!("claude@3-{t}")).is_dir());
-        assert!(!copies.join("claude@3-42").exists());
+        // (Its old name a link to it, for the version before this one.)
+        let kept = copies.join("claude@3-42");
+        assert!(std::fs::symlink_metadata(&kept).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::canonicalize(&kept).unwrap(), std::fs::canonicalize(copies.join(format!("claude@3-{t}"))).unwrap());
+        name_copies_by_identifier(&channels);
+        assert!(std::fs::symlink_metadata(&kept).unwrap().file_type().is_symlink(), "and run again, nothing changes");
         assert!(copies.join("claude@cache").is_dir());
         let _ = std::fs::remove_dir_all(&channels);
     }

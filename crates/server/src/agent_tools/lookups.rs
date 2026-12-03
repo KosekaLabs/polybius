@@ -132,8 +132,8 @@ async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Re
         }
         (Value::String(name), message) if !name.trim().is_empty() => {
             let name = name.trim();
-            // (Its id, if it names a file of the agent's by it; else its name.)
-            if let Some(id) = Id::parse(name)
+            // (Its id, or its number from before identifiers, if it names a file of the agent's by it; else its name.)
+            if let Some(id) = polybius_protocol::Named::parse(name).map(|n| n.id(Kind::Attachment))
                 && let Ok(Some((_, uploader, Some(_)))) = crate::files::attachment_by_id(&state.db, id).await
                 && uploader == agent
             {

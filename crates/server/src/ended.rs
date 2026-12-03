@@ -304,7 +304,7 @@ mod tests {
         let edited = crate::chat::edit_message(
             axum::extract::State(state.clone()),
             crate::auth::CurrentUser(agent.clone()),
-            axum::extract::Path(notice.id),
+            axum::extract::Path(polybius_protocol::Named::Id(notice.id)),
             axum::Json(edit),
         )
         .await;

@@ -110,7 +110,7 @@ mod tests {
         for body in ["Can you fix the build?", "Can you fix the build on dev?"] {
             let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ =
-                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
+                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(posted.id)), form).await.unwrap();
         }
         let got = ask(1, json!({ "message": posted.id })).await.unwrap();
         let changed: Vec<&str> = got["edits"].as_array().unwrap().iter().map(|e| e["changed"].as_str().unwrap()).collect();
@@ -163,7 +163,7 @@ mod tests {
         for body in ["Meet at one.", "Meet at one, in the hall."] {
             let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ =
-                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
+                crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(posted.id)), form).await.unwrap();
         }
         // What it read and was edited since: how many times, and where to see what changed, not the text again.
         let got = read(json!({ "from": "#team", "new": true })).await;
@@ -181,7 +181,7 @@ mod tests {
         // Edited again: `whole` gives the text as it is now, with the mark that it was edited since.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let form = Json(EditMessage { body: "Meet at two.".into(), attachments: Vec::new(), remove: Vec::new() });
-        let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(posted.id), form).await.unwrap();
+        let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(posted.id)), form).await.unwrap();
         let got = read(json!({ "from": "#team", "new": true, "whole": true })).await;
         let shown = &got["messages"][0];
         assert_eq!((shown["text"].as_str(), shown["edited_since_you_read"].as_bool()), (Some("Meet at two."), Some(true)));

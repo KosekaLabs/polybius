@@ -57,7 +57,7 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
         return Err("A message cannot be left empty: delete it instead.".into());
     }
     let form = EditMessage { body: marks_back(text, &message.attachments), attachments: Vec::new(), remove: Vec::new() };
-    let edited = crate::chat::edit_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(id), Json(form))
+    let edited = crate::chat::edit_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(polybius_protocol::Named::Id(id)), Json(form))
         .await
         .map_err(|e| format!("It could not be edited: {e}"))?
         .0;
@@ -91,7 +91,7 @@ pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value)
             "Others replied in its thread ({others}): deleting it would delete their replies too. Edit it instead."
         ));
     }
-    crate::chat::delete_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(id))
+    crate::chat::delete_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(polybius_protocol::Named::Id(id)))
         .await
         .map_err(|e| format!("It could not be deleted: {e}"))?;
     Ok(json!({ "deleted": id, "in": said, "thread": message.thread_root }))

@@ -62,7 +62,9 @@ pub async fn record(conn: &turso::Connection, columns: &[Column]) -> turso::Resu
 
 /// Makes `table` again with each of `columns` (all of this table's) as text: its numbers replaced by their identifiers
 /// (kept by `record` first), `0` by `''`, `NULL` left; its key, if one of them, a text one; its indexes made again; its
-/// counter (a key the database numbered) gone.
+/// counter (a key the database numbered) gone with it, or, where its own key stays numbered (a memory's, holding a
+/// message's number besides), kept as it was: the highest number it ever gave, so that none is given twice, even one
+/// whose row was deleted since.
 pub async fn rebuild(conn: &turso::Connection, table: &str, columns: &[Column]) -> turso::Result<()> {
     let names: Vec<&str> = columns.iter().filter(|c| c.table == table).map(|c| c.column).collect();
     let created = one_text(conn, "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", table).await?;
@@ -102,15 +104,34 @@ pub async fn rebuild(conn: &turso::Connection, table: &str, columns: &[Column]) 
         (),
     )
     .await?;
+    let sequence =
+        one_text(conn, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?1", "sqlite_sequence").await.is_ok();
+    let counter = match sequence {
+        true => counter_of(conn, table).await?,
+        false => None,
+    };
     conn.execute(&format!("DROP TABLE {}", quoted(table)), ()).await?;
-    if one_text(conn, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?1", "sqlite_sequence").await.is_ok() {
+    if sequence {
         conn.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [table]).await?;
     }
     conn.execute(&format!("ALTER TABLE {} RENAME TO {}", quoted(&next), quoted(table)), ()).await?;
+    if let (Some(seq), true) = (counter, made.to_uppercase().contains("AUTOINCREMENT")) {
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [table]).await?;
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)", (table, seq)).await?;
+    }
     for index in indexes {
         conn.execute(&index, ()).await?;
     }
     Ok(())
+}
+
+/// The highest number `table`'s counter gave, if it has one.
+async fn counter_of(conn: &turso::Connection, table: &str) -> turso::Result<Option<i64>> {
+    let mut rows = conn.query("SELECT seq FROM sqlite_sequence WHERE name = ?1", [table]).await?;
+    Ok(match rows.next().await? {
+        Some(row) => Some(row.get(0)?),
+        None => None,
+    })
 }
 
 /// The first column of the one row `sql` answers, as text.
@@ -221,6 +242,32 @@ mod tests {
             made.as_deref(),
             Some("CREATE TABLE \"line_comments_next\" (message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id), path TEXT)")
         );
+    }
+
+    /// A table keyed by its own numbers, made again for a column naming another kind's, keeps its counter: a number
+    /// given once is never given again, even that of a row deleted since.
+    #[tokio::test]
+    async fn a_table_keyed_by_its_own_numbers_keeps_its_counter() {
+        let db = turso::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER, words TEXT NOT NULL);
+             INSERT INTO notes (message, words) VALUES (4, 'first'), (5, 'second'), (6, 'third');
+             DELETE FROM notes WHERE words = 'third';",
+        )
+        .await
+        .unwrap();
+        let columns = [column("notes", "message", Kind::Message)];
+        record(&conn, &columns).await.unwrap();
+        rebuild(&conn, "notes", &columns).await.unwrap();
+        conn.execute("INSERT INTO notes (message, words) VALUES (NULL, 'fourth')", ()).await.unwrap();
+        let mut rows = conn.query("SELECT id, message FROM notes ORDER BY id", ()).await.unwrap();
+        let mut read = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            read.push((row.get::<i64>(0).unwrap(), row.get::<Option<String>>(1).unwrap()));
+        }
+        let of = |n| Some(Id::of_number(Kind::Message, n).to_string());
+        assert_eq!(read, [(1, of(4)), (2, of(5)), (4, None)]);
     }
 
     #[tokio::test]
