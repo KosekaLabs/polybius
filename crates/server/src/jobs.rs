@@ -269,6 +269,7 @@ impl Job {
             started_at: crate::db::now(),
             step: String::new(),
             waiting: false,
+            queued: false,
         };
         state.live.send(Some(audience.clone()), Event::AgentJob(job.clone()));
         running().push(Running { id, workspace: state.workspace.id, job, audience, tools: OwnTools::default(), stop, left: false });
@@ -310,11 +311,25 @@ impl Job {
         self.update(|job| job.waiting = true);
     }
 
+    /// It waits for a place among the agents at work (as many are at work as the server's settings allow).
+    pub fn queued(&self) {
+        self.update(|job| {
+            job.waiting = true;
+            job.queued = true;
+        });
+    }
+
+    /// Whether it waits for a place among the agents at work.
+    pub fn is_queued(&self) -> bool {
+        running().iter().any(|r| r.id == self.id && r.job.queued)
+    }
+
     /// It starts, after waiting if it had to: then its clock starts now.
     pub fn started(&self) {
         self.update(|job| {
             if job.waiting {
                 job.waiting = false;
+                job.queued = false;
                 job.started_at = crate::db::now();
             }
         });
@@ -692,6 +707,7 @@ mod tests {
             started_at: 0,
             step: String::new(),
             waiting: false,
+            queued: false,
         };
         let id = job.id;
         let (state, data, _) = crate::deploy::tests::people("jobs-stop").await;
@@ -752,6 +768,7 @@ mod tests {
                 started_at: 0,
                 step: String::new(),
                 waiting,
+                queued: false,
             };
             let audience = vec![u(41)];
             (Running { id: job.id, workspace: u(1), job, audience, tools: OwnTools::default(), stop, left: false }, stopped)
