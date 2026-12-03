@@ -78,6 +78,7 @@ mod order;
 mod orphans;
 mod parties;
 mod pending;
+mod places;
 mod presence;
 mod processes;
 mod passkeys;
@@ -390,6 +391,7 @@ fn api() -> Router<AppState> {
         .route("/transcription/corrections", put(transcribe::edit_corrections))
         .route("/transcription/hints", put(transcribe::edit_hints))
         .route("/builds", get(builds::view).put(builds::edit).post(builds::clean_now))
+        .route("/agents/at-once", get(places::view).put(places::edit))
         .route("/address", get(address::view).put(address::edit))
         .route("/updates", get(updates::view).put(updates::edit))
         .route("/updates/check", post(updates::check_now))
@@ -697,6 +699,8 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     let web = state.layout.web();
     // (The web client's files are compressed once, from now, rather than for each browser: see `static_files`.)
     static_files::warm(web.clone());
+    // How many agents may be at work at once, as the admin set it, before any of them starts.
+    places::start(&state).await;
     // Each workspace's own: its data converted once, every workspace's before any starts; then its agent, its looks,
     // who is here, the time spent, the drafts.
     workspaces::start_all(&install).await;

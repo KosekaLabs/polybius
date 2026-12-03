@@ -311,17 +311,18 @@ impl Job {
         self.update(|job| job.waiting = true);
     }
 
-    /// It waits for a place among the agents at work (as many are at work as the server's settings allow).
+    /// It waits for a place among the agents at work (as many are at work as the server's settings allow): its agent
+    /// shows waiting for a place, and the first time, whoever asked is told why, in the place, as Polybius's notice.
     pub fn queued(&self) {
+        let first = running().iter().any(|r| r.id == self.id && !r.job.queued);
         self.update(|job| {
             job.waiting = true;
             job.queued = true;
         });
-    }
-
-    /// Whether it waits for a place among the agents at work.
-    pub fn is_queued(&self) -> bool {
-        running().iter().any(|r| r.id == self.id && r.job.queued)
+        if first {
+            let (state, place, agent) = (self.state.clone(), self.place, self.agent);
+            tokio::spawn(async move { say_queued(&state, place, agent).await });
+        }
     }
 
     /// It starts, after waiting if it had to: then its clock starts now.
@@ -603,6 +604,22 @@ pub fn step(kind: &ToolKind) -> String {
         ToolKind::Mcp { server, tool } => format!("Using mcp__{server}__{tool}"),
         ToolKind::Other { name } if name.is_empty() => "Working".to_owned(),
         ToolKind::Other { name } => format!("Using {name}"),
+    }
+}
+
+/// Says in `place` that its agent waits for a place among the agents at work, and why: as many are at work as the
+/// server's settings allow (Server → Settings, "Agents at work at once"), and it starts once one of them is done.
+async fn say_queued(state: &AppState, place: Place, agent: Id) {
+    let Ok(Some(agent)) = crate::auth::user_by_id(&state.db, agent).await else { return };
+    let at_work = crate::places::at_work().to_string();
+    let said = polybius_protocol::words::words(
+        "{agent} waits for a place: {count} agents are at work, as many as the server's settings let work at once. It \
+         starts as soon as one of them is done.",
+    )
+    .with("agent", &agent.display_name)
+    .with("count", &at_work);
+    if let Err(e) = crate::chat::post_notice(state, place.0, &agent, place.1, &said.into()).await {
+        tracing::warn!("Could not say that {} waits for a place: {e}", agent.username);
     }
 }
 

@@ -24,6 +24,7 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 
 ## Agents
 
+- Agents at work at once, all workspaces together: Unlimited, or a number the admins set (Server settings, Agents at work).
 - Subagents at once: at least one, with no upper limit, as the heads set (4 until set).
 - Session limit: 1, 2, 3, 6, 12 or 24 hours, or unlimited; told to round up near it, closed 10 minutes after it.
 - Foreground commands: 10 seconds to 10 minutes, as the heads set; longer ones go to the background.
