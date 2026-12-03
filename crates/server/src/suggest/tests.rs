@@ -608,9 +608,9 @@ async fn suggestions_come_from_ones_own_words_place_first() {
     let first = crate::chat::messages_in(&state.db, team, None, None).await.unwrap();
     let mine = first.iter().find(|m| m.body == "Shall we meet at noon?").unwrap().id;
     let form = polybius_protocol::EditMessage { body: "Shall we eat at noon?".into(), attachments: Vec::new(), remove: Vec::new() };
-    let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(mine), Json(form)).await.unwrap();
+    let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(mine)), Json(form)).await.unwrap();
     assert_eq!(ask_api(&state, bo, team, "Shall we ").await.unwrap(), "eat");
-    crate::chat::delete_message(State(state.clone()), CurrentUser(bo.clone()), Path(mine)).await.unwrap();
+    crate::chat::delete_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(mine))).await.unwrap();
     // (Nothing left of the place's: everywhere, the draft elsewhere first.)
     assert_eq!(ask_api(&state, bo, team, "Shall we ").await.unwrap(), "swim");
     // A party mentioned, then renamed: mentioned by the handle it has now.
@@ -663,7 +663,7 @@ async fn the_newest_are_learned_in_batches_and_the_window_slides() {
     assert_eq!(ask_api(&state, bo, team, "Shall we d").await.unwrap(), "ive");
     // A message from before the window, edited, stays out.
     let form = polybius_protocol::EditMessage { body: "Shall we zoom?".into(), attachments: Vec::new(), remove: Vec::new() };
-    let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(ids[2]), Json(form)).await.unwrap();
+    let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(ids[2])), Json(form)).await.unwrap();
     assert_eq!(ask_api(&state, bo, team, "Shall we z").await.unwrap(), "");
     // Fewer words than the limit, over several batches: all of them (with the one Cy began with), nothing left out.
     for word in ["Yes.", "Sure.", "Fine."] {

@@ -224,6 +224,36 @@ impl Named {
     }
 }
 
+/// Read from an identifier, or from an old number, as text (a path's segment, `/api/files/42`) or as a number: what
+/// old pages, links and notes still send.
+impl<'de> Deserialize<'de> for Named {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Named, D::Error> {
+        struct Either;
+
+        impl Visitor<'_> for Either {
+            type Value = Named;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an identifier (twelve letters and digits) or an old number")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Named, E> {
+                Named::parse(text).ok_or_else(|| E::custom(NotAnId(text.to_owned())))
+            }
+
+            fn visit_i64<E: de::Error>(self, n: i64) -> Result<Named, E> {
+                Ok(Named::Number(n))
+            }
+
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<Named, E> {
+                i64::try_from(n).map(Named::Number).map_err(|_| E::custom(format!("{n} is no number of a record")))
+            }
+        }
+
+        deserializer.deserialize_any(Either)
+    }
+}
+
 #[cfg(feature = "turso")]
 impl From<Id> for turso::Value {
     fn from(id: Id) -> turso::Value {
@@ -234,6 +264,15 @@ impl From<Id> for turso::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_reads_from_an_identifier_or_an_old_number() {
+        let id = Id::made_from("anything");
+        assert_eq!(serde_json::from_value::<Named>(serde_json::json!(id.as_str())).unwrap(), Named::Id(id));
+        assert_eq!(serde_json::from_value::<Named>(serde_json::json!("42")).unwrap(), Named::Number(42));
+        assert_eq!(serde_json::from_value::<Named>(serde_json::json!(42)).unwrap(), Named::Number(42));
+        assert!(serde_json::from_value::<Named>(serde_json::json!("nope")).is_err());
+    }
 
     #[test]
     fn an_identifier_reads_back_as_itself_whatever_its_case() {

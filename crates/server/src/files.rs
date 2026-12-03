@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Message, OldId};
+use polybius_protocol::{Attachment, AttachmentKind, EditTranscript, Event, Id, Kind, Message, Named, OldId};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
@@ -683,9 +683,10 @@ pub async fn in_draft_for(state: &AppState, uploader: OldId, id: Id, reader: Old
 pub async fn serve(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     request: Request,
 ) -> ApiResult<Response> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {
@@ -779,7 +780,8 @@ static DRAWING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// `GET /api/files/{id}/page`: a document's page, for its miniature and its preview, to whoever may read the file: a
 /// Markdown document's beginning (as text, the app renders it), a PDF's first page (a PNG, drawn once and kept beside
 /// the file). Not a download: it is not counted as one.
-pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<Response> {
+pub async fn page(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Named>) -> ApiResult<Response> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {
@@ -882,9 +884,10 @@ fn first_page(bytes: Vec<u8>) -> Option<Vec<u8>> {
 pub async fn edit_transcript(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     Json(form): Json<EditTranscript>,
 ) -> ApiResult<Json<Attachment>> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This voice message does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     if uploader != me.id {
@@ -910,8 +913,9 @@ pub async fn edit_transcript(
 pub async fn attachment(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
 ) -> ApiResult<Json<Attachment>> {
+    let id = id.id(Kind::Attachment);
     let not_found = || ApiError::NotFound("This file does not exist.".into());
     let (attachment, uploader, message) = attachment_by_id(&state.db, id).await?.ok_or_else(not_found)?;
     match message {

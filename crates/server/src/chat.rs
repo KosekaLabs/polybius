@@ -8,7 +8,7 @@ use axum::{
 };
 use polybius_protocol::words::words;
 use polybius_protocol::{
-    AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, LineAnchor, Message, NewChannel,
+    AddMember, Attachment, Channel, ChannelKind, EditChannel, EditMessage, Event, Id, Kind, LineAnchor, Message, Named, NewChannel,
     NewDirect, NewMessage, OldId, Push, Role, SentFrom, Timestamp, User, Via, Workspace,
     access::{self, Act, Standing},
     words::Notice,
@@ -912,8 +912,9 @@ pub async fn oldest_after(db: &Db, channel_id: OldId, thread_root: Option<Id>, a
 pub async fn get_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
 ) -> ApiResult<Json<Message>> {
+    let id = id.id(Kind::Message);
     let gone = || ApiError::NotFound("This message does not exist, or is not in a conversation of yours.".into());
     let message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
     accessible_channel(&state.db, message.channel_id, &me).await.map_err(|_| gone())?;
@@ -1421,9 +1422,10 @@ async fn complete(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 pub async fn edit_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
     Json(form): Json<EditMessage>,
 ) -> ApiResult<Json<Message>> {
+    let id = id.id(Kind::Message);
     to_completion(async move {
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
         if message.author_id != me.id {
@@ -1548,8 +1550,9 @@ pub async fn edit_message(
 pub async fn delete_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
 ) -> ApiResult<StatusCode> {
+    let id = id.id(Kind::Message);
     to_completion(async move {
         let _gate = state.writes.lock().await;
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
@@ -2046,7 +2049,7 @@ mod tests {
             edit_message(
                 State(state.clone()),
                 CurrentUser(ada.clone()),
-                Path(message.id),
+                Path(polybius_protocol::Named::Id(message.id)),
                 Json(EditMessage { body, attachments: Vec::new(), remove: Vec::new() }),
             )
         };
@@ -2089,7 +2092,7 @@ mod tests {
             edit_message(
                 State(state.clone()),
                 CurrentUser(who.clone()),
-                Path(note.id),
+                Path(polybius_protocol::Named::Id(note.id)),
                 Json(EditMessage { body, attachments, remove: Vec::new() }),
             )
         };
@@ -2135,7 +2138,7 @@ mod tests {
             .await
             .unwrap();
         let form = EditMessage { body: String::new(), attachments: vec![f(5)], remove: Vec::new() };
-        let cleared = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(empty.id), Json(form)).await.unwrap().0;
+        let cleared = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(polybius_protocol::Named::Id(empty.id)), Json(form)).await.unwrap().0;
         assert_eq!((cleared.body.as_str(), cleared.attachments.len()), ("", 1));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -2186,7 +2189,7 @@ mod tests {
             .unwrap();
         let edit = |who: &User, body: String, attachments: Vec<Id>, remove: Vec<Id>| {
             let form = EditMessage { body, attachments, remove };
-            edit_message(State(state.clone()), CurrentUser(who.clone()), Path(note.id), Json(form))
+            edit_message(State(state.clone()), CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(note.id)), Json(form))
         };
         let kept_of = |table: &'static str| {
             let state = state.clone();
@@ -2364,12 +2367,12 @@ mod tests {
         let around = Page { thread: Some(asked), around: Some(replies[0]), limit: Some(2), ..Page::default() };
         assert_eq!(page(bo, channel.id, around).await.unwrap(), [asked, replies[0], replies[1]]);
         // A message, for who is in its conversation only.
-        let got = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(replies[1])).await.unwrap().0;
+        let got = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(replies[1]))).await.unwrap().0;
         assert_eq!((got.channel_id, got.thread_root), (channel.id, Some(asked)));
         let outside = make_channel(&state, ada, "Secret", "", None, Vec::new()).await.unwrap();
         let hidden = NewMessage { body: "Hidden.".into(), thread_root: None, attachments: Vec::new(), anchor: None };
         let hidden = post_as(&state, outside.id, ada, hidden).await.unwrap().0.id;
-        let refused = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(hidden)).await;
+        let refused = get_message(State(state.clone()), CurrentUser(bo.clone()), Path(polybius_protocol::Named::Id(hidden))).await;
         assert!(matches!(refused, Err(ApiError::NotFound(_))));
         // A thread of another conversation is not one there, and a conversation is read only by who is in it.
         let elsewhere = page(ada, other.id, Page { thread: Some(asked), ..Page::default() }).await;
@@ -2407,7 +2410,7 @@ mod tests {
         let (second, _) = post_as(&state, channel.id, ada, form("Second", Vec::new())).await.unwrap();
         for remove in [vec![f(1)], vec![f(2)], vec![f(3)], vec![f(99)]] {
             let form = EditMessage { body: "Second, edited".into(), attachments: Vec::new(), remove };
-            let refused = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(second.id), Json(form)).await;
+            let refused = edit_message(State(state.clone()), CurrentUser(ada.clone()), Path(polybius_protocol::Named::Id(second.id)), Json(form)).await;
             assert!(matches!(refused, Err(ApiError::BadRequest(_))));
         }
         // Nothing changed: neither the message edited nor the others' files.

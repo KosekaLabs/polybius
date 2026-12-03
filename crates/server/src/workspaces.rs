@@ -1005,7 +1005,7 @@ pub(crate) mod tests {
         let edit = "See ?w=atlas&c=lab&file=Base.md";
         let form = polybius_protocol::EditMessage { body: edit.into(), attachments: Vec::new(), remove: Vec::new() };
         let (first, ada) = (axum::extract::State(two.first.clone()), crate::auth::CurrentUser(two.ada.clone()));
-        let _ = crate::chat::edit_message(first, ada, axum::extract::Path(posted), axum::Json(form)).await.unwrap();
+        let _ = crate::chat::edit_message(first, ada, axum::extract::Path(polybius_protocol::Named::Id(posted)), axum::Json(form)).await.unwrap();
         let message = crate::chat::message_by_id(&two.first.db, posted).await.unwrap().unwrap();
         let versions = crate::message_edits::history(&two.first.db, &message).await.unwrap().versions().unwrap();
         let kept: Vec<(&str, bool)> = versions.iter().map(|v| (v.text.as_str(), v.by_polybius)).collect();

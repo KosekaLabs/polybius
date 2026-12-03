@@ -98,14 +98,20 @@ pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<
 /// Each message's moment its place in the order messages were posted in: by their moments, those of the same moment by
 /// their numbers, each moved forward a millisecond where it shared one with the one before it, so that no two share
 /// one and each keeps the moment it shows, or one a few milliseconds later; never at 0 or before, the place before
-/// every message (`chat::BEFORE_EVERY`).
+/// every message (`chat::BEFORE_EVERY`), nor later than now (a clock set wrong once would otherwise put every message
+/// posted since after its moment, a new message being placed after the newest: see `chat::insert_message`).
+///
+/// (By moments rather than numbers: each keeps the moment it shows. Where the two orders disagree, a clock stepped
+/// back, a few messages show in another order, and what compared numbers takes the newest moment of those numbered up
+/// to it: see `position_of`.)
 async fn in_order(conn: &turso::Connection) -> turso::Result<()> {
+    let now = crate::db::now();
     let mut moved = Vec::new();
-    let mut rows = conn.query("SELECT id, created_at FROM messages ORDER BY created_at, id", ()).await?;
+    let mut rows = conn.query("SELECT id, created_at FROM messages ORDER BY MIN(created_at, ?1), id", [now]).await?;
     let mut last = 0_i64;
     while let Some(row) = rows.next().await? {
         let (id, at) = (row.get::<i64>(0)?, row.get::<i64>(1)?);
-        let placed = at.max(last.saturating_add(1));
+        let placed = at.min(now).max(last.saturating_add(1));
         if placed != at {
             moved.push((id, placed));
         }
@@ -118,10 +124,11 @@ async fn in_order(conn: &turso::Connection) -> turso::Result<()> {
     Ok(())
 }
 
-/// The position (see `in_order`) of the message numbered by `column` (in SQL): that message's moment, or, for one gone
-/// since, that of the last one posted before it (0: none).
+/// The position (see `in_order`) of the message numbered by `column` (in SQL): the newest moment of the messages
+/// numbered up to it (0: none), so that every message a comparison of numbers counted as up to it still is (a read
+/// one is never new again).
 fn position_of(column: &str) -> String {
-    format!("COALESCE((SELECT created_at FROM messages WHERE id <= {column} ORDER BY id DESC LIMIT 1), 0)")
+    format!("COALESCE((SELECT MAX(created_at) FROM messages WHERE id <= {column}), 0)")
 }
 
 /// What compared message numbers compares positions: a read mark (`reads.upto_at`), how far an agent's session read
@@ -132,12 +139,13 @@ async fn positions(conn: &turso::Connection) -> turso::Result<()> {
     conn.execute(&format!("UPDATE reads SET upto_at = {}", position_of("reads.message_id")), ()).await?;
     conn.execute("ALTER TABLE agent_sessions ADD COLUMN seen_upto INTEGER NOT NULL DEFAULT 0", ()).await?;
     conn.execute(&format!("UPDATE agent_sessions SET seen_upto = {}", position_of("agent_sessions.seen")), ()).await?;
-    for (table, columns) in [("slug_links_done", ["upto", "cursor"]), ("workspace_links_done", ["upto", "cursor"])] {
-        for c in columns {
-            // (0 stays 0: nothing gone through yet, before every message, as `in_order` places none at 0 or before.)
-            let to = position_of(&format!("{table}.{c}"));
-            conn.execute(&format!("UPDATE {table} SET {c} = {to} WHERE {c} <> 0"), ()).await?;
-        }
+    for table in ["slug_links_done", "workspace_links_done"] {
+        // (What it stops at: every message it would have gone through, and maybe a few more. How far it went: back to
+        // the start, before every message, where `in_order` places none, as a message's links followed already are
+        // left as they are, and one skipped would never follow.)
+        let to = position_of(&format!("{table}.upto"));
+        conn.execute(&format!("UPDATE {table} SET upto = {to} WHERE upto <> 0"), ()).await?;
+        conn.execute(&format!("UPDATE {table} SET cursor = 0"), ()).await?;
     }
     let through = "message_edits_by_id_through";
     let to = position_of("CAST(value AS INTEGER)");

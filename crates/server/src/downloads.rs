@@ -346,7 +346,7 @@ mod tests {
                 request = request.header("range", range);
             }
             let request = request.body(Body::empty()).unwrap();
-            let response = crate::files::serve(State(state.clone()), crate::auth::CurrentUser(who.clone()), Path(id), request)
+            let response = crate::files::serve(State(state.clone()), crate::auth::CurrentUser(who.clone()), Path(polybius_protocol::Named::Id(id)), request)
                 .await
                 .unwrap();
             let disposition = response.headers()["content-disposition"].to_str().unwrap().to_owned();

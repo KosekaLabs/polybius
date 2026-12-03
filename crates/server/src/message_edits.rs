@@ -22,7 +22,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Id, Message, MessageHistory, MessageVersion, OldId};
+use polybius_protocol::{Id, Kind, Message, MessageHistory, MessageVersion, Named, OldId};
 
 use crate::{
     AppState,
@@ -551,8 +551,9 @@ pub fn after_posting(ms: i64) -> String {
 pub async fn versions(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<Named>,
 ) -> ApiResult<Json<MessageHistory>> {
+    let id = id.id(Kind::Message);
     let (message, _) = crate::chat::accessible_message(&state.db, id, &me).await?;
     let history = history(&state.db, &message).await?;
     let versions = history.shown(&crate::mentions::handles(&state.db).await).map_err(|problem| {
@@ -666,7 +667,7 @@ mod tests {
             crate::chat::edit_message(
                 State(state.clone()),
                 CurrentUser(ada.clone()),
-                Path(posted.id),
+                Path(polybius_protocol::Named::Id(posted.id)),
                 Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() }),
             )
         };
@@ -716,7 +717,7 @@ mod tests {
         assert!(seen.from_posting);
         assert!(matches!(versions_of(&state, &users[2], posted.id).await, Err(crate::error::ApiError::NotFound(_))));
         // Deleted, its edits go with it.
-        crate::chat::delete_message(State(state.clone()), CurrentUser(ada.clone()), Path(posted.id)).await.unwrap();
+        crate::chat::delete_message(State(state.clone()), CurrentUser(ada.clone()), Path(polybius_protocol::Named::Id(posted.id))).await.unwrap();
         let left: i64 = {
             let conn = state.db.conn().await;
             let mut rows = conn.query("SELECT COUNT(*) FROM message_edits WHERE message_id = ?1", [posted.id]).await.unwrap();
@@ -746,7 +747,7 @@ mod tests {
         let edited = crate::chat::edit_message(
             State(state.clone()),
             CurrentUser(ada.clone()),
-            Path(posted.id),
+            Path(polybius_protocol::Named::Id(posted.id)),
             Json(EditMessage { body: "Third.".into(), attachments: Vec::new(), remove: Vec::new() }),
         )
         .await
@@ -766,7 +767,7 @@ mod tests {
     /// The message `id`'s author edits it to `body`.
     async fn edit_as(state: &AppState, user: &polybius_protocol::User, id: Id, body: &str) -> Message {
         let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
-        crate::chat::edit_message(State(state.clone()), CurrentUser(user.clone()), Path(id), form).await.unwrap().0
+        crate::chat::edit_message(State(state.clone()), CurrentUser(user.clone()), Path(polybius_protocol::Named::Id(id)), form).await.unwrap().0
     }
 
     /// Polybius edits the message `id`, its text as kept turned by `turn`, as its links follow a renamed channel.
@@ -1055,6 +1056,6 @@ mod tests {
 
     /// What `GET /api/messages/{id}/edits` answers `user`.
     async fn versions_of(state: &AppState, user: &polybius_protocol::User, id: Id) -> ApiResult<MessageHistory> {
-        versions(State(state.clone()), CurrentUser(user.clone()), Path(id)).await.map(|json| json.0)
+        versions(State(state.clone()), CurrentUser(user.clone()), Path(polybius_protocol::Named::Id(id))).await.map(|json| json.0)
     }
 }
