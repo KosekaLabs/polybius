@@ -16,6 +16,7 @@
 use std::time::Duration;
 
 use polybius_protocol::{Id, User};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -24,13 +25,20 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// How a provider's API is spoken: Anthropic's own, OpenAI's chat completions (which the others are compatible with),
-/// OpenAI's Responses, or Google's Gemini (the last two only as OpenCode Zen's catalog says a model speaks them).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Style {
-    Anthropic,
+/// The APIs a provider's models are spoken with, which Polybius's harness speaks: OpenAI's chat completions (which most
+/// providers are compatible with), Anthropic's own, OpenAI's Responses, or Google's Gemini (the last two only as OpenCode
+/// Zen's catalog says a model speaks them). Its names (`openai`, `anthropic`, `responses`, `gemini`) are kept: in a
+/// model's facts (`harness::setting::ModelFacts::api`) and in its seals (`harness::native::conversation::Seal`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    /// OpenAI's chat completions (and every server compatible with it).
+    #[default]
     OpenAi,
+    Anthropic,
+    /// OpenAI's Responses.
     Responses,
+    /// Google's Gemini (its `generateContent`).
     Gemini,
 }
 
@@ -40,7 +48,7 @@ pub struct Kind {
     pub label: &'static str,
     pub url: Option<&'static str>,
     pub needs_key: bool,
-    pub style: Style,
+    pub api: Api,
 }
 
 /// The kinds of providers Polybius knows, OpenCode Zen first (the agents' first provider through an API).
@@ -50,31 +58,31 @@ pub const KINDS: [Kind; 7] = [
         label: "OpenCode Zen",
         url: Some("https://opencode.ai/zen/v1"),
         needs_key: true,
-        style: Style::OpenAi,
+        api: Api::OpenAi,
     },
     Kind {
         id: "anthropic",
         label: "Anthropic",
         url: Some("https://api.anthropic.com/v1"),
         needs_key: true,
-        style: Style::Anthropic,
+        api: Api::Anthropic,
     },
-    Kind { id: "openai", label: "OpenAI", url: Some("https://api.openai.com/v1"), needs_key: true, style: Style::OpenAi },
+    Kind { id: "openai", label: "OpenAI", url: Some("https://api.openai.com/v1"), needs_key: true, api: Api::OpenAi },
     Kind {
         id: "openrouter",
         label: "OpenRouter",
         url: Some("https://openrouter.ai/api/v1"),
         needs_key: true,
-        style: Style::OpenAi,
+        api: Api::OpenAi,
     },
-    Kind { id: "openai-compatible", label: "OpenAI-compatible", url: None, needs_key: false, style: Style::OpenAi },
-    Kind { id: "ollama", label: "Ollama", url: Some("http://127.0.0.1:11434/v1"), needs_key: false, style: Style::OpenAi },
+    Kind { id: "openai-compatible", label: "OpenAI-compatible", url: None, needs_key: false, api: Api::OpenAi },
+    Kind { id: "ollama", label: "Ollama", url: Some("http://127.0.0.1:11434/v1"), needs_key: false, api: Api::OpenAi },
     Kind {
         id: "llama-cpp",
         label: "llama.cpp server",
         url: Some("http://127.0.0.1:8080/v1"),
         needs_key: false,
-        style: Style::OpenAi,
+        api: Api::OpenAi,
     },
 ];
 
@@ -202,11 +210,11 @@ pub fn same_origin(one: &str, other: &str) -> bool {
 }
 
 /// The headers that carry a provider's key, in its API's way.
-pub fn authorization(style: Style, key: &str) -> [(&'static str, String); 1] {
-    match style {
-        Style::Anthropic => [("x-api-key", key.to_owned())],
-        Style::OpenAi | Style::Responses => [("authorization", format!("Bearer {key}"))],
-        Style::Gemini => [("x-goog-api-key", key.to_owned())],
+pub fn authorization(api: Api, key: &str) -> [(&'static str, String); 1] {
+    match api {
+        Api::Anthropic => [("x-api-key", key.to_owned())],
+        Api::OpenAi | Api::Responses => [("authorization", format!("Bearer {key}"))],
+        Api::Gemini => [("x-goog-api-key", key.to_owned())],
     }
 }
 
@@ -228,17 +236,17 @@ pub struct Listed {
 /// they read when it is less, the most they write, whether they read pictures, their efforts and how they think (only
 /// its chat models: those whose APIs Polybius's harness speaks none of are listed as such, `Listed::unspoken`);
 /// Anthropic's their window and the most they write; OpenRouter's their window and whether they read pictures.
-pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
+pub async fn catalog(kind: &str, api: Api, url: &str, key: Option<&str>) -> Result<Vec<Listed>, String> {
     let client = client().timeout(LISTING).build().map_err(|e| e.to_string())?;
     // (Anthropic's list comes by pages, of 20 unless asked for more.)
-    let all = if style == Style::Anthropic { "?limit=1000" } else { "" };
+    let all = if api == Api::Anthropic { "?limit=1000" } else { "" };
     let mut request = client.get(format!("{url}/models{all}"));
     if let Some(key) = key {
-        for (name, value) in authorization(style, key) {
+        for (name, value) in authorization(api, key) {
             request = request.header(name, value);
         }
     }
-    if style == Style::Anthropic {
+    if api == Api::Anthropic {
         request = request.header("anthropic-version", ANTHROPIC_VERSION);
     }
     let answer = request.send().await.map_err(|e| format!("it could not be reached ({})", short_error(e)))?;
@@ -252,7 +260,7 @@ pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> 
         .or_else(|| body["models"].as_array())
         .into_iter()
         .flatten()
-        .filter_map(|m| listed_model(kind, style, m))
+        .filter_map(|m| listed_model(kind, api, m))
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
@@ -260,12 +268,16 @@ pub async fn catalog(kind: &str, style: Style, url: &str, key: Option<&str>) -> 
 }
 
 /// OpenCode Zen's names of the APIs Polybius's harness speaks, in the order one is preferred when Zen recommends none of
-/// them, each with the name its facts keep (`ModelFacts::api`, see `harness::native::Target::style`).
-const ZEN_APIS: [(&str, &str); 4] =
-    [("chat-completions", "openai"), ("messages", "anthropic"), ("responses", "responses"), ("generate-content", "gemini")];
+/// them, each with its API (as a model's facts keep it, `ModelFacts::api`, see `harness::native::Target::api`).
+const ZEN_APIS: [(&str, Api); 4] = [
+    ("chat-completions", Api::OpenAi),
+    ("messages", Api::Anthropic),
+    ("responses", Api::Responses),
+    ("generate-content", Api::Gemini),
+];
 
 /// One model of a provider's list, with what it says of it (none for one that is no chat model).
-fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
+fn listed_model(kind: &str, api: Api, m: &Value) -> Option<Listed> {
     let id = m["id"].as_str().or_else(|| m["name"].as_str())?.trim().to_owned();
     if id.is_empty() {
         return None;
@@ -274,27 +286,30 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
     let count = |v: &Value| v.as_u64().filter(|n| *n > 0);
     let words = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
     let mut facts = crate::harness::setting::ModelFacts { read: crate::harness::setting::FACTS, ..Default::default() };
-    match (kind, style) {
+    match (kind, api) {
         (ZEN, _) => {
-            // (Its chat models alone: not those of pictures, videos, speech, embeddings or decisions.)
-            if m["type"].as_str().is_some_and(|t| t != "chat") {
+            // (Its own API, where it is: the one it recommends if Polybius speaks it, else the first of `ZEN_APIS` it
+            // speaks.)
+            let apis = &m["api"];
+            let offered = |name: &str| apis[name].is_object();
+            let recommended = m["recommended_api"]
+                .as_str()
+                .and_then(|asked| ZEN_APIS.iter().find(|(name, _)| *name == asked))
+                .filter(|(name, _)| offered(name));
+            let found = recommended.or_else(|| ZEN_APIS.iter().find(|(name, _)| offered(name))).copied();
+            // (Its chat models alone, not those of pictures, videos, speech, embeddings or decisions: one its catalog
+            // gives no `type` is taken for a chat model only when it speaks an API of the harness's.)
+            let chat = m["type"] == "chat" || (m["type"].as_str().is_none() && found.is_some());
+            if !chat {
                 return None;
             }
-            // (Its own API, where it is: the one it recommends if Polybius speaks it, else the first of `ZEN_APIS` it
-            // speaks; a chat model that speaks none of them is listed with the APIs it speaks.)
-            let apis = &m["api"];
-            let spoken = |api: &str| ZEN_APIS.iter().find(|(name, _)| *name == api).map(|(_, kept)| *kept);
-            let recommended = m["recommended_api"].as_str().filter(|a| spoken(a).is_some() && apis[*a].is_object());
-            let found = recommended.or_else(|| ZEN_APIS.iter().map(|(name, _)| *name).find(|a| apis[*a].is_object()));
-            let Some(api) = found else {
-                if m["type"] != "chat" {
-                    return None;
-                }
+            // (A chat model that speaks none of them is listed with the APIs it speaks.)
+            let Some((name, spoken)) = found else {
                 let unspoken = apis.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect();
                 return Some(Listed { id, label, facts, unspoken });
             };
-            facts.api = spoken(api).map(str::to_owned);
-            facts.endpoint = apis[api]["base_url"].as_str().map(|u| u.trim_end_matches('/').to_owned());
+            facts.api = Some(spoken);
+            facts.endpoint = apis[name]["base_url"].as_str().map(|u| u.trim_end_matches('/').to_owned());
             facts.window = count(&m["limit"]["context"]);
             // (What it reads, when less than its window: OpenAI's models', whose window holds what they write too.)
             facts.input = count(&m["limit"]["input"]).filter(|input| facts.window.is_none_or(|window| *input < window));
@@ -309,20 +324,20 @@ fn listed_model(kind: &str, style: Style, m: &Value) -> Option<Listed> {
             // takes one and no levels.)
             if reasoning["supported"] == true {
                 let budget = reasoning["budget"].is_object();
-                facts.thinking = match api {
-                    "messages" => {
+                facts.thinking = match spoken {
+                    Api::Anthropic => {
                         let adaptive = !facts.efforts.is_empty() && (!budget || facts.efforts.iter().any(|e| e == "max"));
                         Some(if adaptive { "adaptive" } else { "budget" })
                     }
-                    "responses" => Some("summarized"),
-                    "generate-content" => Some(if budget && facts.efforts.is_empty() { "budget" } else { "level" }),
-                    _ => None,
+                    Api::Responses => Some("summarized"),
+                    Api::Gemini => Some(if budget && facts.efforts.is_empty() { "budget" } else { "level" }),
+                    Api::OpenAi => None,
                 }
                 .map(str::to_owned);
-                facts.reasoning_field = apis[api]["compatibility"]["reasoning_field"].as_str().map(str::to_owned);
+                facts.reasoning_field = apis[name]["compatibility"]["reasoning_field"].as_str().map(str::to_owned);
             }
         }
-        (_, Style::Anthropic) => {
+        (_, Api::Anthropic) => {
             facts.window = count(&m["max_input_tokens"]);
             facts.output = count(&m["max_tokens"]);
             facts.images = true;
@@ -685,7 +700,7 @@ pub(crate) mod tests {
         let listed = |limit: Value| {
             let api = json!({ "responses": { "base_url": "https://z/v1" } });
             let m = json!({ "id": "m", "type": "chat", "limit": limit, "api": api });
-            let facts = listed_model(ZEN, Style::OpenAi, &m).unwrap().facts;
+            let facts = listed_model(ZEN, Api::OpenAi, &m).unwrap().facts;
             (facts.window, facts.input, facts.output)
         };
         let gpt = listed(json!({ "context": 1_050_000, "input": 922_000, "output": 128_000 }));
@@ -698,8 +713,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_key_never_follows_a_redirect() {
         let (url, reached) = redirecting().await;
-        for style in [Style::Anthropic, Style::OpenAi] {
-            let listed = catalog("anthropic", style, &url, Some("sk-secret-0000a1b2")).await;
+        for api in [Api::Anthropic, Api::OpenAi] {
+            let listed = catalog("anthropic", api, &url, Some("sk-secret-0000a1b2")).await;
             assert_eq!(listed.unwrap_err(), "it answered 307 Temporary Redirect");
         }
         assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
@@ -721,10 +736,10 @@ pub(crate) mod tests {
         assert_eq!(stored.key(&state.layout).unwrap().as_deref(), Some("good-key-0000a1b2"));
         // Its models, from its API, with its key (each once, sorted).
         let key = stored.key(&state.layout).unwrap();
-        let models = catalog(&stored.kind, stored.kind().style, &stored.url, key.as_deref()).await.unwrap();
+        let models = catalog(&stored.kind, stored.kind().api, &stored.url, key.as_deref()).await.unwrap();
         assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-x", "qwen3:8b"]);
         // (Without its key, the provider's refusal is said.)
-        assert!(catalog(&stored.kind, stored.kind().style, &stored.url, None).await.is_err());
+        assert!(catalog(&stored.kind, stored.kind().api, &stored.url, None).await.is_err());
         // Another address on the same site keeps the key; one on another site needs it given anew.
         let elsewhere = upstream.replace("/v1", "/api/v1");
         set_own(&state, ada, claude, Some(stored), None, Some(&elsewhere), None).await.unwrap();

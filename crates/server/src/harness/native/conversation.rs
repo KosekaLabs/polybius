@@ -25,6 +25,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::providers::Api;
+
 /// Who wrote a message: the people (and the tools' results, and Polybius's notes), or the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,7 +139,7 @@ impl Block {
 /// calls need back. A seal kept before seals named their model names none, and is given back to none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seal {
-    pub api: super::model::Api,
+    pub api: Api,
     #[serde(default)]
     pub model: String,
     pub data: String,
@@ -145,7 +147,7 @@ pub struct Seal {
 
 impl Seal {
     /// Its data, if the model `model` sealed it through `api`.
-    pub fn of<'a>(seal: Option<&'a Seal>, api: super::model::Api, model: &str) -> Option<&'a str> {
+    pub fn of<'a>(seal: Option<&'a Seal>, api: Api, model: &str) -> Option<&'a str> {
         seal.filter(|s| s.api == api && !s.model.is_empty() && s.model == model).map(|s| s.data.as_str())
     }
 }

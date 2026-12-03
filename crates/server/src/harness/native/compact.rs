@@ -53,8 +53,9 @@ use serde_json::Value;
 
 use super::{
     conversation::{Block, Message, Role},
-    model::{self, Api, Endpoint},
+    model::{self, Endpoint},
 };
+use crate::providers::Api;
 
 /// The margin the window keeps beside the conversation and what the model writes, in tokens: for the estimate's error.
 pub const RESERVE_MARGIN: u64 = 16_000;
