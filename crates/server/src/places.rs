@@ -152,7 +152,8 @@ pub async fn edit(
 ) -> ApiResult<Json<AgentsAtOnce>> {
     admin_only(&state, &me).await?;
     if form.limit.is_some_and(|n| !(1..=MAX_AGENTS_AT_ONCE).contains(&n)) {
-        return Err(ApiError::BadRequest(format!("The limit is a number from 1 to {MAX_AGENTS_AT_ONCE}, or none.")));
+        let said = polybius_protocol::words::words("The limit is a number from 1 to {max}, or none.");
+        return Err(ApiError::BadRequest(said.with("max", MAX_AGENTS_AT_ONCE)));
     }
     to_completion(async move {
         let value = form.limit.map(|n| n.to_string());
