@@ -152,8 +152,6 @@ async fn commits_in(state: &AppState, repo: &std::path::Path, head: &str, words:
     }
 }
 
-/// How many past searches a person keeps: the oldest goes past them.
-const KEPT: i64 = 50;
 /// The longest search kept, in characters (as long as one may ask).
 const LONGEST: usize = 200;
 
@@ -183,8 +181,8 @@ pub async fn history(State(state): State<AppState>, CurrentUser(me): CurrentUser
 }
 
 /// `POST /api/search/history`: keeps a search the person made (its words, as they wrote them, spaces tidied): made
-/// again, letters' case aside as search reads it, it comes back first, as written this time. `KEPT` at most, the oldest
-/// going.
+/// again, letters' case aside as search reads it, it comes back first, as written this time. Every one is kept, until
+/// the person forgets it (Amon, 2026-12-03).
 pub async fn keep(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -211,12 +209,6 @@ pub async fn keep(
             "INSERT INTO search_history (id, user_id, query, words, searched_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (user_id, words) DO UPDATE SET query = excluded.query, searched_at = excluded.searched_at",
             (crate::ids::new(), me.id, query.as_str(), query.to_lowercase(), crate::db::now().max(latest + 1)),
-        )
-        .await?;
-        conn.execute(
-            "DELETE FROM search_history WHERE user_id = ?1 AND id NOT IN
-             (SELECT id FROM search_history WHERE user_id = ?1 ORDER BY searched_at DESC, id LIMIT ?2)",
-            (me.id, KEPT),
         )
         .await?;
     }
@@ -255,7 +247,7 @@ mod tests {
         use axum::extract::{Path, State};
         use polybius_protocol::KeepSearch;
 
-        use super::{KEPT, clear, forget, history, keep};
+        use super::{clear, forget, history, keep};
         use crate::auth::CurrentUser;
         let (state, data, users) = crate::agent_tools::tests::workspace("search-history").await;
         let (ada, bo) = (users[0].clone(), users[1].clone());
@@ -277,14 +269,14 @@ mod tests {
         let now = forget(State(state.clone()), CurrentUser(ada.clone()), Path(now[1].id)).await.unwrap().0;
         assert_eq!(kept(&now), ["Release day"]);
         assert!(clear(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0.is_empty());
-        // `KEPT` at most: the oldest go.
-        for n in 0..=KEPT {
+        // Every search is kept, however many, until its person forgets it: none goes by itself.
+        for n in 0..120 {
             let now = keep(State(state.clone()), CurrentUser(bo.clone()), said(&format!("search {n}"))).await.unwrap().0;
             assert_eq!(now[0].query, format!("search {n}"));
         }
         let all = history(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
-        assert_eq!(all.len(), usize::try_from(KEPT).unwrap());
-        assert!(!kept(&all).contains(&"search 0".to_owned()), "the oldest stayed");
+        assert_eq!(all.len(), 120);
+        assert_eq!(all.last().map(|p| p.query.as_str()), Some("search 0"), "the oldest went");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
