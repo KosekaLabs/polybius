@@ -717,6 +717,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_for_a_place_is_said_once_and_only_for_a_persons_request() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("jobs-queued").await;
+        let (agent, asker, general) = (u(4), u(1), crate::ids::c(1));
+        let said = || async {
+            let conn = state.db.conn().await;
+            let mut rows = conn
+                .query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND body LIKE '%waits for a place%'", [general])
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        let shown = |job: &Job| running().iter().find(|r| r.id == job.id).map(|r| (r.job.queued, r.job.waiting)).unwrap();
+        // Polybius's own word (a wake-up): it shows waiting for a place, and nothing is said in the place.
+        let told = Job::unseen(&state, (general, None), agent, asker);
+        told.queued(false);
+        assert_eq!(shown(&told), (true, true));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(said().await, 0);
+        told.started();
+        assert_eq!(shown(&told), (false, false), "started, it waits no more");
+        // A person's request: said once, however often it waits again.
+        let asked = Job::unseen(&state, (general, None), agent, asker);
+        asked.queued(true);
+        asked.queued(true);
+        asked.started();
+        asked.queued(true);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(said().await, 1);
+        drop((told, asked));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn only_a_head_stops_the_work() {
         let user = |id: Id, head: bool| -> polybius_protocol::User {
             let role = if head { "head" } else { "member" };

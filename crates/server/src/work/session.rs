@@ -13,8 +13,8 @@
 //! Its copies are its own clones of those channels, made from each one's main branch when its process starts and
 //! removed when it closes (their lanes kept for the next, see `lanes`), where its container shows them (see
 //! `super::view`). A session holds a place among the agents at work while a turn or its background tasks run, and gives
-//! it back once idle (see `places`: as many at once as the admin lets, every one unless a limit is set; the work on the
-//! shared copies takes one too). Their builds take turns in the build slot, and share each copy's build cache.
+//! it back once idle (see `places`: as many at once as the admin lets, every one unless a limit is set). Their builds
+//! take turns in the build slot, and share each copy's build cache.
 //!
 //! What a session is asked stays kept (see `crate::pending`) until its answer is posted. Before a restart, the sessions
 //! finish what they were doing and close (see `super::safe_point`), taking messages as usual meanwhile: each one at work
@@ -849,44 +849,51 @@ async fn send_once(
 ) -> Result<Sent, String> {
     let at = job.seat();
     let lock = place_lock(at);
-    let _sending = lock.lock().await;
     let mut slot = None;
-    // (The agent's one session takes every place's messages.)
-    if let Some(handle) = ours(at) {
-        let mut delivered = deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await;
-        if matches!(delivered, Err(Undelivered::Idle)) {
+    loop {
+        let sending = lock.lock().await;
+        // (The agent's one session takes every place's messages.)
+        if let Some(handle) = ours(at) {
+            match deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await {
+                Ok(()) => return Ok(Sent::In),
+                Err(Undelivered::Paused) => return Ok(Sent::Paused),
+                Err(Undelivered::Refused(problem)) => {
+                    let there = at.place.0;
+                    tracing::info!("The agent's session in channel {there} took no message ({problem}): a new one starts");
+                    // (Someone waits: it shows at work meanwhile, and the session ends with its turn.)
+                    resident::awaited(at.agent);
+                }
+                // (Idle, it takes a message only with a place: one comes, and the message is sent again.)
+                Err(Undelivered::Idle) => {
+                    drop(sending);
+                    match take_slot(job, true).await {
+                        Ok(taken) => slot = Some(taken),
+                        Err(who) => return Ok(Sent::Stopped(who)),
+                    }
+                    job.started();
+                    continue;
+                }
+            }
+        }
+        // The agent's session, if one is live, ends first, once it has finished what it was doing: one near its limit,
+        // one retiring, or one whose input failed. The next process goes on with the same conversation.
+        tokio::select! {
+            () = retire(at) => {}
+            who = job.stopped() => return Ok(Sent::Stopped(who)),
+        }
+        // A place first, waited for without holding the agent's other requests back (they wait for one in their turn,
+        // and say so); then all is looked at again, as a session may have started meanwhile.
+        if slot.is_none() {
+            drop(sending);
             match take_slot(job, true).await {
                 Ok(taken) => slot = Some(taken),
                 Err(who) => return Ok(Sent::Stopped(who)),
             }
             job.started();
-            delivered = deliver(state, me, asker, channel, message, again, at, &handle, &mut slot).await;
+            continue;
         }
-        match delivered {
-            Ok(()) => return Ok(Sent::In),
-            Err(Undelivered::Paused) => return Ok(Sent::Paused),
-            Err(Undelivered::Refused(problem)) => {
-                tracing::info!("The agent's session in channel {} took no message ({problem}): a new one starts", at.place.0);
-                // (Someone waits: it shows at work meanwhile, and the session ends with its turn.)
-                resident::awaited(at.agent);
-            }
-            Err(Undelivered::Idle) => {}
-        }
+        return start(state, agent, me, channel, message, asker, again, job, &mut slot).await;
     }
-    // The agent's session, if one is live, ends first, once it has finished what it was doing: one near its limit, one
-    // retiring, or one whose input failed. The next process goes on with the same conversation.
-    tokio::select! {
-        () = retire(at) => {}
-        who = job.stopped() => return Ok(Sent::Stopped(who)),
-    }
-    if slot.is_none() {
-        match take_slot(job, true).await {
-            Ok(taken) => slot = Some(taken),
-            Err(who) => return Ok(Sent::Stopped(who)),
-        }
-        job.started();
-    }
-    start(state, agent, me, channel, message, asker, again, job, &mut slot).await
 }
 
 /// Waits for a place among the agents at work; answers who stopped the job, if someone did meanwhile. While it waits,
@@ -1043,6 +1050,7 @@ pub async fn resident_told(
         Membership::Out => return Err(no_longer_in(channel)),
         Membership::Unknown => return Err(not_known_in(channel.id)),
     }
+    let mut slot = None;
     loop {
         if super::paused() {
             job.waiting();
@@ -1072,12 +1080,18 @@ pub async fn resident_told(
             () = retire(at) => {}
             who = job.stopped() => return Err(format!("{who} stopped it")),
         }
-        // (Polybius's own word, a wake-up or something told the agent alone: nothing is said in the place.)
-        let mut slot = match take_slot(&job, false).await {
-            Ok(slot) => Some(slot),
-            Err(who) => return Err(format!("{who} stopped it")),
-        };
-        job.started();
+        // A place first, waited for without holding the agent's other requests back; then all is looked at again, as a
+        // session may have started meanwhile. (Polybius's own word, a wake-up or something told the agent alone:
+        // nothing is said in the place.)
+        if slot.is_none() {
+            drop(sending);
+            match take_slot(&job, false).await {
+                Ok(taken) => slot = Some(taken),
+                Err(who) => return Err(format!("{who} stopped it")),
+            }
+            job.started();
+            continue;
+        }
         match start_with(state, agent, me, channel, First::Told { words, kind, request }, asker, &job, &mut slot).await? {
             Sent::In => {
                 if closes_when_quiet {
@@ -2310,7 +2324,6 @@ struct Task {
 
 /// What wakes a session's task.
 enum Wake {
-    Slot(Slot),
     Noted(Note),
     /// Someone stopped the work in a place: where, and who.
     Stopped(Place, String),
@@ -2368,9 +2381,7 @@ impl Task {
                 let each = jobs.iter().map(|(place, job)| Box::pin(async move { (*place, job.stopped().await) }));
                 futures_util::future::select_all(each).await.0
             };
-            let wants_slot = self.wants_slot();
             let wake = tokio::select! {
-                slot = crate::places::take(), if wants_slot => Wake::Slot(slot),
                 Some(note) = notes.recv() => Wake::Noted(note),
                 (place, who) = stopping => Wake::Stopped(place, who),
                 happening = happenings.recv() => Wake::Happened(happening.map(|(_, h)| h)),
@@ -2419,20 +2430,6 @@ impl Task {
                 Wake::Noted(Note::Restart) => {
                     self.restarting = true;
                     resident::stop(self.at.agent);
-                }
-                Wake::Slot(slot) => {
-                    let mut shared = self.handle.shared();
-                    if shared.slot.is_none() && !shared.idle() {
-                        shared.slot = Some(slot);
-                    }
-                    // (Its place held, by this one or one a message brought meanwhile: none of its work waits now.)
-                    let held = shared.slot.is_some();
-                    drop(shared);
-                    if held {
-                        for job in jobs.values() {
-                            job.started();
-                        }
-                    }
                 }
                 Wake::Stopped(place, who) => {
                     let last = jobs.get(&place).map(Job::last_step).unwrap_or_default();
@@ -2594,36 +2591,27 @@ impl Task {
     }
 
     /// The job that shows the session at work in the place of the request it works on now, begun if none does there (a
-    /// turn it began by itself), with a slot held if one is free: a turn never runs without one, so the session waits
-    /// for one in its loop otherwise. None where nothing of it shows: a place whose work someone stopped, or a channel
-    /// the agent was taken out of (see `Shared::out`).
+    /// turn it began by itself), its place among the agents at work held: a turn that runs holds one, taken at once for
+    /// a turn it began by itself (`places::take_now`: work under way is never kept waiting). None where nothing of it
+    /// shows: a place whose work someone stopped, or a channel the agent was taken out of (see `Shared::out`).
     fn busy<'a>(&mut self, jobs: &'a mut HashMap<Place, Job>) -> Option<&'a Job> {
         let (place, channel) = self.handle.focus();
-        let waiting = {
+        {
             let mut shared = self.handle.shared();
             if shared.slot.is_none() {
-                shared.slot = crate::places::try_take();
+                shared.slot = Some(crate::places::take_now());
             }
             if shared.out(&place) {
                 return None;
             }
-            shared.slot.is_none()
-        };
+        }
         self.channels.insert(channel.id, channel.clone());
         let asker = self.asker_in(place);
         let job = jobs.entry(place).or_insert_with(|| {
             thinking(&self.state, &channel, &self.me, Seat::new(place, self.me.id), true);
             Job::begin(&self.state, &channel, place, self.me.id, asker)
         });
-        if waiting {
-            // (Said there only for a person's request open in that place.)
-            let shared = self.handle.shared();
-            let asked = shared.asks.iter().any(|ask| matches!(ask, Ask::Request { place: there, .. } if *there == place));
-            drop(shared);
-            job.queued(asked);
-        } else {
-            job.started();
-        }
+        job.started();
         Some(job)
     }
 
@@ -2977,12 +2965,6 @@ impl Task {
             crate::under_way::end(&self.state.db, self.me.id, place).await;
         }
         self.subagents = None;
-    }
-
-    /// Whether the session is at work without a slot, and waits for one.
-    fn wants_slot(&self) -> bool {
-        let shared = self.handle.shared();
-        shared.slot.is_none() && !shared.idle()
     }
 
     /// A turn's end: the changes come in, then Polybius says what went wrong, if anything, and where its changes went

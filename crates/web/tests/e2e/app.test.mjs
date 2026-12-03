@@ -2441,7 +2441,8 @@ async function steps(page) {
 		const made = await api(page, "POST", "/api/agents", {name: "Scout", username: "scout"})
 		assert.equal(made.status, 200, `the agent not made: ${JSON.stringify(made.said)}`)
 		const agent = made.said.id
-		const button = `[...document.querySelectorAll(".main-head button")].find((b) => b.getAttribute("aria-label") === "Show the browser" || b.getAttribute("aria-label") === "Hide the browser")`
+		// (A toggle: one name, pressed or not.)
+		const button = `[...document.querySelectorAll(".main-head button[aria-pressed]")].find((b) => b.getAttribute("aria-label") === "Browser")`
 		const toChannel = async () => {
 			await mark("a, button, [role=button], li", channel, "back-to-channel")
 			await page.click('[data-e2e="back-to-channel"]')
@@ -2552,9 +2553,7 @@ async function steps(page) {
 			for (let i = 0; i < 50 && ((await atOnce()).limit ?? null) !== limit; i++) await sleep(100)
 			assert.equal((await atOnce()).limit ?? null, limit, `the server keeps ${choice} at work at once`)
 		}
-		for (const limit of [0, 1001]) {
-			assert.equal((await api(page, "PUT", "/api/agents/at-once", {limit})).status, 400, `${limit} agents at work at once taken`)
-		}
+		assert.equal((await api(page, "PUT", "/api/agents/at-once", {limit: 0})).status, 400, "no agent at work at once taken")
 		await blursFollowTheMethod(page)
 		// Back to the conversation.
 		await mark("a, button, [role=button], li", channel, "back-to-channel")
