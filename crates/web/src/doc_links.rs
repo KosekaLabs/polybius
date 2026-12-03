@@ -212,6 +212,15 @@ pub fn parse_task_address(url: &str, origin: Option<&str>) -> Option<(Option<Str
     fine.then_some((workspace, task))
 }
 
+/// An address relative to the server (`message_address`, `task_address`) written out in full, to paste anywhere (as it
+/// is, while the page does not know its origin yet).
+pub fn absolute(address: &str) -> String {
+    match origin() {
+        Some(origin) => format!("{origin}{address}"),
+        None => address.to_owned(),
+    }
+}
+
 /// A message's address, relative to the server: `/?w=<workspace>&m=<id>` (the workspace the page shows).
 pub fn message_address(id: polybius_protocol::Id) -> String {
     match crate::api::workspace() {

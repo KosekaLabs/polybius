@@ -418,26 +418,9 @@ fn asked_words(store: Store, task: &Task) -> String {
 /// A task's identifier, at the end of its row: discreet, and a click copies the task's link (`/?t=<id>`), which opens
 /// it from anywhere (`go_to`).
 fn id_pill(store: Store, id: String) -> View {
-    let shown = id.clone();
-    let copy = move |_| {
-        let address = crate::doc_links::task_address(&id);
-        let link = match web_sys::window().and_then(|w| w.location().origin().ok()) {
-            Some(origin) => format!("{origin}{address}"),
-            None => address,
-        };
-        crate::code::copy(store, link, tr("The task's link was copied."));
-    };
-    view! {
-        button(
-            r#type="button",
-            class="sha tasks-id",
-            title=tr("Copy the task's link"),
-            aria-label=tr("Copy the task's link"),
-            on:click=copy,
-        ) {
-            (shown)
-        }
-    }
+    let label = id.clone();
+    let link = move || crate::doc_links::absolute(&crate::doc_links::task_address(&id));
+    crate::code::copy_pill(store, "sha tasks-id", label, "link-minimalistic-2", tr("Copy the task's link"), tr("Link copied"), link)
 }
 
 /// A task of the list, `id`, as the store has it now: its rank (by which it is dragged), its title, where it stands
