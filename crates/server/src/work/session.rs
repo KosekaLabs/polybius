@@ -1091,28 +1091,45 @@ pub async fn resident_told(
         let lock = place_lock(at);
         let sending = lock.lock().await;
         // Its live session takes the words, whatever it works on (the agent's one session, whichever place): with a
-        // place, which it holds already while at work, or which comes first (the words start a turn).
-        if let Some(handle) = ours(at) {
-            let without = handle.shared().slot.is_none();
-            if without {
-                match slot.take() {
-                    Some(taken) => {
-                        handle.shared().slot = Some(taken);
-                        placed(at.agent);
+        // place, which it holds already while at work, or which comes first (the words start a turn), given to it as
+        // the words are counted, so that it never gives the place back before they are in, and taken back if they
+        // could not go in.
+        let took = match ours(at) {
+            None => false,
+            Some(handle) if handle.shared().slot.is_some() => message_for(at, channel, asker, request, words, kind).await,
+            Some(handle) => match slot.take() {
+                // (None waited for, for a session that takes nothing more: it closes first, below.)
+                None if !takes_words(at).await => false,
+                None => {
+                    drop(sending);
+                    match take_slot(&job, false).await {
+                        Ok(taken) => slot = taken,
+                        Err(who) => return Err(format!("{who} stopped it")),
                     }
-                    None => {
-                        drop(sending);
-                        match take_slot(&job, false).await {
-                            Ok(taken) => slot = taken,
-                            Err(who) => return Err(format!("{who} stopped it")),
-                        }
-                        job.started();
-                        continue;
-                    }
+                    job.started();
+                    continue;
                 }
-            }
-        }
-        if ours(at).is_some() && message_for(at, channel, asker, request, words, kind).await {
+                Some(taken) => {
+                    {
+                        let mut shared = handle.shared();
+                        shared.slot = Some(taken);
+                        shared.pending += 1;
+                    }
+                    placed(at.agent);
+                    let took = message_for(at, channel, asker, request, words, kind).await;
+                    {
+                        let mut shared = handle.shared();
+                        shared.pending = shared.pending.saturating_sub(1);
+                        if !took && shared.idle() {
+                            slot = shared.slot.take();
+                        }
+                    }
+                    let _ = handle.notes.send(Note::Settle);
+                    took
+                }
+            },
+        };
+        if took {
             if closes_when_quiet {
                 quiet_closes(at);
             }
@@ -1711,17 +1728,21 @@ async fn message(at: Seat, text: &str, kind: &str, ask: Ask) -> bool {
 /// the agent's session works on it for them, there, from now on (its tools follow), as for a request of theirs.
 pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, request: Option<Id>, text: &str, kind: &str) -> bool {
     let Some(handle) = ours(at) else { return false };
-    if resident::ending(at.agent) {
-        return false;
-    }
-    // (Never in a channel it no longer works in: taken out of it, or archived.)
-    if !works_in(&handle.state, at.agent, at.place.0).await {
-        tracing::info!("Agent {}'s session is not told {kind} in channel {}: it no longer works there", at.agent, at.place.0);
+    if !takes_words(at).await {
+        let (agent, there) = (at.agent, at.place.0);
+        tracing::info!("Agent {agent}'s session is not told {kind} in channel {there}: it is ending, or works there no more");
         return false;
     }
     handle.look_back_in(at.place.0);
     handle.works_for(at, channel, asker, None);
     message(at, text, kind, told_ask(kind, at, asker.id, request)).await
+}
+
+/// Whether the agent's live session (`at`'s agent's) takes words for `at`'s place: not while it is ending, nor in a
+/// channel it no longer works in (taken out of it, or archived).
+async fn takes_words(at: Seat) -> bool {
+    let Some(handle) = ours(at) else { return false };
+    !resident::ending(at.agent) && works_in(&handle.state, at.agent, at.place.0).await
 }
 
 /// Tells a place's session something of Polybius's own only into the turn
