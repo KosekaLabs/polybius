@@ -77,7 +77,7 @@ impl Work {
                 let mut busy: Vec<(Id, u32)> =
                     all.values().filter(|s| s.thinking || s.subagents > 0).map(|s| (s.user_id, s.subagents)).collect();
                 // (In a fixed order, whatever the map's, so that the same work compares the same.)
-                busy.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                busy.sort_unstable_by(|a, b| a.0.fixed_order(&b.0));
                 busy
             })
         });

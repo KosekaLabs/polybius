@@ -191,7 +191,7 @@ impl Calls {
     pub fn gone(&mut self, leg: u64) -> Vec<Out> {
         let mut places: Vec<Id> =
             self.running.iter().filter(|(_, r)| r.call.legs.iter().any(|l| l.leg == leg)).map(|(id, _)| *id).collect();
-        places.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        places.sort_unstable_by(crate::ids::fixed_order);
         places.into_iter().flat_map(|channel_id| self.leave(channel_id, leg)).collect()
     }
 

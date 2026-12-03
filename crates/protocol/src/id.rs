@@ -99,6 +99,13 @@ impl Id {
         id.has_a_letter().then_some(id)
     }
 
+    /// This identifier and `other` in a fixed order that means nothing (their text's): to break a tie between records
+    /// alike in all that orders them (two made in the same millisecond), the same way each time, on the server as in
+    /// the app. Never an order of their own: an identifier is not a count.
+    pub fn fixed_order(&self, other: &Id) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+
     /// The identifier as text.
     pub fn as_str(&self) -> &str {
         // (Only the characters of `CHARS` are ever kept, all of them ASCII.)

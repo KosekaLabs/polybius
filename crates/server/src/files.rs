@@ -361,28 +361,22 @@ pub fn file_path(files: &FsPath, id: Id) -> PathBuf {
 }
 
 /// Gives each attachment's stored file (and its page, drawn or not) the name of its identifier where it still has the
-/// name of the number it had before identifiers (see `renumber::messages`). Run as the server starts, before anything
-/// reads a file; never writes over a file, and leaves what is not an attachment's.
+/// name of the number it had before identifiers (see `renumber::messages`), its old name kept as a link to it (for a
+/// version before, put back by a rollback), as every file named by a number is (see `layout`). Run as the server
+/// starts, before anything reads a file; never writes over a file, and leaves what is not an attachment's.
 pub fn name_files_by_identifier(files: &FsPath) {
-    let Ok(entries) = std::fs::read_dir(files) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let (number, rest) = match name.find('.') {
-            Some(dot) => name.split_at(dot),
-            None => (name.as_str(), ""),
-        };
-        let Ok(n) = number.parse::<i64>() else { continue };
-        if n <= 0 || !matches!(rest, "" | ".page.png" | ".page.none") {
-            continue;
-        }
-        let renamed = files.join(format!("{}{rest}", Id::of_number(polybius_protocol::Kind::Attachment, n)));
-        if renamed.exists() {
-            continue;
-        }
-        if let Err(e) = std::fs::rename(entry.path(), &renamed) {
-            tracing::warn!("Could not name the stored file {name} by its identifier: {e}");
-        }
-    }
+    crate::layout::rename_keeping_links(
+        files,
+        |name| {
+            let (number, rest) = match name.find('.') {
+                Some(dot) => name.split_at(dot),
+                None => (name, ""),
+            };
+            let n = number.parse::<i64>().ok().filter(|n| *n > 0 && matches!(rest, "" | ".page.png" | ".page.none"))?;
+            Some(format!("{}{rest}", Id::of_number(polybius_protocol::Kind::Attachment, n)))
+        },
+        std::fs::FileType::is_file,
+    );
 }
 
 /// Fills in the attachments of `messages`, read in one query.
@@ -963,6 +957,32 @@ pub async fn set_transcript(state: &AppState, id: Id, transcript: &str) -> ApiRe
 mod tests {
     use super::*;
     use crate::ids::f;
+
+    /// A stored file named by its attachment's number before identifiers is named by its identifier, its page too, the
+    /// old names kept as links to them; what is no attachment's stays as it is.
+    #[test]
+    fn stored_files_are_named_by_their_identifiers_their_old_names_kept_as_links() {
+        let files = std::env::temp_dir().join(format!("polybius-files-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&files);
+        std::fs::create_dir_all(&files).unwrap();
+        for (name, text) in [("7", "bytes"), ("7.page.png", "page"), ("notes.txt", "other"), ("0", "none")] {
+            std::fs::write(files.join(name), text).unwrap();
+        }
+        name_files_by_identifier(&files);
+        assert_eq!(std::fs::read_to_string(file_path(&files, f(7))).unwrap(), "bytes");
+        assert_eq!(std::fs::read_to_string(files.join(format!("{}.page.png", f(7)))).unwrap(), "page");
+        for old in ["7", "7.page.png"] {
+            assert!(std::fs::symlink_metadata(files.join(old)).unwrap().is_symlink(), "{old}");
+        }
+        assert_eq!(std::fs::read_to_string(files.join("7")).unwrap(), "bytes", "a version before still reads it");
+        for kept in ["notes.txt", "0"] {
+            assert!(std::fs::symlink_metadata(files.join(kept)).unwrap().is_file(), "{kept}");
+        }
+        // (Once more, at the next start: nothing changes.)
+        name_files_by_identifier(&files);
+        assert_eq!(std::fs::read_to_string(file_path(&files, f(7))).unwrap(), "bytes");
+        let _ = std::fs::remove_dir_all(&files);
+    }
 
     #[test]
     fn an_svg_is_told_by_its_start_and_shown_as_a_picture() {

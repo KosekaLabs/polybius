@@ -913,7 +913,7 @@ pub fn name_people_files_by_identifier(layout: &Layout) {
 
 /// Renames each entry of `folder` that `real` takes (never a link) to the name `renamed` gives it, unless something has
 /// that name already, leaving a link at its old name (for the version before this one).
-fn rename_keeping_links(folder: &Path, renamed: impl Fn(&str) -> Option<String>, real: impl Fn(&std::fs::FileType) -> bool) {
+pub(crate) fn rename_keeping_links(folder: &Path, renamed: impl Fn(&str) -> Option<String>, real: impl Fn(&std::fs::FileType) -> bool) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();

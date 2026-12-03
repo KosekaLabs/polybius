@@ -554,7 +554,7 @@ pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id
         .filter(|d| d.channel_id == channel_id && d.thread_root == thread_root && Some(d.user_id) != me)
         .collect();
     // (Begun at the same moment, in a fixed order that means nothing.)
-    here.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.user_id.as_str().cmp(b.user_id.as_str())));
+    here.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.user_id.fixed_order(&b.user_id)));
     here.into_iter().map(|d| d.user_id).collect()
 }
 
