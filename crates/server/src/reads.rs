@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    Channel, Event, Id, MarkRead, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions, shows,
+    Channel, Event, OldId, MarkRead, Place, PlaceState, ReadMark, ReadState, User, follows_thread, mentions, shows,
 };
 
 use crate::{
@@ -33,12 +33,12 @@ use crate::{
 /// `user_id` has read `channel` (the thread `thread_root` in it, if given) up to `message_id`: their mark moves there
 /// if that is further than it was, and the conversation's members are told. Only a member of the conversation reads
 /// it. Nothing fails for the caller: a mark that cannot be kept is only logged.
-pub async fn mark(state: &AppState, user_id: Id, channel: &Channel, thread_root: Option<Id>, message_id: Id) {
+pub async fn mark(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<OldId>, message_id: OldId) {
     mark_at(state, user_id, channel, thread_root, message_id, now()).await;
 }
 
 /// `mark`, saying the party read the place at the time `at`.
-async fn mark_at(state: &AppState, user_id: Id, channel: &Channel, thread_root: Option<Id>, message_id: Id, at: i64) {
+async fn mark_at(state: &AppState, user_id: OldId, channel: &Channel, thread_root: Option<OldId>, message_id: OldId, at: i64) {
     if !channel.members.contains(&user_id) {
         return;
     }
@@ -53,7 +53,7 @@ async fn mark_at(state: &AppState, user_id: Id, channel: &Channel, thread_root: 
 /// read everything before it there: its mark moves only as it reads (with its `read` tool), so a message that came
 /// while it was writing stays new to it (see `notices`). And its mark moves past what it wrote, but when it last read
 /// there stays as it was: a message edited since then is still one it has not read as it is now.
-pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root: Option<Id>, message_id: Id) {
+pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root: Option<OldId>, message_id: OldId) {
     if user.is_agent {
         let before = crate::chat::messages_before(&state.db, channel.id, thread_root, message_id, 1).await;
         let read = last_read(&state.db, user.id, channel.id, thread_root).await;
@@ -72,7 +72,7 @@ pub async fn wrote(state: &AppState, user: &User, channel: &Channel, thread_root
 }
 
 /// How far a party has read in a place, and when: the newest message it read there, if any.
-pub async fn last_read(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id>) -> ApiResult<Option<(Id, i64)>> {
+pub async fn last_read(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Option<OldId>) -> ApiResult<Option<(OldId, i64)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -88,7 +88,7 @@ pub async fn last_read(db: &Db, user_id: Id, channel_id: Id, thread_root: Option
 
 /// A party has read a place again at the time `at`, its mark where it was: what was edited there before is no longer
 /// new to it (see `notices`). Nothing fails for the caller.
-pub async fn reread(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id>, at: i64) {
+pub async fn reread(db: &Db, user_id: OldId, channel_id: OldId, thread_root: Option<OldId>, at: i64) {
     let done = db
         .conn()
         .await
@@ -106,10 +106,10 @@ pub async fn reread(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id
 /// it did not move.
 async fn advance(
     db: &Db,
-    user_id: Id,
-    channel_id: Id,
-    thread_root: Option<Id>,
-    message_id: Id,
+    user_id: OldId,
+    channel_id: OldId,
+    thread_root: Option<OldId>,
+    message_id: OldId,
     at: i64,
 ) -> ApiResult<Option<ReadMark>> {
     let root = thread_root.unwrap_or(0);
@@ -121,7 +121,7 @@ async fn advance(
             (user_id, channel_id, root),
         )
         .await?;
-    let before: Option<Id> = match rows.next().await? {
+    let before: Option<OldId> = match rows.next().await? {
         Some(row) => Some(row.get(0)?),
         None => None,
     };
@@ -138,7 +138,7 @@ async fn advance(
 }
 
 /// Every mark in a conversation (outside threads, and in each thread) of the parties in it now, oldest first.
-pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
+pub async fn marks(db: &Db, channel_id: OldId) -> ApiResult<Vec<ReadMark>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -150,7 +150,7 @@ pub async fn marks(db: &Db, channel_id: Id) -> ApiResult<Vec<ReadMark>> {
         .await?;
     let mut marks = Vec::new();
     while let Some(row) = rows.next().await? {
-        let root: Id = row.get(1)?;
+        let root: OldId = row.get(1)?;
         marks.push(ReadMark {
             user_id: row.get(0)?,
             channel_id,
@@ -171,7 +171,7 @@ const NEW_TO_THEM: &str = "m.id > COALESCE(r.message_id, 0) AND (r.message_id IS
           json_extract(CASE WHEN json_valid(m.push) THEN m.push END, '$.made_by'), m.author_id) <> mb.user_id)";
 
 /// Where a person stands in the place `place`: their mark there (`read`) and the newest message new to them.
-fn stand((channel_id, thread_root): Place, read: Option<Id>, newest: Option<Id>) -> PlaceState {
+fn stand((channel_id, thread_root): Place, read: Option<OldId>, newest: Option<OldId>) -> PlaceState {
     PlaceState { channel_id, thread_root, read, newest }
 }
 
@@ -180,7 +180,7 @@ fn stand((channel_id, thread_root): Place, read: Option<Id>, newest: Option<Id>)
 /// said by `NEW_TO_THEM`, the same in every place; which places are theirs is all that differs: everyone in a
 /// conversation follows it outside threads, a thread is a person's by `follows_thread`, and in a thread not theirs
 /// only a reply that mentions them is new to them (`mentions`). By conversation, then outside threads first.
-async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceState>> {
+async fn standing(conn: &turso::Connection, user_id: OldId) -> ApiResult<Vec<PlaceState>> {
     // Their conversations, and their marks there, place by place (outside threads: 0).
     let mut rows = conn
         .query(
@@ -195,11 +195,11 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
         .await?;
     let mut stands: Vec<PlaceState> = Vec::new();
     while let Some(row) = rows.next().await? {
-        let channel_id: Id = row.get(0)?;
+        let channel_id: OldId = row.get(0)?;
         if stands.last().is_none_or(|last| last.channel_id != channel_id) {
             stands.push(stand((channel_id, None), None, None));
         }
-        match row.get::<Option<Id>>(1)? {
+        match row.get::<Option<OldId>>(1)? {
             Some(0) => {
                 if let Some(outside) = stands.last_mut() {
                     outside.read = row.get(2)?;
@@ -244,11 +244,11 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
     for sql in [outside, in_threads] {
         let mut rows = conn.query(&sql, [user_id]).await?;
         while let Some(row) = rows.next().await? {
-            let (channel_id, thread): (Id, Id) = (row.get(0)?, row.get(1)?);
+            let (channel_id, thread): (OldId, OldId) = (row.get(0)?, row.get(1)?);
             let place: Place = (channel_id, (thread != 0).then_some(thread));
-            let read: Option<Id> = row.get(2)?;
+            let read: Option<OldId> = row.get(2)?;
             let (direct, began) = (row.get::<i64>(3)? != 0, row.get::<i64>(4)? != 0);
-            let (newest, may_mention): (Option<Id>, Option<Id>) = (row.get(5)?, row.get(6)?);
+            let (newest, may_mention): (Option<OldId>, Option<OldId>) = (row.get(5)?, row.get(6)?);
             // Everyone in a conversation follows it outside threads; a thread is theirs or not.
             if place.1.is_none() || follows_thread(direct, began, read.is_some()) {
                 found.push(stand(place, read, newest));
@@ -279,7 +279,7 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
             .await?;
         while let Some(row) = rows.next().await? {
             let place: Place = (row.get(0)?, Some(row.get(1)?));
-            let (id, body, username): (Id, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
+            let (id, body, username): (OldId, String, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
             // (Newest first: the first one that mentions them is the thread's.)
             if asked.contains(&place)
                 && (mentions(&body, &username) || polybius_protocol::handles::referred(&body).contains(&user_id))
@@ -301,11 +301,11 @@ async fn standing(conn: &turso::Connection, user_id: Id) -> ApiResult<Vec<PlaceS
 }
 
 /// Where `user_id` stands, place by place (`standing`), as their pages take it.
-pub async fn states(db: &Db, user_id: Id) -> ApiResult<ReadState> {
+pub async fn states(db: &Db, user_id: OldId) -> ApiResult<ReadState> {
     let conn = db.conn().await;
     // (Taken first: whatever comes after it is past it, and kept by the page as it heard it.)
     let mut rows = conn.query("SELECT MAX(id) FROM messages", ()).await?;
-    let upto: Option<Id> = match rows.next().await? {
+    let upto: Option<OldId> = match rows.next().await? {
         Some(row) => row.get(0)?,
         None => None,
     };
@@ -314,7 +314,7 @@ pub async fn states(db: &Db, user_id: Id) -> ApiResult<ReadState> {
 }
 
 /// Where a message is: its conversation, and its thread (none outside threads).
-async fn place_of(db: &Db, message_id: Id) -> ApiResult<Option<Place>> {
+async fn place_of(db: &Db, message_id: OldId) -> ApiResult<Option<Place>> {
     let conn = db.conn().await;
     let mut rows = conn.query("SELECT channel_id, thread_root FROM messages WHERE id = ?1", [message_id]).await?;
     Ok(match rows.next().await? {
@@ -327,7 +327,7 @@ async fn place_of(db: &Db, message_id: Id) -> ApiResult<Option<Place>> {
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Vec<ReadMark>>> {
     accessible_channel(&state.db, id, &me).await?;
     Ok(Json(marks(&state.db, id).await?))
@@ -346,7 +346,7 @@ pub async fn mine(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
 pub async fn read(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<MarkRead>,
 ) -> ApiResult<StatusCode> {
     let channel = accessible_channel(&state.db, id, &me).await?;
@@ -400,7 +400,7 @@ mod tests {
         read(State(state.clone()), CurrentUser(who.clone()), Path(1), Json(mark)).await
     }
 
-    fn at(marks: &[ReadMark], user_id: Id, thread_root: Option<Id>) -> Option<Id> {
+    fn at(marks: &[ReadMark], user_id: OldId, thread_root: Option<OldId>) -> Option<OldId> {
         marks.iter().find(|m| (m.user_id, m.thread_root) == (user_id, thread_root)).map(|m| m.message_id)
     }
 
@@ -457,7 +457,7 @@ mod tests {
     }
 
     /// Where a person stands in a conversation outside threads: their mark there, and the newest message new to them.
-    async fn standing(state: &AppState, who: &User, channel_id: Id) -> Option<(Option<Id>, Option<Id>)> {
+    async fn standing(state: &AppState, who: &User, channel_id: OldId) -> Option<(Option<OldId>, Option<OldId>)> {
         let states = states(&state.db, who.id).await.unwrap();
         states.at((channel_id, None)).map(|s| (s.read, s.newest))
     }
@@ -557,7 +557,7 @@ mod tests {
     }
 
     /// The newest message in #general new to `who` by `Message::is_own` (the page's rule): the server's must agree.
-    async fn new_by_the_page_s_rule(state: &AppState, who: &User) -> Option<Id> {
+    async fn new_by_the_page_s_rule(state: &AppState, who: &User) -> Option<OldId> {
         let (read, _) = standing(state, who, 1).await.unwrap();
         let messages = crate::chat::messages_in(&state.db, 1, None, Some(100)).await.unwrap();
         messages.iter().filter(|m| m.thread_root.is_none() && m.id > read.unwrap_or(0) && !m.is_own(who.id)).map(|m| m.id).max()
@@ -643,14 +643,14 @@ mod tests {
     }
 
     /// A person's threads with replies new to them: each one's first message, their mark there and the newest reply.
-    async fn threads(state: &AppState, who: &User, channel_id: Id) -> Vec<(Id, Option<Id>, Id)> {
+    async fn threads(state: &AppState, who: &User, channel_id: OldId) -> Vec<(OldId, Option<OldId>, OldId)> {
         let states = states(&state.db, who.id).await.unwrap();
         let there = states.places.iter().filter(|p| p.channel_id == channel_id);
         there.filter_map(|p| Some((p.thread_root?, p.read, p.newest?))).collect()
     }
 
     /// Writes a message as `author` (in the thread `root`, if given) at the time `at`: its id.
-    async fn write(state: &AppState, channel: Id, author: Id, root: Option<Id>, body: &str, at: i64) -> Id {
+    async fn write(state: &AppState, channel: OldId, author: OldId, root: Option<OldId>, body: &str, at: i64) -> OldId {
         let conn = state.db.conn().await;
         conn.execute(
             "INSERT INTO messages (channel_id, author_id, thread_root, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -778,7 +778,7 @@ mod tests {
             .query("SELECT user_id, channel_id, thread_root, message_id, read_at FROM reads ORDER BY 1, 2, 3", ())
             .await
             .unwrap();
-        let mut marks: Vec<(Id, Id, Id, Id, i64)> = Vec::new();
+        let mut marks: Vec<(OldId, OldId, OldId, OldId, i64)> = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
             let place = (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap());
             marks.push((place.0, place.1, place.2, row.get(3).unwrap(), row.get(4).unwrap()));
@@ -791,7 +791,7 @@ mod tests {
         drop(rows);
         drop(conn);
         // What is new to each is what was: the replies since that time, in their threads.
-        let threads = async |who: Id| {
+        let threads = async |who: OldId| {
             let states = states(&db, who).await.unwrap();
             let threads = states.places.iter().filter_map(|p| Some((p.channel_id, p.thread_root?, p.read, p.newest?)));
             threads.collect::<Vec<_>>()

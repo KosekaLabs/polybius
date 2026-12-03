@@ -21,7 +21,7 @@ use std::{
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::layout::Layout;
@@ -149,7 +149,7 @@ impl Drop for Running {
 }
 
 /// The brokers running, by agent.
-static RUNNING: LazyLock<Mutex<HashMap<Id, Arc<Running>>>> = LazyLock::new(Default::default);
+static RUNNING: LazyLock<Mutex<HashMap<OldId, Arc<Running>>>> = LazyLock::new(Default::default);
 
 /// What a broker needs to answer.
 struct Setup {
@@ -341,13 +341,13 @@ async fn carried(
 }
 
 /// The setting that keeps an agent's broker's port and password (sealed).
-fn setting(agent: Id) -> String {
+fn setting(agent: OldId) -> String {
     format!("broker_{agent}")
 }
 
 /// What an agent's containers are given of its broker, started (or found running) for it: none when no keyed tool that
 /// is on has a key.
-pub async fn for_agent(state: &crate::AppState, agent: Id) -> Option<crate::tools::Given> {
+pub async fn for_agent(state: &crate::AppState, agent: OldId) -> Option<crate::tools::Given> {
     let off = crate::tools::turned_off(&state.accounts).await;
     let mut keys = Vec::new();
     for keyed in HOSTS.iter().filter(|k| !off.iter().any(|name| name == k.tool)) {
@@ -369,7 +369,7 @@ pub async fn for_agent(state: &crate::AppState, agent: Id) -> Option<crate::tool
 
 /// The agent's broker, running: the one there, else started on the port and with the password kept for it (made the
 /// first time).
-async fn running_for(state: &crate::AppState, agent: Id, keys: Vec<Given>) -> Result<(Arc<Running>, PathBuf), String> {
+async fn running_for(state: &crate::AppState, agent: OldId, keys: Vec<Given>) -> Result<(Arc<Running>, PathBuf), String> {
     let (authority_key, authority_cert) = authority(&state.layout)?;
     let trust = trust_files(&state.layout, &authority_cert)?;
     if let Some(running) = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&agent).cloned() {

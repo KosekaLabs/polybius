@@ -18,7 +18,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Id, User,
+    OldId, User,
     memory::{MemoryImport, MemoryStatus},
 };
 use serde_json::Value;
@@ -33,18 +33,18 @@ const MAX_FILE: u64 = 2 * 1024 * 1024;
 const PART_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 
 /// The agents whose import runs now.
-static RUNNING: LazyLock<Mutex<HashSet<Id>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static RUNNING: LazyLock<Mutex<HashSet<OldId>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn key(agent: Id) -> String {
+fn key(agent: OldId) -> String {
     format!("agent_memory_import_{agent}")
 }
 
-fn running(agent: Id) -> bool {
+fn running(agent: OldId) -> bool {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner).contains(&agent)
 }
 
 /// The agent `agent`'s latest import, if any. One kept as running that no longer runs was cut short by a restart.
-pub async fn status(state: &AppState, agent: Id) -> Option<MemoryImport> {
+pub async fn status(state: &AppState, agent: OldId) -> Option<MemoryImport> {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten()?;
     let mut import: MemoryImport = serde_json::from_str(&kept).ok()?;
     if import.running && !running(agent) {
@@ -54,7 +54,7 @@ pub async fn status(state: &AppState, agent: Id) -> Option<MemoryImport> {
     Some(import)
 }
 
-async fn keep(state: &AppState, agent: Id, import: &MemoryImport) {
+async fn keep(state: &AppState, agent: OldId, import: &MemoryImport) {
     let kept = serde_json::to_string(import).unwrap_or_default();
     if let Err(e) = crate::db::set_setting(&state.db, &key(agent), Some(&kept)).await {
         tracing::error!("Where the memory import stands could not be kept: {e}");

@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use polybius_protocol::{
-    ChangeKind, Channel, ChannelKind, CommitDetail, CommitPage, CommitSummary, Compare, FileChange, GitRef, Id,
+    ChangeKind, Channel, ChannelKind, CommitDetail, CommitPage, CommitSummary, Compare, FileChange, GitRef, OldId,
     ImportRepository, Mergeable, Repository, RepositoryView, Tree, TreeEntry, TreeEntryKind, User,
 };
 use serde::Deserialize;
@@ -89,13 +89,13 @@ pub struct Git {
     layout: Layout,
     /// Where each channel's hosted repository is, by the channel's id: placed at the start for every channel, and as
     /// each is made (see `place`).
-    paths: std::sync::RwLock<HashMap<Id, PathBuf>>,
+    paths: std::sync::RwLock<HashMap<OldId, PathBuf>>,
     /// Whether git runs on this server (repositories are hosted only if it does).
     available: bool,
     /// How many browsing commands run at once.
     browsing: Semaphore,
     /// One push at a time per repository, so what each push changed can be told apart.
-    pushes: std::sync::Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
+    pushes: std::sync::Mutex<HashMap<OldId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Who a commit made in Polybius is by. Git wants an email address; Polybius asks for none, so it is the person's
@@ -249,22 +249,22 @@ impl Git {
     }
 
     /// Where the channel's hosted repository is (or would be).
-    pub fn path_of(&self, channel_id: Id) -> PathBuf {
+    pub fn path_of(&self, channel_id: OldId) -> PathBuf {
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         paths.get(&channel_id).cloned().unwrap_or_else(|| self.layout.repository(channel_id))
     }
 
     /// Notes where the repository of the channel `id` is (see `Layout::repository`).
-    pub fn place(&self, id: Id) {
+    pub fn place(&self, id: OldId) {
         let path = self.layout.repository(id);
         self.paths.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, path);
     }
 
     /// The hosted repositories on disk, each with its channel's id: those of the channels placed (see `place`) that
     /// are there.
-    pub fn repositories(&self) -> Vec<(Id, PathBuf)> {
+    pub fn repositories(&self) -> Vec<(OldId, PathBuf)> {
         let paths = self.paths.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut found: Vec<(Id, PathBuf)> =
+        let mut found: Vec<(OldId, PathBuf)> =
             paths.iter().filter(|(_, path)| path.is_dir()).map(|(id, path)| (*id, path.clone())).collect();
         found.sort();
         found
@@ -285,7 +285,7 @@ impl Git {
     }
 
     /// The lock a push to the channel's repository holds.
-    pub fn push_lock(&self, channel_id: Id) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn push_lock(&self, channel_id: OldId) -> Arc<tokio::sync::Mutex<()>> {
         let mut pushes = self.pushes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(pushes.entry(channel_id).or_default())
     }
@@ -751,7 +751,7 @@ pub fn repository_from(name: Option<String>) -> Option<Repository> {
 }
 
 /// The channel `id`, its repository and where it is, if `me` is in the channel.
-pub async fn hosted(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, Repository, PathBuf)> {
+pub async fn hosted(state: &AppState, id: OldId, me: &User) -> ApiResult<(Channel, Repository, PathBuf)> {
     let channel = accessible_channel(&state.db, id, me).await?;
     let repository = channel
         .repository
@@ -769,7 +769,7 @@ pub async fn hosted(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, 
 /// message).
 async fn bring_in_fetched(
     state: &AppState,
-    _id: Id,
+    _id: OldId,
     repo: &FsPath,
     before: &Refs,
     remote_head: Option<String>,
@@ -945,7 +945,7 @@ async fn bring_in_fetched(
 /// Brings a project already on the server into a channel (`polybius import`): a git repository, from its folder or a
 /// bundle file (its branches and tags, as an import from an address brings them, merged with what the channel holds;
 /// imported again, the branches follow it), or a plain folder, whose files come in as one commit. Said in the channel as by `who`. Answers what came in, in words.
-pub async fn import_local(state: &AppState, id: Id, folder: &FsPath, who: &User) -> ApiResult<String> {
+pub async fn import_local(state: &AppState, id: OldId, folder: &FsPath, who: &User) -> ApiResult<String> {
     let channel = channel_by_id(&state.db, id)
         .await?
         .ok_or_else(|| ApiError::NotFound(words("There is no channel {id}.").with("id", id)))?;
@@ -1103,7 +1103,7 @@ async fn repository_name(state: &AppState, channel: &Channel) -> ApiResult<Strin
 /// The name a repository takes from its conversation's slug `slug` (its kind `kind`, its number `id`), when the other
 /// repositories have the names `taken`: the slug as letters, digits and hyphens, else with the conversation's number,
 /// else with a counter after that, the first that is free. None when none is.
-pub(crate) fn repository_name_among(slug: &str, kind: ChannelKind, id: Id, taken: &HashSet<String>) -> Option<String> {
+pub(crate) fn repository_name_among(slug: &str, kind: ChannelKind, id: OldId, taken: &HashSet<String>) -> Option<String> {
     let mut name = String::new();
     for c in slug.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {
@@ -1123,7 +1123,7 @@ pub(crate) fn repository_name_among(slug: &str, kind: ChannelKind, id: Id, taken
 /// Makes sure a channel is a repository: its row (named after the channel) and its bare repository on disk, on the
 /// workspace's default branch until something is written there. Every channel is one, made with it. A direct
 /// conversation is a chat only: it has none.
-pub async fn establish(state: &AppState, id: Id) -> ApiResult<()> {
+pub async fn establish(state: &AppState, id: OldId) -> ApiResult<()> {
     state.git.available()?;
     let channel =
         channel_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This conversation does not exist.".into()))?;
@@ -1207,7 +1207,7 @@ pub async fn establish_all(state: &AppState) -> ApiResult<()> {
     if state.git.available().is_err() {
         return Ok(());
     }
-    let ids: Vec<Id> = {
+    let ids: Vec<OldId> = {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT id FROM channels", ()).await?;
         let mut ids = Vec::new();
@@ -1297,7 +1297,7 @@ fn import_source(raw: &str) -> ApiResult<(String, String, u16)> {
 pub async fn import(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<ImportRepository>,
 ) -> ApiResult<StatusCode> {
     to_completion(async move {
@@ -1425,7 +1425,7 @@ pub async fn import(
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<RepositoryView>> {
     let (_, repository, path) = hosted(&state, id, &me).await?;
     let ran = state
@@ -1476,7 +1476,7 @@ pub struct At {
 pub async fn tree(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(at): Query<At>,
 ) -> ApiResult<Json<Tree>> {
     let (_, _, repo) = hosted(&state, id, &me).await?;
@@ -1523,7 +1523,7 @@ pub async fn tree(
 pub async fn blob(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(at): Query<At>,
 ) -> ApiResult<Response> {
     let (_, _, repo) = hosted(&state, id, &me).await?;
@@ -1578,7 +1578,7 @@ pub struct History {
 pub async fn commits(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(history): Query<History>,
 ) -> ApiResult<Json<CommitPage>> {
     let (_, _, repo) = hosted(&state, id, &me).await?;
@@ -1603,7 +1603,7 @@ pub async fn commits(
 pub async fn commit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path((id, rev)): Path<(Id, String)>,
+    Path((id, rev)): Path<(OldId, String)>,
 ) -> ApiResult<Json<CommitDetail>> {
     let (_, _, repo) = hosted(&state, id, &me).await?;
     let commit = state.git.resolve(&repo, &rev).await?;
@@ -1665,7 +1665,7 @@ pub struct Branches {
 pub async fn compare(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(branches): Query<Branches>,
 ) -> ApiResult<Json<Compare>> {
     let (_, _, repo) = hosted(&state, id, &me).await?;
@@ -1973,13 +1973,13 @@ mod tests {
     }
 
     /// A channel, its repository made.
-    async fn channel(state: &AppState, name: &str) -> Id {
+    async fn channel(state: &AppState, name: &str) -> OldId {
         let conn = state.db.conn().await;
         conn.execute("INSERT INTO channels (kind, name, created_by, created_at) VALUES ('channel', ?1, 1, 0)", [name])
             .await
             .unwrap();
         let mut rows = conn.query("SELECT id FROM channels WHERE name = ?1", [name]).await.unwrap();
-        let id: Id = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        let id: OldId = rows.next().await.unwrap().unwrap().get(0).unwrap();
         drop(rows);
         drop(conn);
         establish(state, id).await.unwrap();

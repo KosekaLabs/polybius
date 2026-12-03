@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id, Message, User};
+use polybius_protocol::{Channel, ChannelKind, OldId, Message, User};
 
 use crate::{AppState, jobs::Place};
 
@@ -48,15 +48,15 @@ pub struct Burst {
 }
 
 /// The windows open, by message.
-static OPEN: LazyLock<Mutex<HashMap<Id, Burst>>> = LazyLock::new(Mutex::default);
+static OPEN: LazyLock<Mutex<HashMap<OldId, Burst>>> = LazyLock::new(Mutex::default);
 
-fn open() -> MutexGuard<'static, HashMap<Id, Burst>> {
+fn open() -> MutexGuard<'static, HashMap<OldId, Burst>> {
     OPEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Adds an edit of the message `id` made at `at` (its text `before` it; `asked`: it newly mentioned the agent) to the
 /// window open for it, or opens one: whether it opened one.
-fn gather(open: &mut HashMap<Id, Burst>, id: Id, at: i64, before: &str, asked: bool) -> bool {
+fn gather(open: &mut HashMap<OldId, Burst>, id: OldId, at: i64, before: &str, asked: bool) -> bool {
     match open.get_mut(&id) {
         Some(burst) => {
             burst.edits += 1;
@@ -102,7 +102,7 @@ pub const TRANSCRIBED: &str = "\n\nWhen you read a voice message addressed to yo
 /// The server set the last missing transcript of a voice recording of the message `id`: each agent it is addressed to
 /// (see `addressed`) that had read it before, without it, is told, as of an edit (see `told`); a message whose other
 /// recordings still wait for theirs tells no one yet. In the background.
-pub fn transcribed(state: &AppState, id: Id) {
+pub fn transcribed(state: &AppState, id: OldId) {
     if crate::agents::configured().is_none() {
         return;
     }
@@ -173,7 +173,7 @@ fn transcript_words(author: &User, channel: &Channel, from: &str, message: &Mess
 
 /// Tells the agent working in the workspace of the edits `burst` of the message `id` by its author `editor`, if it is
 /// to be told (see `to_tell`).
-async fn tell(state: &AppState, editor: &User, id: Id, burst: &Burst) {
+async fn tell(state: &AppState, editor: &User, id: OldId, burst: &Burst) {
     if burst.asked {
         return;
     }
@@ -201,9 +201,9 @@ async fn to_tell(
     agent: &User,
     username: &str,
     editor: &User,
-    id: Id,
+    id: OldId,
     burst: &Burst,
-    work: &[(Place, Id)],
+    work: &[(Place, OldId)],
 ) -> Option<(Channel, Message, Place)> {
     let message = crate::chat::message_by_id(&state.db, id).await.ok().flatten()?;
     let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.ok().flatten()?;
@@ -223,9 +223,9 @@ async fn to_tell(
 
 /// The places of the agent's work under way (`agent`: its id), each with whom it is for: its pieces of work, and its
 /// live sessions.
-fn work_of(agent: Id) -> Vec<(Place, Id)> {
+fn work_of(agent: OldId) -> Vec<(Place, OldId)> {
     let jobs = crate::jobs::snapshot().into_iter().filter(|job| job.user_id == agent);
-    let mut work: Vec<(Place, Id)> = jobs.map(|job| ((job.channel_id, job.thread_root), job.asker_id)).collect();
+    let mut work: Vec<(Place, OldId)> = jobs.map(|job| ((job.channel_id, job.thread_root), job.asker_id)).collect();
     work.extend(crate::resident::focus(agent).map(|focus| (focus.place, focus.asker)));
     work
 }
@@ -239,10 +239,10 @@ fn addressed(
     channel: &Channel,
     message: &Message,
     before: &str,
-    agent: Id,
+    agent: OldId,
     username: &str,
-    editor: Id,
-    work: &[(Place, Id)],
+    editor: OldId,
+    work: &[(Place, OldId)],
 ) -> Option<Place> {
     if !channel.members.contains(&agent) {
         return None;
@@ -258,7 +258,7 @@ fn addressed(
 
 /// Whether the agent (`agent`) had read `message` before its edits (the last made at `last_at`), and not since: its
 /// read mark in a place showing it is at or past it, and it last read there before the edit.
-async fn read_before(state: &AppState, agent: Id, message: &Message, last_at: i64) -> crate::error::ApiResult<bool> {
+async fn read_before(state: &AppState, agent: OldId, message: &Message, last_at: i64) -> crate::error::ApiResult<bool> {
     let mut read = false;
     for (channel_id, thread_root) in message.places() {
         if let Some((mark, read_at)) = crate::reads::last_read(&state.db, agent, channel_id, thread_root).await?
@@ -406,15 +406,15 @@ mod tests {
         let (ada, bo, agent) = (&users[0], &users[1], &users[3]);
         let say =
             |body: &str, thread_root| NewMessage { body: body.into(), thread_root, attachments: Vec::new(), anchor: None };
-        let edit = async |who: &User, id: Id, body: &str| {
+        let edit = async |who: &User, id: OldId, body: &str| {
             let form = Json(EditMessage { body: body.into(), attachments: Vec::new(), remove: Vec::new() });
             let _ = crate::chat::edit_message(State(state.clone()), CurrentUser(who.clone()), Path(id), form).await.unwrap();
         };
-        let read_all = async |channel: &Channel, thread_root: Option<Id>, up_to: Id| {
+        let read_all = async |channel: &Channel, thread_root: Option<OldId>, up_to: OldId| {
             crate::reads::mark(&state, agent.id, channel, thread_root, up_to).await;
         };
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(5));
-        let told = async |who: &User, message: &Message, before: &str, work: &[(Place, Id)]| {
+        let told = async |who: &User, message: &Message, before: &str, work: &[(Place, OldId)]| {
             let message = crate::chat::message_by_id(&state.db, message.id).await.unwrap().unwrap();
             let burst = burst(before, message.edited_at.unwrap());
             to_tell(&state, agent, "claude", who, message.id, &burst, work).await.map(|(_, _, place)| place)

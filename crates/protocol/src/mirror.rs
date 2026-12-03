@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, Timestamp};
+use crate::{OldId, Timestamp};
 
 /// The branches published unless a head chooses others: `dev` and the version branches (`v1`, `v2`…).
 pub const DEFAULT_BRANCHES: [&str; 2] = ["dev", "v[0-9]*"];
@@ -63,7 +63,7 @@ pub struct AddressRewrite {
     /// for any other target, and for a username no one had then: it names whoever has that username now, and the
     /// server names them by their id at its next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub party: Option<Id>,
+    pub party: Option<OldId>,
 }
 
 /// A text replaced in what is published: wherever `from` is in a file's text or a commit's message, it becomes `to`.
@@ -200,7 +200,7 @@ pub struct MirrorRun {
 /// What `GET /api/channels/{id}/mirror` answers (the workspace's heads, and the admins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mirror {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     pub settings: MirrorSettings,
     /// What the settings are by default, to go back to.
     pub defaults: MirrorSettings,
@@ -368,7 +368,7 @@ pub struct MirrorBase {
     /// The channels published under the base now (turned on): changing the base turns each off, until it is turned on
     /// and its first publication to the new repository confirmed.
     #[serde(default)]
-    pub channels: Vec<Id>,
+    pub channels: Vec<OldId>,
 }
 
 /// What `PATCH /api/mirror` takes: what changes (an empty base: none).

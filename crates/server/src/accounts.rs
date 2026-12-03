@@ -14,9 +14,9 @@
 //!
 //! A workspace's own ids (channels, messages, files, pull requests, memories…) are unique across the installation:
 //! workspace number `n` gives them from `(n - 1) · 2^40` (`ID_SPAN`), so an id from one never names anything in
-//! another, and the installation can tell a channel's workspace by its number alone (`workspace_of_id`).
+//! another.
 
-use polybius_protocol::{Id, Role, User};
+use polybius_protocol::{OldId, Role, User};
 
 use crate::{
     db::{Db, Step, now},
@@ -325,13 +325,13 @@ pub const SERVER_POWERS: &[&str] = &[crate::access::ADMIN, crate::access::UPDATE
 /// A workspace of the installation, as kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceRow {
-    pub id: Id,
+    pub id: OldId,
     pub slug: String,
     pub name: String,
     /// Its folder in the data folder's `workspaces/`.
     pub folder: String,
     /// The first of its own ids.
-    pub id_base: Id,
+    pub id_base: OldId,
     pub archived_at: Option<i64>,
 }
 
@@ -393,19 +393,14 @@ pub async fn workspaces(accounts: &Db) -> ApiResult<Vec<WorkspaceRow>> {
     Ok(all)
 }
 
-/// The workspace whose ids hold `id` (a channel's, a message's, a file's), by its number alone.
-pub fn workspace_of_id(id: Id) -> Id {
-    id.div_euclid(ID_SPAN) + 1
-}
-
 /// The workspaces `user` is in, with their role in each, the first first.
-pub async fn memberships(accounts: &Db, user: Id) -> ApiResult<Vec<(WorkspaceRow, Role)>> {
+pub async fn memberships(accounts: &Db, user: OldId) -> ApiResult<Vec<(WorkspaceRow, Role)>> {
     let all = workspaces(accounts).await?;
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT workspace_id, role FROM workspace_members WHERE user_id = ?1", [user]).await?;
     let mut found = Vec::new();
     while let Some(row) = rows.next().await? {
-        let (workspace, role): (Id, String) = (row.get(0)?, row.get(1)?);
+        let (workspace, role): (OldId, String) = (row.get(0)?, row.get(1)?);
         if let Some(w) = all.iter().find(|w| w.id == workspace && w.archived_at.is_none()) {
             found.push((w.clone(), role_of(&role)));
         }
@@ -512,7 +507,7 @@ pub async fn take_in(state: &crate::AppState) -> ApiResult<()> {
 /// One party as the accounts keep them, with their role in a workspace.
 #[derive(Clone, Debug)]
 struct Party {
-    id: Id,
+    id: OldId,
     username: String,
     display_name: String,
     is_agent: bool,
@@ -543,7 +538,7 @@ fn party_from(row: &turso::Row) -> turso::Result<Party> {
 }
 
 /// The parties of `workspace`, as the accounts keep them (`only` one of them, if given).
-async fn parties(accounts: &Db, workspace: Id, only: Option<Id>) -> ApiResult<Vec<Party>> {
+async fn parties(accounts: &Db, workspace: OldId, only: Option<OldId>) -> ApiResult<Vec<Party>> {
     let conn = accounts.conn().await;
     let sql = format!(
         "SELECT {PARTY_COLUMNS} FROM users u JOIN workspace_members m ON m.user_id = u.id
@@ -560,7 +555,7 @@ async fn parties(accounts: &Db, workspace: Id, only: Option<Id>) -> ApiResult<Ve
 /// Writes into a workspace's database (`db`, the workspace `workspace`) its copy of its parties (all of them, or the one
 /// given) as the accounts keep them: their row in its `users`, with their role there. A party it has not seen yet is
 /// added; one it has keeps what only it keeps (when they were last here, whether they share their drafts live).
-pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: Id, only: Option<Id>) -> ApiResult<()> {
+pub async fn mirror_parties(accounts: &Db, db: &Db, workspace: OldId, only: Option<OldId>) -> ApiResult<()> {
     let parties = parties(accounts, workspace, only).await?;
     let conn = db.conn().await;
     for p in parties {
@@ -638,7 +633,7 @@ pub async fn mirror_grants(accounts: &Db, db: &Db) -> ApiResult<()> {
 // People and agents.
 
 /// A person's id, by their username (an agent is no person).
-pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Option<Id>> {
+pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Option<OldId>> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT id FROM users WHERE username = ?1 AND is_agent = 0", [username]).await?;
     Ok(match rows.next().await? {
@@ -649,11 +644,11 @@ pub async fn person_by_username(accounts: &Db, username: &str) -> ApiResult<Opti
 
 /// Whether a person's username is taken on the server (by anyone but `except`), or a workspace's agent has it as its
 /// handle. One given up is free at once.
-pub async fn username_taken(accounts: &Db, username: &str, except: Option<Id>) -> ApiResult<bool> {
+pub async fn username_taken(accounts: &Db, username: &str, except: Option<OldId>) -> ApiResult<bool> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT id FROM users WHERE username = ?1", [username]).await?;
     while let Some(row) = rows.next().await? {
-        if Some(row.get::<Id>(0)?) != except {
+        if Some(row.get::<OldId>(0)?) != except {
             return Ok(true);
         }
     }
@@ -668,7 +663,7 @@ pub async fn people_count(accounts: &Db) -> ApiResult<i64> {
 }
 
 /// How many people `workspace` has.
-pub async fn people_count_in(accounts: &Db, workspace: Id) -> ApiResult<i64> {
+pub async fn people_count_in(accounts: &Db, workspace: OldId) -> ApiResult<i64> {
     let conn = accounts.conn().await;
     let mut rows = conn
         .query(
@@ -694,7 +689,7 @@ pub struct Change<'a> {
 
 /// Changes a party's account (see `Change`), all of it or nothing. The workspaces' copies are written by the caller
 /// (`Installation::mirror`).
-pub async fn change(accounts: &Db, user: Id, change: Change<'_>) -> ApiResult<()> {
+pub async fn change(accounts: &Db, user: OldId, change: Change<'_>) -> ApiResult<()> {
     let conn = accounts.conn().await;
     conn.execute("BEGIN", ()).await?;
     let changed = async {
@@ -739,7 +734,7 @@ pub async fn change(accounts: &Db, user: Id, change: Change<'_>) -> ApiResult<()
 }
 
 /// Whether another account than `user` linked the GitHub account numbered `github_id`.
-pub async fn github_taken(accounts: &Db, github_id: i64, user: Id) -> ApiResult<bool> {
+pub async fn github_taken(accounts: &Db, github_id: i64, user: OldId) -> ApiResult<bool> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT 1 FROM users WHERE github_id = ?1 AND id <> ?2", (github_id, user)).await?;
     Ok(rows.next().await?.is_some())
@@ -751,10 +746,10 @@ pub async fn add_person(
     conn: &turso::Connection,
     username: &str,
     display_name: &str,
-    workspace: Id,
+    workspace: OldId,
     role: Role,
     created: i64,
-) -> turso::Result<Id> {
+) -> turso::Result<OldId> {
     conn.execute(
         "INSERT INTO users (username, display_name, is_agent, created_at) VALUES (?1, ?2, 0, ?3)",
         (username, display_name, created),
@@ -772,12 +767,12 @@ pub async fn add_person(
 
 /// Puts a party who has an account in `workspace` with `role` (or changes their role there). An agent belongs to one
 /// workspace only, the one it was made in: it is refused in any other (and anywhere, once removed).
-pub async fn join(accounts: &Db, workspace: Id, user: Id, role: Role) -> ApiResult<()> {
+pub async fn join(accounts: &Db, workspace: OldId, user: OldId, role: Role) -> ApiResult<()> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT is_agent, workspace_id FROM users WHERE id = ?1", [user]).await?;
     if let Some(row) = rows.next().await?
         && row.get::<i64>(0)? != 0
-        && row.get::<Option<Id>>(1)? != Some(workspace)
+        && row.get::<Option<OldId>>(1)? != Some(workspace)
     {
         return Err(ApiError::Forbidden("An agent belongs to one workspace only: it cannot join another.".into()));
     }
@@ -810,7 +805,7 @@ pub async fn agent_handle_taken(accounts: &Db, handle: &str) -> ApiResult<bool> 
 }
 
 /// The agents of `workspace`, by id.
-pub async fn agents_of(accounts: &Db, workspace: Id) -> ApiResult<Vec<Id>> {
+pub async fn agents_of(accounts: &Db, workspace: OldId) -> ApiResult<Vec<OldId>> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT id FROM users WHERE is_agent = 1 AND workspace_id = ?1 ORDER BY id", [workspace]).await?;
     let mut all = Vec::new();
@@ -821,7 +816,7 @@ pub async fn agents_of(accounts: &Db, workspace: Id) -> ApiResult<Vec<Id>> {
 }
 
 /// Makes the agent `username` of `workspace` (its name `display_name`), in it as an agent. Answers its id.
-pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_name: &str) -> ApiResult<Id> {
+pub async fn add_agent(accounts: &Db, workspace: OldId, username: &str, display_name: &str) -> ApiResult<OldId> {
     let created = now();
     let conn = accounts.conn().await;
     conn.execute("BEGIN", ()).await?;
@@ -856,7 +851,7 @@ pub async fn add_agent(accounts: &Db, workspace: Id, username: &str, display_nam
 /// Takes the agent `agent` out of `workspace` for good (a head removed it): it is no longer a party there, its handle is
 /// free again (it is kept as `<handle>~<id>`, which no one can choose; what it made under its handle stays its own, see
 /// `handle_history`), and the workspace's copy keeps its row, marked removed, so its messages still show who wrote them.
-pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> ApiResult<()> {
+pub async fn remove_agent(accounts: &Db, db: &Db, workspace: OldId, agent: OldId) -> ApiResult<()> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT username FROM users WHERE id = ?1 AND is_agent = 1", [agent]).await?;
     let Some(row) = rows.next().await? else { return Err(ApiError::NotFound("There is no such agent.".into())) };
@@ -890,7 +885,7 @@ pub async fn remove_agent(accounts: &Db, db: &Db, workspace: Id, agent: Id) -> A
 
 /// A party as the accounts keep them, with their role in `workspace` (else a member's), for an answer outside any
 /// workspace's copy (signing in, say).
-pub async fn user(accounts: &Db, workspace: Option<Id>, id: Id) -> ApiResult<Option<User>> {
+pub async fn user(accounts: &Db, workspace: Option<OldId>, id: OldId) -> ApiResult<Option<User>> {
     let conn = accounts.conn().await;
     let mut rows = conn
         .query(
@@ -923,7 +918,7 @@ pub async fn user(accounts: &Db, workspace: Option<Id>, id: Id) -> ApiResult<Opt
 // Sessions and invites.
 
 /// The person a session (by its token's hash) is open for, if it is.
-pub async fn session_user(accounts: &Db, hash: &str) -> ApiResult<Option<Id>> {
+pub async fn session_user(accounts: &Db, hash: &str) -> ApiResult<Option<OldId>> {
     let conn = accounts.conn().await;
     let mut rows = conn.query("SELECT user_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2", (hash, now())).await?;
     Ok(match rows.next().await? {
@@ -933,7 +928,7 @@ pub async fn session_user(accounts: &Db, hash: &str) -> ApiResult<Option<Id>> {
 }
 
 /// An invite still open (by its token's hash): its workspace.
-pub async fn open_invite(accounts: &Db, hash: &str) -> ApiResult<Option<Id>> {
+pub async fn open_invite(accounts: &Db, hash: &str) -> ApiResult<Option<OldId>> {
     let conn = accounts.conn().await;
     let mut rows = conn
         .query("SELECT workspace_id FROM invites WHERE token_hash = ?1 AND used_by IS NULL AND expires_at > ?2", (hash, now()))
@@ -946,7 +941,7 @@ pub async fn open_invite(accounts: &Db, hash: &str) -> ApiResult<Option<Id>> {
 
 /// Makes the ids a new workspace's database gives start at its own (`id_base`): each table with ids of its own is told
 /// it gave `id_base` last.
-pub async fn seed_ids(db: &Db, id_base: Id) -> ApiResult<()> {
+pub async fn seed_ids(db: &Db, id_base: OldId) -> ApiResult<()> {
     if id_base == 0 {
         return Ok(());
     }
@@ -1012,7 +1007,7 @@ mod tests {
             workspaces(&state.accounts).await.unwrap(),
             [WorkspaceRow { id: 1, slug: slug.clone(), name, folder: "atlas".into(), id_base: 0, archived_at: None }]
         );
-        assert_eq!((state.workspace.id, state.workspace.slug(), state.workspace.id_base), (1, slug, 0));
+        assert_eq!((state.workspace.id, state.workspace.slug()), (1, slug));
         // A second start makes none again.
         drop(state);
         let state = crate::open_workspace(layout).await.unwrap();
@@ -1040,8 +1035,6 @@ mod tests {
             .unwrap();
         assert_eq!(count(&db, "SELECT MAX(id) FROM channels").await, ID_SPAN + 1);
         assert_eq!(count(&db, "SELECT MAX(id) FROM messages").await, ID_SPAN + 1);
-        assert_eq!(workspace_of_id(ID_SPAN + 1), 2);
-        assert_eq!(workspace_of_id(42), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -1090,7 +1083,7 @@ mod tests {
         let path = folder.join(FILE).to_string_lossy().into_owned();
         // Before migration 10: an agent given two (two heads at once), another one, and two of before (no agent).
         let older = Db::open_with_before(&path, ACCOUNT_MIGRATIONS, 10).await.unwrap();
-        let row = |id: Id, workspace: Id, agent: &str| {
+        let row = |id: OldId, workspace: OldId, agent: &str| {
             format!(
                 "INSERT INTO providers (id, workspace_id, agent_id, name, kind, url, created_by, created_at, updated_at)
                  VALUES ({id}, {workspace}, {agent}, 'P', 'ollama', 'http://127.0.0.1:11434/v1', 1, 0, 0);"
@@ -1105,7 +1098,7 @@ mod tests {
             let mut rows = conn.query("SELECT id FROM providers ORDER BY id", ()).await.unwrap();
             let mut ids = Vec::new();
             while let Some(row) = rows.next().await.unwrap() {
-                ids.push(row.get::<Id>(0).unwrap());
+                ids.push(row.get::<OldId>(0).unwrap());
             }
             ids
         };
@@ -1183,8 +1176,8 @@ mod tests {
         let accounts = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
         // Each row: whose, the handle, since, until, whether from the account's making, whether its end was guessed, and
         // the agent's workspace.
-        type Row = (Id, String, i64, Option<i64>, bool, bool, Option<Id>);
-        type Given<'a> = (Id, &'a str, i64, Option<i64>, bool, bool, Option<Id>);
+        type Row = (OldId, String, i64, Option<i64>, bool, bool, Option<OldId>);
+        type Given<'a> = (OldId, &'a str, i64, Option<i64>, bool, bool, Option<OldId>);
         let held = async || {
             let mut rows = accounts
                 .conn()
@@ -1363,7 +1356,7 @@ mod tests {
         ];
         // Each row: whose, the handle, since, until, whether its end was guessed, whether from the account's making, and
         // when a start last saw it held.
-        type Row = (Id, String, i64, Option<i64>, bool, bool, Option<i64>);
+        type Row = (OldId, String, i64, Option<i64>, bool, bool, Option<i64>);
         let held = async || {
             let conn = accounts.conn().await;
             let mut rows = conn

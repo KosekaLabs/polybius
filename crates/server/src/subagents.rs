@@ -25,7 +25,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{DEFAULT_SUBAGENTS, Id, MIN_SUBAGENTS, SubagentLimit, User};
+use polybius_protocol::{DEFAULT_SUBAGENTS, OldId, MIN_SUBAGENTS, SubagentLimit, User};
 use serde_json::{Value, json};
 
 use crate::{
@@ -36,14 +36,14 @@ use crate::{
     
 };
 
-fn key(agent: Id) -> String {
+fn key(agent: OldId) -> String {
     format!("agent_subagents_{agent}")
 }
 
 /// How many subagents `agent` may run at once.
 /// (At least `MIN_SUBAGENTS`, whatever was kept before there was a least: every agent runs the review a task needs
 /// before it is closed, see `tasks`.)
-pub async fn limit(state: &AppState, agent: Id) -> u32 {
+pub async fn limit(state: &AppState, agent: OldId) -> u32 {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
     kept.and_then(|n| n.parse::<u32>().ok()).unwrap_or(DEFAULT_SUBAGENTS).max(MIN_SUBAGENTS)
 }
@@ -60,7 +60,7 @@ enum Stage {
 #[derive(Default)]
 struct Ledger {
     /// Each subagent, by the id of the tool use that started it: its agent and its stage.
-    uses: HashMap<String, (Id, Stage)>,
+    uses: HashMap<String, (OldId, Stage)>,
     /// The background tasks of subagents, by task id, with their tool use's id (their ends may name only the task).
     tasks: HashMap<String, String>,
     /// What each was started for, as its tool use said (shown by the agent's `session` tool).
@@ -70,14 +70,14 @@ struct Ledger {
     /// Each agent's subagents that ran to their end, by when each began, the latest last (at most `FINISHED_KEPT`):
     /// when each began, what it was started for, and the task it was counted for as its review, if it was. A task is
     /// closed only once one ran since it began, counted for no other (see `review_for`).
-    finished: HashMap<Id, std::collections::VecDeque<Finished>>,
+    finished: HashMap<OldId, std::collections::VecDeque<Finished>>,
 }
 
 /// A subagent that ran to its end: its agent, when it began (ms), what it was started for, and the task it reviewed,
 /// once counted for one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
-    pub agent: Id,
+    pub agent: OldId,
     /// Its tool use's id, which tells it from any other (empty: kept before ids were, told by the rest).
     pub id: String,
     pub began: i64,
@@ -98,7 +98,7 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
 impl Ledger {
     /// How many subagents count against the limit (those let in or in the background), but `except`; only the agent
     /// `of`'s, if given (each agent's limit is for its own subagents).
-    fn at_work(&self, except: Option<&str>, of: Option<Id>) -> usize {
+    fn at_work(&self, except: Option<&str>, of: Option<OldId>) -> usize {
         self.uses
             .iter()
             .filter(|(id, (_, stage))| *stage != Stage::Asked && Some(id.as_str()) != except)
@@ -141,7 +141,7 @@ impl Ledger {
     }
 
     /// What one event of the agent `agent`'s harness says of its subagents.
-    fn took(&mut self, agent: Id, event: &HarnessEvent) {
+    fn took(&mut self, agent: OldId, event: &HarnessEvent) {
         match event {
             // (A subagent's own tool uses start nothing: subagents have none.)
             HarnessEvent::Tool { id: Some(id), kind: ToolKind::Subagent { description }, own: true } => {
@@ -181,7 +181,7 @@ impl Ledger {
 }
 
 /// Takes one event of what the agent `agent`'s harness says as it works.
-pub fn took(agent: Id, event: &HarnessEvent) {
+pub fn took(agent: OldId, event: &HarnessEvent) {
     if let HarnessEvent::Tasks(listed) = event {
         let mut all = tasks();
         let before = all.remove(&agent).unwrap_or_default();
@@ -202,7 +202,7 @@ pub fn took(agent: Id, event: &HarnessEvent) {
 }
 
 /// Each agent's session's background tasks, as its harness last listed them, with when each was first seen (ms).
-type Tasks = HashMap<Id, Vec<(BackgroundTask, i64)>>;
+type Tasks = HashMap<OldId, Vec<(BackgroundTask, i64)>>;
 static TASKS: LazyLock<Mutex<Tasks>> = LazyLock::new(Mutex::default);
 
 fn tasks() -> std::sync::MutexGuard<'static, Tasks> {
@@ -211,13 +211,13 @@ fn tasks() -> std::sync::MutexGuard<'static, Tasks> {
 
 /// The background tasks of the agent `agent`'s session (its commands and its subagents), with when each was first
 /// seen: for its `session` tool, and a head's view of what it runs (see `running`).
-pub fn tasks_of(agent: Id) -> Vec<(BackgroundTask, i64)> {
+pub fn tasks_of(agent: OldId) -> Vec<(BackgroundTask, i64)> {
     tasks().get(&agent).cloned().unwrap_or_default()
 }
 
 /// The agent `agent`'s subagents at work, and those that ran to their end (the reviews a task may still need, see
 /// `review_for`), as the ledger has them, for a session its keeper holds through a restart (see `restore`).
-pub fn snapshot(agent: Id) -> Value {
+pub fn snapshot(agent: OldId) -> Value {
     let ledger = ledger();
     let finished: Vec<Value> = ledger
         .finished
@@ -252,7 +252,7 @@ pub fn snapshot(agent: Id) -> Value {
 /// Puts back the agent `agent`'s subagents at work as `snapshot` kept them, and those that ran to their end: the server
 /// back from a restart counts them, knows when they end, and still has the reviews they gave. (A snapshot from before
 /// the finished were kept is the list of those at work alone.)
-pub fn restore(agent: Id, kept: &Value) {
+pub fn restore(agent: OldId, kept: &Value) {
     let mut ledger = ledger();
     let uses = kept.as_array().or_else(|| kept["uses"].as_array());
     for finished in kept["finished"].as_array().into_iter().flatten() {
@@ -282,7 +282,7 @@ pub fn restore(agent: Id, kept: &Value) {
 }
 
 /// The agent `agent`'s harness stopped: its subagents went with it.
-pub fn ended(agent: Id) {
+pub fn ended(agent: OldId) {
     // (Its commands still running in the background were cut with it: its next turn is told, see `bash_gate`.)
     let gone = tasks().remove(&agent);
     if let Some(gone) = gone {
@@ -300,7 +300,7 @@ pub fn ended(agent: Id) {
 /// counted for this one from now on (see `unreview` should the task not close after all), which the caller writes into
 /// the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there is
 /// none.
-pub fn review_for(agent: Id, since: i64, task: &str) -> Option<Finished> {
+pub fn review_for(agent: OldId, since: i64, task: &str) -> Option<Finished> {
     let mut ledger = ledger();
     let found = ledger
         .finished
@@ -313,7 +313,7 @@ pub fn review_for(agent: Id, since: i64, task: &str) -> Option<Finished> {
 }
 
 /// The task `task` did not close after all: the review counted for it may count for it, or another, again.
-pub fn unreview(agent: Id, task: &str) {
+pub fn unreview(agent: OldId, task: &str) {
     let mut ledger = ledger();
     for finished in ledger.finished.get_mut(&agent).into_iter().flatten().filter(|f| f.reviewed.as_deref() == Some(task)) {
         finished.reviewed = None;
@@ -322,14 +322,14 @@ pub fn unreview(agent: Id, task: &str) {
 
 /// Says that a subagent of the agent `agent` ran to its end, from `began` (in tests, which have no harness).
 #[cfg(test)]
-pub fn finished(agent: Id, began: i64, description: &str) {
+pub fn finished(agent: OldId, began: i64, description: &str) {
     ledger().keep_finished(Finished { agent, id: String::new(), began, description: description.to_owned(), reviewed: None });
 }
 
 /// Lets the subagent of the tool use `id` (the agent `agent`'s) start if fewer than `limit` of its are at work,
 /// counting it from then on; else says how many are. Without an id, it is let in only if there is room, and not counted
 /// until it is seen.
-fn admit(agent: Id, id: Option<&str>, limit: u32) -> Result<(), usize> {
+fn admit(agent: OldId, id: Option<&str>, limit: u32) -> Result<(), usize> {
     let mut ledger = ledger();
     let at_work = ledger.at_work(id, Some(agent));
     if at_work >= usize::try_from(limit).unwrap_or(usize::MAX) {
@@ -348,13 +348,13 @@ pub fn at_work() -> usize {
 }
 
 /// How many of the agent `agent`'s subagents are at work now, wherever it works.
-pub fn at_work_of(agent: Id) -> usize {
+pub fn at_work_of(agent: OldId) -> usize {
     ledger().at_work(None, Some(agent))
 }
 
 /// The subagents at work (let in, or in the background) in the agent `agent`'s session, each with what it was started
 /// for and whether it runs in the background: for its `session` tool.
-pub fn running_of(agent: Id) -> Vec<(String, bool)> {
+pub fn running_of(agent: OldId) -> Vec<(String, bool)> {
     let ledger = ledger();
     let mut found: Vec<(String, bool)> = ledger
         .uses
@@ -370,7 +370,7 @@ pub fn running_of(agent: Id) -> Vec<(String, bool)> {
 }
 
 /// What the agent is told of its limit as a turn begins.
-pub async fn told(state: &AppState, agent: Id) -> String {
+pub async fn told(state: &AppState, agent: OldId) -> String {
     let limit = limit(state, agent).await;
     let running = at_work_of(agent);
     format!(
@@ -383,7 +383,7 @@ pub async fn told(state: &AppState, agent: Id) -> String {
 
 /// The gate's question, as the server answers it for the agent `agent`'s session: the hook's own input, as the harness
 /// gave it (the id of the subagent tool's use).
-pub async fn decide(state: &AppState, agent: Id, request: &Value) -> Value {
+pub async fn decide(state: &AppState, agent: OldId, request: &Value) -> Value {
     let limit = limit(state, agent).await;
     // (Only its own count: each agent's limit is for its subagents, whatever other agents run.)
     match admit(agent, request["tool_use_id"].as_str(), limit) {
@@ -431,7 +431,7 @@ pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
 }
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     // (Not one a head removed.)
     crate::agents::agent_by_id(state, id).await
@@ -441,7 +441,7 @@ async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<SubagentLimit>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(SubagentLimit { max: limit(&state, agent.id).await }))
@@ -452,7 +452,7 @@ pub async fn view(
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<SubagentLimit>,
 ) -> ApiResult<Json<SubagentLimit>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn a_session_s_background_tasks_are_kept_with_when_each_began() {
         use crate::harness::BackgroundTask;
-        let seat: Id = 88_002;
+        let seat: OldId = 88_002;
         let task = |id: &str, kind: &str| BackgroundTask { id: id.into(), kind: kind.into(), description: id.into() };
         took(seat, &HarnessEvent::Tasks(vec![task("b1", "local_bash")]));
         let first = tasks_of(seat);
@@ -491,7 +491,7 @@ mod tests {
 
     impl Ledger {
         /// What one event of Claude Code's says of its subagents (read through its driver, see `harness::claude_code`).
-        fn saw(&mut self, place: Id, event: &Value) {
+        fn saw(&mut self, place: OldId, event: &Value) {
             for event in crate::harness::claude_code::events(event) {
                 self.took(place, &event);
             }
@@ -499,7 +499,7 @@ mod tests {
     }
 
     /// Takes one event of what Claude Code says as the agent `place` works.
-    fn saw(place: Id, event: &Value) {
+    fn saw(place: OldId, event: &Value) {
         ledger().saw(place, event);
     }
 
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn subagents_are_let_in_up_to_the_limit_and_counted_until_they_end() {
         let mut ledger = Ledger::default();
-        let here: Id = 7;
+        let here: OldId = 7;
         // Three asked for at once, with a limit of two: the first two are let in, the third refused.
         ledger.saw(here, &uses(&["a", "b", "c"]));
         assert_eq!(ledger.at_work(None, None), 0);
@@ -582,7 +582,7 @@ mod tests {
         );
         assert_eq!(ledger.at_work(None, None), 1);
         // Each agent's limit counts its own, another agent's in the same place apart.
-        let there: Id = 8;
+        let there: OldId = 8;
         ledger.uses.insert("g".into(), (there, Stage::Running));
         assert_eq!((ledger.at_work(None, Some(7)), ledger.at_work(None, Some(8))), (1, 1));
         assert_eq!(ledger.at_work(None, None), 2);
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn only_a_subagent_that_ran_to_its_end_without_error_is_kept_finished() {
         let mut ledger = Ledger::default();
-        let here: Id = 7;
+        let here: OldId = 7;
         let failed = |id: &str| {
             json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [
                 { "type": "tool_result", "tool_use_id": id, "content": "API Error", "is_error": true }
@@ -641,8 +641,8 @@ mod tests {
 
     #[test]
     fn the_sidebar_counts_subagents_only() {
-        let place: Id = 9_903_001;
-        let other: Id = 9_903_002;
+        let place: OldId = 9_903_001;
+        let other: OldId = 9_903_002;
         let started = |task: &str, id: &str, kind: &str| {
             json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": id, "task_type": kind,
                     "is_backgrounded": true })

@@ -7,7 +7,7 @@
 //! + (`parties.rs`).
 
 use polybius_protocol::{
-    AddMember, Channel, ChannelKind, EditChannel, Event, Id, NewChannel, Role, Versioning, access::Act,
+    AddMember, Channel, ChannelKind, EditChannel, Event, OldId, NewChannel, Role, Versioning, access::Act,
     channel_display_name,
 };
 use sycamore::prelude::*;
@@ -25,7 +25,7 @@ use crate::{
 /// Someone to choose (to invite, to talk with): a pill with their picture, names and role.
 pub fn person_pill(
     store: Store,
-    user_id: Id,
+    user_id: OldId,
     chosen: impl Fn() -> bool + Copy + 'static,
     on_click: impl Fn() + 'static,
 ) -> View {
@@ -153,7 +153,7 @@ fn new_channel(store: Store) -> View {
     let topic = create_signal(String::new());
     let chosen_icon = create_signal(None::<String>); // a hash, until one is chosen
     let picking = create_signal(false);
-    let invited = create_signal(Vec::<Id>::new());
+    let invited = create_signal(Vec::<OldId>::new());
     let versioning = create_signal(Versioning::default());
     let busy = create_signal(false);
     let me = store.me_id();
@@ -264,7 +264,7 @@ fn icon_button(picking: Signal<bool>, locked: bool, face: View) -> View {
 
 /// The channel's picture, in its settings (`ui::picture_editor`): uploaded (made square, as a profile picture is),
 /// changed or removed. `face` shows it (or its icon).
-fn channel_picture(store: Store, id: Id, has_picture: ReadSignal<bool>, face: View) -> View {
+fn channel_picture(store: Store, id: OldId, has_picture: ReadSignal<bool>, face: View) -> View {
     let uploading = create_signal(false);
     let on_picture = move |e: web_sys::Event| {
         let Some(file) = picked_file(&e) else { return };
@@ -299,7 +299,7 @@ fn channel_picture(store: Store, id: Id, has_picture: ReadSignal<bool>, face: Vi
 }
 
 /// Makes someone in the channel one of its leads, or no longer (its leads and the heads).
-fn set_lead(store: Store, id: Id, user_id: Id, leads: bool) {
+fn set_lead(store: Store, id: OldId, user_id: OldId, leads: bool) {
     spawn_local(async move {
         let path = format!("/api/channels/{id}/leads/{user_id}");
         let done = if leads { api::put::<Channel>(&path, &()).await } else { api::delete::<Channel>(&path).await };
@@ -312,7 +312,7 @@ fn set_lead(store: Store, id: Id, user_id: Id, leads: bool) {
 
 /// Who leads the channel (its leads and the heads see it): each person in it, with a Lead switch. It keeps one lead at
 /// least, so the last one's switch is refused.
-fn leads_section(store: Store, id: Id) -> View {
+fn leads_section(store: Store, id: OldId) -> View {
     let me = store.me_id();
     let people = create_selector(move || {
         let Some(channel) = store.channel(id) else { return Vec::new() };
@@ -348,7 +348,7 @@ fn leads_section(store: Store, id: Id) -> View {
 
 /// Where the channel sits among the channels, for everyone (a head only): a place up or down, from the keyboard as
 /// well, as dragging it in the sidebar does (`public/ui/reorder.js`).
-fn place_in_list(store: Store, id: Id) -> View {
+fn place_in_list(store: Store, id: OldId) -> View {
     let place = create_selector(move || {
         let ids = store.channel_ids();
         ids.iter().position(|c| *c == id).map(|i| (i, ids.len()))
@@ -388,7 +388,7 @@ fn place_in_list(store: Store, id: Id) -> View {
 
 /// Shows a channel's details and settings in the stage, as a direct conversation shows its profile: the channel opens
 /// (if another was), on its details; the Chat segment of its header's toggle brings the conversation back.
-pub fn open_details(store: Store, id: Id) {
+pub fn open_details(store: Store, id: OldId) {
     if store.current.get_untracked() != Some(id) || store.screen.get_untracked() != crate::store::Screen::Chat {
         store.open(id);
     }
@@ -396,7 +396,7 @@ pub fn open_details(store: Store, id: Id) {
 }
 
 /// From the channel's header: its details, or back to its conversation from them.
-pub fn toggle_details(store: Store, id: Id) {
+pub fn toggle_details(store: Store, id: OldId) {
     if store.pane.get_untracked() == Pane::Details && store.current.get_untracked() == Some(id) {
         crate::ui::cross_fade(move || store.pane.set(Pane::Chat));
     } else {
@@ -408,7 +408,7 @@ pub fn toggle_details(store: Store, id: Id) {
 /// anyone in it sees (its people, its files, its versioning).
 /// Its display name, picture or icon and topic, who leads it, its folder, its people, and for a head its place among the
 /// channels: its leads and the heads change them; the others see them.
-pub(crate) fn channel_settings(store: Store, id: Id) -> View {
+pub(crate) fn channel_settings(store: Store, id: OldId) -> View {
     let Some(channel) = store.channel(id).filter(|c| c.kind == ChannelKind::Channel) else {
         return view! { p(class="text-sm text-muted") { (tr("This channel is gone.")) } };
     };
@@ -466,7 +466,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
             }
         });
     };
-    let invite = move |user_id: Id| {
+    let invite = move |user_id: OldId| {
         spawn_local(async move {
             match api::post::<Channel>(&format!("/api/channels/{id}/members"), &AddMember { user_id }).await {
                 Ok(channel) => store.apply(Event::ChannelUpdated(channel)),
@@ -474,7 +474,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
             }
         });
     };
-    let remove = move |user_id: Id| {
+    let remove = move |user_id: OldId| {
         let leaving = user_id == me;
         let question = if leaving {
             tr("Leave this channel? You will need someone in it to invite you back.")

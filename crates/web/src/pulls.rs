@@ -3,7 +3,7 @@
 //! makes in the conversation, whose thread is its discussion.
 
 use polybius_protocol::{
-    Compare, EditPull, Id, LineComment, MergeMethod, MergePull, Mergeable, NewPull, NewReview, PullRequest, PullState,
+    Compare, EditPull, OldId, LineComment, MergeMethod, MergePull, Mergeable, NewPull, NewReview, PullRequest, PullState,
     PullView, RepositoryView, Side, Verdict,
 };
 use sycamore::prelude::*;
@@ -53,12 +53,12 @@ fn reviews_summary(pull: &PullRequest) -> String {
     }
 }
 
-fn name_of(store: Store, user: Id) -> String {
+fn name_of(store: Store, user: OldId) -> String {
     store.user(user).map_or_else(|| tr("Someone").to_owned(), |u| u.display_name)
 }
 
 /// The repository's pull requests: the open ones, or the merged and closed ones.
-pub fn list(store: Store, channel: Id) -> View {
+pub fn list(store: Store, channel: OldId) -> View {
     let pulls = create_signal(Load::<Vec<PullRequest>>::Loading);
     let showing_open = create_signal(true);
     // Of answers that cross, only the latest request's counts.
@@ -166,7 +166,7 @@ fn row(store: Store, pull: PullRequest) -> View {
 /// bring before it is opened.
 pub fn new_pull(
     store: Store,
-    channel: Id,
+    channel: OldId,
     info: Signal<Load<RepositoryView>>,
     shown: String,
     source: Option<String>,
@@ -358,7 +358,7 @@ fn mergeable_line(mergeable: &Mergeable, pull: Option<&PullRequest>) -> View {
 
 /// One pull request: its title and state, what it is for, its reviews, merging it, and what it brings (its commits and
 /// its changes).
-pub fn pull(store: Store, channel: Id, id: Id) -> View {
+pub fn pull(store: Store, channel: OldId, id: OldId) -> View {
     let view_data = create_signal(Load::<PullView>::Loading);
     let asked = create_signal(0u32);
     create_effect(move || {
@@ -486,8 +486,8 @@ pub fn pull(store: Store, channel: Id, id: Id) -> View {
     });
     let root = create_node_ref();
     let comments = choices.comments;
-    let read = move |sought: &Id| comments.with(|all| all.iter().any(|c| c.message.id == *sought));
-    crate::ui::light_up(store.code_focus, root, "data-comment", Id::to_string, read, None, web_sys::ScrollBehavior::Smooth);
+    let read = move |sought: &OldId| comments.with(|all| all.iter().any(|c| c.message.id == *sought));
+    crate::ui::light_up(store.code_focus, root, "data-comment", OldId::to_string, read, None, web_sys::ScrollBehavior::Smooth);
     let body = move || match (shown.get_clone(), failed.get_clone()) {
         (Some(view), _) => untrack(|| pull_body(store, view, choices)),
         (None, Some(message)) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },
@@ -772,7 +772,7 @@ fn pull_body(store: Store, view: PullView, choices: Choices) -> View {
 
 /// What a pull request brings: its commits, and its changes with the comments on their lines (in the thread of its card,
 /// `thread`).
-fn what_it_brings(store: Store, channel: Id, thread: Id, open: bool, compare: Option<Compare>, choices: Choices) -> View {
+fn what_it_brings(store: Store, channel: OldId, thread: OldId, open: bool, compare: Option<Compare>, choices: Choices) -> View {
     let Choices { tab, changes, comments, writing, comment_draft, sending, .. } = choices;
     let review = Review { store, channel, thread, changes, comments, writing, draft: comment_draft, sending };
     match compare {

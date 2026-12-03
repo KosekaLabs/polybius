@@ -41,7 +41,7 @@ use std::{
 
 use axum::{Json, extract::State};
 use polybius_protocol::{
-    Id, UpdateNotice, UpdateState, User,
+    OldId, UpdateNotice, UpdateState, User,
     words::{Words, counted, words},
 };
 use serde::{Deserialize, Serialize};
@@ -215,12 +215,12 @@ struct Restart {
     /// For a recovery, the commit of the version that did not start.
     #[serde(default)]
     failed: Option<String>,
-    by: Id,
+    by: OldId,
     #[serde(default)]
     starts: u32,
     /// For whom the agent updated, when it did.
     #[serde(default)]
-    asked_by: Option<Id>,
+    asked_by: Option<OldId>,
     /// For an update, the program it put in place (see `rollback::Identity`), kept while its restart is under way: a
     /// start of another program (the version before, put back by hand, or by a start of an earlier version that wrote
     /// its record after the exchange and stopped in between) is not one of the version it installed failing.
@@ -729,7 +729,7 @@ fn failed_words(at: &str, version: &str, problem: &str, log: &str) -> String {
 async fn run(
     state: &AppState,
     who: &User,
-    asker: Option<Id>,
+    asker: Option<OldId>,
     ready: Ready,
     started_at: i64,
     doing: Words,
@@ -847,7 +847,7 @@ async fn obtain(state: &AppState, ready: &Ready, log: &Path, started_at: i64) ->
 async fn install(
     state: &AppState,
     who: &User,
-    asker: Option<Id>,
+    asker: Option<OldId>,
     ready: &Ready,
     obtained: &Obtained,
     started_at: i64,
@@ -3359,7 +3359,7 @@ fn outcome(restart: &Restart) -> Words {
 pub async fn restart_said(state: &AppState) -> String {
     let Some(restart) = read_record(&state.layout).restart else { return "restarted on the server".to_owned() };
     let what = lowered(&outcome(&restart).english());
-    let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
+    let user = |id: OldId| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
     let asker = match restart.asked_by {
         Some(id) => user(id).await,
         None => None,
@@ -3638,7 +3638,7 @@ pub(crate) mod tests {
         assert_eq!(stamped(&beside(&web, ".new")).as_deref(), Some(commit));
         let in_place = || (std::fs::read_to_string(&exe).unwrap(), std::fs::read_to_string(web.join("index.html")).unwrap());
         // The agent is at work in a conversation, with a task in the background.
-        let place: polybius_protocol::Id = 9111;
+        let place: polybius_protocol::OldId = 9111;
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let focus = crate::jobs::Context::new((9111, None), 7, None);
         // (Spawned bare, no task following it: what Polybius tells it goes in, queued nowhere.)

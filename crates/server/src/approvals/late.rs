@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 use serde_json::Value;
 
 use super::{PERMISSION, TERMINAL, lowercase_first};
@@ -27,7 +27,7 @@ const WAIT_AT_MOST: Duration = Duration::from_secs(30 * 60);
 /// gave (a terminal's snapshot, approved, from when agents asked for those).
 #[derive(Debug, Clone)]
 pub(crate) struct Kept {
-    pub id: Id,
+    pub id: OldId,
     pub kind: String,
     pub action: String,
     pub summary: String,
@@ -35,16 +35,16 @@ pub(crate) struct Kept {
     pub decided_by: Option<String>,
     pub decided_at: Option<i64>,
     pub made_at: i64,
-    pub agent: Option<Id>,
-    pub asked_by: Option<Id>,
-    pub asked_in: Id,
-    pub asked_thread: Option<Id>,
+    pub agent: Option<OldId>,
+    pub asked_by: Option<OldId>,
+    pub asked_in: OldId,
+    pub asked_thread: Option<OldId>,
     pub result: Option<String>,
 }
 
 impl Kept {
     /// A terminal's read: which terminal (its id and name), whether it had ended, and how many of its last lines.
-    pub fn terminal(&self) -> Option<(Id, String, bool, usize)> {
+    pub fn terminal(&self) -> Option<(OldId, String, bool, usize)> {
         if self.kind != TERMINAL {
             return None;
         }
@@ -109,7 +109,7 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
 }
 
 /// A request, by its id.
-pub(super) async fn kept(db: &Db, id: Id) -> ApiResult<Option<Kept>> {
+pub(super) async fn kept(db: &Db, id: OldId) -> ApiResult<Option<Kept>> {
     let conn = db.conn().await;
     let mut rows = conn.query(format!("{KEPT} WHERE r.message_id = ?1 AND r.request_id = ?1"), [id]).await?;
     Ok(match rows.next().await? {
@@ -119,7 +119,7 @@ pub(super) async fn kept(db: &Db, id: Id) -> ApiResult<Option<Kept>> {
 }
 
 /// `agent`'s requests (`one`: only that one), newest first, `limit` at most.
-pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) -> ApiResult<Vec<Kept>> {
+pub(crate) async fn of_agent(db: &Db, agent: OldId, one: Option<OldId>, limit: i64) -> ApiResult<Vec<Kept>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -139,7 +139,7 @@ pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) ->
 
 /// A proposal for the workspace's instructions that `me` approved no longer applies: the agent is told, where it
 /// proposed it.
-pub(super) async fn proposal_outdated(state: &AppState, id: Id, me: &User) {
+pub(super) async fn proposal_outdated(state: &AppState, id: OldId, me: &User) {
     let request = match kept(&state.db, id).await {
         Ok(Some(request)) => request,
         Ok(None) => return,
@@ -161,7 +161,7 @@ pub(super) async fn proposal_outdated(state: &AppState, id: Id, me: &User) {
 /// Tells the agent that made the request `id` what became of it (`said`) where it asked, for whom it asked (else for
 /// `decider`), when it waits on nothing (a proposal for the workspace's instructions): into its session there, its turn
 /// under way or else its next input, never a turn of its own; kept for its `notices` tool.
-pub(super) async fn note(state: &AppState, id: Id, decider: &User, said: &str) {
+pub(super) async fn note(state: &AppState, id: OldId, decider: &User, said: &str) {
     let request = match kept(&state.db, id).await {
         Ok(Some(request)) => request,
         Ok(None) => return,
@@ -177,7 +177,7 @@ pub(super) async fn note(state: &AppState, id: Id, decider: &User, said: &str) {
 
 /// A notice of a late decision, as the tests see it: the agent, the place and the words.
 #[cfg(test)]
-pub(crate) type ToldInTests = (Id, (Id, Option<Id>), String);
+pub(crate) type ToldInTests = (OldId, (OldId, Option<OldId>), String);
 
 /// The notices of late decisions given in the tests, rather than to an agent at work.
 #[cfg(test)]

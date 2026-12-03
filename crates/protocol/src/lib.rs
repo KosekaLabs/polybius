@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod access;
 pub mod handles;
+pub mod id;
 pub mod marks;
 pub mod memory;
 pub mod mirror;
@@ -13,6 +14,7 @@ pub mod titles;
 pub mod words;
 
 pub use access::{Powers, Role};
+pub use id::{Id, Kind, Named, NotAnId};
 pub use place::{Place, follows_thread, mentions, shows};
 
 /// What `GET /api/health` answers: the server is up, and which build it runs.
@@ -102,8 +104,8 @@ impl Mode {
     }
 }
 
-/// Every record is identified by the integer the database gives it.
-pub type Id = i64;
+/// The number a record was identified by before identifiers (see `id`): what is still to become an `Id`.
+pub type OldId = i64;
 
 /// A moment, in milliseconds since the Unix epoch (UTC).
 pub type Timestamp = i64;
@@ -111,7 +113,7 @@ pub type Timestamp = i64;
 /// A member of the workspace, as everyone else sees them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
-    pub id: Id,
+    pub id: OldId,
     /// The handle used in mentions, lowercase, unique in the workspace.
     pub username: String,
     /// The name shown beside messages.
@@ -162,7 +164,7 @@ pub struct Session {
 /// API's, `/api/w/<slug>/…`), its name and picture, their role there, and whether anything there is unread for them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceEntry {
-    pub id: Id,
+    pub id: OldId,
     pub slug: String,
     pub name: String,
     /// The version of its icon (`GET /api/w/<slug>/space/icon?v=`), or none for Polybius's own.
@@ -323,7 +325,7 @@ pub struct AppearanceSignal {
 /// settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownDevice {
-    pub id: Id,
+    pub id: OldId,
     pub name: String,
     pub kind: Device,
     pub appearance: Appearance,
@@ -357,7 +359,7 @@ pub struct DeviceBrowser {
 /// What `POST /api/me/devices/{id}/merge` takes: the device of one's own it becomes one with (its name and kind stay).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MergeDevice {
-    pub into: Id,
+    pub into: OldId,
 }
 
 /// What `POST /api/me/devices/{id}/split` takes: the id of the browser that becomes a device of its own again.
@@ -455,7 +457,7 @@ impl ToolUse {
 /// of where.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyStatus {
-    pub user_id: Id,
+    pub user_id: OldId,
     pub presence: Presence,
     /// The last time they were online, once they have been: when they were last active, by one rule for all (a
     /// person's last use of Polybius before they left; an agent's last turn ending, or the last thing it wrote or
@@ -494,9 +496,9 @@ pub struct PartyStatus {
 /// What a person is doing in a conversation (or a thread in it), as the others there see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlaceActivity {
-    pub channel_id: Id,
-    pub thread_root: Option<Id>,
-    pub user_id: Id,
+    pub channel_id: OldId,
+    pub thread_root: Option<OldId>,
+    pub user_id: OldId,
     pub activity: Activity,
 }
 
@@ -505,9 +507,9 @@ pub struct PlaceActivity {
 /// `visible` and `hidden` when its page shows or hides, and `active` when its person uses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivitySignal {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     pub activity: Activity,
     pub active: bool,
 }
@@ -517,10 +519,10 @@ pub struct ActivitySignal {
 /// their drafts (the default), as a faded bubble at the bottom.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
-    pub user_id: Id,
-    pub channel_id: Id,
+    pub user_id: OldId,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     /// The text, with one U+FFFC object character where each file sits.
     pub body: String,
     /// The files already uploaded for it, in the order of those characters.
@@ -544,14 +546,14 @@ pub struct Draft {
 /// `{"draft": {…}}`. An empty draft, not recording, is gone.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftUpdate {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     #[serde(default)]
     pub body: String,
     /// The uploaded files' ids, in order.
     #[serde(default)]
-    pub attachments: Vec<Id>,
+    pub attachments: Vec<OldId>,
     #[serde(default)]
     pub recording: bool,
     /// The recording under way, for the writer's other devices to show.
@@ -673,7 +675,7 @@ pub struct AgentWakeUps {
     /// The head who turned them on (whose rights they have, and in whose conversation with the agent they happen; the
     /// workspace's first head if none, or if they are no longer a head). Ignored when sent: it is who turns them on.
     #[serde(default)]
-    pub by: Option<Id>,
+    pub by: Option<OldId>,
     /// Whether this agent is the one that works in this workspace (only its wake-ups run). Ignored when sent.
     #[serde(default)]
     pub works: bool,
@@ -938,7 +940,7 @@ pub struct AgentFolder {
     #[serde(default)]
     pub writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<Id>,
+    pub channel: Option<OldId>,
 }
 
 /// What `GET` and `PUT /api/agents/{id}/folders` say and take (the admins only): the server folders an agent reaches,
@@ -973,7 +975,7 @@ pub struct AgentServerRead {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCall {
     pub at: i64,
-    pub asked_by: Id,
+    pub asked_by: OldId,
     pub tool: String,
     pub arguments: String,
     pub outcome: String,
@@ -1009,12 +1011,12 @@ pub fn clean_bio(raw: &str) -> Result<String, &'static str> {
 /// connected is asked apart: `TimeConnected`). The server says only what the one asking shares with them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyProfile {
-    pub party: Id,
+    pub party: OldId,
     /// The projects (channels with a repository) both are in, by name; every project the party is in for a head.
     pub projects: Vec<ChannelName>,
     /// The project the figures are for, if one was chosen.
     #[serde(default)]
-    pub project: Option<Id>,
+    pub project: Option<OldId>,
     /// When each commit counted as theirs was made, oldest first: those of the last 53 weeks (and a day more, for time
     /// zones), each counted once.
     pub commits: Vec<Timestamp>,
@@ -1067,13 +1069,13 @@ pub struct TimeConnected {
 /// when one of its two people leaves, or the one called declines or does not answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
-    pub channel_id: Id,
-    pub started_by: Id,
+    pub channel_id: OldId,
+    pub started_by: OldId,
     pub started_at: Timestamp,
     pub legs: Vec<CallLeg>,
     /// Who is rung: the conversation's people (never an agent) not in it, until they answer, decline, or a while
     /// passes.
-    pub ringing: Vec<Id>,
+    pub ringing: Vec<OldId>,
 }
 
 /// One device in a call: its leg (its page's live connection, unique while the server runs), whose it is, and
@@ -1081,7 +1083,7 @@ pub struct Call {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallLeg {
     pub leg: u64,
-    pub user_id: Id,
+    pub user_id: OldId,
     pub audio: bool,
     pub video: bool,
 }
@@ -1098,17 +1100,17 @@ pub struct CallSignal {
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum CallAction {
     /// Calls the conversation's people (or joins its call, if one is under way), with sound, and the camera on or not.
-    Start { channel_id: Id, video: bool },
+    Start { channel_id: OldId, video: bool },
     /// Joins the conversation's call under way (answering it).
-    Join { channel_id: Id, video: bool },
+    Join { channel_id: OldId, video: bool },
     /// Leaves the call (hangs up).
-    Leave { channel_id: Id },
+    Leave { channel_id: OldId },
     /// Declines a call one is rung for, on all of one's devices.
-    Decline { channel_id: Id },
+    Decline { channel_id: OldId },
     /// Turns one's sound or camera on or off.
-    Media { channel_id: Id, audio: bool, video: bool },
+    Media { channel_id: OldId, audio: bool, video: bool },
     /// Passes what a page says to another leg of the call (a WebRTC offer, answer or candidate), as it is.
-    Relay { channel_id: Id, to: u64, data: String },
+    Relay { channel_id: OldId, to: u64, data: String },
 }
 
 /// What a client says over its live connection when the conversation its page shows changes (`{"viewing": 12}`, or
@@ -1116,13 +1118,13 @@ pub enum CallAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewingSignal {
-    pub viewing: Option<Id>,
+    pub viewing: Option<OldId>,
 }
 
 /// A channel as a list names it: its id, its name and its icon, and whether the party it is listed for leads it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelName {
-    pub id: Id,
+    pub id: OldId,
     pub name: String,
     #[serde(default)]
     pub icon: Option<String>,
@@ -1136,7 +1138,7 @@ pub struct ChannelName {
 /// (`GET /api/parties`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyChannels {
-    pub party: Id,
+    pub party: OldId,
     pub channels: Vec<ChannelName>,
 }
 
@@ -1194,7 +1196,7 @@ pub struct Instructions {
 pub struct LocalPrompt {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changed_by: Option<Id>,
+    pub changed_by: Option<OldId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<i64>,
 }
@@ -1393,7 +1395,7 @@ pub enum ChannelKind {
 /// A place where people talk: a channel, or a direct conversation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
-    pub id: Id,
+    pub id: OldId,
     pub kind: ChannelKind,
     /// The channel's slug (`#name` for the agent, `[[#name/path]]` in a link to its documents), made from its display
     /// name and following it as it is renamed; empty for a direct conversation.
@@ -1404,20 +1406,20 @@ pub struct Channel {
     pub display_name: String,
     pub topic: String,
     /// Who is in it: the only ones who see it and may read it.
-    pub members: Vec<Id>,
+    pub members: Vec<OldId>,
     /// Its icon, a Solar icon as `style/name` (`linear/chat-round`), or none.
     #[serde(default)]
     pub icon: Option<String>,
     /// Who created it (and so led it first).
     #[serde(default)]
-    pub created_by: Id,
+    pub created_by: OldId,
     /// Its repository (code beside the conversation), if a member added one.
     #[serde(default)]
     pub repository: Option<Repository>,
     /// Its leads, who run it (its name, icon, topic and picture, who is in it, who leads it with them, archiving it,
     /// what is written in it): always one at least, each in it. The workspace's heads may do all of that too.
     #[serde(default)]
-    pub leads: Vec<Id>,
+    pub leads: Vec<OldId>,
     /// The version of its picture (shown from `GET /api/channels/{id}/picture?v={version}`), if one was uploaded: it
     /// shows in place of its icon.
     #[serde(default)]
@@ -1504,7 +1506,7 @@ pub struct NewChannel {
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
-    pub members: Vec<Id>,
+    pub members: Vec<OldId>,
     /// How its repository is versioned (Phased Versioning unless chosen).
     #[serde(default)]
     pub versioning: Versioning,
@@ -1524,13 +1526,13 @@ pub struct EditChannel {
 /// What `POST /api/channels/{id}/members` takes: someone invited into the channel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddMember {
-    pub user_id: Id,
+    pub user_id: OldId,
 }
 
 /// Someone who was in a channel when it was archived: since when, and when the archive took them out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormerMember {
-    pub user_id: Id,
+    pub user_id: OldId,
     pub joined_at: Timestamp,
     pub archived_at: Timestamp,
 }
@@ -1549,7 +1551,7 @@ pub struct ArchivedChannel {
 /// `Workspace::channel_order` give each person their own channels in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelOrder {
-    pub order: Vec<Id>,
+    pub order: Vec<OldId>,
 }
 
 /// Which archived channels an agent may read, as the heads set it: none (the default), all of them, or only those
@@ -1569,7 +1571,7 @@ pub enum ArchivedReading {
 pub struct ArchivedAccess {
     pub reads: ArchivedReading,
     #[serde(default)]
-    pub channels: Vec<Id>,
+    pub channels: Vec<OldId>,
 }
 
 /// What `POST /api/channels/{id}/unarchive` takes: the former members invited back. The head bringing it back is always in it again, as its lead;
@@ -1577,7 +1579,7 @@ pub struct ArchivedAccess {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Unarchive {
     #[serde(default)]
-    pub reinvite: Vec<Id>,
+    pub reinvite: Vec<OldId>,
 }
 
 /// What `DELETE /api/channels/{id}` takes: the channel's display name, typed by a head to confirm.
@@ -1589,16 +1591,16 @@ pub struct DeleteChannel {
 /// What `POST /api/directs` takes: the other person in the conversation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewDirect {
-    pub user_id: Id,
+    pub user_id: OldId,
 }
 
 /// A message in a channel. A message with a `thread_root` is a reply in that message's thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
-    pub id: Id,
-    pub channel_id: Id,
-    pub author_id: Id,
-    pub thread_root: Option<Id>,
+    pub id: OldId,
+    pub channel_id: OldId,
+    pub author_id: OldId,
+    pub thread_root: Option<OldId>,
     /// Its text, Markdown, with a mark where each file placed in it sits (`marks`).
     pub body: String,
     pub created_at: Timestamp,
@@ -1654,12 +1656,12 @@ pub struct Message {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Via {
     /// The agent that wrote it.
-    pub agent_id: Id,
+    pub agent_id: OldId,
     /// Where they asked for it: the conversation (and its thread) the agent worked in, if it worked in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asked_in: Option<Id>,
+    pub asked_in: Option<OldId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asked_thread: Option<Id>,
+    pub asked_thread: Option<OldId>,
 }
 
 impl Message {
@@ -1669,7 +1671,7 @@ impl Message {
     /// agent wrote in their name (`via`), nor a notice of Polybius's: they did not do it then, and need to see it
     /// arrived. The server counts what is unread by the same
     /// rule (`reads::states`).
-    pub fn is_own(&self, me: Id) -> bool {
+    pub fn is_own(&self, me: OldId) -> bool {
         !self.by_polybius
             && self.via.is_none()
             && self.push.as_ref().and_then(|p| p.made_by).unwrap_or(self.author_id) == me
@@ -1696,7 +1698,7 @@ impl Message {
 /// one after it is its text after an edit, dated by that edit. The last is its text now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageHistory {
-    pub message_id: Id,
+    pub message_id: OldId,
     pub posted_at: Timestamp,
     /// Whether the first version is the text as posted.
     pub from_posting: bool,
@@ -1722,7 +1724,7 @@ pub struct MessageVersion {
 /// changed since (or held commits whose branch changed since, or a card of a kind no longer made), `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
-    pub id: Id,
+    pub id: OldId,
     /// Claude Code's name for the tool (`Bash`, `Edit`…), and what it does, in words (`Run a command`).
     pub tool: String,
     pub action: String,
@@ -1815,7 +1817,7 @@ pub enum AttachmentKind {
 /// posted with its message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
-    pub id: Id,
+    pub id: OldId,
     pub name: String,
     pub mime: String,
     /// In bytes.
@@ -1852,7 +1854,7 @@ pub const VOICE_SPEEDS: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
 pub struct VoicePosition {
     /// The voice message's attachment (none in what `PUT` takes: it is in the address).
     #[serde(default)]
-    pub attachment_id: Id,
+    pub attachment_id: OldId,
     /// Milliseconds from its start.
     pub position_ms: i64,
 }
@@ -1863,10 +1865,10 @@ pub struct NewMessage {
     /// The text, with a mark where each of its files is placed, if any is (`marks`; one not among its attachments, or
     /// of a voice message, is dropped).
     pub body: String,
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     /// Attachments uploaded beforehand by the same person, sent with the message.
     #[serde(default)]
-    pub attachments: Vec<Id>,
+    pub attachments: Vec<OldId>,
     /// In a pull request's thread: the line of its changes the reply comments on.
     #[serde(default)]
     pub anchor: Option<NewAnchor>,
@@ -1878,11 +1880,11 @@ pub struct NewMessage {
 /// an agent, up to what it is given to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadMark {
-    pub user_id: Id,
-    pub channel_id: Id,
+    pub user_id: OldId,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
-    pub message_id: Id,
+    pub thread_root: Option<OldId>,
+    pub message_id: OldId,
     pub at: Timestamp,
 }
 
@@ -1891,13 +1893,13 @@ pub struct ReadMark {
 /// (not their own doing, past their mark, or with no mark, since they joined; none: none is).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceState {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     #[serde(default)]
-    pub read: Option<Id>,
+    pub read: Option<OldId>,
     #[serde(default)]
-    pub newest: Option<Id>,
+    pub newest: Option<OldId>,
 }
 
 impl PlaceState {
@@ -1926,7 +1928,7 @@ pub struct ReadState {
     /// The newest message in the workspace when this was said: a thread it lists nothing new in, of which the page
     /// knew nothing newer, has nothing new for the person.
     #[serde(default)]
-    pub upto: Option<Id>,
+    pub upto: Option<OldId>,
 }
 
 impl ReadState {
@@ -1937,7 +1939,7 @@ impl ReadState {
 
     /// Whether something in the conversation is new to the person: outside threads, or in a thread (a reply newer than
     /// the conversation as they last looked at it).
-    pub fn is_unread(&self, channel_id: Id) -> bool {
+    pub fn is_unread(&self, channel_id: OldId) -> bool {
         let read = self.at((channel_id, None)).and_then(|outside| outside.read);
         self.places.iter().filter(|p| p.channel_id == channel_id).any(|p| match (p.thread_root, p.newest) {
             (_, None) => false,
@@ -1957,8 +1959,8 @@ impl ReadState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkRead {
     #[serde(default)]
-    pub thread_root: Option<Id>,
-    pub message_id: Id,
+    pub thread_root: Option<OldId>,
+    pub message_id: OldId,
 }
 
 /// What `PATCH /api/messages/{id}` takes: the new text, files uploaded beforehand by its author to add to the message
@@ -1968,9 +1970,9 @@ pub struct MarkRead {
 pub struct EditMessage {
     pub body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<Id>,
+    pub attachments: Vec<OldId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remove: Vec<Id>,
+    pub remove: Vec<OldId>,
 }
 
 /// What a signed-in client loads first (`GET /api/workspace`): who it is, who else is here, and the channels it can see.
@@ -1981,7 +1983,7 @@ pub struct Workspace {
     pub channels: Vec<Channel>,
     /// The person's channels in the order the heads set (`ChannelOrder`).
     #[serde(default)]
-    pub channel_order: Vec<Id>,
+    pub channel_order: Vec<OldId>,
     #[serde(default)]
     pub space: Space,
     /// Whether the person has a terminal on the server: an admin, when the server has them on (`POLYBIUS_TERMINAL=1`).
@@ -2050,10 +2052,10 @@ fn yes() -> bool {
 /// again; kept too in the workspace's error log, one file a day.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fault {
-    pub channel_id: Id,
-    pub thread_root: Option<Id>,
+    pub channel_id: OldId,
+    pub thread_root: Option<OldId>,
     /// The agent whose work it was.
-    pub agent_id: Id,
+    pub agent_id: OldId,
     /// When, in milliseconds since the Unix epoch.
     pub at: i64,
     /// What went wrong, in English (for the agents, and clients that do not know the words).
@@ -2075,23 +2077,23 @@ pub enum Event {
     },
     MessageEdited(Message),
     MessageDeleted {
-        channel_id: Id,
-        id: Id,
+        channel_id: OldId,
+        id: OldId,
         root: Option<Message>,
     },
     /// A channel was created or changed (its name, topic, icon, folder, members).
     ChannelUpdated(Channel),
     /// You are no longer in this channel (you left, were removed, or it was archived or deleted).
     ChannelLeft {
-        channel_id: Id,
+        channel_id: OldId,
     },
     /// Someone joined the workspace.
     UserJoined(User),
     /// An agent started (`active`) or finished working on an answer in a conversation (or a thread in it).
     Thinking {
-        channel_id: Id,
-        thread_root: Option<Id>,
-        user_id: Id,
+        channel_id: OldId,
+        thread_root: Option<OldId>,
+        user_id: OldId,
         active: bool,
     },
     /// An agent's piece of work moved on: what it is doing now (sent as it goes, until it ends).
@@ -2107,7 +2109,7 @@ pub enum Event {
     /// Something changed in a conversation's files: `path` was created, moved or deleted, or (`content`) only its text
     /// changed, so the list of files did not.
     FolderChanged {
-        channel_id: Id,
+        channel_id: OldId,
         path: String,
         #[serde(default)]
         content: bool,
@@ -2123,25 +2125,25 @@ pub enum Event {
     Draft(Draft),
     /// A draft is gone: emptied, kept to its writer from now on, or sent (`posted`: the message it became).
     DraftEnded {
-        user_id: Id,
-        channel_id: Id,
-        thread_root: Option<Id>,
+        user_id: OldId,
+        channel_id: OldId,
+        thread_root: Option<OldId>,
         #[serde(default)]
-        posted: Option<Id>,
+        posted: Option<OldId>,
     },
     /// A page's change to its writer's own draft was refused, made on an older copy than the server's (the page was away
     /// while another device wrote there, or sent it): the draft as it is now (none: it ended), for that page's box to
     /// show (sent to that page alone).
     DraftStale {
-        channel_id: Id,
-        thread_root: Option<Id>,
+        channel_id: OldId,
+        thread_root: Option<OldId>,
         draft: Option<Draft>,
     },
     /// A page's change to its writer's own draft was taken: the revision it made (sent to that page alone), which its
     /// next change is made on (`DraftUpdate::base`).
     DraftTaken {
-        channel_id: Id,
-        thread_root: Option<Id>,
+        channel_id: OldId,
+        thread_root: Option<OldId>,
         revision: u64,
     },
     /// A party read a place further (sent to the conversation's members).
@@ -2152,8 +2154,8 @@ pub enum Event {
     Fault(Fault),
     /// A place's fault is gone (closed, or the agent answered there again): its bar goes.
     FaultCleared {
-        channel_id: Id,
-        thread_root: Option<Id>,
+        channel_id: OldId,
+        thread_root: Option<OldId>,
     },
     /// Whether an update of Polybius, or a newer version of it, is out (sent to those who may update, when a check
     /// finds it changed).
@@ -2172,14 +2174,14 @@ pub enum Event {
     /// device of theirs follows at once).
     SuggestionsChanged(Suggestions),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
-    AdminsChanged(Vec<Id>),
+    AdminsChanged(Vec<OldId>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
     /// one was made, renamed or given another icon.
     WorkspacesChanged(Vec<WorkspaceEntry>),
     /// A person's devices changed: one was added, renamed, given another kind or forgotten, opened or closed, or shows
     /// another theme (sent to everyone, who read the list again if they show it).
     DevicesChanged {
-        user_id: Id,
+        user_id: OldId,
     },
     /// A terminal on the server opened, or closed or ended (sent to the admins, whose devices read the list again).
     TerminalsChanged,
@@ -2192,30 +2194,30 @@ pub enum Event {
     /// they may see it).
     TasksChanged {
         /// The channel whose list it is; none for the workspace's.
-        channel_id: Option<Id>,
+        channel_id: Option<OldId>,
     },
     /// An agent's browser tabs changed: one opened, closed, renamed, shared, or went to another page (sent to those who
     /// may watch them, who read the agent's list again if they show it).
     BrowserTabsChanged {
-        agent: Id,
+        agent: OldId,
     },
     /// A call began or changed in a conversation (sent to its people, and to each page as its live connection opens,
     /// for the calls under way in its person's conversations).
     CallChanged(Call),
     /// A conversation's call ended (sent to its people).
     CallEnded {
-        channel_id: Id,
+        channel_id: OldId,
     },
     /// This page is in the conversation's call now, as `leg` (sent to that page alone): it offers to connect to each of
     /// the `others` already there; those who come after offer to it.
     CallJoined {
-        channel_id: Id,
+        channel_id: OldId,
         leg: u64,
         others: Vec<u64>,
     },
     /// What another leg of a call said to this page (sent to it alone): a WebRTC offer, answer or candidate, as sent.
     CallRelay {
-        channel_id: Id,
+        channel_id: OldId,
         from: u64,
         data: String,
     },
@@ -2433,10 +2435,10 @@ pub struct CommitSummary {
     /// The party who wrote it, when its author's address is one of a party's (their GitHub account's, or their
     /// username at the server's host): shown with their picture and name, its commit notice posted as theirs.
     #[serde(default)]
-    pub author_id: Option<Id>,
+    pub author_id: Option<OldId>,
     /// The party who committed it, when another than its author and known.
     #[serde(default)]
-    pub committer_id: Option<Id>,
+    pub committer_id: Option<OldId>,
 }
 
 /// What `GET /api/channels/{id}/repository/tree?rev=&path=` answers: a folder at a commit, with the latest commit
@@ -2499,9 +2501,9 @@ pub struct CommitDetail {
     pub committer: Option<String>,
     /// The parties who wrote and committed it, when known (as in `CommitSummary`).
     #[serde(default)]
-    pub author_id: Option<Id>,
+    pub author_id: Option<OldId>,
     #[serde(default)]
-    pub committer_id: Option<Id>,
+    pub committer_id: Option<OldId>,
     pub parents: Vec<String>,
     /// Compared with its first parent.
     pub files: Vec<FileChange>,
@@ -2541,13 +2543,13 @@ pub struct Push {
     /// Who made the change (pushed it, merged it, or had the agent's work landed): its record is told as from the
     /// author of its commits, who may be someone else. None in records from before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub made_by: Option<Id>,
+    pub made_by: Option<OldId>,
 }
 
 /// A pull request, as something else names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRef {
-    pub id: Id,
+    pub id: OldId,
     pub number: i64,
     pub title: String,
 }
@@ -2572,7 +2574,7 @@ pub enum Verdict {
 /// A member's review of a pull request: the latest verdict each one gave, and the commit it was given on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
-    pub user_id: Id,
+    pub user_id: OldId,
     pub verdict: Verdict,
     pub commit: String,
     pub at: Timestamp,
@@ -2582,13 +2584,13 @@ pub struct Review {
 /// the channel's conversation, discussed and reviewed in that card's thread, and merged from Polybius.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequest {
-    pub id: Id,
-    pub channel_id: Id,
+    pub id: OldId,
+    pub channel_id: OldId,
     /// Its number in the channel's repository (`#3`).
     pub number: i64,
     /// Its card in the conversation.
-    pub message_id: Id,
-    pub author_id: Id,
+    pub message_id: OldId,
+    pub author_id: OldId,
     pub title: String,
     /// What it is for, in Markdown.
     pub body: String,
@@ -2597,7 +2599,7 @@ pub struct PullRequest {
     pub target: String,
     pub state: PullState,
     pub reviews: Vec<Review>,
-    pub merged_by: Option<Id>,
+    pub merged_by: Option<OldId>,
     /// The commit its target pointed to once it was merged.
     pub merge_commit: Option<String>,
     pub created_at: Timestamp,
@@ -2714,7 +2716,7 @@ pub struct PatchLine {
 /// written on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineAnchor {
-    pub pull_id: Id,
+    pub pull_id: OldId,
     /// The file's path in that version (before a rename, for a line removed).
     pub path: String,
     pub side: Side,
@@ -3206,9 +3208,9 @@ pub struct UsageDay {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsagePlace {
     pub place: String,
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     pub requests: u64,
     pub read: u64,
     pub written: u64,
@@ -3260,7 +3262,7 @@ pub struct EditSuggestions {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuggestFor {
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     pub text: String,
 }
 
@@ -3331,7 +3333,7 @@ pub struct AgentSetup {
     pub can_sign_in: bool,
     /// Its account.
     #[serde(default)]
-    pub id: Id,
+    pub id: OldId,
     /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the
     /// configuration's, and it cannot be removed here.
     #[serde(default)]
@@ -3415,28 +3417,28 @@ pub struct Task {
     /// that it never reads as its rank. Its link is `/?t=<id>`.
     pub id: String,
     /// The channel whose list it is in; none for the workspace's list.
-    pub channel_id: Option<Id>,
+    pub channel_id: Option<OldId>,
     pub rank: u32,
     pub title: String,
     /// What is asked, in full (Markdown); may be empty when the title says it all.
     pub text: String,
     /// Who asked for it.
-    pub asked_by: Id,
+    pub asked_by: OldId,
     /// Who put it in the list: the person who asked, or an agent for them.
-    pub added_by: Id,
+    pub added_by: OldId,
     pub created_at: Timestamp,
     /// The message it was asked in, if any.
-    pub message_id: Option<Id>,
+    pub message_id: Option<OldId>,
     pub state: TaskState,
     /// The agent working on it (once one started it), and when it last took it up.
-    pub agent_id: Option<Id>,
+    pub agent_id: Option<OldId>,
     pub started_at: Option<Timestamp>,
     /// What it waits for, while waiting.
     pub waiting_on: String,
     pub updated_at: Timestamp,
     /// Once it left the list: how, by whom, when, and what was said (what landed, or why it was dropped).
     pub outcome: Option<TaskOutcome>,
-    pub closed_by: Option<Id>,
+    pub closed_by: Option<OldId>,
     pub closed_at: Option<Timestamp>,
     pub note: String,
     /// A temporary solution landed while the final one is still to come, if one did: the task stays in its list until
@@ -3451,11 +3453,11 @@ pub struct Task {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPatch {
     pub at: Timestamp,
-    pub by: Id,
+    pub by: OldId,
     pub landed: String,
     pub final_solution: String,
     #[serde(default)]
-    pub agreed_in: Option<Id>,
+    pub agreed_in: Option<OldId>,
 }
 
 /// What `POST /api/tasks` takes: a new task, in a channel's list (or the workspace's, with none), asked by the person
@@ -3463,7 +3465,7 @@ pub struct TaskPatch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewTask {
     #[serde(default)]
-    pub channel_id: Option<Id>,
+    pub channel_id: Option<OldId>,
     pub title: String,
     #[serde(default)]
     pub text: String,
@@ -3493,7 +3495,7 @@ pub struct TaskChange {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskOrder {
     #[serde(default)]
-    pub channel_id: Option<Id>,
+    pub channel_id: Option<OldId>,
     pub ids: Vec<String>,
 }
 
@@ -3504,11 +3506,11 @@ pub struct TaskOrder {
 pub struct AgentJob {
     /// The piece of work itself (two can be under way in one place: one working, one waiting its turn).
     pub id: u64,
-    pub channel_id: Id,
-    pub thread_root: Option<Id>,
+    pub channel_id: OldId,
+    pub thread_root: Option<OldId>,
     /// The agent.
-    pub user_id: Id,
-    pub asker_id: Id,
+    pub user_id: OldId,
+    pub asker_id: OldId,
     pub started_at: Timestamp,
     pub step: String,
     pub waiting: bool,
@@ -3517,9 +3519,9 @@ pub struct AgentJob {
 /// What `POST /api/agent/stop` takes: where the work to stop is (only a head may stop it).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopAgent {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread_root: Option<Id>,
+    pub thread_root: Option<OldId>,
     /// That piece of work only, if given (else every one there that one may stop).
     #[serde(default)]
     pub id: Option<u64>,
@@ -3530,7 +3532,7 @@ pub struct StopAgent {
 /// included, and in how many more its work is being stopped (it ends once what it did has come in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWork {
-    pub user_id: Id,
+    pub user_id: OldId,
     pub places: u32,
     #[serde(default)]
     pub stopping: u32,
@@ -3545,9 +3547,9 @@ pub struct Running {
     /// Its id: a command's task, as its harness names it, or a job's number.
     pub id: String,
     pub what: String,
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread: Option<Id>,
+    pub thread: Option<OldId>,
     /// Its conversation, as the agent's tools name it (`@ada`, `#design`); empty if it cannot be named.
     #[serde(default)]
     pub place: String,
@@ -3570,9 +3572,9 @@ pub enum RunningKind {
 pub struct StopRunning {
     pub kind: RunningKind,
     pub id: String,
-    pub channel_id: Id,
+    pub channel_id: OldId,
     #[serde(default)]
-    pub thread: Option<Id>,
+    pub thread: Option<OldId>,
 }
 
 /// What `POST /api/agents/{id}/stop` answers: in how many places the agent's work was stopped.
@@ -3629,7 +3631,7 @@ pub struct ImportRepository {
 /// ended (its shell exited, or the server stopped) and kept, read only, until an admin deletes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSession {
-    pub id: Id,
+    pub id: OldId,
     /// "Terminal 1", "Terminal 2"…
     pub name: String,
     /// Whether a command would run there now, as the server sees it when it answers: its shell at its prompt, nothing
@@ -3654,7 +3656,7 @@ pub struct TerminalSession {
 pub struct BrowserTab {
     pub id: u32,
     /// The agent whose tab it is.
-    pub agent: Id,
+    pub agent: OldId,
     /// Its name: the one its agent gave it, else its page's title, else its address.
     pub name: String,
     pub title: String,
@@ -3663,10 +3665,10 @@ pub struct BrowserTab {
     pub used: i64,
     /// The agents it is shared with.
     #[serde(default)]
-    pub shared_with: Vec<Id>,
+    pub shared_with: Vec<OldId>,
     /// The person the agent opened it for (whose request it was working on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opened_for: Option<Id>,
+    pub opened_for: Option<OldId>,
 }
 
 /// What an agent did in a tab, as people watching it see it: where on the page (in the tab's 1280×800 window) for a
@@ -3770,7 +3772,7 @@ pub struct SearchResults {
 /// does (none when only its path does).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundFile {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     pub path: String,
     #[serde(default)]
     pub line: Option<u32>,
@@ -3781,6 +3783,6 @@ pub struct FoundFile {
 /// A commit of a channel's repository found by a search.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundCommit {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     pub commit: CommitSummary,
 }

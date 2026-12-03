@@ -6,7 +6,7 @@
 //! The workspace's may follow Polybius's default rules: a switch says whether it does, the default's text is shown
 //! above (read only, kept current by Polybius's updates), and the field holds only the workspace's own rules.
 
-use polybius_protocol::{Id, Instructions, NoteContent, SaveNote};
+use polybius_protocol::{OldId, Instructions, NoteContent, SaveNote};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -163,7 +163,7 @@ pub fn workspace_card(store: Store) -> View {
 
 /// A channel's `AGENTS.md` (at its repository's root), in its details: shown to everyone in it, changed by whoever may
 /// change its files (`locked` otherwise). Saved as its files are (committed once quiet).
-pub fn channel_section(store: Store, id: Id, locked: bool) -> View {
+pub fn channel_section(store: Store, id: OldId, locked: bool) -> View {
     let text = create_signal(String::new());
     let saved = create_signal(None::<String>);
     let version = create_signal(None::<String>);

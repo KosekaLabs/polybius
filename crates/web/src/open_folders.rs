@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use serde::{Deserialize, Serialize};
 
 /// The browser storage's item holding them all.
@@ -51,7 +51,7 @@ impl Opened {
 type Book = BTreeMap<String, Opened>;
 
 /// A conversation's key in the item: its id.
-fn key_of(conversation: Id) -> String {
+fn key_of(conversation: OldId) -> String {
     conversation.to_string()
 }
 
@@ -101,12 +101,12 @@ fn read() -> Book {
     parse(text.as_deref())
 }
 
-fn read_one(conversation: Id) -> Opened {
+fn read_one(conversation: OldId) -> Opened {
     read().remove(&key_of(conversation)).unwrap_or_default()
 }
 
 /// Changes a conversation's entry (marking it seen now), forgets what is not worth keeping, and writes the item back.
-fn change(conversation: Id, edit: impl FnOnce(&mut Opened)) {
+fn change(conversation: OldId, edit: impl FnOnce(&mut Opened)) {
     let Some(storage) = storage() else { return };
     let now = js_sys::Date::now();
     let mut book = parse(storage.get_item(ITEM).ok().flatten().as_deref());
@@ -123,23 +123,23 @@ fn change(conversation: Id, edit: impl FnOnce(&mut Opened)) {
 }
 
 /// The folders open in a conversation's tree of files, as this device left them.
-pub fn tree(conversation: Id) -> HashSet<String> {
+pub fn tree(conversation: OldId) -> HashSet<String> {
     read_one(conversation).tree.into_iter().collect()
 }
 
 /// Remembers the folders open in a conversation's tree of files.
-pub fn keep_tree(conversation: Id, folders: &HashSet<String>) {
+pub fn keep_tree(conversation: OldId, folders: &HashSet<String>) {
     change(conversation, |opened| opened.tree = tidy(folders.iter().cloned()));
 }
 
 /// Whether a conversation's Data section is open, and the folders open in it, as this device left them.
-pub fn data(conversation: Id) -> (bool, HashSet<String>) {
+pub fn data(conversation: OldId) -> (bool, HashSet<String>) {
     let opened = read_one(conversation);
     (opened.data_open, opened.data.into_iter().collect())
 }
 
 /// Remembers whether a conversation's Data section is open, and the folders open in it.
-pub fn keep_data(conversation: Id, open: bool, folders: &HashSet<String>) {
+pub fn keep_data(conversation: OldId, open: bool, folders: &HashSet<String>) {
     change(conversation, |opened| {
         opened.data_open = open;
         opened.data = tidy(folders.iter().cloned());

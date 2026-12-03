@@ -6,7 +6,7 @@
 //! remembered is proposed and `forget` is off.
 
 use polybius_protocol::{
-    Channel, ChannelKind, Id, User,
+    Channel, ChannelKind, OldId, User,
     memory::{Audience, Memory, MemoryKind, MemoryStatus, clean_key, clean_text},
 };
 use serde_json::{Value, json};
@@ -200,7 +200,7 @@ fn channel_named<'a>(channels: &'a [Channel], name: &str) -> Option<&'a Channel>
         .filter(open)
         .find(|c| c.name.eq_ignore_ascii_case(name))
         .or_else(|| channels.iter().filter(open).find(|c| c.shown_name().eq_ignore_ascii_case(name)))
-        .or_else(|| name.parse::<Id>().ok().and_then(|id| channels.iter().filter(open).find(|c| c.id == id)))
+        .or_else(|| name.parse::<OldId>().ok().and_then(|id| channels.iter().filter(open).find(|c| c.id == id)))
 }
 
 /// Where a memory goes, from what the agent gave (`given`), for `asker` working in `place`: the conversation's by
@@ -214,7 +214,7 @@ fn audience_for(
     users: &[User],
     channels: &[Channel],
     importing: bool,
-) -> Result<(Audience, Option<Id>), String> {
+) -> Result<(Audience, Option<OldId>), String> {
     let here = || match place {
         Some(c) if c.kind == ChannelKind::Channel => Ok((Audience::Channel, Some(c.id))),
         _ => Err("This is not a channel: give one as #name, or another audience.".to_owned()),
@@ -450,7 +450,7 @@ async fn remember(state: &AppState, caller: &Caller, importing: bool, arguments:
 }
 
 /// Sets what was given besides a replaced text: pinned, when it comes due, whom it is about.
-async fn retouch(state: &AppState, id: Id, pin: Option<bool>, due: Option<i64>, subject: Option<Id>) -> Result<(), String> {
+async fn retouch(state: &AppState, id: OldId, pin: Option<bool>, due: Option<i64>, subject: Option<OldId>) -> Result<(), String> {
     let conn = state.db.conn().await;
     if let Some(pin) = pin {
         conn.execute("UPDATE memories SET pinned = ?2 WHERE id = ?1", (id, i64::from(pin))).await.map_err(|e| e.to_string())?;
@@ -500,7 +500,7 @@ async fn recall(state: &AppState, caller: &Caller, importing: bool, arguments: &
         latest.sort_by_key(|m| (-m.updated_at, -m.id));
         latest
     } else {
-        let documents: Vec<(Id, String)> = candidates.iter().map(|m| (m.id, document(m, &users))).collect();
+        let documents: Vec<(OldId, String)> = candidates.iter().map(|m| (m.id, document(m, &users))).collect();
         search::rank(query, &documents)
             .into_iter()
             .filter_map(|(id, _)| candidates.iter().find(|m| m.id == id).copied())
@@ -578,7 +578,7 @@ mod tests {
         N.fetch_add(1, Ordering::SeqCst).to_string()
     }
 
-    fn at(users: &[User], asker: usize, place: Option<(Id, Option<Id>)>) -> Caller {
+    fn at(users: &[User], asker: usize, place: Option<(OldId, Option<OldId>)>) -> Caller {
         Caller { place, ..caller(users, asker) }
     }
 

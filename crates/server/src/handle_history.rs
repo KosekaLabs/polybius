@@ -13,14 +13,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use polybius_protocol::{Id, Timestamp};
+use polybius_protocol::{OldId, Timestamp};
 
 use crate::{db::Db, error::ApiResult};
 
 /// A handle a party held, and when: from `since`, until `until` (none: they hold it now). In lowercase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
-    pub user: Id,
+    pub user: OldId,
     pub handle: String,
     pub since: Timestamp,
     pub until: Option<Timestamp>,
@@ -30,7 +30,7 @@ pub struct Held {
     pub at_creation: bool,
     /// The workspace of the agent who held it (none: a person's, or not known). An agent's handle is its workspace's
     /// alone: agents of two workspaces may hold one at once (see `may_share`).
-    pub workspace: Option<Id>,
+    pub workspace: Option<OldId>,
 }
 
 impl Held {
@@ -42,7 +42,7 @@ impl Held {
 
 /// Whether two rows of one handle, held in the workspaces `a` and `b` (see `Held::workspace`), may be held at once:
 /// by agents of two workspaces. A person's handle is the installation's, so a person's row never shares one.
-fn may_share(a: Option<Id>, b: Option<Id>) -> bool {
+fn may_share(a: Option<OldId>, b: Option<OldId>) -> bool {
     a.zip(b).is_some_and(|(a, b)| a != b)
 }
 
@@ -72,10 +72,10 @@ pub async fn all(accounts: &Db) -> ApiResult<Vec<Held>> {
 /// `user` takes `handle` at `at`, as their account is made with it (an agent's, in `workspace`).
 pub async fn taken(
     conn: &turso::Connection,
-    user: Id,
+    user: OldId,
     handle: &str,
     at: Timestamp,
-    workspace: Option<Id>,
+    workspace: Option<OldId>,
 ) -> turso::Result<()> {
     let handle = handle.to_lowercase();
     conn.execute(
@@ -89,7 +89,7 @@ pub async fn taken(
 /// `user` gives up `old` for `new` at `at` (renamed, or removed: before their account loses its workspace). A party
 /// with no row yet (a start could not bring theirs in, a test's) is held to have had `old` since their account was
 /// made, not as the handle it was made with (nothing tells it: see `reconcile`).
-pub async fn changed(conn: &turso::Connection, user: Id, old: &str, new: &str, at: Timestamp) -> turso::Result<()> {
+pub async fn changed(conn: &turso::Connection, user: OldId, old: &str, new: &str, at: Timestamp) -> turso::Result<()> {
     let (old, new) = (old.to_lowercase(), new.to_lowercase());
     if old == new {
         return Ok(());
@@ -118,7 +118,7 @@ pub async fn changed(conn: &turso::Connection, user: Id, old: &str, new: &str, a
 
 /// Who held a handle, in the rows `reconcile` brings in where nothing tells whose it was (see `between`): no account
 /// has this id, so it names no one, and what was made under the handle then is no one's.
-pub const UNKNOWN: Id = 0;
+pub const UNKNOWN: OldId = 0;
 
 /// How soon after an account was made its first signing key was made, at most, for it to be the one its sign-up made
 /// (see `Sign::made_with`).
@@ -128,7 +128,7 @@ const MADE_WITH: Timestamp = 60_000;
 /// when it was made (`polybius signing <handle>`), at `at`, the time its file was written (the backups keep it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sign {
-    pub user: Id,
+    pub user: OldId,
     pub handle: String,
     pub at: Timestamp,
     /// Whether it is their first key: none was rotated away before it.
@@ -147,7 +147,7 @@ impl Sign {
 /// when its file was written. A key rotated away (`retired/`) was made at a time not kept: it tells only that the key
 /// after it was not its party's first.
 pub fn signs_in(folder: &std::path::Path) -> Vec<Sign> {
-    let rotated: HashSet<Id> = std::fs::read_dir(folder.join("retired"))
+    let rotated: HashSet<OldId> = std::fs::read_dir(folder.join("retired"))
         .into_iter()
         .flatten()
         .flatten()
@@ -156,7 +156,7 @@ pub fn signs_in(folder: &std::path::Path) -> Vec<Sign> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let Some(user) = name.to_str().and_then(|n| n.strip_suffix(".pub")).and_then(|n| n.parse::<Id>().ok()) else {
+        let Some(user) = name.to_str().and_then(|n| n.strip_suffix(".pub")).and_then(|n| n.parse::<OldId>().ok()) else {
             continue;
         };
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
@@ -189,9 +189,9 @@ const KEPT_BEFORE: Timestamp = 30 * 24 * 60 * 60 * 1000;
 /// in the log, and the removals only it knows are guessed until a later start reads them; what fails to be written
 /// changes nothing, and the next start tries again.
 pub async fn settle(install: &crate::workspaces::Installation) {
-    let mut removed: HashMap<Id, Timestamp> = HashMap::new();
-    let mut homes: HashMap<Id, Id> = HashMap::new();
-    let mut found = |workspace: Id, agents: Vec<(Id, Option<Timestamp>)>| {
+    let mut removed: HashMap<OldId, Timestamp> = HashMap::new();
+    let mut homes: HashMap<OldId, OldId> = HashMap::new();
+    let mut found = |workspace: OldId, agents: Vec<(OldId, Option<Timestamp>)>| {
         for (agent, at) in agents {
             homes.insert(agent, workspace);
             if let Some(at) = at {
@@ -241,7 +241,7 @@ pub async fn settle(install: &crate::workspaces::Installation) {
 }
 
 /// The agents of a workspace (its database), each with when it was removed, if it was.
-pub(crate) async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<Timestamp>)>> {
+pub(crate) async fn agents_in(workspace: &Db) -> turso::Result<Vec<(OldId, Option<Timestamp>)>> {
     let conn = workspace.conn().await;
     let mut rows = conn.query("SELECT id, removed_at FROM users WHERE is_agent = 1", ()).await?;
     let mut found = Vec::new();
@@ -285,8 +285,8 @@ pub(crate) async fn agents_in(workspace: &Db) -> turso::Result<Vec<(Id, Option<T
 /// The number of parties whose rows changed (no one's, `UNKNOWN`, counted as one).
 pub async fn reconcile(
     accounts: &Db,
-    removed: &HashMap<Id, Timestamp>,
-    homes: &HashMap<Id, Id>,
+    removed: &HashMap<OldId, Timestamp>,
+    homes: &HashMap<OldId, OldId>,
     signs: &[Sign],
     now: Timestamp,
 ) -> turso::Result<usize> {
@@ -294,10 +294,10 @@ pub async fn reconcile(
     let mut users = Vec::new();
     let mut rows = conn.query("SELECT id, lower(username), created_at, is_agent, workspace_id FROM users", ()).await?;
     while let Some(row) = rows.next().await? {
-        let id: Id = row.get(0)?;
+        let id: OldId = row.get(0)?;
         let home = match row.get::<i64>(3)? {
             0 => None,
-            _ => row.get::<Option<Id>>(4)?.or_else(|| homes.get(&id).copied()),
+            _ => row.get::<Option<OldId>>(4)?.or_else(|| homes.get(&id).copied()),
         };
         users.push(Account { id, handle: row.get(1)?, created: row.get(2)?, home });
     }
@@ -327,14 +327,14 @@ pub async fn reconcile(
     let mut renames = Vec::new();
     let mut rows = conn.query("SELECT user_id, lower(handle), until FROM retired_handles", ()).await?;
     while let Some(row) = rows.next().await? {
-        renames.push((row.get::<Id>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?.saturating_sub(KEPT_BEFORE)));
+        renames.push((row.get::<OldId>(0)?, row.get::<String>(1)?, row.get::<Timestamp>(2)?.saturating_sub(KEPT_BEFORE)));
     }
     drop(rows);
     let rebuilt = rebuilt(&users, &stored, &renames, removed, signs, now);
-    let changed: Vec<Id> =
+    let changed: Vec<OldId> =
         users.iter().map(|u| u.id).chain([UNKNOWN]).filter(|id| spans_of(&stored, *id) != spans_of(&rebuilt, *id)).collect();
     // The rows of the handles held now, seen held still (see `Span::seen`): those not said so as of `now` already.
-    let held_now: Vec<(Id, Timestamp)> = rebuilt
+    let held_now: Vec<(OldId, Timestamp)> = rebuilt
         .iter()
         .filter(|s| s.until.is_none() && s.seen != Some(now))
         .filter(|s| users.iter().any(|u| u.id == s.user && u.handle == s.handle))
@@ -388,16 +388,16 @@ pub async fn reconcile(
 /// An account, as `reconcile` reads it: its handle now (in lowercase), when it was made, and an agent's workspace (if
 /// known).
 struct Account {
-    id: Id,
+    id: OldId,
     handle: String,
     created: Timestamp,
-    home: Option<Id>,
+    home: Option<OldId>,
 }
 
 /// A row, as `reconcile` works it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
-    user: Id,
+    user: OldId,
     handle: String,
     since: Timestamp,
     until: Option<Timestamp>,
@@ -409,7 +409,7 @@ struct Span {
     /// Whether it is the handle the account was made with, written as it was.
     from_creation: bool,
     /// The workspace of the agent who held it (see `Held::workspace`).
-    workspace: Option<Id>,
+    workspace: Option<OldId>,
     /// When a start last saw it held still, as kept (`seen`): an open row of the handle its party has then. They held
     /// it at least until then, should a version before (brought back by a rollback) have changed it since with nothing
     /// recorded (see `told`).
@@ -418,7 +418,7 @@ struct Span {
 
 impl Span {
     /// `user` holds `handle` from `since` until `until`.
-    fn of(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Self {
+    fn of(user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Self {
         Self {
             user,
             handle: handle.to_owned(),
@@ -440,10 +440,10 @@ impl Span {
 
 /// A row as written: its handle, since, until, whether its end was guessed, whether from the account's making, and the
 /// agent's workspace.
-type Written<'a> = (&'a str, Timestamp, Option<Timestamp>, bool, bool, Option<Id>);
+type Written<'a> = (&'a str, Timestamp, Option<Timestamp>, bool, bool, Option<OldId>);
 
 /// The rows of `user`, as written (in a stable order).
-fn spans_of(spans: &[Span], user: Id) -> Vec<Written<'_>> {
+fn spans_of(spans: &[Span], user: OldId) -> Vec<Written<'_>> {
     let mut found: Vec<_> = spans
         .iter()
         .filter(|s| s.user == user)
@@ -458,14 +458,14 @@ fn spans_of(spans: &[Span], user: Id) -> Vec<Written<'_>> {
 fn rebuilt(
     users: &[Account],
     stored: &[Span],
-    renames: &[(Id, String, Timestamp)],
-    removed: &HashMap<Id, Timestamp>,
+    renames: &[(OldId, String, Timestamp)],
+    removed: &HashMap<OldId, Timestamp>,
     signs: &[Sign],
     now: Timestamp,
 ) -> Vec<Span> {
     let mut all = Vec::new();
     // The handle each account was made with, where something tells it.
-    let mut made_with: HashMap<Id, &str> = HashMap::new();
+    let mut made_with: HashMap<OldId, &str> = HashMap::new();
     for user in users {
         let mut mine: Vec<Span> = stored.iter().filter(|s| s.user == user.id).cloned().collect();
         // Whether nothing was written for them: when they took what is brought in is guessed, unless something tells.
@@ -619,7 +619,7 @@ fn rebuilt(
     // The rows of parties no longer here (none), as they were.
     all.extend(stored.iter().filter(|s| !users.iter().any(|u| u.id == s.user)).cloned());
     untangle(&mut all);
-    let created: HashMap<Id, Timestamp> = users.iter().map(|u| (u.id, u.created)).collect();
+    let created: HashMap<OldId, Timestamp> = users.iter().map(|u| (u.id, u.created)).collect();
     between(&mut all, signs, &created, now);
     close_gaps(&mut all);
     // A party's first row is the handle their account was made with, when it begins as their account was made and
@@ -641,7 +641,7 @@ fn rebuilt(
 /// version wrote begins after any rename the version before recorded, so it was brought in from before, when they
 /// took it never known) began then, `handle` held before it, from their account's making. Anything else stays as
 /// written, this version's rows telling what happened as it did.
-fn put_right(mine: &mut Vec<Span>, user: Id, handle: &str, at: Timestamp) {
+fn put_right(mine: &mut Vec<Span>, user: OldId, handle: &str, at: Timestamp) {
     mine.sort_by_key(|s| s.since);
     let Some(i) = mine.iter().position(|s| s.covers(at)) else { return };
     if mine[i].handle == handle {
@@ -708,7 +708,7 @@ fn untangle(spans: &mut Vec<Span>) {
 /// `Holders::gave_up`); but before the next's account was made (`created`), no one could have taken it from the
 /// first, and it is left free (what was made under it then is the first's). Where only the first's end was guessed,
 /// the next's start tells it (see `untangle`).
-fn between(spans: &mut Vec<Span>, signs: &[Sign], created: &HashMap<Id, Timestamp>, now: Timestamp) {
+fn between(spans: &mut Vec<Span>, signs: &[Sign], created: &HashMap<OldId, Timestamp>, now: Timestamp) {
     spans.sort_by(|a, b| (a.handle.as_str(), a.since, a.user).cmp(&(b.handle.as_str(), b.since, b.user)));
     let mut unknown = Vec::new();
     for i in 0..spans.len() {
@@ -804,14 +804,14 @@ pub struct Holders {
     /// Every row of the installation, by handle, oldest first.
     by_handle: HashMap<String, Vec<Held>>,
     /// The parties told of.
-    parties: HashSet<Id>,
+    parties: HashSet<OldId>,
 }
 
 impl Holders {
     /// The holders of the handles of `history` (the installation's), told among the parties `parties` (each by their
     /// id and their handle now). A party with no row (made before rows were kept for everyone, a test's) is held to
     /// have had their handle now since their account was made.
-    pub fn of(history: &[Held], parties: &[(Id, &str)]) -> Self {
+    pub fn of(history: &[Held], parties: &[(OldId, &str)]) -> Self {
         let mut by_handle: HashMap<String, Vec<Held>> = HashMap::new();
         for held in history {
             by_handle.entry(held.handle.to_lowercase()).or_default().push(held.clone());
@@ -845,7 +845,7 @@ impl Holders {
     /// and no one held it before who could not have shared it (a commit older than the handle here, brought in from
     /// elsewhere, is theirs); when it was free, or its first holder known took it later (who held it before is not
     /// known), no one.
-    pub fn holder(&self, handle: &str, at: Timestamp) -> Option<Id> {
+    pub fn holder(&self, handle: &str, at: Timestamp) -> Option<OldId> {
         let rows = self.by_handle.get(&handle.to_lowercase())?;
         let theirs = || rows.iter().filter(|h| self.parties.contains(&h.user));
         if let Some(held) = theirs().rfind(|h| h.covers(at)) {
@@ -871,7 +871,7 @@ impl Holders {
     /// last before then, if no one took it in between (see `gave_up`: a session begun before they were renamed still
     /// writes it). What every commit's handle is read by, in an address at the server's host or an `Author:`/`Asked-by:`
     /// line.
-    pub fn named(&self, handle: &str, at: Timestamp) -> Option<Id> {
+    pub fn named(&self, handle: &str, at: Timestamp) -> Option<OldId> {
         self.holder(handle, at).or_else(|| self.gave_up(handle, at))
     }
 
@@ -880,7 +880,7 @@ impl Holders {
     /// theirs. It stays so once someone takes it: whoever takes it later names it only from when they took it, so
     /// whose a commit is never changes after it was made. Their own later rows of it (a handle taken back) take nothing
     /// from them.
-    pub fn gave_up(&self, handle: &str, at: Timestamp) -> Option<Id> {
+    pub fn gave_up(&self, handle: &str, at: Timestamp) -> Option<OldId> {
         let rows = self.by_handle.get(&handle.to_lowercase())?;
         let last = rows
             .iter()
@@ -911,7 +911,7 @@ impl Holders {
 
     /// The handle `user` held at `at`, if any: the one whose holder `holder` says they were then (before their
     /// account was made, the handle it was made with, if it was that handle's first).
-    pub fn held_by(&self, user: Id, at: Timestamp) -> Option<&str> {
+    pub fn held_by(&self, user: OldId, at: Timestamp) -> Option<&str> {
         let mine = || self.by_handle.values().flatten().filter(move |h| h.user == user);
         if let Some(held) = mine().find(|h| h.covers(at)) {
             return Some(held.handle.as_str());
@@ -921,7 +921,7 @@ impl Holders {
 
     /// The handles `user` held, oldest first, each with whether it was theirs from the start: its first row, the
     /// handle their account was made with (what was made under it before is theirs too, see `holder`).
-    pub fn of_user(&self, user: Id) -> Vec<(&Held, bool)> {
+    pub fn of_user(&self, user: OldId) -> Vec<(&Held, bool)> {
         let mut found: Vec<(&Held, bool)> =
             self.by_handle.values().flatten().filter(|h| h.user == user).map(|h| (h, self.first(h))).collect();
         found.sort_by_key(|(h, _)| h.since);
@@ -946,12 +946,12 @@ impl Holders {
 mod tests {
     use super::*;
 
-    fn held(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
+    fn held(user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
         Held { user, handle: handle.into(), since, until, at_creation, workspace: None }
     }
 
     /// An agent's row, in `workspace`.
-    fn agent(user: Id, workspace: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
+    fn agent(user: OldId, workspace: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>, at_creation: bool) -> Held {
         Held { workspace: Some(workspace), ..held(user, handle, since, until, at_creation) }
     }
 
@@ -1140,7 +1140,7 @@ mod tests {
             // (Made a day after her account: it tells what she held then, not what her account was made with.)
             Sign { user: 3, handle: "eve".into(), at: 6000 + 86_400_000, first: true },
         ];
-        fn rows(spans: &[Span]) -> Vec<(Id, &str, Timestamp, Option<Timestamp>, bool)> {
+        fn rows(spans: &[Span]) -> Vec<(OldId, &str, Timestamp, Option<Timestamp>, bool)> {
             let mut rows: Vec<_> =
                 spans.iter().map(|s| (s.user, s.handle.as_str(), s.since, s.until, s.from_creation)).collect();
             rows.sort();
@@ -1333,7 +1333,7 @@ mod tests {
         assert_eq!(rows(rebuilt(&users, &written(None), &[], &HashMap::new(), &[], NOW))[1], (1, "x".into(), 1000, Some(2000)));
     }
 
-    fn span(user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
+    fn span(user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>, guessed: bool) -> Span {
         Span::of(user, handle, since, until, guessed)
     }
 

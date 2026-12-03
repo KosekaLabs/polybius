@@ -75,7 +75,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use polybius_protocol::{
-    Event, Id, RunCommand, TerminalSession,
+    Event, OldId, RunCommand, TerminalSession,
     access::{self, Act, Standing},
 };
 use tokio::{
@@ -662,7 +662,7 @@ fn shown_folder(folder: &FsPath, home: &FsPath) -> String {
 
 /// One terminal: a shell in a pseudo-terminal, and what it printed.
 struct Terminal {
-    id: Id,
+    id: OldId,
     number: usize,
     /// The shell's process, which leads its process group and its session.
     pid: i32,
@@ -886,7 +886,7 @@ async fn write_input(master: Arc<AsyncFd<OwnedFd>>, mut input: mpsc::Receiver<Ve
 /// A terminal whose shell ended (it exited, or the server stopped), kept as it last was, read only, until an admin
 /// deletes it.
 struct Ended {
-    id: Id,
+    id: OldId,
     number: usize,
     /// What it printed last, from a line on (as a viewer is shown it).
     bytes: Vec<u8>,
@@ -941,7 +941,7 @@ enum Kept {
 /// What is known of a terminal kept on disk (`<id>.json`, beside its scrollback in `<id>.bytes`).
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Saved {
-    id: Id,
+    id: OldId,
     number: usize,
     /// When it ended, if it had when it was written (else it was open, and ended with the server that wrote it, at
     /// the latest when it wrote it).
@@ -952,7 +952,7 @@ struct Saved {
 }
 
 /// The files a terminal is kept in, in `folder`: what is known of it, and its scrollback.
-fn files(folder: &FsPath, id: Id) -> (PathBuf, PathBuf) {
+fn files(folder: &FsPath, id: OldId) -> (PathBuf, PathBuf) {
     (folder.join(format!("{id}.json")), folder.join(format!("{id}.bytes")))
 }
 
@@ -995,9 +995,9 @@ fn read_terminals(folder: &FsPath) -> Vec<(Saved, Vec<u8>)> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".part") {
             let _ = std::fs::remove_file(&path);
-        } else if let Some(id) = name.strip_suffix(".bytes").and_then(|n| n.parse::<Id>().ok()) {
+        } else if let Some(id) = name.strip_suffix(".bytes").and_then(|n| n.parse::<OldId>().ok()) {
             scrollbacks.push(id);
-        } else if let Some(id) = name.strip_suffix(".json").and_then(|n| n.parse::<Id>().ok()) {
+        } else if let Some(id) = name.strip_suffix(".json").and_then(|n| n.parse::<OldId>().ok()) {
             let (_, scrollback) = files(folder, id);
             let saved = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()).filter(|s| s.id == id);
             match (saved, std::fs::read(&scrollback)) {
@@ -1020,7 +1020,7 @@ fn read_terminals(folder: &FsPath) -> Vec<(Saved, Vec<u8>)> {
 }
 
 /// Drops the oldest ended terminals beyond `MAX_ENDED` (by when they ended): answers their ids.
-fn trim(ended: &mut BTreeMap<Id, Arc<Ended>>) -> Vec<Id> {
+fn trim(ended: &mut BTreeMap<OldId, Arc<Ended>>) -> Vec<OldId> {
     let mut dropped = Vec::new();
     while ended.len() > MAX_ENDED {
         let Some(oldest) = ended.values().min_by_key(|e| (e.ended_at, e.id)).map(|e| e.id) else { break };
@@ -1031,7 +1031,7 @@ fn trim(ended: &mut BTreeMap<Id, Arc<Ended>>) -> Vec<Id> {
 }
 
 /// The smallest terminal number neither an open terminal nor an ended one has (so no two kept share a name).
-fn free_number(open: &BTreeMap<Id, Arc<Terminal>>, ended: &BTreeMap<Id, Arc<Ended>>) -> usize {
+fn free_number(open: &BTreeMap<OldId, Arc<Terminal>>, ended: &BTreeMap<OldId, Arc<Ended>>) -> usize {
     let taken = |n: usize| open.values().any(|t| t.number == n) || ended.values().any(|e| e.number == n);
     (1..).find(|n| !taken(*n)).unwrap_or(1)
 }
@@ -1040,9 +1040,9 @@ fn free_number(open: &BTreeMap<Id, Arc<Terminal>>, ended: &BTreeMap<Id, Arc<Ende
 pub struct Terminals {
     enabled: bool,
     shell: Shell,
-    open: Mutex<BTreeMap<Id, Arc<Terminal>>>,
+    open: Mutex<BTreeMap<OldId, Arc<Terminal>>>,
     /// The terminals whose shell ended, kept until an admin deletes them. (When both are locked, `open` is first.)
-    ended: Mutex<BTreeMap<Id, Arc<Ended>>>,
+    ended: Mutex<BTreeMap<OldId, Arc<Ended>>>,
     /// Where they are kept on disk, once the server says (none: nothing is written).
     folder: OnceLock<PathBuf>,
     /// Held while a terminal's files are written or removed, one at a time (before either list is locked).
@@ -1074,7 +1074,7 @@ impl Terminals {
     }
 
     /// The terminal `id`: open (unless an admin is closing it), or ended and kept.
-    fn find(&self, id: Id) -> Option<Kept> {
+    fn find(&self, id: OldId) -> Option<Kept> {
         let open = lock(&self.open);
         if let Some(terminal) = open.get(&id).filter(|t| !t.closing()) {
             return Some(Kept::Open(Arc::clone(terminal)));
@@ -1083,7 +1083,7 @@ impl Terminals {
     }
 
     /// The open terminal `id`.
-    fn get(&self, id: Id) -> ApiResult<Arc<Terminal>> {
+    fn get(&self, id: OldId) -> ApiResult<Arc<Terminal>> {
         match self.find(id) {
             Some(Kept::Open(terminal)) => Ok(terminal),
             Some(Kept::Ended(_)) => Err(ended()),
@@ -1176,7 +1176,7 @@ impl Terminals {
 
     /// Closes the terminal `id` for good: an open one is hung up, and gone once its shell ends; an ended one is gone
     /// now, files and all. Answers its name, and whether it was open; none if there is no such terminal.
-    fn close(&self, id: Id) -> Option<(String, bool)> {
+    fn close(&self, id: OldId) -> Option<(String, bool)> {
         let open = lock(&self.open);
         if let Some(terminal) = open.get(&id).filter(|t| !t.closing()).map(Arc::clone) {
             terminal.closing.store(true, Ordering::Relaxed);
@@ -1292,7 +1292,7 @@ impl Terminals {
     }
 
     /// Removes a terminal's files, if it has any.
-    fn unsave(&self, id: Id) {
+    fn unsave(&self, id: OldId) {
         let Some(folder) = self.folder.get() else { return };
         let _disk = lock(&self.disk);
         let (about, scrollback) = files(folder, id);
@@ -1327,14 +1327,14 @@ pub enum Unpicked {
 /// The terminal the agent reads: its id, its name, and when it ended, if it did.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Picked {
-    pub id: Id,
+    pub id: OldId,
     pub name: String,
     pub ended_at: Option<i64>,
 }
 
 /// A terminal as the agent picks it.
 struct Row {
-    id: Id,
+    id: OldId,
     number: usize,
     used: i64,
     ended_at: Option<i64>,
@@ -1417,7 +1417,7 @@ impl Terminals {
 
     /// The last `lines` lines of the terminal `id` as they are now (an ended one's, as it ended), as plain text: none
     /// if it is no longer kept.
-    pub fn snapshot(&self, id: Id, lines: usize) -> Option<Snapshot> {
+    pub fn snapshot(&self, id: OldId, lines: usize) -> Option<Snapshot> {
         let (name, bytes, ended_at) = match self.find(id)? {
             Kept::Open(terminal) => {
                 let bytes = lock(&terminal.screen).scrollback.contents();
@@ -1649,7 +1649,7 @@ impl Terminals {
     }
 
     /// Opens a terminal and runs `command` in it, until it printed `wanted`: its id.
-    pub(crate) async fn open_running(self: &Arc<Self>, command: &str, wanted: &str) -> Id {
+    pub(crate) async fn open_running(self: &Arc<Self>, command: &str, wanted: &str) -> OldId {
         let terminal = self.open("ada").unwrap();
         assert!(terminal.run(command).await.unwrap());
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1661,7 +1661,7 @@ impl Terminals {
     }
 
     /// Closes a terminal for good (as an admin does), and waits until it is gone.
-    pub(crate) async fn close_for_tests(&self, id: Id) {
+    pub(crate) async fn close_for_tests(&self, id: OldId) {
         self.close(id);
         while self.find(id).is_some() || lock(&self.open).contains_key(&id) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1669,7 +1669,7 @@ impl Terminals {
     }
 
     /// Waits until the terminal `id` ended and is kept.
-    pub(crate) async fn ended_for_tests(&self, id: Id) {
+    pub(crate) async fn ended_for_tests(&self, id: OldId) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !matches!(self.find(id), Some(Kept::Ended(_))) {
             assert!(Instant::now() < deadline, "timed out waiting for terminal {id} to end");
@@ -1781,7 +1781,7 @@ async fn create(
 }
 
 /// `DELETE /api/terminal/sessions/{id}`: closes a terminal, or deletes an ended one: gone for the admins and the agent.
-async fn close(Extension(terminals): Extension<Arc<Terminals>>, access: Access, Path(id): Path<Id>) -> ApiResult<StatusCode> {
+async fn close(Extension(terminals): Extension<Arc<Terminals>>, access: Access, Path(id): Path<OldId>) -> ApiResult<StatusCode> {
     admin_only(&access)?;
     let me = &access.me;
     match terminals.close(id) {
@@ -1796,7 +1796,7 @@ async fn close(Extension(terminals): Extension<Arc<Terminals>>, access: Access, 
 async fn run(
     Extension(terminals): Extension<Arc<Terminals>>,
     access: Access,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<RunCommand>,
 ) -> ApiResult<Json<TerminalSession>> {
     admin_only(&access)?;
@@ -1836,7 +1836,7 @@ async fn attach(
     State(state): State<AppState>,
     Extension(terminals): Extension<Arc<Terminals>>,
     access: Access,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -2428,7 +2428,7 @@ mod tests {
     }
 
     /// An ended terminal, as kept: number `n`, ended at `at`.
-    fn ended_terminal(id: Id, n: usize, at: i64) -> Arc<Ended> {
+    fn ended_terminal(id: OldId, n: usize, at: i64) -> Arc<Ended> {
         Arc::new(Ended {
             id,
             number: n,
@@ -2444,7 +2444,7 @@ mod tests {
         let mut ended = BTreeMap::new();
         // (Ended in another order than they opened.)
         for n in 1..=MAX_ENDED + 3 {
-            let id = Id::try_from(n).unwrap();
+            let id = OldId::try_from(n).unwrap();
             ended.insert(id, ended_terminal(id, n, if n == 1 { 10_000 } else { 100 + id }));
             let dropped = trim(&mut ended);
             assert!(ended.len() <= MAX_ENDED);
@@ -2541,7 +2541,7 @@ mod tests {
         {
             let mut ended = lock(&before.ended);
             for n in 1..=count {
-                let id = Id::try_from(n).unwrap();
+                let id = OldId::try_from(n).unwrap();
                 ended.insert(id, ended_terminal(id, n, 1_000 + id));
             }
         }
@@ -2647,7 +2647,7 @@ mod tests {
         let admin = crate::access::admins(&state.db).await.unwrap()[0].id;
         let mut heard = state.live.listen();
         let mut told = 0;
-        let mut count = |heard: &mut Vec<(Option<Vec<Id>>, Event)>| {
+        let mut count = |heard: &mut Vec<(Option<Vec<OldId>>, Event)>| {
             told += heard.drain(..).filter(|(to, e)| *to == Some(vec![admin]) && *e == Event::TerminalsChanged).count();
             told
         };

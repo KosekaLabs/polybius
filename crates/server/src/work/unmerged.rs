@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 
 use crate::{AppState, jobs::Place};
 
@@ -20,7 +20,7 @@ const TOLD_AT_MOST: usize = 20;
 /// A branch the agent's work went onto, not on its channel's main branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unmerged {
-    pub channel: Id,
+    pub channel: OldId,
     pub branch: String,
     /// Why it is there: `clashing`, `stopped`, `kept`, `rewritten` or `removed` (the agent was taken out of the
     /// channel); `authorship` (held for whom its commits are attributed to, until a head decides), `authorship-denied`
@@ -60,14 +60,14 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
 
 /// The branches of a channel that hold the agent's commits for a card (for their authorship, or for the instructions
 /// they change: waiting, or denied).
-pub(crate) async fn held(state: &AppState, channel: Id) -> Vec<Unmerged> {
+pub(crate) async fn held(state: &AppState, channel: OldId) -> Vec<Unmerged> {
     use super::authorship::{DENIED, HELD, INSTRUCTIONS_DENIED, INSTRUCTIONS_HELD};
     let held = [HELD, DENIED, INSTRUCTIONS_HELD, INSTRUCTIONS_DENIED];
     kept(state, Some(channel)).await.into_iter().filter(|u| held.contains(&u.why.as_str())).collect()
 }
 
 /// Says why a kept branch is there from now on.
-pub(crate) async fn set_why(state: &AppState, channel: Id, branch: &str, why: &str) {
+pub(crate) async fn set_why(state: &AppState, channel: OldId, branch: &str, why: &str) {
     let conn = state.db.conn().await;
     let set =
         conn.execute("UPDATE agent_branches SET why = ?1 WHERE channel_id = ?2 AND branch = ?3", (why, channel, branch)).await;
@@ -77,7 +77,7 @@ pub(crate) async fn set_why(state: &AppState, channel: Id, branch: &str, why: &s
 }
 
 /// Forgets a kept branch (its commits have another home now).
-pub(crate) async fn forget(state: &AppState, channel: Id, branch: &str) {
+pub(crate) async fn forget(state: &AppState, channel: OldId, branch: &str) {
     let conn = state.db.conn().await;
     let forgot = conn.execute("DELETE FROM agent_branches WHERE channel_id = ?1 AND branch = ?2", (channel, branch)).await;
     if let Err(e) = forgot {
@@ -86,7 +86,7 @@ pub(crate) async fn forget(state: &AppState, channel: Id, branch: &str) {
 }
 
 /// The branches kept (of one channel, or of all), oldest first.
-async fn kept(state: &AppState, channel: Option<Id>) -> Vec<Unmerged> {
+async fn kept(state: &AppState, channel: Option<OldId>) -> Vec<Unmerged> {
     let conn = state.db.conn().await;
     let rows = conn
         .query(
@@ -106,7 +106,7 @@ async fn kept(state: &AppState, channel: Option<Id>) -> Vec<Unmerged> {
     while let Ok(Some(row)) = rows.next().await {
         let read = || -> Result<Unmerged, turso::Error> {
             let files: String = row.get(3)?;
-            let (place_channel, place_thread): (Id, Id) = (row.get(4)?, row.get(5)?);
+            let (place_channel, place_thread): (OldId, OldId) = (row.get(4)?, row.get(5)?);
             Ok(Unmerged {
                 channel: row.get(0)?,
                 branch: row.get(1)?,
@@ -139,7 +139,7 @@ pub(crate) enum Gone {
 
 /// Forgets the branches (of one channel, or of all) whose commits have reached their channel's main branch (or one of its
 /// design branches, `design/…`), or which are gone. Answers those left, each with the name of its channel's main branch.
-pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerged, String)> {
+pub(crate) async fn sweep(state: &AppState, channel: Option<OldId>) -> Vec<(Unmerged, String)> {
     swept(state, channel).await.0
 }
 
@@ -147,7 +147,7 @@ pub(crate) async fn sweep(state: &AppState, channel: Option<Id>) -> Vec<(Unmerge
 /// in): the agents' branches there that the change took onto the main branch, or deleted, are forgotten, and each
 /// agent whose branch it was, unless it made the change itself, is told so, where that work was asked (into its
 /// session there, its turn under way or else its next input, never a turn of its own; kept for its `notices` tool).
-pub(crate) async fn after_change(state: &AppState, channel: Id, by: &User) {
+pub(crate) async fn after_change(state: &AppState, channel: OldId, by: &User) {
     let gone = swept(state, Some(channel)).await.1;
     if gone.is_empty() {
         return;
@@ -185,9 +185,9 @@ fn told_gone(by: &str, branch: &str, channel: &str, how: &Gone) -> String {
 }
 
 /// `sweep`, answering also the branches it forgot, each with what became of it.
-async fn swept(state: &AppState, channel: Option<Id>) -> (Vec<(Unmerged, String)>, Vec<(Unmerged, Gone)>) {
+async fn swept(state: &AppState, channel: Option<OldId>) -> (Vec<(Unmerged, String)>, Vec<(Unmerged, Gone)>) {
     // Each repository's branches and main branch, read once.
-    let mut repositories: HashMap<Id, Option<(crate::repos::Refs, String)>> = HashMap::new();
+    let mut repositories: HashMap<OldId, Option<(crate::repos::Refs, String)>> = HashMap::new();
     let mut left = Vec::new();
     let mut gone = Vec::new();
     for unmerged in kept(state, channel).await {

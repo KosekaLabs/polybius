@@ -36,7 +36,7 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Channel, DataEntry, DataFolder, DataListing, Id, MAX_DATA_ENTRIES, User};
+use polybius_protocol::{Channel, DataEntry, DataFolder, DataListing, OldId, MAX_DATA_ENTRIES, User};
 use serde::Deserialize;
 
 use crate::{
@@ -275,7 +275,7 @@ fn listing(root: &FsPath, parts: &[String]) -> std::io::Result<DataListing> {
 // The routes: a channel's people only.
 
 /// The channel `id`, if `me` is in it, and its data folder.
-async fn data_of(state: &AppState, id: Id, me: &User) -> ApiResult<(Channel, PathBuf)> {
+async fn data_of(state: &AppState, id: OldId, me: &User) -> ApiResult<(Channel, PathBuf)> {
     let channel = crate::chat::accessible_channel(&state.db, id, me).await?;
     let folder = state
         .layout
@@ -312,7 +312,7 @@ pub struct DataQuery {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<DataFolder>> {
     let (_, folder) = data_of(&state, id, &me).await?;
     let exists = there(&folder);
@@ -327,7 +327,7 @@ pub async fn view(
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(query): Query<DataQuery>,
 ) -> ApiResult<Json<DataListing>> {
     let (_, folder) = data_of(&state, id, &me).await?;
@@ -344,7 +344,7 @@ pub async fn list(
 pub async fn file(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Query(query): Query<DataQuery>,
 ) -> ApiResult<Response> {
     let (_, folder) = data_of(&state, id, &me).await?;

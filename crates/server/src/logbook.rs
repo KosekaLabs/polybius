@@ -23,7 +23,7 @@ use std::{
     sync::LazyLock,
 };
 
-use polybius_protocol::{Channel, ChannelKind, Id};
+use polybius_protocol::{Channel, ChannelKind, OldId};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -110,10 +110,10 @@ pub struct Entry {
     pub who: String,
     /// The conversation it happened in, if not the log's own channel: its id.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub channel: Option<Id>,
+    pub channel: Option<OldId>,
     /// The thread in it, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread: Option<Id>,
+    pub thread: Option<OldId>,
     /// Where, in words (`#polybius`, `a direct conversation`), in the workspace's log.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub place: String,
@@ -135,7 +135,7 @@ impl Entry {
     }
 
     /// The same, in a conversation (and a thread in it).
-    pub fn in_place(mut self, channel: &Channel, thread: Option<Id>) -> Self {
+    pub fn in_place(mut self, channel: &Channel, thread: Option<OldId>) -> Self {
         self.channel = Some(channel.id);
         self.thread = thread;
         self.place = match channel.kind {
@@ -189,7 +189,7 @@ pub async fn try_write(state: &AppState, book: &Book, entry: Entry) -> std::io::
 }
 
 /// Writes in the log of a conversation (its channel's, or the workspace's for a direct conversation).
-pub async fn write_in(state: &AppState, channel: &Channel, thread: Option<Id>, entry: Entry) {
+pub async fn write_in(state: &AppState, channel: &Channel, thread: Option<OldId>, entry: Entry) {
     write(state, &Book::of(channel), entry.in_place(channel, thread)).await;
 }
 
@@ -269,7 +269,7 @@ fn parse(day: &str, text: &str) -> Vec<Entry> {
 }
 
 /// A heading's place: `#polybius (channel 12), thread 9`, or `thread 9` alone.
-fn where_of(place: &str) -> (Option<Id>, Option<Id>, String) {
+fn where_of(place: &str) -> (Option<OldId>, Option<OldId>, String) {
     let number = |after: &str| after.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok());
     let channel = place.split_once("(channel ").and_then(|(_, after)| number(after));
     let thread = place.split_once("thread ").and_then(|(_, after)| number(after));
@@ -309,7 +309,7 @@ pub fn valid_day(day: &str) -> bool {
 }
 
 /// The entries of `book` in `span`, oldest first, those about a conversation `visible` refuses left out.
-pub async fn read(state: &AppState, book: &Book, span: &Span<'_>, visible: impl Fn(Id) -> bool) -> Vec<Entry> {
+pub async fn read(state: &AppState, book: &Book, span: &Span<'_>, visible: impl Fn(OldId) -> bool) -> Vec<Entry> {
     let Some(folder) = book.folder(state) else { return Vec::new() };
     let (first, last) = (day_of(span.from), day_of(span.to));
     let mut found: Vec<Entry> = Vec::new();

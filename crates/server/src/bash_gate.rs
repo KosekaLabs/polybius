@@ -28,7 +28,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{BASH_CEILING_SECONDS, BashCeiling, DEFAULT_BASH_CEILING_SECONDS, Id, User};
+use polybius_protocol::{BASH_CEILING_SECONDS, BashCeiling, DEFAULT_BASH_CEILING_SECONDS, OldId, User};
 use serde_json::{Value, json};
 
 use crate::{
@@ -45,12 +45,12 @@ const HARNESS_DEFAULT_MS: u64 = 120_000;
 /// A `sleep` this long or shorter (in seconds) stays in the foreground.
 const SHORT_SLEEP: f64 = 2.0;
 
-fn key(agent: Id) -> String {
+fn key(agent: OldId) -> String {
     format!("agent_bash_ceiling_{agent}")
 }
 
 /// The ceiling on `agent`'s foreground commands, in seconds.
-pub async fn ceiling_seconds(state: &AppState, agent: Id) -> u32 {
+pub async fn ceiling_seconds(state: &AppState, agent: OldId) -> u32 {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
     kept.and_then(|n| n.parse::<u32>().ok())
         .filter(|n| BASH_CEILING_SECONDS.contains(n))
@@ -58,12 +58,12 @@ pub async fn ceiling_seconds(state: &AppState, agent: Id) -> u32 {
 }
 
 /// What the server answers the gate over the work's socket: the agent's ceiling, in milliseconds.
-pub async fn decide(state: &AppState, agent: Id) -> Value {
+pub async fn decide(state: &AppState, agent: OldId) -> Value {
     json!({ "ok": true, "ceiling_ms": u64::from(ceiling_seconds(state, agent).await) * 1000 })
 }
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     // (Not one a head removed.)
     crate::agents::agent_by_id(state, id).await
@@ -74,7 +74,7 @@ async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<BashCeiling>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(BashCeiling { seconds: ceiling_seconds(&state, agent.id).await }))
@@ -85,7 +85,7 @@ pub async fn view(
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<BashCeiling>,
 ) -> ApiResult<Json<BashCeiling>> {
     let agent = agent_for(&state, &me, id).await?;
@@ -100,7 +100,7 @@ pub async fn edit(
 /// What the agent `agent` is told as a turn begins: the commands of its own that still run in the background (what
 /// each is for, and for how long), so it keeps track of them and stops what is dead; and, once, those its session's
 /// last process had running when it ended, cut with it.
-pub fn still_running(agent: Id) -> Option<String> {
+pub fn still_running(agent: OldId) -> Option<String> {
     let now = crate::db::now();
     let running = still_running_at(&crate::subagents::tasks_of(agent), now);
     let cut = cut_told(&take_cut(agent), now);
@@ -149,7 +149,7 @@ fn cut_told(tasks: &[(BackgroundTask, i64)], now: i64) -> Option<String> {
 
 /// The commands each agent's session had running in the background when its process ended, with when each began: told
 /// once, as its next turn begins. (Kept in memory: a restart takes its sessions back whole, see `keeper`.)
-type Cut = HashMap<Id, Vec<(BackgroundTask, i64)>>;
+type Cut = HashMap<OldId, Vec<(BackgroundTask, i64)>>;
 static CUT: LazyLock<Mutex<Cut>> = LazyLock::new(Mutex::default);
 
 fn cut_kept() -> std::sync::MutexGuard<'static, Cut> {
@@ -158,14 +158,14 @@ fn cut_kept() -> std::sync::MutexGuard<'static, Cut> {
 
 /// The agent `agent`'s session's process ended with these background tasks listed: its commands among them were cut
 /// with it.
-pub fn cut(agent: Id, tasks: Vec<(BackgroundTask, i64)>) {
+pub fn cut(agent: OldId, tasks: Vec<(BackgroundTask, i64)>) {
     let commands: Vec<_> = tasks.into_iter().filter(|(task, _)| task.kind != "local_agent").collect();
     if !commands.is_empty() {
         cut_kept().entry(agent).or_default().extend(commands);
     }
 }
 
-fn take_cut(agent: Id) -> Vec<(BackgroundTask, i64)> {
+fn take_cut(agent: OldId) -> Vec<(BackgroundTask, i64)> {
     cut_kept().remove(&agent).unwrap_or_default()
 }
 
@@ -729,8 +729,8 @@ mod tests {
             kind: kind.to_owned(),
             description: format!("Do {id}"),
         };
-        let seat: Id = 9_911_077;
-        let other: Id = 9_912_077;
+        let seat: OldId = 9_911_077;
+        let other: OldId = 9_912_077;
         let now = crate::db::now();
         cut(seat, vec![(task("b1", "local_bash"), now - 5 * 60_000), (task("a1", "local_agent"), now)]);
         cut(other, vec![(task("a2", "local_agent"), now)]);

@@ -36,7 +36,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 
 use super::{
     Copy,
@@ -46,7 +46,7 @@ use super::{
 use crate::{AppState, repos::Identity};
 
 /// The setting remembering what the agent's commits became in a channel, as `old new` lines, newest last.
-fn map_key(channel: Id) -> String {
+fn map_key(channel: OldId) -> String {
     format!("signed_commits:{channel}")
 }
 
@@ -62,20 +62,20 @@ const MAX_LIST: usize = 16 << 20;
 pub(super) struct Signer {
     agent: Signs,
     /// The agent's account.
-    agent_id: Id,
+    agent_id: OldId,
     /// The people whose names the agent's commits may carry (see `Copy::in_their_name`): those the work was for.
-    people: Vec<Id>,
+    people: Vec<OldId>,
     /// The workspace's parties, as the commits name them.
     named: Named,
     /// The parties credited so far, by id (none: they come in as they were).
-    credited: Mutex<HashMap<Id, Option<Credited>>>,
+    credited: Mutex<HashMap<OldId, Option<Credited>>>,
 }
 
 /// Someone who signs: the party, whose commits they are (by name and address), who commits them (as they are now),
 /// with which key.
 #[derive(Clone)]
 struct Signs {
-    party: Id,
+    party: OldId,
     who: Person,
     identity: Identity,
     key: std::path::PathBuf,
@@ -85,7 +85,7 @@ struct Signs {
 /// and signed by `signs` (none: its committer as it was, unsigned).
 #[derive(Clone)]
 struct Credited {
-    party: Id,
+    party: OldId,
     author: Identity,
     signs: Option<Signs>,
 }
@@ -175,7 +175,7 @@ async fn whose(state: &AppState, named: &Named, party: &User) -> Person {
 /// made first if it has none (each person's, as their commits come). None if the agent's key cannot be made (the
 /// server lacks `ssh-keygen`, say): nothing is signed then, and the commits come in as they were made, as before
 /// signing was.
-pub(super) async fn signer(state: &AppState, me: &User, people: Vec<Id>) -> Option<Signer> {
+pub(super) async fn signer(state: &AppState, me: &User, people: Vec<OldId>) -> Option<Signer> {
     let named = Named::load(state).await.unwrap_or_else(|problem| {
         tracing::error!("The agent's commits come in signed as its own only: the parties could not be read ({problem})");
         Named::default()
@@ -191,13 +191,13 @@ pub(super) async fn signer(state: &AppState, me: &User, people: Vec<Id>) -> Opti
 }
 
 /// What the agent's commits became in `channel`, as remembered.
-async fn remembered(state: &AppState, channel: Id) -> Vec<(String, String)> {
+async fn remembered(state: &AppState, channel: OldId) -> Vec<(String, String)> {
     let kept = crate::db::setting(&state.db, &map_key(channel)).await.ok().flatten().unwrap_or_default();
     kept.lines().filter_map(|line| line.split_once(' ')).map(|(old, new)| (old.to_owned(), new.to_owned())).collect()
 }
 
 /// Remembers what more of the agent's commits became in `channel`.
-pub(super) async fn remember(state: &AppState, channel: Id, more: &[(String, String)]) {
+pub(super) async fn remember(state: &AppState, channel: OldId, more: &[(String, String)]) {
     if more.is_empty() {
         return;
     }
@@ -212,13 +212,13 @@ pub(super) async fn remember(state: &AppState, channel: Id, more: &[(String, Str
 }
 
 /// The agent's commits that came into `channel` made again, signed, as it made them (its copy may still hold them so).
-pub(super) async fn brought(state: &AppState, channel: Id) -> Vec<String> {
+pub(super) async fn brought(state: &AppState, channel: OldId) -> Vec<String> {
     remembered(state, channel).await.into_iter().map(|(old, _)| old).collect()
 }
 
 /// What a commit of an agent's copy of `channel` became as it came in, made again (signed): `id` whole or its first
 /// characters (7 at least). None if no such commit was made again (it came in as it was, or not yet).
-pub(crate) async fn became(state: &AppState, channel: Id, id: &str) -> Option<String> {
+pub(crate) async fn became(state: &AppState, channel: OldId, id: &str) -> Option<String> {
     let id = id.trim().to_ascii_lowercase();
     if id.len() < 7 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -227,7 +227,7 @@ pub(crate) async fn became(state: &AppState, channel: Id, id: &str) -> Option<St
 }
 
 /// What the agent's commit `id` became as it came into `channel`, if it was made again (else itself).
-pub(super) async fn translate(state: &AppState, channel: Id, id: &str) -> String {
+pub(super) async fn translate(state: &AppState, channel: OldId, id: &str) -> String {
     remembered(state, channel).await.into_iter().rev().find(|(old, _)| old == id).map_or_else(|| id.to_owned(), |(_, new)| new)
 }
 
@@ -437,7 +437,7 @@ async fn again(state: &AppState, repo: &FsPath, signer: &Signer, id: &str, paren
 pub(super) async fn sign_new(
     state: &AppState,
     repo: &FsPath,
-    channel: Id,
+    channel: OldId,
     signer: &Signer,
     tip: &str,
 ) -> Result<String, String> {

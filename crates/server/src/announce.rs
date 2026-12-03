@@ -6,7 +6,7 @@
 
 use std::path::Path as FsPath;
 
-use polybius_protocol::{CommitSummary, Id, Push, RefUpdate, User};
+use polybius_protocol::{CommitSummary, OldId, Push, RefUpdate, User};
 
 use crate::{AppState, contributions::Authors, repos::Refs};
 
@@ -16,7 +16,7 @@ const MAX_REFS: usize = 50;
 /// Says in the channel what a change to the repository moved (its refs as they were `before`), as whoever made it, points
 /// the repository's `HEAD` at a branch that exists, marks merged the pull requests the change merged, and tells each
 /// agent whose branch the change took onto the main branch, or deleted (see `work::unmerged::after_change`).
-pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name: &str, path: &FsPath, before: &Refs) {
+pub async fn said_in_channel(state: &AppState, user: &User, channel_id: OldId, name: &str, path: &FsPath, before: &Refs) {
     let Ok(after) = state.git.refs(path).await else { return };
     // A channel's repository is the channel: it goes by the name people see (the one given, if it cannot be read).
     let channel_name =
@@ -75,7 +75,7 @@ pub async fn said_in_channel(state: &AppState, user: &User, channel_id: Id, name
 /// a party of the conversation, else as from `made_by` (who made the change), as is all that holds no commit. Each
 /// notice keeps who made the change: told as from someone else (the agent's work in their name), it is new to them
 /// too (`Message::is_own`).
-pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) {
+pub async fn post(state: &AppState, channel_id: OldId, made_by: &User, push: Push) {
     let push = Push { made_by: Some(made_by.id), ..push };
     // (A branch the channel publishes moved: its publication follows, once changes settle.)
     let moved: Vec<String> = push.refs.iter().filter(|u| !u.tag && u.after.is_some()).map(|u| u.name.clone()).collect();
@@ -100,23 +100,23 @@ pub async fn post(state: &AppState, channel_id: Id, made_by: &User, push: Push) 
 /// holding none). Each branch's commits are split, oldest first, into runs by one poster, each run told as the branch
 /// moving from where the run before left it; branches and tags without commits go with the notice of the one poster
 /// of all the commits when there is one, else as from `made_by`; neighbouring parts by one poster make one notice.
-fn by_author(push: Push, made_by: Id, poster: impl Fn(&CommitSummary) -> Id) -> Vec<(Id, Push)> {
+fn by_author(push: Push, made_by: OldId, poster: impl Fn(&CommitSummary) -> OldId) -> Vec<(OldId, Push)> {
     let Push { repository, refs, more, merged, made_by: changed_by } = push;
-    let mut posters: Vec<Id> = refs.iter().flat_map(|u| u.commits.iter().map(&poster)).collect();
+    let mut posters: Vec<OldId> = refs.iter().flat_map(|u| u.commits.iter().map(&poster)).collect();
     posters.sort_unstable();
     posters.dedup();
     let alone = match posters[..] {
         [one] => one,
         _ => made_by,
     };
-    let mut parts: Vec<(Id, RefUpdate)> = Vec::new();
+    let mut parts: Vec<(OldId, RefUpdate)> = Vec::new();
     for update in refs {
         if update.commits.is_empty() {
             parts.push((alone, update));
             continue;
         }
         // Oldest first: the commits listed are the newest; any older ones only counted go with the first run.
-        let mut runs: Vec<(Id, Vec<CommitSummary>)> = Vec::new();
+        let mut runs: Vec<(OldId, Vec<CommitSummary>)> = Vec::new();
         for commit in update.commits.iter().rev() {
             let by = poster(commit);
             match runs.last_mut() {
@@ -154,7 +154,7 @@ fn by_author(push: Push, made_by: Id, poster: impl Fn(&CommitSummary) -> Id) -> 
         merged: merged.clone(),
         made_by: changed_by,
     };
-    let mut notices: Vec<(Id, Push)> = Vec::new();
+    let mut notices: Vec<(OldId, Push)> = Vec::new();
     for (by, update) in parts {
         match notices.last_mut() {
             Some((last, push)) if *last == by => push.refs.push(update),
@@ -272,7 +272,7 @@ mod tests {
     }
 
     /// A commit by the party `by` (none: by no party), newest listed first as git lists them.
-    fn by(id: char, by: Option<Id>) -> CommitSummary {
+    fn by(id: char, by: Option<OldId>) -> CommitSummary {
         CommitSummary {
             id: id.to_string().repeat(40),
             summary: format!("commit {id}"),
@@ -296,7 +296,7 @@ mod tests {
         }
     }
 
-    fn split(refs: Vec<RefUpdate>, made_by: Id) -> Vec<(Id, Push)> {
+    fn split(refs: Vec<RefUpdate>, made_by: OldId) -> Vec<(OldId, Push)> {
         let push = Push { repository: "engine".into(), refs, more: 3, merged: None, made_by: Some(made_by) };
         by_author(push, made_by, |c| c.author_id.unwrap_or(made_by))
     }

@@ -1,7 +1,7 @@
 //! The interface's small parts, shared by every screen: icons (Solar, drawn in the text's colour), people's pictures
 //! (their profile picture, or a person on a gradient of the theme), channel badges, and the floating dialog.
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use sycamore::{prelude::*, web::StringAttribute};
 use wasm_bindgen::JsCast;
 
@@ -25,7 +25,7 @@ pub const PERSON: &str = "user-rounded";
 
 /// Someone's picture: their profile picture, or a person (never initials, whatever their name holds) on one of the
 /// theme's gradients (an agent's: a star on the accent). The person is not the profile's own icon (`user-circle`). It follows their profile as it changes. `size` gives its classes (`h-9 w-9 text-xs`).
-pub fn avatar(store: Store, user_id: Id, size: &'static str) -> View {
+pub fn avatar(store: Store, user_id: OldId, size: &'static str) -> View {
     let who = create_selector(move || store.user(user_id).map(|u| (u.display_name, u.avatar, u.is_agent)));
     view! {
         (match who.get_clone() {
@@ -70,7 +70,7 @@ pub fn channel_badge(icon_name: Option<String>, size: &'static str, icon_size: &
 
 /// A channel's face: its picture, else its icon in a soft circle of the accent (a hash when it has neither).
 pub fn channel_face(
-    channel_id: Id,
+    channel_id: OldId,
     picture: Option<i64>,
     icon_name: Option<String>,
     size: &'static str,

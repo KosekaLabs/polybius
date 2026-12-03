@@ -16,7 +16,7 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
-use polybius_protocol::{BrowserTab, BrowserWatch, Event, Id, Role, User, access};
+use polybius_protocol::{BrowserTab, BrowserWatch, Event, OldId, Role, User, access};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
@@ -36,9 +36,9 @@ pub fn may_watch(user: &User, tab: &Tab) -> bool {
 }
 
 /// Who is told an agent's tabs changed: the heads, and the one the agent works for.
-pub async fn tell_changed(state: &AppState, agent: Id, asker: Id) {
+pub async fn tell_changed(state: &AppState, agent: OldId, asker: OldId) {
     let Ok(users) = crate::auth::all_users(&state.db).await else { return };
-    let mut told: Vec<Id> =
+    let mut told: Vec<OldId> =
         users.iter().filter(|u| !u.is_agent && access::workspace_role(u) == Role::Head).map(|u| u.id).collect();
     if !told.contains(&asker) {
         told.push(asker);
@@ -48,7 +48,7 @@ pub async fn tell_changed(state: &AppState, agent: Id, asker: Id) {
 
 #[derive(Deserialize)]
 pub struct Whose {
-    agent: Option<Id>,
+    agent: Option<OldId>,
 }
 
 /// `GET /api/browser/tabs?agent=ID`: an agent's tabs (every agent's without it) the person may watch, most recently
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn the_heads_and_the_one_it_was_opened_for_watch_a_tab() {
-        let person = |id: Id, role: Role| User {
+        let person = |id: OldId, role: Role| User {
             id,
             username: format!("p{id}"),
             display_name: String::new(),

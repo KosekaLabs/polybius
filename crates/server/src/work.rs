@@ -37,7 +37,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, ChannelKind, Id, Message, User,
+    Channel, ChannelKind, OldId, Message, User,
     words::{Value as Said, Words, counted, words},
 };
 use serde_json::Value;
@@ -68,7 +68,7 @@ pub use session::{resident_told, resident_work};
 pub(crate) use session::tests::OpenAsks;
 
 /// The admin changed how long `agent`'s session may run: its session running has the new limit at once.
-pub fn limit_changed(agent: Id, limit: Option<Duration>) {
+pub fn limit_changed(agent: OldId, limit: Option<Duration>) {
     session::limit_changed(agent, limit);
 }
 
@@ -81,14 +81,14 @@ pub async fn tell_session(at: crate::jobs::Seat, text: &str) -> bool {
 
 /// Tells the agent `agent`'s session at work in `at` something for it alone, only into its turn under way (see
 /// `session::into_turn`). Answers whether it went in.
-pub async fn tell_turn(at: crate::jobs::Place, agent: Id, text: &str) -> bool {
+pub async fn tell_turn(at: crate::jobs::Place, agent: OldId, text: &str) -> bool {
     session::into_turn(crate::jobs::Seat::new(at, agent), text).await
 }
 
 /// Tells the agent `agent`'s session in `at` something it must hear, into its turn under way or with its next input
 /// (see `session::note_for`). With no session of its live there, it is only kept for its `notices` tool (what it is
 /// told as each turn begins says the same: its branches held, see `unmerged::told`).
-pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker: Id, text: &str) {
+pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: OldId, asker: OldId, text: &str) {
     if !session::note_for(crate::jobs::Seat::new(at, agent), text).await {
         crate::told::log(state, agent, asker, at, "told", text).await;
     }
@@ -99,9 +99,9 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
 /// `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether it went in.
 pub async fn message_session_as(
     at: crate::jobs::Place,
-    agent: Id,
+    agent: OldId,
     asker: &User,
-    request: Option<Id>,
+    request: Option<OldId>,
     channel: &Channel,
     text: &str,
     kind: &str,
@@ -118,14 +118,14 @@ pub async fn tell_every_session(text: &str) -> usize {
 
 /// Tells every live session of the workspace `workspace`'s agents something of Polybius's own that concerns that
 /// workspace alone (its instructions changed), as `tell_every_session` does. Answers how many sessions it reaches.
-pub async fn tell_workspace_sessions(workspace: Id, text: &str) -> usize {
+pub async fn tell_workspace_sessions(workspace: OldId, text: &str) -> usize {
     session::tell_workspace(workspace, text).await
 }
 
 /// Tells the agent `agent`'s live session something of Polybius's own for it alone that needs no turn of its own (its
 /// local system prompt changed): into its turn under way, or with its next input (see `session::tell_one`). Answers
 /// how many sessions it reaches (none or one).
-pub async fn tell_agent(agent: Id, text: &str) -> usize {
+pub async fn tell_agent(agent: OldId, text: &str) -> usize {
     session::tell_one(agent, text).await
 }
 
@@ -226,7 +226,7 @@ pub struct Wait {
     /// How often it looks.
     pub poll: Duration,
     /// The agents it waits for: every one, but in tests.
-    pub among: fn(Id) -> bool,
+    pub among: fn(OldId) -> bool,
 }
 
 /// Where a restart's wait stands, as it is shown.
@@ -258,7 +258,7 @@ impl Drop for Quiet {
 /// How many conversations the agent is at work in, among the places `among` takes: its resident sessions at work
 /// (bringing their changes in included), the requests let in and still starting, and the piece of work on the shared
 /// copies.
-fn at_work(among: fn(Id) -> bool) -> usize {
+fn at_work(among: fn(OldId) -> bool) -> usize {
     let starting = GATE.borrow().starting;
     starting + session::busy(among).len() + usize::from(TURN.try_lock().is_err())
 }
@@ -345,7 +345,7 @@ const RELEASED: &str = "A note from Polybius: Polybius restarts now. Your sessio
 
 /// Holds a safe point if nothing is at work (among the places `among` takes): from then on nothing new starts. A
 /// request let in just before is seen, and then nothing is held. Answers whether it holds one.
-fn hold_if_idle(among: fn(Id) -> bool) -> bool {
+fn hold_if_idle(among: fn(OldId) -> bool) -> bool {
     if at_work(among) > 0 {
         return false;
     }
@@ -735,7 +735,7 @@ struct SigningIn {
 }
 
 /// The sign-ins under way, one per agent at most.
-static SIGNING_IN: LazyLock<tokio::sync::Mutex<std::collections::HashMap<Id, SigningIn>>> =
+static SIGNING_IN: LazyLock<tokio::sync::Mutex<std::collections::HashMap<OldId, SigningIn>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Starts signing the agent `agent` in from the settings, to its own Claude account: Claude Code's own sign-in,
@@ -830,7 +830,7 @@ pub async fn finish_sign_in(bin: &str, layout: &Layout, agent: &User, code: &str
 }
 
 /// Gives up the agent `agent`'s sign-in under way.
-pub async fn cancel_sign_in(agent: Id) {
+pub async fn cancel_sign_in(agent: OldId) {
     if let Some(mut signing) = SIGNING_IN.lock().await.remove(&agent) {
         let _ = signing.child.kill().await;
     }
@@ -892,7 +892,7 @@ struct Copy {
     /// a resident session, each person whose request was open during the turns that made what comes in (since all its
     /// copies held last came in: see `session::Handle::askers`). A commit's `Asked-by:` line must name one of them (or
     /// the agent), and one naming no one is for the only one, if there is only one (see `authorship`).
-    askers: Vec<Id>,
+    askers: Vec<OldId>,
     /// Whether the agent's commits for them come in as theirs (see `signed`): work a person asked for by a message,
     /// not a scheduled look nor what Polybius told the agent, whose commits are the agent's own.
     in_their_name: bool,
@@ -1326,7 +1326,7 @@ fn for_everyone(copy: &mut Copy, asker: &User, place: crate::jobs::Place) {
 /// For whom the last piece of work in a copy was, as noted (none: no person, or not known).
 async fn asked_for_earlier(state: &AppState, copy: &Copy) -> Option<User> {
     let noted = crate::db::setting(&state.db, &asked_for_key(copy)).await.ok().flatten()?;
-    let id = noted.parse::<Id>().ok()?;
+    let id = noted.parse::<OldId>().ok()?;
     crate::auth::user_by_id(&state.db, id).await.ok().flatten()
 }
 
@@ -1546,7 +1546,7 @@ impl Done {
 /// What the agent is told to do about the message that asks, `who`'s (the asker, or the agent writing for them): the last of the conversation it is given, or
 /// the message `notified` that a notice told it of (`again`: a restart cut its work on it short; `unsent`: what it is
 /// told of its drafts not sent yet, see `agent_tools::unsent`, which comes last).
-pub(crate) fn asking(who: &str, me: &User, notified: Option<Id>, again: bool, unsent: Option<&str>) -> String {
+pub(crate) fn asking(who: &str, me: &User, notified: Option<OldId>, again: bool, unsent: Option<&str>) -> String {
     let ask = match notified {
         Some(id) => format!("Do what {who} asks in message {id}, then answer it."),
         None => format!("Do what the last message, {who}'s, asks, then answer it."),
@@ -1659,7 +1659,7 @@ pub(crate) async fn data_channels(state: &AppState, me: &User) -> Result<Vec<(Ch
 /// channels it is a member of: its access to a channel is its own membership of it), its conversation going on: never
 /// sooner, which would cut its background work, so a turn may still begin in the container as it was. Its tools follow
 /// at once (see `agent_tools`). Every change to an agent's channels comes here, wherever its session began.
-pub async fn membership_changed(state: &AppState, user: Id) {
+pub async fn membership_changed(state: &AppState, user: OldId) {
     let agent = crate::auth::user_by_id(&state.db, user).await.ok().flatten().filter(|u| u.is_agent);
     if let Some(agent) = agent
         && crate::resident::renew_when_idle(agent.id)
@@ -1677,7 +1677,7 @@ pub async fn membership_changed(state: &AppState, user: Id) {
 /// stays: archived), wherever its process began. Waits until the work there has ended, `within` at most. The agents'
 /// channels are changed by the caller (see `membership_changed`), once the channel's rows say it is archived or gone: a
 /// container made anew earlier would still show it, and nothing would make it anew again.
-pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], deleted: bool, who: &str, within: Duration) {
+pub async fn leave_channel(state: &AppState, channel_id: OldId, members: &[OldId], deleted: bool, who: &str, within: Duration) {
     if let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, channel_id).await {
         let folders = crate::withdraw::of_channel(&state.layout, &channel);
         // (What runs their jobs as it was, for those set before their folder on the server was kept, see
@@ -1721,7 +1721,7 @@ pub async fn leave_channel(state: &AppState, channel_id: Id, members: &[Id], del
 /// `membership_changed`). Waits until its work there has ended, `within` at most. Its tools refuse the channel from the
 /// moment its membership's row is gone. Added back before this runs, it changes nothing; added back while its session
 /// lets go, its copy stays (see `Task::let_go`).
-pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who: &str, within: Duration) {
+pub async fn agent_left_channel(state: &AppState, agent: OldId, channel_id: OldId, who: &str, within: Duration) {
     // (Its membership's row was just removed: unless it is known to be back, its work there stops. Its session keeps its
     // copy until it can tell, see `Task::let_go`.)
     if session::membership(state, agent, channel_id).await == session::Membership::Member {
@@ -1772,7 +1772,7 @@ pub async fn agent_left_channel(state: &AppState, agent: Id, channel_id: Id, who
 /// one being set while this looks is taken from it as it begins (see `agent_jobs::taken_since`). What cannot be taken
 /// away is said in the error log: it stays only until the container is made anew. Not for a person, who has no
 /// container.
-async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folders: &[PathBuf]) {
+async fn withdraw_channel(state: &AppState, agent: OldId, channel: &Channel, folders: &[PathBuf]) {
     if !crate::auth::user_by_id(&state.db, agent).await.ok().flatten().is_some_and(|user| user.is_agent) {
         return;
     }
@@ -1805,18 +1805,18 @@ async fn withdraw_channel(state: &AppState, agent: Id, channel: &Channel, folder
 /// tests share one server.
 #[cfg(test)]
 pub(crate) mod withdrawn {
-    use super::{AppState, Id, PathBuf};
+    use super::{AppState, OldId, PathBuf};
 
-    type Taken = (PathBuf, Id, Id, Vec<PathBuf>);
+    type Taken = (PathBuf, OldId, OldId, Vec<PathBuf>);
 
     static TAKEN: std::sync::Mutex<Vec<Taken>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) fn record(state: &AppState, agent: Id, channel: Id, folders: &[PathBuf]) {
+    pub(super) fn record(state: &AppState, agent: OldId, channel: OldId, folders: &[PathBuf]) {
         TAKEN.lock().unwrap().push((state.layout.root().to_owned(), agent, channel, folders.to_vec()));
     }
 
     /// The (agent, channel, folders) taken away in the workspace `state`, in order.
-    pub(crate) fn of(state: &AppState) -> Vec<(Id, Id, Vec<PathBuf>)> {
+    pub(crate) fn of(state: &AppState) -> Vec<(OldId, OldId, Vec<PathBuf>)> {
         let root = state.layout.root();
         TAKEN.lock().unwrap().iter().filter(|t| t.0 == root).map(|t| (t.1, t.2, t.3.clone())).collect()
     }
@@ -1825,7 +1825,7 @@ pub(crate) mod withdrawn {
 /// Ends all of an agent's work (it is being removed): its pieces of work under way are stopped (what they did comes in
 /// onto a branch of their own, as with any stop) and its live sessions closed. Waits until they have ended, `within` at
 /// most.
-pub async fn end_agent_work(agent: Id, who: &str, within: Duration) {
+pub async fn end_agent_work(agent: OldId, who: &str, within: Duration) {
     crate::jobs::stop_all_of(agent, who);
     let ended = async {
         session::close_of(agent).await;
@@ -1871,7 +1871,7 @@ pub async fn forget_copies(state: &AppState, channel: &Channel) {
 
 /// The folders an earlier version's per-place sessions kept for the places of channel `id`, in each agent's folder
 /// under `agents`: `sessions/<id>-<thread>` and `inbox/<id>-<thread>` (never `inbox/session`, the one session's own).
-fn places_of_before(agents: &FsPath, id: Id) -> Vec<PathBuf> {
+fn places_of_before(agents: &FsPath, id: OldId) -> Vec<PathBuf> {
     let entries = |folder: &FsPath| -> Vec<(String, PathBuf)> {
         std::fs::read_dir(folder)
             .map(|list| list.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect())
@@ -3260,7 +3260,7 @@ pub(crate) mod tests {
     }
 
     /// The newest card of held commits, by its id.
-    async fn newest_held_card(state: &AppState) -> Option<Id> {
+    async fn newest_held_card(state: &AppState) -> Option<OldId> {
         let cards = crate::approvals::held_commits_cards(&state.db).await.unwrap();
         cards.last().map(|(id, _, _)| *id)
     }
@@ -3290,15 +3290,15 @@ pub(crate) mod tests {
         let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
         let place = (channel.id, None);
         let dev = || async { state.git.branch(&repo, "dev").await.unwrap() };
-        let decide_as = |who: &User, id: Id, allow: bool| {
+        let decide_as = |who: &User, id: OldId, allow: bool| {
             let me = crate::auth::CurrentUser(who.clone());
             crate::approvals::decide(State(state.clone()), me, Path(id), Json(polybius_protocol::Decide { allow }))
         };
-        let card_of = |id: Id| {
+        let card_of = |id: OldId| {
             let db = state.db.clone();
             async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
         };
-        let told_of = |id: Id| {
+        let told_of = |id: OldId| {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
@@ -3419,11 +3419,11 @@ pub(crate) mod tests {
         let place = (channel.id, None);
         let named = |u: &User| Identity::of(u, &state.public_origin);
         let dev = || async { state.git.branch(&repo, "dev").await.unwrap() };
-        let decide_as = |who: &User, id: Id, allow: bool| {
+        let decide_as = |who: &User, id: OldId, allow: bool| {
             let me = crate::auth::CurrentUser(who.clone());
             crate::approvals::decide(State(state.clone()), me, Path(id), Json(polybius_protocol::Decide { allow }))
         };
-        let card_of = |id: Id| {
+        let card_of = |id: OldId| {
             let db = state.db.clone();
             async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
         };
@@ -3507,7 +3507,7 @@ pub(crate) mod tests {
         assert!(state.git.branch(&repo, &branch).await.is_err());
         assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
         // The agent is told, where the work was asked.
-        let decided_told = |id: Id| {
+        let decided_told = |id: OldId| {
             let state = state.clone();
             async move {
                 let request = format!("(request {id})");
@@ -3615,7 +3615,7 @@ pub(crate) mod tests {
     }
 
     /// The agent's copy of `channel`, from `base`, for work the people `askers` asked for in `place`.
-    fn copy_for(channel: &Channel, repo: &FsPath, base: &str, askers: Vec<Id>, place: crate::jobs::Place) -> Copy {
+    fn copy_for(channel: &Channel, repo: &FsPath, base: &str, askers: Vec<OldId>, place: crate::jobs::Place) -> Copy {
         Copy {
             channel: channel.clone(),
             repo: repo.to_path_buf(),
@@ -4010,7 +4010,7 @@ pub(crate) mod tests {
         let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, 2, 0)";
         state.db.conn().await.execute(joined, [channel.id]).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
-        let user = |id: Id| {
+        let user = |id: OldId| {
             let state = &state;
             async move { crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap() }
         };
@@ -4253,7 +4253,7 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-two", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let made = async |thread: Id| {
+        let made = async |thread: OldId| {
             prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
         };
         let lanes_of = async |copy: &Copy| {
@@ -4314,7 +4314,7 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-stay", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: Id| {
+        let own = async |thread: OldId| {
             prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
         };
         let shared = async || prepare_in(&state, &claude, channel.clone(), true, None).await.unwrap().unwrap();
@@ -4380,7 +4380,7 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-newest", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: Id| {
+        let own = async |thread: OldId| {
             prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
         };
         let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
@@ -4463,7 +4463,7 @@ pub(crate) mod tests {
         ready_folders(&state.layout).unwrap();
         let (channel, _, _, _) = channel_with(&state, "lanes-worktree", &[("a.rs", "fn a() {}\n")]).await;
         let claude = crate::auth::user_by_id(&state.db, 3).await.unwrap().unwrap();
-        let own = async |thread: Id| {
+        let own = async |thread: OldId| {
             prepare_in(&state, &claude, channel.clone(), true, Some((channel.id, Some(thread)))).await.unwrap().unwrap()
         };
         let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
@@ -4845,7 +4845,7 @@ pub(crate) mod tests {
         );
         assert_eq!(with.len(), got.len() + gpu.len(), "only the cards are added");
         // A channel's data folder, beside its copy: written to, or read only.
-        let channel = |id: Id, slug: &str| -> Channel {
+        let channel = |id: OldId, slug: &str| -> Channel {
             serde_json::from_value(serde_json::json!({
                 "id": id, "kind": "channel", "name": slug, "topic": "", "created_by": 1, "created_at": 0, "members": [],
             }))
@@ -4966,7 +4966,7 @@ pub(crate) mod tests {
         let (state, data) = landing_workspace("reading").await;
         let (ours, ..) = channel_with(&state, "ours", &[("a.md", "a\n")]).await;
         let (theirs, ..) = channel_with(&state, "theirs", &[("b.md", "b\n")]).await;
-        let member = |channel: Id, user: Id| {
+        let member = |channel: OldId, user: OldId| {
             let state = state.clone();
             async move {
                 let conn = state.db.conn().await;
@@ -5319,7 +5319,7 @@ pub(crate) mod tests {
     }
 
     /// A restart's wait, quick enough for a test, for the places `among` takes only.
-    pub(crate) fn quick_wait(among: fn(Id) -> bool, cap: Duration) -> Wait {
+    pub(crate) fn quick_wait(among: fn(OldId) -> bool, cap: Duration) -> Wait {
         Wait {
             cap,
             note: "An update is waiting to restart Polybius: finish what is under way, then end your turn.".into(),
@@ -5339,7 +5339,7 @@ pub(crate) mod tests {
 
     /// Reads a session's events until it closes: what it answered, and why it closed.
     async fn until_closed(
-        events: &mut mpsc::UnboundedReceiver<(Id, Happening)>,
+        events: &mut mpsc::UnboundedReceiver<(OldId, Happening)>,
     ) -> (Vec<String>, Option<resident::Why>) {
         let mut answers = Vec::new();
         loop {
@@ -5354,7 +5354,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restart_waits_until_the_agent_is_idle_and_the_conversations_go_on() {
         let _one = one_restart_at_a_time().await;
-        let (busy, other): (Id, Id) = (9101, 9104);
+        let (busy, other): (OldId, OldId) = (9101, 9104);
         // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
         let _bare = (Queued::bare(busy), Queued::bare(other));
         let (sender, mut events) = mpsc::unbounded_channel();
@@ -5422,7 +5422,7 @@ pub(crate) mod tests {
     async fn a_restart_past_its_cap_tells_the_sessions_then_stops_them() {
         let _one = one_restart_at_a_time().await;
         // One session holds a background task until its next message; the other never reads what it is sent.
-        let (held, deaf): (Id, Id) = (9102, 9103);
+        let (held, deaf): (OldId, OldId) = (9102, 9103);
         // (Their sessions spawned bare, no task following them: what Polybius tells them goes in, queued nowhere.)
         let _bare = (Queued::bare(held), Queued::bare(deaf));
         let (sender, mut held_events) = mpsc::unbounded_channel();

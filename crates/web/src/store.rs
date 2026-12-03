@@ -10,7 +10,7 @@ use std::{
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
-    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
+    AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, OldId, Message,
     PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, User, Workspace,
     access::{self, Act, Standing},
 };
@@ -26,7 +26,7 @@ thread_local! {
     /// How many of the admin's changes to the channels' order are on their way to the server.
     static REORDERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The order the server told meanwhile, applied once the last of them is answered.
-    static HEARD_ORDER: std::cell::RefCell<Option<Vec<Id>>> = const { std::cell::RefCell::new(None) };
+    static HEARD_ORDER: std::cell::RefCell<Option<Vec<OldId>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +63,9 @@ pub enum Dialog {
     /// Starting a direct conversation (with oneself: notes to self).
     NewDirect,
     /// The icon of a file or a folder of a conversation (the one in `icon_target`).
-    EntryIcon(Id),
+    EntryIcon(OldId),
     /// The versions of an edited message.
-    History(Id),
+    History(OldId),
     /// Making a workspace (an admin).
     NewWorkspace,
     /// Joining the workspace of the invite opened while signed in (`Store::invite`).
@@ -105,7 +105,7 @@ pub enum CodeView {
     /// The repository's pull requests, one of them, or one being opened (from a branch, into another, if given).
     Pulls,
     Pull {
-        id: Id,
+        id: OldId,
     },
     NewPull {
         source: Option<String>,
@@ -122,7 +122,7 @@ pub enum CodeView {
     },
     /// A pull request's conflicts being resolved.
     Resolve {
-        id: Id,
+        id: OldId,
     },
 }
 
@@ -179,7 +179,7 @@ pub struct EditDraft {
 }
 
 /// Which file a change is to: the conversation, the branch, and the file's path (`+folder` for a new one).
-pub type EditKey = (Id, String, String);
+pub type EditKey = (OldId, String, String);
 
 /// Where a draft is written: a place (a conversation, and the thread in it or none).
 pub type DraftKey = polybius_protocol::Place;
@@ -290,7 +290,7 @@ pub struct Store {
     /// The conversations one is in: the direct ones first, then the channels in the order the admin set.
     pub channels: Signal<Vec<Channel>>,
     /// One's channels in the order the admin set (`ChannelOrder`); a channel it misses goes at the end.
-    pub channel_order: Signal<Vec<Id>>,
+    pub channel_order: Signal<Vec<OldId>>,
     /// The space: its name and its icon.
     pub space: Signal<Space>,
     /// Whether the person turned the suggestions in the message box off for themselves (`suggest`).
@@ -302,7 +302,7 @@ pub struct Store {
     /// The invite opened while signed in, and the workspace it is to (`Dialog::JoinWorkspace`).
     pub invite: Signal<Option<(String, polybius_protocol::InviteInfo)>>,
     /// The conversation open.
-    pub current: Signal<Option<Id>>,
+    pub current: Signal<Option<OldId>>,
     /// What its pane shows: its messages outside threads.
     pub conversation: Shown,
     /// What the pane beside it shows: the thread open, if one is.
@@ -310,7 +310,7 @@ pub struct Store {
     /// Where the person stands in each of their conversations: what they read, and what others wrote (`reads.rs`).
     pub standing: Signal<crate::reads::Standing>,
     /// The conversations with messages new to the person, as `standing` says: the same on all their devices.
-    pub unread: ReadSignal<HashSet<Id>>,
+    pub unread: ReadSignal<HashSet<OldId>>,
     /// Whether the live connection is up.
     pub online: Signal<bool>,
     /// When the live connection was last known to be up (its opening, or its end): none until it first opens.
@@ -349,24 +349,24 @@ pub struct Store {
     /// reads their list again.
     pub terminals_version: Signal<u32>,
     /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
-    pub browser_tabs_version: Signal<(Id, u32)>,
+    pub browser_tabs_version: Signal<(OldId, u32)>,
     /// The calls under way in one's conversations, by conversation (`calls.rs`).
-    pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
+    pub calls: Signal<HashMap<OldId, polybius_protocol::Call>>,
     /// The call this page is in, if any.
     pub in_call: Signal<Option<crate::calls::InCall>>,
     /// The person whose devices changed last, and how many changes there were: what lists their devices reads them again.
-    pub devices_changed: Signal<(Id, u32)>,
+    pub devices_changed: Signal<(OldId, u32)>,
     /// A comment on a line to show in its pull request's changes, asked for from its thread.
-    pub code_focus: Signal<Option<Id>>,
+    pub code_focus: Signal<Option<OldId>>,
     /// The comments on lines being written, by pull request.
-    pub review_drafts: Signal<HashMap<Id, ReviewDraft>>,
+    pub review_drafts: Signal<HashMap<OldId, ReviewDraft>>,
     /// What was chosen for each pull request's conflicts.
-    pub resolve_drafts: Signal<HashMap<Id, ResolveDraft>>,
+    pub resolve_drafts: Signal<HashMap<OldId, ResolveDraft>>,
     /// The last change announced in a project folder: the channel and the path.
-    pub folder_changed: Signal<Option<(Id, String)>>,
+    pub folder_changed: Signal<Option<(OldId, String)>>,
     /// The last note or whiteboard whose text someone saved: the conversation and the path (the list of files is the
     /// same).
-    pub note_saved: Signal<Option<(Id, String)>>,
+    pub note_saved: Signal<Option<(OldId, String)>>,
     /// The file or folder whose icon is being chosen.
     pub icon_target: Signal<Option<String>>,
     /// The drafts, by conversation and thread, so switching away and back loses nothing.
@@ -387,9 +387,9 @@ pub struct Store {
     /// The powers the person holds over the server (`access`): admin, may update.
     pub powers: Signal<Powers>,
     /// The admins, as an admin is told them (empty for anyone else).
-    pub admins: Signal<Vec<Id>>,
+    pub admins: Signal<Vec<OldId>>,
     /// Each party's status: whether they are here, what they are doing (never where), an agent's work.
-    pub statuses: Signal<HashMap<Id, PartyStatus>>,
+    pub statuses: Signal<HashMap<OldId, PartyStatus>>,
     /// What people are doing now in the conversations the person is in.
     pub activities: Signal<Vec<PlaceActivity>>,
     /// The drafts the others share live in the conversations the person is in.
@@ -421,7 +421,7 @@ pub struct Store {
     pub faults: Signal<Vec<polybius_protocol::Fault>>,
     /// The message whose actions a long press shows on a touch screen (one at a time): its id, and whether it is the
     /// one in the thread pane (a thread's first message is in the conversation too).
-    pub held: Signal<Option<(Id, bool)>>,
+    pub held: Signal<Option<(OldId, bool)>>,
     /// How far each party has read in the conversation open, outside threads and in each thread (`reads.rs`).
     pub reads: Signal<Vec<ReadMark>>,
     /// Whether the page is in front of its person (shown and focused), so what it shows counts as read.
@@ -440,7 +440,7 @@ pub struct Shown {
     /// The thread shown, by its first message: none in the conversation's pane, and in the thread's while it is closed.
     /// (The first of `messages`, in the thread's pane: it is open while it shows something, so what it shows and
     /// whether it is open change as one.)
-    pub root: ReadSignal<Option<Id>>,
+    pub root: ReadSignal<Option<OldId>>,
     /// The place's messages loaded so far, oldest first.
     pub messages: Signal<Vec<Message>>,
     /// Whether older messages may exist before the first one loaded.
@@ -453,7 +453,7 @@ pub struct Shown {
     /// Whether a page of newer messages is being loaded.
     pub loading_newer: Signal<bool>,
     /// The message to bring into view and light up once it shows (a link to it followed).
-    pub target: Signal<Option<Id>>,
+    pub target: Signal<Option<OldId>>,
     /// Whether the list is to go to its end once its latest page is in (back to the latest, asked for).
     pub to_end: Signal<bool>,
 }
@@ -495,7 +495,7 @@ impl Shown {
     }
 
     /// The place it shows in the conversation `channel`, if it shows one.
-    fn place(self, channel: Id) -> Option<Place> {
+    fn place(self, channel: OldId) -> Option<Place> {
         match (self.in_thread, self.root.get_untracked()) {
             (false, _) => Some((channel, None)),
             (true, Some(root)) => Some((channel, Some(root))),
@@ -505,7 +505,7 @@ impl Shown {
 }
 
 /// A page of a place's messages, oldest first: its latest, or those before the message `before`.
-async fn page(place: Place, before: Option<Id>) -> api::ApiResult<Vec<Message>> {
+async fn page(place: Place, before: Option<OldId>) -> api::ApiResult<Vec<Message>> {
     let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
     page_where(place, &before).await
 }
@@ -623,11 +623,11 @@ impl Store {
         }
     }
 
-    pub fn me_id(&self) -> Id {
+    pub fn me_id(&self) -> OldId {
         self.me.with(|me| me.as_ref().map_or(0, |u| u.id))
     }
 
-    pub fn user(&self, id: Id) -> Option<User> {
+    pub fn user(&self, id: OldId) -> Option<User> {
         self.users.with(|users| users.iter().find(|u| u.id == id).cloned())
     }
 
@@ -642,7 +642,7 @@ impl Store {
         self.users.with(|users| users.iter().find(|u| u.is_agent && !u.removed && channel.members.contains(&u.id)).cloned())
     }
 
-    pub fn channel(&self, id: Id) -> Option<Channel> {
+    pub fn channel(&self, id: OldId) -> Option<Channel> {
         self.channels.with(|channels| channels.iter().find(|c| c.id == id).cloned())
     }
 
@@ -670,7 +670,7 @@ impl Store {
     }
 
     /// The other person in a direct conversation (none for notes to self).
-    pub fn other_member(&self, channel: &Channel) -> Option<Id> {
+    pub fn other_member(&self, channel: &Channel) -> Option<OldId> {
         let me = self.me_id();
         channel.members.iter().copied().find(|id| *id != me)
     }
@@ -687,7 +687,7 @@ impl Store {
     }
 
     /// Whether the person may do `act` in the channel `id` (one they see).
-    pub fn may_in(&self, act: Act, id: Id) -> bool {
+    pub fn may_in(&self, act: Act, id: OldId) -> bool {
         let Some(standing) = self.me_standing() else { return false };
         self.channel(id).is_some_and(|channel| access::may(&standing, act, Some(&channel)))
     }
@@ -704,7 +704,7 @@ impl Store {
 
     /// The badge `user_id` shows (tracked): in the channel `channel` if given, `Lead` when they lead it, else their
     /// role in the workspace (`access::role_in`).
-    pub fn role_of(&self, user_id: Id, channel: Option<Id>) -> Option<Role> {
+    pub fn role_of(&self, user_id: OldId, channel: Option<OldId>) -> Option<Role> {
         let channel = channel.and_then(|id| self.channel(id));
         self.user(user_id).map(|user| access::role_in(&user, channel.as_ref()))
     }
@@ -718,7 +718,7 @@ impl Store {
         }
         let admins = self.admins;
         spawn_local(async move {
-            if let Ok(ids) = api::get::<Vec<Id>>("/api/admins").await {
+            if let Ok(ids) = api::get::<Vec<OldId>>("/api/admins").await {
                 admins.set(ids);
             }
         });
@@ -850,7 +850,7 @@ impl Store {
         let (mine, others): (Vec<SharedDraft>, Vec<SharedDraft>) = workspace.drafts.into_iter().partition(|d| d.user_id == me);
         self.shared_drafts.set(others);
         crate::drafts::adopt(*self, mine);
-        let joined: HashSet<Id> = self.channels.with_untracked(|cs| cs.iter().map(|c| c.id).collect());
+        let joined: HashSet<OldId> = self.channels.with_untracked(|cs| cs.iter().map(|c| c.id).collect());
         self.standing.update(|s| {
             s.keep_only(&joined);
             s.take(&workspace.read_state);
@@ -881,7 +881,7 @@ impl Store {
         // A tapped notification opened the app on its conversation (and thread); else the one open last time here.
         let notified = crate::notify::opened_from_address().filter(|(id, _)| self.channel(*id).is_some());
         let remembered =
-            storage().and_then(|s| s.get_item(LAST_CHANNEL_KEY).ok().flatten()).and_then(|id| id.parse::<Id>().ok());
+            storage().and_then(|s| s.get_item(LAST_CHANNEL_KEY).ok().flatten()).and_then(|id| id.parse::<OldId>().ok());
         let open = notified
             .map(|(id, _)| id)
             .or_else(|| remembered.filter(|id| self.channel(*id).is_some()))
@@ -946,7 +946,7 @@ impl Store {
     /// than a page holds, the page replaces what was shown (older messages load on demand), so no gap is left. What is
     /// shown is looked at once the page has come, not when it was asked for: a link followed meanwhile (the live
     /// connection opening as the page loads asks for one) may have shown the conversation from further back.
-    fn refresh_conversation(self, id: Id) {
+    fn refresh_conversation(self, id: OldId) {
         self.load_reads(id);
         // (Shown from further back, it is read on to its latest page by page: `load_newer`.)
         if self.conversation.more_after.get_untracked() {
@@ -977,7 +977,7 @@ impl Store {
 
     /// Loads how far each party has read in a conversation, if it is still the one open when it arrives (what arrived
     /// live meanwhile is kept where it is further).
-    fn load_reads(self, id: Id) {
+    fn load_reads(self, id: OldId) {
         spawn_local(async move {
             if let Ok(marks) = api::get::<Vec<ReadMark>>(&format!("/api/channels/{id}/reads")).await
                 && self.current.get_untracked() == Some(id)
@@ -996,13 +996,13 @@ impl Store {
     }
 
     /// Opens a conversation and loads its latest messages.
-    pub fn open(self, id: Id) {
+    pub fn open(self, id: OldId) {
         self.open_at(id, None);
     }
 
     /// Opens a conversation and loads its latest messages, or with `at`, those around that message (a link to it
     /// followed), which then shows in view, lit up.
-    fn open_at(self, id: Id, at: Option<Id>) {
+    fn open_at(self, id: OldId, at: Option<OldId>) {
         if self.current.get_untracked() != Some(id) {
             self.thread.close();
             self.reads.set(Vec::new());
@@ -1063,7 +1063,7 @@ impl Store {
     /// Shows the conversation open around one of its messages: those loaded, if it is among them; else a page around
     /// it in place of what showed (none of the history between it and the latest is loaded), with the newer ones
     /// read on to as the person scrolls down (`load_newer`). The message comes into view, lit up.
-    fn show_around(self, id: Id, at: Id) {
+    fn show_around(self, id: OldId, at: OldId) {
         if self.conversation.messages.with_untracked(|m| m.iter().any(|m| m.id == at)) {
             self.conversation.target.set(Some(at));
             return;
@@ -1088,7 +1088,7 @@ impl Store {
     /// Follows a link to a message (`/?m=<id>`): its conversation opens on it, or its thread, beside it, on the
     /// reply; it comes into view, lit up, however far back it is. One that is gone, or in a conversation the person
     /// is not in, is said so.
-    pub fn go_to_message(self, at: Id) {
+    pub fn go_to_message(self, at: OldId) {
         spawn_local(async move {
             let message = match api::get::<Message>(&format!("/api/messages/{at}")).await {
                 Ok(message) => message,
@@ -1205,7 +1205,7 @@ impl Store {
     /// Opens a thread of the conversation open (named by its first message, or by a reply in it) in the pane beside
     /// it, if that conversation is still the one open when it arrives: its messages, read as the conversation's are,
     /// a page at a time from the latest back to its first message (its pane shows it whole).
-    pub fn open_thread(self, root: Id) {
+    pub fn open_thread(self, root: OldId) {
         let Some(channel) = self.current.get_untracked() else { return };
         spawn_local(async move {
             let mut messages: Vec<Message> = Vec::new();
@@ -1360,7 +1360,7 @@ impl Store {
             }
             Event::MessageDeleted { id, root, channel_id } => {
                 // A voice message of it playing stops at once.
-                let mut gone: Vec<Id> = Vec::new();
+                let mut gone: Vec<OldId> = Vec::new();
                 for pane in self.panes() {
                     pane.messages.with_untracked(|list| {
                         gone.extend(list.iter().filter(|m| m.id == id).flat_map(|m| m.attachments.iter().map(|a| a.id)));
@@ -1551,7 +1551,7 @@ impl Store {
     }
 
     /// Puts one's channels in `order`; the entries that move in the sidebar slide to their new places.
-    fn set_channel_order(&self, order: Vec<Id>) {
+    fn set_channel_order(&self, order: Vec<OldId>) {
         if self.channel_order.with_untracked(|known| *known == order) {
             return;
         }
@@ -1562,7 +1562,7 @@ impl Store {
 
     /// The admin puts the channels in a new order, for everyone: shown at once, then sent; what the server refuses
     /// goes back as it was.
-    pub fn reorder_channels(&self, order: Vec<Id>) {
+    pub fn reorder_channels(&self, order: Vec<OldId>) {
         let before = self.channel_order.get_clone_untracked();
         if before == order {
             return;
@@ -1589,15 +1589,15 @@ impl Store {
     }
 
     /// One's channels in the order the sidebar shows them.
-    pub fn channel_ids(&self) -> Vec<Id> {
+    pub fn channel_ids(&self) -> Vec<OldId> {
         self.channels.with(|cs| cs.iter().filter(|c| c.kind == ChannelKind::Channel).map(|c| c.id).collect())
     }
 }
 
 /// Puts the conversations in their order: the direct ones first (by when they were made), then the channels in
 /// `order`, a channel it misses at the end (by when it was made).
-fn arrange(list: &mut [Channel], order: &[Id]) {
-    let place: HashMap<Id, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+fn arrange(list: &mut [Channel], order: &[OldId]) {
+    let place: HashMap<OldId, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     list.sort_by_key(|c| (c.kind == ChannelKind::Channel, place.get(&c.id).copied().unwrap_or(usize::MAX), c.id));
 }
 
@@ -1607,7 +1607,7 @@ mod tests {
 
     use super::*;
 
-    fn file(id: Id) -> DraftFile {
+    fn file(id: OldId) -> DraftFile {
         DraftFile::Uploaded(Attachment {
             id,
             name: format!("{id}.txt"),
@@ -1623,11 +1623,11 @@ mod tests {
         DraftFile::Uploading(Upload { key: key.into(), name: "a.pdf".into(), mime: String::new(), size: 1, voice_ms: None, live: None })
     }
 
-    fn ids(files: &[Attachment]) -> Vec<Id> {
+    fn ids(files: &[Attachment]) -> Vec<OldId> {
         files.iter().map(|a| a.id).collect()
     }
 
-    fn conversation(id: Id, kind: ChannelKind) -> Channel {
+    fn conversation(id: OldId, kind: ChannelKind) -> Channel {
         Channel {
             id,
             kind,

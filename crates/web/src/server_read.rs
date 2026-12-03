@@ -3,7 +3,7 @@
 //! without asking, whether anyone may ask it to (else an admin only), and its latest reads, newest first. Each change is
 //! saved at once and applies from its next call.
 
-use polybius_protocol::{AgentServerRead, Id, ServerCall};
+use polybius_protocol::{AgentServerRead, OldId, ServerCall};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -21,13 +21,13 @@ const SHOWN: usize = 8;
 #[derive(Clone, Copy)]
 pub struct ServerRead {
     store: Store,
-    agent: Id,
+    agent: OldId,
     state: Signal<Option<AgentServerRead>>,
 }
 
 impl ServerRead {
     /// The agent `agent`'s, asked of the server now.
-    pub fn follow(store: Store, agent: Id) -> Self {
+    pub fn follow(store: Store, agent: OldId) -> Self {
         let read = ServerRead { store, agent, state: create_signal(None) };
         read.load();
         read

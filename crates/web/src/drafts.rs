@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
 };
 
-use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, Id};
+use polybius_protocol::{Attachment, Draft as SharedDraft, DraftSignal, DraftUpdate, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 
@@ -255,7 +255,7 @@ fn act(key: DraftKey, next: Next) {
 /// The draft of a place changed: its text (with a U+FFFC where each file sits) and its uploaded files.
 pub fn changed(key: DraftKey, text: &str, files: &[Attachment]) {
     let now = js_sys::Date::now();
-    let ids: Vec<Id> = files.iter().map(|a| a.id).collect();
+    let ids: Vec<OldId> = files.iter().map(|a| a.id).collect();
     let next = OUTBOX.with(|o| {
         o.borrow_mut().change(
             key,
@@ -542,12 +542,12 @@ fn restore(
 /// A draft's text as it will read once sent: each file it holds (`files`, in the order of their places) marked where it
 /// sits (`marks`), a voice message too (as its pill, where it was recorded).
 pub fn readable(body: &str, files: &[Attachment]) -> String {
-    let ids: Vec<Option<Id>> = files.iter().map(|a| Some(a.id)).collect();
+    let ids: Vec<Option<OldId>> = files.iter().map(|a| Some(a.id)).collect();
     polybius_protocol::marks::marks_from_places(body, &ids).trim().to_owned()
 }
 
 /// The others' drafts in a place, by when they began (their writers, in that order).
-pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id>, me: Id) -> Vec<Id> {
+pub fn writers_in(drafts: &[SharedDraft], channel_id: OldId, thread_root: Option<OldId>, me: OldId) -> Vec<OldId> {
     let mut here: Vec<&SharedDraft> =
         drafts.iter().filter(|d| d.channel_id == channel_id && d.thread_root == thread_root && d.user_id != me).collect();
     here.sort_by_key(|d| (d.started_at, d.user_id));
@@ -556,7 +556,7 @@ pub fn writers_in(drafts: &[SharedDraft], channel_id: Id, thread_root: Option<Id
 
 /// One of the others' drafts, live: faded, with its writer's picture, name and role, "Writing…" (or "Recording…"), its
 /// text as it will read once sent, and its files.
-fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) -> View {
+fn bubble(store: Store, channel_id: OldId, thread_root: Option<OldId>, user_id: OldId) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter().find(|d| d.user_id == user_id && d.channel_id == channel_id && d.thread_root == thread_root).cloned()
@@ -621,7 +621,7 @@ fn bubble(store: Store, channel_id: Id, thread_root: Option<Id>, user_id: Id) ->
 /// Someone's draft in the thread of the message `root`, under that message in the conversation: their picture and
 /// name, "Writing…" (or "Recording…"), the start of what they write, faded; pressed, it opens the thread. It shows from
 /// the draft's first word, so an answer starting a thread is seen, and its thread opened, before it is sent.
-pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> View {
+pub fn thread_preview(store: Store, channel_id: OldId, root: OldId, user_id: OldId) -> View {
     let current = create_selector(move || {
         store.shared_drafts.with(|all| {
             all.iter()
@@ -658,7 +658,7 @@ pub fn thread_preview(store: Store, channel_id: Id, root: Id, user_id: Id) -> Vi
 }
 
 /// The others' drafts in a place (a conversation, or a thread in it), at its bottom.
-pub fn live_bubbles(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
+pub fn live_bubbles(store: Store, channel_id: OldId, thread_root: Option<OldId>) -> View {
     let writers =
         create_selector(move || store.shared_drafts.with(|all| writers_in(all, channel_id, thread_root, store.me_id())));
     view! {
@@ -775,7 +775,7 @@ mod tests {
     #[test]
     fn text_as_it_will_read() {
         use polybius_protocol::{AttachmentKind, marks::mark};
-        let file = |id: Id, kind: AttachmentKind| Attachment {
+        let file = |id: OldId, kind: AttachmentKind| Attachment {
             id,
             name: format!("{id}"),
             mime: String::new(),

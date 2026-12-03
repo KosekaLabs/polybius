@@ -18,7 +18,7 @@ use std::{
 
 use gloo_timers::callback::Timeout;
 use polybius_protocol::{
-    Attachment, AttachmentKind, EditMessage, Id, Message, NewMessage, Timestamp,
+    Attachment, AttachmentKind, EditMessage, OldId, Message, NewMessage, Timestamp,
     marks::{self, Part},
 };
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ const NEAR_END_PX: i32 = 600;
 /// What the pane shows over the grid: a note open, or a new one (each new one its own, by number).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opened {
-    Note(Id),
+    Note(OldId),
     New(u32),
 }
 
@@ -106,7 +106,7 @@ fn changed_at(message: &Message) -> Timestamp {
 
 /// Whether a message of one's notes to self is a note: one's own words (not a record or a notice, which do not belong
 /// there and cannot be edited).
-fn is_note(message: &Message, me: Id) -> bool {
+fn is_note(message: &Message, me: OldId) -> bool {
     message.author_id == me
         && message.thread_root.is_none()
         && message.push.is_none()
@@ -117,8 +117,8 @@ fn is_note(message: &Message, me: Id) -> bool {
 }
 
 /// The notes among the messages loaded, the latest changed first.
-pub fn note_order(messages: &[Message], me: Id) -> Vec<Id> {
-    let mut notes: Vec<(Timestamp, Id)> = messages.iter().filter(|m| is_note(m, me)).map(|m| (changed_at(m), m.id)).collect();
+pub fn note_order(messages: &[Message], me: OldId) -> Vec<OldId> {
+    let mut notes: Vec<(Timestamp, OldId)> = messages.iter().filter(|m| is_note(m, me)).map(|m| (changed_at(m), m.id)).collect();
     notes.sort_unstable_by(|a, b| b.cmp(a));
     notes.into_iter().map(|(_, id)| id).collect()
 }
@@ -169,7 +169,7 @@ fn length_text(ms: i64) -> String {
 }
 
 /// One's notes to self, in the conversation's pane in place of its messages.
-pub fn notes(store: Store, channel_id: Id) -> View {
+pub fn notes(store: Store, channel_id: OldId) -> View {
     let open = create_signal(None::<Opened>);
     let next_new = create_signal(0u32);
     // What was being written when the page last went (a note not yet saved), and what the message box held here
@@ -202,8 +202,8 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
         store.conversation.messages.with(|all| note_order(all, me))
     });
     // The note whose menu is open, with its button; and the one just copied (its button shows a check a moment).
-    let menu = create_signal(None::<(Id, web_sys::Element)>);
-    let copied = create_signal(None::<Id>);
+    let menu = create_signal(None::<(OldId, web_sys::Element)>);
+    let copied = create_signal(None::<OldId>);
     let scroller = create_node_ref();
     // Older notes load as the grid nears its end, and at once while it does not fill the pane.
     let more = move || {
@@ -282,10 +282,10 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
 /// files, then the day it was written (or last changed) and its menu. A tap opens it.
 fn card(
     store: Store,
-    id: Id,
+    id: OldId,
     open: Signal<Option<Opened>>,
-    menu: Signal<Option<(Id, web_sys::Element)>>,
-    copied: Signal<Option<Id>>,
+    menu: Signal<Option<(OldId, web_sys::Element)>>,
+    copied: Signal<Option<OldId>>,
 ) -> View {
     let shown = store.conversation.messages;
     let preview = create_selector(move || shown.with(|all| all.iter().find(|m| m.id == id).map(Preview::of)));
@@ -368,10 +368,10 @@ enum Action {
 /// the person says so).
 fn note_menu(
     store: Store,
-    id: Id,
+    id: OldId,
     anchor: web_sys::Element,
-    menu: Signal<Option<(Id, web_sys::Element)>>,
-    copied: Signal<Option<Id>>,
+    menu: Signal<Option<(OldId, web_sys::Element)>>,
+    copied: Signal<Option<OldId>>,
 ) -> View {
     let choices = vec![
         Choice::new(Action::Copy, tr("Copy")).with_icon("copy"),
@@ -427,20 +427,20 @@ fn note_menu(
 /// was left still lands.
 struct Doc {
     store: Store,
-    channel_id: Id,
+    channel_id: OldId,
     /// Its message, once there is one.
-    id: Cell<Option<Id>>,
+    id: Cell<Option<OldId>>,
     title: RefCell<String>,
     text: RefCell<String>,
     /// The title and the text the server has (as the note opened, at first: an untouched note is never saved, so it
     /// keeps its text as it was, its files' places included).
     saved: RefCell<(String, String)>,
     /// Files uploaded for the note and not yet in it.
-    files: RefCell<Vec<Id>>,
+    files: RefCell<Vec<OldId>>,
     /// The files the note carries, as the server has them.
-    carried: RefCell<Vec<Id>>,
+    carried: RefCell<Vec<OldId>>,
     /// Files of the note to delete from it, not yet deleted on the server.
-    removed: RefCell<Vec<Id>>,
+    removed: RefCell<Vec<OldId>>,
     /// When the note last changed on the server, as known here.
     base: Cell<Option<Timestamp>>,
     saving: Cell<bool>,
@@ -449,18 +449,18 @@ struct Doc {
     left: Cell<bool>,
     /// What its view shows while it saves, and the note's message once there is one (while the view is there).
     shown_saving: Signal<bool>,
-    shown_id: Signal<Option<Id>>,
+    shown_id: Signal<Option<OldId>>,
 }
 
 /// What is kept on this device of the note being written, until the server has it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Backup {
-    id: Option<Id>,
+    id: Option<OldId>,
     title: String,
     text: String,
-    files: Vec<Id>,
+    files: Vec<OldId>,
     /// Files of the note to delete from it.
-    removed: Vec<Id>,
+    removed: Vec<OldId>,
     /// When the note last changed on the server as it was being written (none for a new note).
     base: Option<Timestamp>,
 }
@@ -470,22 +470,22 @@ fn storage() -> Option<web_sys::Storage> {
 }
 
 /// Where this device keeps the note being written in a conversation, for the person signed in.
-fn backup_item(store: Store, channel_id: Id) -> String {
+fn backup_item(store: Store, channel_id: OldId) -> String {
     format!("polybius-note-{}-{channel_id}", store.me_id())
 }
 
-fn read_backup(store: Store, channel_id: Id) -> Option<Backup> {
+fn read_backup(store: Store, channel_id: OldId) -> Option<Backup> {
     let json = storage()?.get_item(&backup_item(store, channel_id)).ok().flatten()?;
     serde_json::from_str(&json).ok()
 }
 
-fn write_backup(store: Store, channel_id: Id, backup: &Backup) {
+fn write_backup(store: Store, channel_id: OldId, backup: &Backup) {
     if let (Some(storage), Ok(json)) = (storage(), serde_json::to_string(backup)) {
         let _ = storage.set_item(&backup_item(store, channel_id), &json);
     }
 }
 
-fn forget_backup(store: Store, channel_id: Id) {
+fn forget_backup(store: Store, channel_id: OldId) {
     if let Some(storage) = storage() {
         let _ = storage.remove_item(&backup_item(store, channel_id));
     }
@@ -507,7 +507,7 @@ fn show(store: Store, message: &Message) {
 }
 
 /// Posts a note as a new message.
-async fn post_note(store: Store, channel_id: Id, body: String, attachments: Vec<Id>) -> api::ApiResult<Message> {
+async fn post_note(store: Store, channel_id: OldId, body: String, attachments: Vec<OldId>) -> api::ApiResult<Message> {
     let form = NewMessage { body, thread_root: None, attachments, anchor: None };
     let message = api::post::<Message>(&format!("/api/channels/{channel_id}/messages"), &form).await?;
     show(store, &message);
@@ -515,7 +515,7 @@ async fn post_note(store: Store, channel_id: Id, body: String, attachments: Vec<
 }
 
 /// Changes a note's message (and adds files to it, and deletes files from it).
-async fn patch_note(store: Store, id: Id, body: String, attachments: Vec<Id>, remove: Vec<Id>) -> api::ApiResult<Message> {
+async fn patch_note(store: Store, id: OldId, body: String, attachments: Vec<OldId>, remove: Vec<OldId>) -> api::ApiResult<Message> {
     let message = api::patch::<Message>(&format!("/api/messages/{id}"), &EditMessage { body, attachments, remove }).await?;
     show(store, &message);
     Ok(message)
@@ -607,8 +607,8 @@ impl Doc {
             self.removed.borrow_mut().retain(|f| still.contains(f));
         }
         let now = self.now();
-        let files: Vec<Id> = self.files.borrow().clone();
-        let removed: Vec<Id> = self.removed.borrow().clone();
+        let files: Vec<OldId> = self.files.borrow().clone();
+        let removed: Vec<OldId> = self.removed.borrow().clone();
         if *self.saved.borrow() == now && files.is_empty() && removed.is_empty() {
             return true;
         }
@@ -658,7 +658,7 @@ fn fit(node: NodeRef) {
 fn note_files(
     message: &Message,
     current: ReadSignal<Option<Message>>,
-    gone: &[Id],
+    gone: &[OldId],
     delete: impl Fn(&Attachment) + Clone + 'static,
 ) -> View {
     let place = (message.channel_id, message.author_id);
@@ -697,7 +697,7 @@ fn note_files(
 /// A note open, over the grid: a way back, its title and its text written in place, its files and voice recordings
 /// after them (each of which can be deleted from it), and at the bottom the recorder, whose recordings go into the
 /// note.
-fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Opened>>) -> View {
+fn editor(store: Store, channel_id: OldId, opened: Opened, open: Signal<Option<Opened>>) -> View {
     let message = match opened {
         Opened::Note(id) => store.conversation.messages.with_untracked(|all| all.iter().find(|m| m.id == id).cloned()),
         Opened::New(_) => None,
@@ -844,7 +844,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
     // Each with a button that deletes it from the note (a voice recording once the person says so): it goes from the
     // view at once, and from the server with a save started right away (a note emptied so keeps it until it is left,
     // and then goes whole).
-    let deleted = create_signal(Vec::<Id>::new());
+    let deleted = create_signal(Vec::<OldId>::new());
     let player = use_context::<crate::player::Player>();
     let delete = {
         let doc = Rc::clone(&doc);
@@ -1069,7 +1069,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
 
 /// Sends the note this device kept from before (the page went before the server had it): into its note if that note
 /// has not changed since, else as a note of its own, so nothing written is lost and nothing newer overwritten.
-fn send_backup(store: Store, channel_id: Id) {
+fn send_backup(store: Store, channel_id: OldId) {
     let Some(backup) = read_backup(store, channel_id) else { return };
     spawn_local(async move {
         let body = compose_note(&backup.title, &backup.text);
@@ -1091,7 +1091,7 @@ fn send_backup(store: Store, channel_id: Id) {
             None => None,
         };
         // (Of the files deleted from it, those it still carries.)
-        let removed = |note: &Message| -> Vec<Id> {
+        let removed = |note: &Message| -> Vec<OldId> {
             backup.removed.iter().copied().filter(|f| note.attachments.iter().any(|a| a.id == *f)).collect()
         };
         let sent = match into {
@@ -1119,7 +1119,7 @@ fn send_backup(store: Store, channel_id: Id) {
 
 /// What the message box of one's notes to self held (written before notes were shown so, or a voice recording a
 /// reload left behind, which lands there) becomes a note, once its files are in.
-fn adopt_draft(store: Store, channel_id: Id) {
+fn adopt_draft(store: Store, channel_id: OldId) {
     let key: DraftKey = (channel_id, None);
     // (Taken once at a time; a draft that could not be sent waits for the notes to be shown again.)
     let busy = Rc::new(Cell::new(false));
@@ -1132,9 +1132,9 @@ fn adopt_draft(store: Store, channel_id: Id) {
         let busy = Rc::clone(&busy);
         spawn_local(async move {
             let (text, files) = draft.uploaded();
-            let places: Vec<Option<Id>> = files.iter().map(|a| (a.kind != AttachmentKind::Voice).then_some(a.id)).collect();
+            let places: Vec<Option<OldId>> = files.iter().map(|a| (a.kind != AttachmentKind::Voice).then_some(a.id)).collect();
             let body = marks::marks_from_places(&text, &places).trim().to_owned();
-            let attachments: Vec<Id> = files.iter().map(|a| a.id).collect();
+            let attachments: Vec<OldId> = files.iter().map(|a| a.id).collect();
             store.update_draft(key, |d| *d = crate::store::Draft::default());
             crate::drafts::flush(key);
             if body.is_empty() && attachments.is_empty() {
@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(without_marks("Plain"), "Plain");
     }
 
-    fn message(id: Id, author: Id, created: Timestamp, edited: Option<Timestamp>) -> Message {
+    fn message(id: OldId, author: OldId, created: Timestamp, edited: Option<Timestamp>) -> Message {
         serde_json::from_value(serde_json::json!({
             "id": id, "channel_id": 1, "author_id": author, "thread_root": null, "body": "x", "created_at": created,
             "edited_at": edited, "reply_count": 0,
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(length_text(5_000), "0:05");
     }
 
-    fn attachment(id: Id, kind: &str, name: &str, duration: Option<i64>, transcript: Option<&str>) -> Attachment {
+    fn attachment(id: OldId, kind: &str, name: &str, duration: Option<i64>, transcript: Option<&str>) -> Attachment {
         serde_json::from_value(serde_json::json!({
             "id": id, "name": name, "mime": "audio/webm", "size": 10, "kind": kind, "duration_ms": duration,
             "transcript": transcript,

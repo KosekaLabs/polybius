@@ -6,7 +6,7 @@
 //! with each memory, what the one looking may do with it.
 
 use polybius_protocol::{
-    ChannelKind, Id, Role,
+    ChannelKind, OldId, Role,
     memory::{
         Audience, DecideMemories, Decided, EditMemory, ForgetMemory, Memory, MemoryCore, MemoryKind, MemoryList,
         MemoryRevision, MemorySource, MemoryStatus,
@@ -98,7 +98,7 @@ impl Showing {
 
 /// The address of a head's browse of the agent `agent`'s memory: of `kind` (all if none), as `showing` says, searched
 /// for `words`.
-fn browse_path(agent: Id, kind: Option<MemoryKind>, showing: Showing, words: &str) -> String {
+fn browse_path(agent: OldId, kind: Option<MemoryKind>, showing: Showing, words: &str) -> String {
     let (audience, status) = showing.query();
     let mut path = format!("/api/agents/{agent}/memory?status={status}");
     if let Some(audience) = audience {
@@ -121,7 +121,7 @@ fn bump(changed: Signal<u32>) {
 }
 
 /// Accepts or rejects proposals of the agent `agent`'s, then asks again.
-fn decide(store: Store, agent: Id, ids: Vec<Id>, accept: bool, changed: Signal<u32>) {
+fn decide(store: Store, agent: OldId, ids: Vec<OldId>, accept: bool, changed: Signal<u32>) {
     if ids.is_empty() {
         return;
     }
@@ -383,7 +383,7 @@ fn listed(store: Store, memories: Vec<Memory>, changed: Signal<u32>, empty: &'st
 
 /// The agent `agent`'s memory, in its row of the Agents card (the heads only): where it comes from, its old file's
 /// import, and, opened, its memories to browse, the core it would be given, and erasing it whole.
-pub fn agent_section(store: Store, agent: Id) -> View {
+pub fn agent_section(store: Store, agent: OldId) -> View {
     let source = create_signal(None::<MemorySource>);
     let open = create_signal(false);
     let source_path = move || format!("/api/agents/{agent}/memory/source");
@@ -547,7 +547,7 @@ pub fn agent_section(store: Store, agent: Id) -> View {
 
 /// A head's browse of the agent `agent`'s memory: by kind and by what it shows, searched; the proposals to decide in
 /// bulk; how many private memories each person has; the core it would be given; and erasing it whole.
-fn browse(store: Store, agent: Id) -> View {
+fn browse(store: Store, agent: OldId) -> View {
     let kind = create_signal(None::<MemoryKind>);
     let showing = create_signal(Showing::Everything);
     let words = create_signal(String::new());
@@ -697,8 +697,8 @@ fn browse(store: Store, agent: Id) -> View {
 
 /// The core the agent `agent` would be given now, for a channel (or none) and a person, shown on asking: a person's
 /// private memories show only when it is oneself.
-fn core_preview(store: Store, agent: Id) -> View {
-    let channel = create_signal(None::<Id>);
+fn core_preview(store: Store, agent: OldId) -> View {
+    let channel = create_signal(None::<OldId>);
     let asker = create_signal(store.me_id());
     let core = create_signal(None::<MemoryCore>);
     let shown = create_signal(false);
@@ -783,7 +783,7 @@ fn core_preview(store: Store, agent: Id) -> View {
 
 /// What the agent `agent` knows of the one looking, in its profile: their private memories and those about them, to
 /// correct, accept or erase, one or all.
-pub fn about_you(store: Store, agent: Id) -> View {
+pub fn about_you(store: Store, agent: OldId) -> View {
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
     create_effect(move || {
@@ -818,7 +818,7 @@ pub fn about_you(store: Store, agent: Id) -> View {
         None => view! { p(class="hint mt-0") { (tr("Loading…")) } },
         Some(found) => {
             let any = !found.memories.is_empty();
-            let proposals: Vec<Id> =
+            let proposals: Vec<OldId> =
                 found.memories.iter().filter(|m| m.status == MemoryStatus::Proposed && m.may_decide).map(|m| m.id).collect();
             let bulk = if proposals.is_empty() {
                 view! {}
@@ -866,7 +866,7 @@ pub fn about_you(store: Store, agent: Id) -> View {
 }
 
 /// A channel's memories, in its settings: its members read them, its leads and the heads change them; shown on asking.
-pub fn channel_section(store: Store, channel: Id) -> View {
+pub fn channel_section(store: Store, channel: OldId) -> View {
     let open = create_signal(false);
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
@@ -890,7 +890,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
         match list.get_clone() {
             None => view! { p(class="hint mt-0") { (tr("Loading…")) } },
             Some(found) => {
-                let proposals: Vec<(Id, Id)> = found
+                let proposals: Vec<(OldId, OldId)> = found
                     .memories
                     .iter()
                     .filter(|m| m.status == MemoryStatus::Proposed && m.may_decide)
@@ -898,7 +898,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
                     .collect();
                 let bulk = match proposals.first() {
                     Some((agent, _)) => {
-                        let (agent, ids): (Id, Vec<Id>) =
+                        let (agent, ids): (OldId, Vec<OldId>) =
                             (*agent, proposals.iter().filter(|p| p.0 == *agent).map(|p| p.1).collect());
                         let words = plural(ids.len(), "{n} proposal waits for you.", "{n} proposals wait for you.");
                         view! {

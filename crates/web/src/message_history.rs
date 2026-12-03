@@ -3,7 +3,7 @@
 //! that edit) and how many times, and a click or a tap on it opens its versions, newest first, each with when it took
 //! the message's place (`GET /api/messages/{id}/edits`), in a glass dialog over the app.
 
-use polybius_protocol::{Attachment, Id, Message, MessageHistory, MessageVersion};
+use polybius_protocol::{Attachment, OldId, Message, MessageHistory, MessageVersion};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -42,7 +42,7 @@ fn label(index: usize, version: &MessageVersion, as_posted: bool) -> String {
 
 /// The versions of the message `id`, newest first, each with when it took the message's place: what the dialog opened
 /// by "(edited)" holds. Its files show where each version placed them.
-pub fn versions_view(store: Store, id: Id) -> View {
+pub fn versions_view(store: Store, id: OldId) -> View {
     let history = create_signal(None::<MessageHistory>);
     let problem = create_signal(None::<String>);
     spawn_local(async move {

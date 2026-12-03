@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use tokio::{process::Command, sync::mpsc};
 
 use crate::{
@@ -110,11 +110,11 @@ done
 "#;
 
 /// Who asks the self-test's sessions.
-const ASKER: Id = 1;
+const ASKER: OldId = 1;
 
 /// The places its sessions are in, and the agents they are of, one for each step (numbers no channel nor agent has,
 /// past those of tests: an agent has one session).
-const PLACES: std::ops::RangeInclusive<Id> = 9_000_001..=9_000_007;
+const PLACES: std::ops::RangeInclusive<OldId> = 9_000_001..=9_000_007;
 
 /// How long a step waits for what it expects.
 const WAIT: Duration = Duration::from_secs(15);
@@ -141,7 +141,7 @@ struct Test {
 }
 
 /// A session's happenings, as the self-test follows them.
-struct Events(mpsc::UnboundedReceiver<(Id, Happening)>);
+struct Events(mpsc::UnboundedReceiver<(OldId, Happening)>);
 
 impl Events {
     /// What happens until `wanted` does (it included), within `WAIT`.
@@ -211,7 +211,7 @@ impl Test {
     }
 
     /// A session of the stand-in in `place` (a channel's number, and its agent's), with `limits`.
-    fn spawn(&self, place: Id, limits: Limits) -> Result<(Seat, Events), String> {
+    fn spawn(&self, place: OldId, limits: Limits) -> Result<(Seat, Events), String> {
         let seat = Seat::new((place, None), place);
         let (sender, events) = mpsc::unbounded_channel();
         resident::spawn(seat.agent, asked(seat), self.command(), protocol(), sender, limits)
@@ -394,7 +394,7 @@ fn stand_in(seat: Seat) -> Result<crate::work::Queued, String> {
 }
 
 /// Whether `agent` is one of the self-test's stand-ins (see `PLACES`).
-pub(crate) fn stands_in(agent: Id) -> bool {
+pub(crate) fn stands_in(agent: OldId) -> bool {
     PLACES.contains(&agent)
 }
 

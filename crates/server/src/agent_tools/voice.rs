@@ -579,7 +579,7 @@ impl Drop for Waits {
 #[allow(clippy::cast_precision_loss)]
 async fn voices(
     state: &AppState,
-    id: polybius_protocol::Id,
+    id: polybius_protocol::OldId,
     message: &polybius_protocol::Message,
     said: &str,
     started: Instant,

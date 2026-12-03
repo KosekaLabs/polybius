@@ -25,7 +25,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Activity, Attachment, AttachmentKind, Channel, Draft, DraftUpdate, Id, NewMessage, PlaceActivity, User,
+    Activity, Attachment, AttachmentKind, Channel, Draft, DraftUpdate, OldId, NewMessage, PlaceActivity, User,
 };
 use serde_json::{Value, json};
 
@@ -201,10 +201,10 @@ fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> 
 fn typing(
     state: &AppState,
     calls: &Calls,
-    agent: Id,
+    agent: OldId,
     channel: &Channel,
     with: Option<Party>,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     on: bool,
 ) {
     let place = (channel.id, thread_root);
@@ -227,10 +227,10 @@ fn typing(
 fn change(
     state: &AppState,
     calls: &Calls,
-    agent: Id,
+    agent: OldId,
     channel: &Channel,
     with: Option<Party>,
-    thread_root: Option<Id>,
+    thread_root: Option<OldId>,
     edit: impl FnOnce(&mut String, &mut Vec<Attachment>) -> Result<(), String>,
 ) -> Result<Option<Draft>, String> {
     let key = (agent, channel.id, thread_root);
@@ -302,7 +302,7 @@ pub(super) async fn draft(state: &AppState, caller: &Caller, calls: &Calls, argu
 }
 
 /// Takes back a file stored for a draft, never sent.
-async fn forget_file(state: &AppState, attachment: Id) {
+async fn forget_file(state: &AppState, attachment: OldId) {
     let conn = state.db.conn().await;
     let forgotten = conn.execute("DELETE FROM attachments WHERE id = ?1 AND message_id IS NULL", [attachment]).await;
     if matches!(forgotten, Ok(1)) {
@@ -382,7 +382,7 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
         .and_then(|()| super::numbers::refused(&words(&draft.body), "sent"))
         .map_err(|e| format!("{e} Your draft stays: fix it with `draft`, then send it again."))?;
     let counted = calls.count()?;
-    let attachments: Vec<Id> = draft.attachments.iter().map(|a| a.id).collect();
+    let attachments: Vec<OldId> = draft.attachments.iter().map(|a| a.id).collect();
     // (Its files named in its words, `[attached: name]`, stand there; the others after them.)
     let body = super::own::marks_back(words(&draft.body).trim(), &draft.attachments);
     let form = NewMessage { body, thread_root, attachments, anchor: None };
@@ -488,7 +488,7 @@ mod tests {
         tests::{caller, workspace},
     };
 
-    const AGENT: Id = 4;
+    const AGENT: OldId = 4;
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
 
     /// The agent's folders in a test workspace, as its container shows them: its home, a shared copy and its inbox, and
@@ -512,7 +512,7 @@ mod tests {
     }
 
     /// What the agent began (`true`) or stopped doing, as its places hear it.
-    fn typed(events: &[(Option<Vec<Id>>, Event)]) -> Vec<(Id, Option<Id>, bool)> {
+    fn typed(events: &[(Option<Vec<OldId>>, Event)]) -> Vec<(OldId, Option<OldId>, bool)> {
         events
             .iter()
             .filter_map(|(_, e)| match e {

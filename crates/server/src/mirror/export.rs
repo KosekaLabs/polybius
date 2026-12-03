@@ -24,7 +24,7 @@ use std::{
     process::Stdio,
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
@@ -226,7 +226,7 @@ pub struct Exporter<'a> {
     /// What each file became once the replacements were made, by its blob's id (itself if nothing changed).
     replaced: HashMap<String, String>,
     /// Whose keys sign the twins of signed commits: each key by the address of the one who committed (lowercase).
-    signers: &'a HashMap<Id, PathBuf>,
+    signers: &'a HashMap<OldId, PathBuf>,
     /// What each tree became, by its id, where it is, and the rules it was filtered by (none: left empty).
     filtered: HashMap<(String, String, String), Option<String>>,
     /// The patterns of each `.internal` read, by its blob's id.
@@ -245,7 +245,7 @@ impl<'a> Exporter<'a> {
         exclude: &'a Patterns,
         rewriter: &'a Rewriter,
         replacer: &'a Replacer,
-        signers: &'a HashMap<Id, PathBuf>,
+        signers: &'a HashMap<OldId, PathBuf>,
         twins: Twins,
         sha256: bool,
     ) -> Result<Self, String> {

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Id, Message};
+use polybius_protocol::{OldId, Message};
 
 use crate::{AppState, db::Db, handle_history::Holders};
 
@@ -16,7 +16,7 @@ use crate::{AppState, db::Db, handle_history::Holders};
 pub(crate) const CONVERTED: &str = "mentions_by_id";
 
 /// Each party's handle now, by id (those removed too: their old messages still name them).
-pub async fn handles(db: &Db) -> HashMap<Id, String> {
+pub async fn handles(db: &Db) -> HashMap<OldId, String> {
     match crate::auth::all_users(db).await {
         Ok(users) => users.into_iter().map(|u| (u.id, u.username)).collect(),
         Err(e) => {
@@ -27,7 +27,7 @@ pub async fn handles(db: &Db) -> HashMap<Id, String> {
 }
 
 /// The parties a mention may name in the workspace, by handle (lowercase): each party's handle now.
-pub async fn parties(state: &AppState) -> HashMap<String, Id> {
+pub async fn parties(state: &AppState) -> HashMap<String, OldId> {
     let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
     users.iter().filter(|u| !u.removed).map(|u| (u.username.to_lowercase(), u.id)).collect()
 }
@@ -42,7 +42,7 @@ pub async fn keep(state: &AppState, body: &str) -> String {
 }
 
 /// A text kept with references, as it reads: each reference as its party's handle now (`handles`).
-pub fn shown(text: &str, handles: &HashMap<Id, String>) -> String {
+pub fn shown(text: &str, handles: &HashMap<OldId, String>) -> String {
     polybius_protocol::handles::decode(text, |id| handles.get(&id).cloned())
 }
 
@@ -64,7 +64,7 @@ pub async fn show(db: &Db, messages: &mut [Message]) {
 pub async fn holders(accounts: &Db, db: &Db) -> Result<Holders, String> {
     let history = crate::handle_history::all(accounts).await.map_err(|e| format!("{e:?}"))?;
     let users = crate::auth::all_users(db).await.map_err(|e| format!("{e:?}"))?;
-    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
     Ok(Holders::of(&history, &parties))
 }
 
@@ -97,7 +97,7 @@ pub async fn convert(state: &AppState) {
 /// counted, see `migration_rehearsal`): each handle of a party who held it when the message took its text (its last
 /// edit, else its posting), as `holders` tells it, turned into its reference. How many messages change.
 pub async fn convert_in(db: &Db, holders: &Holders, write: bool) -> Result<usize, String> {
-    let found: Vec<(Id, String, i64)> = {
+    let found: Vec<(OldId, String, i64)> = {
         let conn = db.conn().await;
         let read = async {
             let sql = "SELECT id, body, COALESCE(edited_at, created_at) FROM messages WHERE instr(body, '@') > 0";
@@ -147,7 +147,7 @@ mod tests {
     async fn mentions_are_kept_by_id_read_with_the_handle_now_and_a_handle_given_up_is_free_at_once() {
         let (state, data, users) = crate::agent_tools::tests::workspace("mentions-by-id").await;
         let (ada, bo, cy) = (&users[0], &users[1], &users[2]);
-        let rename = |state: &AppState, id: Id, handle: &'static str| {
+        let rename = |state: &AppState, id: OldId, handle: &'static str| {
             let state = state.clone();
             async move {
                 let change = crate::accounts::Change { username: Some(handle), ..Default::default() };

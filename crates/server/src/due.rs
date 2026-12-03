@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use polybius_protocol::{
-    Id, Timestamp,
+    OldId, Timestamp,
     memory::{Memory, MemoryKind, MemoryStatus},
 };
 
@@ -81,7 +81,7 @@ async fn wake(state: &AppState, agent: &polybius_protocol::User, memory: &Memory
 
 /// For whom the agent is woken: whom it worked for when it wrote it, else whom it is about.
 async fn asker_of(state: &AppState, memory: &Memory) -> Option<polybius_protocol::User> {
-    let id: Id = memory.asked_by.or(memory.subject_id)?;
+    let id: OldId = memory.asked_by.or(memory.subject_id)?;
     crate::auth::user_by_id(&state.db, id).await.ok().flatten().filter(|u| !u.removed)
 }
 

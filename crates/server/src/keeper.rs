@@ -660,7 +660,7 @@ pub fn enabled() -> bool {
 /// Ends the sessions keepers still hold in `sockets` (the folder of the sessions' sockets, see
 /// `Layout::request_sockets`, which every workspace of the installation shares) for the agents `agents`, and no other's,
 /// which no server took back: their work is carried on anew (see `under_way`). Answers how many there were.
-pub async fn end_left(sockets: &Path, agents: &std::collections::HashSet<polybius_protocol::Id>) -> usize {
+pub async fn end_left(sockets: &Path, agents: &std::collections::HashSet<polybius_protocol::OldId>) -> usize {
     let Ok(entries) = std::fs::read_dir(sockets) else { return 0 };
     let mut ended = 0;
     for entry in entries.flatten() {
@@ -690,7 +690,7 @@ pub async fn end_left(sockets: &Path, agents: &std::collections::HashSet<polybiu
 /// Run once the sessions kept through a restart are taken back, before any other starts. Answers how many it ended.
 pub fn sweep(
     sockets: &Path,
-    agents: &std::collections::HashSet<polybius_protocol::Id>,
+    agents: &std::collections::HashSet<polybius_protocol::OldId>,
     keep: &std::collections::HashSet<u32>,
 ) -> usize {
     let Ok(entries) = std::fs::read_dir("/proc") else { return 0 };
@@ -717,7 +717,7 @@ pub fn sweep(
 
 /// The agent whose session a process holds, if its command line (`cmdline`, as `/proc` gives it) is a keeper's for a
 /// session's folder in `sockets` (`session-<agent>`, see `agent_named`).
-fn keeper_of(cmdline: &[u8], sockets: &Path) -> Option<polybius_protocol::Id> {
+fn keeper_of(cmdline: &[u8], sockets: &Path) -> Option<polybius_protocol::OldId> {
     let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
     args.windows(2).filter(|pair| pair[0] == b"session-keeper").find_map(|pair| {
         let spec = Path::new(std::ffi::OsStr::from_bytes(pair[1])).strip_prefix(sockets).ok()?;
@@ -735,7 +735,7 @@ fn keeps_for(cmdline: &[u8], sockets: &Path) -> bool {
 }
 
 /// The agent a session's folder of sockets is named after (`<agent>`, see `Layout::session_sockets`).
-fn agent_named(name: &str) -> Option<polybius_protocol::Id> {
+fn agent_named(name: &str) -> Option<polybius_protocol::OldId> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

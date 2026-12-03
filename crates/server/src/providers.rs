@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -100,7 +100,7 @@ const LISTING: Duration = Duration::from_secs(10);
 /// A provider as kept: its key sealed.
 #[derive(Clone, Debug)]
 pub struct Stored {
-    pub id: Id,
+    pub id: OldId,
     pub kind: String,
     pub url: String,
     pub sealed: Option<String>,
@@ -123,7 +123,7 @@ impl Stored {
 }
 
 /// What a provider's key is sealed for.
-fn purpose(id: Id) -> String {
+fn purpose(id: OldId) -> String {
     format!("provider:{id}")
 }
 
@@ -134,7 +134,7 @@ fn stored(row: &turso::Row) -> turso::Result<Stored> {
 }
 
 /// The agent `agent`'s own provider, if it has one (in the workspace it belongs to).
-pub async fn own(state: &AppState, agent: Id) -> ApiResult<Option<Stored>> {
+pub async fn own(state: &AppState, agent: OldId) -> ApiResult<Option<Stored>> {
     let conn = state.accounts.conn().await;
     let mut rows = conn
         .query(
@@ -171,7 +171,7 @@ fn key(key: Option<&str>) -> ApiResult<Option<String>> {
 }
 
 /// Keeps a provider's key, sealed (none: it has none any more).
-async fn set_key(state: &AppState, id: Id, key: Option<&str>) -> ApiResult<()> {
+async fn set_key(state: &AppState, id: OldId, key: Option<&str>) -> ApiResult<()> {
     let (sealed, hint) = match key {
         Some(key) => {
             let sealed = crate::secrets::seal(&state.layout, &purpose(id), key).map_err(|e| {
@@ -373,7 +373,7 @@ pub async fn set_own(
     kind_id: Option<&str>,
     url: Option<&str>,
     key: Option<&str>,
-) -> ApiResult<Id> {
+) -> ApiResult<OldId> {
     let (url_given, key_given) = (url, key);
     let current = own.as_ref().map(|p| p.kind.clone());
     let kind_id = kind_id.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).or(current.clone());
@@ -412,7 +412,7 @@ pub async fn set_own(
                 )
                 .await;
             let made = match inserted {
-                Ok(mut rows) => rows.next().await.map(|row| row.map(|row| row.get::<Id>(0))),
+                Ok(mut rows) => rows.next().await.map(|row| row.map(|row| row.get::<OldId>(0))),
                 Err(e) => Err(e),
             };
             match made {
@@ -437,7 +437,7 @@ pub async fn set_own(
 }
 
 /// Removes the agent `agent`'s own provider, its key with it (the agent removed).
-pub async fn remove_own(state: &AppState, agent: Id) -> ApiResult<()> {
+pub async fn remove_own(state: &AppState, agent: OldId) -> ApiResult<()> {
     let conn = state.accounts.conn().await;
     conn.execute("DELETE FROM providers WHERE agent_id = ?1 AND workspace_id = ?2", (agent, state.workspace.id)).await?;
     Ok(())
@@ -528,7 +528,7 @@ async fn settle_workspace(state: &AppState, settled: &mut Settled) -> bool {
 
 /// Gives the agent `agent` its own provider from the one its setting named before, if it named one of its workspace's
 /// and has none of its own yet (see `settle`); then its setting names it no more. Whether it was given one.
-async fn settle_agent(state: &AppState, agent: Id) -> ApiResult<bool> {
+async fn settle_agent(state: &AppState, agent: OldId) -> ApiResult<bool> {
     let Some(named) = crate::harness::setting::provider_named_before(&state.db, agent).await? else { return Ok(false) };
     if own(state, agent).await?.is_some() {
         crate::harness::setting::settled(&state.db, agent).await?;
@@ -550,8 +550,8 @@ async fn settle_agent(state: &AppState, agent: Id) -> ApiResult<bool> {
         return Ok(false);
     };
     let provider = stored(&row)?;
-    let (name, created_by, created_at) = (row.get::<String>(5)?, row.get::<Option<Id>>(6)?, row.get::<i64>(7)?);
-    let given_to = row.get::<Option<Id>>(8)?;
+    let (name, created_by, created_at) = (row.get::<String>(5)?, row.get::<Option<OldId>>(6)?, row.get::<i64>(7)?);
+    let given_to = row.get::<Option<OldId>>(8)?;
     drop(rows);
     if given_to.is_none() {
         // (Only while it is still no one's: never taken from an agent it was given to meanwhile.)
@@ -580,7 +580,7 @@ async fn settle_agent(state: &AppState, agent: Id) -> ApiResult<bool> {
                     (state.workspace.id, agent, name.as_str(), provider.kind.as_str(), provider.url.as_str(), created_by, created_at, now()),
                 )
                 .await?;
-            let copy: Id = rows.next().await?.ok_or(ApiError::Internal)?.get(0)?;
+            let copy: OldId = rows.next().await?.ok_or(ApiError::Internal)?.get(0)?;
             drop(rows);
             if let Some(key) = &key {
                 let sealed = crate::secrets::seal(&state.layout, &purpose(copy), key).map_err(|e| {
@@ -628,7 +628,7 @@ fn short_error(e: reqwest::Error) -> String {
 
 /// Counts what an agent asked of a provider through the gateway (in the installation's accounts, `accounts`): one
 /// request, and its tokens.
-pub async fn record(accounts: &Db, agent: Id, provider: Id, input: u64, output: u64) {
+pub async fn record(accounts: &Db, agent: OldId, provider: OldId, input: u64, output: u64) {
     let day = now() / 86_400_000;
     let (input, output) = (i64::try_from(input).unwrap_or(i64::MAX), i64::try_from(output).unwrap_or(i64::MAX));
     let conn = accounts.conn().await;
@@ -768,13 +768,13 @@ pub(crate) mod tests {
     }
 
     /// The providers kept, as (id, agent, workspace, kind, its key opened: "(unopenable)" for one that cannot be).
-    async fn kept(state: &AppState) -> Vec<(Id, Option<Id>, Option<Id>, String, Option<String>)> {
+    async fn kept(state: &AppState) -> Vec<(OldId, Option<OldId>, Option<OldId>, String, Option<String>)> {
         let conn = state.accounts.conn().await;
         let mut rows =
             conn.query("SELECT id, agent_id, workspace_id, kind, key_sealed FROM providers ORDER BY id", ()).await.unwrap();
         let mut found = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
-            let id: Id = row.get(0).unwrap();
+            let id: OldId = row.get(0).unwrap();
             let key = row.get::<Option<String>>(4).unwrap().map(|s| {
                 crate::secrets::open(&state.layout, &purpose(id), &s).unwrap_or_else(|_| "(unopenable)".to_owned())
             });
@@ -791,7 +791,7 @@ pub(crate) mod tests {
         // Seeded as a live installation was: providers with no agent, a workspace's and one shared by every workspace,
         // their keys sealed; several agents naming one (OpenCode's setup named the first for each), one an agent named
         // through OpenCode, which Polybius no longer has, one named by no one.
-        let made = |workspace: Option<Id>, kind: &'static str, key: Option<&'static str>| {
+        let made = |workspace: Option<OldId>, kind: &'static str, key: Option<&'static str>| {
             let state = state.clone();
             async move {
                 let conn = state.accounts.conn().await;
@@ -803,7 +803,7 @@ pub(crate) mod tests {
                     )
                     .await
                     .unwrap();
-                let id = rows.next().await.unwrap().unwrap().get::<Id>(0).unwrap();
+                let id = rows.next().await.unwrap().unwrap().get::<OldId>(0).unwrap();
                 drop(rows);
                 drop(conn);
                 if let Some(key) = key {
@@ -908,14 +908,14 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap();
-            ids.push(rows.next().await.unwrap().unwrap().get::<Id>(0).unwrap());
+            ids.push(rows.next().await.unwrap().unwrap().get::<OldId>(0).unwrap());
         }
         drop(conn);
         let (named, unnamed) = (ids[0], ids[1]);
         let code = crate::agents::Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
         let new = polybius_protocol::NewAgent { name: "Ari".into(), username: "ari".into(), harness: None };
         let ari = crate::agents::make(&state, ada, &new, Some(code)).await.unwrap();
-        let setting = |agent: Id, json: String| {
+        let setting = |agent: OldId, json: String| {
             let state = state.clone();
             async move { crate::db::set_setting(&state.db, &format!("agent_harness_{agent}"), Some(&json)).await.unwrap() }
         };
@@ -947,7 +947,7 @@ pub(crate) mod tests {
     }
 
     /// What was counted, as (agent, provider, requests, input, output).
-    pub(crate) async fn used(accounts: &Db) -> Vec<(Id, Id, i64, i64, i64)> {
+    pub(crate) async fn used(accounts: &Db) -> Vec<(OldId, OldId, i64, i64, i64)> {
         let conn = accounts.conn().await;
         let mut rows = conn
             .query("SELECT agent_id, provider_id, requests, input_tokens, output_tokens FROM provider_usage", ())

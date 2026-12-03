@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use polybius_protocol::{Id, Timestamp, User};
+use polybius_protocol::{OldId, Timestamp, User};
 
 use crate::{
     AppState,
@@ -77,7 +77,7 @@ pub fn parse(text: &str) -> Vec<Commit> {
 /// address and handle was (the workspace's `Authors`).
 #[derive(Clone, Debug)]
 pub struct Whom {
-    id: Id,
+    id: OldId,
     names: Vec<String>,
     agent: bool,
     authors: Authors,
@@ -121,13 +121,13 @@ pub struct Authors {
     /// Who held each handle when.
     holders: Holders,
     /// The other addresses, in lowercase, each with whose (none: shared).
-    fixed: HashMap<String, Option<Id>>,
+    fixed: HashMap<String, Option<OldId>>,
 }
 
 impl Authors {
     /// The parties `users`, who held the handles `history` says, on a server people open at `public_origin`.
     pub fn of(users: &[User], history: &[Held], public_origin: &str) -> Self {
-        let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+        let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
         let mut authors = Self {
             host: crate::repos::host_of(public_origin).to_lowercase(),
             holders: Holders::of(history, &parties),
@@ -146,7 +146,7 @@ impl Authors {
     }
 
     /// Knows `user` by `address` too (the one they chose for their commits, see `signing`).
-    pub fn add(&mut self, address: &str, user: Id) {
+    pub fn add(&mut self, address: &str, user: OldId) {
         let address = address.trim().to_lowercase();
         if !address.is_empty() {
             self.fixed.entry(address).and_modify(|id| *id = id.filter(|id| *id == user)).or_insert(Some(user));
@@ -189,7 +189,7 @@ impl Authors {
     }
 
     /// The party whose address `address` was at `at` (one at the server's host, as `Holders::named` tells it).
-    pub fn party(&self, address: &str, at: Timestamp) -> Option<Id> {
+    pub fn party(&self, address: &str, at: Timestamp) -> Option<OldId> {
         let address = address.trim().to_lowercase();
         if let Some(handle) = address.strip_suffix(self.host.as_str()).and_then(|a| a.strip_suffix('@'))
             && self.holders.known(handle)
@@ -201,7 +201,7 @@ impl Authors {
 
     /// The party `handle` (`@handle` too) names at `at`: who held it then, or gave it up last before then if no one took
     /// it in between (see `Holders::named`).
-    pub fn holder(&self, handle: &str, at: Timestamp) -> Option<Id> {
+    pub fn holder(&self, handle: &str, at: Timestamp) -> Option<OldId> {
         self.holders.named(handle.trim().trim_start_matches('@'), at)
     }
 
@@ -242,7 +242,7 @@ fn cache() -> &'static Cache {
 
 /// The commits of the last 400 days on the main branch of the channel's hosted repository, merges left out (none if it
 /// has no hosted repository, or no commit yet). Read again only once its head moved.
-pub async fn of_repository(state: &AppState, channel_id: Id) -> Arc<Vec<Commit>> {
+pub async fn of_repository(state: &AppState, channel_id: OldId) -> Arc<Vec<Commit>> {
     let repo = state.git.path_of(channel_id);
     if state.git.available().is_err() || !repo.exists() {
         return Arc::default();
@@ -270,7 +270,7 @@ pub async fn of_repository(state: &AppState, channel_id: Id) -> Arc<Vec<Commit>>
 
 /// When each commit of the channels' repositories that counts for `whom` was made, from `from` on: oldest first, each
 /// commit once whatever repositories hold it.
-pub async fn commits(state: &AppState, whom: &Whom, channels: &[Id], from: Timestamp) -> Vec<Timestamp> {
+pub async fn commits(state: &AppState, whom: &Whom, channels: &[OldId], from: Timestamp) -> Vec<Timestamp> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut times = Vec::new();
     for channel in channels {
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn a_handle_s_commits_stay_with_whoever_held_it_then() {
-        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
+        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
             user,
             handle: handle.into(),
             since,
@@ -435,7 +435,7 @@ mod tests {
         // This workspace's agent Aria (1) was made @aria at 1000 s, and is @ari since 3000 s; another workspace's (9)
         // was made @aria at 500 s, under the same handle (each workspace's first agent is made under one), and holds it
         // still.
-        let agent = |user: Id, workspace: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
+        let agent = |user: OldId, workspace: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| Held {
             user,
             handle: handle.into(),
             since,
@@ -585,7 +585,7 @@ mod tests {
         git_at(&work, &["commit", "--quiet", "--allow-empty", "-m", "Old, asked\n\nAsked-by: @bo"], c, c, Some(now - 86_300));
 
         // Bo becomes @bob and the agent @cl; a new person takes @bo, a new agent @claude.
-        let rename = |id: Id, handle: &'static str| {
+        let rename = |id: OldId, handle: &'static str| {
             let state = state.clone();
             async move {
                 let change = crate::accounts::Change { username: Some(handle), ..Default::default() };
@@ -623,7 +623,7 @@ mod tests {
         // The list of commits names each one's makers as they were then.
         let listed = state.git.run(&bare, &["log", crate::repos::LOG_FORMAT, "dev"], None, 1 << 20).await.unwrap();
         let named = Authors::load(&state).await.name(crate::repos::parse_commits(&listed.text()));
-        let ids: Vec<(String, Option<Id>, Option<Id>)> =
+        let ids: Vec<(String, Option<OldId>, Option<OldId>)> =
             named.iter().map(|c| (c.summary.clone(), c.author_id, c.committer_id)).collect();
         let expected = [
             ("New, asked", Some(new_claude), None),
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(ids, expected.map(|(summary, author, committer)| (summary.to_owned(), author, committer)));
 
         // So do the calendars: each commit once, for whoever made it or asked for it then.
-        let counted = |id: Id| {
+        let counted = |id: OldId| {
             let state = state.clone();
             async move {
                 let user = crate::auth::user_by_id(&state.db, id).await.unwrap().unwrap();

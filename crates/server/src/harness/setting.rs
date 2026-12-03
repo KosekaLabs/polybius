@@ -5,7 +5,7 @@
 //! until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
 //! reads as the default.
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use serde::{Deserialize, Serialize};
 
 use super::Kind;
@@ -90,13 +90,13 @@ impl Choice {
     }
 }
 
-fn key(agent: Id) -> String {
+fn key(agent: OldId) -> String {
     format!("agent_harness_{agent}")
 }
 
 /// The agent `agent`'s harness and how it runs (the defaults, until its own are kept, or if it has no account yet). One
 /// that cannot be read is said in the server's log, and reads as the defaults (see `read` for its error).
-pub async fn of(db: &crate::db::Db, agent: Option<Id>) -> Choice {
+pub async fn of(db: &crate::db::Db, agent: Option<OldId>) -> Choice {
     let Some(agent) = agent else { return Choice::default() };
     read(db, agent).await.unwrap_or_else(|e| {
         tracing::error!("Agent {agent}'s harness setting could not be read, so it has the defaults: {e:?}");
@@ -105,7 +105,7 @@ pub async fn of(db: &crate::db::Db, agent: Option<Id>) -> Choice {
 }
 
 /// The agent `agent`'s harness and how it runs (the defaults, until its own are kept), or why it could not be read.
-pub async fn read(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Choice> {
+pub async fn read(db: &crate::db::Db, agent: OldId) -> crate::error::ApiResult<Choice> {
     let Some(json) = crate::db::setting(db, &key(agent)).await? else { return Ok(Choice::default()) };
     let kept = serde_json::from_str::<Choice>(&json).map_err(|e| {
         tracing::error!("Agent {agent}'s harness setting is not one Polybius can read ({e})");
@@ -117,13 +117,13 @@ pub async fn read(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Choi
 /// The provider the agent `agent`'s setting named, before each provider was one agent's own (see `providers::settle`):
 /// its id, whatever harness it named (one Polybius no longer has, OpenCode, too: the provider, its key with it, stays the
 /// agent's, for when it works through an API again), until it is settled. Its error if it could not be read.
-pub async fn provider_named_before(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<Option<Id>> {
-    Ok(read(db, agent).await?.provider_before.and_then(|p| p.parse::<Id>().ok()))
+pub async fn provider_named_before(db: &crate::db::Db, agent: OldId) -> crate::error::ApiResult<Option<OldId>> {
+    Ok(read(db, agent).await?.provider_before.and_then(|p| p.parse::<OldId>().ok()))
 }
 
 /// The agent `agent` was given its own provider from the one its setting named before (or none could be): its setting
 /// names it no more.
-pub async fn settled(db: &crate::db::Db, agent: Id) -> crate::error::ApiResult<()> {
+pub async fn settled(db: &crate::db::Db, agent: OldId) -> crate::error::ApiResult<()> {
     let mut choice = read(db, agent).await?;
     if choice.provider_before.take().is_some() {
         keep(db, agent, choice).await?;
@@ -150,7 +150,7 @@ pub async fn migrate(db: &crate::db::Db) {
 }
 
 /// The account of the agent with the handle `username`, if it has joined the workspace.
-pub async fn agent_id(db: &crate::db::Db, username: &str) -> Option<Id> {
+pub async fn agent_id(db: &crate::db::Db, username: &str) -> Option<OldId> {
     let found = crate::auth::user_where(db, "username = ?1 AND is_agent = 1", username).await.ok().flatten();
     found.map(|user| user.id)
 }
@@ -161,7 +161,7 @@ pub async fn of_agent(db: &crate::db::Db, username: &str) -> Choice {
 }
 
 /// Keeps the agent `agent`'s harness and how it runs.
-pub async fn keep(db: &crate::db::Db, agent: Id, choice: Choice) -> crate::error::ApiResult<()> {
+pub async fn keep(db: &crate::db::Db, agent: OldId, choice: Choice) -> crate::error::ApiResult<()> {
     let json = serde_json::to_string(&choice.tidy()).map_err(|_| crate::error::ApiError::Internal)?;
     crate::db::set_setting(db, &key(agent), Some(&json)).await
 }

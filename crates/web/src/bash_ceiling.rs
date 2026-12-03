@@ -2,7 +2,7 @@
 //! 10 or 30 seconds, 1, 2, 5 or 10 minutes, picked from a menu and saved at once. What is known to take long, and every
 //! wait, goes to the background whatever it is; this bounds the rest, from the agent's next command.
 
-use polybius_protocol::{BASH_CEILING_SECONDS, BashCeiling, Id};
+use polybius_protocol::{BASH_CEILING_SECONDS, BashCeiling, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -24,7 +24,7 @@ fn choices() -> Vec<Choice<u32>> {
 }
 
 /// The agent `agent`'s ceiling, as a menu.
-pub fn ceiling_menu(store: Store, agent: Id) -> View {
+pub fn ceiling_menu(store: Store, agent: OldId) -> View {
     let ceiling = create_signal(None::<u32>);
     let path = move || format!("/api/agents/{agent}/bash-ceiling");
     spawn_local(async move {

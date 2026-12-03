@@ -29,7 +29,7 @@ use std::{
 };
 
 use polybius_protocol::{
-    Channel, ChannelKind, Device, Id, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
+    Channel, ChannelKind, Device, OldId, OnDevice, PartyStatus, PlaceActivity, Presence, Timestamp, ToolUse, WritingTo,
 };
 
 use crate::{AppState, db::Db};
@@ -41,7 +41,7 @@ pub const ACTIVITY_LASTS: i64 = 8 * 1000;
 
 /// An open connection: whose, on which device, whether its page is in front of them, and when they last used it.
 struct Connection {
-    user: Id,
+    user: OldId,
     on: OpenOn,
     visible: bool,
     used_at: Timestamp,
@@ -51,7 +51,7 @@ struct Connection {
 /// its kind and its name, and the id its browser keeps (several browsers can be one device).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenOn {
-    pub id: Option<Id>,
+    pub id: Option<OldId>,
     pub kind: Device,
     pub name: String,
     pub key: Option<String>,
@@ -67,7 +67,7 @@ impl From<Device> for OpenOn {
 /// themselves): what decides the words for someone writing there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Party {
-    pub id: Id,
+    pub id: OldId,
     pub agent: bool,
     /// Both the writer and this party are agents.
     pub agents: bool,
@@ -77,19 +77,19 @@ pub struct Party {
 /// in a direct conversation between them and one other party, that party.
 #[derive(Clone, Debug, Default)]
 pub struct Audience {
-    pub members: Arc<[Id]>,
+    pub members: Arc<[OldId]>,
     pub with: Option<Party>,
 }
 
-impl From<Arc<[Id]>> for Audience {
-    fn from(members: Arc<[Id]>) -> Self {
+impl From<Arc<[OldId]>> for Audience {
+    fn from(members: Arc<[OldId]>) -> Self {
         Self { members, with: None }
     }
 }
 
 /// In a direct conversation between `writer` and one other party, that party (whether it is an agent, and whether the
 /// writer is one too); in the writer's notes to self, the writer. None in a channel, or for someone not in it.
-pub async fn other_party(db: &Db, channel: &Channel, writer: Id) -> Option<Party> {
+pub async fn other_party(db: &Db, channel: &Channel, writer: OldId) -> Option<Party> {
     if own_notes(channel, writer) {
         return Some(Party { id: writer, ..Party::default() });
     }
@@ -101,12 +101,12 @@ pub async fn other_party(db: &Db, channel: &Channel, writer: Id) -> Option<Party
 }
 
 /// Whether `channel` is `writer`'s notes to self: a direct conversation with no one else in it.
-fn own_notes(channel: &Channel, writer: Id) -> bool {
+fn own_notes(channel: &Channel, writer: OldId) -> bool {
     channel.kind == ChannelKind::Direct && channel.members[..] == [writer]
 }
 
 /// The other member of a direct conversation between `writer` and one other party.
-fn other_member(channel: &Channel, writer: Id) -> Option<Id> {
+fn other_member(channel: &Channel, writer: OldId) -> Option<OldId> {
     if channel.kind != ChannelKind::Direct {
         return None;
     }
@@ -121,7 +121,7 @@ fn other_member(channel: &Channel, writer: Id) -> Option<Id> {
 /// in a direct conversation, its other party.
 struct Doing {
     until: Timestamp,
-    audience: Arc<[Id]>,
+    audience: Arc<[OldId]>,
     with: Option<Party>,
 }
 
@@ -138,7 +138,7 @@ pub struct Status {
 impl Status {
     /// The status as `viewer` sees it: while the party writes, records or attaches a file, for whom, in `viewer`'s
     /// terms, and never where.
-    pub fn seen_by(&self, viewer: Id) -> PartyStatus {
+    pub fn seen_by(&self, viewer: OldId) -> PartyStatus {
         let mut status = self.shown.clone();
         if status.activity.is_some() {
             status.writing_to = Some(writing_to(&self.with, viewer, self.shown.user_id));
@@ -151,7 +151,7 @@ impl Status {
 /// they do it in: the viewer, else an agent (not the viewer) or themselves (their notes: grinding too, for anyone else),
 /// else, for an agent writing, another agent (huddling, `agents`), else others (a person who is not the viewer); in no
 /// direct conversation, a channel. Where they do it in several places, the first of these wins.
-pub fn writing_to(with: &[Party], viewer: Id, writer: Id) -> WritingTo {
+pub fn writing_to(with: &[Party], viewer: OldId, writer: OldId) -> WritingTo {
     let each = with.iter().map(|party| match party {
         Party { id, .. } if *id == viewer => WritingTo::You,
         Party { agents: true, .. } => WritingTo::Agents,
@@ -168,10 +168,10 @@ pub struct Changes {
     /// The parties whose status changed, as it is now (for everyone, each in their own terms).
     pub statuses: Vec<Status>,
     /// What began (`true`) or ended in a conversation, and who hears of it.
-    pub activities: Vec<(PlaceActivity, bool, Arc<[Id]>)>,
+    pub activities: Vec<(PlaceActivity, bool, Arc<[OldId]>)>,
     /// The parties who just left (a person's last connection closed, an agent's last turn or subagent ended), and when
     /// they were last online: when they were last active.
-    pub left: Vec<(Id, Timestamp)>,
+    pub left: Vec<(OldId, Timestamp)>,
     /// Those who just came back: their first page opened while none was (for the agents told of it, `wake`).
     pub back: Vec<Back>,
 }
@@ -191,7 +191,7 @@ impl Changes {
 /// Being idle and active again is not coming back: only being offline is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Back {
-    pub user: Id,
+    pub user: OldId,
     pub at: Timestamp,
     pub offline_since: Timestamp,
 }
@@ -212,35 +212,35 @@ pub struct AtWork {
 pub struct Tracker {
     connections: HashMap<u64, Connection>,
     /// When each party was last online, as known when they left (or from the database, at the start).
-    last_online: HashMap<Id, Timestamp>,
+    last_online: HashMap<OldId, Timestamp>,
     /// When each person connected now last used Polybius.
-    used: HashMap<Id, Timestamp>,
+    used: HashMap<OldId, Timestamp>,
     doing: HashMap<PlaceActivity, Doing>,
     /// The agents at work: connected, through a turn of theirs or their subagents.
-    agents: HashMap<Id, AtWork>,
+    agents: HashMap<OldId, AtWork>,
     /// The agents seen at work since the start (whose leaving is told here, not by a connection closing).
-    agent_ids: HashSet<Id>,
+    agent_ids: HashSet<OldId>,
     /// When each agent was last active of its own: its turn running or ending, something it wrote or recorded lapsing
     /// (or, when only its subagents were seen at work, when they were first seen).
-    turned: HashMap<Id, Timestamp>,
+    turned: HashMap<OldId, Timestamp>,
     /// The status each party was last told with.
-    told: HashMap<Id, Status>,
+    told: HashMap<OldId, Status>,
     /// Since when each party with no page open has had none: when their last one closed (kept across restarts, see
     /// `offline_to_keep`).
-    offline_since: HashMap<Id, Timestamp>,
+    offline_since: HashMap<OldId, Timestamp>,
     /// How many times `offline_since` changed, so it is stored only when it did.
     offline_changes: u64,
     /// When the server started: since then, at least, those whose last page it never saw close have had none.
     started: Option<Timestamp>,
     /// The agents set up and ready to work (see `ready_agents`): offline, they show available.
-    ready: HashSet<Id>,
+    ready: HashSet<OldId>,
     /// The parties connected in another workspace of the server (see `connected`): offline here, they show elsewhere.
-    elsewhere: HashSet<Id>,
+    elsewhere: HashSet<OldId>,
 }
 
 impl Tracker {
     /// Takes in when parties were last online, as stored.
-    pub fn remember(&mut self, seen: impl IntoIterator<Item = (Id, Timestamp)>) {
+    pub fn remember(&mut self, seen: impl IntoIterator<Item = (OldId, Timestamp)>) {
         for (user, at) in seen {
             let known = self.last_online.entry(user).or_insert(at);
             *known = (*known).max(at);
@@ -249,22 +249,22 @@ impl Tracker {
 
     /// The server started at `now`; `offline` is since when those whose last page closed before it had none, as stored.
     /// Anyone else had a page open when it stopped, so has had none since it started (a restart is not being away).
-    pub fn begin(&mut self, now: Timestamp, offline: impl IntoIterator<Item = (Id, Timestamp)>) {
+    pub fn begin(&mut self, now: Timestamp, offline: impl IntoIterator<Item = (OldId, Timestamp)>) {
         self.started = Some(now);
         self.offline_since.extend(offline);
     }
 
     /// Since when each party with no page open has had none, as it is to be stored, with how many times that changed
     /// (to store it only when it did).
-    pub fn offline_to_keep(&self) -> (u64, Vec<(Id, Timestamp)>) {
-        let mut offline: Vec<(Id, Timestamp)> = self.offline_since.iter().map(|(u, at)| (*u, *at)).collect();
+    pub fn offline_to_keep(&self) -> (u64, Vec<(OldId, Timestamp)>) {
+        let mut offline: Vec<(OldId, Timestamp)> = self.offline_since.iter().map(|(u, at)| (*u, *at)).collect();
         offline.sort_unstable();
         (self.offline_changes, offline)
     }
 
     /// A connection opened for `user` on a device, its page in front of them. Their first, while none was open: they
     /// are back.
-    pub fn connect(&mut self, connection: u64, user: Id, on: impl Into<OpenOn>, now: Timestamp) -> Changes {
+    pub fn connect(&mut self, connection: u64, user: OldId, on: impl Into<OpenOn>, now: Timestamp) -> Changes {
         let first = !self.connections.values().any(|c| c.user == user);
         self.connections.insert(connection, Connection { user, on: on.into(), visible: true, used_at: now });
         self.note_use(user, now);
@@ -296,13 +296,13 @@ impl Tracker {
         self.changes(now, Vec::new(), Vec::new())
     }
 
-    fn note_use(&mut self, user: Id, now: Timestamp) {
+    fn note_use(&mut self, user: OldId, now: Timestamp) {
         let used = self.used.entry(user).or_insert(now);
         *used = (*used).max(now);
     }
 
     /// A device of theirs was renamed or given another kind: the connections open on it, which it returns, say so.
-    pub fn relabel(&mut self, device: Id, kind: Device, name: &str, now: Timestamp) -> (Vec<u64>, Changes) {
+    pub fn relabel(&mut self, device: OldId, kind: Device, name: &str, now: Timestamp) -> (Vec<u64>, Changes) {
         let mut open = Vec::new();
         for (connection, c) in &mut self.connections {
             if c.on.id == Some(device) {
@@ -320,9 +320,9 @@ impl Tracker {
     /// returns, are open on `to` now, of that kind and name.
     pub fn repoint(
         &mut self,
-        from: Id,
+        from: OldId,
         key: Option<&str>,
-        to: Id,
+        to: OldId,
         kind: Device,
         name: &str,
         now: Timestamp,
@@ -342,28 +342,28 @@ impl Tracker {
 
     /// Whether a device is open now, and when it was last used: online while used in the last five minutes, idle
     /// while open but untouched; none while no page is open on it.
-    pub fn device(&self, device: Id, now: Timestamp) -> Option<(Presence, Timestamp)> {
+    pub fn device(&self, device: OldId, now: Timestamp) -> Option<(Presence, Timestamp)> {
         let used_at = self.connections.values().filter(|c| c.on.id == Some(device)).map(|c| c.used_at).max()?;
         let presence = if now - used_at < IDLE_AFTER { Presence::Online } else { Presence::Idle };
         Some((presence, used_at))
     }
 
     /// The devices open now, each with when it was last used, as it is to be kept.
-    pub fn device_uses(&self) -> Vec<(Id, Timestamp)> {
-        let mut uses: HashMap<Id, Timestamp> = HashMap::new();
+    pub fn device_uses(&self) -> Vec<(OldId, Timestamp)> {
+        let mut uses: HashMap<OldId, Timestamp> = HashMap::new();
         for c in self.connections.values() {
             if let Some(id) = c.on.id {
                 let at = uses.entry(id).or_insert(c.used_at);
                 *at = (*at).max(c.used_at);
             }
         }
-        let mut uses: Vec<(Id, Timestamp)> = uses.into_iter().collect();
+        let mut uses: Vec<(OldId, Timestamp)> = uses.into_iter().collect();
         uses.sort_unstable();
         uses
     }
 
     /// The device a connection is open on, if it names one, and when its page was last used.
-    pub fn connection_use(&self, connection: u64) -> Option<(Id, Timestamp)> {
+    pub fn connection_use(&self, connection: u64) -> Option<(OldId, Timestamp)> {
         let open = self.connections.get(&connection)?;
         Some((open.on.id?, open.used_at))
     }
@@ -422,7 +422,7 @@ impl Tracker {
     }
 
     /// Something an agent did of its own ended now (its turn, or something it wrote or recorded): it was active until now.
-    fn agent_active(&mut self, user: Id, now: Timestamp) {
+    fn agent_active(&mut self, user: OldId, now: Timestamp) {
         if self.agent_ids.contains(&user) {
             let at = self.turned.entry(user).or_insert(now);
             *at = (*at).max(now);
@@ -432,12 +432,12 @@ impl Tracker {
     /// What each agent at work is doing now: whether a turn of its runs, and how many subagents (an agent left out
     /// is at rest: not connected). Its turn running, until it ends, is when it is active; an agent first seen with only
     /// its subagents at work had a turn just before (which started them).
-    pub fn agents(&mut self, at_work: HashMap<Id, AtWork>, now: Timestamp) -> Changes {
-        let at_work: HashMap<Id, AtWork> =
+    pub fn agents(&mut self, at_work: HashMap<OldId, AtWork>, now: Timestamp) -> Changes {
+        let at_work: HashMap<OldId, AtWork> =
             at_work.into_iter().filter(|(_, work)| work.thinking || work.tasks > 0 || work.jobs.is_some()).collect();
         // A turn that ran and no longer does (its agent left at work through its subagents, or not at all) ended now; so
         // did the last of its jobs that ran.
-        let ended: Vec<Id> = self
+        let ended: Vec<OldId> = self
             .agents
             .iter()
             .filter(|(agent, before)| {
@@ -460,7 +460,7 @@ impl Tracker {
     }
 
     /// The agents set up and ready to work now (`ready`): those whose readiness changed are told.
-    pub fn ready(&mut self, ready: HashSet<Id>, now: Timestamp) -> Changes {
+    pub fn ready(&mut self, ready: HashSet<OldId>, now: Timestamp) -> Changes {
         if self.ready == ready {
             return Changes::default();
         }
@@ -470,7 +470,7 @@ impl Tracker {
 
     /// The parties connected now in the server's other workspaces (`elsewhere`): those whose status changed for it are
     /// told.
-    pub fn elsewhere(&mut self, elsewhere: HashSet<Id>, now: Timestamp) -> Changes {
+    pub fn elsewhere(&mut self, elsewhere: HashSet<OldId>, now: Timestamp) -> Changes {
         if self.elsewhere == elsewhere {
             return Changes::default();
         }
@@ -492,12 +492,12 @@ impl Tracker {
     }
 
     /// A party's status now, as `viewer` sees it.
-    pub fn status(&self, user: Id, viewer: Id, now: Timestamp) -> PartyStatus {
+    pub fn status(&self, user: OldId, viewer: OldId, now: Timestamp) -> PartyStatus {
         self.kept(user, now).seen_by(viewer)
     }
 
     /// A party's status now, as kept.
-    fn kept(&self, user: Id, now: Timestamp) -> Status {
+    fn kept(&self, user: OldId, now: Timestamp) -> Status {
         // (Recording shows before attaching, attaching before typing.)
         let activity = self.doing.keys().filter(|a| a.user_id == user).map(|a| a.activity).max();
         let work = self.agents.get(&user).copied().unwrap_or_default();
@@ -516,7 +516,7 @@ impl Tracker {
         // Online, the devices used lately; idle, those open (offline, there are none). Each device once: by its record,
         // or for pages that named none, by their kind.
         let mut on: Vec<OnDevice> = Vec::new();
-        let mut counted: HashSet<(Option<Id>, Option<Device>)> = HashSet::new();
+        let mut counted: HashSet<(Option<OldId>, Option<Device>)> = HashSet::new();
         for open in self.connections.values().filter(|c| c.user == user) {
             let which = match open.on.id {
                 Some(id) => (Some(id), None),
@@ -555,7 +555,7 @@ impl Tracker {
     }
 
     /// What is going on in the conversations `user` hears of.
-    pub fn activities_for(&self, user: Id) -> Vec<PlaceActivity> {
+    pub fn activities_for(&self, user: OldId) -> Vec<PlaceActivity> {
         let mut list: Vec<PlaceActivity> =
             self.doing.iter().filter(|(_, d)| d.audience.contains(&user)).map(|(a, _)| *a).collect();
         list.sort_by_key(|a| (a.channel_id, a.thread_root, a.user_id, a.activity));
@@ -564,7 +564,7 @@ impl Tracker {
 
     /// The parties connected here now, as their status says it (not offline): a page of theirs open, an agent's turn,
     /// subagents or jobs at work, something under way in a conversation.
-    pub fn connected(&self) -> HashSet<Id> {
+    pub fn connected(&self) -> HashSet<OldId> {
         let pages = self.connections.values().map(|c| c.user);
         let agents = self.agents.iter().filter(|(_, w)| w.thinking || w.tasks > 0 || w.jobs.is_some()).map(|(id, _)| *id);
         let doing = self.doing.keys().map(|a| a.user_id);
@@ -572,13 +572,13 @@ impl Tracker {
     }
 
     /// The people with Polybius open and in front of them on some device.
-    pub fn present(&self) -> HashSet<Id> {
+    pub fn present(&self) -> HashSet<OldId> {
         self.connections.values().filter(|c| c.visible).map(|c| c.user).collect()
     }
 
     /// When each party connected now was last online, as it is to be kept should the server stop: when they were last
     /// active (a person's last use of Polybius; an agent's now while its turn runs, else when it last did something).
-    pub fn to_keep(&self, now: Timestamp) -> Vec<(Id, Timestamp)> {
+    pub fn to_keep(&self, now: Timestamp) -> Vec<(OldId, Timestamp)> {
         let people = self.used.iter().map(|(user, at)| (*user, *at));
         let agents = self.agents.iter().map(|(agent, work)| {
             let at = if work.thinking { now } else { self.turned.get(agent).copied().unwrap_or(now) };
@@ -591,16 +591,16 @@ impl Tracker {
     fn changes(
         &mut self,
         now: Timestamp,
-        activities: Vec<(PlaceActivity, bool, Arc<[Id]>)>,
-        left: Vec<(Id, Timestamp)>,
+        activities: Vec<(PlaceActivity, bool, Arc<[OldId]>)>,
+        left: Vec<(OldId, Timestamp)>,
     ) -> Changes {
-        let mut users: HashSet<Id> = self.told.keys().copied().collect();
+        let mut users: HashSet<OldId> = self.told.keys().copied().collect();
         users.extend(self.connections.values().map(|c| c.user));
         users.extend(self.doing.keys().map(|a| a.user_id));
         users.extend(self.agents.keys().copied());
         users.extend(self.ready.iter().copied());
         users.extend(self.elsewhere.iter().copied());
-        let mut users: Vec<Id> = users.into_iter().collect();
+        let mut users: Vec<OldId> = users.into_iter().collect();
         users.sort_unstable();
         let mut statuses = Vec::new();
         let mut left = left;
@@ -625,7 +625,7 @@ impl Tracker {
 }
 
 /// The workspace's agents set up and ready to work: configured, signed in and able to run (as `work::unable` says).
-async fn ready_agents(state: &AppState) -> HashSet<Id> {
+async fn ready_agents(state: &AppState) -> HashSet<OldId> {
     let mut ready = HashSet::new();
     for agent in crate::agents::all(state).await {
         let Some(config) = crate::agents::config_of(&state.db, &agent).await else { continue };
@@ -644,17 +644,15 @@ async fn ready_agents(state: &AppState) -> HashSet<Id> {
 /// first place, so it does not change from one look to the next), and its subagents at work are counted (as
 /// `subagents` counts them for its limit, in live sessions and other work alike: never background commands). Only its
 /// work in this workspace (`here`): what it does in another is told there alone.
-fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
-    let ours = |seat: &crate::jobs::Seat| here.holds(seat.place.0);
-    let jobs = crate::jobs::snapshot()
+fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<OldId, AtWork> {
+    let jobs = crate::jobs::snapshot_in(here.id)
         .into_iter()
-        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting))
-        .filter(|(seat, _)| ours(seat));
+        .map(|job| (crate::jobs::Seat::new((job.channel_id, job.thread_root), job.user_id), job.waiting));
     let jobs: Vec<(crate::jobs::Seat, bool)> = jobs.collect();
     // (An agent's session is its own, wherever it is asked: what it does counts here when it works here.)
-    let here_agents: HashSet<Id> = jobs.iter().map(|(seat, _)| seat.agent).collect();
+    let here_agents: HashSet<OldId> = jobs.iter().map(|(seat, _)| seat.agent).collect();
     let activity = crate::resident::activity().into_iter().filter(|(agent, ..)| here_agents.contains(agent)).collect();
-    let using_tools = crate::jobs::using_tools().into_iter().filter(|(seat, _)| ours(seat)).collect();
+    let using_tools = crate::jobs::using_tools_in(here.id);
     let mut agents = at_work_among(activity, jobs, using_tools);
     for (agent, doing) in crate::agent_jobs::background(here.id) {
         agents.entry(agent).or_default().jobs = Some(doing);
@@ -665,13 +663,13 @@ fn agents_at_work(here: &crate::workspaces::Here) -> HashMap<Id, AtWork> {
 /// `agents_at_work`, from what each agent's live session is doing (`resident::activity`), the pieces of work under way
 /// (each one's seat, and whether it waits its turn) and the tool uses of the work outside live sessions.
 pub(crate) fn at_work_among(
-    activity: Vec<(Id, bool, Option<ToolUse>, usize)>,
+    activity: Vec<(OldId, bool, Option<ToolUse>, usize)>,
     jobs: impl IntoIterator<Item = (crate::jobs::Seat, bool)>,
     using_tools: Vec<(crate::jobs::Seat, ToolUse)>,
-) -> HashMap<Id, AtWork> {
+) -> HashMap<OldId, AtWork> {
     use crate::jobs::Seat;
     type Session = (bool, Option<ToolUse>, usize);
-    let sessions: HashMap<Id, Session> =
+    let sessions: HashMap<OldId, Session> =
         activity.into_iter().map(|(agent, turn, tool, tasks)| (agent, (turn, tool, tasks))).collect();
     let using_tools: HashMap<Seat, ToolUse> = using_tools.into_iter().collect();
     // Each agent's seat once, in order (an agent and a place: other agents in the same place are apart), and whether a
@@ -682,9 +680,9 @@ pub(crate) fn at_work_among(
     }
     let mut seats: Vec<(Seat, bool)> = seats.into_iter().collect();
     seats.sort_unstable_by_key(|(seat, _)| (seat.place, seat.agent));
-    let mut agents: HashMap<Id, AtWork> = HashMap::new();
+    let mut agents: HashMap<OldId, AtWork> = HashMap::new();
     // (Its subagents counted once, however many places it works in.)
-    let mut counted: HashSet<Id> = HashSet::new();
+    let mut counted: HashSet<OldId> = HashSet::new();
     for (place, working) in seats {
         let entry = agents.entry(place.agent).or_default();
         let first = counted.insert(place.agent);
@@ -714,7 +712,7 @@ pub(crate) fn at_work_among(
 /// The workspace's parties connected in the server's other workspaces, taken in (`Tracker::elsewhere`): only its own,
 /// so that no one learns here of anyone who is not.
 async fn elsewhere(state: &AppState) -> Changes {
-    let others: HashSet<Id> = state
+    let others: HashSet<OldId> = state
         .install()
         .all()
         .iter()
@@ -726,7 +724,7 @@ async fn elsewhere(state: &AppState) -> Changes {
         let conn = state.db.conn().await;
         if let Ok(mut rows) = conn.query("SELECT id FROM users", ()).await {
             while let Ok(Some(row)) = rows.next().await {
-                if let Ok(id) = row.get::<Id>(0)
+                if let Ok(id) = row.get::<OldId>(0)
                     && others.contains(&id)
                 {
                     ours.insert(id);
@@ -738,14 +736,14 @@ async fn elsewhere(state: &AppState) -> Changes {
 }
 
 /// When parties were last online, as stored (in `users.last_seen`).
-async fn stored(db: &Db) -> Vec<(Id, Timestamp)> {
+async fn stored(db: &Db) -> Vec<(OldId, Timestamp)> {
     let conn = db.conn().await;
     let Ok(mut rows) = conn.query("SELECT id, last_seen FROM users WHERE last_seen IS NOT NULL", ()).await else {
         return Vec::new();
     };
     let mut seen = Vec::new();
     while let Ok(Some(row)) = rows.next().await {
-        if let (Ok(id), Ok(at)) = (row.get::<Id>(0), row.get::<Timestamp>(1)) {
+        if let (Ok(id), Ok(at)) = (row.get::<OldId>(0), row.get::<Timestamp>(1)) {
             seen.push((id, at));
         }
     }
@@ -753,7 +751,7 @@ async fn stored(db: &Db) -> Vec<(Id, Timestamp)> {
 }
 
 /// Stores when parties were last online (never earlier than what is stored).
-pub async fn store(db: &Db, seen: &[(Id, Timestamp)]) {
+pub async fn store(db: &Db, seen: &[(OldId, Timestamp)]) {
     if seen.is_empty() {
         return;
     }
@@ -791,8 +789,8 @@ pub async fn start(state: &AppState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut written: HashMap<Id, Timestamp> = HashMap::new();
-        let mut devices_written: HashMap<Id, Timestamp> = HashMap::new();
+        let mut written: HashMap<OldId, Timestamp> = HashMap::new();
+        let mut devices_written: HashMap<OldId, Timestamp> = HashMap::new();
         let mut offline_written = state.live.track(|tracker| tracker.offline_to_keep().0);
         let mut ticks: u64 = 0;
         loop {
@@ -825,7 +823,7 @@ pub async fn start(state: &AppState) {
                 offline_written = changed;
             }
             if ticks.is_multiple_of(60) {
-                let fresh: Vec<(Id, Timestamp)> = state
+                let fresh: Vec<(OldId, Timestamp)> = state
                     .live
                     .track(|tracker| tracker.to_keep(now))
                     .into_iter()
@@ -833,7 +831,7 @@ pub async fn start(state: &AppState) {
                     .collect();
                 store(&state.db, &fresh).await;
                 written.extend(fresh);
-                let used: Vec<(Id, Timestamp)> = state
+                let used: Vec<(OldId, Timestamp)> = state
                     .live
                     .track(|tracker| tracker.device_uses())
                     .into_iter()
@@ -852,13 +850,13 @@ mod tests {
 
     use super::*;
 
-    const CY: Id = 1;
-    const ADA: Id = 2;
-    const AGENT: Id = 3;
-    const BO: Id = 4;
-    const ROBOT: Id = 5;
+    const CY: OldId = 1;
+    const ADA: OldId = 2;
+    const AGENT: OldId = 3;
+    const BO: OldId = 4;
+    const ROBOT: OldId = 5;
 
-    fn typing(user: Id, channel_id: Id) -> PlaceActivity {
+    fn typing(user: OldId, channel_id: OldId) -> PlaceActivity {
         PlaceActivity { channel_id, thread_root: None, user_id: user, activity: Activity::Typing }
     }
 
@@ -979,7 +977,7 @@ mod tests {
     }
 
     /// A device of a person's, by its record.
-    fn device(id: Id, kind: Device, name: &str) -> OpenOn {
+    fn device(id: OldId, kind: Device, name: &str) -> OpenOn {
         OpenOn { id: Some(id), kind, name: name.to_owned(), key: None }
     }
 
@@ -1037,7 +1035,7 @@ mod tests {
     fn devices_made_one_or_split_move_their_pages() {
         use Device::Phone;
         let mut tracker = Tracker::default();
-        let on = |id: Id, key: &str| OpenOn { id: Some(id), kind: Phone, name: "iPhone".into(), key: Some(key.into()) };
+        let on = |id: OldId, key: &str| OpenOn { id: Some(id), kind: Phone, name: "iPhone".into(), key: Some(key.into()) };
         // Safari and the home-screen app, kept as two devices of one phone: two shown.
         tracker.connect(1, CY, on(10, "safari-key"), 1_000);
         tracker.connect(2, CY, on(11, "app-key"), 1_000);
@@ -1210,7 +1208,7 @@ mod tests {
         assert_eq!(unknown.tool, Some(ToolUse::Working));
     }
 
-    fn at_work(thinking: bool, tasks: u32) -> HashMap<Id, AtWork> {
+    fn at_work(thinking: bool, tasks: u32) -> HashMap<OldId, AtWork> {
         HashMap::from([(AGENT, AtWork { thinking, tool: None, tasks, jobs: None })])
     }
 
@@ -1365,16 +1363,16 @@ mod tests {
         assert_eq!(kept, vec![(CY, 2_000), (AGENT, 5_000)]);
     }
 
-    fn person(id: Id) -> Party {
+    fn person(id: OldId) -> Party {
         Party { id, ..Party::default() }
     }
 
-    fn agent(id: Id) -> Party {
+    fn agent(id: OldId) -> Party {
         Party { id, agent: true, agents: false }
     }
 
     /// An agent, written to by another agent.
-    fn fellow(id: Id) -> Party {
+    fn fellow(id: OldId) -> Party {
         Party { id, agent: true, agents: true }
     }
 
@@ -1406,7 +1404,7 @@ mod tests {
         assert_eq!(writing_to(&[person(ADA), fellow(ROBOT)], ADA, AGENT), WritingTo::You);
     }
 
-    fn conversation(kind: &str, members: &[Id]) -> Channel {
+    fn conversation(kind: &str, members: &[OldId]) -> Channel {
         let channel = serde_json::json!({ "id": 7, "kind": kind, "name": "", "topic": "", "members": members });
         serde_json::from_value(channel).unwrap()
     }
@@ -1427,12 +1425,12 @@ mod tests {
     }
 
     /// Typing in place `channel_id`, with its other party if it is a direct conversation.
-    fn writes(tracker: &mut Tracker, user: Id, channel_id: Id, with: Option<Party>, active: bool) -> Changes {
+    fn writes(tracker: &mut Tracker, user: OldId, channel_id: OldId, with: Option<Party>, active: bool) -> Changes {
         let audience = Audience { members: Arc::from(vec![user]), with };
         tracker.activity(typing(user, channel_id), active, audience, 1_000)
     }
 
-    fn words(tracker: &Tracker, user: Id, viewer: Id) -> Option<WritingTo> {
+    fn words(tracker: &Tracker, user: OldId, viewer: OldId) -> Option<WritingTo> {
         tracker.status(user, viewer, 1_000).writing_to
     }
 

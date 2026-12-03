@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use polybius_protocol::{Id, LineAnchor};
+use polybius_protocol::{OldId, LineAnchor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,14 +19,14 @@ use crate::{db::Db, jobs::Place};
 /// A message given to the session and not answered yet (see `super::Ask`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) enum KeptAsk {
-    Request { message: Id, anchor: Option<LineAnchor>, place: Place, asker: Id },
+    Request { message: OldId, anchor: Option<LineAnchor>, place: Place, asker: OldId },
     /// Polybius's own word: a scheduled wake-up for the head who set it (`head`), a follow-up of someone's work
     /// (`follows`), or a plain note (neither). Fields with defaults, left out when empty, so a record reads both ways: a
     /// version that knows them not reads a plain note, as it wrote one, and one written by it reads as a plain note here.
     Note {
         place: Place,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        head: Option<Id>,
+        head: Option<OldId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         follows: Option<KeptFollowUp>,
     },
@@ -36,22 +36,22 @@ pub(in crate::work) enum KeptAsk {
 /// Whose work a note kept follows up (see `KeptAsk::Note`): their request of the message `request`, when known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) struct KeptFollowUp {
-    pub asker: Id,
+    pub asker: OldId,
     #[serde(default)]
-    pub request: Option<Id>,
+    pub request: Option<OldId>,
 }
 
 /// One of its copies (see `super::super::Copy`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::work) struct KeptCopy {
-    pub channel: Id,
+    pub channel: OldId,
     pub path: PathBuf,
     pub name: String,
     pub main: String,
     pub base: String,
     pub writable: bool,
-    pub asked_for: Option<Id>,
-    pub askers: Vec<Id>,
+    pub asked_for: Option<OldId>,
+    pub askers: Vec<OldId>,
     pub in_their_name: bool,
     /// The session's own copy (else the shared one, read only).
     pub own: bool,
@@ -67,8 +67,8 @@ pub(in crate::work) struct Record {
     pub socket: PathBuf,
     /// Whose requests were open in it since all its copies held last came in (see `Shared::asked`; each with when it was
     /// kept), and whose request it works on now, where.
-    pub people: Vec<(Id, i64)>,
-    pub now: Id,
+    pub people: Vec<(OldId, i64)>,
+    pub now: OldId,
     pub place: Place,
     /// The place its process began in: its own copies are named after it.
     pub home: Place,
@@ -124,7 +124,7 @@ impl KeptTools {
 }
 
 /// Keeps (or keeps anew) the record of the agent `agent`'s session.
-pub(in crate::work) async fn keep(db: &Db, agent: Id, record: &Record) {
+pub(in crate::work) async fn keep(db: &Db, agent: OldId, record: &Record) {
     let Ok(json) = serde_json::to_string(record) else { return };
     let conn = db.conn().await;
     let kept = conn
@@ -140,7 +140,7 @@ pub(in crate::work) async fn keep(db: &Db, agent: Id, record: &Record) {
 
 /// Writes the subagents of the agent `agent`'s session anew into its record, if it has one: what the ledger has of them
 /// now (`subagents::snapshot`), each review counted for a task with it. The rest of the record as it was.
-pub(in crate::work) async fn subagents(db: &Db, agent: Id, subagents: Value) {
+pub(in crate::work) async fn subagents(db: &Db, agent: OldId, subagents: Value) {
     let conn = db.conn().await;
     let written = async {
         let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
@@ -162,7 +162,7 @@ pub(in crate::work) async fn subagents(db: &Db, agent: Id, subagents: Value) {
 }
 
 /// The agent `agent`'s session closed: nothing of it is to be taken back.
-pub(in crate::work) async fn forget(db: &Db, agent: Id) {
+pub(in crate::work) async fn forget(db: &Db, agent: OldId) {
     let conn = db.conn().await;
     if let Err(e) = conn.execute("DELETE FROM agent_kept_session WHERE agent_id = ?1", [agent]).await {
         tracing::warn!("Could not forget agent {agent}'s session: {e}");
@@ -172,7 +172,7 @@ pub(in crate::work) async fn forget(db: &Db, agent: Id) {
 /// The agent `agent`'s session kept, to be taken back. Read only: the record stays until the session taken back keeps
 /// itself anew, or it could not be taken back (`forget`), so that a restart before either finds it again. One that
 /// cannot be read is forgotten: no version of the server takes it back.
-pub(in crate::work) async fn take(db: &Db, agent: Id) -> Option<Record> {
+pub(in crate::work) async fn take(db: &Db, agent: OldId) -> Option<Record> {
     let read = async {
         let conn = db.conn().await;
         let mut rows = conn.query("SELECT record FROM agent_kept_session WHERE agent_id = ?1", [agent]).await?;
@@ -200,7 +200,7 @@ pub(in crate::work) mod tests {
     use super::*;
 
     /// A session kept for an agent, working for `now` (and for `before` earlier), its keeper at `socket`.
-    pub(in crate::work) fn a_record(socket: &str, before: Id, now: Id) -> Record {
+    pub(in crate::work) fn a_record(socket: &str, before: OldId, now: OldId) -> Record {
         Record {
             version: Some("abc1234".into()),
             socket: socket.into(),

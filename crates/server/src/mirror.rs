@@ -52,7 +52,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Id,
+    Channel, ChannelKind, OldId,
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
@@ -85,19 +85,19 @@ const FILES: usize = 1000;
 /// `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`): the only key a push to `github.com` trusts.
 pub const GITHUB_HOST_KEY: &str = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
 
-fn settings_key(channel: Id) -> String {
+fn settings_key(channel: OldId) -> String {
     format!("mirror:{channel}")
 }
 
-fn published_key(channel: Id) -> String {
+fn published_key(channel: OldId) -> String {
     format!("mirror_published:{channel}")
 }
 
-fn last_key(channel: Id) -> String {
+fn last_key(channel: OldId) -> String {
     format!("mirror_last:{channel}")
 }
 
-fn exempt_key(channel: Id) -> String {
+fn exempt_key(channel: OldId) -> String {
     format!("mirror_exempt:{channel}")
 }
 
@@ -147,7 +147,7 @@ async fn write<T: serde::Serialize>(state: &AppState, key: &str, value: &T) -> A
 }
 
 /// How a channel's code is published, as set (the defaults until a head changes them).
-pub async fn settings_of(state: &AppState, channel: Id) -> MirrorSettings {
+pub async fn settings_of(state: &AppState, channel: OldId) -> MirrorSettings {
     read(state, &settings_key(channel)).await.unwrap_or_else(|| defaults(state))
 }
 
@@ -173,7 +173,7 @@ pub async fn settle(install: &crate::workspaces::Installation) {
 async fn name_parties(state: &AppState) -> Result<usize, String> {
     let _one = CHANGES.lock().await;
     let users = crate::auth::all_users(&state.db).await.map_err(|e| format!("{e:?}"))?;
-    let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+    let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
     let mut changed = 0;
     for channel in set_channels(state).await? {
         let key = settings_key(channel);
@@ -199,12 +199,12 @@ async fn as_shown(state: &AppState, mut settings: MirrorSettings) -> MirrorSetti
 }
 
 /// Where a channel's code was last published.
-pub async fn published_of(state: &AppState, channel: Id) -> Option<Published> {
+pub async fn published_of(state: &AppState, channel: OldId) -> Option<Published> {
     read(state, &published_key(channel)).await
 }
 
 /// Keeps how the last publication, or the last try, went.
-async fn keep_last(state: &AppState, channel: Id, ok: bool, said: &str) {
+async fn keep_last(state: &AppState, channel: OldId, ok: bool, said: &str) {
     let run = MirrorRun { at: crate::db::now(), ok, said: said.to_owned() };
     if let Err(e) = write(state, &last_key(channel), &run).await {
         tracing::warn!("Could not keep how publishing channel {channel} went: {e}");
@@ -217,7 +217,7 @@ async fn keep_last(state: &AppState, channel: Id, ok: bool, said: &str) {
 /// One key is made at a time.
 static KEYS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn deploy_key(layout: &Layout, channel: Id) -> PathBuf {
+fn deploy_key(layout: &Layout, channel: OldId) -> PathBuf {
     layout.mirror_keys().join(channel.to_string())
 }
 
@@ -236,7 +236,7 @@ fn public_half(key: &FsPath) -> Option<String> {
 }
 
 /// The public half of a channel's deploy key, if it has one.
-pub fn public_key(layout: &Layout, channel: Id) -> Option<String> {
+pub fn public_key(layout: &Layout, channel: OldId) -> Option<String> {
     public_half(&deploy_key(layout, channel))
 }
 
@@ -441,7 +441,7 @@ fn quoted(text: &str) -> String {
 
 /// The SSH command a push to `host` runs (`GIT_SSH_COMMAND`): with the channel's deploy key only, trusting only the
 /// host key known for it, never asking anything. The hosts' keys are written next to the deploy key.
-fn ssh_command(layout: &Layout, channel: Id, host: &str, settings: &MirrorSettings) -> Result<String, String> {
+fn ssh_command(layout: &Layout, channel: OldId, host: &str, settings: &MirrorSettings) -> Result<String, String> {
     let key = deploy_key(layout, channel);
     if !key.is_file() {
         return Err("This channel has no deploy key yet: a head or an admin makes it, then adds it to the repository.".into());
@@ -450,7 +450,7 @@ fn ssh_command(layout: &Layout, channel: Id, host: &str, settings: &MirrorSettin
 }
 
 /// `ssh_command`, with the key at `key` (the channel's deploy key, or the workspace's) and the host keys given.
-fn ssh_with(layout: &Layout, channel: Id, host: &str, key: &FsPath, host_keys: &str) -> Result<String, String> {
+fn ssh_with(layout: &Layout, channel: OldId, host: &str, key: &FsPath, host_keys: &str) -> Result<String, String> {
     if !key.is_file() {
         return Err("The key this channel is published with is gone: a head makes it again.".into());
     }
@@ -478,7 +478,7 @@ fn ssh_with(layout: &Layout, channel: Id, host: &str, key: &FsPath, host_keys: &
 /// Whom the addresses belong to, and whose keys sign: whose each address was when (see `contributions::Authors`), who
 /// each party is (their username, GitHub's address for them if they linked their account), and the key of each party
 /// who signs, if Polybius keeps one.
-async fn people(state: &AppState) -> (Owners, HashMap<Id, PathBuf>) {
+async fn people(state: &AppState) -> (Owners, HashMap<OldId, PathBuf>) {
     let (users, mut authors) = crate::contributions::Authors::read(state).await;
     let mut parties = HashMap::new();
     let mut signers = HashMap::new();
@@ -501,15 +501,15 @@ async fn people(state: &AppState) -> (Owners, HashMap<Id, PathBuf>) {
 // Making the copy.
 
 /// One run at a time for each channel.
-static RUNS: LazyLock<std::sync::Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+static RUNS: LazyLock<std::sync::Mutex<HashMap<OldId, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-fn run_lock(channel: Id) -> Arc<tokio::sync::Mutex<()>> {
+fn run_lock(channel: OldId) -> Arc<tokio::sync::Mutex<()>> {
     let mut runs = RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(runs.entry(channel).or_default())
 }
 
 /// The channel `id`, if it is a channel whose repository is hosted here.
-async fn hosted(state: &AppState, id: Id) -> ApiResult<Channel> {
+async fn hosted(state: &AppState, id: OldId) -> ApiResult<Channel> {
     let channel = crate::chat::channel_by_id(&state.db, id)
         .await?
         .filter(|c| c.kind == ChannelKind::Channel)
@@ -536,7 +536,7 @@ fn short_print(text: &str) -> String {
 
 /// What the twins are made from, in short: what is left out, how addresses are rewritten, the texts replaced, whose
 /// each address is and which key signs for it.
-fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<Id, PathBuf>) -> String {
+fn fingerprint(settings: &MirrorSettings, owners: &Owners, signers: &HashMap<OldId, PathBuf>) -> String {
     let owned = owners.print();
     let mut keys: Vec<String> = signers
         .iter()
@@ -816,7 +816,7 @@ fn push_failed(said: &str, key: Key) -> String {
 }
 
 /// Pushes the copy's branches that move to the remote, never forced.
-async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving: &[String]) -> Result<(), String> {
+async fn push(state: &AppState, channel: OldId, going: &Going, made: &Made, moving: &[String]) -> Result<(), String> {
     let settings = &going.settings;
     let mut command = state.git.command();
     command.arg("--git-dir").arg(&made.repo).args(["push", "--porcelain", "--quiet", &settings.remote]);
@@ -948,7 +948,7 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
 /// it: the publication is on, and neither its rules nor what `.internal` names at `tip` leave the file out, whichever
 /// branches it publishes (a commit on one it leaves out may reach one it takes, by a merge). Rules that cannot be read
 /// leave nothing out, so a file is never taken for unpublished when it might be published.
-pub async fn publishes(state: &AppState, channel: Id, tip: &str) -> impl Fn(&str) -> bool + use<> {
+pub async fn publishes(state: &AppState, channel: OldId, tip: &str) -> impl Fn(&str) -> bool + use<> {
     let settings = read::<MirrorSettings>(state, &settings_key(channel)).await;
     let exclude = match settings.filter(|s| s.on) {
         None => None,
@@ -963,11 +963,11 @@ pub async fn publishes(state: &AppState, channel: Id, tip: &str) -> impl Fn(&str
 }
 
 /// The channels whose publication waits for changes to settle.
-static WAITING: LazyLock<std::sync::Mutex<HashSet<Id>>> = LazyLock::new(Default::default);
+static WAITING: LazyLock<std::sync::Mutex<HashSet<OldId>>> = LazyLock::new(Default::default);
 
 /// Tells the channel's publication that `branches` moved: if it is on, was published to its repository before, and
 /// publishes one of them, it publishes once changes settle. The first publication is never made by itself.
-pub async fn moved(state: &AppState, channel: Id, branches: &[String]) {
+pub async fn moved(state: &AppState, channel: OldId, branches: &[String]) {
     // (Inert, nothing is published: see `serve`.)
     if crate::inert() {
         return;
@@ -994,7 +994,7 @@ pub async fn moved(state: &AppState, channel: Id, branches: &[String]) {
 }
 
 /// Publishes by itself; if it cannot, tells the heads (once for each new reason).
-async fn by_itself(state: &AppState, channel_id: Id) {
+async fn by_itself(state: &AppState, channel_id: OldId) {
     let Ok(channel) = hosted(state, channel_id).await else { return };
     let before: Option<MirrorRun> = read(state, &last_key(channel_id)).await;
     match publish(state, &channel, false, None).await {
@@ -1003,7 +1003,7 @@ async fn by_itself(state: &AppState, channel_id: Id) {
             if before.is_some_and(|b| !b.ok && b.said == problem) {
                 return;
             }
-            let heads: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
+            let heads: Vec<OldId> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
             let said = words("Polybius did not publish {channel}'s code: {problem}")
                 .with("channel", channel.shown_name())
                 .with("problem", problem);
@@ -1049,14 +1049,14 @@ fn may_see(access: &Access) -> ApiResult<()> {
 }
 
 /// `GET /api/channels/{id}/mirror`: how the channel's code is published.
-pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<Mirror>> {
+pub async fn view(State(state): State<AppState>, access: Access, Path(id): Path<OldId>) -> ApiResult<Json<Mirror>> {
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
     Ok(Json(view_of(&state, &channel, &access.standing).await))
 }
 
 /// Changes the settings as `form` says (each checked), as `standing` may.
-async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror) -> ApiResult<()> {
+async fn change(state: &AppState, id: OldId, standing: &Standing, form: &EditMirror) -> ApiResult<()> {
     let heads = form.remote.is_some()
         || form.repository.is_some()
         || form.branches.is_some()
@@ -1110,7 +1110,7 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
     }
     if let Some(rewrites) = &form.rewrites {
         let users = crate::auth::all_users(&state.db).await?;
-        let parties: Vec<(Id, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
+        let parties: Vec<(OldId, &str)> = users.iter().map(|u| (u.id, u.username.as_str())).collect();
         settings.rewrites = rules::clean_rewrites(rewrites, &settings.rewrites, &parties).map_err(bad)?;
     }
     if let Some(fallback) = &form.fallback {
@@ -1155,7 +1155,7 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
 pub async fn edit(
     State(state): State<AppState>,
     access: Access,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<EditMirror>,
 ) -> ApiResult<Json<Mirror>> {
     may_see(&access)?;
@@ -1168,7 +1168,7 @@ pub async fn edit(
 }
 
 /// `POST /api/channels/{id}/mirror/key`: makes the channel's deploy key (a new one, if it had one).
-pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<Mirror>> {
+pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Path<OldId>) -> ApiResult<Json<Mirror>> {
     access.require(Act::AllowMirror)?;
     let channel = hosted(&state, id).await?;
     to_completion(async move {
@@ -1182,7 +1182,7 @@ pub async fn new_key(State(state): State<AppState>, access: Access, Path(id): Pa
 }
 
 /// `POST /api/channels/{id}/mirror/dry-run`: what publishing now would push, and the scan of it.
-pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id): Path<Id>) -> ApiResult<Json<MirrorPlan>> {
+pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id): Path<OldId>) -> ApiResult<Json<MirrorPlan>> {
     may_see(&access)?;
     let channel = hosted(&state, id).await?;
     to_completion(async move { dry_run(&state, &channel).await.map(Json).map_err(|e| ApiError::BadRequest(e.into())) }).await
@@ -1193,7 +1193,7 @@ pub async fn dry_run_now(State(state): State<AppState>, access: Access, Path(id)
 pub async fn publish_by_hand(
     State(state): State<AppState>,
     access: Access,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<PublishMirror>,
 ) -> ApiResult<Json<Mirror>> {
     may_see(&access)?;
@@ -1210,14 +1210,14 @@ pub async fn publish_by_hand(
 // The workspace's base.
 
 /// The channels whose publication was ever set (those with settings kept).
-async fn set_channels(state: &AppState) -> Result<Vec<Id>, String> {
+async fn set_channels(state: &AppState) -> Result<Vec<OldId>, String> {
     let conn = state.db.conn().await;
     let mut rows =
         conn.query("SELECT key FROM settings WHERE key LIKE 'mirror:%' ORDER BY key", ()).await.map_err(|e| e.to_string())?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
         let key: String = row.get(0).map_err(|e| e.to_string())?;
-        if let Some(id) = key.strip_prefix("mirror:").and_then(|i| i.parse::<Id>().ok()) {
+        if let Some(id) = key.strip_prefix("mirror:").and_then(|i| i.parse::<OldId>().ok()) {
             ids.push(id);
         }
     }
@@ -1225,7 +1225,7 @@ async fn set_channels(state: &AppState) -> Result<Vec<Id>, String> {
 }
 
 /// The channels published now (turned on): with a base, all under it.
-async fn turned_on(state: &AppState) -> Result<Vec<Id>, String> {
+async fn turned_on(state: &AppState) -> Result<Vec<OldId>, String> {
     let mut on = Vec::new();
     for id in set_channels(state).await? {
         if read::<MirrorSettings>(state, &settings_key(id)).await.is_some_and(|s| s.on) {
@@ -1246,7 +1246,7 @@ async fn turned_on(state: &AppState) -> Result<Vec<Id>, String> {
 /// Where a channel turned on goes changes with it (but when its address was already that one), which is a change of
 /// its repository: it is turned off, and waits to be turned on again, its first publication there confirmed. Answers
 /// the base as kept, and the channels turned off.
-pub async fn set_base(state: &AppState, given: &str) -> ApiResult<(String, Vec<Id>)> {
+pub async fn set_base(state: &AppState, given: &str) -> ApiResult<(String, Vec<OldId>)> {
     let base = clean_base(&state.layout, given).map_err(ApiError::BadRequest)?;
     let _one = CHANGES.lock().await;
     let before = workspace_base(state).await;
@@ -1484,7 +1484,7 @@ pub async fn listing(state: &AppState) -> Result<String, String> {
 }
 
 /// A list of channels, by name.
-async fn named(state: &AppState, channels: &[Id]) -> String {
+async fn named(state: &AppState, channels: &[OldId]) -> String {
     let mut names = Vec::new();
     for id in channels {
         names.push(hosted(state, *id).await.map_or_else(|_| id.to_string(), |c| c.name));
@@ -1494,7 +1494,7 @@ async fn named(state: &AppState, channels: &[Id]) -> String {
 
 /// `polybius mirror repository CHANNEL NAME`: names the channel's repository under the workspace's base, as a head
 /// does in its settings.
-pub async fn repository_words(state: &AppState, id: Id, name: &str) -> Result<String, String> {
+pub async fn repository_words(state: &AppState, id: OldId, name: &str) -> Result<String, String> {
     let channel = hosted(state, id).await.map_err(|e| e.to_string())?;
     {
         let _one = CHANGES.lock().await;
@@ -1594,7 +1594,7 @@ pub async fn key_words(state: &AppState, new: bool) -> Result<String, String> {
 
 /// `polybius mirror show CHANNEL`: how a channel's code is published, and its deploy key's public half (made first if
 /// it has none).
-pub async fn shown(state: &AppState, id: Id) -> Result<String, String> {
+pub async fn shown(state: &AppState, id: OldId) -> Result<String, String> {
     let channel = hosted(state, id).await.map_err(|e| e.to_string())?;
     let Going { settings, key: with } = going(state, &channel).await;
     let key = match (with, public_key(&state.layout, id)) {
@@ -1698,7 +1698,7 @@ fn plan_words(channel: &Channel, plan: &MirrorPlan) -> String {
 }
 
 /// `polybius mirror dry-run CHANNEL`.
-pub async fn dry_run_words(state: &AppState, id: Id) -> Result<String, String> {
+pub async fn dry_run_words(state: &AppState, id: OldId) -> Result<String, String> {
     let channel = hosted(state, id).await.map_err(|e| e.to_string())?;
     let plan = dry_run(state, &channel).await?;
     let mut said = plan_words(&channel, &plan);
@@ -1712,7 +1712,7 @@ pub async fn dry_run_words(state: &AppState, id: Id) -> Result<String, String> {
 }
 
 /// `polybius mirror publish CHANNEL [--confirm N]`.
-pub async fn publish_words(state: &AppState, id: Id, confirmed: Option<u64>) -> Result<String, String> {
+pub async fn publish_words(state: &AppState, id: OldId, confirmed: Option<u64>) -> Result<String, String> {
     let channel = hosted(state, id).await.map_err(|e| e.to_string())?;
     publish(state, &channel, true, confirmed).await
 }

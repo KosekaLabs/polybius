@@ -12,7 +12,7 @@ use std::{
     path::{Path as FsPath, PathBuf},
 };
 
-use polybius_protocol::{Attachment, AttachmentKind, Id, Message};
+use polybius_protocol::{Attachment, AttachmentKind, OldId, Message};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{AppState, layout::Layout};
@@ -25,7 +25,7 @@ const MAX_TOTAL: i64 = 200 * 1024 * 1024;
 /// The files given to the agent with a request: where it finds each attachment of the conversation it reads in its
 /// place's inbox (`<message id>/<name>`), by the attachment's id (none: too large to be given).
 pub struct Inbox {
-    places: HashMap<Id, Option<PathBuf>>,
+    places: HashMap<OldId, Option<PathBuf>>,
     /// The agent's inbox, on the server.
     own: PathBuf,
     /// Where the agent's container shows it.
@@ -46,7 +46,7 @@ impl Inbox {
     /// Copies the files in, from where the server keeps them, beside those of the messages before (a turn may still
     /// read them). The agent can change nothing there (it is given read only), so what is there is the server's own.
     pub async fn fill(&self, state: &AppState) -> Result<(), String> {
-        let given: Vec<(Id, PathBuf)> =
+        let given: Vec<(OldId, PathBuf)> =
             self.places.iter().filter_map(|(id, path)| Some((*id, self.own.join(path.as_ref()?)))).collect();
         crate::work::real_folders(state.layout.root(), &self.own)?;
         for (id, path) in given {
@@ -89,7 +89,7 @@ pub fn empty(layout: &Layout) -> Result<(), String> {
 }
 
 /// Where the attachments of `messages` go in an inbox, the newest messages' first while they fit.
-fn places_in(messages: &[Message]) -> HashMap<Id, Option<PathBuf>> {
+fn places_in(messages: &[Message]) -> HashMap<OldId, Option<PathBuf>> {
     let mut places = HashMap::new();
     let mut total = 0;
     for message in messages.iter().rev() {
@@ -200,7 +200,7 @@ fn safe_name(attachment: &Attachment) -> String {
 mod tests {
     use super::*;
 
-    fn attachment(id: Id, name: &str, kind: AttachmentKind, mime: &str, size: i64) -> Attachment {
+    fn attachment(id: OldId, name: &str, kind: AttachmentKind, mime: &str, size: i64) -> Attachment {
         Attachment { id, name: name.into(), mime: mime.into(), size, kind, duration_ms: None, transcript: None }
     }
 
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn the_newest_files_come_first() {
         let data = &Layout::within("/data");
-        let message = |id: Id, attachments: Vec<Attachment>| Message {
+        let message = |id: OldId, attachments: Vec<Attachment>| Message {
             id,
             channel_id: 1,
             author_id: 1,

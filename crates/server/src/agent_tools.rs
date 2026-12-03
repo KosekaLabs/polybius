@@ -52,7 +52,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, Id, Message, NewMessage, PlaceActivity, User, access};
+use polybius_protocol::{Activity, AttachmentKind, Channel, ChannelKind, OldId, Message, NewMessage, PlaceActivity, User, access};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -112,7 +112,7 @@ pub struct Caller {
     pub agent: User,
     pub folders: Folders,
     pub place: Option<Place>,
-    pub request: Option<Id>,
+    pub request: Option<OldId>,
 }
 
 impl Caller {
@@ -157,7 +157,7 @@ pub struct Tools {
     program: PathBuf,
     listening: tokio::task::JoinHandle<()>,
     state: AppState,
-    agent: Id,
+    agent: OldId,
     calls: Arc<Calls>,
     /// Whom its calls are for: the caller's asker, as it is now.
     asker: Following,
@@ -309,7 +309,7 @@ impl Calls {
 
     /// A turn of `agent`'s ended: it no longer types where it left a draft, not even for the few seconds after its last
     /// change (the draft stays, to finish or send later).
-    pub fn rest(&self, state: &AppState, agent: Id) {
+    pub fn rest(&self, state: &AppState, agent: OldId) {
         let places: Vec<Place> = held(&self.typing).drain().collect();
         for (channel_id, thread_root) in places {
             let activity = PlaceActivity { channel_id, thread_root, user_id: agent, activity: Activity::Typing };
@@ -561,7 +561,7 @@ pub fn told(answers_here: bool) -> String {
 /// How the tools name a conversation (`to`, `from`): `@username` for the agent's direct conversation with a party,
 /// `#name` for a channel (`#ID` when another channel has its name). None if they cannot (a conversation with no one
 /// else).
-pub async fn place_name(state: &AppState, channel: &Channel, agent: Id) -> Option<String> {
+pub async fn place_name(state: &AppState, channel: &Channel, agent: OldId) -> Option<String> {
     Some(match channel.kind {
         ChannelKind::Direct => {
             let users = crate::auth::all_users(&state.db).await.ok()?;
@@ -578,7 +578,7 @@ pub async fn place_name(state: &AppState, channel: &Channel, agent: Id) -> Optio
 
 /// How the tools name the place a piece of work was asked in (a conversation, and the thread in it), for the agent to
 /// answer there: none if they cannot (a conversation with no one else).
-pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<Id>, agent: Id) -> Option<String> {
+pub async fn address(state: &AppState, channel: &Channel, thread_root: Option<OldId>, agent: OldId) -> Option<String> {
     let to = place_name(state, channel, agent).await?;
     Some(match thread_root {
         Some(root) => format!("`to` {to} with `thread` {root}"),
@@ -794,7 +794,7 @@ async fn for_request(
         }
         return as_asker_of(state, caller, Some((asker, place, Some(id)))).await;
     }
-    let mut whose: Vec<(Place, Id)> = counted.iter().map(|o| (o.place, o.asker)).collect();
+    let mut whose: Vec<(Place, OldId)> = counted.iter().map(|o| (o.place, o.asker)).collect();
     whose.sort_unstable();
     whose.dedup();
     // (One person's requests in one place: whichever is named, the call is for them, there.)
@@ -817,7 +817,7 @@ async fn for_request(
     }
     if for_someone(tool) || in_name {
         let users = crate::auth::all_users(&state.db).await.unwrap_or_default();
-        let named = |id: Id| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
+        let named = |id: OldId| users.iter().find(|u| u.id == id).map_or_else(|| format!("user {id}"), |u| format!("@{}", u.username));
         let listed: Vec<String> = counted
             .iter()
             .filter_map(|o| {
@@ -844,7 +844,7 @@ pub(crate) fn named_place(channel: &Channel) -> String {
 /// Refuses what would act on the channel `channel_id` (or wake the agent's session there) when the agent no longer
 /// works there: it is not a member of it (taken out, or never in it), or it is archived (see `work::works_in`). Its
 /// tools do what a person in a channel can do, but only in its own channels.
-pub(crate) async fn working_in(state: &AppState, agent: Id, channel_id: Id) -> Result<(), String> {
+pub(crate) async fn working_in(state: &AppState, agent: OldId, channel_id: OldId) -> Result<(), String> {
     match crate::work::membership(state, agent, channel_id).await {
         crate::work::Membership::Member => return Ok(()),
         crate::work::Membership::Unknown => return Err(crate::work::not_known_in(channel_id)),
@@ -857,7 +857,7 @@ pub(crate) async fn working_in(state: &AppState, agent: Id, channel_id: Id) -> R
 }
 
 /// `caller`, for `whose` (an asker, in a place, and their request, if known) if any, else as it is.
-async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(Id, Place, Option<Id>)>) -> Result<Caller, String> {
+async fn as_asker_of(state: &AppState, caller: &Caller, whose: Option<(OldId, Place, Option<OldId>)>) -> Result<Caller, String> {
     let Some((asker, place, request)) = whose else { return Ok(caller.clone()) };
     let asker = crate::auth::user_by_id(&state.db, asker).await.ok().flatten().ok_or("Whoever asked it is gone.")?;
     Ok(Caller { asker, place: Some(place), request, ..caller.clone() })
@@ -1056,14 +1056,14 @@ fn find_channel(channels: Vec<Channel>, name: &str) -> Result<Channel, String> {
             _ => return Err(format!("Several channels are called #{name}: name one by its id (#ID), from `channels`.")),
         }
     }
-    name.parse::<Id>()
+    name.parse::<OldId>()
         .ok()
         .and_then(|id| channels.into_iter().find(|c| c.id == id))
         .ok_or_else(|| format!("There is no channel #{name}: `channels` lists them."))
 }
 
 /// A message id a tool is given, if any.
-fn id_in(arguments: &Value, key: &str) -> Result<Option<Id>, String> {
+fn id_in(arguments: &Value, key: &str) -> Result<Option<OldId>, String> {
     match &arguments[key] {
         Value::Null => Ok(None),
         Value::Number(n) => n.as_i64().map(Some).ok_or_else(|| format!("`{key}` is a message id.")),
@@ -1074,7 +1074,7 @@ fn id_in(arguments: &Value, key: &str) -> Result<Option<Id>, String> {
 }
 
 /// The thread `root` names in `channel`: its first message's id (a reply's thread, if a reply is given).
-async fn thread_in(state: &AppState, channel: &Channel, root: Option<Id>) -> Result<Option<Id>, String> {
+async fn thread_in(state: &AppState, channel: &Channel, root: Option<OldId>) -> Result<Option<OldId>, String> {
     let Some(root) = root else { return Ok(None) };
     let message = crate::chat::message_by_id(&state.db, root).await.map_err(failed)?;
     match message.filter(|m| m.channel_id == channel.id) {
@@ -1127,8 +1127,8 @@ async fn enter(
     state: &AppState,
     agent: &User,
     place: Target,
-    thread: Option<Id>,
-) -> Result<(Channel, String, Option<Id>), String> {
+    thread: Option<OldId>,
+) -> Result<(Channel, String, Option<OldId>), String> {
     let (channel, said) = match place {
         Target::Party(party) => {
             let _gate = state.writes.lock().await;
@@ -1345,7 +1345,7 @@ async fn logs(state: &AppState, caller: &Caller, args: &Value) -> Result<Value, 
     }
     let last = args["last"].as_u64().map_or(100, |n| n.clamp(1, 500)) as usize;
     // (The conversations they are in: what the workspace's log says of the others is left out.)
-    let visible: std::collections::HashSet<Id> = if all {
+    let visible: std::collections::HashSet<OldId> = if all {
         std::collections::HashSet::new()
     } else {
         let channels = crate::chat::all_channels(&state.db).await.map_err(failed)?;
@@ -1586,7 +1586,7 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
         }
         None => {
             // (One more than asked says whether there are older ones.)
-            let before = before.unwrap_or(Id::MAX);
+            let before = before.unwrap_or(OldId::MAX);
             let mut messages =
                 crate::chat::messages_before(&state.db, channel.id, thread_root, before, limit + 1).await.map_err(failed)?;
             if messages.len() as i64 > limit {
@@ -1609,7 +1609,7 @@ async fn read(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Va
             }
         }
     }
-    let first = messages.first().map_or(Id::MAX, |m| m.id);
+    let first = messages.first().map_or(OldId::MAX, |m| m.id);
     let older = !crate::chat::messages_before(&state.db, channel.id, thread_root, first, 1).await.map_err(failed)?.is_empty();
     let inbox = given(state, caller, &messages).await;
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
@@ -1652,7 +1652,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
         return Err(format!("Look for {SEARCH_WORDS} words at most."));
     }
     let limit = arguments["limit"].as_i64().unwrap_or(SEARCH_DEFAULT).clamp(1, SEARCH_MAX);
-    let before = id_in(arguments, "before")?.unwrap_or(Id::MAX);
+    let before = id_in(arguments, "before")?.unwrap_or(OldId::MAX);
     let agent = caller.agent.id;
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // Where it looks, each with how `read` names it.
@@ -1671,7 +1671,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
             })
             .collect(),
     };
-    let ids: Vec<Id> = places.iter().map(|(c, _)| c.id).collect();
+    let ids: Vec<OldId> = places.iter().map(|(c, _)| c.id).collect();
     let mut found = crate::chat::search_ids(state, &ids, &words, before, limit + 1).await.map_err(failed)?;
     let older = found.len() as i64 > limit;
     found.truncate(limit as usize);
@@ -1711,7 +1711,7 @@ async fn search(state: &AppState, caller: &Caller, arguments: &Value) -> Result<
 }
 
 /// How `read` names a conversation the agent is in: `#channel`, or `@party` for its direct conversation with them.
-fn place_named(channel: &Channel, agent: Id, users: &[User]) -> String {
+fn place_named(channel: &Channel, agent: OldId, users: &[User]) -> String {
     if channel.kind == ChannelKind::Channel {
         return format!("#{}", channel.name);
     }
@@ -1721,7 +1721,7 @@ fn place_named(channel: &Channel, agent: Id, users: &[User]) -> String {
 
 /// A message the agent had read and was edited `count` times since, as `read` shows it (`shown`: as it shows a message):
 /// who wrote it and when, how many times it was edited, and how to see what changed, without its text again.
-fn edited_since(shown: &Value, id: Id, count: i64) -> Value {
+fn edited_since(shown: &Value, id: OldId, count: i64) -> Value {
     let times = if count == 1 { "once".to_owned() } else { format!("{count} times") };
     let mut short = json!({
         "id": id,
@@ -3642,7 +3642,7 @@ pub(crate) mod tests {
         let got = call(&state, &cy, &calls, "read", &json!({ "from": "#team", "thread": 1, "before": 2 })).await.unwrap();
         assert_eq!((got["messages"][0]["text"].as_str(), got["older"].as_bool()), (Some("Lunch?"), Some(false)));
         // It has read each place up to the newest message it was given there (an older page moves nothing back).
-        let marks: Vec<(Option<Id>, Id)> =
+        let marks: Vec<(Option<OldId>, OldId)> =
             crate::reads::marks(&state.db, 3).await.unwrap().iter().map(|m| (m.thread_root, m.message_id)).collect();
         assert_eq!(marks, [(None, 1), (Some(1), 2)]);
         // Any channel the agent is in, whoever asks (it reads with its own rights, and checks what it may tell them);
@@ -3743,7 +3743,7 @@ pub(crate) mod tests {
             .unwrap();
         std::fs::create_dir_all(state.layout.files()).unwrap();
         std::fs::write(crate::files::file_path(&state.layout.files(), 1), "png").unwrap();
-        let say = |body: String, attachments: Vec<Id>| NewMessage { body, thread_root: None, attachments, anchor: None };
+        let say = |body: String, attachments: Vec<OldId>| NewMessage { body, thread_root: None, attachments, anchor: None };
         let (hello, _) = crate::chat::post_anchored(&state, direct.id, &ada, say("Hello.".into(), vec![]), None).await.unwrap();
         let look = say(format!("Look at {} please.", mark(1)), vec![1, 2]);
         let (looked, _) = crate::chat::post_anchored(&state, direct.id, &ada, look, None).await.unwrap();

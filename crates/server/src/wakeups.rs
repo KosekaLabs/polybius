@@ -22,7 +22,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentWakeUps, DEFAULT_WAKE_MINUTES, Id, MAX_WAKE_MINUTES, MIN_WAKE_MINUTES, User};
+use polybius_protocol::{AgentWakeUps, DEFAULT_WAKE_MINUTES, OldId, MAX_WAKE_MINUTES, MIN_WAKE_MINUTES, User};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -44,7 +44,7 @@ struct Plan {
     minutes: i64,
     /// The head who turned them on.
     #[serde(default)]
-    by: Option<Id>,
+    by: Option<OldId>,
 }
 
 impl Default for Plan {
@@ -75,25 +75,25 @@ impl Plan {
     }
 }
 
-fn key(agent: Id) -> String {
+fn key(agent: OldId) -> String {
     format!("agent_wake_{agent}")
 }
 
 /// The setting that keeps when the agent's last wake-up started.
-fn last_key(agent: Id) -> String {
+fn last_key(agent: OldId) -> String {
     format!("agent_wake_last_{agent}")
 }
 
 /// The setting that keeps where the agent started an update of Polybius (`channel thread asker`): once Polybius is back,
 /// it is woken there to carry on (see `updated_from`, `after_restart`).
-fn updated_from_key(agent: Id) -> String {
+fn updated_from_key(agent: OldId) -> String {
     format!("agent_updated_from_{agent}")
 }
 
 /// The agent started an update of Polybius in `place`, for `asker`: once Polybius is back from it, the agent is woken
 /// there, whether or not the restart cut its work short, to see that it is live and carry on with what it left for
 /// after it (an agent that ends its turn to let the update restart Polybius never waits for someone to write).
-pub async fn updated_from(state: &AppState, agent: Id, place: crate::jobs::Place, asker: Id) {
+pub async fn updated_from(state: &AppState, agent: OldId, place: crate::jobs::Place, asker: OldId) {
     let kept = format!("{} {} {asker}", place.0, place.1.unwrap_or(0));
     if let Err(problem) = crate::db::set_setting(&state.db, &updated_from_key(agent), Some(&kept)).await {
         tracing::error!("Could not note where agent {agent} started its update: {problem:?}");
@@ -101,26 +101,26 @@ pub async fn updated_from(state: &AppState, agent: Id, place: crate::jobs::Place
 }
 
 /// Where the agent started the update Polybius is back from, taken (so it is woken there once): its place and asker.
-async fn take_updated_from(state: &AppState, agent: Id) -> Option<(crate::jobs::Place, Id)> {
+async fn take_updated_from(state: &AppState, agent: OldId) -> Option<(crate::jobs::Place, OldId)> {
     let key = updated_from_key(agent);
     let kept = crate::db::setting(&state.db, &key).await.ok().flatten()?;
     let _ = crate::db::set_setting(&state.db, &key, None).await;
-    let mut parts = kept.split(' ').map(str::parse::<Id>);
+    let mut parts = kept.split(' ').map(str::parse::<OldId>);
     let (channel, thread, asker) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
     Some(((channel, (thread != 0).then_some(thread)), asker))
 }
 
 /// The setting that keeps where the agent's wake-ups happen: its direct conversation and the thread there
 /// (`CHANNEL ROOT`).
-pub(crate) fn place_key(agent: Id) -> String {
+pub(crate) fn place_key(agent: OldId) -> String {
     format!("agent_wake_place_{agent}")
 }
 
 /// Where the agent's wake-ups' thread is, as kept (`place_key`): its conversation and its first message, if one was made.
-pub(crate) async fn thread_kept(state: &AppState, agent: Id) -> ApiResult<Option<(Id, Id)>> {
+pub(crate) async fn thread_kept(state: &AppState, agent: OldId) -> ApiResult<Option<(OldId, OldId)>> {
     Ok(crate::db::setting(&state.db, &place_key(agent)).await?.and_then(|place| {
         let (channel_id, root) = place.split_once(' ')?;
-        Some((channel_id.parse::<Id>().ok()?, root.parse::<Id>().ok()?))
+        Some((channel_id.parse::<OldId>().ok()?, root.parse::<OldId>().ok()?))
     }))
 }
 
@@ -150,7 +150,7 @@ async fn say_change(state: &AppState, agent: &User, head: &User, before: &Plan, 
     }
 }
 
-async fn stored(state: &AppState, agent: Id) -> ApiResult<Option<Plan>> {
+async fn stored(state: &AppState, agent: OldId) -> ApiResult<Option<Plan>> {
     let kept = crate::db::setting(&state.db, &key(agent)).await?;
     Ok(kept.map(|json| {
         serde_json::from_str(&json).unwrap_or_else(|e| {
@@ -160,26 +160,26 @@ async fn stored(state: &AppState, agent: Id) -> ApiResult<Option<Plan>> {
     }))
 }
 
-async fn store(state: &AppState, agent: Id, plan: &Plan) -> ApiResult<()> {
+async fn store(state: &AppState, agent: OldId, plan: &Plan) -> ApiResult<()> {
     let json = serde_json::to_string(plan).map_err(|_| ApiError::Internal)?;
     crate::db::set_setting(&state.db, &key(agent), Some(&json)).await
 }
 
 /// When the agent's last wake-up started, if one did.
-async fn last_wake(state: &AppState, agent: Id) -> Option<i64> {
+async fn last_wake(state: &AppState, agent: OldId) -> Option<i64> {
     crate::db::setting(&state.db, &last_key(agent)).await.ok().flatten().and_then(|at| at.parse().ok())
 }
 
 /// Whether the agent `agent` works in this workspace: an agent can answer here, and it is one of the workspace's (not
 /// removed).
-async fn works(state: &AppState, agent: Id) -> bool {
+async fn works(state: &AppState, agent: OldId) -> bool {
     crate::agents::configured_in(&state.db).await.is_some() && crate::agents::agent_by_id(state, agent).await.is_ok()
 }
 
 /// Gives the agent's wake-ups their first value when none is kept yet: from the environment (the workspace's first
 /// agent only: the environment is the configuration's, for the agent it sets up), else off. From then on the settings
 /// rule.
-async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
+async fn seed(state: &AppState, agent: OldId) -> ApiResult<Plan> {
     if let Some(plan) = stored(state, agent).await? {
         return Ok(plan);
     }
@@ -201,7 +201,7 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
 static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
 
 /// Each agent's plan, by workspace and agent.
-type Plans = std::collections::HashMap<(Id, Id), watch::Sender<Plan>>;
+type Plans = std::collections::HashMap<(OldId, OldId), watch::Sender<Plan>>;
 
 /// Starts the wake-ups of every agent of the workspace, as the server starts (see `start_agent`): once the server
 /// serves, each carries on what the restart cut short, if anything (see `after_restart`).
@@ -321,7 +321,7 @@ fn carry_on_words(at: &str, said: &str, cut: &crate::under_way::UnderWay) -> Str
 pub(crate) fn carry_on_ended(
     state: &AppState,
     agent: &User,
-    asker: Id,
+    asker: OldId,
     place: crate::jobs::Place,
     answered: bool,
     cut: bool,
@@ -368,7 +368,7 @@ fn stopped_subagents(subagents: &[crate::under_way::Subagent]) -> String {
 
 /// Carries on the agent's work in `place` (for `asker`) that something cut short, told `words` (`what`: what it is
 /// told, for the log).
-async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs::Place, words: &str, what: &str) {
+async fn carry_on(state: &AppState, agent: &User, asker: OldId, place: crate::jobs::Place, words: &str, what: &str) {
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else { return };
     let Ok(Some(asker)) = crate::auth::user_by_id(&own.db, asker).await else { return };
     // (Never in a channel archived since, or one it was taken out of: nothing of it runs there again. While that cannot
@@ -387,7 +387,7 @@ async fn carry_on(state: &AppState, agent: &User, asker: Id, place: crate::jobs:
 }
 
 /// Stops the agent `agent`'s wake-ups (it is being removed): a wake-up under way finishes.
-pub fn stop_agent(state: &AppState, agent: Id) {
+pub fn stop_agent(state: &AppState, agent: OldId) {
     let removed = PLANS.lock().unwrap_or_else(PoisonError::into_inner).remove(&(state.workspace.id, agent));
     if let Some(tx) = removed {
         tx.send_replace(Plan::default());
@@ -472,7 +472,7 @@ fn until_next_wake(last: Option<i64>, now: i64, period: Duration) -> Duration {
 
 /// When the agent `agent` next wakes up (milliseconds since the Unix epoch) and every how many minutes, while its
 /// wake-ups are on and it works here.
-pub async fn next(state: &AppState, agent: Id) -> Option<(i64, i64)> {
+pub async fn next(state: &AppState, agent: OldId) -> Option<(i64, i64)> {
     let plan = stored(state, agent).await.ok().flatten()?;
     if !plan.on || !works(state, agent).await {
         return None;
@@ -483,14 +483,14 @@ pub async fn next(state: &AppState, agent: Id) -> Option<(i64, i64)> {
 }
 
 /// The agent `id`, for a head: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::ManageAgent)?;
     // (Not one a head removed.)
     crate::agents::agent_by_id(state, id).await
 }
 
 /// An agent's wake-ups as the settings show them.
-async fn shown(state: &AppState, agent: Id) -> ApiResult<AgentWakeUps> {
+async fn shown(state: &AppState, agent: OldId) -> ApiResult<AgentWakeUps> {
     let plan = stored(state, agent).await?.unwrap_or_default();
     let works = works(state, agent).await;
     Ok(AgentWakeUps {
@@ -507,7 +507,7 @@ async fn shown(state: &AppState, agent: Id) -> ApiResult<AgentWakeUps> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<AgentWakeUps>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(shown(&state, agent.id).await?))
@@ -515,7 +515,7 @@ pub async fn view(
 
 /// The wake-ups a head sets, `before` them: every 5 minutes to a week, with the rights of whoever turns them on (kept
 /// while they stay on, whoever changes how often).
-fn check(form: &AgentWakeUps, before: &Plan, me: Id) -> ApiResult<Plan> {
+fn check(form: &AgentWakeUps, before: &Plan, me: OldId) -> ApiResult<Plan> {
     if !sensible(form.minutes) {
         return Err(ApiError::BadRequest("A wake-up comes every 5 minutes at least, and every week at most.".into()));
     }
@@ -527,7 +527,7 @@ fn check(form: &AgentWakeUps, before: &Plan, me: Id) -> ApiResult<Plan> {
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<AgentWakeUps>,
 ) -> ApiResult<Json<AgentWakeUps>> {
     let agent = agent_for(&state, &me, id).await?;

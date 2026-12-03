@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use polybius_protocol::{Call, CallAction, CallLeg, Event, Id, Timestamp};
+use polybius_protocol::{Call, CallAction, CallLeg, Event, OldId, Timestamp};
 use serde_json::json;
 
 use crate::AppState;
@@ -27,7 +27,7 @@ struct Running {
     serial: u64,
     direct: bool,
     /// Who is told of it: the conversation's people as it began.
-    members: Vec<Id>,
+    members: Vec<OldId>,
     /// Whether two people were in it at once.
     answered: bool,
 }
@@ -35,7 +35,7 @@ struct Running {
 /// The calls under way, by conversation.
 #[derive(Default)]
 pub struct Calls {
-    running: HashMap<Id, Running>,
+    running: HashMap<OldId, Running>,
     next_serial: u64,
 }
 
@@ -43,31 +43,31 @@ pub struct Calls {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
     /// To the conversation's people: the call as it is now.
-    Changed { members: Vec<Id>, call: Call },
+    Changed { members: Vec<OldId>, call: Call },
     /// To the conversation's people: its call ended.
-    Ended { members: Vec<Id>, channel_id: Id },
+    Ended { members: Vec<OldId>, channel_id: OldId },
     /// To one page: it is in the call now.
-    Joined { leg: u64, channel_id: Id, others: Vec<u64> },
+    Joined { leg: u64, channel_id: OldId, others: Vec<u64> },
     /// To one page: what another said to it.
-    Relay { to: u64, channel_id: Id, from: u64, data: String },
+    Relay { to: u64, channel_id: OldId, from: u64, data: String },
     /// A call began: ring these people's devices, and stop ringing after `RING` (`serial` names the call).
-    Ring { channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id },
+    Ring { channel_id: OldId, serial: u64, rung: Vec<OldId>, caller: OldId },
 }
 
 /// A conversation, as a call needs it.
 #[derive(Clone, Debug)]
 pub struct Place {
-    pub channel_id: Id,
+    pub channel_id: OldId,
     pub direct: bool,
     /// Its people, in the order the server keeps.
-    pub members: Vec<Id>,
+    pub members: Vec<OldId>,
     /// Those of its people who can take a call (not its agents).
-    pub people: Vec<Id>,
+    pub people: Vec<OldId>,
 }
 
 impl Calls {
     /// The calls under way in `me`'s conversations.
-    pub fn of(&self, me: Id) -> Vec<Call> {
+    pub fn of(&self, me: OldId) -> Vec<Call> {
         let mut calls: Vec<Call> = self.running.values().filter(|r| r.members.contains(&me)).map(|r| r.call.clone()).collect();
         calls.sort_by_key(|c| c.channel_id);
         calls
@@ -85,18 +85,18 @@ impl Calls {
 
     /// The conversation's call, if one runs (for tests).
     #[cfg(test)]
-    fn call(&self, channel_id: Id) -> Option<&Call> {
+    fn call(&self, channel_id: OldId) -> Option<&Call> {
         self.running.get(&channel_id).map(|r| &r.call)
     }
 
     /// `me` calls the place's people from page `leg`, or joins its call if one is under way.
-    pub fn start(&mut self, place: &Place, me: Id, leg: u64, video: bool, now: Timestamp) -> Vec<Out> {
+    pub fn start(&mut self, place: &Place, me: OldId, leg: u64, video: bool, now: Timestamp) -> Vec<Out> {
         if self.running.contains_key(&place.channel_id) {
             return self.join(place.channel_id, me, leg, video);
         }
         self.next_serial += 1;
         let serial = self.next_serial;
-        let rung: Vec<Id> = place.people.iter().copied().filter(|p| *p != me).collect();
+        let rung: Vec<OldId> = place.people.iter().copied().filter(|p| *p != me).collect();
         let call = Call {
             channel_id: place.channel_id,
             started_by: me,
@@ -118,7 +118,7 @@ impl Calls {
     }
 
     /// `me` joins the conversation's call from page `leg` (answers it).
-    pub fn join(&mut self, channel_id: Id, me: Id, leg: u64, video: bool) -> Vec<Out> {
+    pub fn join(&mut self, channel_id: OldId, me: OldId, leg: u64, video: bool) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         if !running.members.contains(&me) || running.call.legs.iter().any(|l| l.leg == leg) {
             return Vec::new();
@@ -136,7 +136,7 @@ impl Calls {
     }
 
     /// Page `leg` leaves the conversation's call.
-    pub fn leave(&mut self, channel_id: Id, leg: u64) -> Vec<Out> {
+    pub fn leave(&mut self, channel_id: OldId, leg: u64) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         let before = running.call.legs.len();
         running.call.legs.retain(|l| l.leg != leg);
@@ -147,7 +147,7 @@ impl Calls {
     }
 
     /// `me` declines the conversation's call, on all their devices.
-    pub fn decline(&mut self, channel_id: Id, me: Id) -> Vec<Out> {
+    pub fn decline(&mut self, channel_id: OldId, me: OldId) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         if !running.call.ringing.contains(&me) {
             return Vec::new();
@@ -157,7 +157,7 @@ impl Calls {
     }
 
     /// The call `serial` stops ringing, if it still runs.
-    pub fn ring_over(&mut self, channel_id: Id, serial: u64) -> Vec<Out> {
+    pub fn ring_over(&mut self, channel_id: OldId, serial: u64) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         if running.serial != serial || running.call.ringing.is_empty() {
             return Vec::new();
@@ -167,7 +167,7 @@ impl Calls {
     }
 
     /// Page `leg` turns its sound or camera on or off.
-    pub fn media(&mut self, channel_id: Id, leg: u64, audio: bool, video: bool) -> Vec<Out> {
+    pub fn media(&mut self, channel_id: OldId, leg: u64, audio: bool, video: bool) -> Vec<Out> {
         let Some(running) = self.running.get_mut(&channel_id) else { return Vec::new() };
         let Some(mine) = running.call.legs.iter_mut().find(|l| l.leg == leg) else { return Vec::new() };
         if (mine.audio, mine.video) == (audio, video) {
@@ -178,7 +178,7 @@ impl Calls {
     }
 
     /// Page `from` says something to page `to`, both in the conversation's call.
-    pub fn relay(&self, channel_id: Id, from: u64, to: u64, data: String) -> Vec<Out> {
+    pub fn relay(&self, channel_id: OldId, from: u64, to: u64, data: String) -> Vec<Out> {
         let Some(running) = self.running.get(&channel_id) else { return Vec::new() };
         let has = |leg: u64| running.call.legs.iter().any(|l| l.leg == leg);
         if from == to || !has(from) || !has(to) {
@@ -189,14 +189,14 @@ impl Calls {
 
     /// Page `leg` closed: it leaves every call it was in.
     pub fn gone(&mut self, leg: u64) -> Vec<Out> {
-        let mut places: Vec<Id> =
+        let mut places: Vec<OldId> =
             self.running.iter().filter(|(_, r)| r.call.legs.iter().any(|l| l.leg == leg)).map(|(id, _)| *id).collect();
         places.sort_unstable();
         places.into_iter().flat_map(|channel_id| self.leave(channel_id, leg)).collect()
     }
 
     /// After someone left or stopped being rung: the call goes on as it is now, or ends.
-    fn settle(&mut self, channel_id: Id) -> Vec<Out> {
+    fn settle(&mut self, channel_id: OldId) -> Vec<Out> {
         let Some(running) = self.running.get(&channel_id) else { return Vec::new() };
         let people = people_in(&running.call);
         let over = people == 0
@@ -213,14 +213,14 @@ impl Calls {
 
 /// How many people are in a call (one with two devices in it counts once).
 fn people_in(call: &Call) -> usize {
-    let mut people: Vec<Id> = call.legs.iter().map(|l| l.user_id).collect();
+    let mut people: Vec<OldId> = call.legs.iter().map(|l| l.user_id).collect();
     people.sort_unstable();
     people.dedup();
     people.len()
 }
 
 /// The conversation `channel_id`, as a call needs it, if `me` is one of its people.
-async fn place(state: &AppState, channel_id: Id, me: Id) -> Option<Place> {
+async fn place(state: &AppState, channel_id: OldId, me: OldId) -> Option<Place> {
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten()?;
     if !channel.members.contains(&me) {
         return None;
@@ -237,7 +237,7 @@ async fn place(state: &AppState, channel_id: Id, me: Id) -> Option<Place> {
 }
 
 /// What `me`'s page `leg` does about a call.
-pub async fn act(state: &AppState, me: Id, leg: u64, action: CallAction) {
+pub async fn act(state: &AppState, me: OldId, leg: u64, action: CallAction) {
     let out = match action {
         CallAction::Start { channel_id, video } => {
             let Some(place) = place(state, channel_id, me).await else { return };
@@ -293,7 +293,7 @@ fn tell(state: &AppState, out: Vec<Out>) -> Vec<Out> {
 }
 
 /// Rings `rung`'s devices through a notification (their pages ring by themselves), and stops ringing after `RING`.
-async fn ring(state: &AppState, channel_id: Id, serial: u64, rung: Vec<Id>, caller: Id) {
+async fn ring(state: &AppState, channel_id: OldId, serial: u64, rung: Vec<OldId>, caller: OldId) {
     let name = crate::auth::user_by_id(&state.db, caller).await.ok().flatten().map(|u| u.display_name).unwrap_or_default();
     let channel = crate::chat::channel_by_id(&state.db, channel_id).await.ok().flatten();
     let in_channel =
@@ -352,10 +352,10 @@ fn ice_servers(given: Option<&str>, username: Option<String>, password: Option<S
 mod tests {
     use super::*;
 
-    const ADA: Id = 1;
-    const BO: Id = 2;
-    const CY: Id = 3;
-    const AGENT: Id = 9;
+    const ADA: OldId = 1;
+    const BO: OldId = 2;
+    const CY: OldId = 3;
+    const AGENT: OldId = 9;
 
     fn direct() -> Place {
         Place { channel_id: 10, direct: true, members: vec![ADA, BO], people: vec![ADA, BO] }

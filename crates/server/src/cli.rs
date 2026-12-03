@@ -8,7 +8,7 @@ use mabe::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use polybius_protocol::{Id, User};
+use polybius_protocol::{OldId, User};
 
 use crate::{AppState, backups, error::ApiError, layout::Layout};
 
@@ -850,7 +850,7 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let former = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?.and_then(|c| c.archived_at);
             let back = crate::archive::unarchive(state, &who, id, &[]).await.map_err(said)?;
             let users = crate::auth::all_users(&state.db).await.map_err(said)?;
-            let named = |ids: Vec<Id>| -> Vec<String> {
+            let named = |ids: Vec<OldId>| -> Vec<String> {
                 users.iter().filter(|u| ids.contains(&u.id) && u.id != who.id).map(|u| format!("@{}", u.username)).collect()
             };
             let former = crate::archive::former_members(&state.db, id, former.unwrap_or_default()).await.map_err(said)?;
@@ -1082,15 +1082,15 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
 
 /// The channel a command names, by number or name; a name no channel has makes one, by `who` (if given). Answers
 /// whether it was made.
-async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::result::Result<(Id, bool), String> {
-    if let Ok(id) = named.parse::<Id>() {
+async fn channel_for(state: &AppState, who: Option<&User>, named: &str) -> std::result::Result<(OldId, bool), String> {
+    if let Ok(id) = named.parse::<OldId>() {
         let channel = crate::chat::channel_by_id(&state.db, id).await.map_err(said)?;
         return match channel {
             Some(channel) if channel.kind == polybius_protocol::ChannelKind::Channel => Ok((id, false)),
             _ => Err(format!("There is no channel {id}: see `polybius channels`.")),
         };
     }
-    let found: Vec<Id> = {
+    let found: Vec<OldId> = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query("SELECT id FROM channels WHERE kind = 'channel' AND name = ?1 COLLATE NOCASE ORDER BY id", [named])

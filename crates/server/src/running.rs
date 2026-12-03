@@ -15,7 +15,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{Id, Running, RunningKind, StopRunning, User};
+use polybius_protocol::{OldId, Running, RunningKind, StopRunning, User};
 
 use crate::{
     AppState,
@@ -27,13 +27,13 @@ use crate::{
 const GRACE: Duration = Duration::from_secs(3);
 
 /// The agent `id`, for a head who may stop agents' work: refused to anyone else, not found if it is not an agent.
-async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
+async fn agent_for(state: &AppState, me: &User, id: OldId) -> ApiResult<User> {
     crate::access::require_role(me, polybius_protocol::access::Act::StopAgentWork)?;
     crate::agents::agent_by_id(state, id).await
 }
 
 /// What `agent` runs now, oldest first, each with its conversation named.
-async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
+async fn running_of(state: &AppState, agent: OldId) -> Vec<Running> {
     // (Its session's commands, shown where it works now.)
     let at = crate::resident::focus(agent).map_or((0, None), |focus| focus.place);
     let commands = crate::subagents::tasks_of(agent).into_iter().filter(|(task, _)| task.kind != "local_agent").map(
@@ -70,7 +70,7 @@ async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Vec<Running>>> {
     let agent = agent_for(&state, &me, id).await?;
     Ok(Json(running_of(&state, agent.id).await))
@@ -81,7 +81,7 @@ pub async fn view(
 pub async fn stop(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<StopRunning>,
 ) -> ApiResult<Json<Vec<Running>>> {
     let agent = agent_for(&state, &me, id).await?;

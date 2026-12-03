@@ -2,7 +2,7 @@
 //! Push), giving the server this device's subscription again after a sign-in, and opening the conversation a tapped
 //! notification came from.
 
-use polybius_protocol::{Id, PushEndpoint, PushKey, PushSubscription};
+use polybius_protocol::{OldId, PushEndpoint, PushKey, PushSubscription};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 
@@ -92,13 +92,13 @@ pub async fn sync() {
     }
 }
 
-/// The conversation (and thread) a notification opened the app on (`/?c=…&t=…`), taken out of the address.
-pub fn opened_from_address() -> Option<(Id, Option<Id>)> {
+/// The conversation (and thread) a notification opened the app on (`/?open=…&thread=…`), taken out of the address.
+pub fn opened_from_address() -> Option<(OldId, Option<OldId>)> {
     let window = web_sys::window()?;
     let search = window.location().search().ok()?;
     let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
-    let channel = params.get("c")?.parse().ok()?;
-    let thread = params.get("t").and_then(|t| t.parse().ok());
+    let channel = params.get("open")?.parse().ok()?;
+    let thread = params.get("thread").and_then(|t| t.parse().ok());
     if let Ok(history) = window.history() {
         // (The workspace stays named.)
         let kept = crate::api::workspace().map_or_else(|| "/".to_owned(), |w| format!("/?w={}", crate::markdown::encode(&w)));
@@ -117,7 +117,7 @@ pub fn listen_for_taps(store: Store) {
             return;
         }
         #[allow(clippy::cast_possible_truncation)]
-        let id = |name: &str| field(name).and_then(|v| v.as_f64()).map(|n| n as Id);
+        let id = |name: &str| field(name).and_then(|v| v.as_f64()).map(|n| n as OldId);
         // A notification from another workspace: the page goes there, on its conversation.
         if let Some(workspace) = field("workspace").and_then(|w| w.as_string())
             && crate::api::workspace().is_some_and(|shown| shown != workspace)
@@ -125,9 +125,9 @@ pub fn listen_for_taps(store: Store) {
         {
             let mut url = format!("/?w={}", crate::markdown::encode(&workspace));
             if let Some(channel) = id("channel") {
-                url.push_str(&format!("&c={channel}"));
+                url.push_str(&format!("&open={channel}"));
                 if let Some(thread) = id("thread") {
-                    url.push_str(&format!("&t={thread}"));
+                    url.push_str(&format!("&thread={thread}"));
                 }
             }
             let _ = window.location().replace(&url);

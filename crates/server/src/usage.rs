@@ -18,7 +18,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use polybius_protocol::{AgentUsage, Id, UsageDay, UsagePlace};
+use polybius_protocol::{AgentUsage, OldId, UsageDay, UsagePlace};
 
 use crate::{
     AppState,
@@ -37,11 +37,11 @@ const PLACES: usize = 8;
 const REMEMBERED: usize = 64;
 
 /// The latest messages counted in each place, by agent and place.
-type Seen = HashMap<(Id, Place), VecDeque<String>>;
+type Seen = HashMap<(OldId, Place), VecDeque<String>>;
 static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Default::default);
 
 /// Whether the message `message` of the agent `agent` in `place` is counted already (and remembers it if not).
-fn seen_already(agent: Id, place: Place, message: &str) -> bool {
+fn seen_already(agent: OldId, place: Place, message: &str) -> bool {
     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
     let latest = seen.entry((agent, place)).or_default();
     if latest.iter().any(|m| m == message) {
@@ -60,7 +60,7 @@ fn day_of(at: i64) -> i64 {
 }
 
 /// Counts one request of the agent `agent` in `place` (see the module's notes).
-pub async fn spent(db: &Db, agent: Id, place: Place, spent: &Spent) {
+pub async fn spent(db: &Db, agent: OldId, place: Place, spent: &Spent) {
     if let Some(message) = &spent.message
         && seen_already(agent, place, message)
     {
@@ -138,7 +138,7 @@ const SUMS: &str = "SUM(requests), SUM(input_tokens), SUM(cache_read_tokens), SU
 
 /// What the agent `agent`'s requests took in the last `DAYS` days (today included): each day's, and the places that
 /// took the most, each named for `agent` (see `agent_tools::place_name`).
-pub async fn of_agent(state: &AppState, agent: Id) -> ApiResult<AgentUsage> {
+pub async fn of_agent(state: &AppState, agent: OldId) -> ApiResult<AgentUsage> {
     let since = day_of(now()) - (DAYS - 1);
     let (days, places) = {
         let conn = state.db.conn().await;
@@ -164,7 +164,7 @@ pub async fn of_agent(state: &AppState, agent: Id) -> ApiResult<AgentUsage> {
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            places.push((row.get::<Id>(0)?, row.get::<Id>(1)?, Counts::of(&row, 2)?));
+            places.push((row.get::<OldId>(0)?, row.get::<OldId>(1)?, Counts::of(&row, 2)?));
         }
         (days, places)
     };
@@ -202,7 +202,7 @@ pub async fn of_agent(state: &AppState, agent: Id) -> ApiResult<AgentUsage> {
 pub async fn view(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<AgentUsage>> {
     crate::access::require_role(&me, polybius_protocol::access::Act::ManageAgent)?;
     let agent = crate::agents::agent_by_id(&state, id).await?;

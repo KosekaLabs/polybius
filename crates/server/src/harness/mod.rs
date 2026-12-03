@@ -342,7 +342,7 @@ impl OwnTools {
 /// as it works, see `native`).
 pub async fn driver(
     state: &crate::AppState,
-    me: polybius_protocol::Id,
+    me: polybius_protocol::OldId,
     agent: &crate::agents::Agent,
 ) -> Result<Box<dyn Harness>, String> {
     let choice = setting::of(&state.db, Some(me)).await;

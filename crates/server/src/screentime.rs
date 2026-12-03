@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use polybius_protocol::{Device, Id, Timestamp};
+use polybius_protocol::{Device, OldId, Timestamp};
 
 use crate::{AppState, db::Db};
 
@@ -34,19 +34,19 @@ pub const SINCE: &str = "connected_since";
 
 /// An open page: whose, on which kind of device, whether it is in front of them, and which conversation it shows.
 struct Page {
-    user: Id,
+    user: OldId,
     device: Device,
     visible: bool,
-    viewing: Option<Id>,
+    viewing: Option<OldId>,
 }
 
 /// A bucket of time: whose, its start (a minute's, or an hour's once folded), the conversation shown (0: none) and the
 /// kind of device (empty for an agent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Bucket {
-    pub user: Id,
+    pub user: OldId,
     pub start: Timestamp,
-    pub channel: Id,
+    pub channel: OldId,
     pub device: &'static str,
 }
 
@@ -61,7 +61,7 @@ pub struct Screens {
 
 impl Screens {
     /// A connection opened for `user` on a `device`: its page is in front of them until it says otherwise.
-    pub fn open(&mut self, connection: u64, user: Id, device: Device) {
+    pub fn open(&mut self, connection: u64, user: OldId, device: Device) {
         self.pages.insert(connection, Page { user, device, visible: true, viewing: None });
     }
 
@@ -80,7 +80,7 @@ impl Screens {
     }
 
     /// A connection's page now shows a conversation (one its person is in), or none.
-    pub fn view(&mut self, connection: u64, channel: Option<Id>) {
+    pub fn view(&mut self, connection: u64, channel: Option<OldId>) {
         if let Some(page) = self.pages.get_mut(&connection) {
             page.viewing = channel;
         }
@@ -94,12 +94,12 @@ impl Screens {
     /// Credits the time since it was last credited (`MAX_GAP` at most): to each person, split evenly between the
     /// conversations and kinds of device their visible pages show (each pair once); to each agent of `agents` (an agent
     /// and a conversation a turn of its runs in), split evenly between the conversations it works in.
-    pub fn credit(&mut self, now: Timestamp, agents: &[(Id, Id)]) {
+    pub fn credit(&mut self, now: Timestamp, agents: &[(OldId, OldId)]) {
         let since = self.credited.replace(now).unwrap_or(now).max(now - MAX_GAP);
         if now <= since {
             return;
         }
-        let mut shown: BTreeMap<Id, HashSet<(Id, &'static str)>> = BTreeMap::new();
+        let mut shown: BTreeMap<OldId, HashSet<(OldId, &'static str)>> = BTreeMap::new();
         for page in self.pages.values().filter(|p| p.visible) {
             shown.entry(page.user).or_default().insert((page.viewing.unwrap_or(0), page.device.as_str()));
         }
@@ -107,7 +107,7 @@ impl Screens {
             shown.entry(*agent).or_default().insert((*channel, ""));
         }
         for (user, places) in shown {
-            let mut places: Vec<(Id, &'static str)> = places.into_iter().collect();
+            let mut places: Vec<(OldId, &'static str)> = places.into_iter().collect();
             places.sort_unstable();
             for (minute, ms) in spread(since, now) {
                 for (place, share) in places.iter().zip(shares(ms, places.len())) {
@@ -149,11 +149,11 @@ fn shares(total: i64, parts: usize) -> Vec<i64> {
 
 /// The agents at work, each with a conversation a turn of its runs in: a piece of work not waiting its turn, in a live
 /// session only while a turn runs there (or a message waits for one); in this workspace (`here`) alone.
-fn agents_at_work(here: &crate::workspaces::Here) -> Vec<(Id, Id)> {
-    let turns: HashMap<Id, bool> = crate::resident::activity().into_iter().map(|(agent, turn, _, _)| (agent, turn)).collect();
-    let mut working: Vec<(Id, Id)> = crate::jobs::snapshot()
+fn agents_at_work(here: &crate::workspaces::Here) -> Vec<(OldId, OldId)> {
+    let turns: HashMap<OldId, bool> = crate::resident::activity().into_iter().map(|(agent, turn, _, _)| (agent, turn)).collect();
+    let mut working: Vec<(OldId, OldId)> = crate::jobs::snapshot_in(here.id)
         .into_iter()
-        .filter(|job| here.holds(job.channel_id) && !job.waiting && turns.get(&job.user_id).copied().unwrap_or(true))
+        .filter(|job| !job.waiting && turns.get(&job.user_id).copied().unwrap_or(true))
         .map(|job| (job.user_id, job.channel_id))
         .collect();
     working.sort_unstable();
@@ -195,7 +195,7 @@ pub async fn store(db: &Db, buckets: &[(Bucket, i64)]) {
 /// Folds the minutes older than 30 days into their hours, and forgets what is older than 400 days.
 pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
     let cutoff = now - MINUTES_KEPT;
-    let mut hours: HashMap<(Id, Timestamp, Id, String), i64> = HashMap::new();
+    let mut hours: HashMap<(OldId, Timestamp, OldId, String), i64> = HashMap::new();
     {
         let conn = db.conn().await;
         let mut rows = conn
@@ -251,10 +251,10 @@ pub async fn fold(db: &Db, now: Timestamp) -> crate::error::ApiResult<()> {
 /// milliseconds.
 pub async fn read(
     db: &Db,
-    user: Id,
+    user: OldId,
     from: Timestamp,
     to: Timestamp,
-) -> crate::error::ApiResult<Vec<(Timestamp, Id, String, i64)>> {
+) -> crate::error::ApiResult<Vec<(Timestamp, OldId, String, i64)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -271,7 +271,7 @@ pub async fn read(
 }
 
 /// When a party's earliest time kept falls, in each conversation (0: none).
-pub async fn firsts(db: &Db, user: Id) -> crate::error::ApiResult<Vec<(Id, Timestamp)>> {
+pub async fn firsts(db: &Db, user: OldId) -> crate::error::ApiResult<Vec<(OldId, Timestamp)>> {
     let conn = db.conn().await;
     let mut rows =
         conn.query("SELECT channel_id, MIN(start) FROM connected_time WHERE user_id = ?1 GROUP BY channel_id", [user]).await?;
@@ -325,13 +325,13 @@ pub async fn start(state: &AppState) {
 mod tests {
     use super::*;
 
-    const CY: Id = 1;
-    const ADA: Id = 2;
-    const AGENT: Id = 3;
+    const CY: OldId = 1;
+    const ADA: OldId = 2;
+    const AGENT: OldId = 3;
     /// A moment on a minute's start.
     const T: Timestamp = 1_800_000_000_000 - 1_800_000_000_000 % HOUR;
 
-    fn totals(taken: &[(Bucket, i64)]) -> BTreeMap<(Id, Id, &'static str), i64> {
+    fn totals(taken: &[(Bucket, i64)]) -> BTreeMap<(OldId, OldId, &'static str), i64> {
         let mut sums = BTreeMap::new();
         for (bucket, ms) in taken {
             *sums.entry((bucket.user, bucket.channel, bucket.device)).or_default() += ms;

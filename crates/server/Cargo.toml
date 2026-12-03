@@ -46,7 +46,7 @@ p256 = { version = "0.13.2", default-features = false, features = [
   "ecdsa",
   "std",
 ] }
-polybius-protocol = { workspace = true }
+polybius-protocol = { workspace = true, features = ["turso"] }
 # Regular expressions: the texts a channel's published copy replaces, and the searches and commands Polybius's harness
 # reads (already built for the database's engine).
 regex = "1.13.1"

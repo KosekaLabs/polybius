@@ -9,7 +9,7 @@
 //! is a shell's: `terminal.rs` shows it and acts on both). A time written in UTC shows in the reader's own time
 //! (`local_time`).
 
-use polybius_protocol::{Attachment, AttachmentKind, Id, marks};
+use polybius_protocol::{Attachment, AttachmentKind, OldId, marks};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
 use crate::highlight::{self, Lang};
@@ -213,9 +213,9 @@ fn autolinks(text: &str, usernames: &[String], chips: bool, out: &mut Vec<Event<
 /// and those it placed so far. Outside a message there are none, and the text is left as it is.
 struct Files<'a> {
     list: Option<&'a [Attachment]>,
-    placed: Vec<Id>,
+    placed: Vec<OldId>,
     /// The message's conversation and author, for its voice messages to play (none in a live draft).
-    from: Option<(Id, Id)>,
+    from: Option<(OldId, OldId)>,
     /// Its voice messages are not placed: it is one voice message alone, which shows as its full player.
     voice_apart: bool,
 }
@@ -551,7 +551,7 @@ pub fn render(source: &str, usernames: &[String], note: Option<&NoteContext>) ->
 /// its mark is (in a paragraph: in code, a link's words or a picture's description, by its name). Also says which
 /// files it placed: the others show after the text. A voice message placed shows as its pill, which plays (`from`: the
 /// message's conversation and author); a message that is one voice message alone places none (its full player shows).
-pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(Id, Id)>) -> (String, Vec<Id>) {
+pub fn render_message(source: &str, usernames: &[String], files: &[Attachment], from: Option<(OldId, OldId)>) -> (String, Vec<OldId>) {
     let voice_apart = only_voice(source, files);
     let mut files = Files { list: Some(files), placed: Vec::new(), from, voice_apart };
     let html = render_in(source, usernames, Context::Message, &mut files);
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn files_placed_in_a_message_show_as_chips_where_they_sit() {
         use polybius_protocol::marks::mark;
-        let file = |id: Id, name: &str, kind: AttachmentKind| Attachment {
+        let file = |id: OldId, name: &str, kind: AttachmentKind| Attachment {
             id,
             name: name.into(),
             mime: String::new(),

@@ -157,7 +157,7 @@ pub(crate) struct Made<'a> {
 /// each workspace's, by its id.
 pub(crate) struct Held<'a> {
     pub accounts: &'a turso::Connection,
-    pub workspaces: Vec<(polybius_protocol::Id, &'a turso::Connection)>,
+    pub workspaces: Vec<(polybius_protocol::OldId, &'a turso::Connection)>,
 }
 
 /// The folders a backup lists of the installation as it was made (`rollback.json` in it): the workspaces' (in the data

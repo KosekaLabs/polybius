@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -46,12 +46,12 @@ thread_local! {
 }
 
 /// The owner of what is kept for `person` in the workspace `workspace` (its id, which never changes): `5@2`.
-fn owner_of(person: Id, workspace: Id) -> String {
+fn owner_of(person: OldId, workspace: OldId) -> String {
     format!("{person}@{workspace}")
 }
 
 /// The person signed in and the workspace shown, whose drafts are kept.
-pub fn set_owner(person: Id, workspace: Id) {
+pub fn set_owner(person: OldId, workspace: OldId) {
     OWNER.with(|owner| *owner.borrow_mut() = owner_of(person, workspace));
 }
 
@@ -72,7 +72,7 @@ fn nobody() -> bool {
 
 /// The key, in the browser's storage, that something kept before the workspace was in the keys (`key`) takes now, if
 /// it is `person`'s: the same, with the workspace after the person (`polybius-draft-5-4-0` → `polybius-draft-5@2-4-0`).
-fn renewed_key(key: &str, person: Id, owner: &str) -> Option<String> {
+fn renewed_key(key: &str, person: OldId, owner: &str) -> Option<String> {
     PREFIXES.iter().find_map(|prefix| {
         let rest = key.strip_prefix(prefix)?.strip_prefix(&person.to_string())?.strip_prefix('-')?;
         Some(format!("{prefix}{owner}-{rest}"))
@@ -113,7 +113,7 @@ fn takes_old(noted: &str, slug: &str, slugs: &[&str]) -> bool {
 /// Takes in, once, what this device kept for `person` before the workspace was in the keys, as the workspace `slug`
 /// shows (one of the person's `slugs`), if it is theirs (`takes_old`): it is kept under the owner now, as if written
 /// here. Nothing kept is lost: what goes to no workspace now waits for the one it goes to.
-pub fn take_in_old(person: Id, slug: &str, slugs: &[&str]) {
+pub fn take_in_old(person: OldId, slug: &str, slugs: &[&str]) {
     let Some(storage) = storage() else { return };
     let Some(noted) = storage.get_item(OLD_OWNER).ok().flatten() else { return };
     if nobody() || !takes_old(&noted, slug, slugs) {
@@ -155,7 +155,7 @@ fn place_name(key: DraftKey) -> String {
 
 fn parse_place(name: &str) -> Option<DraftKey> {
     let (channel, thread) = name.split_once('-')?;
-    let thread: Id = thread.parse().ok()?;
+    let thread: OldId = thread.parse().ok()?;
     Some((channel.parse().ok()?, (thread != 0).then_some(thread)))
 }
 
@@ -195,13 +195,13 @@ pub enum Winner {
 
 /// The server's copy of a place's draft, as `winner` compares it: its text, its files' ids, when it last changed (by
 /// the server's clock, in milliseconds).
-pub type ServerCopy<'a> = (&'a str, &'a [Id], i64);
+pub type ServerCopy<'a> = (&'a str, &'a [OldId], i64);
 
 /// Which copy of a place's draft comes back: this device's, if the server has the same, or if the server was never
 /// told it and has nothing newer.
 pub fn winner(local: &Backup, server: Option<ServerCopy>) -> Winner {
     let (body, files) = local.draft.uploaded();
-    let ids: Vec<Id> = files.iter().map(|a| a.id).collect();
+    let ids: Vec<OldId> = files.iter().map(|a| a.id).collect();
     let same = match server {
         Some((text, files, _)) => text == body && files == ids.as_slice(),
         None => body.is_empty() && ids.is_empty(),
@@ -304,7 +304,7 @@ pub fn forget(key: DraftKey) {
 }
 
 /// The server was told a place's draft (its text, and its uploaded files' ids): if it is the one kept, it is told.
-pub fn told(key: DraftKey, body: &str, ids: &[Id]) {
+pub fn told(key: DraftKey, body: &str, ids: &[OldId]) {
     let Some(mut backup) = read(key).filter(|b| !b.told) else { return };
     let (text, files) = backup.draft.uploaded();
     if text == body && files.iter().map(|a| a.id).eq(ids.iter().copied()) {
@@ -665,7 +665,7 @@ mod tests {
     use super::*;
     use crate::store::{DraftFile, Upload};
 
-    fn file(id: Id) -> DraftFile {
+    fn file(id: OldId) -> DraftFile {
         DraftFile::Uploaded(Attachment {
             id,
             name: format!("{id}.png"),

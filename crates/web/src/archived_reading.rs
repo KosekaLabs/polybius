@@ -2,7 +2,7 @@
 //! of them, or only those picked. It reads them only (their repositories, read only, and their messages), never
 //! changes them. Each change is saved at once, and applies from the agent's next piece of work.
 
-use polybius_protocol::{ArchivedAccess, ArchivedChannel, ArchivedReading, Id};
+use polybius_protocol::{ArchivedAccess, ArchivedChannel, ArchivedReading, OldId};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// The agent `agent`'s reading of the archived channels: none, all or only some, and the channels to pick.
-pub fn section(store: Store, agent: Id) -> View {
+pub fn section(store: Store, agent: OldId) -> View {
     let access = create_signal(None::<ArchivedAccess>);
     let archived = create_signal(None::<Vec<ArchivedChannel>>);
     let path = move || format!("/api/agents/{agent}/archived");
@@ -62,7 +62,7 @@ pub fn section(store: Store, agent: Id) -> View {
         Segment::new(ArchivedReading::Only, tr("Only these")),
     ];
     let choice = segmented(segments, move || reads.get(), pick, "glass-chip", tr("Archived channels it reads"));
-    let toggle = move |channel: Id| {
+    let toggle = move |channel: OldId| {
         if let Some(mut changed) = access.get_clone_untracked() {
             if changed.channels.contains(&channel) {
                 changed.channels.retain(|c| *c != channel);

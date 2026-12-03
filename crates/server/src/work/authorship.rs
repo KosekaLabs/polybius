@@ -43,7 +43,7 @@
 use std::{collections::HashSet, path::Path as FsPath, sync::Arc};
 
 use polybius_protocol::{
-    HeldCommit, HeldCommits, Id, Timestamp, User,
+    HeldCommit, HeldCommits, OldId, Timestamp, User,
     access::{Role, workspace_role},
     words::{Words, counted, words},
 };
@@ -113,7 +113,7 @@ pub(crate) struct Person {
 /// A party among the handles held when: their account, the server's host, who held which handle when.
 #[derive(Clone, Debug)]
 struct Hosted {
-    user: Id,
+    user: OldId,
     host: String,
     holders: Arc<Holders>,
 }
@@ -268,7 +268,7 @@ impl Named {
 
     /// The parties `parties`, who held the handles `history` says, on a server people open at `public_origin`.
     pub(crate) fn of(parties: Vec<User>, history: &[crate::handle_history::Held], public_origin: &str) -> Self {
-        let known: Vec<(Id, &str)> = parties.iter().map(|p| (p.id, p.username.as_str())).collect();
+        let known: Vec<(OldId, &str)> = parties.iter().map(|p| (p.id, p.username.as_str())).collect();
         let holders = Arc::new(Holders::of(history, &known));
         let host = crate::repos::host_of(public_origin).to_owned();
         Self { holders, origin: public_origin.to_owned(), host, parties }
@@ -300,7 +300,7 @@ impl Named {
     /// the server's host is the one under the handle they held then, as `Holders::holder` tells it (before their
     /// account was made, the one it was made with, if it was that handle's first). None when they held none then: no
     /// address at the host was theirs.
-    pub(crate) fn then(&self, user: Id, identity: &Identity, at: Timestamp) -> Option<Identity> {
+    pub(crate) fn then(&self, user: OldId, identity: &Identity, at: Timestamp) -> Option<Identity> {
         let at_host = identity.address.rsplit_once('@').is_some_and(|(_, host)| host.eq_ignore_ascii_case(&self.host));
         if !at_host {
             return Some(identity.clone());
@@ -378,7 +378,7 @@ fn known(refs: &Refs, held: &HashSet<String>) -> String {
 
 /// What a revision list leaves out besides (`known`): the agent's commits of the channel `channel` that came in
 /// before, signed, as the copy still holds them as it made them (see `signed`).
-async fn came_in(state: &AppState, channel: Id) -> String {
+async fn came_in(state: &AppState, channel: OldId) -> String {
     super::signed::brought(state, channel).await.into_iter().map(|id| format!("^{id}\n")).collect()
 }
 
@@ -388,7 +388,7 @@ async fn came_in(state: &AppState, channel: Id) -> String {
 async fn new_commits(
     state: &AppState,
     repo: &FsPath,
-    channel: Id,
+    channel: OldId,
     tip: &str,
     held: &HashSet<String>,
 ) -> Result<Vec<Commit>, String> {
@@ -410,7 +410,7 @@ async fn new_commits(
 async fn unknown(
     state: &AppState,
     repo: &FsPath,
-    channel: Id,
+    channel: OldId,
     ids: &[String],
     held: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
@@ -583,7 +583,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
     };
     // Each party a commit is for, by name and addresses (as they chose for their commits), and whether Polybius
     // commits for them (they sign, and let the agents commit in their name).
-    let mut known: std::collections::HashMap<Id, (Person, bool)> = std::collections::HashMap::new();
+    let mut known: std::collections::HashMap<OldId, (Person, bool)> = std::collections::HashMap::new();
     let mut hold = Hold::default();
     for commit in commits {
         // For whom it is.
@@ -697,7 +697,7 @@ pub(super) async fn check(state: &AppState, repo: &FsPath, copy: &Copy, me: &Use
 /// where it was asked).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Held {
-    pub channel: Id,
+    pub channel: OldId,
     pub channel_name: String,
     pub branch: String,
     pub tip: String,
@@ -709,9 +709,9 @@ pub(crate) struct Held {
     /// Who asked, as the card names them (none: the agent did it on its own, a scheduled wake-up say).
     pub asked: Option<String>,
     /// Whose name, besides the agent's, their commits could carry: the person the work was for.
-    pub author: Option<Id>,
-    pub agent: Id,
-    pub place: Option<(Id, Option<Id>)>,
+    pub author: Option<OldId>,
+    pub agent: OldId,
+    pub place: Option<(OldId, Option<OldId>)>,
     pub attributed_to: Vec<String>,
     /// The commits attributed to someone they may not be, every one (full ids).
     pub commits: Vec<HeldCommit>,
@@ -907,7 +907,7 @@ fn unmention(text: &str) -> String {
 }
 
 /// The cards of held commits in a channel: each one's request, state, and what it keeps.
-async fn cards(state: &AppState, channel: Id) -> Vec<(Id, String, Held)> {
+async fn cards(state: &AppState, channel: OldId) -> Vec<(OldId, String, Held)> {
     match crate::approvals::held_commits_cards(&state.db).await {
         Ok(cards) => cards
             .into_iter()
@@ -1153,7 +1153,7 @@ pub(super) async fn hold(
 }
 
 /// The branch of a card of the channel (`cards`, waiting or denied) that is at `tip` still, if one is.
-async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(Id, String, Held)], tip: &str) -> Option<String> {
+async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(OldId, String, Held)], tip: &str) -> Option<String> {
     let refs = state.git.refs(repo).await.ok()?;
     cards
         .iter()
@@ -1275,7 +1275,7 @@ pub(crate) async fn approve(state: &AppState, held: &Held) -> Result<Approved, S
 /// After a head approved held commits: a branch held only for commits a card held already, with no card of its own,
 /// is let go once none of its commits waits any more (each is on a branch that holds none for its authorship): the
 /// agent merges it then, as its other branches.
-async fn release(state: &AppState, repo: &FsPath, channel: Id) {
+async fn release(state: &AppState, repo: &FsPath, channel: OldId) {
     let carded: HashSet<String> =
         cards(state, channel).await.into_iter().filter(|(_, d, _)| d == "pending").map(|(_, _, h)| h.branch).collect();
     let held = unmerged::held(state, channel).await;
@@ -1436,7 +1436,7 @@ mod tests {
         // Ada (1), made @bo at 0, is @ada since 1000; Bo (2) took @bo at 2000; the agent Cy (3), made @cy at 0, is
         // @cyd since 1500; the agent Eve (4) was made @eve at 3000; Di (5) was made @zo at 3000, which Gil (6, not
         // here) held from 100 to 200.
-        let held = |user: Id, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
+        let held = |user: OldId, handle: &str, since: Timestamp, until: Option<Timestamp>| crate::handle_history::Held {
             user,
             handle: handle.into(),
             since,

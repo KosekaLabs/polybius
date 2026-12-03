@@ -31,7 +31,7 @@ use std::{
     sync::{Arc, atomic::AtomicU32},
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 
 use crate::{
     AppState,
@@ -70,7 +70,7 @@ impl Default for Moves {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Move {
     id: i64,
-    workspace: Id,
+    workspace: OldId,
     from: String,
     to: String,
     /// When it was written: what was written after it does not follow it.
@@ -93,7 +93,7 @@ async fn journaled(accounts: &Db) -> turso::Result<Vec<Move>> {
 /// Writes the workspace `workspace`'s move from the slug `from` to `to` in the journal, on `conn` (the accounts'), in
 /// the transaction its new slug is written in. Its number is never one a move had before, even one done and gone: a
 /// workspace may keep how far that one went a while (see `done`).
-pub(crate) async fn journal(conn: &turso::Connection, workspace: Id, from: &str, to: &str) -> turso::Result<()> {
+pub(crate) async fn journal(conn: &turso::Connection, workspace: OldId, from: &str, to: &str) -> turso::Result<()> {
     let at = crate::db::now();
     let mut rows = conn.query("SELECT COALESCE(MAX(id), 0) + 1 FROM workspace_moves", ()).await?;
     let next: i64 = match rows.next().await? {
@@ -107,7 +107,7 @@ pub(crate) async fn journal(conn: &turso::Connection, workspace: Id, from: &str,
 }
 
 /// The slugs the workspace `workspace` gave up whose addresses have not all followed yet (see `slugs::Rewrite::formerly`).
-pub(crate) async fn formerly(accounts: &Db, workspace: Id) -> Vec<String> {
+pub(crate) async fn formerly(accounts: &Db, workspace: OldId) -> Vec<String> {
     match journaled(accounts).await {
         Ok(all) => all.into_iter().filter(|m| m.workspace == workspace).map(|m| m.from).collect(),
         Err(e) => {
@@ -201,7 +201,7 @@ async fn round(install: &Arc<Installation>) -> bool {
             return false;
         }
     };
-    let mut blocked: HashSet<Id> = HashSet::new();
+    let mut blocked: HashSet<OldId> = HashSet::new();
     for m in &moves {
         let readdress = Readdress::new(&m.from, &m.to, &origin);
         let mut followed = (0, 0);
@@ -364,7 +364,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut values: Vec<turso::Value> = vec![p.cursor.into(), end.into(), m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut found: Vec<(Id, String)> = Vec::new();
+                        let mut found: Vec<(OldId, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
                             found.push((row.get(0)?, row.get(1)?));
                         }
@@ -385,7 +385,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut values: Vec<turso::Value> = vec![m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut drafts: Vec<(Id, Id, Id, String)> = Vec::new();
+                        let mut drafts: Vec<(OldId, OldId, OldId, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
                             drafts.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
                         }
@@ -414,7 +414,7 @@ async fn follow_in(other: &AppState, m: &Move, readdress: &Readdress) -> ApiResu
                         let mut values: Vec<turso::Value> = vec![p.memories_cursor.into(), end.into(), m.created_at.into()];
                         values.extend(needles.iter().cloned());
                         let mut rows = conn.query(&sql, turso::params_from_iter(values)).await?;
-                        let mut found: Vec<(Id, String, String)> = Vec::new();
+                        let mut found: Vec<(OldId, String, String)> = Vec::new();
                         while let Some(row) = rows.next().await? {
                             found.push((row.get(0)?, row.get(1)?, row.get(2)?));
                         }
@@ -481,18 +481,18 @@ pub(crate) mod tests {
     }
 
     /// The move under way of the workspace `workspace`, in the journal.
-    async fn under_way(install: &Installation, workspace: Id) -> Vec<i64> {
+    async fn under_way(install: &Installation, workspace: OldId) -> Vec<i64> {
         journaled(&install.accounts).await.unwrap().into_iter().filter(|m| m.workspace == workspace).map(|m| m.id).collect()
     }
 
-    async fn post(state: &AppState, author: Id, body: &str, at: i64) -> Id {
+    async fn post(state: &AppState, author: OldId, body: &str, at: i64) -> OldId {
         let conn = state.db.conn().await;
         let sql = "INSERT INTO messages (channel_id, author_id, body, created_at) VALUES (1, ?1, ?2, ?3)";
         conn.execute(sql, (author, body, at)).await.unwrap();
         conn.last_insert_rowid()
     }
 
-    async fn body(state: &AppState, id: Id) -> String {
+    async fn body(state: &AppState, id: OldId) -> String {
         let conn = state.db.conn().await;
         let mut rows = conn.query("SELECT body FROM messages WHERE id = ?1", [id]).await.unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()

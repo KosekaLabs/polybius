@@ -7,9 +7,8 @@
 //! first workspace of the person signed in, else to the installation's first. What belongs to the installation (signing
 //! in, one's account, devices, the server's settings) reads the accounts whichever workspace's router answers.
 //!
-//! Each workspace's ids are its own range (see `accounts::ID_SPAN`), so a channel's number alone tells its workspace
-//! (`accounts::workspace_of_id`), and a request in one workspace never finds anything of another: everything it reads is
-//! in its own database, and only its parties are there (anyone else gets `404`).
+//! A request in one workspace never finds anything of another: everything it reads is in its own database, and only
+//! its parties are there (anyone else gets `404`).
 
 use polybius_protocol::words::words;
 use std::sync::{Arc, RwLock};
@@ -20,7 +19,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use polybius_protocol::{Event, Id};
+use polybius_protocol::{Event, OldId};
 use tower::ServiceExt;
 
 use crate::{
@@ -30,28 +29,21 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// Which workspace a state is: its number, its slug (which follows its name: see `follow_name`), and the first of its
-/// own ids.
+/// Which workspace a state is: its number and its slug (which follows its name: see `follow_name`).
 #[derive(Clone, Debug)]
 pub struct Here {
-    pub id: Id,
+    pub id: OldId,
     slug: Arc<std::sync::RwLock<String>>,
-    pub id_base: Id,
 }
 
 impl Here {
     pub fn of(row: &WorkspaceRow) -> Self {
-        Here { id: row.id, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())), id_base: row.id_base }
+        Here { id: row.id, slug: Arc::new(std::sync::RwLock::new(row.slug.clone())) }
     }
 
     /// Its slug, as its addresses have it now (`/api/w/<slug>/`, `?w=<slug>`).
     pub fn slug(&self) -> String {
         self.slug.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    /// Whether `id` (a channel's, a message's…) is one of this workspace's: its ids are its own range (`ID_SPAN`).
-    pub fn holds(&self, id: Id) -> bool {
-        (self.id_base..self.id_base.saturating_add(accounts::ID_SPAN)).contains(&id)
     }
 
     fn set_slug(&self, slug: &str) {
@@ -61,7 +53,7 @@ impl Here {
 
 impl PartialEq for Here {
     fn eq(&self, other: &Self) -> bool {
-        (self.id, self.slug(), self.id_base) == (other.id, other.slug(), other.id_base)
+        (self.id, self.slug()) == (other.id, other.slug())
     }
 }
 
@@ -181,7 +173,7 @@ impl Installation {
     }
 
     /// A workspace served, by its number.
-    pub fn by_id(&self, id: Id) -> Option<AppState> {
+    pub fn by_id(&self, id: OldId) -> Option<AppState> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| Self::handed(s.state))
     }
 
@@ -194,13 +186,13 @@ impl Installation {
         self.served().into_iter().find(|s| s.state.workspace.slug() == slug).map(|s| s.router)
     }
 
-    fn router_by_id(&self, id: Id) -> Option<Router> {
+    fn router_by_id(&self, id: OldId) -> Option<Router> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| s.router)
     }
 
     /// Writes a party's account into the copy of every workspace served that they are in, and tells each that they
     /// changed.
-    pub async fn mirror(&self, user: Id) -> ApiResult<()> {
+    pub async fn mirror(&self, user: OldId) -> ApiResult<()> {
         let memberships = accounts::memberships(&self.accounts, user).await?;
         for state in self.all() {
             if !memberships.iter().any(|(w, _)| w.id == state.workspace.id) {
@@ -224,7 +216,7 @@ impl Installation {
 
     /// Sends an event of the installation's (an update's progress, a change to the server's powers) to every
     /// workspace's connections, to `to` alone if given.
-    pub fn send_everywhere(&self, to: Option<Vec<Id>>, event: Event) {
+    pub fn send_everywhere(&self, to: Option<Vec<OldId>>, event: Event) {
         for state in self.all() {
             state.live.send(to.clone(), event.clone());
         }
@@ -494,7 +486,7 @@ pub fn slug_of(name: &str) -> String {
 
 /// A workspace's slug, from its name: the one it makes, else with a number after it, when another workspace (but
 /// `except`, the one renamed) goes by it.
-fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<Id>) -> ApiResult<String> {
+fn free_slug(rows: &[WorkspaceRow], name: &str, except: Option<OldId>) -> ApiResult<String> {
     let slug = slug_of(name);
     let taken = |candidate: &str| rows.iter().any(|w| Some(w.id) != except && w.slug == candidate);
     for n in 1..1000 {
@@ -550,7 +542,7 @@ pub async fn follow_name(state: &AppState, name: &str) -> ApiResult<Option<Strin
 /// Puts a person with an account in the workspace `state` with `role` (a member, unless they make it): the workspace's
 /// copy takes them in, everyone there is told, its agent opens its conversation with them, and they are told their
 /// workspaces.
-pub async fn join(state: &AppState, user: Id, role: polybius_protocol::Role) -> ApiResult<polybius_protocol::User> {
+pub async fn join(state: &AppState, user: OldId, role: polybius_protocol::Role) -> ApiResult<polybius_protocol::User> {
     accounts::join(&state.accounts, state.workspace.id, user, role).await?;
     accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(user)).await?;
     let joined = crate::auth::user_by_id(&state.db, user).await?.ok_or(ApiError::Internal)?;
@@ -562,7 +554,7 @@ pub async fn join(state: &AppState, user: Id, role: polybius_protocol::Role) -> 
 
 /// The workspaces `user` is in, as their switcher shows them: each one's name and icon, their role there, and whether
 /// anything there is unread for them.
-pub async fn entries_for(install: &Installation, user: Id) -> ApiResult<Vec<polybius_protocol::WorkspaceEntry>> {
+pub async fn entries_for(install: &Installation, user: OldId) -> ApiResult<Vec<polybius_protocol::WorkspaceEntry>> {
     let mut entries = Vec::new();
     for (row, role) in accounts::memberships(&install.accounts, user).await? {
         let Some(state) = install.by_id(row.id) else { continue };
@@ -581,7 +573,7 @@ pub async fn entries_for(install: &Installation, user: Id) -> ApiResult<Vec<poly
 }
 
 /// Tells `user`, wherever they are connected, their workspaces now.
-pub async fn tell_workspaces(install: &Installation, user: Id) {
+pub async fn tell_workspaces(install: &Installation, user: OldId) {
     match entries_for(install, user).await {
         Ok(entries) => install.send_everywhere(Some(vec![user]), Event::WorkspacesChanged(entries)),
         Err(e) => tracing::warn!("Could not tell party {user} their workspaces: {e:?}"),
@@ -622,7 +614,7 @@ pub async fn invite_info(
         let conn = state.accounts.conn().await;
         let mut rows = conn.query("SELECT workspace_id FROM invites WHERE token_hash = ?1", [hash.as_str()]).await?;
         match rows.next().await? {
-            Some(row) => Some(row.get::<Id>(0)?),
+            Some(row) => Some(row.get::<OldId>(0)?),
             None => None,
         }
     };
@@ -693,8 +685,8 @@ pub(crate) mod tests {
         pub ada: User,
         pub bo: User,
         pub cy: User,
-        pub lab: Id,
-        pub file: Id,
+        pub lab: OldId,
+        pub file: OldId,
     }
 
     impl Drop for Two {
@@ -1125,8 +1117,7 @@ pub(crate) mod tests {
         let entry: polybius_protocol::WorkspaceEntry = serde_json::from_str(&body).unwrap();
         assert_eq!((entry.slug.as_str(), entry.name.as_str(), entry.role), ("third", "Third", Role::Head));
         assert_eq!(two.ask("ada", "GET", "/api/w/third/workspace", None).await.0, 200);
-        let third = two.install.by_slug("third").unwrap();
-        assert_eq!(third.workspace.id_base, 2 * accounts::ID_SPAN);
+        assert!(two.install.by_slug("third").is_some());
         let (_, body) = two.ask("ada", "GET", "/api/w/first/workspaces", None).await;
         let listed: Vec<polybius_protocol::WorkspaceEntry> = serde_json::from_str(&body).unwrap();
         assert_eq!(listed.iter().map(|w| w.slug.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);

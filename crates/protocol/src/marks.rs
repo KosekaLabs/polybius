@@ -9,34 +9,34 @@
 //! A draft is kept otherwise while it is written: one bare U+FFFC where each file sits, its files in that order
 //! (`Draft`); `marks_from_places` turns that into marks.
 
-use crate::Id;
+use crate::OldId;
 
 /// The character that opens and closes a mark (and, in a draft, stands for each file).
 pub const OBJECT: char = '\u{FFFC}';
 
-/// The most digits a mark's id has (any `Id` above zero fits).
+/// The most digits a mark's id has (any `OldId` above zero fits).
 const MAX_DIGITS: usize = 18;
 
 /// What a message's body is made of: text, and the marks of the files placed in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part<'a> {
     Text(&'a str),
-    File(Id),
+    File(OldId),
 }
 
 /// The mark of the attachment `id`, as it sits in a message's body.
-pub fn mark(id: Id) -> String {
+pub fn mark(id: OldId) -> String {
     format!("{OBJECT}{id}{OBJECT}")
 }
 
 /// The mark starting `rest` (which starts with `OBJECT`), if one does: its id and its length in bytes.
-fn mark_at(rest: &str) -> Option<(Id, usize)> {
+fn mark_at(rest: &str) -> Option<(OldId, usize)> {
     let inner = rest.strip_prefix(OBJECT)?;
     let digits = inner.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 || digits > MAX_DIGITS || !inner[digits..].starts_with(OBJECT) {
         return None;
     }
-    let id: Id = inner[..digits].parse().ok()?;
+    let id: OldId = inner[..digits].parse().ok()?;
     (id > 0).then_some((id, 2 * OBJECT.len_utf8() + digits))
 }
 
@@ -63,7 +63,7 @@ pub fn parts(body: &str) -> Vec<Part<'_>> {
 }
 
 /// The attachments a body places, in order (each as often as it is marked).
-pub fn placed(body: &str) -> Vec<Id> {
+pub fn placed(body: &str) -> Vec<OldId> {
     parts(body)
         .into_iter()
         .filter_map(|part| match part {
@@ -79,7 +79,7 @@ pub fn has_marks(body: &str) -> bool {
 }
 
 /// A body with each mark written as `with` says (nothing, for `None`), and no stray U+FFFC.
-pub fn replace(body: &str, mut with: impl FnMut(Id) -> Option<String>) -> String {
+pub fn replace(body: &str, mut with: impl FnMut(OldId) -> Option<String>) -> String {
     if !has_marks(body) {
         return body.to_owned();
     }
@@ -99,7 +99,7 @@ pub fn replace(body: &str, mut with: impl FnMut(Id) -> Option<String>) -> String
 
 /// A body as it is kept: the marks of the attachments `placeable` accepts, each once (the first), and nothing else of
 /// U+FFFC.
-pub fn clean(body: &str, placeable: impl Fn(Id) -> bool) -> String {
+pub fn clean(body: &str, placeable: impl Fn(OldId) -> bool) -> String {
     let mut seen = Vec::new();
     replace(body, |id| {
         if placeable(id) && !seen.contains(&id) {
@@ -114,7 +114,7 @@ pub fn clean(body: &str, placeable: impl Fn(Id) -> bool) -> String {
 /// A draft's text (one bare U+FFFC where each file sits) with marks instead: the n-th character becomes the mark of
 /// the n-th file when it has an id to place (`None`: a file not uploaded), else it goes. Each file
 /// is placed once.
-pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
+pub fn marks_from_places(text: &str, files: &[Option<OldId>]) -> String {
     let mut files = files.iter();
     let mut seen = Vec::new();
     let mut out = String::with_capacity(text.len());

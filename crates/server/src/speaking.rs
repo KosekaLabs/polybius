@@ -23,7 +23,7 @@ use std::{
     sync::{LazyLock, Mutex, PoisonError},
 };
 
-use polybius_protocol::Id;
+use polybius_protocol::OldId;
 
 use crate::jobs::Seat;
 
@@ -80,14 +80,14 @@ pub fn draft_to_tell(at: Seat, draft: Option<String>) -> bool {
 }
 
 /// The agent `agent`'s session could not be woken for the draft it left: its next input says so.
-pub fn draft_left(agent: Id) {
+pub fn draft_left(agent: OldId) {
     due().entry(agent).or_default().draft_left = true;
 }
 
 /// The agents whose session has something to be told, not told yet.
-static DUE: LazyLock<Mutex<HashMap<Id, Due>>> = LazyLock::new(Default::default);
+static DUE: LazyLock<Mutex<HashMap<OldId, Due>>> = LazyLock::new(Default::default);
 
-fn due() -> std::sync::MutexGuard<'static, HashMap<Id, Due>> {
+fn due() -> std::sync::MutexGuard<'static, HashMap<OldId, Due>> {
     DUE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -99,7 +99,7 @@ pub fn is_free_text(text: &str) -> bool {
 /// A turn of the agent `agent`'s session ended with `text` as its final text (an agent that speaks through its tools, the turn
 /// neither failed nor stopped): if it is text outside a tool call, the next input there carries the note. Nothing is
 /// sent now.
-pub fn turn_ended(agent: Id, text: &str) {
+pub fn turn_ended(agent: OldId, text: &str) {
     if is_free_text(text) {
         due().entry(agent).or_default().free_text = true;
     }
@@ -107,18 +107,18 @@ pub fn turn_ended(agent: Id, text: &str) {
 
 /// A turn of the agent `agent`'s session ended with changes left uncommitted in its copy of `channel` (its name), which
 /// Polybius committed as they were: the next input there says so. Nothing is sent now.
-pub fn swept(agent: Id, channel: &str) {
+pub fn swept(agent: OldId, channel: &str) {
     due().entry(agent).or_default().swept.insert(channel.to_owned());
 }
 
 /// What the next input to the agent `agent`'s session is to say first; forgotten then (see `keep` if that input could not be
 /// sent).
-pub fn take(agent: Id) -> Due {
+pub fn take(agent: OldId) -> Due {
     due().remove(&agent).unwrap_or_default()
 }
 
 /// The input that was to say `said` for `agent` could not be sent: the next one says it.
-pub fn keep(agent: Id, said: Due) {
+pub fn keep(agent: OldId, said: Due) {
     if said.any() {
         due().entry(agent).or_default().merge(said);
     }
@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn free_text_is_noted_once_for_the_next_input() {
-        let at: Id = 93_001_057;
+        let at: OldId = 93_001_057;
         // Nothing, or only quiet: no text outside a tool call, nothing to note.
         for said in ["", "  ", "quiet", "Quiet.", "**quiet**"] {
             turn_ended(at, said);
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn changes_committed_for_it_are_said_once_with_their_channels() {
-        let at: Id = 93_002_057;
+        let at: OldId = 93_002_057;
         swept(at, "engine");
         swept(at, "docs");
         swept(at, "engine");

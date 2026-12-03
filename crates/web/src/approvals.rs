@@ -6,7 +6,7 @@
 //! decides it, however far back in the conversation it is, and every page showing it changes as soon as one does.
 //! (Cards from before that rule may say they expired: they stay so.)
 
-use polybius_protocol::{Decide, HeldCommits, Id, PermissionRequest, TerminalRead, access::Act};
+use polybius_protocol::{Decide, HeldCommits, OldId, PermissionRequest, TerminalRead, access::Act};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -21,7 +21,7 @@ use crate::{
 /// decide (the workspace's `AGENTS.md` or held commits: the heads; a channel's `AGENTS.md`: its leads and the heads) for
 /// as long as it waits, and whom it waits for; then who decided, and when. `author`: the agent who asks (the card's
 /// message's author); `channel`: the conversation the card is in.
-pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -> View {
+pub fn card(store: Store, request: PermissionRequest, author: OldId, channel: OldId) -> View {
     let id = request.id;
     let me = store.me.with_untracked(Clone::clone);
     // (A proposal for the workspace's instructions, shown as its diff: its cards from before heads say `admin`.)
@@ -153,7 +153,7 @@ fn grouped(n: u32) -> String {
 /// A request to read one of the server's terminals, from when agents asked for those (an agent reads them now as an
 /// admin lets it, with no card): the agent asking to read a terminal, why, which terminal and how many of its last
 /// lines, and what was decided, and when.
-fn terminal_card(store: Store, request: &PermissionRequest, read: TerminalRead, author: Id, state_tag: View) -> View {
+fn terminal_card(store: Store, request: &PermissionRequest, read: TerminalRead, author: OldId, state_tag: View) -> View {
     let agent = store
         .users
         .with_untracked(|users| users.iter().find(|u| u.id == author).map(|u| u.display_name.clone()))
@@ -202,7 +202,7 @@ fn held_card(
     store: Store,
     request: &PermissionRequest,
     held: HeldCommits,
-    author: Id,
+    author: OldId,
     state_tag: View,
     buttons: View,
     leads: bool,

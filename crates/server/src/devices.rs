@@ -23,7 +23,7 @@ use axum::{
     http::StatusCode,
 };
 use polybius_protocol::{
-    Appearance, Device, DeviceBrowser, EditDevice, Event, Id, KnownDevice, MergeDevice, Mode, Presence, SplitDevice, Theme,
+    Appearance, Device, DeviceBrowser, EditDevice, Event, OldId, KnownDevice, MergeDevice, Mode, Presence, SplitDevice, Theme,
     Timestamp,
 };
 pub use signature::Hints;
@@ -91,7 +91,7 @@ impl Seen {
 /// first seen and last used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
-    id: Id,
+    id: OldId,
     key: String,
     name: String,
     kind: Device,
@@ -120,7 +120,7 @@ fn row_of(row: &turso::Row) -> ApiResult<Row> {
 }
 
 /// A person's devices, as kept.
-async fn rows(db: &Db, user: Id) -> ApiResult<Vec<Row>> {
+async fn rows(db: &Db, user: OldId) -> ApiResult<Vec<Row>> {
     let conn = db.conn().await;
     let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM devices WHERE user_id = ?1"), [user]).await?;
     let mut list = Vec::new();
@@ -131,7 +131,7 @@ async fn rows(db: &Db, user: Id) -> ApiResult<Vec<Row>> {
 }
 
 /// One of a person's devices, as kept, if it is theirs.
-async fn row(db: &Db, user: Id, id: Id) -> ApiResult<Option<Row>> {
+async fn row(db: &Db, user: OldId, id: OldId) -> ApiResult<Option<Row>> {
     let conn = db.conn().await;
     let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM devices WHERE id = ?1 AND user_id = ?2"), (id, user)).await?;
     Ok(match rows.next().await? {
@@ -142,10 +142,10 @@ async fn row(db: &Db, user: Id, id: Id) -> ApiResult<Option<Row>> {
 
 /// The device a browser's id (`key`) is of, if it is known: by its id among the browsers, or as a device's own id
 /// (kept from before browsers were), which is then noted among its browsers.
-async fn device_of_key(conn: &turso::Connection, user: Id, key: &str, now: Timestamp) -> ApiResult<Option<Id>> {
+async fn device_of_key(conn: &turso::Connection, user: OldId, key: &str, now: Timestamp) -> ApiResult<Option<OldId>> {
     let mut found = conn.query("SELECT device_id FROM device_keys WHERE user_id = ?1 AND key = ?2", (user, key)).await?;
     let noted = match found.next().await? {
-        Some(row) => Some(row.get::<Id>(0)?),
+        Some(row) => Some(row.get::<OldId>(0)?),
         None => None,
     };
     drop(found);
@@ -160,7 +160,7 @@ async fn device_of_key(conn: &turso::Connection, user: Id, key: &str, now: Times
     }
     let mut found = conn.query("SELECT id, first_seen FROM devices WHERE user_id = ?1 AND key = ?2", (user, key)).await?;
     let Some(row) = found.next().await? else { return Ok(None) };
-    let (id, first_seen): (Id, Timestamp) = (row.get(0)?, row.get(1)?);
+    let (id, first_seen): (OldId, Timestamp) = (row.get(0)?, row.get(1)?);
     drop(found);
     conn.execute(
         "INSERT OR IGNORE INTO device_keys (user_id, key, device_id, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -172,9 +172,9 @@ async fn device_of_key(conn: &turso::Connection, user: Id, key: &str, now: Times
 
 /// The person's device a new browser is on, by its signature: the one used last of those whose browsers (or, for a
 /// device none of whose browsers said it yet, its kind and the name its page guessed) give the same device.
-async fn twin_of(conn: &turso::Connection, user: Id, signature: &Signature) -> ApiResult<Option<Id>> {
+async fn twin_of(conn: &turso::Connection, user: OldId, signature: &Signature) -> ApiResult<Option<OldId>> {
     // (Each device with when it was last used and what it says of itself: its browsers' signatures, else its record's.)
-    let mut known: Vec<(Id, Timestamp, Vec<Signature>, Device, String)> = Vec::new();
+    let mut known: Vec<(OldId, Timestamp, Vec<Signature>, Device, String)> = Vec::new();
     let mut rows = conn.query("SELECT id, last_active, kind, name FROM devices WHERE user_id = ?1", [user]).await?;
     while let Some(row) = rows.next().await? {
         let kind: String = row.get(2)?;
@@ -183,7 +183,7 @@ async fn twin_of(conn: &turso::Connection, user: Id, signature: &Signature) -> A
     drop(rows);
     let mut rows = conn.query("SELECT device_id, signature FROM device_keys WHERE user_id = ?1", [user]).await?;
     while let Some(row) = rows.next().await? {
-        let (device, text): (Id, String) = (row.get(0)?, row.get(1)?);
+        let (device, text): (OldId, String) = (row.get(0)?, row.get(1)?);
         if let (Some(entry), Some(said)) = (known.iter_mut().find(|k| k.0 == device), Signature::parse(&text)) {
             entry.2.push(said);
         }
@@ -203,7 +203,7 @@ async fn twin_of(conn: &turso::Connection, user: Id, signature: &Signature) -> A
 }
 
 /// The device `user`'s browser `key` is on, as its record says now (none for a key not known, or none given).
-pub async fn sent_from(db: &Db, user: Id, key: &str) -> Option<polybius_protocol::SentFrom> {
+pub async fn sent_from(db: &Db, user: OldId, key: &str) -> Option<polybius_protocol::SentFrom> {
     if !valid_key(key) {
         return None;
     }
@@ -225,7 +225,7 @@ pub async fn sent_from(db: &Db, user: Id, key: &str) -> Option<polybius_protocol
 /// it (with the kind and the name it says). A device keeps the name and the kind it has, and takes how the page shows
 /// Polybius. Returns the device the connection is open on, as its record says. Past `MAX_DEVICES`, the one used longest
 /// ago is forgotten; past `MAX_KEYS`, the browser seen longest ago.
-pub async fn seen(db: &Db, user: Id, seen: &Seen, now: Timestamp) -> ApiResult<OpenOn> {
+pub async fn seen(db: &Db, user: OldId, seen: &Seen, now: Timestamp) -> ApiResult<OpenOn> {
     let Appearance { theme, mode, dark } = seen.appearance;
     let key = seen.key.as_str();
     let said = seen.signature.as_ref().map(Signature::text).unwrap_or_default();
@@ -290,7 +290,7 @@ pub async fn seen(db: &Db, user: Id, seen: &Seen, now: Timestamp) -> ApiResult<O
         .await?;
     let mut old = Vec::new();
     while let Some(row) = extra.next().await? {
-        old.push(row.get::<Id>(0)?);
+        old.push(row.get::<OldId>(0)?);
     }
     drop(extra);
     for gone in old {
@@ -302,7 +302,7 @@ pub async fn seen(db: &Db, user: Id, seen: &Seen, now: Timestamp) -> ApiResult<O
 }
 
 /// Forgets a person's browsers past `MAX_KEYS`, those seen longest ago first.
-async fn bound_keys(conn: &turso::Connection, user: Id) -> ApiResult<()> {
+async fn bound_keys(conn: &turso::Connection, user: OldId) -> ApiResult<()> {
     conn.execute(
         "DELETE FROM device_keys WHERE user_id = ?1 AND key IN (SELECT key FROM device_keys WHERE user_id = ?1
          ORDER BY last_seen DESC, key DESC LIMIT -1 OFFSET ?2)",
@@ -313,7 +313,7 @@ async fn bound_keys(conn: &turso::Connection, user: Id) -> ApiResult<()> {
 }
 
 /// A device shows Polybius another way (its theme, its mode, or dark or light): says whether its record changed.
-pub async fn appearance(db: &Db, user: Id, id: Id, appearance: Appearance) -> ApiResult<bool> {
+pub async fn appearance(db: &Db, user: OldId, id: OldId, appearance: Appearance) -> ApiResult<bool> {
     let Appearance { theme, mode, dark } = appearance;
     let changed = db
         .conn()
@@ -328,7 +328,7 @@ pub async fn appearance(db: &Db, user: Id, id: Id, appearance: Appearance) -> Ap
 }
 
 /// Stores when devices were last used (never earlier than what is stored; a device forgotten stays so).
-pub async fn used(db: &Db, uses: &[(Id, Timestamp)]) {
+pub async fn used(db: &Db, uses: &[(OldId, Timestamp)]) {
     if uses.is_empty() {
         return;
     }
@@ -343,11 +343,11 @@ pub async fn used(db: &Db, uses: &[(Id, Timestamp)]) {
 
 /// A person's browsers, by device, each device's the one seen last first; a device none of whose browsers is noted has
 /// its own id as its one browser.
-async fn browsers(db: &Db, user: Id, devices: &[Row]) -> ApiResult<HashMap<Id, Vec<DeviceBrowser>>> {
+async fn browsers(db: &Db, user: OldId, devices: &[Row]) -> ApiResult<HashMap<OldId, Vec<DeviceBrowser>>> {
     let conn = db.conn().await;
     let mut rows =
         conn.query("SELECT device_id, key, browser, first_seen, last_seen FROM device_keys WHERE user_id = ?1", [user]).await?;
-    let mut by_device: HashMap<Id, Vec<DeviceBrowser>> = HashMap::new();
+    let mut by_device: HashMap<OldId, Vec<DeviceBrowser>> = HashMap::new();
     while let Some(row) = rows.next().await? {
         let browser = DeviceBrowser { key: row.get(1)?, browser: row.get(2)?, first_seen: row.get(3)?, last_seen: row.get(4)? };
         by_device.entry(row.get(0)?).or_default().push(browser);
@@ -390,7 +390,7 @@ fn told(state: &AppState, row: Row, browsers: Option<Vec<DeviceBrowser>>, now: T
 }
 
 /// One of one's devices as it is told to oneself, with its browsers.
-async fn told_own(state: &AppState, user: Id, id: Id) -> ApiResult<KnownDevice> {
+async fn told_own(state: &AppState, user: OldId, id: OldId) -> ApiResult<KnownDevice> {
     let device =
         row(&state.accounts, user, id).await?.ok_or_else(|| ApiError::NotFound("There is no such device of yours.".into()))?;
     let mut all = browsers(&state.accounts, user, std::slice::from_ref(&device)).await?;
@@ -399,13 +399,13 @@ async fn told_own(state: &AppState, user: Id, id: Id) -> ApiResult<KnownDevice> 
 }
 
 /// Tells everyone that a person's devices changed.
-pub fn tell_changed(state: &AppState, user_id: Id) {
+pub fn tell_changed(state: &AppState, user_id: OldId) {
     state.live.send_all(Event::DevicesChanged { user_id });
 }
 
 /// The pages open on device `from` (only those of the browser `key`, when given) are open on device `to` now, of its
 /// kind and name: they and everyone hear so.
-async fn move_pages(state: &AppState, from: Id, key: Option<&str>, to: &Row) {
+async fn move_pages(state: &AppState, from: OldId, key: Option<&str>, to: &Row) {
     let now = crate::db::now();
     let (open, changes) = state.live.track(|tracker| tracker.repoint(from, key, to.id, to.kind, &to.name, now));
     state.live.screens(|screens| {
@@ -418,7 +418,7 @@ async fn move_pages(state: &AppState, from: Id, key: Option<&str>, to: &Row) {
 
 /// A person's devices as anyone sees them on their profile (no keys, no browsers), the one used last first: for the
 /// agent's `profile` tool.
-pub async fn of_party(state: &AppState, user: Id) -> ApiResult<Vec<KnownDevice>> {
+pub async fn of_party(state: &AppState, user: OldId) -> ApiResult<Vec<KnownDevice>> {
     let now = crate::db::now();
     let mut list: Vec<KnownDevice> =
         rows(&state.accounts, user).await?.into_iter().map(|row| told(state, row, None, now)).collect();
@@ -431,7 +431,7 @@ pub async fn of_party(state: &AppState, user: Id) -> ApiResult<Vec<KnownDevice>>
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
 ) -> ApiResult<Json<Vec<KnownDevice>>> {
     let party = user_by_id(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("There is no such party.".into()))?;
     if party.is_agent {
@@ -455,7 +455,7 @@ pub async fn list(
 pub async fn edit(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<EditDevice>,
 ) -> ApiResult<Json<KnownDevice>> {
     let mut device =
@@ -488,7 +488,7 @@ pub async fn edit(
 }
 
 /// `DELETE /api/me/devices/{id}`: forgets one's device, and its browsers (it comes back if it connects again).
-pub async fn forget(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<Id>) -> ApiResult<StatusCode> {
+pub async fn forget(State(state): State<AppState>, CurrentUser(me): CurrentUser, Path(id): Path<OldId>) -> ApiResult<StatusCode> {
     let conn = state.accounts.conn().await;
     let gone = conn.execute("DELETE FROM devices WHERE id = ?1 AND user_id = ?2", (id, me.id)).await?;
     if gone == 0 {
@@ -507,7 +507,7 @@ pub async fn forget(State(state): State<AppState>, CurrentUser(me): CurrentUser,
 pub async fn merge(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<MergeDevice>,
 ) -> ApiResult<Json<KnownDevice>> {
     if form.into == id {
@@ -554,7 +554,7 @@ pub async fn merge(
 pub async fn split(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
-    Path(id): Path<Id>,
+    Path(id): Path<OldId>,
     Json(form): Json<SplitDevice>,
 ) -> ApiResult<Json<KnownDevice>> {
     let device =
@@ -659,7 +659,7 @@ mod tests {
     async fn devices_are_kept_named_and_forgotten() {
         let (state, data, users) = crate::deploy::tests::people("devices").await;
         let (ada, bo, claude) = (&users[0], &users[1], &users[3]);
-        let ask = |viewer: &polybius_protocol::User, party: Id| {
+        let ask = |viewer: &polybius_protocol::User, party: OldId| {
             let (state, viewer) = (state.clone(), viewer.clone());
             async move { list(State(state), CurrentUser(viewer), Path(party)).await.map(|j| j.0) }
         };
@@ -834,7 +834,7 @@ mod tests {
         // The second open on a page.
         let now = crate::db::now();
         state.live.track(|tracker| tracker.connect(7, bo.id, second.clone(), now));
-        let merge_into = |user: &polybius_protocol::User, id: Id, into: Id| {
+        let merge_into = |user: &polybius_protocol::User, id: OldId, into: OldId| {
             let (state, user) = (state.clone(), user.clone());
             async move { merge(State(state), CurrentUser(user), Path(id), Json(MergeDevice { into })).await.map(|j| j.0) }
         };
@@ -852,7 +852,7 @@ mod tests {
         assert_eq!(rows(db, bo.id).await.unwrap().len(), 2);
         assert_eq!(seen(db, bo.id, &mac("bo-mac-second", "1470x956@1"), 4_000).await.unwrap().id, Some(first_id));
 
-        let split_off = |user: &polybius_protocol::User, id: Id, key: &str| {
+        let split_off = |user: &polybius_protocol::User, id: OldId, key: &str| {
             let (state, user, key) = (state.clone(), user.clone(), key.to_owned());
             async move { split(State(state), CurrentUser(user), Path(id), Json(SplitDevice { key })).await.map(|j| j.0) }
         };
@@ -901,7 +901,7 @@ mod tests {
         let db = Db::open_with(&path, ACCOUNT_MIGRATIONS).await.unwrap();
         // One iPhone for Bo, the oldest record, used last at 900, as the one used last showed Polybius; the rest stays.
         let bos = rows(&db, 2).await.unwrap();
-        let mut ids: Vec<Id> = bos.iter().map(|r| r.id).collect();
+        let mut ids: Vec<OldId> = bos.iter().map(|r| r.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 4, 5, 6]);
         let iphone = bos.iter().find(|r| r.id == 1).unwrap();

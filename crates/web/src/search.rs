@@ -6,7 +6,7 @@
 //! kind alone. A result opens where it is: the conversation at the message (its thread for a reply), the file in its
 //! channel's repository, the commit in its history, a party's direct conversation, a channel.
 
-use polybius_protocol::{ChannelKind, FoundCommit, FoundFile, Id, Message, SearchResults, User};
+use polybius_protocol::{ChannelKind, FoundCommit, FoundFile, OldId, Message, SearchResults, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -279,7 +279,7 @@ pub fn SearchView() -> View {
     });
 
     let shows = move |of: Kind| kind.get() == Kind::All || kind.get() == of;
-    let place_of = move |channel: Id| {
+    let place_of = move |channel: OldId| {
         store.channel(channel).map(|c| store.title(&c)).unwrap_or_default()
     };
 
