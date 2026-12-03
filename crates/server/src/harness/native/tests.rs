@@ -1110,7 +1110,8 @@ async fn a_review_runs_with_a_fresh_context_and_only_reads_and_counts_as_a_subag
     for event in &events {
         crate::subagents::took(seat, event);
     }
-    let review = crate::subagents::review_for(seat, 0, "k3j9x0aq2m7b").expect("counted as a review");
+    let task = polybius_protocol::Id::constant("k3j9x0aq2m7b");
+    let review = crate::subagents::review_for(seat, 0, task).expect("counted as a review");
     assert_eq!(review.description, "Review the change");
     crate::subagents::ended(seat);
     drop(state);
@@ -1141,7 +1142,8 @@ async fn a_review_that_fails_counts_as_no_review() {
     for event in &events {
         crate::subagents::took(seat, event);
     }
-    assert_eq!(crate::subagents::review_for(seat, 0, "k3j9x0aq2m7b"), None, "a failed review is no review");
+    let task = polybius_protocol::Id::constant("k3j9x0aq2m7b");
+    assert_eq!(crate::subagents::review_for(seat, 0, task), None, "a failed review is no review");
     // Nor does it hold a seat against the limit any more.
     let gate = crate::subagents::decide(&state, agent, &json!({ "tool_use_id": "r3" })).await;
     assert_eq!(gate["ok"], true);

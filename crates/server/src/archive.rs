@@ -372,7 +372,7 @@ pub async fn readable_archived(state: &AppState, agent: Id) -> ApiResult<Vec<Cha
     Ok(archived.into_iter().filter(|c| access.reads == ArchivedReading::All || access.channels.contains(&c.id)).collect())
 }
 
-/// Forgets a channel deleted from what each agent may read of the archived ones (its number may come again).
+/// Forgets a channel deleted from what each agent may read of the archived ones, so nothing of it stays there.
 async fn forget_in_access(db: &Db, id: Id) {
     let keys: Vec<String> = {
         let conn = db.conn().await;

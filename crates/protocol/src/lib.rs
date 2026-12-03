@@ -10,6 +10,8 @@ pub mod memory;
 pub mod mirror;
 pub mod monitor;
 pub mod place;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod titles;
 pub mod words;
 
@@ -3467,7 +3469,7 @@ pub enum TaskOutcome {
 pub struct Task {
     /// Its identifier, made as it is added and never changed: twelve lowercase letters and digits, never a number, so
     /// that it never reads as its rank. Its link is `/?t=<id>`.
-    pub id: String,
+    pub id: Id,
     /// The channel whose list it is in; none for the workspace's list.
     pub channel_id: Option<Id>,
     pub rank: u32,
@@ -3548,7 +3550,7 @@ pub struct TaskChange {
 pub struct TaskOrder {
     #[serde(default)]
     pub channel_id: Option<Id>,
-    pub ids: Vec<String>,
+    pub ids: Vec<Id>,
 }
 
 /// An agent's piece of work under way in a conversation (or a thread in it), as its members see it (`GET

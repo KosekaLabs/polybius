@@ -6,10 +6,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::ids::{c, f, m};
 
-const ADA: Id = Id::constant("1whtsi9ed62m"); // u(1)
-const BO: Id = Id::constant("8bha1d9o3190"); // u(2)
-const CY: Id = Id::constant("i0yofyljcuf5"); // u(3)
-const AGENT: Id = Id::constant("5ombsnk6zjkk"); // u(4)
+const ADA: Id = crate::ids::PARTY[0];
+const BO: Id = crate::ids::PARTY[1];
+const CY: Id = crate::ids::PARTY[2];
+const AGENT: Id = crate::ids::PARTY[3];
 /// The channels the tests number 10, 11 and 12 (see `c`).
 const TEAM: i64 = 10;
 const DESIGN: i64 = 11;

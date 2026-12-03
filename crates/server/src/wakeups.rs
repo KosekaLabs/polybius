@@ -208,8 +208,8 @@ async fn seed(state: &AppState, agent: Id) -> ApiResult<Plan> {
     Ok(plan)
 }
 
-/// The wake-ups each agent is to have, as they change: sent by the settings to the task that wakes it. By workspace (by
-/// its number) and agent.
+/// The wake-ups each agent is to have, as they change: sent by the settings to the task that wakes it. By workspace and
+/// agent.
 static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
 
 /// Each agent's plan, by workspace and agent.

@@ -79,7 +79,7 @@ fn name_of(users: &[User], id: Option<Id>) -> Option<String> {
     users.iter().find(|u| u.id == id).map(|u| u.display_name.clone())
 }
 
-/// A fact's line: `- [12] release.day: We release on Fridays. (about Bo) (due …)`.
+/// A fact's line: `- [k3j9x0aq2m7b] release.day: We release on Fridays. (about Bo) (due …)`.
 fn fact_line(memory: &Memory, users: &[User], asker: Id) -> String {
     let key = memory.key.as_deref().map(|k| format!("{k}: ")).unwrap_or_default();
     let about = match memory.subject_id {
@@ -92,7 +92,7 @@ fn fact_line(memory: &Memory, users: &[User], asker: Id) -> String {
     format!("- [{}] {key}{}{about}{due}", memory.id, one_line(&memory.text))
 }
 
-/// An episode's line: `- [40] 2026-11-16 14:02 UTC: Bo shipped the build.`
+/// An episode's line: `- [p0w2c8e1s5ta] 2026-11-16 14:02 UTC: Bo shipped the build.`
 fn episode_line(memory: &Memory) -> String {
     format!("- [{}] {}: {}", memory.id, at(memory.created_at), one_line(&memory.text))
 }

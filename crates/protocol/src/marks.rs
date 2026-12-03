@@ -138,12 +138,7 @@ pub fn marks_from_places(text: &str, files: &[Option<Id>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Kind;
-
-    /// The attachment numbered `n` once, as a test names one.
-    fn f(n: i64) -> Id {
-        Id::of_number(Kind::Attachment, n)
-    }
+    use crate::testing::f;
 
     #[test]
     fn a_file_left_out_keeps_the_words_apart() {

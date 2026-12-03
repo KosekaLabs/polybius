@@ -133,7 +133,7 @@ pub fn recording(place: DraftKey, on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::c;
+    use polybius_protocol::testing::c;
 
     /// The place the tests are in.
     fn here() -> DraftKey {

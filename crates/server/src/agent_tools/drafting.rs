@@ -379,7 +379,7 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
     let thread_root = thread_in(state, &channel, thread).await?;
     let draft = state.live.drafts(|d| d.draft((agent.id, channel.id, thread_root))).ok_or_else(none)?;
     super::clock::refused(&words(&draft.body), "sent")
-        .and_then(|()| super::numbers::refused(&words(&draft.body), "sent"))
+        .and_then(|()| super::message_names::refused(&words(&draft.body), "sent"))
         .map_err(|e| format!("{e} Your draft stays: fix it with `draft`, then send it again."))?;
     let counted = calls.count()?;
     let attachments: Vec<Id> = draft.attachments.iter().map(|a| a.id).collect();
@@ -489,7 +489,7 @@ mod tests {
     };
     use crate::ids::{c, m, u};
 
-    const AGENT: Id = Id::constant("5ombsnk6zjkk"); // u(4)
+    const AGENT: Id = crate::ids::PARTY[3];
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
 
     /// The agent's folders in a test workspace, as its container shows them: its home, a shared copy and its inbox, and

@@ -116,7 +116,9 @@ pub fn listen_for_reorder(store: Store) {
                 Some("channels") if store.may_untracked(Act::OrderChannels) => {
                     store.reorder_channels(ids.iter().filter_map(|id| Id::parse(id)).collect())
                 }
-                Some(list) if list.starts_with("tasks:") => crate::tasks::reordered(store, list, ids),
+                Some(list) if list.starts_with("tasks:") => {
+                    crate::tasks::reordered(store, list, ids.iter().filter_map(|id| Id::parse(id)).collect())
+                }
                 _ => {}
             }
         });
@@ -2041,7 +2043,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::test_ids::{c, u};
+    use polybius_protocol::testing::{c, u};
 
     #[test]
     fn a_channels_header_shows_its_leads_then_who_joined_first() {

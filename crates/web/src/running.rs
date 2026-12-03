@@ -136,13 +136,13 @@ mod tests {
             kind: RunningKind::Command,
             id: "b1".into(),
             what: "Run the tests".into(),
-            channel_id: crate::test_ids::c(1),
+            channel_id: polybius_protocol::testing::c(1),
             thread,
             place: place.into(),
             since: 0,
         };
         assert_eq!(place_words(&running("#design", None)), "#design");
-        assert_eq!(place_words(&running("@ada", Some(crate::test_ids::m(4)))), "@ada, in a thread");
+        assert_eq!(place_words(&running("@ada", Some(polybius_protocol::testing::m(4)))), "@ada, in a thread");
         assert_eq!(place_words(&running("", None)), "a conversation");
     }
 }

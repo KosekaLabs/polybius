@@ -11,7 +11,7 @@
 
 use polybius_protocol::Kind;
 
-use super::{Column, column, rebuild, record};
+use super::{Column, column, rebuild_all, rename_settings};
 
 const U: Kind = Kind::User;
 const W: Kind = Kind::Workspace;
@@ -62,33 +62,10 @@ pub(crate) const SQL: &str = "
 /// What the step makes in Rust, in its transaction (see the module's words).
 pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<Output = turso::Result<()>> + Send + '_>> {
     Box::pin(async move {
-        settings(conn).await?;
-        record(conn, COLUMNS).await?;
-        let mut tables: Vec<&str> = COLUMNS.iter().map(|c| c.table).collect();
-        tables.sort_unstable();
-        tables.dedup();
-        for table in tables {
-            rebuild(conn, table, COLUMNS).await?;
-        }
-        Ok(())
+        // (Each setting named by a person's number named by their identifier: see `people::PERSON_KEYED`.)
+        rename_settings(conn, super::people::key_renamed, |_, _| None).await?;
+        rebuild_all(conn, COLUMNS).await
     })
-}
-
-/// Each setting named by a person's number named by their identifier (see `people::PERSON_KEYED`).
-async fn settings(conn: &turso::Connection) -> turso::Result<()> {
-    let mut renamed = Vec::new();
-    let mut rows = conn.query("SELECT key FROM settings", ()).await?;
-    while let Some(row) = rows.next().await? {
-        let key = row.get::<String>(0)?;
-        if let Some(new) = super::people::key_renamed(&key) {
-            renamed.push((key, new));
-        }
-    }
-    drop(rows);
-    for (key, new) in renamed {
-        conn.execute("UPDATE OR REPLACE settings SET key = ?2 WHERE key = ?1", (key, new)).await?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -120,13 +97,10 @@ mod tests {
         )
         .await
         .unwrap();
-        settings(&conn).await.unwrap();
+        rename_settings(&conn, super::super::people::key_renamed, |_, _| None).await.unwrap();
         let tables = ["workspaces", "users", "handle_history", "providers"];
         let columns: Vec<Column> = COLUMNS.iter().copied().filter(|c| tables.contains(&c.table)).collect();
-        record(&conn, &columns).await.unwrap();
-        for table in tables {
-            rebuild(&conn, table, &columns).await.unwrap();
-        }
+        rebuild_all(&conn, &columns).await.unwrap();
         conn.execute_batch(SQL).await.unwrap();
         let one = async |sql: &str| -> String {
             let mut rows = conn.query(sql, ()).await.unwrap();

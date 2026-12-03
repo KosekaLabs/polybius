@@ -121,10 +121,11 @@ async fn files_asked(state: &AppState, caller: &Caller, arguments: &Value) -> Re
         Ok((file, uploader, sent))
     };
     match (&arguments["file"], message) {
-        (Value::Number(n), message) => {
+        (Value::Number(_), message) => {
             // (A file's number, from before identifiers.)
-            let number = n.as_i64().ok_or("`file` is a file's id, or its name.")?;
-            let found = by_id(Id::of_number(Kind::Attachment, number)).await?;
+            let wrong = |_| "`file` is a file's id, or its name.".to_owned();
+            let id = super::named_in(arguments, "file", Kind::Attachment).map_err(wrong)?.ok_or_else(|| wrong(String::new()))?;
+            let found = by_id(id).await?;
             if message.is_some_and(|m| m != found.2) {
                 return Err("That file was not sent with that message.".into());
             }
@@ -841,7 +842,7 @@ pub(super) async fn commits(state: &AppState, arguments: &Value) -> Result<Value
 
 /// `notices`: what Polybius told the agent on its own lately (people's messages' notices, its scheduled wake-ups, what it
 /// was told for it alone, the notes of a restart or of its session's limit, and the reminders that came with them),
-/// oldest first: the newest `limit`, after a notice (`since` its number) or from a time (`since` a time, in UTC), each
+/// oldest first: the newest `limit`, after a notice (`since` its identifier) or from a time (`since` a time, in UTC), each
 /// saying for whom its work was; every one kept, where the agent may still look.
 pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let limit = arguments["limit"].as_i64().unwrap_or(NOTICES_DEFAULT).clamp(1, NOTICES_MAX);

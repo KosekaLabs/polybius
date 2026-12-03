@@ -111,7 +111,7 @@ pub fn referring_by_identifier(body: &str) -> String {
         out.push_str(&rest[..start + 2]);
         let after = &rest[start + 2..];
         let digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
-        match (digits > 0 && after[digits..].starts_with('>')).then(|| after[..digits].parse::<i64>().ok()).flatten() {
+        match after[digits..].starts_with('>').then(|| Named::old_number(&after[..digits])).flatten() {
             Some(n) => {
                 out.push_str(Id::of_number(Kind::User, n).as_str());
                 rest = &after[digits..];
@@ -126,7 +126,7 @@ pub fn referring_by_identifier(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::u;
+    use crate::testing::u;
 
     fn party(handle: &str) -> Option<Id> {
         match handle {

@@ -402,7 +402,7 @@ pub enum MirrorBaseCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::id::u;
+    use crate::testing::u;
 
     #[test]
     fn a_rewrite_kept_before_rewrites_named_their_party_is_read() {
@@ -448,7 +448,7 @@ mod tests {
             on: false,
         };
         let mut mirror = Mirror {
-            channel_id: crate::Id::of_number(crate::Kind::Channel, 1),
+            channel_id: crate::testing::c(1),
             settings: settings.clone(),
             defaults: settings,
             base: None,

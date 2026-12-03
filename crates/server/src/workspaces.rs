@@ -29,7 +29,7 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// Which workspace a state is: its number and its slug (which follows its name: see `follow_name`).
+/// Which workspace a state is: its identifier and its slug (which follows its name: see `follow_name`).
 #[derive(Clone, Debug)]
 pub struct Here {
     pub id: Id,
@@ -177,7 +177,7 @@ impl Installation {
         self.served().into_iter().next().map(|s| Self::handed(s.state))
     }
 
-    /// A workspace served, by its number.
+    /// A workspace served, by its identifier.
     pub fn by_id(&self, id: Id) -> Option<AppState> {
         self.served().into_iter().find(|s| s.state.workspace.id == id).map(|s| Self::handed(s.state))
     }

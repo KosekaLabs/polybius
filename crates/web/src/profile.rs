@@ -1271,7 +1271,7 @@ fn footer(store: Store, data: &PartyProfile, since: Option<Timestamp>, agent: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ids::u;
+    use polybius_protocol::testing::u;
 
     #[test]
     fn a_profile_says_what_they_run_as_far_as_one_shares_it() {
@@ -1289,7 +1289,7 @@ mod tests {
             removed: false,
         };
         let channel = |n: i64, name: &str, members: &[i64], leads: &[i64]| Channel {
-            id: crate::test_ids::c(n),
+            id: polybius_protocol::testing::c(n),
             kind: ChannelKind::Channel,
             name: name.to_lowercase(),
             display_name: name.to_owned(),

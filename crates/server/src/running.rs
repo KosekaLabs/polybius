@@ -35,7 +35,7 @@ async fn agent_for(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
 /// What `agent` runs now, oldest first, each with its conversation named.
 async fn running_of(state: &AppState, agent: Id) -> Vec<Running> {
     // (Its session's commands, shown where it works now.)
-    let at = crate::resident::focus(agent).map_or_else(crate::jobs::nowhere, |focus| focus.place);
+    let at = crate::resident::focus(agent).map_or(crate::jobs::NOWHERE, |focus| focus.place);
     let commands = crate::subagents::tasks_of(agent).into_iter().filter(|(task, _)| task.kind != "local_agent").map(
         |(task, since)| Running {
             kind: RunningKind::Command,
@@ -225,7 +225,7 @@ mod tests {
         let Json(listed) = view(State(state.clone()), me(ada), Path(claude.id)).await.unwrap();
         let command = listed.iter().find(|r| r.id == "bz9").unwrap();
         // (Its session's, shown where it works now: no session lives here, so nowhere.)
-        assert_eq!((command.kind, command.what.as_str(), command.channel_id), (RunningKind::Command, "Run the tests", crate::jobs::nowhere().0));
+        assert_eq!((command.kind, command.what.as_str(), command.channel_id), (RunningKind::Command, "Run the tests", crate::jobs::NOWHERE.0));
         // A command whose processes are not on this machine, and one that does not run, are not found.
         let form = |kind, id: &str| StopRunning { kind, id: id.into(), channel_id: c(9_921), thread: None };
         let gone = stop(State(state.clone()), me(ada), Path(claude.id), Json(form(RunningKind::Command, "bz9"))).await;

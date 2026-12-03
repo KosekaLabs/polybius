@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use polybius_protocol::{Id, Kind, Named, User};
+use polybius_protocol::{Id, User};
 use serde_json::Value;
 
 use super::{PERMISSION, TERMINAL, lowercase_first};
@@ -51,7 +51,7 @@ impl Kept {
         let kept: Value = serde_json::from_str(&self.summary).ok()?;
         let lines = kept["lines"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         let name = kept["session"].as_str().unwrap_or_default().to_owned();
-        let id = serde_json::from_value::<Named>(kept["id"].clone()).ok()?.id(Kind::Terminal);
+        let id = polybius_protocol::id::terminal_as_kept(kept["id"].clone()).ok()?;
         Some((id, name, kept["ended"].as_bool().unwrap_or(false), lines))
     }
 

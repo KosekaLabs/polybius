@@ -82,6 +82,43 @@ pub async fn number_of(db: &crate::db::Db, kind: Kind, id: Id) -> Option<i64> {
     rows.next().await.ok()??.get(0).ok()
 }
 
+/// The step's tables made again: the numbers each of `columns` holds kept first (`record`), then each table they are in
+/// made again once (`rebuild`).
+pub async fn rebuild_all(conn: &turso::Connection, columns: &[Column]) -> turso::Result<()> {
+    record(conn, columns).await?;
+    let mut tables: Vec<&str> = columns.iter().map(|c| c.table).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for table in tables {
+        rebuild(conn, table, columns).await?;
+    }
+    Ok(())
+}
+
+/// Each setting whose key names a record by its number (`key_renamed` gives its new key) or whose value holds one
+/// (`value_renamed`, from its new key and its value, gives its new value), naming it by its identifier.
+pub async fn rename_settings(
+    conn: &turso::Connection,
+    key_renamed: impl Fn(&str) -> Option<String>,
+    value_renamed: impl Fn(&str, &str) -> Option<String>,
+) -> turso::Result<()> {
+    let mut kept = Vec::new();
+    let mut rows = conn.query("SELECT key, value FROM settings", ()).await?;
+    while let Some(row) = rows.next().await? {
+        kept.push((row.get::<String>(0)?, row.get::<Option<String>>(1)?));
+    }
+    drop(rows);
+    for (key, value) in kept {
+        let new_key = key_renamed(&key).unwrap_or_else(|| key.clone());
+        let new_value = value.as_deref().and_then(|v| value_renamed(&new_key, v)).or(value.clone());
+        if new_key != key || new_value != value {
+            conn.execute("DELETE FROM settings WHERE key = ?1", [key.as_str()]).await?;
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (new_key, new_value)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Makes `table` again with each of `columns` (all of this table's) as text: its numbers replaced by their identifiers
 /// (kept by `record` first), `0` by `''`, `NULL` left; its key, if one of them, a text one; its indexes made again; its
 /// counter (a key the database numbered) gone with it, or, where its own key stays numbered (a memory's, holding a

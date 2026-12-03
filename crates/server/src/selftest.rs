@@ -210,7 +210,8 @@ impl Test {
         command
     }
 
-    /// A session of the stand-in in `place` (a channel's number, and its agent's), with `limits`.
+    /// A session of the stand-in in `place` (the number its channel's and its agent's identifiers are made from), with
+    /// `limits`.
     fn spawn(&self, place: i64, limits: Limits) -> Result<(Seat, Events), String> {
         let seat = Seat::new((Id::of_number(Kind::Channel, place), None), Id::of_number(Kind::User, place));
         let (sender, events) = mpsc::unbounded_channel();

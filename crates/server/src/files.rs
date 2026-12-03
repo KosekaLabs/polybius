@@ -368,12 +368,10 @@ pub fn name_files_by_identifier(files: &FsPath) {
     crate::layout::rename_keeping_links(
         files,
         |name| {
-            let (number, rest) = match name.find('.') {
-                Some(dot) => name.split_at(dot),
-                None => (name, ""),
-            };
-            let n = number.parse::<i64>().ok().filter(|n| *n > 0 && matches!(rest, "" | ".page.png" | ".page.none"))?;
-            Some(format!("{}{rest}", Id::of_number(polybius_protocol::Kind::Attachment, n)))
+            let rest = name.trim_start_matches(|c: char| c.is_ascii_digit());
+            matches!(rest, "" | ".page.png" | ".page.none")
+                .then(|| crate::layout::file_named_by_identifier(name, "", polybius_protocol::Kind::Attachment))
+                .flatten()
         },
         std::fs::FileType::is_file,
     );

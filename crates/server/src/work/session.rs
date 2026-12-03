@@ -703,7 +703,7 @@ fn all_seats() -> Vec<Seat> {
 /// The seats of the live sessions: each agent's, in its place.
 fn live_seats() -> Vec<Seat> {
     let handles = handles();
-    resident::live_agents().into_iter().map(|agent| Seat::new(handles.get(&agent).map_or_else(crate::jobs::nowhere, |h| h.place), agent)).collect()
+    resident::live_agents().into_iter().map(|agent| Seat::new(handles.get(&agent).map_or(crate::jobs::NOWHERE, |h| h.place), agent)).collect()
 }
 
 /// An agent's lock (`at`'s agent's), for sending into its session or working, whichever place (only those with
@@ -3642,7 +3642,7 @@ pub(crate) mod tests {
     #[test]
     fn a_session_without_a_handle_is_in_no_workspace() {
         assert_eq!(workspace_of(Seat::new((c(5), Some(m(6))), u(93_202_902))), None);
-        assert_eq!(workspace_of(Seat::new(crate::jobs::nowhere(), u(93_202_903))), None);
+        assert_eq!(workspace_of(Seat::new(crate::jobs::NOWHERE, u(93_202_903))), None);
     }
 
     #[tokio::test]

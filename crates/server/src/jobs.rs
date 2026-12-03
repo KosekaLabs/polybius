@@ -34,10 +34,8 @@ use crate::{
 pub use polybius_protocol::Place;
 
 /// The place of a session whose place is not known (a live process its seat has not been given back yet): no channel is
-/// named by it, as no channel ever had the number 0 its identifier is made from.
-pub fn nowhere() -> Place {
-    (Id::of_number(polybius_protocol::Kind::Channel, 0), None)
-}
+/// named by it, as no identifier Polybius makes is written so (each is random, or made from a number).
+pub const NOWHERE: Place = (Id::constant("nowhere00000"), None);
 
 /// An agent's seat in a place: each agent has its own session there (live, kept, or a piece of work under way), beside
 /// other agents' (two agents asked in one thread, or talking in their own direct conversation, each keep theirs).

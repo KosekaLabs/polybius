@@ -224,7 +224,7 @@ mod tests {
             arguments: arguments.into(),
             outcome: "ok".into(),
             at: 0,
-            asked_by: crate::test_ids::u(1),
+            asked_by: polybius_protocol::testing::u(1),
             bytes: 0,
         };
         assert_eq!(shown_call(&call("server_run", "journalctl -n 50")), "journalctl -n 50");

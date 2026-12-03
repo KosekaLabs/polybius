@@ -1600,7 +1600,7 @@ mod tests {
     use polybius_protocol::marks::mark;
 
     use super::*;
-    use crate::test_ids::f;
+    use polybius_protocol::testing::f;
 
     fn file(n: i64, kind: AttachmentKind) -> Attachment {
         Attachment {

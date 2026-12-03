@@ -17,11 +17,11 @@
 
 use std::sync::LazyLock;
 
-use polybius_protocol::{Id, Kind};
+use polybius_protocol::{Id, Kind, Named, id::name_kept_number};
 use regex::Regex;
 use serde_json::Value;
 
-use super::{Column, Texts, column, in_order, position_of, rebuild, record, rewrite_histories, rewrite_texts};
+use super::{Column, Texts, column, in_order, position_of, rebuild_all, rename_settings, rewrite_histories, rewrite_texts};
 
 const U: Kind = Kind::User;
 
@@ -100,18 +100,12 @@ pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<
     Box::pin(async move {
         in_order(conn, "memories").await?;
         positions(conn).await?;
-        settings(conn).await?;
+        // (Each setting named by a party's number, and each holding one, naming them by their identifier.)
+        rename_settings(conn, key_renamed, value_renamed).await?;
         texts(conn).await?;
         pushes(conn).await?;
         conn.execute("DELETE FROM agent_kept_session", ()).await?;
-        record(conn, COLUMNS).await?;
-        let mut tables: Vec<&str> = COLUMNS.iter().map(|c| c.table).collect();
-        tables.sort_unstable();
-        tables.dedup();
-        for table in tables {
-            rebuild(conn, table, COLUMNS).await?;
-        }
-        Ok(())
+        rebuild_all(conn, COLUMNS).await
     })
 }
 
@@ -155,45 +149,22 @@ pub(crate) fn key_renamed(key: &str) -> Option<String> {
     }
     let prefix = PERSON_KEYED.iter().find(|p| key.starts_with(**p))?;
     let rest = &key[prefix.len()..];
-    let number = rest.parse::<i64>().ok().filter(|_| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))?;
+    let number = Named::old_number(rest)?;
     Some(format!("{prefix}{}", Id::of_number(U, number)))
 }
 
 /// A setting's value holding a party's number (the first agent's, for whom an agent's copy works), as their
 /// identifier; or, for an agent's wake-ups (`agent_wake_<agent>`), the head who turned them on (`by`). None: left.
 fn value_renamed(key: &str, value: &str) -> Option<String> {
-    let number = |text: &str| text.trim().parse::<i64>().ok().filter(|_| text.trim().bytes().all(|b| b.is_ascii_digit()));
     if key == "first_agent" || key.starts_with("agent_copy_for:") {
-        return number(value).map(|n| Id::of_number(U, n).to_string());
+        return Named::old_number(value).map(|n| Id::of_number(U, n).to_string());
     }
     let agent_wake = key.strip_prefix("agent_wake_").is_some_and(|rest| !rest.contains('_'));
     if agent_wake {
         let mut plan: Value = serde_json::from_str(value).ok()?;
-        let by = plan.get("by")?.as_i64()?;
-        plan["by"] = Value::String(Id::of_number(U, by).to_string());
-        return Some(plan.to_string());
+        return name_kept_number(plan.get_mut("by")?, U).then(|| plan.to_string());
     }
     None
-}
-
-/// Each setting named by a party's number named by their identifier, and each holding one holding it (see
-/// `key_renamed`, `value_renamed`).
-async fn settings(conn: &turso::Connection) -> turso::Result<()> {
-    let mut kept = Vec::new();
-    let mut rows = conn.query("SELECT key, value FROM settings", ()).await?;
-    while let Some(row) = rows.next().await? {
-        kept.push((row.get::<String>(0)?, row.get::<Option<String>>(1)?));
-    }
-    drop(rows);
-    for (key, value) in kept {
-        let new_key = key_renamed(&key).unwrap_or_else(|| key.clone());
-        let new_value = value.as_deref().and_then(|v| value_renamed(&new_key, v)).or(value.clone());
-        if new_key != key || new_value != value {
-            conn.execute("DELETE FROM settings WHERE key = ?1", [key.as_str()]).await?;
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (new_key, new_value)).await?;
-        }
-    }
-    Ok(())
 }
 
 /// Each mention of a party in the texts that may hold one, and in every version of a message's history, naming them by
@@ -213,17 +184,6 @@ async fn texts(conn: &turso::Connection) -> turso::Result<()> {
     rewrite_histories(conn, polybius_protocol::handles::referring_by_identifier).await
 }
 
-/// A number in `value`, if it holds one, as the identifier of a record of `kind`.
-fn named(value: &mut Value, kind: Kind) -> bool {
-    match value.as_i64() {
-        Some(n) => {
-            *value = Value::String(Id::of_number(kind, n).to_string());
-            true
-        }
-        None => false,
-    }
-}
-
 /// A push's record (`messages.push`, see `Push`) naming its people and the pull request it merged by their
 /// identifiers: who made it, each commit's author and committer, the pull request. None if it is no push's, or names
 /// none by number.
@@ -232,16 +192,16 @@ pub(crate) fn push_renamed(json: &str) -> Option<String> {
     push.get("repository")?;
     let mut changed = false;
     if let Some(by) = push.get_mut("made_by") {
-        changed |= named(by, U);
+        changed |= name_kept_number(by, U);
     }
     if let Some(pull) = push.get_mut("merged").and_then(|m| m.get_mut("id")) {
-        changed |= named(pull, Kind::Pull);
+        changed |= name_kept_number(pull, Kind::Pull);
     }
     for update in push.get_mut("refs").and_then(Value::as_array_mut).into_iter().flatten() {
         for commit in update.get_mut("commits").and_then(Value::as_array_mut).into_iter().flatten() {
             for field in ["author_id", "committer_id"] {
                 if let Some(party) = commit.get_mut(field) {
-                    changed |= named(party, U);
+                    changed |= name_kept_number(party, U);
                 }
             }
         }
@@ -269,13 +229,10 @@ async fn pushes(conn: &turso::Connection) -> turso::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::u;
 
     /// What a mention of a party by number looks like (see `texts`).
     static OLD_MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new("<@([0-9]{1,18})>").expect("a valid pattern"));
-
-    fn u(n: i64) -> Id {
-        Id::of_number(U, n)
-    }
 
     #[test]
     fn settings_named_by_a_party_s_number_are_named_by_their_identifier() {
@@ -349,17 +306,14 @@ mod tests {
         .unwrap();
         in_order(&conn, "memories").await.unwrap();
         positions(&conn).await.unwrap();
-        settings(&conn).await.unwrap();
+        rename_settings(&conn, key_renamed, value_renamed).await.unwrap();
         let fields: Texts = &[("messages", "id", &["body"]), ("memories", "id", &["text", "summary"])];
         rewrite_texts(&conn, fields, &["'%<@%'"], polybius_protocol::handles::referring_by_identifier).await.unwrap();
         rewrite_histories(&conn, polybius_protocol::handles::referring_by_identifier).await.unwrap();
         pushes(&conn).await.unwrap();
         let tables = ["users", "messages", "memories", "memory_revisions", "slug_marks", "workspace_links_done"];
         let columns: Vec<Column> = COLUMNS.iter().copied().filter(|c| tables.contains(&c.table)).collect();
-        record(&conn, &columns).await.unwrap();
-        for table in tables {
-            rebuild(&conn, table, &columns).await.unwrap();
-        }
+        rebuild_all(&conn, &columns).await.unwrap();
         let one = async |sql: &str| -> String {
             let mut rows = conn.query(sql, ()).await.unwrap();
             rows.next().await.unwrap().unwrap().get::<String>(0).unwrap()

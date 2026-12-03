@@ -331,9 +331,9 @@ mod tests {
     use super::*;
     use crate::ids::c;
 
-    const CY: Id = Id::constant("1whtsi9ed62m"); // u(1)
-    const ADA: Id = Id::constant("8bha1d9o3190"); // u(2)
-    const AGENT: Id = Id::constant("i0yofyljcuf5"); // u(3)
+    const CY: Id = crate::ids::PARTY[0];
+    const ADA: Id = crate::ids::PARTY[1];
+    const AGENT: Id = crate::ids::PARTY[2];
     /// A moment on a minute's start.
     const T: Timestamp = 1_800_000_000_000 - 1_800_000_000_000 % HOUR;
 

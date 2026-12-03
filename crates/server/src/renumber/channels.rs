@@ -7,9 +7,9 @@
 //! read either way by the code that reads it (`Named`), so values stay as they are. No text names a channel by its
 //! number: a link to one names it by its slug (`/?c=hq&file=Base.md`).
 
-use polybius_protocol::{Id, Kind};
+use polybius_protocol::{Id, Kind, Named};
 
-use super::{Column, column, column_where, rebuild, record};
+use super::{Column, column, column_where, rebuild_all, rename_settings};
 
 const C: Kind = Kind::Channel;
 
@@ -52,20 +52,13 @@ pub(crate) const SQL: &str = "";
 /// What the step makes in Rust, in its transaction (see the module's words).
 pub(crate) fn prepare(conn: &turso::Connection) -> std::pin::Pin<Box<dyn Future<Output = turso::Result<()>> + Send + '_>> {
     Box::pin(async move {
-        settings(conn).await?;
+        rename_settings(conn, key_renamed, |_, _| None).await?;
         // (The session kept through a restart names its places' channels by number: none is taken back across this
         // step, whose tools changed anyway, and its work goes on in a new session, as across `renumber::messages`.)
         conn.execute("DELETE FROM agent_kept_session", ()).await?;
         // (The channel a workspace began with, kept by number by an early step, read by nothing since.)
         conn.execute("DELETE FROM settings WHERE key = 'home_channel'", ()).await?;
-        record(conn, COLUMNS).await?;
-        let mut tables: Vec<&str> = COLUMNS.iter().map(|c| c.table).collect();
-        tables.sort_unstable();
-        tables.dedup();
-        for table in tables {
-            rebuild(conn, table, COLUMNS).await?;
-        }
-        Ok(())
+        rebuild_all(conn, COLUMNS).await
     })
 }
 
@@ -79,7 +72,7 @@ const KEYED: &[&str] =
 pub(crate) fn key_renamed(key: &str) -> Option<String> {
     let prefix = KEYED.iter().find(|p| key.starts_with(**p))?;
     let rest = &key[prefix.len()..];
-    let named = |n: &str| n.parse::<i64>().ok().filter(|_| n.bytes().all(|b| b.is_ascii_digit())).map(|n| Id::of_number(C, n));
+    let named = |n: &str| Named::old_number(n).map(|n| Id::of_number(C, n));
     let renamed = match rest.split_once('@') {
         None => named(rest)?.to_string(),
         Some((channel, place)) => {
@@ -93,37 +86,20 @@ pub(crate) fn key_renamed(key: &str) -> Option<String> {
     Some(format!("{prefix}{renamed}"))
 }
 
-/// Each setting named by a channel's number, named by its identifier (see `KEYED`).
-async fn settings(conn: &turso::Connection) -> turso::Result<()> {
-    let mut renamed = Vec::new();
-    let mut rows = conn.query("SELECT key FROM settings", ()).await?;
-    while let Some(row) = rows.next().await? {
-        let key = row.get::<String>(0)?;
-        if let Some(new) = key_renamed(&key) {
-            renamed.push((key, new));
-        }
-    }
-    drop(rows);
-    for (key, new) in renamed {
-        conn.execute("UPDATE OR REPLACE settings SET key = ?2 WHERE key = ?1", (key, new)).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn c(n: i64) -> Id {
-        Id::of_number(C, n)
-    }
+    use crate::ids::c;
 
     #[test]
     fn settings_named_by_a_channels_number_are_named_by_its_identifier() {
         assert_eq!(key_renamed("mirror:4"), Some(format!("mirror:{}", c(4))));
         assert_eq!(key_renamed("signed_commits:12"), Some(format!("signed_commits:{}", c(12))));
         let thread = Id::of_number(Kind::Message, 9);
-        assert_eq!(key_renamed(&format!("agent_copy_for:3@3-{thread}")), Some(format!("agent_copy_for:{0}@{0}-{thread}", c(3))));
+        assert_eq!(
+            key_renamed(&format!("agent_copy_for:3@3-{thread}")),
+            Some(format!("agent_copy_for:{0}@{0}-{thread}", c(3)))
+        );
         assert_eq!(key_renamed("agent_copy_for:3@3-0"), Some(format!("agent_copy_for:{0}@{0}-0", c(3))));
         // As the step before leaves it (its place named by identifiers already, its copy's channel by number).
         let place_named = format!("agent_copy_for:3@{}-{thread}", c(3));
@@ -149,8 +125,7 @@ mod tests {
         .await
         .unwrap();
         let columns: Vec<Column> = COLUMNS.iter().copied().filter(|c| c.table == "memories").collect();
-        record(&conn, &columns).await.unwrap();
-        rebuild(&conn, "memories", &columns).await.unwrap();
+        rebuild_all(&conn, &columns).await.unwrap();
         let mut rows = conn.query("SELECT audience_id, source_channel FROM memories ORDER BY id", ()).await.unwrap();
         let mut found = Vec::new();
         while let Some(row) = rows.next().await.unwrap() {
