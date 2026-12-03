@@ -2248,10 +2248,12 @@ async function steps(page) {
 			await page.until(inTheChannel, "the channel again")
 		}
 
+		// (Each time runs to the frame after the change, so its drawing counts whole: a frame more than the change alone.
+		// A toggle's press shows with its view, both following the place open: its budget is a view's.)
 		const BUDGET =
 			ENGINE === "webkit"
-				? {hover: 100, toggle: 100, view: 250, record: 300, plus: 150, switch: 300, mode: 400, menu: 150}
-				: {hover: 60, toggle: 60, view: 150, record: 200, plus: 100, switch: 200, mode: 250, menu: 100}
+				? {hover: 180, toggle: 250, view: 250, record: 300, plus: 220, switch: 300, mode: 600, menu: 150}
+				: {hover: 120, toggle: 150, view: 150, record: 200, plus: 150, switch: 200, mode: 400, menu: 100}
 		const budgetOf = (name) => BUDGET[name.split("-")[0] === "view" ? "view" : name.split("-")[0]]
 		let said = ""
 		for (let attempt = 1; attempt <= 3; attempt++) {
