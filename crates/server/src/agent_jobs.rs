@@ -1332,12 +1332,9 @@ pub fn start(state: &AppState) {
     });
 }
 
-/// What a job is for, as its `purpose` says (cut to `TEXT_AT_MOST`). A session that lived through the update to this
-/// version still has the tool as it was, where `for` said it in words: such a `for` is taken as its purpose (a number
-/// there names a request, as it does in every tool).
+/// What a job is for, as its `purpose` says (cut to `TEXT_AT_MOST`).
 fn purpose_in(arguments: &Value) -> String {
-    let said = arguments["purpose"].as_str().filter(|p| !p.trim().is_empty()).or_else(|| arguments["for"].as_str());
-    said.unwrap_or_default().trim().chars().take(TEXT_AT_MOST).collect()
+    arguments["purpose"].as_str().unwrap_or_default().trim().chars().take(TEXT_AT_MOST).collect()
 }
 
 #[cfg(test)]
@@ -1345,10 +1342,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_job_is_for_what_its_purpose_says_or_an_older_tool_s_for() {
+    fn a_job_is_for_what_its_purpose_says() {
         assert_eq!(purpose_in(&json!({ "purpose": " the tests ", "for": 12 })), "the tests");
-        assert_eq!(purpose_in(&json!({ "for": "the tests" })), "the tests", "as a session kept through the update says it");
-        assert_eq!(purpose_in(&json!({ "purpose": " ", "for": "the tests" })), "the tests");
         assert_eq!(purpose_in(&json!({ "for": 12 })), "", "a number names a request, not a purpose");
         assert_eq!(purpose_in(&json!({ "purpose": "x".repeat(TEXT_AT_MOST + 5) })).len(), TEXT_AT_MOST);
     }
