@@ -3350,11 +3350,22 @@ pub struct SuggestFor {
     pub text: String,
 }
 
-/// What comes next, as suggested: the words to add after the text as they are (empty: nothing to suggest).
+/// What comes next, as suggested: the likeliest first, then the others, `SUGGESTED` at most (none: nothing to suggest).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
-    pub text: String,
+    pub choices: Vec<SuggestedWord>,
 }
+
+/// One word suggested: as it shows (`word`: the word under way finished, or the next word), and what taking it adds
+/// after the text as it is (`rest`: the rest of the word under way, or the next word after a space where it needs one).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedWord {
+    pub word: String,
+    pub rest: String,
+}
+
+/// How many words are suggested at once, at most.
+pub const SUGGESTED: usize = 3;
 
 /// What `GET /api/agents/{id}/models` answers: the models an agent's own provider lists, those of them its harness
 /// cannot speak with yet (shown with why, never chosen), or why it could not be asked.

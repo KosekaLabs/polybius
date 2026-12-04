@@ -2189,7 +2189,7 @@
 	"The voice message could not be uploaded ({problem}). It stays in the message box and on this device, and is tried again when Polybius opens next.": "Le message vocal n’a pas pu être envoyé au serveur ({problem}). Il reste dans la zone de message et sur cet appareil, et sera réessayé à la prochaine ouverture de Polybius.",
 	"Suggestions": "Suggestions",
 	"Suggest as I write": "Suggérer pendant que j’écris",
-	"Grey words after the caret: the rest of the word under way, or your next word, as you write it most, counted on the server from your own messages and drafts. After some text, Tab or → takes them; a tap on them too.": "Des mots en gris après le curseur : la fin du mot en cours, ou votre mot suivant, tel que vous l’écrivez le plus souvent, compté sur le serveur à partir de vos propres messages et brouillons. Après du texte, Tab ou → les prend ; un toucher aussi.",
+	"Up to three words above the message box: the word under way finished, or your next word, as you write it most, counted on the server from your own messages and drafts. A tap takes one; after some text, Tab takes the likeliest.": "Jusqu’à trois mots au-dessus de la zone de message : la fin du mot en cours, ou votre mot suivant, tel que vous l’écrivez le plus souvent, compté sur le serveur à partir de vos propres messages et brouillons. Un toucher en prend un ; après du texte, Tab prend le plus probable.",
 	"An agent has no suggestions.": "Un agent n’a pas de suggestions.",
 	"Checks every {minutes} min.": "Vérifie toutes les {minutes} min.",
 	"It never installs an update by itself: one starts only when asked.": "Il n’installe jamais une mise à jour de lui-même : elle ne démarre que sur demande.",

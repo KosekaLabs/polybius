@@ -1656,12 +1656,15 @@ async function steps(page) {
 	})
 
 
-	// (What the person wrote comes back grey as they write it again: the rest of the word under way, then the next word,
-	// followed as typed and taken with Tab; none once they turn them off in their settings, and back once on again.)
-	await test(page, "suggestions show in the box, followed as typed and taken with Tab", async () => {
+	// (What the person wrote comes back as they write it again, as pills above the box: how the word under way ends, then
+	// the next word, followed as typed, taken with Tab or a click, a full stop taking a taken word's space; none once
+	// they turn them off in their settings, and back once on again.)
+	await test(page, "suggested words show as pills above the box, followed as typed and taken", async () => {
 		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
-		const ghost = `document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent`
+		const row = `document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`
+		const likeliest = `${row}?.querySelector(".pbx-suggest-pill[data-likeliest]")?.textContent`
 		const editor = `document.querySelector(".pbx-editor")`
+		const text = `${editor}.textContent.replace(/\\u00a0/g, " ")`
 		const empty = async () => {
 			for (let i = 0; i < 60 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
 			await page.until(`${editor}.textContent === ""`, "the box emptied")
@@ -1684,14 +1687,25 @@ async function steps(page) {
 		await page.click(".pbx-editor")
 		await page.key("End", "End", 35)
 		await page.send("Input.insertText", {text: "Shall we me"})
-		await page.until(`${ghost} === "et"`, "the rest of the word under way")
+		await page.until(`${likeliest} === "meet"`, "the word under way, finished, as the likeliest pill")
+		// Above the box, outside its text: the text never laid out again for them.
+		const placed = await page.eval(`(() => {
+			const pills = ${row}.getBoundingClientRect()
+			const box = ${row}.closest(".pbx").getBoundingClientRect()
+			return {above: pills.bottom <= box.top + 1, apart: !${row}.closest(".pbx-layer"), grown: !!${editor}.style.minHeight}
+		})()`)
+		assert.deepEqual(placed, {above: true, apart: true, grown: false}, "the pills' place")
 		await page.key("Tab", "Tab", 9)
-		await page.until(`${editor}.textContent.trim() === "Shall we meet"`, "the word taken")
-		await page.until(`${ghost} === " at"`, "the next word, after a space")
-		await page.send("Input.insertText", {text: " a"})
-		await page.until(`${ghost} === "t"`, "the rest of it, as typed")
-		await page.key("Tab", "Tab", 9)
-		await page.until(`${editor}.textContent.trim() === "Shall we meet at"`, "the suggestion taken")
+		await page.until(`${text} === "Shall we meet "`, "the word taken, a space after it")
+		await page.until(`${likeliest} === "at"`, "the next word")
+		await page.send("Input.insertText", {text: "a"})
+		await page.until(`${likeliest} === "at" && ${row}.querySelectorAll(".pbx-suggest-pill").length === 1`, "the words that still fit, as typed")
+		await page.eval(`${row}.querySelector(".pbx-suggest-pill[data-likeliest]").setAttribute("data-e2e", "pill")`)
+		await page.click('[data-e2e="pill"]')
+		await page.until(`${text} === "Shall we meet at "`, "the pill's word taken")
+		assert.ok(await page.eval(`document.activeElement === ${editor}`), "the box keeps the focus")
+		await page.send("Input.insertText", {text: "?"})
+		await page.until(`${text} === "Shall we meet at? "`, "the question mark in the space's place")
 		await empty()
 		// Turned off in the settings: no words show, and none are asked of the server.
 		await switchTo(false)
@@ -1702,9 +1716,9 @@ async function steps(page) {
 			const typed = await page.eval(`performance.now()`)
 			const asked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
 			// (The box asks once typing pauses: with twice that pause gone by, it would have.)
-			await page.until(`${asked} > 0 || !!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${typed} > 1000`, "the box's pause gone by")
+			await page.until(`${asked} > 0 || !!${row} || performance.now() - ${typed} > 1000`, "the box's pause gone by")
 			assert.equal(await page.eval(asked), 0, "a suggestion asked of the server once off")
-			assert.ok(await page.eval(`!document.querySelector(".pbx-ghost:not([hidden])")`), "a suggestion shown once off")
+			assert.ok(await page.eval(`!${row}`), "a suggestion shown once off")
 			await empty()
 		} finally {
 			// On again: the words come back.
@@ -1712,7 +1726,7 @@ async function steps(page) {
 		}
 		await page.click(".pbx-editor")
 		await page.send("Input.insertText", {text: "Shall we me"})
-		await page.until(`${ghost} === "et"`, "the words back once on again")
+		await page.until(`${likeliest} === "meet"`, "the words back once on again")
 		await empty()
 	})
 
@@ -2182,10 +2196,11 @@ async function steps(page) {
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
 			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
-			// in its placeholder's place: a change of the box's own, which lays it out once, whatever the conversation
-			// does. Its answer came in the middle of the scroll. The scroll is measured once they show, or could have.)
+			// above it (the live version compared, in its placeholder's place): a change of the box's own, whatever the
+			// conversation does. Its answer came in the middle of the scroll. The scroll is measured once they show, or
+			// could have.)
 			const erased = await page.eval(`performance.now()`)
-			await page.until(`!!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
+			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden]), .pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)

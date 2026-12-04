@@ -54,14 +54,22 @@ fn learned_in(counts: &Counts) -> Vec<Id> {
     counts.order.values().copied().collect()
 }
 
-/// What is suggested after `text` in `channel`, from the counts alone.
-fn after(counts: &Counts, channel: Id, text: &str) -> String {
-    Asked::new(text, &[], &[]).map_or(String::new(), |asked| answer(counts, channel, &asked))
+/// Every word suggested after `text` in `channel`, from the counts alone, the likeliest first.
+fn choices(counts: &Counts, channel: Id, text: &str) -> Vec<SuggestedWord> {
+    Asked::new(text, &[], &[]).map_or(Vec::new(), |asked| answer(counts, channel, &asked))
 }
 
-/// What is suggested to `user` after `text` in `channel`, with the drafts `here` and `elsewhere`.
+/// What the likeliest word suggested after `text` in `channel` adds, from the counts alone (empty: nothing).
+fn after(counts: &Counts, channel: Id, text: &str) -> String {
+    choices(counts, channel, text).first().map_or(String::new(), |c| c.rest.clone())
+}
+
+/// What the likeliest word suggested to `user` after `text` in `channel` adds, with the drafts `here` and `elsewhere`.
 fn ask(words: &mut Words<'_>, user: Id, channel: Id, text: &str, here: &[String], elsewhere: &[String]) -> String {
-    Asked::new(text, here, elsewhere).map_or(String::new(), |asked| words.suggest(user, channel, &asked))
+    Asked::new(text, here, elsewhere)
+        .map_or(Vec::new(), |asked| words.suggest(user, channel, &asked))
+        .first()
+        .map_or(String::new(), |c| c.rest.clone())
 }
 
 /// Holds `user`'s counts, as a request learning them would.
@@ -167,6 +175,29 @@ fn a_word_under_way_is_finished_and_one_written_whole_is_followed() {
     assert_eq!(after(&counts, c(TEAM), "I think we zz"), "");
     // An empty box: the first word the person writes most.
     assert_eq!(after(&counts, c(TEAM), ""), "I");
+}
+
+#[test]
+fn three_words_at_most_the_likeliest_first_then_those_further_back() {
+    let counts = counts(&[
+        (1, c(TEAM), "We should ship it. We should ship it. We should ship it."),
+        (2, c(TEAM), "We could go. We could go."),
+        (3, c(DESIGN), "We would see. We would see. We wait."),
+    ]);
+    let shown = |text: &str| choices(&counts, c(TEAM), text).into_iter().map(|c| (c.word, c.rest)).collect::<Vec<_>>();
+    let pair = |word: &str, rest: &str| (word.to_owned(), rest.to_owned());
+    // After "We": the place's words, the most counted first, then everywhere's, never one twice.
+    assert_eq!(shown("We "), vec![pair("should", "should"), pair("could", "could"), pair("would", "would")]);
+    // A word under way, finished (as typed, its rest what taking it adds): after the words before it, then the most
+    // frequent words it begins.
+    assert_eq!(shown("We w"), vec![pair("would", "ould"), pair("wait", "ait"), pair("we", "e")]);
+    assert_eq!(shown("We W"), vec![pair("Would", "ould"), pair("Wait", "ait"), pair("We", "e")]);
+    // A word written whole and likeliest: the next words, after a space.
+    assert_eq!(shown("We should"), vec![pair("ship", " ship")]);
+    // After a word, the next words need a space before them.
+    assert_eq!(shown("Ok. We"), vec![pair("should", " should"), pair("could", " could"), pair("would", " would")]);
+    // Nothing known: none.
+    assert!(shown("Lunch ").is_empty());
 }
 
 #[test]
@@ -527,7 +558,9 @@ fn learning_and_suggesting_are_quick() {
 
 async fn ask_api(state: &AppState, me: &User, channel: Id, text: &str) -> ApiResult<String> {
     let form = SuggestFor { thread_root: None, text: text.into() };
-    suggest(State(state.clone()), CurrentUser(me.clone()), Path(polybius_protocol::Named::Id(channel)), Json(form)).await.map(|Json(s)| s.text)
+    suggest(State(state.clone()), CurrentUser(me.clone()), Path(polybius_protocol::Named::Id(channel)), Json(form))
+        .await
+        .map(|Json(s)| s.choices.first().map_or(String::new(), |c| c.rest.clone()))
 }
 
 async fn post(state: &AppState, me: &User, channel: Id, body: &str) -> Message {
