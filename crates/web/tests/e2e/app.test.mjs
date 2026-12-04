@@ -478,11 +478,25 @@ const BLUR_PROBLEMS = `((within) => {
 		if (ls.display === "none" || ls.visibility === "hidden") { problems.push(what + ": its layer is not shown"); continue }
 		if (px(ls.opacity) < 1) problems.push(what + ": its layer is see-through")
 		if (ls.filter && ls.filter !== "none") problems.push(what + ": its layer has a filter")
-		// The glass's full blur under the tint, or that blur alone.
+		// The glass's full blur under the tint, or that blur alone; at rest, the tint (or nothing) and no blur.
 		const bf = ls.backdropFilter || ls.webkitBackdropFilter || "none"
-		const tinted = bf === full && ls.backgroundColor === tint
-		const untinted = bf === plain && clear(ls.backgroundColor)
-		if (!tinted && !untinted) problems.push(what + ": its layer is " + bf + " over " + ls.backgroundColor + ", not the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")")
+		const resting = field.hasAttribute("data-resting")
+		const tinted = (resting ? bf === "none" : bf === full) && ls.backgroundColor === tint
+		const untinted = (resting ? bf === "none" : bf === plain) && clear(ls.backgroundColor)
+		if (!tinted && !untinted) problems.push(what + (resting ? " (at rest)" : "") + ": its layer is " + bf + " over " + ls.backgroundColor + ", not " + (resting ? "the tint (" + tint + ") with no blur, nor nothing" : "the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")"))
+		// At rest only while nothing of the scroller it floats over (its sibling .under-bars) passes under it, and
+		// always at rest then: a bar blurs only over content.
+		const scroller = [...field.parentElement.children].find((c) => c !== field && c.classList.contains("under-bars"))
+		if (scroller && vertical) {
+			const f = field.getBoundingClientRect()
+			const upper = direction === "to top"
+			const under = [...scroller.children].some((c) => {
+				const r = c.getBoundingClientRect()
+				return r.height > 0 && (upper ? r.top < f.bottom - 1 : r.bottom > f.top + 1)
+			})
+			if (resting && under) problems.push(what + ": at rest while content passes under it")
+			if (!resting && !under) problems.push(what + ": blurs with nothing passing under it, not at rest")
+		} else if (resting) problems.push(what + ": at rest over no scroller")
 		// From the field's near edge to its far edge.
 		const f = field.getBoundingClientRect(), l = layer.getBoundingClientRect()
 		const ends = vertical ? [[l.top, f.top], [l.bottom, f.bottom]] : [[l.left, f.left], [l.right, f.right]]
@@ -519,6 +533,8 @@ const BLUR_PROBLEMS = `((within) => {
 
 // Fails with every problem of the blur gradients shown (in `within`, a selector, else the whole page).
 async function blursFollowTheMethod(page, within) {
+	// (Two frames first: a bar's rest follows its scroller's sizes, which the browser reports before it next paints.)
+	await page.eval(`new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))`)
 	const problems = await page.eval(`${BLUR_PROBLEMS}(${within ? `document.querySelector(${JSON.stringify(within)})` : "null"})`)
 	assert.deepEqual(problems, [], `the blur gradients stray from blur.js's method:\n  ${problems.join("\n  ")}`)
 }
@@ -1412,6 +1428,22 @@ async function steps(page) {
 		// (The pointer away from one's own pill, over a word of the sidebar that shows nothing under it: left there, the
 		// pill and its gear stay lit by it, which the steps after measure.)
 		await page.hover(".side-heading .section-label")
+	})
+
+	// A pane's bar blurs only while content passes under it (blur.js, `restOver`): at rest, its tint alone, and its
+	// blur back as soon as the list scrolls under it. (The sidebar's list made long by room at its foot: its rows then
+	// pass under the header, never over the foot.)
+	await test(page, "a pane's bar blurs only while content passes under it", async () => {
+		const nav = `document.querySelector(".sidebar-pane nav.under-bars")`
+		const bar = (which) => `document.querySelector(".sidebar-pane .pane-blur.${which}")`
+		await page.until(`${nav}?.scrollTop === 0 && ${bar("upper")}?.hasAttribute("data-resting")`, "the sidebar's header at rest over the list's top")
+		await blursFollowTheMethod(page, ".sidebar-pane")
+		await page.eval(`(${nav}.style.paddingBottom = "3000px", ${nav}.scrollTop = 40, true)`)
+		await page.until(`!${bar("upper")}.hasAttribute("data-resting") && ${bar("lower")}.hasAttribute("data-resting")`, "the header's blur back as the rows pass under it, the foot still at rest")
+		await blursFollowTheMethod(page, ".sidebar-pane")
+		await page.eval(`(${nav}.scrollTop = 0, ${nav}.style.paddingBottom = "", true)`)
+		await page.until(`${bar("upper")}.hasAttribute("data-resting")`, "the header at rest again at the list's top")
+		await blursFollowTheMethod(page, ".sidebar-pane")
 	})
 
 	// (The transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
