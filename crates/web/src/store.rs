@@ -462,6 +462,9 @@ pub struct Shown {
     pub target: Signal<Option<Id>>,
     /// Whether the list is to go to its end once its latest page is in (back to the latest, asked for).
     pub to_end: Signal<bool>,
+    /// Counts each time a thread is asked for or the pane closes: a thread's load shows only if it answers the latest
+    /// (one loading as the pane is closed, or another thread asked for, comes too late, and is dropped).
+    asked: Signal<u64>,
 }
 
 impl Shown {
@@ -481,11 +484,13 @@ impl Shown {
             loading_newer: create_signal(false),
             target: create_signal(None),
             to_end: create_signal(false),
+            asked: create_signal(0),
         }
     }
 
     /// Shows nothing any more (the thread's pane closes; another conversation opens).
     pub fn close(self) {
+        self.asked.set(self.asked.get_untracked().wrapping_add(1));
         self.more_before.set(false);
         self.more_after.set(false);
         self.target.set(None);
@@ -1252,6 +1257,8 @@ impl Store {
     /// a page at a time from the latest back to its first message (its pane shows it whole).
     pub fn open_thread(self, root: Id) {
         let Some(channel) = self.current.get_untracked() else { return };
+        let asked = self.thread.asked.get_untracked().wrapping_add(1);
+        self.thread.asked.set(asked);
         spawn_local(async move {
             let mut messages: Vec<Message> = Vec::new();
             loop {
@@ -1267,7 +1274,7 @@ impl Store {
                 }
             }
             // (Its first message is the thread's.)
-            if self.current.get_untracked() == Some(channel) {
+            if self.current.get_untracked() == Some(channel) && self.thread.asked.get_untracked() == asked {
                 self.thread.show_thread(messages);
             }
         });
