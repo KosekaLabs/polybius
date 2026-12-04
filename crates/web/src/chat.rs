@@ -198,7 +198,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
     };
     // While a voice message from here plays, a mark beside its name stops it (and a button of its own, apart from the
     // row, for the keyboard).
-    let stop_voice = crate::player::stop_button(store, move || Some(id));
+    let (stop_voice, playing) = crate::player::playing_controls(store, move || Some(id));
     let mark_press = crate::player::mark_press();
     // (The long press of whoever sets the order is the dragging's: see `reorder.js`.)
     let admin = move || store.may_untracked(Act::OrderChannels);
@@ -228,7 +228,7 @@ fn sidebar_row(store: Store, id: Id) -> View {
                         span(class="min-w-0 flex-1 leading-tight") {
                             span(class="flex min-w-0 items-center gap-1/2") {
                                 span(class="truncate") { (title) }
-                                (crate::player::playing_mark(move || Some(id)))
+                                (crate::player::playing_mark(playing))
                             }
                             (match line.get_clone() {
                                 Some(text) => view! { span(class="side-line") { span(class="truncate") { (text) } } },
@@ -315,6 +315,7 @@ pub fn Sidebar() -> View {
         move || notes.get().is_some_and(|id| store.current.get() == Some(id) && store.screen.get() == Screen::Chat);
     let own_held = hold_to_open(store, Held::Profile(me));
     let own_mark_press = crate::player::mark_press();
+    let (own_stop, own_playing) = crate::player::playing_controls(store, move || notes.get());
 
     // The list scrolls under the header and the footer, through their blur gradients.
     view! {
@@ -387,7 +388,7 @@ pub fn Sidebar() -> View {
         // settings.
         div(class="pane-bar bottom side-foot px-1", data-size-var="--bar-bottom") {
             div(class="side-entry") {
-                (crate::player::stop_button(store, move || notes.get()))
+                (own_stop)
                 button(
                     r#type="button",
                     class=move || if notes_open() { "row-pill side-row has-action active" } else { "row-pill side-row has-action" },
@@ -410,7 +411,7 @@ pub fn Sidebar() -> View {
                                 span(class="flex min-w-0 items-center gap-1/2") {
                                     span(class="truncate text-sm font-medium text-text") { (name) }
                                     (crate::parties::role_tag_of(store, me))
-                                    (crate::player::playing_mark(move || notes.get()))
+                                    (crate::player::playing_mark(own_playing))
                                 }
                                 span(class="block truncate text-xs text-faint") { "@" (username) }
                             },

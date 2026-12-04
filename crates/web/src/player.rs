@@ -764,6 +764,15 @@ impl Player {
     }
 }
 
+/// What a sidebar entry shows while a voice message from its conversation (its id read by `channel`) plays, on one look
+/// at the player: the keyboard's stop, a sibling before the entry's row (`stop_button`), and whose message plays from
+/// there, for the mark beside its name (`playing_mark`, drawn wherever its row draws the name).
+pub fn playing_controls(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> (View, ReadSignal<Option<Id>>) {
+    let player = use_context::<Player>();
+    let from = playing_from(player, channel);
+    (stop_button(store, player, from), from)
+}
+
 /// Which voice message plays from a conversation now: its sender, while one does (the conversation's id read by
 /// `channel`, none for an entry with no conversation yet).
 fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> ReadSignal<Option<Id>> {
@@ -785,9 +794,7 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 /// Every entry has one, so a hidden mark holds nothing: its bars and its square are drawn only while it shows, and while
 /// it fades out (`ui::linger`, for its own fade), so that none of them costs the page a frame, a style or a layer while
 /// nothing plays.
-pub fn playing_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
-    let player = use_context::<Player>();
-    let from = playing_from(player, channel);
+pub fn playing_mark(from: ReadSignal<Option<Id>>) -> View {
     let (drawn, _) = crate::ui::linger(move || from.get(), PLAY_MARK_FADE_MS);
     view! {
         span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true", data-press-own="") {
@@ -827,9 +834,7 @@ pub fn on_playing_mark(e: &web_sys::Event) -> bool {
 /// The button that stops the voice message playing from a sidebar entry's conversation, there while one does, for the
 /// keyboard and screen readers (a pointer presses the mark itself, `playing_mark`): unseen, a sibling just before the
 /// entry's row (whose press would open the conversation), its focus shown as a ring around the mark.
-pub fn stop_button(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> View {
-    let player = use_context::<Player>();
-    let from = playing_from(player, channel);
+fn stop_button(store: Store, player: Player, from: ReadSignal<Option<Id>>) -> View {
     let label = move || match from.get() {
         Some(author) if store.is_me(author) => tr("Stop your voice message").to_owned(),
         Some(author) => match store.user(author) {
