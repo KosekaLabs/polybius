@@ -1331,6 +1331,29 @@ pub async fn post_notice(
     thread_root: Option<Id>,
     notice: &Notice,
 ) -> ApiResult<Message> {
+    notice_in(state, channel_id, about, thread_root, notice, true).await
+}
+
+/// `post_notice`, notifying nobody: for a word whoever it concerns is waiting for there (an agent waiting for a place).
+pub async fn post_quiet_notice(
+    state: &AppState,
+    channel_id: Id,
+    about: &User,
+    thread_root: Option<Id>,
+    notice: &Notice,
+) -> ApiResult<Message> {
+    notice_in(state, channel_id, about, thread_root, notice, false).await
+}
+
+/// `post_notice` and `post_quiet_notice`: the notice, and its members notified if `notify`.
+async fn notice_in(
+    state: &AppState,
+    channel_id: Id,
+    about: &User,
+    thread_root: Option<Id>,
+    notice: &Notice,
+    notify: bool,
+) -> ApiResult<Message> {
     let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
     let record = notice_record(true, notice);
     let (channel, message_id, thread_root) = {
@@ -1355,8 +1378,10 @@ pub async fn post_notice(
         None => None,
     };
     state.live.send(audience(&channel), Event::MessagePosted { message: message.clone(), root });
-    let polybius = User { display_name: "Polybius".to_owned(), ..about.clone() };
-    crate::push::notify(state, &channel, &message, &polybius);
+    if notify {
+        let polybius = User { display_name: "Polybius".to_owned(), ..about.clone() };
+        crate::push::notify(state, &channel, &message, &polybius);
+    }
     Ok(message)
 }
 

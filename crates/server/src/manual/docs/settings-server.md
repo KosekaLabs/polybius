@@ -58,7 +58,7 @@ Only Polybius's own build folders: the agent's builds and the updates'. Whole pi
 
 How many agents may be at work at once on the server, all its workspaces together. Admins only.
 
-- **Agents at work at once**: **Unlimited** (the default), or a number. It applies as it is picked, with no restart. Lowered, it stops no work under way: an agent asked while as many are at work waits for a place, shows **Waiting for a place…** (never Thinking…), and Polybius says in the conversation why it waits; it starts as soon as one of them is done.
+- **Agents at work at once**: **Unlimited** (the default), or a number. It applies as it is picked, with no restart. Lowered, it stops no work under way: an agent asked while as many are at work waits for a place, shows **Waiting for a place…** (never Thinking…), and, if it still waits a few seconds later, Polybius says in the conversation why, once, notifying nobody; it starts as soon as one of them is done.
 - It says how many agents are at work now.
 
 ## Transcription
