@@ -143,6 +143,7 @@
 	"No token could be made for the model ({problem}).": "Aucun jeton n’a pu être fait pour le modèle ({problem}).",
 	"Nothing found for “{words}”.": "Rien trouvé pour « {words} ».",
 	"Recent searches": "Recherches récentes",
+	"Show more": "Afficher plus",
 	"Clear": "Effacer",
 	"Forget “{words}”": "Oublier « {words} »",
 	"Nothing to keep: the search is empty.": "Rien à garder : la recherche est vide.",
