@@ -4162,7 +4162,8 @@ pub(crate) mod tests {
         let (other_notes, _kept) = mpsc::unbounded_channel();
         let (_ended, ended) = watch::channel(true);
         handles().insert(agent.id, handle_with(&state, &general, home, agent, ada, Vec::new(), other_notes, ended));
-        tokio::time::timeout(Duration::from_secs(2), let_go(general.id, false)).await.expect("a finished task is not waited for");
+        // (Waited for, it would wait for ever: the bound is only there to fail, generous for a machine under load.)
+        tokio::time::timeout(Duration::from_secs(15), let_go(general.id, false)).await.expect("a finished task is not waited for");
         handles().remove(&agent.id);
         assert_eq!(told.await.unwrap(), [(general.id, true), (c(3), false)]);
         // Its channels changed: once idle (its background task done with the next message), it closes, to resume its
