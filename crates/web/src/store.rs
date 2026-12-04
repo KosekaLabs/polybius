@@ -706,9 +706,11 @@ impl Store {
         self.channel(id).is_some_and(|channel| access::may(&standing, act, Some(&channel)))
     }
 
-    /// Whether the person may do `act`, read without tracking (in an event's handler, or a view built once).
+    /// Whether the person may do `act`, read without tracking (in an event's handler, or a view built once). It needs
+    /// no reactive context, so it serves even where none is (a live event's, a timer's).
     pub fn may_untracked(&self, act: Act) -> bool {
-        untrack(|| self.may(act))
+        let powers = self.powers.get_untracked();
+        self.me.with_untracked(|me| me.as_ref().is_some_and(|me| access::may(&Standing::new(me, powers), act, None)))
     }
 
     /// Whether the person may watch the server's resources: an admin.
@@ -743,7 +745,7 @@ impl Store {
     /// terminals are on.
     pub fn load_terminal(&self) {
         let terminal = self.terminal;
-        if !untrack(|| self.may(Act::UseTerminal)) {
+        if !self.may_untracked(Act::UseTerminal) {
             terminal.set(false);
             return;
         }
