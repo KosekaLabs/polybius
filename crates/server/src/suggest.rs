@@ -963,7 +963,8 @@ fn answer(counts: &Counts, channel_id: Id, asked: &Asked<'_>) -> Vec<SuggestedWo
     // (After a break, nothing written before counts.)
     let around: Before<'_> = if before == BREAK_KEY { (None, None) } else { (further, Some(before)) };
     let typed = key_of(&asked.beginning);
-    let words = ranked(counts, place, asked, around, &typed, SUGGESTED);
+    // (One more than shown when a word is under way: the word typed whole, if it is among them, is none of them.)
+    let words = ranked(counts, place, asked, around, &typed, if typed.is_empty() { SUGGESTED } else { SUGGESTED + 1 });
     let Some(first) = words.first() else { return Vec::new() };
     if !typed.is_empty() && *first == typed {
         // The word is written whole: the next ones, after a space.
@@ -993,6 +994,7 @@ fn answer(counts: &Counts, channel_id: Id, asked: &Asked<'_>) -> Vec<SuggestedWo
     words
         .into_iter()
         .filter(|key| *key != typed)
+        .take(SUGGESTED)
         .map(|key| {
             let form = form_of(counts, asked, &key, at_start);
             let rest: String = form.chars().skip(typed_chars).collect();
@@ -1033,6 +1035,9 @@ fn ranked(
     let mut words: Vec<String> = Vec::new();
     for run in runs.into_iter().flatten() {
         for level in [Level::Here, Level::Everywhere] {
+            if words.len() == most {
+                return words;
+            }
             let mut found = HashMap::new();
             let at = match level {
                 Level::Here => place,
@@ -1049,12 +1054,7 @@ fn ranked(
             let mut found: Vec<(&str, u32)> =
                 found.into_iter().filter(|(w, _)| !words.iter().any(|k| k.as_str() == *w)).collect();
             found.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            for (word, _) in found {
-                if words.len() == most {
-                    return words;
-                }
-                words.push(word.to_owned());
-            }
+            words.extend(found.into_iter().take(most - words.len()).map(|(word, _)| word.to_owned()));
         }
     }
     words

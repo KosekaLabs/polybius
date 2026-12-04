@@ -221,7 +221,7 @@
 }
 
 /* The suggested words (`drawPills`): up to three thin pills of the one glass, side by side above the box and centred
-   on it, the likeliest in the middle, in the text's colour, the others muted. Outside the text's layer: they never
+   on it (of three, the likeliest in the middle), the likeliest in the text's colour, the others muted. Outside the text's layer: they never
    move the text. They give way to the list of parties an @ opens. */
 .pbx-suggest {
 	position: absolute;
@@ -236,7 +236,6 @@
 	width: max-content;
 	max-width: 100%;
 	margin: 0 auto;
-	animation: pbx-pop-in 0.18s var(--pbx-ease-out);
 }
 
 .pbx-suggest[hidden] {
@@ -270,6 +269,8 @@
 	-webkit-user-select: none;
 	user-select: none;
 	-webkit-tap-highlight-color: transparent;
+	/* (On each pill, not their row: a parent fading cuts its children's blur off from what lies behind it.) */
+	animation: pbx-pop-in 0.18s var(--pbx-ease-out);
 	transition:
 		background-color 0.28s var(--pbx-ease),
 		color 0.28s var(--pbx-ease);
