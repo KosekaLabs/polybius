@@ -182,7 +182,7 @@ pub async fn history(State(state): State<AppState>, CurrentUser(me): CurrentUser
 
 /// `POST /api/search/history`: keeps a search the person made (its words, as they wrote them, spaces tidied): made
 /// again, letters' case aside as search reads it, it comes back first, as written this time. Every one is kept, until
-/// the person forgets it (Amon, 2026-12-03).
+/// the person forgets it.
 pub async fn keep(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

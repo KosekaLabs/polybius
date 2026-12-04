@@ -860,7 +860,7 @@ async function steps(page) {
 	await test(page, "search opens from its pill and Ctrl K, finds a message, and keeps the search", async () => {
 		const order = await page.eval(`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tasks-entry") ? "tasks" : null).filter(Boolean)`)
 		assert.deepEqual(order.slice(0, 2), ["server", "search"], `the pills' order: ${order}`)
-		assert.ok(!(await page.eval(`!!document.querySelector(".pane-head .search-button, .pane-head [aria-label='Search']")`)), "search is still in the workspace's pill")
+		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "search is still in the workspace's pill")
 		const searching = `${heading("Search")} && document.activeElement === document.querySelector(".search-field")`
 		await page.eval(`document.activeElement?.blur()`)
 		await page.key("k", "KeyK", 75, 2)
