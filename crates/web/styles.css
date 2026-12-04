@@ -2178,6 +2178,11 @@
 		transition: opacity var(--fast) var(--ease);
 	}
 
+	/* (Out of sight, its bars stand still: every entry has a mark, and a hidden one must cost the page nothing.) */
+	.play-mark:not(.on) > .rec-bars > span {
+		animation-play-state: paused;
+	}
+
 	@media (hover: hover) {
 		.play-mark:hover > .rec-bars {
 			opacity: 0;
