@@ -2178,16 +2178,6 @@
 		transition: opacity var(--fast) var(--ease);
 	}
 
-	/* (Out of sight, its bars are not drawn at all: every entry has a mark, and a hidden one must cost the page nothing,
-	   neither their frames nor their style. They go once the mark has faded out, so that it fades with them.) */
-	.play-mark:not(.on) > .rec-bars {
-		display: none;
-		transition:
-			opacity var(--fast) var(--ease),
-			display 0s linear 0.2s;
-		transition-behavior: allow-discrete;
-	}
-
 	@media (hover: hover) {
 		.play-mark:hover > .rec-bars {
 			opacity: 0;
