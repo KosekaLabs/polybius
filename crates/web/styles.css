@@ -400,12 +400,13 @@
 	}
 
 	/* An agent's browser, floating in the stage over the conversation or the profile (browser_tabs.rs, `stage_window`):
-	   below the header, whole above it, down to the stage's foot, with the sidebar's margins around it. */
+	   below the header, whole above it, down to just above the message box (as the way back to the latest messages,
+	   .to-latest), so one writes to the agent while watching its browser; the sidebar's margins on its sides. */
 	.browser-window {
 		position: absolute;
 		z-index: 25;
 		top: var(--header-height, 64px);
-		bottom: calc(var(--space) + var(--safe-bottom, 0px));
+		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space));
 		left: var(--edge-left, var(--space));
 		right: var(--edge-right, var(--space));
 		overflow: hidden;

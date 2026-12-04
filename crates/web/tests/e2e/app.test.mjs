@@ -2566,16 +2566,20 @@ async function steps(page) {
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
-			// Below the header, whole, down to the stage's foot (the sidebar's margin under it), over the conversation, which
-			// stays (never replaced).
+			// Below the header, whole, down to just above the message box (one writes to the agent while watching it), over
+			// the conversation, which stays (never replaced).
 			const placed = await page.eval(`(() => {
 				const head = document.querySelector(".main-head").getBoundingClientRect()
 				const win = document.querySelector(".browser-window").getBoundingClientRect()
-				const stage = document.querySelector(".browser-window").closest(".conversation-stage").getBoundingClientRect()
-				const foot = stage.bottom - win.bottom
-				return {below: win.top >= head.bottom - 1, tall: win.height > 100, foot: foot >= 0 && foot <= 48, chat: !!document.querySelector(".pbx-editor")}
+				const box = document.querySelector(".composer-zone .pbx-editor").getBoundingClientRect()
+				const gap = box.top - win.bottom
+				return {below: win.top >= head.bottom - 1, tall: win.height > 100, above: gap >= 0 && gap <= 48, chat: !!document.querySelector(".pbx-editor")}
 			})()`)
-			assert.deepEqual(placed, {below: true, tall: true, foot: true, chat: true}, "the window's place")
+			assert.deepEqual(placed, {below: true, tall: true, above: true, chat: true}, "the window's place")
+			// The message box stays in reach under it: a click there writes, and the window stays.
+			await page.click(".composer-zone .pbx-editor")
+			await page.until(`document.activeElement?.closest(".pbx-editor") && !!document.querySelector(".browser-window")`, "the message box focused, the window still there")
+			await page.eval(`document.activeElement?.blur()`)
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "true", "the button says the browser shows")
 			// The same button hides it; no cross.
 			await page.click('[data-e2e="browser-button"]')
