@@ -484,18 +484,25 @@ const BLUR_PROBLEMS = `((within) => {
 		const tinted = (resting ? bf === "none" : bf === full) && ls.backgroundColor === tint
 		const untinted = (resting ? bf === "none" : bf === plain) && clear(ls.backgroundColor)
 		if (!tinted && !untinted) problems.push(what + (resting ? " (at rest)" : "") + ": its layer is " + bf + " over " + ls.backgroundColor + ", not " + (resting ? "the tint (" + tint + ") with no blur, nor nothing" : "the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")"))
-		// At rest only while nothing of the scroller it floats over (its sibling .under-bars) passes under it, and
-		// always at rest then: a bar blurs only over content.
+		// At rest only while nothing of the scroller it floats over (its sibling .under-bars) passes under it: none of
+		// the scroller's children reaches under it. And at rest whenever the room the scroller leaves at that end (its
+		// padding) still covers the whole field: a bar blurs only over content, as blur.js keeps it as it scrolls.
 		const scroller = [...field.parentElement.children].find((c) => c !== field && c.classList.contains("under-bars"))
 		if (scroller && vertical) {
 			const f = field.getBoundingClientRect()
+			const s = scroller.getBoundingClientRect()
+			const ss = getComputedStyle(scroller)
 			const upper = direction === "to top"
 			const under = [...scroller.children].some((c) => {
 				const r = c.getBoundingClientRect()
 				return r.height > 0 && (upper ? r.top < f.bottom - 1 : r.bottom > f.top + 1)
 			})
+			const top = s.top + scroller.clientTop
+			const covered = upper
+				? top + px(ss.paddingTop) - scroller.scrollTop >= f.bottom - 1
+				: top + scroller.scrollHeight - px(ss.paddingBottom) - scroller.scrollTop <= f.top + 1
 			if (resting && under) problems.push(what + ": at rest while content passes under it")
-			if (!resting && !under) problems.push(what + ": blurs with nothing passing under it, not at rest")
+			if (!resting && covered) problems.push(what + ": blurs over the scroller's room alone, not at rest")
 		} else if (resting) problems.push(what + ": at rest over no scroller")
 		// From the field's near edge to its far edge.
 		const f = field.getBoundingClientRect(), l = layer.getBoundingClientRect()
