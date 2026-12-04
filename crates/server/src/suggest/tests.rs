@@ -192,6 +192,10 @@ fn three_words_at_most_the_likeliest_first_then_those_further_back() {
     // frequent words it begins.
     assert_eq!(shown("We w"), vec![pair("would", "ould"), pair("wait", "ait"), pair("we", "e")]);
     assert_eq!(shown("We W"), vec![pair("Would", "ould"), pair("Wait", "ait"), pair("We", "e")]);
+    // The word typed whole, when it is not the likeliest, is none of them, and three others still show.
+    let more = counts(&[(1, c(TEAM), "Going home. Going home. Going home. We go. We go. All gone. A goal. A gong.")]);
+    let words = |text: &str| choices(&more, c(TEAM), text).into_iter().map(|c| c.word).collect::<Vec<_>>();
+    assert_eq!(words("I go"), vec!["going", "goal", "gone"]);
     // A word written whole and likeliest: the next words, after a space.
     assert_eq!(shown("We should"), vec![pair("ship", " ship")]);
     // After a word, the next words need a space before them.

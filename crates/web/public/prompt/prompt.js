@@ -3059,22 +3059,23 @@ function mount(host, options) {
 	// ---- Suggestions -----------------------------------------------------------------------------------------------
 
 	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, words)`),
-	// up to three words show as thin pills of glass above the box, the likeliest in the middle, while the box has the
-	// focus and the caret is at the text's end: the word under way finished, or the next word. A click or a tap on one
-	// takes it, as if typed, with a space after it (a full stop or a comma typed right after takes that space's place);
-	// after some text, Tab takes the likeliest; Escape puts them away. Typing what they say keeps those that still fit;
-	// anything else asks again, after a pause. Nothing of them is drawn in the box: its text is never laid out again
-	// for them, whatever is typed.
+	// up to three words show as thin pills of glass above the box (of three, the likeliest in the middle) while the box
+	// has the focus and the caret is at the text's end: the word under way finished, or the next word. A click or a tap
+	// on one takes it, as if typed, with a space after it (a full stop, a comma or an ellipsis typed right after takes
+	// that space's place); after some text, Tab takes the likeliest; Escape puts them away. Typing what they say keeps
+	// those that still fit; anything else asks again, after a pause. Nothing of them is drawn in the box: its text is
+	// never laid out again for them, whatever is typed.
 	let suggesting = false // the host suggests (`setSuggesting`)
 	let suggestion = null // {text: the text it follows, words: [{word: as shown, rest: what taking it adds}], likeliest first}
 	let suggestTimer = 0
 	let askedFor = null // the text last asked about
 	let shownWords = "" // the words the pills show, as drawn last (drawn again only when they change)
-	let takenSpace = null // {text, at}: the space a word taken put after it, which a full stop or a comma typed next replaces
+	let takenSpace = null // {text, at}: the space after a word taken, which a full stop or a comma typed next replaces
 	// How long a pause in typing is before asking.
 	const SUGGEST_PAUSE = 450
-	// What takes the place of the space after a word taken.
-	const AFTER_WORD = /^[.,;:!?…]$/
+	// What takes the place of the space after a word taken: what every language writes against the word (French puts
+	// a space before ; : ! and ?, which stay as typed).
+	const AFTER_WORD = /^[.,…]$/
 
 	// Whether the box is empty for its suggestions: a box holding only spaces (the one left after a voice message, say)
 	// is.
@@ -3165,8 +3166,8 @@ function mount(host, options) {
 		shownWords = ""
 	}
 
-	// The pills, the likeliest in the middle, the next on its left, the third on its right; drawn again only when the
-	// words change.
+	// The pills: of three, the likeliest in the middle, the next on its left, the third on its right; of two, the
+	// likeliest first. Drawn again only when the words change.
 	function drawPills() {
 		if (!suggestion || suggestion.text !== model.text || !suggestionWanted()) {
 			hidePills()
@@ -3176,7 +3177,7 @@ function mount(host, options) {
 		const key = words.map((w) => w.word).join("\u0000")
 		if (key === shownWords && !suggestRow.hidden) return
 		shownWords = key
-		const order = words.length === 3 ? [1, 0, 2] : words.length === 2 ? [1, 0] : [0]
+		const order = words.length === 3 ? [1, 0, 2] : words.map((_, i) => i)
 		suggestRow.replaceChildren(
 			...order.map((i) => {
 				const pill = element("button", "pbx-suggest-pill")
@@ -3193,6 +3194,7 @@ function mount(host, options) {
 
 	// Takes the word `index` (0: the likeliest) as if typed, a space after it.
 	function takeSuggestion(index) {
+		if (disabled || lifting) return false
 		const chosen = suggestion?.text === model.text ? suggestion.words[index] : null
 		if (!chosen) return false
 		const end = atEnd()
@@ -3240,17 +3242,14 @@ function mount(host, options) {
 		askSoon(SUGGEST_PAUSE)
 	}
 
-	// A click or a tap on a pill takes its word (the box's focus kept, on a phone its keyboard raised as a tap does).
-	listen(suggestRow, "pointerdown", (event) => {
-		const pill = event.target.closest?.(".pbx-suggest-pill")
-		if (!pill) return
-		event.preventDefault()
-		takeSuggestion(Number(pill.dataset.choice))
-	})
-	// (A click with no pointer before it, from assistive technology: the same.)
+	// A click or a tap on a pill takes its word, once the press ends where it began (a finger sliding off takes
+	// nothing); the press itself takes no focus, so the box keeps it (on a phone its keyboard stays up), as with the
+	// box's other controls.
+	listen(suggestRow, "pointerdown", (event) => event.preventDefault())
+	listen(suggestRow, "mousedown", (event) => event.preventDefault())
 	listen(suggestRow, "click", (event) => {
 		const pill = event.target.closest?.(".pbx-suggest-pill")
-		if (!pill || event.detail > 0) return
+		if (!pill) return
 		event.preventDefault()
 		takeSuggestion(Number(pill.dataset.choice))
 	})
@@ -3960,14 +3959,15 @@ function mount(host, options) {
 		if (keyboardWanted()) ownKeyboard().show(keyboardHooks)
 	})
 
-	listen(editor, "blur", () => {
+	listen(editor, "blur", (event) => {
 		pointerHeld = false
 		root.removeAttribute("data-focus")
 		hideCaret()
 		dismissed = -1
 		hideMentions()
 		ownKeyboard()?.hide?.(keyboardHooks)
-		if (suggesting) drawPills()
+		// (Assistive technology may focus a pill before its click: the pills stay for it.)
+		if (suggesting && !suggestRow.contains(event?.relatedTarget ?? null)) drawPills()
 	})
 
 	listen(editor, "scroll", () => {
@@ -4598,6 +4598,7 @@ function mount(host, options) {
 			}
 			updateReady()
 			layout()
+			if (suggesting) drawPills()
 		}
 		if (state !== "idle") showRecordingTime(label)
 		const action = state === "recording" ? labels.pause : labels.resume
@@ -4628,6 +4629,7 @@ function mount(host, options) {
 			recording.disabled = flag
 			if (flag) hideMentions()
 			applyInputMode()
+			if (suggesting) drawPills()
 		}
 		updateReady()
 	}

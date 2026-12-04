@@ -1657,7 +1657,7 @@ async function steps(page) {
 
 
 	// (What the person wrote comes back as they write it again, as pills above the box: how the word under way ends, then
-	// the next word, followed as typed, taken with Tab or a click, a full stop taking a taken word's space; none once
+	// the next word, followed as typed, taken with Tab or a click, a comma taking a taken word's space; none once
 	// they turn them off in their settings, and back once on again.)
 	await test(page, "suggested words show as pills above the box, followed as typed and taken", async () => {
 		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
@@ -1688,7 +1688,9 @@ async function steps(page) {
 		await page.key("End", "End", 35)
 		await page.send("Input.insertText", {text: "Shall we me"})
 		await page.until(`${likeliest} === "meet"`, "the word under way, finished, as the likeliest pill")
-		// Above the box, outside its text: the text never laid out again for them.
+		// Above the box, outside its text (the text never laid out again for them), once they have come in; the one glass.
+		await page.until(`${row}.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the pills come in")
+		await glassIsOneMaterial(page, ".composer-zone .pbx-suggest")
 		const placed = await page.eval(`(() => {
 			const pills = ${row}.getBoundingClientRect()
 			const box = ${row}.closest(".pbx").getBoundingClientRect()
@@ -1704,8 +1706,8 @@ async function steps(page) {
 		await page.click('[data-e2e="pill"]')
 		await page.until(`${text} === "Shall we meet at "`, "the pill's word taken")
 		assert.ok(await page.eval(`document.activeElement === ${editor}`), "the box keeps the focus")
-		await page.send("Input.insertText", {text: "?"})
-		await page.until(`${text} === "Shall we meet at? "`, "the question mark in the space's place")
+		await page.send("Input.insertText", {text: ","})
+		await page.until(`${text} === "Shall we meet at, "`, "the comma in the space's place")
 		await empty()
 		// Turned off in the settings: no words show, and none are asked of the server.
 		await switchTo(false)
