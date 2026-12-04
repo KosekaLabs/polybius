@@ -1365,6 +1365,7 @@ async function steps(page) {
 			await page.until(`${playing} && !!${mark}`, "the playing mark beside the channel's name")
 		}
 		await play()
+		assert.ok(await page.eval(`!!${mark}.querySelector(".rec-bars") && [...document.querySelectorAll(".play-mark > .rec-bars")].every((b) => b.parentElement.matches(".on"))`), "only a playing mark draws its bars")
 		assert.ok(
 			await page.eval(`(() => { const m = ${mark}, row = m.closest(".side-row"), face = row.querySelector(".ring-frame")
 				if (!face || !(m.compareDocumentPosition(face) & Node.DOCUMENT_POSITION_PRECEDING)) return false
@@ -1380,6 +1381,8 @@ async function steps(page) {
 		await page.eval(`document.querySelector(".voice-stop.on").focus({focusVisible: true})`)
 		await page.key("Enter", "Enter", 13)
 		await page.until(`!${playing} && !${mark}`, "the voice message stopped from the keyboard")
+		// (A hidden mark holds nothing, every entry having one: its bars and its square go once it has faded out.)
+		await page.until(`[...document.querySelectorAll(".play-mark:not(.on)")].every((m) => !m.children.length)`, "the hidden marks empty once faded")
 		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
 		// A press on the mark, from another view than the conversation (the settings): it stops the message, and opens
 		// nothing (the conversation stays away).
