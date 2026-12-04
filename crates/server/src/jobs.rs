@@ -224,9 +224,23 @@ struct Running {
     stop: watch::Sender<Option<String>>,
     /// It was stopped as its agent was taken out of its channel (see `stop_agent_in`): it ends quietly.
     left: bool,
-    /// Whoever asked was told it waits for a place (see `Job::queued`): once is enough.
-    said_queued: bool,
+    /// Whether whoever asked was told it waits for a place (see `Job::queued`).
+    queue: QueueSaid,
 }
+
+/// Whether a piece of work waiting for a place says so (see `Job::queued`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueSaid {
+    /// Not yet.
+    Not,
+    /// Once it has waited `SAY_QUEUED_AFTER`, if it still does.
+    Soon,
+    /// Said (or said already for the same wait, by another of its agent's requests in the same place): once is enough.
+    Said,
+}
+
+/// How long a person's request waits for a place before it says so: a place freed at once needs no word.
+const SAY_QUEUED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Every piece of work under way, waiting ones included.
 static RUNNING: LazyLock<Mutex<Vec<Running>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -282,7 +296,7 @@ impl Job {
             tools: OwnTools::default(),
             stop,
             left: false,
-            said_queued: false,
+            queue: QueueSaid::Not,
         });
         Self { id, place, agent, state: state.clone(), stop: stopped }
     }
@@ -323,20 +337,38 @@ impl Job {
     }
 
     /// It waits for a place among the agents at work (as many are at work as the server's settings allow): its agent
-    /// shows waiting for a place; and, for a person's request (`tell`), whoever asked is told why in the place, once
-    /// (Polybius's notice), however many times it waits.
+    /// shows waiting for a place; and, for a person's request (`tell`) still waiting `SAY_QUEUED_AFTER` later, whoever
+    /// asked is told why in the place (Polybius's notice, notifying nobody), once for the wait, however many of the
+    /// agent's requests there wait with it.
     pub fn queued(&self, tell: bool) {
         self.update(|job| {
             job.waiting = true;
             job.queued = true;
         });
-        let first = {
+        let first = tell && {
             let mut list = running();
-            list.iter_mut().find(|r| r.id == self.id).is_some_and(|r| tell && !std::mem::replace(&mut r.said_queued, true))
+            list.iter_mut().find(|r| r.id == self.id && r.queue == QueueSaid::Not).map(|r| r.queue = QueueSaid::Soon).is_some()
         };
         if first {
-            let (state, place, agent) = (self.state.clone(), self.place, self.agent);
-            tokio::spawn(async move { say_queued(&state, place, agent).await });
+            let (state, place, agent, id) = (self.state.clone(), self.place, self.agent, self.id);
+            tokio::spawn(async move {
+                tokio::time::sleep(SAY_QUEUED_AFTER).await;
+                // (Still waiting, and not said yet for this wait by another of the agent's requests in the same place.)
+                let say = {
+                    let mut list = running();
+                    let said = list.iter().any(|r| {
+                        r.id != id && r.queue == QueueSaid::Said && r.job.queued && r.job.user_id == agent
+                            && (r.job.channel_id, r.job.thread_root) == place
+                    });
+                    list.iter_mut().find(|r| r.id == id && r.job.queued).is_some_and(|r| {
+                        r.queue = QueueSaid::Said;
+                        !said
+                    })
+                };
+                if say {
+                    say_queued(&state, place, agent).await;
+                }
+            });
         }
     }
 
@@ -623,7 +655,8 @@ pub fn step(kind: &ToolKind) -> String {
 }
 
 /// Says in `place` that its agent waits for a place among the agents at work, and why: as many are at work as the
-/// server's settings allow (Server → Settings, "Agents at work at once"), and it starts once one of them is done.
+/// server's settings allow (Server → Settings, "Agents at work at once"), and it starts once one of them is done. A
+/// notice nobody is notified of: whoever asked is there, waiting.
 async fn say_queued(state: &AppState, place: Place, agent: Id) {
     let Ok(Some(agent)) = crate::auth::user_by_id(&state.db, agent).await else { return };
     let said = polybius_protocol::words::words(
@@ -631,7 +664,7 @@ async fn say_queued(state: &AppState, place: Place, agent: Id) {
          soon as one of them is done.",
     )
     .with("agent", &agent.display_name);
-    if let Err(e) = crate::chat::post_notice(state, place.0, &agent, place.1, &said.into()).await {
+    if let Err(e) = crate::chat::post_quiet_notice(state, place.0, &agent, place.1, &said.into()).await {
         tracing::warn!("Could not say that {} waits for a place: {e}", agent.username);
     }
 }
@@ -796,7 +829,7 @@ mod tests {
             tools: OwnTools::default(),
             stop: sender,
             left: false,
-            said_queued: false,
+            queue: QueueSaid::Not,
         });
         running().push(Running {
             id: other_id,
@@ -806,7 +839,7 @@ mod tests {
             tools: OwnTools::default(),
             stop: elsewhere,
             left: false,
-            said_queued: false,
+            queue: QueueSaid::Not,
         });
         let form = || Json(StopAgent { channel_id, thread_root: None, id: None });
         // Not even the one who asked for it.
@@ -845,7 +878,7 @@ mod tests {
             };
             let audience = vec![u(41)];
             let tools = OwnTools::default();
-            (Running { id: job.id, workspace: u(1), job, audience, tools, stop, left: false, said_queued: false }, stopped)
+            (Running { id: job.id, workspace: u(1), job, audience, tools, stop, left: false, queue: QueueSaid::Not }, stopped)
         };
         // Agent 40 at work in two places (one with a second piece waiting its turn there), agent 50 in one.
         let (a, a_stopped) = piece(u(40), crate::ids::c(7), None, false);
