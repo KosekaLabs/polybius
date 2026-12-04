@@ -22,7 +22,8 @@
 // only. The layer is a child of the field, which itself carries no mask, filter or opacity: a backdrop filter only sees
 // what lies behind its nearest ancestor that has one. Every colour is a theme token, so a change of theme needs no
 // repaint.
-// A field over a scroller blurs only while the scroller's content passes under it, and rests otherwise, its tint alone
+//
+// A field over a scroller blurs only while the scroller's content passes under it, and rests otherwise, with no blur
 // (`restOver`).
 //
 // The classes put on the elements (fog-field, fog-layer, fog-band, fog-fade, fog-soft) are styled in styles.css. The
@@ -105,36 +106,43 @@ class Ramp {
 
 // A field over a scroller (a pane's bar over its sibling `.under-bars`, which leaves room under the bar when scrolled to
 // its end; a band over its scroller's edge) rests while nothing of the scroller's content passes under it:
-// `data-resting`, which keeps its tint and drops its blur (styles.css, `.fog-field[data-resting]`). Under a resting
-// field lies only the pane's own glass, which looks the same blurred or not; and a browser drawing in software no longer
-// works out a blur over the whole field at every frame, a cost that grows with the field (each pill in the sidebar's
-// header makes its field taller). The content comes in under the field at its inner edge, where its ramp is clear: the
-// blur comes back there, unseen. Upper fields rest at the scroller's top, lower ones at its bottom. Kept as it scrolls,
-// as it and its content change size, and as the field does (`measure`, called as the field is laid out again). Null
-// when a bar has no such scroller.
-function restOver(field, upper, scroller) {
-	scroller ??= [...(field.parentElement?.children || [])].find((c) => c !== field && c.classList.contains("under-bars"))
-	if (!scroller) return null
-	// (Where the field's inner edge lies in the scroller's box, and the room the scroller leaves there: measured as they
-	// change size, so a scroll reads only the scroller's offsets.)
+// `data-resting`, which drops its blur and keeps its tint, if it has one (styles.css, `.fog-field[data-resting]`). Under
+// a resting field lies only the pane's own glass, the same to the eye blurred or not; and a browser drawing in software
+// no longer works out a blur over the whole field at every frame, a cost that grows with the field (each pill in the
+// sidebar's header makes its field taller). The content comes in under the field at its inner edge, where its ramp is
+// clear: the blur comes back there, unseen. Upper fields rest at the scroller's top, lower ones at its bottom.
+//
+// Where the content lies is read from the scroller's offsets and its padding, the room it leaves: at each scroll, as
+// its content's height changes (its children's sizes, children coming and going), and as the field or the scroller
+// changes size (`measure`, called as the field is laid out again). A bar finds its scroller again as its siblings come
+// and go (a page's "Loading…" giving way to its text). (What moves within the content without changing a size, a
+// transform, a margin, is not followed: nothing in the app moves under a bar that way.) Null when a bar is not over a
+// scroller and never can be: no parent.
+function restOver(field, upper, given) {
+	const parent = field.parentElement
+	if (!given && !parent) return null
+	let scroller = null
+	// (Where the field's inner edge lies in the scroller's box: measured as either changes size, so a scroll reads only
+	// the scroller's offsets and its padding.)
 	let edge = 0
-	let room = 0
+	const rest = (value) => {
+		if (value !== field.hasAttribute("data-resting")) field.toggleAttribute("data-resting", value)
+	}
 	const mark = () => {
+		if (!scroller) return rest(false)
+		const style = getComputedStyle(scroller)
+		const room = parseFloat(upper ? style.paddingTop : style.paddingBottom) || 0
 		const content = upper ? room - scroller.scrollTop : scroller.scrollHeight - room - scroller.scrollTop
-		const rest = upper ? content >= edge - 1 : content <= edge + 1
-		if (rest !== field.hasAttribute("data-resting")) field.toggleAttribute("data-resting", rest)
+		rest(upper ? content >= edge - 1 : content <= edge + 1)
 	}
 	const measure = () => {
+		if (!scroller) return rest(false)
 		const f = field.getBoundingClientRect()
 		const s = scroller.getBoundingClientRect()
-		const style = getComputedStyle(scroller)
 		const top = s.top + scroller.clientTop
 		edge = upper ? f.bottom - top : f.top - top
-		room = parseFloat(upper ? style.paddingTop : style.paddingBottom) || 0
 		mark()
 	}
-	scroller.addEventListener("scroll", mark, {passive: true})
-	const unwatchScroller = watchSize(scroller, measure)
 	// (Its content's height: each child's size, and children coming and going.)
 	const unwatchChildren = new Map()
 	const children = () => {
@@ -143,18 +151,40 @@ function restOver(field, upper, scroller) {
 			unwatch()
 			unwatchChildren.delete(child)
 		}
-		for (const child of scroller.children) if (!unwatchChildren.has(child)) unwatchChildren.set(child, watchSize(child, mark))
+		if (scroller) for (const child of scroller.children) if (!unwatchChildren.has(child)) unwatchChildren.set(child, watchSize(child, mark))
 		mark()
 	}
 	const list = new MutationObserver(children)
-	list.observe(scroller, {childList: true})
-	children()
-	return {
-		measure,
-		stop() {
+	let unwatchScroller = null
+	const bind = () => {
+		const found = given || [...parent.children].find((c) => c !== field && c.classList.contains("under-bars")) || null
+		if (found === scroller) return
+		if (scroller) {
 			scroller.removeEventListener("scroll", mark)
 			unwatchScroller()
 			list.disconnect()
+		}
+		scroller = found
+		if (scroller) {
+			scroller.addEventListener("scroll", mark, {passive: true})
+			unwatchScroller = watchSize(scroller, measure)
+			list.observe(scroller, {childList: true})
+		}
+		children()
+		measure()
+	}
+	const siblings = given ? null : new MutationObserver(bind)
+	siblings?.observe(parent, {childList: true})
+	bind()
+	return {
+		measure,
+		stop() {
+			siblings?.disconnect()
+			list.disconnect()
+			if (scroller) {
+				scroller.removeEventListener("scroll", mark)
+				unwatchScroller()
+			}
 			for (const unwatch of unwatchChildren.values()) unwatch()
 			field.removeAttribute("data-resting")
 		},
