@@ -909,7 +909,7 @@ async function steps(page) {
 		await page.click('[data-e2e="search-clear"]')
 		await page.until(`!document.querySelector(".search-past")`, "the searches cleared again")
 		const {said: left} = await api(page, "GET", "/api/search/history")
-		assert.deepEqual(left, [], "the server still keeps searches once cleared")
+		assert.deepEqual(left, {searches: [], more: false}, "the server still keeps searches once cleared")
 		// Back to the conversation; the pill opens Search too.
 		await page.key("Escape", "Escape", 27)
 		await page.until(`!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0`, "the conversation again")
