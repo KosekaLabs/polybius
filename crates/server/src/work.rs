@@ -95,8 +95,10 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
 }
 
 /// Sends Polybius's own word for `asker` (following up their request of the message `request`, if any) in `channel`'s
-/// place `at` into the agent's live session, waking it if idle (see `session::message_for`), logged as `kind` (`job` or
-/// `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether it went in.
+/// place `at` into the agent's live session while it is at work, holding its place among the agents at work (see
+/// `session::message_at_work`), logged as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`;
+/// `note` otherwise). Answers whether it went in: an idle session is woken through `resident_told`, which waits for a
+/// place first, as a person's request does.
 pub async fn message_session_as(
     at: crate::jobs::Place,
     agent: Id,
@@ -106,7 +108,7 @@ pub async fn message_session_as(
     text: &str,
     kind: &str,
 ) -> bool {
-    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await
+    session::message_at_work(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await.unwrap_or(false)
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
