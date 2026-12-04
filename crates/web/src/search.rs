@@ -6,7 +6,7 @@
 //! kind alone. A result opens where it is: the conversation at the message (its thread for a reply), the file in its
 //! channel's repository, the commit in its history, a party's direct conversation, a channel.
 
-use polybius_protocol::{ChannelKind, FoundCommit, FoundFile, Id, Message, PastSearch, SearchResults, User};
+use polybius_protocol::{ChannelKind, FoundCommit, FoundFile, Id, Message, PastSearch, RecentSearches, SearchResults, User};
 use sycamore::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -92,7 +92,7 @@ pub fn shortcut(store: Store) {
 fn keep_search(store: Store, query: String) {
     spawn_local(async move {
         let form = polybius_protocol::KeepSearch { query };
-        match api::post::<Vec<PastSearch>>("/api/search/history", &form).await {
+        match api::post::<RecentSearches>("/api/search/history", &form).await {
             Ok(past) => store.set_search_history(past),
             Err(e) => store.fail(e),
         }
@@ -103,18 +103,74 @@ fn keep_search(store: Store, query: String) {
 fn forget_search(store: Store, id: Option<Id>) {
     spawn_local(async move {
         let path = id.map_or_else(|| "/api/search/history".to_owned(), |id| format!("/api/search/history/{id}"));
-        match api::delete::<Vec<PastSearch>>(&path).await {
+        match api::delete::<RecentSearches>(&path).await {
             Ok(past) => store.set_search_history(past),
             Err(e) => store.fail(e),
         }
     });
 }
 
+/// The past searches listed beyond the latest the server tells (`RecentSearches`), asked with "Show more": the older
+/// ones, and whether more are kept beyond them.
+#[derive(Clone, Copy)]
+struct Older {
+    searches: Signal<Vec<PastSearch>>,
+    more: Signal<Option<bool>>,
+}
+
+impl Older {
+    fn new() -> Self {
+        Self { searches: create_signal(Vec::new()), more: create_signal(None) }
+    }
+
+    /// What lists: the latest, then the older ones asked for that come after them (one forgotten or made again
+    /// elsewhere meanwhile, listed once, where it is now), and whether more follow.
+    fn with(self, latest: &RecentSearches) -> (Vec<PastSearch>, bool) {
+        let mut all = latest.searches.clone();
+        let last = all.last().map(|p| p.searched_at);
+        let older = self.searches.get_clone();
+        let after = |p: &&PastSearch| last.is_some_and(|last| p.searched_at < last) && !all.iter().any(|q| q.id == p.id);
+        let follow: Vec<PastSearch> = older.iter().filter(after).cloned().collect();
+        all.extend(follow);
+        let more = self.more.get().unwrap_or(latest.more);
+        (all, more)
+    }
+
+    /// The next ones, older than the last listed (`GET /api/search/history?before=`).
+    fn show_more(self, store: Store, listed: &[PastSearch]) {
+        let Some(before) = listed.last().map(|p| p.searched_at) else { return };
+        spawn_local(async move {
+            match api::get::<RecentSearches>(&format!("/api/search/history?before={before}")).await {
+                Ok(page) if self.searches.is_alive() => {
+                    self.searches.update(|o| {
+                        o.retain(|p| p.searched_at > before);
+                        o.extend(page.searches);
+                    });
+                    self.more.set(Some(page.more));
+                }
+                Ok(_) => {}
+                Err(e) => store.fail(e),
+            }
+        });
+    }
+
+    fn forget(self, id: Option<Id>) {
+        match id {
+            Some(id) => self.searches.update(|o| o.retain(|p| p.id != id)),
+            None => {
+                self.searches.set(Vec::new());
+                self.more.set(None);
+            }
+        }
+    }
+}
+
 /// The person's past searches, the latest first, while the field is empty: each made again with a press, or forgotten
-/// with its cross; Clear forgets them all.
-fn history(store: Store, past: Vec<PastSearch>, again: impl Fn(String) + Copy + 'static) -> View {
+/// with its cross; Clear forgets them all. The latest are listed (`RECENT_SEARCHES`), and "Show more" lists the next.
+fn history(store: Store, past: Vec<PastSearch>, more: bool, older: Older, again: impl Fn(String) + Copy + 'static) -> View {
     let rows = past
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|p| {
             let (id, query) = (p.id, p.query);
             let chosen = query.clone();
@@ -131,20 +187,36 @@ fn history(store: Store, past: Vec<PastSearch>, again: impl Fn(String) + Copy + 
                         class="btn btn-icon btn-small search-forget",
                         aria-label=label,
                         title=tip,
-                        on:click=move |_| forget_search(store, Some(id)),
+                        on:click=move |_| {
+                            older.forget(Some(id));
+                            forget_search(store, Some(id));
+                        },
                     ) { (icon("close", "h-4 w-4")) }
                 }
             }
         })
         .collect::<Vec<_>>();
     let rows = View::from(rows);
+    let show_more = if more {
+        view! {
+            button(r#type="button", class="btn btn-small mt-1", on:click=move |_| older.show_more(store, &past)) {
+                (tr("Show more"))
+            }
+        }
+    } else {
+        view! {}
+    };
     view! {
         section(class="search-section") {
             div(class="flex items-center justify-between gap-1 px-1") {
                 h2(class="section-label") { (tr("Recent searches")) }
-                button(r#type="button", class="btn btn-small", on:click=move |_| forget_search(store, None)) { (tr("Clear")) }
+                button(r#type="button", class="btn btn-small", on:click=move |_| {
+                    older.forget(None);
+                    forget_search(store, None);
+                }) { (tr("Clear")) }
             }
             div(class="space-y-1/5") { (rows) }
+            (show_more)
         }
     }
 }
@@ -368,6 +440,8 @@ pub fn SearchView() -> View {
         keep_search(store, text);
     };
 
+    let older = Older::new();
+
     let words = create_memo(move || query.with(|q| words_of(q)));
     // The parties and the channels, from the page: a name, a handle or a topic holding every word.
     let parties = create_memo(move || {
@@ -587,8 +661,8 @@ pub fn SearchView() -> View {
     };
     let body = move || {
         if words.with(Vec::is_empty) {
-            let past = store.search_history.get_clone();
-            if past.is_empty() {
+            let latest = store.search_history.get_clone();
+            if latest.searches.is_empty() {
                 return view! {
                     div(class="search-empty") {
                         (icon("magnifier", "h-8 w-8"))
@@ -596,7 +670,8 @@ pub fn SearchView() -> View {
                     }
                 };
             }
-            return history(store, past, again);
+            let (past, more) = older.with(&latest);
+            return history(store, past, more, older, again);
         }
         let (m, f, c, p) = counts();
         let none = results.with(Option::is_some) && !searching.get() && m + f + c + p == 0;

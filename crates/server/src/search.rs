@@ -8,7 +8,9 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use polybius_protocol::{Channel, Event, FoundCommit, FoundFile, Id, KeepSearch, PastSearch, SearchResults};
+use polybius_protocol::{
+    Channel, Event, FoundCommit, FoundFile, Id, KeepSearch, PastSearch, RECENT_SEARCHES, RecentSearches, SearchResults, Timestamp,
+};
 use serde::Deserialize;
 
 use crate::{
@@ -155,29 +157,48 @@ async fn commits_in(state: &AppState, repo: &std::path::Path, head: &str, words:
 /// The longest search kept, in characters (as long as one may ask).
 const LONGEST: usize = 200;
 
-/// The person's past searches, the latest first.
-async fn past(state: &AppState, me: Id) -> ApiResult<Vec<PastSearch>> {
+/// The person's past searches, the latest first, older than `before` if given: `RECENT_SEARCHES` at most, and whether
+/// older ones are kept beyond them.
+async fn past(state: &AppState, me: Id, before: Option<Timestamp>) -> ApiResult<RecentSearches> {
     let conn = state.db.conn().await;
+    let most = i64::try_from(RECENT_SEARCHES + 1).unwrap_or(i64::MAX);
     let mut rows = conn
-        .query("SELECT id, query, searched_at FROM search_history WHERE user_id = ?1 ORDER BY searched_at DESC, id", [me])
+        .query(
+            "SELECT id, query, searched_at FROM search_history WHERE user_id = ?1 AND searched_at < ?2
+             ORDER BY searched_at DESC, id LIMIT ?3",
+            (me, before.unwrap_or(i64::MAX), most),
+        )
         .await?;
-    let mut all = Vec::new();
+    let mut searches = Vec::new();
     while let Some(row) = rows.next().await? {
-        all.push(PastSearch { id: row.id(0)?, query: row.get(1)?, searched_at: row.get(2)? });
+        searches.push(PastSearch { id: row.id(0)?, query: row.get(1)?, searched_at: row.get(2)? });
     }
-    Ok(all)
+    let more = searches.len() > RECENT_SEARCHES;
+    searches.truncate(RECENT_SEARCHES);
+    Ok(RecentSearches { searches, more })
 }
 
-/// Their past searches now, to every device of theirs at once, and as the answer.
-async fn told(state: &AppState, me: Id) -> ApiResult<Json<Vec<PastSearch>>> {
-    let all = past(state, me).await?;
-    state.live.send(Some(vec![me]), Event::SearchHistory(all.clone()));
-    Ok(Json(all))
+/// Their latest searches now, to every device of theirs at once, and as the answer.
+async fn told(state: &AppState, me: Id) -> ApiResult<Json<RecentSearches>> {
+    let latest = past(state, me, None).await?;
+    state.live.send(Some(vec![me]), Event::SearchHistory(latest.clone()));
+    Ok(Json(latest))
 }
 
-/// `GET /api/search/history`: the person's past searches, the latest first.
-pub async fn history(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<PastSearch>>> {
-    Ok(Json(past(&state, me.id).await?))
+/// What `GET /api/search/history` takes: the moment to list the searches before (the last one listed), if not the
+/// latest.
+#[derive(Deserialize)]
+pub struct Older {
+    before: Option<Timestamp>,
+}
+
+/// `GET /api/search/history`: the person's latest searches, the latest first; with `before`, the next ones, older.
+pub async fn history(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Query(older): Query<Older>,
+) -> ApiResult<Json<RecentSearches>> {
+    Ok(Json(past(&state, me.id, older.before).await?))
 }
 
 /// `POST /api/search/history`: keeps a search the person made (its words, as they wrote them, spaces tidied): made
@@ -187,7 +208,7 @@ pub async fn keep(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Json(form): Json<KeepSearch>,
-) -> ApiResult<Json<Vec<PastSearch>>> {
+) -> ApiResult<Json<RecentSearches>> {
     let query = form.query.split_whitespace().collect::<Vec<_>>().join(" ");
     if query.is_empty() {
         return Err(ApiError::BadRequest("Nothing to keep: the search is empty.".into()));
@@ -221,7 +242,7 @@ pub async fn forget(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
-) -> ApiResult<Json<Vec<PastSearch>>> {
+) -> ApiResult<Json<RecentSearches>> {
     {
         let conn = state.db.conn().await;
         conn.execute("DELETE FROM search_history WHERE id = ?1 AND user_id = ?2", (id, me.id)).await?;
@@ -230,7 +251,7 @@ pub async fn forget(
 }
 
 /// `DELETE /api/search/history`: forgets all of the person's past searches.
-pub async fn clear(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<PastSearch>>> {
+pub async fn clear(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<RecentSearches>> {
     {
         let conn = state.db.conn().await;
         conn.execute("DELETE FROM search_history WHERE user_id = ?1", [me.id]).await?;
@@ -244,15 +265,16 @@ mod tests {
 
     #[tokio::test]
     async fn each_person_keeps_their_own_searches_the_latest_first() {
-        use axum::extract::{Path, State};
-        use polybius_protocol::KeepSearch;
+        use axum::extract::{Path, Query, State};
+        use polybius_protocol::{KeepSearch, RECENT_SEARCHES, RecentSearches};
 
-        use super::{clear, forget, history, keep};
+        use super::{Older, clear, forget, history, keep};
         use crate::auth::CurrentUser;
         let (state, data, users) = crate::agent_tools::tests::workspace("search-history").await;
         let (ada, bo) = (users[0].clone(), users[1].clone());
         let said = |words: &str| axum::Json(KeepSearch { query: words.to_owned() });
-        let kept = |all: &[polybius_protocol::PastSearch]| all.iter().map(|p| p.query.clone()).collect::<Vec<_>>();
+        let kept = |now: &RecentSearches| now.searches.iter().map(|p| p.query.clone()).collect::<Vec<_>>();
+        let latest = || Query(Older { before: None });
         let now = keep(State(state.clone()), CurrentUser(ada.clone()), said("release  day")).await.unwrap().0;
         assert_eq!(kept(&now), ["release day"]);
         let now = keep(State(state.clone()), CurrentUser(ada.clone()), said("plans")).await.unwrap().0;
@@ -260,23 +282,38 @@ mod tests {
         // Made again, a search comes back first, once (its spaces tidied), as written this time (letters' case aside).
         let now = keep(State(state.clone()), CurrentUser(ada.clone()), said(" Release day ")).await.unwrap().0;
         assert_eq!(kept(&now), ["Release day", "plans"]);
+        assert!(!now.more);
         assert!(keep(State(state.clone()), CurrentUser(ada.clone()), said("   ")).await.is_err(), "an empty search");
         // Bo's are his alone, and Ada's are no business of his.
-        assert!(history(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0.is_empty());
-        assert!(forget(State(state.clone()), CurrentUser(bo.clone()), Path(now[0].id)).await.unwrap().0.is_empty());
-        assert_eq!(kept(&history(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0), ["Release day", "plans"]);
+        assert!(history(State(state.clone()), CurrentUser(bo.clone()), latest()).await.unwrap().0.searches.is_empty());
+        let ids: Vec<_> = now.searches.iter().map(|p| p.id).collect();
+        assert!(forget(State(state.clone()), CurrentUser(bo.clone()), Path(ids[0])).await.unwrap().0.searches.is_empty());
+        let ada_now = history(State(state.clone()), CurrentUser(ada.clone()), latest()).await.unwrap().0;
+        assert_eq!(kept(&ada_now), ["Release day", "plans"]);
         // One forgotten, then all.
-        let now = forget(State(state.clone()), CurrentUser(ada.clone()), Path(now[1].id)).await.unwrap().0;
+        let now = forget(State(state.clone()), CurrentUser(ada.clone()), Path(ids[1])).await.unwrap().0;
         assert_eq!(kept(&now), ["Release day"]);
-        assert!(clear(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0.is_empty());
-        // Every search is kept, however many, until its person forgets it: none goes by itself.
+        assert!(clear(State(state.clone()), CurrentUser(ada.clone())).await.unwrap().0.searches.is_empty());
+        // Every search is kept, however many, until its person forgets it: none goes by itself. They are listed
+        // `RECENT_SEARCHES` at a time, the latest first, each listing saying whether older ones follow.
         for n in 0..120 {
             let now = keep(State(state.clone()), CurrentUser(bo.clone()), said(&format!("search {n}"))).await.unwrap().0;
-            assert_eq!(now[0].query, format!("search {n}"));
+            assert_eq!(now.searches[0].query, format!("search {n}"));
         }
-        let all = history(State(state.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        let mut all = Vec::new();
+        let mut before = None;
+        loop {
+            let page = history(State(state.clone()), CurrentUser(bo.clone()), Query(Older { before })).await.unwrap().0;
+            assert!(page.searches.len() <= RECENT_SEARCHES);
+            before = page.searches.last().map(|p| p.searched_at);
+            all.extend(kept(&page));
+            if !page.more {
+                break;
+            }
+        }
         assert_eq!(all.len(), 120);
-        assert_eq!(all.last().map(|p| p.query.as_str()), Some("search 0"), "the oldest went");
+        assert_eq!(all.first().map(String::as_str), Some("search 119"));
+        assert_eq!(all.last().map(String::as_str), Some("search 0"), "the oldest is still kept");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -296,7 +296,7 @@ pub struct Store {
     /// Whether the person turned the suggestions in the message box off for themselves (`suggest`).
     pub suggestions_off: Signal<bool>,
     /// One's past searches, the latest first (`search::history`), the same on every device of one's.
-    pub search_history: Signal<Vec<polybius_protocol::PastSearch>>,
+    pub search_history: Signal<polybius_protocol::RecentSearches>,
     /// The workspaces one is in (this one among them), for the switcher.
     pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
@@ -566,7 +566,7 @@ impl Store {
             channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
             suggestions_off: create_signal(false),
-            search_history: create_signal(Vec::new()),
+            search_history: create_signal(polybius_protocol::RecentSearches::default()),
             workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
             invite: create_signal(None),
@@ -742,7 +742,7 @@ impl Store {
 
     /// One's past searches as the server says them now, set only when they changed: the same searches told twice (the
     /// answer to a search kept, then the live event of it) never draw the list anew, under a pointer about to press one.
-    pub fn set_search_history(&self, past: Vec<polybius_protocol::PastSearch>) {
+    pub fn set_search_history(&self, past: polybius_protocol::RecentSearches) {
         if self.search_history.with_untracked(|now| *now != past) {
             self.search_history.set(past);
         }
@@ -875,7 +875,7 @@ impl Store {
             if let Ok(suggestions) = api::get::<polybius_protocol::Suggestions>("/api/suggestions").await {
                 off.set(suggestions.off_for_me);
             }
-            if let Ok(past) = api::get::<Vec<polybius_protocol::PastSearch>>("/api/search/history").await {
+            if let Ok(past) = api::get::<polybius_protocol::RecentSearches>("/api/search/history").await {
                 searched.set(past);
             }
         });
