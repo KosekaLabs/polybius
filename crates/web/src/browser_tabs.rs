@@ -171,15 +171,23 @@ pub fn agent_tabs(store: Store, agent: Id) -> ReadSignal<Vec<BrowserTab>> {
     if first {
         read(store, agent);
     }
+    // (The last view gone, its list goes too: one showing them again later reads them anew, never shows a stale list
+    // meanwhile, tabs closed since included.)
     on_cleanup(move || {
-        WATCHED.with_borrow_mut(|all| {
-            if let Some((views, _)) = all.get_mut(&agent) {
-                *views -= 1;
-                if *views == 0 {
-                    all.remove(&agent);
-                }
+        let last = WATCHED.with_borrow_mut(|all| {
+            let Some((views, _)) = all.get_mut(&agent) else { return false };
+            *views -= 1;
+            let last = *views == 0;
+            if last {
+                all.remove(&agent);
             }
+            last
         });
+        if last && store.browser_tabs.is_alive() && store.browser_tabs.with_untracked(|all| all.contains_key(&agent)) {
+            store.browser_tabs.update(|all| {
+                all.remove(&agent);
+            });
+        }
     });
     create_selector(move || store.browser_tabs.with(|all| all.get(&agent).cloned().unwrap_or_default()))
 }

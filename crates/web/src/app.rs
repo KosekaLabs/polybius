@@ -456,9 +456,10 @@ pub fn App() -> View {
     });
     close_on_escape(store);
     // (An agent's browser shows in its conversation alone: another opened, it is hidden, and does not come back by
-    // itself.)
+    // itself. The same one opened again, from a notification or its entry, changes nothing.)
+    let conversation = create_selector(move || store.current.get());
     create_effect(move || {
-        store.current.track();
+        conversation.track();
         if store.browser_shown.get_untracked().is_some() {
             store.browser_shown.set(None);
         }
