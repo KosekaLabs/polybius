@@ -2782,11 +2782,13 @@ function mount(host, options) {
 		if (lifting || !focused()) return hideCaret()
 		const drawn = !(isTouch() && !drawsCaret)
 		const selection = selectionInEditor()
-		if (!selection || (drawn && !selection.isCollapsed) || (!drawn && !reveal)) return hideCaret()
+		if (!selection || (drawn && !selection.isCollapsed && !reveal) || (!drawn && !reveal)) return hideCaret()
 		const state = scan()
 		const offset = offsetOf(state, selection.focusNode, selection.focusOffset)
 		let spot = caretSpot(state, offset)
-		if (!drawn) {
+		// (A selection draws no caret, nor does a box that draws none: `reveal` still brings the selection's moving end
+		// into view, as the browser does.)
+		if (!drawn || !selection.isCollapsed) {
 			keepInView(spot)
 			return hideCaret()
 		}
