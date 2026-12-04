@@ -110,9 +110,10 @@ pub(crate) async fn wake_kept(
         if let Some(id) = kept {
             crate::told::retried(state, id, true).await;
         }
-        return Ok("into your session, now (woken if it was idle)");
+        return Ok("into your session, now, into its turn under way");
     }
-    // Its session is not live (or is ending): it starts for it, once the one ending has closed.
+    // Its session is idle (it takes a place first, as a person's request does), not live, or ending (it starts for it,
+    // once the one ending has closed).
     let what = "a note from Polybius";
     let Some((own, config)) = crate::told::as_agent(state, agent, what).await else {
         return Err(NotGiven::dropped("Polybius cannot start a session of yours now (you cannot work: see `session`)."));
@@ -149,5 +150,5 @@ pub(crate) async fn wake_kept(
             }
         }
     });
-    Ok("into your session, which starts for it now")
+    Ok("into your session, once it holds a place among the agents at work (it starts for it if none is live)")
 }

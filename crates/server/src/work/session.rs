@@ -1097,7 +1097,13 @@ pub async fn resident_told(
         // could not go in.
         let took = match ours(at) {
             None => false,
-            Some(handle) if handle.shared().slot.is_some() => message_for(at, channel, asker, request, words, kind).await,
+            Some(handle) if handle.shared().slot.is_some() => {
+                match message_at_work(at, channel, asker, request, words, kind).await {
+                    Some(took) => took,
+                    // (Gone idle meanwhile, its place given back: looked at again.)
+                    None => continue,
+                }
+            }
             Some(handle) => match slot.take() {
                 // (None waited for, for a session that takes nothing more: it closes first, below.)
                 None if !takes_words(at).await => false,
@@ -1737,6 +1743,33 @@ pub(super) async fn message_for(at: Seat, channel: &Channel, asker: &User, reque
     handle.look_back_in(at.place.0);
     handle.works_for(at, channel, asker, None);
     message(at, text, kind, told_ask(kind, at, asker.id, request)).await
+}
+
+/// `message_for`, only into a session at work, holding its place: the words are counted under the same look at its
+/// place, so that it cannot go idle and give the place back before they are in (they would start a turn past the
+/// limit of agents at work). Answers whether they went in, or none when the session holds no place (idle: the words
+/// wait for a place, see `resident_told`).
+pub(super) async fn message_at_work(
+    at: Seat,
+    channel: &Channel,
+    asker: &User,
+    request: Option<Id>,
+    text: &str,
+    kind: &str,
+) -> Option<bool> {
+    let handle = ours(at)?;
+    {
+        let mut shared = handle.shared();
+        shared.slot.as_ref()?;
+        shared.pending += 1;
+    }
+    let took = message_for(at, channel, asker, request, text, kind).await;
+    {
+        let mut shared = handle.shared();
+        shared.pending = shared.pending.saturating_sub(1);
+    }
+    let _ = handle.notes.send(Note::Settle);
+    Some(took)
 }
 
 /// Whether the agent's live session (`at`'s agent's) takes words for `at`'s place: not while it is ending, nor in a
