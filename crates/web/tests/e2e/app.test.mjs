@@ -1394,6 +1394,9 @@ async function steps(page) {
 		assert.ok(await page.eval(inSettings), "the press on the mark opened the conversation")
 		await page.click(own)
 		await page.until(`!(${inSettings}) && !!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`, "the conversation again")
+		// (The pointer away from one's own pill, over a word of the sidebar that shows nothing under it: left there, the
+		// pill and its gear stay lit by it, which the steps after measure.)
+		await page.hover(".side-heading .section-label")
 	})
 
 	// (The transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
