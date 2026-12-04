@@ -740,6 +740,14 @@ impl Store {
         });
     }
 
+    /// One's past searches as the server says them now, set only when they changed: the same searches told twice (the
+    /// answer to a search kept, then the live event of it) never draw the list anew, under a pointer about to press one.
+    pub fn set_search_history(&self, past: Vec<polybius_protocol::PastSearch>) {
+        if self.search_history.with_untracked(|now| *now != past) {
+            self.search_history.set(past);
+        }
+    }
+
     /// Asks the server again whether the person has a terminal, as their powers change: taken away, it goes at once (and
     /// with it the Server pill, when nothing else of the server is theirs); granted, it comes once the server says
     /// terminals are on.
@@ -1554,7 +1562,7 @@ impl Store {
             }
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::SuggestionsChanged(suggestions) => self.suggestions_off.set(suggestions.off_for_me),
-            Event::SearchHistory(past) => self.search_history.set(past),
+            Event::SearchHistory(past) => self.set_search_history(past),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();

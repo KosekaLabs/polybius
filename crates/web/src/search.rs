@@ -93,7 +93,7 @@ fn keep_search(store: Store, query: String) {
     spawn_local(async move {
         let form = polybius_protocol::KeepSearch { query };
         match api::post::<Vec<PastSearch>>("/api/search/history", &form).await {
-            Ok(past) => store.search_history.set(past),
+            Ok(past) => store.set_search_history(past),
             Err(e) => store.fail(e),
         }
     });
@@ -104,7 +104,7 @@ fn forget_search(store: Store, id: Option<Id>) {
     spawn_local(async move {
         let path = id.map_or_else(|| "/api/search/history".to_owned(), |id| format!("/api/search/history/{id}"));
         match api::delete::<Vec<PastSearch>>(&path).await {
-            Ok(past) => store.search_history.set(past),
+            Ok(past) => store.set_search_history(past),
             Err(e) => store.fail(e),
         }
     });
@@ -326,12 +326,20 @@ pub fn SearchView() -> View {
             }
         });
     };
+    // What was typed last: a pause ended asks only if nothing came after it (more typing, or a past search chosen).
+    let typed = create_signal(0_u32);
     let on_input = move |e: web_sys::Event| {
         let Some(field) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
         let text = field.value();
         query.set(text.clone());
+        let n = typed.get_untracked().wrapping_add(1);
+        typed.set(n);
         let ask = ask;
-        *pause.borrow_mut() = Some(gloo_timers::callback::Timeout::new(PAUSE_MS, move || ask(text)));
+        *pause.borrow_mut() = Some(gloo_timers::callback::Timeout::new(PAUSE_MS, move || {
+            if typed.get_untracked() == n {
+                ask(text);
+            }
+        }));
     };
     // A search is kept in the person's history once it served: Enter pressed in the field, or a result opened.
     let keep = move || {
@@ -347,8 +355,10 @@ pub fn SearchView() -> View {
             keep();
         }
     };
-    // A past search, chosen again: in the field, and asked at once.
+    // A past search, chosen again: in the field, and asked at once (what was typed before and still waited for its
+    // pause, the field emptied a moment ago say, is let go: its answer would take the place of this one's).
     let again = move |text: String| {
+        typed.update(|n| *n = n.wrapping_add(1));
         if let Some(input) = field.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlInputElement>().ok()) {
             input.set_value(&text);
             let _ = input.focus();
