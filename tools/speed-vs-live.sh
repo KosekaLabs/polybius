@@ -47,12 +47,17 @@ if [ -z "$LIVE" ] || ! git cat-file -e "$LIVE^{commit}" 2>/dev/null; then
 fi
 echo "live: $LIVE; this: $(git rev-parse HEAD) (medians of $ROUNDS rounds)"
 
+# One comparison at a time, whichever worktree's CI runs it: two at once would disturb each other's timings, and
+# rebuild the live version under each other (held until this script ends).
+mkdir -p "$CI/live"
+exec 9>"$CI/live/.lock"
+flock 9
+
 # The live version's build, once per commit: its server and its web client, as tools/ci.sh builds them.
 TREE="$CI/live/tree"
 BUILT="$CI/live/built-$LIVE"
 if [ ! -f "$BUILT" ]; then
 	rm -f "$CI"/live/built-*
-	mkdir -p "$CI/live"
 	git worktree remove --force "$TREE" 2>/dev/null
 	rm -rf "$TREE"
 	git worktree prune
