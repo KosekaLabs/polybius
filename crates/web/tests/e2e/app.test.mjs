@@ -2266,10 +2266,11 @@ async function steps(page) {
 		}
 
 		// (Each time runs to the frame after the change, so its drawing counts whole: a frame more than the change alone.
-		// A toggle's press shows with its view, both following the place open: its budget is a view's.)
+		// A toggle's press shows with its view, both following the place open: its budget is a view's. WebKit's, about one
+		// and a half times the live version's best on this machine, measured in comparing mode on 4 Dec 2026.)
 		const BUDGET =
 			ENGINE === "webkit"
-				? {hover: 180, toggle: 250, view: 250, record: 300, plus: 220, switch: 300, mode: 600, menu: 150}
+				? {hover: 350, toggle: 600, view: 600, record: 320, plus: 300, switch: 200, mode: 1100, menu: 250}
 				: {hover: 120, toggle: 150, view: 150, record: 200, plus: 150, switch: 200, mode: 400, menu: 100}
 		const budgetOf = (name) => BUDGET[name.split("-")[0] === "view" ? "view" : name.split("-")[0]]
 		let said = ""
