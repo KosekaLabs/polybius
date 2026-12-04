@@ -3114,7 +3114,16 @@ function mount(host, options) {
 	// and are asked again.
 	function suggestionFollows() {
 		if (!suggesting) return
-		if (takenSpace && takenSpace.text !== model.text) takenSpace = null
+		if (takenSpace && takenSpace.text !== model.text) {
+			// The mark typed in by the browser itself, past `beforeinput` (as Gecko may): put in the space's place now.
+			const mark = model.text.startsWith(takenSpace.text) ? model.text.slice(takenSpace.text.length) : ""
+			const at = takenSpace.at
+			takenSpace = null
+			if (AFTER_WORD.test(mark) && model.text[at - 1] === " " && caretAtEnd()) {
+				edit(at - 1, at + 1, `${mark} `, [], "type", collapsed(at + 1))
+				return
+			}
+		}
 		if (suggestion && suggestion.text !== model.text) {
 			const typed = model.text.startsWith(suggestion.text) ? model.text.slice(suggestion.text.length) : ""
 			const words = typed
@@ -3215,8 +3224,9 @@ function mount(host, options) {
 		if (!takenSpace || !AFTER_WORD.test(data || "") || takenSpace.text !== model.text) return false
 		const range = readSelection()
 		const at = takenSpace.at
-		takenSpace = null
+		// (Not there: the mark goes in as typed, and `suggestionFollows` sees whether it went in the space's place.)
 		if (!range || range.start !== at || range.end !== at || model.text[at - 1] !== " ") return false
+		takenSpace = null
 		edit(at - 1, at, `${data} `, [], "type", collapsed(at + 1))
 		return true
 	}

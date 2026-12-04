@@ -1378,9 +1378,10 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		box.offerSuggestion("", words(["Shall", "Shall"], ["Sure", "Sure"]))
 		assert.deepEqual(shown(), ["Shall", "Sure"], "of two, the likeliest first")
 		// Typed as they say: those that still fit stay; Tab takes the likeliest, a space after it.
-		const typedIn = (data) => {
-			const event = editor.dispatch("beforeinput", {inputType: "insertText", data, isComposing: false, getTargetRanges: () => []})
-			if (!event.defaultPrevented) {
+		// (`past`: the browser types it in itself, with no `beforeinput` first.)
+		const typedIn = (data, past = false) => {
+			const event = past ? null : editor.dispatch("beforeinput", {inputType: "insertText", data, isComposing: false, getTargetRanges: () => []})
+			if (!event?.defaultPrevented) {
 				let node = selection.focusNode
 				let offset = selection.focusOffset
 				if (node.nodeType !== 3) {
@@ -1405,6 +1406,17 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		assert.equal(box.getContent().text, "Shall, ")
 		typedIn("!")
 		assert.equal(box.getContent().text, "Shall, !", "only right after the word taken")
+		// (The browser typing the comma in itself, past `beforeinput`: in the space's place all the same.)
+		box.setContent({text: "Shall ", files: []})
+		selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
+		document.dispatch("selectionchange")
+		box.offerSuggestion("Shall ", words(["we", "we"]))
+		assert.ok(key("Tab", 9).defaultPrevented)
+		assert.equal(box.getContent().text, "Shall we ")
+		typedIn(",", true)
+		assert.equal(box.getContent().text, "Shall we, ")
+		typedIn(".", true)
+		assert.equal(box.getContent().text, "Shall we, .", "only right after the word taken")
 		// (Back to "Shall ", the caret at its end.)
 		box.setContent({text: "Shall ", files: []})
 		selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
