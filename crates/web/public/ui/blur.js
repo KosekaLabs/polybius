@@ -22,6 +22,8 @@
 // only. The layer is a child of the field, which itself carries no mask, filter or opacity: a backdrop filter only sees
 // what lies behind its nearest ancestor that has one. Every colour is a theme token, so a change of theme needs no
 // repaint.
+// A field over a scroller blurs only while the scroller's content passes under it, and rests otherwise, its tint alone
+// (`restOver`).
 //
 // The classes put on the elements (fog-field, fog-layer, fog-band, fog-fade, fog-soft) are styled in styles.css. The
 // browser test (tests/e2e/app.test.mjs, "every blur gradient…") measures the fields in the app against this method.
@@ -101,6 +103,64 @@ class Ramp {
 	}
 }
 
+// A field over a scroller (a pane's bar over its sibling `.under-bars`, which leaves room under the bar when scrolled to
+// its end; a band over its scroller's edge) rests while nothing of the scroller's content passes under it:
+// `data-resting`, which keeps its tint and drops its blur (styles.css, `.fog-field[data-resting]`). Under a resting
+// field lies only the pane's own glass, which looks the same blurred or not; and a browser drawing in software no longer
+// works out a blur over the whole field at every frame, a cost that grows with the field (each pill in the sidebar's
+// header makes its field taller). The content comes in under the field at its inner edge, where its ramp is clear: the
+// blur comes back there, unseen. Upper fields rest at the scroller's top, lower ones at its bottom. Kept as it scrolls,
+// as it and its content change size, and as the field does (`measure`, called as the field is laid out again). Null
+// when a bar has no such scroller.
+function restOver(field, upper, scroller) {
+	scroller ??= [...(field.parentElement?.children || [])].find((c) => c !== field && c.classList.contains("under-bars"))
+	if (!scroller) return null
+	// (Where the field's inner edge lies in the scroller's box, and the room the scroller leaves there: measured as they
+	// change size, so a scroll reads only the scroller's offsets.)
+	let edge = 0
+	let room = 0
+	const mark = () => {
+		const content = upper ? room - scroller.scrollTop : scroller.scrollHeight - room - scroller.scrollTop
+		const rest = upper ? content >= edge - 1 : content <= edge + 1
+		if (rest !== field.hasAttribute("data-resting")) field.toggleAttribute("data-resting", rest)
+	}
+	const measure = () => {
+		const f = field.getBoundingClientRect()
+		const s = scroller.getBoundingClientRect()
+		const style = getComputedStyle(scroller)
+		const top = s.top + scroller.clientTop
+		edge = upper ? f.bottom - top : f.top - top
+		room = parseFloat(upper ? style.paddingTop : style.paddingBottom) || 0
+		mark()
+	}
+	scroller.addEventListener("scroll", mark, {passive: true})
+	const unwatchScroller = watchSize(scroller, measure)
+	// (Its content's height: each child's size, and children coming and going.)
+	const unwatchChildren = new Map()
+	const children = () => {
+		for (const [child, unwatch] of unwatchChildren) {
+			if (child.parentElement === scroller) continue
+			unwatch()
+			unwatchChildren.delete(child)
+		}
+		for (const child of scroller.children) if (!unwatchChildren.has(child)) unwatchChildren.set(child, watchSize(child, mark))
+		mark()
+	}
+	const list = new MutationObserver(children)
+	list.observe(scroller, {childList: true})
+	children()
+	return {
+		measure,
+		stop() {
+			scroller.removeEventListener("scroll", mark)
+			unwatchScroller()
+			list.disconnect()
+			for (const unwatch of unwatchChildren.values()) unwatch()
+			field.removeAttribute("data-resting")
+		},
+	}
+}
+
 // data-blur: the element itself becomes the field.
 function edgeBlur(element, direction) {
 	if (!DIRECTIONS.has(direction)) direction = "to top"
@@ -108,11 +168,16 @@ function edgeBlur(element, direction) {
 	element.classList.add("fog-field")
 	const ramp = new Ramp(element, direction)
 	const vertical = direction === "to top" || direction === "to bottom"
-	const repaint = () => ramp.paint(vertical ? element.clientHeight : element.clientWidth)
+	const resting = vertical ? restOver(element, direction === "to top") : null
+	const repaint = () => {
+		ramp.paint(vertical ? element.clientHeight : element.clientWidth)
+		resting?.measure()
+	}
 	const unwatch = watchSize(element, repaint)
 	repaint()
 	return () => {
 		unwatch()
+		resting?.stop()
 		ramp.layer.remove()
 		element.style.removeProperty("--fog-mask")
 		element.classList.remove("fog-field")
@@ -183,13 +248,16 @@ function scrollEdges(scroller) {
 			element.style.height = `${tall}px`
 			ramp.paint(tall)
 		}
+		for (const resting of rests) resting.measure()
 	}
 	const unwatchScroller = watchSize(scroller, place)
 	const unwatchParent = watchSize(parent, place)
+	const rests = [restOver(top.element, true, scroller), restOver(bottom.element, false, scroller)]
 	place()
 	return () => {
 		unwatchScroller()
 		unwatchParent()
+		for (const resting of rests) resting.stop()
 		top.element.remove()
 		bottom.element.remove()
 		undoFade()

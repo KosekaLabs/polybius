@@ -1108,6 +1108,13 @@
 		backdrop-filter: blur(var(--blur-radius));
 	}
 
+	/* A field at rest (blur.js, `restOver`): nothing of the scroller it floats over passes under it, only the pane's own
+	   glass, so it keeps its tint and works out no blur. */
+	.fog-field[data-resting] > .fog-layer {
+		-webkit-backdrop-filter: none;
+		backdrop-filter: none;
+	}
+
 	/* data-scroll-edges="soft" (blur.js): a menu's text fades out over a line and more where it goes on beyond an edge,
 	   the fade growing in as it scrolls away from it (never a hard edge, never a fade where it ends). */
 	.fog-soft {
