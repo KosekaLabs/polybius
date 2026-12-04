@@ -4,7 +4,7 @@
 //! (`/api/browser/tabs/{id}/live`); in a conversation with the agent, its header's button shows its browser as a window
 //! floating in the stage, the same view: the page as the server's browser draws it, a ring where the agent last clicked and
 //! what it typed, where it typed it, over the picture, and the agent's latest steps below, newest first. The connection
-//! closes with the dialog; the tab closed, the dialog says so.
+//! closes with the dialog or the window; the tab closed, either says so.
 
 use std::cell::RefCell;
 
