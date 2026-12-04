@@ -179,12 +179,12 @@ fn a_word_under_way_is_finished_and_one_written_whole_is_followed() {
 
 #[test]
 fn three_words_at_most_the_likeliest_first_then_those_further_back() {
-    let counts = counts(&[
+    let known = counts(&[
         (1, c(TEAM), "We should ship it. We should ship it. We should ship it."),
         (2, c(TEAM), "We could go. We could go."),
         (3, c(DESIGN), "We would see. We would see. We wait."),
     ]);
-    let shown = |text: &str| choices(&counts, c(TEAM), text).into_iter().map(|c| (c.word, c.rest)).collect::<Vec<_>>();
+    let shown = |text: &str| choices(&known, c(TEAM), text).into_iter().map(|c| (c.word, c.rest)).collect::<Vec<_>>();
     let pair = |word: &str, rest: &str| (word.to_owned(), rest.to_owned());
     // After "We": the place's words, the most counted first, then everywhere's, never one twice.
     assert_eq!(shown("We "), vec![pair("should", "should"), pair("could", "could"), pair("would", "would")]);
@@ -194,8 +194,8 @@ fn three_words_at_most_the_likeliest_first_then_those_further_back() {
     assert_eq!(shown("We W"), vec![pair("Would", "ould"), pair("Wait", "ait"), pair("We", "e")]);
     // The word typed whole, when it is not the likeliest, is none of them, and three others still show.
     let more = counts(&[(1, c(TEAM), "Going home. Going home. Going home. We go. We go. All gone. A goal. A gong.")]);
-    let words = |text: &str| choices(&more, c(TEAM), text).into_iter().map(|c| c.word).collect::<Vec<_>>();
-    assert_eq!(words("I go"), vec!["going", "goal", "gone"]);
+    let finished = |text: &str| choices(&more, c(TEAM), text).into_iter().map(|c| c.word).collect::<Vec<_>>();
+    assert_eq!(finished("I go"), vec!["going", "goal", "gone"]);
     // A word written whole and likeliest: the next words, after a space.
     assert_eq!(shown("We should"), vec![pair("ship", " ship")]);
     // After a word, the next words need a space before them.

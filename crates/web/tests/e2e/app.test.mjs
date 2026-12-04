@@ -2118,11 +2118,12 @@ async function steps(page) {
 		for (let i = 0; i < 60; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `${i}: ${bodies[i % bodies.length]}`, thread_root: null})
 		await page.until(`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("59: "))`, "the messages shown")
 		await page.click(".pbx-editor")
-		// Nothing moves out of sight: an animation running where nothing shows it (in a hidden element, or one faded to
-		// nothing) costs every frame, typing and scrolling included, as a hidden mark's bars did in each sidebar entry.
-		// (Not while comparing with the live version, which is measured as it is.)
+		// Nothing moves out of sight for ever: an animation that never ends, running where nothing shows it (in a hidden
+		// element, or one faded to nothing), costs every frame, typing and scrolling included, as a hidden mark's bars
+		// did in each sidebar entry. (Something coming in, faded from nothing for a moment, ends: the suggested words'
+		// pills as the box is focused. Not while comparing with the live version, which is measured as it is.)
 		if (!COMPARING) {
-			const unseen = await page.eval(`document.getAnimations().filter((a) => a.playState === "running" && a.effect?.target instanceof Element).map((a) => a.effect.target).filter((t) => { for (let e = t; e; e = e.parentElement) { const s = getComputedStyle(e); if (s.visibility === "hidden" || s.opacity === "0") return true } return false }).map((t) => t.closest("[class]")?.getAttribute("class") || t.tagName)`)
+			const unseen = await page.eval(`document.getAnimations().filter((a) => a.playState === "running" && a.effect?.target instanceof Element && a.effect.getComputedTiming().endTime === Infinity).map((a) => a.effect.target).filter((t) => { for (let e = t; e; e = e.parentElement) { const s = getComputedStyle(e); if (s.visibility === "hidden" || s.opacity === "0") return true } return false }).map((t) => t.closest("[class]")?.getAttribute("class") || t.tagName)`)
 			assert.deepEqual([...new Set(unseen)], [], "animations run out of sight")
 		}
 		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
