@@ -217,8 +217,9 @@ pub fn header_button(store: Store, agent: Id) -> View {
 }
 
 /// The agent's browser, live, as a window floating in the stage while its header's button says so (`header_button`):
-/// over the conversation or the profile, never in their place; the header whole above it, and the window down to the
-/// stage's foot, the sidebar's margins around it, its content scrolling behind its own blurred edges. Its latest used
+/// over the conversation or the profile, never in their place; the header whole above it, and the window down to just
+/// above the message box (one writes to the agent while watching it), the sidebar's margins on its sides, its content
+/// scrolling behind its own blurred edges. Its latest used
 /// tab shows; with several, the others are chosen above it. It goes when the agent has no tab left.
 pub fn stage_window(store: Store, agent: Id) -> View {
     let tabs = agent_tabs(store, agent);
