@@ -100,7 +100,7 @@ const REORDER_EVENT: &str = "polybius-reorder";
 /// channel's lead: see `tasks`): one listener for the page. The order shows at once and goes to the server, which tells everyone.
 pub fn listen_for_reorder(store: Store) {
     let Some(window) = web_sys::window() else { return };
-    // (The event comes from outside the app's reactive context: what it calls runs in the app's, `may_untracked` needs one.)
+    // (The event comes from outside the app's reactive context: what it calls runs in the app's.)
     let scope = use_current_scope();
     let on_reorder = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
         let detail = e.detail();

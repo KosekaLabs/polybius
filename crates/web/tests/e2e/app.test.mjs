@@ -863,8 +863,10 @@ async function steps(page) {
 		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "search is still in the workspace's pill")
 		const searching = `${heading("Search")} && document.activeElement === document.querySelector(".search-field")`
 		await page.eval(`document.activeElement?.blur()`)
-		await page.key("k", "KeyK", 75, 2)
-		await page.until(searching, "Search, opened by Ctrl K, its field ready")
+		// (⌘ K where the page takes itself for a Mac's, as WebKit's does wherever it runs; Ctrl K elsewhere.)
+		const mac = await page.eval(`/Macintosh|Mac OS X/.test(navigator.userAgent)`)
+		await page.key("k", "KeyK", 75, mac ? 4 : 2)
+		await page.until(searching, "Search, opened by its shortcut, its field ready")
 		assert.ok(
 			await page.eval(`(() => { const s = [...document.querySelectorAll(".search-filters .segment")]; return s.length === 5 && s.every((b) => b.textContent.trim() === "" && b.getAttribute("aria-label") && b.querySelector(".icon, svg")) })()`),
 			"the filters are icons alone, each named"
