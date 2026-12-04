@@ -578,9 +578,9 @@ fn party_row(store: Store, user_id: Id, now: ReadSignal<f64>) -> View {
     });
     // While a voice message from one's conversation with them plays, a mark beside their name stops it (and a button of
     // its own, apart from the row, for the keyboard).
-    let stop_voice = crate::player::stop_button(store, move || direct.get());
+    let (stop_voice, playing) = crate::player::playing_controls(store, move || direct.get());
     let mark_press = crate::player::mark_press();
-    let lines = party_lines(store, user_id, now, Lines::Entry, crate::player::playing_mark(move || direct.get()));
+    let lines = party_lines(store, user_id, now, Lines::Entry, crate::player::playing_mark(playing));
     let held = crate::chat::hold_to_open(store, crate::chat::Held::Profile(user_id));
     view! {
         div(class="side-entry with-action") {

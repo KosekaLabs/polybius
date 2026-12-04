@@ -2190,8 +2190,9 @@
 	}
 
 	@media (hover: none) {
+		/* (Never shown on a touch screen, they are not drawn: their bars' animations would run out of sight.) */
 		.play-mark > .rec-bars {
-			opacity: 0;
+			display: none;
 		}
 
 		.play-mark > .icon {
