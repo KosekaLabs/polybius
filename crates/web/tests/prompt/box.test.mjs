@@ -1338,41 +1338,46 @@ await test("a recording stays where it records", () => {
 	}
 })
 
-await test("a suggestion is asked in a pause, shown at the end, followed as typed and taken with Tab", async () => {
+await test("suggested words are asked in a pause, shown as pills above the box, followed as typed and taken", async () => {
 	const host = new FakeElement("div")
 	const asked = []
 	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: "", files: []}, onSuggest: (text) => asked.push(text)})
 	const editor = host.querySelector(".pbx-editor")
-	const ghost = host.querySelector(".pbx-ghost")
-	const shown = () => (ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent)
+	const row = host.querySelector(".pbx-suggest")
+	// (The pills' words, left to right, as they show; null: none.)
+	const shown = () => (row.hidden ? null : row.querySelectorAll(".pbx-suggest-pill").map((p) => p.textContent))
+	const likeliest = () => row.querySelector(".pbx-suggest-pill[data-likeliest]")?.textContent ?? null
+	const words = (...pairs) => pairs.map(([word, rest]) => ({word, rest}))
 	try {
+		// (Nothing of them is in the text's layer: the text is never laid out again for them.)
+		assert.ok(!host.querySelector(".pbx-layer").contains(row))
 		const key = (name, keyCode) => editor.dispatch("keydown", {key: name, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode})
-		// An empty box without the focus: nothing asked, nothing shown (its placeholder shows).
+		// An empty box without the focus: nothing asked, nothing shown.
 		box.setSuggesting(true)
 		await new Promise((done) => setTimeout(done, 520))
 		assert.deepEqual(asked, [])
 		assert.equal(shown(), null)
-		// Focused: asked after the pause, and shown in the placeholder's place; Tab and → are left alone there (Tab
-		// moves the focus on), Escape puts the words away.
+		// Focused: asked after the pause, and shown, the likeliest in the middle; Tab and → are left alone in an empty
+		// box (Tab moves the focus on).
 		box.focus()
 		editor.dispatch("focus")
 		await new Promise((done) => setTimeout(done, 520))
 		assert.deepEqual(asked, [""])
-		box.offerSuggestion("", "Shall we meet?")
-		assert.equal(shown(), "Shall we meet?")
+		box.offerSuggestion("", words(["Shall", "Shall"], ["Can", "Can"], ["We", "We"]))
+		assert.deepEqual(shown(), ["Can", "Shall", "We"])
+		assert.equal(likeliest(), "Shall")
 		assert.ok(!key("Tab", 9).defaultPrevented)
 		assert.ok(!key("ArrowRight", 39).defaultPrevented)
 		assert.equal(box.getContent().text, "")
-		assert.equal(shown(), "Shall we meet?")
-		// (Blurred, it goes; focused again, it is asked again.)
+		// (Blurred, they go; focused again, they are asked again.)
 		editor.blur()
 		editor.dispatch("blur")
 		assert.equal(shown(), null)
 		box.focus()
 		editor.dispatch("focus")
-		box.offerSuggestion("", "Shall we meet?")
-		assert.equal(shown(), "Shall we meet?")
-		// Typed as it says: the rest stays; Tab takes it.
+		box.offerSuggestion("", words(["Shall", "Shall"], ["Sure", "Sure"]))
+		assert.deepEqual(shown(), ["Sure", "Shall"])
+		// Typed as they say: those that still fit stay; Tab takes the likeliest, a space after it.
 		const typedIn = (data) => {
 			const event = editor.dispatch("beforeinput", {inputType: "insertText", data, isComposing: false, getTargetRanges: () => []})
 			if (!event.defaultPrevented) {
@@ -1391,48 +1396,56 @@ await test("a suggestion is asked in a pause, shown at the end, followed as type
 			document.dispatch("selectionchange")
 		}
 		typedIn("Sh")
-		assert.equal(shown(), "all we meet?")
+		assert.deepEqual(shown(), ["Shall"])
 		assert.ok(key("Tab", 9).defaultPrevented)
-		assert.equal(box.getContent().text, "Shall we meet?")
+		assert.equal(box.getContent().text, "Shall ")
 		assert.equal(shown(), null)
+		// A tap on a pill takes its word; a full stop typed right after takes the space's place.
+		box.offerSuggestion("Shall ", words(["we", "we"], ["I", "I"], ["you", "you"]))
+		assert.deepEqual(shown(), ["I", "we", "you"])
+		const pill = row.querySelectorAll(".pbx-suggest-pill").find((p) => p.textContent === "you")
+		assert.ok(row.dispatch("pointerdown", {target: pill, pointerType: "touch", button: 0}).defaultPrevented)
+		assert.equal(box.getContent().text, "Shall you ")
+		typedIn("?")
+		assert.equal(box.getContent().text, "Shall you? ")
 		// Something else typed: the words go, and are asked again after the pause.
-		box.offerSuggestion("Shall we meet?", " At noon.")
-		assert.equal(shown(), " At noon.")
+		box.offerSuggestion("Shall you? ", words(["At", "At"]))
+		assert.deepEqual(shown(), ["At"])
 		typedIn("!")
 		assert.equal(shown(), null)
 		await new Promise((done) => setTimeout(done, 520))
-		assert.equal(asked.at(-1), "Shall we meet?!")
+		assert.equal(asked.at(-1), "Shall you? !")
 		// A late answer for an older text that no longer fits is dropped; Escape puts the words away.
-		box.offerSuggestion("Shall we", " go?")
+		box.offerSuggestion("Shall", words([" go", " go"]))
 		assert.equal(shown(), null)
-		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
-		assert.equal(shown(), " Tomorrow?")
+		box.offerSuggestion("Shall you? !", words([" Tomorrow", " Tomorrow"]))
+		assert.deepEqual(shown(), [" Tomorrow".trim()])
 		assert.ok(key("Escape", 27).defaultPrevented)
 		assert.equal(shown(), null)
 		// With no words shown, Escape is left alone.
 		assert.ok(!key("Escape", 27).defaultPrevented)
 		// Off: nothing shows.
 		box.setSuggesting(false)
-		box.offerSuggestion("Shall we meet?!", " Tomorrow?")
+		box.offerSuggestion("Shall you? !", words(["Tomorrow", " Tomorrow"]))
 		assert.equal(shown(), null)
 	} finally {
 		box.destroy()
 	}
 })
 
-await test("a box holding only spaces is asked for a suggestion as an empty one", async () => {
+await test("a box holding only spaces is asked for suggested words as an empty one", async () => {
 	const host = new FakeElement("div")
 	const asked = []
 	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: " ", files: []}, onSuggest: (text) => asked.push(text)})
-	const ghost = host.querySelector(".pbx-ghost")
+	const row = host.querySelector(".pbx-suggest")
 	try {
 		box.setSuggesting(true)
 		box.focus()
 		host.querySelector(".pbx-editor").dispatch("focus")
 		await new Promise((done) => setTimeout(done, 520))
 		assert.deepEqual(asked, [" "])
-		box.offerSuggestion(" ", "Good morning!")
-		assert.equal(ghost.hidden ? null : ghost.querySelector(".pbx-ghost-text")?.textContent, "Good morning!")
+		box.offerSuggestion(" ", [{word: "Good", rest: "Good"}])
+		assert.deepEqual(row.hidden ? null : row.querySelectorAll(".pbx-suggest-pill").map((p) => p.textContent), ["Good"])
 	} finally {
 		box.destroy()
 	}

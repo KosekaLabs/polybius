@@ -220,33 +220,72 @@
 	opacity: 1;
 }
 
-/* A suggestion: its words after the text's end, grey, set exactly as the text is (an unseen copy of it before them,
-   in the editor's own font, padding and width: `drawGhost`). Only the words take a click or a tap (to take them). */
-.pbx-ghost {
+/* The suggested words (`drawPills`): up to three thin pills of the one glass, side by side above the box and centred
+   on it, the likeliest in the middle, in the text's colour, the others muted. Outside the text's layer: they never
+   move the text. They give way to the list of parties an @ opens. */
+.pbx-suggest {
 	position: absolute;
-	z-index: 2;
-	margin: 0;
-	box-sizing: border-box;
-	pointer-events: none;
-	overflow: visible;
+	z-index: 4;
+	right: 0;
+	bottom: calc(100% + var(--pbx-s) / 2);
+	left: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: calc(var(--pbx-s) / 2);
+	width: max-content;
+	max-width: 100%;
+	margin: 0 auto;
+	animation: pbx-pop-in 0.18s var(--pbx-ease-out);
 }
 
-.pbx-ghost[hidden] {
+.pbx-suggest[hidden] {
 	display: none;
 }
 
-.pbx-ghost-unseen {
-	visibility: hidden;
-}
-
-.pbx-ghost-text {
+.pbx .pbx-suggest-pill {
+	flex: 0 1 auto;
+	min-width: 0;
+	max-width: 12rem;
+	height: 28px;
+	padding: 0 12px;
+	overflow: hidden;
+	border: 0;
+	border-radius: 9999px;
+	background-color: var(--pbx-glass);
+	background-image: var(--pbx-sheen);
+	box-shadow:
+		0 0 0 1px var(--pbx-edge),
+		inset 0 1px 0 var(--pbx-rim),
+		var(--pbx-lift);
+	-webkit-backdrop-filter: var(--pbx-blur);
+	backdrop-filter: var(--pbx-blur);
 	color: var(--pbx-muted);
-	text-shadow: var(--pbx-halo);
-	pointer-events: auto;
+	font: inherit;
+	font-size: 0.8125rem;
+	line-height: 28px;
+	white-space: nowrap;
+	text-overflow: ellipsis;
 	cursor: pointer;
 	-webkit-user-select: none;
 	user-select: none;
+	-webkit-tap-highlight-color: transparent;
+	transition:
+		background-color 0.28s var(--pbx-ease),
+		color 0.28s var(--pbx-ease);
 }
+
+.pbx .pbx-suggest-pill[data-likeliest] {
+	color: var(--pbx-text);
+}
+
+@media (hover: hover) {
+	.pbx .pbx-suggest-pill:hover {
+		background-color: color-mix(in srgb, rgb(var(--pbx-surface-rgb)) 70%, transparent);
+		color: var(--pbx-text);
+	}
+}
+
 
 /* The text lifting away as it is sent. */
 .pbx .pbx-editor.pbx-lifting {

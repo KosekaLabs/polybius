@@ -412,6 +412,12 @@
 		overflow: hidden;
 	}
 
+	/* (While it shows, the message box under it stands above it, so what the box opens over itself, its suggested words
+	   and the list of parties an @ opens, shows over the window's foot rather than behind it.) */
+	.conversation-stage:has(> .browser-window) .composer-zone {
+		z-index: 26;
+	}
+
 	.sidebar-pane {
 		position: absolute;
 		top: var(--top-edge);

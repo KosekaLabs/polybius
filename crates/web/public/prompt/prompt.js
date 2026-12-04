@@ -1645,11 +1645,13 @@ function mount(host, options) {
 	// The text and what is drawn over it, apart from the glass and cut at the box's edges (prompt.css's `.pbx-layer`);
 	// past them, the bands show the text's blurred echo, never the conversation passing behind.
 	const layer = element("div", "pbx-layer")
-	// A suggestion: grey words after the caret, at the text's end (`offerSuggestion`).
-	const ghost = element("div", "pbx-ghost")
-	ghost.setAttribute("aria-hidden", "true")
-	ghost.hidden = true
-	layer.append(editor, placeholder, caret, ghost)
+	layer.append(editor, placeholder, caret)
+	// The suggested words: thin pills of glass above the box (`offerSuggestion`), outside the text's layer, so the text
+	// is never laid out again for them.
+	const suggestRow = element("div", "pbx-suggest")
+	suggestRow.setAttribute("role", "group")
+	suggestRow.setAttribute("aria-label", tr("Suggestions"))
+	suggestRow.hidden = true
 	root.append(
 		glass,
 		layer,
@@ -1661,7 +1663,7 @@ function mount(host, options) {
 		...(bubble && takesFiles ? [sendBar] : [])
 	)
 	root.toggleAttribute("data-touch", touchTyping())
-	root.append(mentions, preview)
+	root.append(suggestRow, mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -2869,7 +2871,7 @@ function mount(host, options) {
 		insert(text) {
 			if (disabled) return
 			markTyping()
-			insertPlain(text, "type")
+			if (!afterTakenWord(text)) insertPlain(text, "type")
 			typed()
 		},
 		// Deletes the selection, else the character (or, `byWord`, the word) before the caret, a file being one.
@@ -3056,22 +3058,26 @@ function mount(host, options) {
 
 	// ---- Suggestions -----------------------------------------------------------------------------------------------
 
-	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, rest)`),
-	// grey words show after the caret while the box has the focus and the caret is at the text's end: after some text,
-	// Tab or → takes them and Ctrl+→ (⌥→ on a Mac) their first word; Escape puts them away; a click or a tap on them
-	// takes them. In an empty box they show in the placeholder's place while it has the focus (without it, the
-	// placeholder shows), and Tab and → are left alone there: Tab moves the focus on, as anywhere. Typing what they say
-	// keeps the rest; anything else asks again, after a pause.
+	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, words)`),
+	// up to three words show as thin pills of glass above the box, the likeliest in the middle, while the box has the
+	// focus and the caret is at the text's end: the word under way finished, or the next word. A click or a tap on one
+	// takes it, as if typed, with a space after it (a full stop or a comma typed right after takes that space's place);
+	// after some text, Tab takes the likeliest; Escape puts them away. Typing what they say keeps those that still fit;
+	// anything else asks again, after a pause. Nothing of them is drawn in the box: its text is never laid out again
+	// for them, whatever is typed.
 	let suggesting = false // the host suggests (`setSuggesting`)
-	let suggestion = null // {text: the text it follows, rest: the words it adds}
+	let suggestion = null // {text: the text it follows, words: [{word: as shown, rest: what taking it adds}], likeliest first}
 	let suggestTimer = 0
 	let askedFor = null // the text last asked about
-	let ghostMinHeight = "" // the editor's height while the words need more lines than the text
+	let shownWords = "" // the words the pills show, as drawn last (drawn again only when they change)
+	let takenSpace = null // {text, at}: the space a word taken put after it, which a full stop or a comma typed next replaces
 	// How long a pause in typing is before asking.
 	const SUGGEST_PAUSE = 450
+	// What takes the place of the space after a word taken.
+	const AFTER_WORD = /^[.,;:!?…]$/
 
 	// Whether the box is empty for its suggestions: a box holding only spaces (the one left after a voice message, say)
-	// is, and its words show after them, wherever the caret stands.
+	// is.
 	function emptyForSuggestions() {
 		return model.text.trim() === "" && !model.files.length
 	}
@@ -3099,20 +3105,25 @@ function mount(host, options) {
 		)
 	}
 
-	function ghostShown() {
-		return !ghost.hidden
+	function pillsShown() {
+		return !suggestRow.hidden
 	}
 
-	// After a change of the text or the caret: the words follow what was typed of them, else go, and are asked again.
+	// After a change of the text or the caret: the words keep those that still fit what was typed of them, else go,
+	// and are asked again.
 	function suggestionFollows() {
 		if (!suggesting) return
+		if (takenSpace && takenSpace.text !== model.text) takenSpace = null
 		if (suggestion && suggestion.text !== model.text) {
-			const typed = model.text.startsWith(suggestion.text) ? model.text.slice(suggestion.text.length) : null
-			if (typed !== null && typed && suggestion.rest.startsWith(typed) && typed.length < suggestion.rest.length) {
-				suggestion = {text: model.text, rest: suggestion.rest.slice(typed.length)}
-			} else suggestion = null
+			const typed = model.text.startsWith(suggestion.text) ? model.text.slice(suggestion.text.length) : ""
+			const words = typed
+				? suggestion.words
+						.filter((w) => w.rest.startsWith(typed) && typed.length < w.rest.length)
+						.map((w) => ({word: w.word, rest: w.rest.slice(typed.length)}))
+				: []
+			suggestion = words.length ? {text: model.text, words} : null
 		}
-		drawGhost()
+		drawPills()
 		if (!suggestion) askSoon(SUGGEST_PAUSE)
 	}
 
@@ -3126,113 +3137,85 @@ function mount(host, options) {
 		}, delay)
 	}
 
-	// The host's words for `text`: shown if the text is still that, or went on as they say.
-	function offerSuggestion(text, rest) {
-		if (destroyed || !suggesting || typeof text !== "string" || typeof rest !== "string") return
+	// The host's words for `text` (the likeliest first): shown if the text is still that, or went on as some of them say.
+	function offerSuggestion(text, words) {
+		if (destroyed || !suggesting || typeof text !== "string" || !Array.isArray(words)) return
 		if (askedFor === text) askedFor = null
-		rest = rest.split(OBJECT).join("").replace(/\r\n?/g, "\n")
-		if (!rest.trim()) return
-		let at = text
+		const clean = (value) => (typeof value === "string" ? value.split(OBJECT).join("").replace(/\r\n?/g, "\n") : "")
+		let offered = words
+			.map((w) => ({word: clean(w?.word).trim(), rest: clean(w?.rest)}))
+			.filter((w) => w.word && w.rest.trim())
+			.slice(0, 3)
 		if (model.text !== text) {
 			const typed = model.text.startsWith(text) ? model.text.slice(text.length) : null
-			if (typed === null || !rest.startsWith(typed) || typed.length >= rest.length) return
-			rest = rest.slice(typed.length)
-			at = model.text
+			if (typed === null) return
+			offered = offered
+				.filter((w) => w.rest.startsWith(typed) && typed.length < w.rest.length)
+				.map((w) => ({word: w.word, rest: w.rest.slice(typed.length)}))
 		}
-		suggestion = {text: at, rest}
-		drawGhost()
+		if (!offered.length) return
+		suggestion = {text: model.text, words: offered}
+		drawPills()
 	}
 
-	function hideGhost() {
-		if (!ghost.hidden) {
-			ghost.hidden = true
-			ghost.replaceChildren()
-		}
-		if (ghostMinHeight) {
-			ghostMinHeight = ""
-			editor.style.removeProperty("min-height")
-		}
-		placeholder.style.removeProperty("visibility")
+	function hidePills() {
+		if (suggestRow.hidden) return
+		suggestRow.hidden = true
+		suggestRow.replaceChildren()
+		shownWords = ""
 	}
 
-	// The words drawn after the text: a copy of the text, unseen, set as the editor sets it, then the words.
-	function drawGhost() {
+	// The pills, the likeliest in the middle, the next on its left, the third on its right; drawn again only when the
+	// words change.
+	function drawPills() {
 		if (!suggestion || suggestion.text !== model.text || !suggestionWanted()) {
-			hideGhost()
+			hidePills()
 			return
 		}
-		const style = getComputedStyle(editor)
-		const copy = [
-			"fontFamily",
-			"fontSize",
-			"fontWeight",
-			"fontStyle",
-			"fontStretch",
-			"fontFeatureSettings",
-			"fontVariationSettings",
-			"letterSpacing",
-			"wordSpacing",
-			"lineHeight",
-			"whiteSpace",
-			"overflowWrap",
-			"wordBreak",
-			"tabSize",
-			"paddingTop",
-			"paddingRight",
-			"paddingBottom",
-			"paddingLeft",
-			"textAlign",
-			"direction",
-		]
-		for (const name of copy) ghost.style[name] = style[name]
-		ghost.style.top = `${editor.offsetTop}px`
-		ghost.style.left = `${editor.offsetLeft}px`
-		ghost.style.width = `${editor.offsetWidth}px`
-		const text = document.createElement("span")
-		text.className = "pbx-ghost-text"
-		text.textContent = suggestion.rest
-		const unseen = document.createElement("span")
-		unseen.className = "pbx-ghost-unseen"
-		for (const node of editor.childNodes) {
-			const clone = node.cloneNode(true)
-			if (clone.nodeType === Node.ELEMENT_NODE) {
-				clone.removeAttribute("id")
-				for (const inner of clone.querySelectorAll("[id]")) inner.removeAttribute("id")
-			}
-			unseen.append(clone)
-		}
-		ghost.replaceChildren(unseen, text)
-		ghost.hidden = false
-		placeholder.style.visibility = "hidden"
-		// (Words running onto more lines than the text: the box grows for them, up to its height.)
-		const needed = ghost.offsetHeight
-		if (needed > editor.offsetHeight + 1) {
-			ghostMinHeight = `${needed}px`
-			editor.style.minHeight = ghostMinHeight
-		} else if (ghostMinHeight && needed < parseFloat(ghostMinHeight) - 1) {
-			ghostMinHeight = ""
-			editor.style.removeProperty("min-height")
-		}
-		ghost.style.transform = `translateY(${-editor.scrollTop}px)`
+		const words = suggestion.words
+		const key = words.map((w) => w.word).join("\u0000")
+		if (key === shownWords && !suggestRow.hidden) return
+		shownWords = key
+		const order = words.length === 3 ? [1, 0, 2] : words.length === 2 ? [1, 0] : [0]
+		suggestRow.replaceChildren(
+			...order.map((i) => {
+				const pill = element("button", "pbx-suggest-pill")
+				pill.type = "button"
+				pill.tabIndex = -1
+				pill.textContent = words[i].word
+				if (i === 0) pill.setAttribute("data-likeliest", "")
+				pill.dataset.choice = String(i)
+				return pill
+			}),
+		)
+		suggestRow.hidden = false
 	}
 
-	// Takes the words (or, `word`, their first word and the spaces before it), as if typed.
-	function takeSuggestion(word) {
-		if (!suggestion || suggestion.text !== model.text) return false
-		let taken = suggestion.rest
-		if (word) {
-			const match = /^\s*[^\s]+/.exec(taken)
-			taken = match ? match[0] : taken
-		}
-		const rest = suggestion.rest.slice(taken.length)
-		// (They show only while the box has the focus: they are typed where it is.)
+	// Takes the word `index` (0: the likeliest) as if typed, a space after it.
+	function takeSuggestion(index) {
+		const chosen = suggestion?.text === model.text ? suggestion.words[index] : null
+		if (!chosen) return false
 		const end = atEnd()
+		const taken = /\s$/.test(chosen.rest) ? chosen.rest : `${chosen.rest} `
 		edit(end.start, end.end, taken, [], "type", collapsed(end.start + taken.length))
-		suggestion = rest.trim() ? {text: model.text, rest} : null
+		takenSpace = /\s$/.test(chosen.rest) ? null : {text: model.text, at: model.text.length}
+		suggestion = null
 		askedFor = null
-		drawGhost()
+		hidePills()
 		scheduleCaret(true)
-		if (!suggestion) askSoon(SUGGEST_PAUSE)
+		askSoon(SUGGEST_PAUSE)
+		return true
+	}
+
+	// A full stop, a comma or the like typed right after a word taken: in place of the space the word put after it, the
+	// space after it instead ("word ." becomes "word. "). True if it did.
+	function afterTakenWord(data) {
+		if (!takenSpace || !AFTER_WORD.test(data || "") || takenSpace.text !== model.text) return false
+		const range = readSelection()
+		const at = takenSpace.at
+		takenSpace = null
+		if (!range || range.start !== at || range.end !== at || model.text[at - 1] !== " ") return false
+		edit(at - 1, at, `${data} `, [], "type", collapsed(at + 1))
 		return true
 	}
 
@@ -3240,7 +3223,7 @@ function mount(host, options) {
 		suggestion = null
 		askedFor = model.text
 		clearTimeout(suggestTimer)
-		hideGhost()
+		hidePills()
 	}
 
 	function setSuggesting(flag) {
@@ -3249,18 +3232,27 @@ function mount(host, options) {
 		if (!suggesting) {
 			suggestion = null
 			askedFor = null
+			takenSpace = null
 			clearTimeout(suggestTimer)
-			hideGhost()
+			hidePills()
 			return
 		}
 		askSoon(SUGGEST_PAUSE)
 	}
 
-	// A click or a tap on the words takes them (the box's focus kept, on a phone its keyboard raised as a tap does).
-	listen(ghost, "pointerdown", (event) => {
-		if (!event.target.closest?.(".pbx-ghost-text")) return
+	// A click or a tap on a pill takes its word (the box's focus kept, on a phone its keyboard raised as a tap does).
+	listen(suggestRow, "pointerdown", (event) => {
+		const pill = event.target.closest?.(".pbx-suggest-pill")
+		if (!pill) return
 		event.preventDefault()
-		takeSuggestion(false)
+		takeSuggestion(Number(pill.dataset.choice))
+	})
+	// (A click with no pointer before it, from assistive technology: the same.)
+	listen(suggestRow, "click", (event) => {
+		const pill = event.target.closest?.(".pbx-suggest-pill")
+		if (!pill || event.detail > 0) return
+		event.preventDefault()
+		takeSuggestion(Number(pill.dataset.choice))
 	})
 
 	// ---- Events: the editor ----------------------------------------------------------------------------------------
@@ -3333,14 +3325,13 @@ function mount(host, options) {
 				return
 			}
 		}
-		// The suggestion's words: after some text, Tab or → takes them, Ctrl+→ (⌥→ on a Mac) their first word (in an
-		// empty box, the keys do what they always do); Escape puts them away.
-		if (ghostShown()) {
+		// The suggested words: after some text, Tab takes the likeliest (in an empty box, Tab moves the focus on, as
+		// anywhere); Escape puts them away.
+		if (pillsShown()) {
 			const bare = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
-			const byWord = key === "ArrowRight" && !event.shiftKey && !event.metaKey && (APPLE ? event.altKey && !event.ctrlKey : event.ctrlKey && !event.altKey)
-			if ((((key === "Tab" || key === "ArrowRight") && bare) || byWord) && !emptyForSuggestions()) {
+			if (key === "Tab" && bare && !emptyForSuggestions()) {
 				event.preventDefault()
-				takeSuggestion(byWord)
+				takeSuggestion(0)
 				return
 			}
 			if (key === "Escape" && bare) {
@@ -3400,6 +3391,12 @@ function mount(host, options) {
 		if (lifting) {
 			// Typing is refused while the sent text lifts away.
 			event.preventDefault()
+			return
+		}
+		// (A full stop or a comma right after a word taken from the suggestions: in place of its space.)
+		if (type === "insertText" && afterTakenWord(event.data)) {
+			event.preventDefault()
+			updateMentions(true)
 			return
 		}
 		// (A keyboard that sends no keys, a phone's: what it types while the recording is picked goes after it too.)
@@ -3970,7 +3967,7 @@ function mount(host, options) {
 		dismissed = -1
 		hideMentions()
 		ownKeyboard()?.hide?.(keyboardHooks)
-		if (suggesting) drawGhost()
+		if (suggesting) drawPills()
 	})
 
 	listen(editor, "scroll", () => {
@@ -3984,7 +3981,6 @@ function mount(host, options) {
 		}
 		scheduleCaret(false)
 		if (root.hasAttribute("data-overflows")) placeEcho()
-		if (!ghost.hidden) ghost.style.transform = `translateY(${-editor.scrollTop}px)`
 	})
 	listen(window, "resize", () => {
 		scrollEdge = null
@@ -4007,7 +4003,7 @@ function mount(host, options) {
 		if (isTouch() && !drawsCaret && focused() && !composing && !lifting && selectionInEditor()?.isCollapsed) revealCaret()
 		updateMentions(false)
 		if (suggesting) {
-			drawGhost()
+			drawPills()
 			if (!suggestion) askSoon(SUGGEST_PAUSE)
 		}
 	})
