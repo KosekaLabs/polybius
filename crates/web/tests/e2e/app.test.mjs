@@ -1374,8 +1374,10 @@ async function steps(page) {
 				return true })()`),
 			"the mark stands after the picture, which nothing covers"
 		)
-		// The keyboard's way: the unseen button before the entry, focused, Enter stops it; the conversation stays.
-		await page.eval(`document.querySelector(".voice-stop.on").focus()`)
+		// The keyboard's way: the unseen button before the entry, focused, Enter stops it; the conversation stays. (Focused
+		// as the keyboard reaches it, its focus showing: a button focused otherwise lets Enter send the message box's
+		// words, and Gecko shows the focus of a button focused by a script only when asked to.)
+		await page.eval(`document.querySelector(".voice-stop.on").focus({focusVisible: true})`)
 		await page.key("Enter", "Enter", 13)
 		await page.until(`!${playing} && !${mark}`, "the voice message stopped from the keyboard")
 		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
@@ -2449,10 +2451,12 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
 
+	// (This server sets up no agent, so none can be made: Bo stands in for one, the page told he is an agent and given
+	// his tabs, as the server would give an agent's. What the server does with an agent's tabs, its tests show.)
 	await test(page, "an agent's browser opens from its conversation's header as a window in the stage, and closes from it", async () => {
-		const made = await api(page, "POST", "/api/agents", {name: "Scout", username: "scout"})
-		assert.equal(made.status, 200, `the agent not made: ${JSON.stringify(made.said)}`)
-		const agent = made.said.id
+		const {said} = await api(page, "GET", "/api/workspace")
+		const agent = said?.users?.find((u) => u.username === "bo")?.id
+		assert.ok(agent, "Bo is not in the workspace")
 		// (A toggle: one name, pressed or not.)
 		const button = `[...document.querySelectorAll(".main-head button[aria-pressed]")].find((b) => b.getAttribute("aria-label") === "Browser")`
 		const toChannel = async () => {
@@ -2460,29 +2464,50 @@ async function steps(page) {
 			await page.click('[data-e2e="back-to-channel"]')
 			await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 		}
-		// With no tab open, its conversation's header has no browser's button.
-		await partyRow(page, "Scout", "scout")
-		await page.click('[data-e2e="scout"]')
-		await page.until(`[...document.querySelectorAll(".main-head h1")].some((h) => h.textContent.includes("Scout"))`, "Scout's conversation")
-		await sleep(500)
-		assert.ok(await page.eval(`!(${button})`), "the browser's button shows while the agent has no tab")
-		await toChannel()
-		// (Its tabs as the server would give them: one open, which this page may watch. Its live view is not reached here.)
-		await page.eval(`(() => {
-			window.e2eTabsOpen = window.fetch
-			window.fetch = function (input, init) {
-				const path = new URL(input instanceof Request ? input.url : String(input), location.href)
-				if (/\/api\/(w\/[^/]+\/)?browser\/tabs$/.test(path.pathname) && path.searchParams.get("agent") === ${JSON.stringify(agent)}) {
-					const tab = {id: 7, agent: ${JSON.stringify(agent)}, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []}
-					return Promise.resolve(new Response(JSON.stringify([tab]), {status: 200, headers: {"content-type": "application/json"}}))
+		// (Each page while the flags are set: Bo an agent in the workspace's answer; with "e2e-agent-tabs", one tab open,
+		// which this page may watch. Its live view is not reached here.)
+		await page.send("Page.enable")
+		await page.send("Page.addScriptToEvaluateOnNewDocument", {
+			source: `(() => {
+				const id = sessionStorage.getItem("e2e-agent")
+				if (!id) return
+				const real = window.fetch
+				const json = (body) => new Response(JSON.stringify(body), {status: 200, headers: {"content-type": "application/json"}})
+				window.fetch = async function (input, init) {
+					const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+					if (/\\/api\\/(w\\/[^/]+\\/)?workspace$/.test(path.pathname)) {
+						const answer = await real.call(window, input, init)
+						if (!answer.ok) return answer
+						const workspace = await answer.json()
+						for (const user of workspace.users || []) if (user.id === id) user.is_agent = true
+						return json(workspace)
+					}
+					if (/\\/api\\/(w\\/[^/]+\\/)?browser\\/tabs$/.test(path.pathname) && path.searchParams.get("agent") === id) {
+						const tabs = sessionStorage.getItem("e2e-agent-tabs")
+						return json(tabs ? [{id: 7, agent: id, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []}] : [])
+					}
+					return real.call(window, input, init)
 				}
-				return window.e2eTabsOpen.call(window, input, init)
-			}
-			return true
-		})()`)
+			})()`,
+		})
+		const reload = async () => {
+			await page.eval(`window.e2eOld = true`)
+			await page.send("Page.reload")
+			await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", LOAD_MS)
+		}
 		try {
-			await partyRow(page, "Scout", "scout")
-			await page.click('[data-e2e="scout"]')
+			await page.eval(`sessionStorage.setItem("e2e-agent", ${JSON.stringify(agent)})`)
+			await reload()
+			// With no tab open, its conversation's header has no browser's button.
+			await partyRow(page, "Bo Builder", "bo-agent")
+			await page.click('[data-e2e="bo-agent"]')
+			await page.until(`[...document.querySelectorAll(".main-head h1")].some((h) => h.textContent.includes("Bo Builder"))`, "Bo's conversation")
+			await sleep(500)
+			assert.ok(await page.eval(`!(${button})`), "the browser's button shows while the agent has no tab")
+			await toChannel()
+			await page.eval(`sessionStorage.setItem("e2e-agent-tabs", "1")`)
+			await partyRow(page, "Bo Builder", "bo-agent")
+			await page.click('[data-e2e="bo-agent"]')
 			await page.until(`!!(${button})`, "the browser's button in the header")
 			await page.eval(`(${button}).setAttribute("data-e2e", "browser-button")`)
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
@@ -2509,8 +2534,8 @@ async function steps(page) {
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
 		} finally {
-			await page.eval(`window.e2eTabsOpen && (window.fetch = window.e2eTabsOpen, delete window.e2eTabsOpen)`)
-			await api(page, "POST", `/api/agents/${agent}/remove`, {erase_memory: true})
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs")`)
+			await reload()
 		}
 		await toChannel()
 	})
