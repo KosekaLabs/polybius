@@ -782,28 +782,16 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 /// entry's own press); the picture is never covered. For the keyboard and screen readers, `stop_button` beside the
 /// entry says and does the same.
 ///
-/// Every entry has one, so a hidden mark holds nothing: its bars and its square are drawn only while it shows, and until
-/// it has faded out (its own opacity's `transitionend`), so that none of them costs the page a frame, a style or a layer
-/// while nothing plays.
+/// Every entry has one, so a hidden mark holds nothing: its bars and its square are drawn only while it shows, and while
+/// it fades out (`ui::linger`, for its own fade), so that none of them costs the page a frame, a style or a layer while
+/// nothing plays.
 pub fn playing_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
     let player = use_context::<Player>();
     let from = playing_from(player, channel);
-    let drawn = create_signal(false);
-    create_effect(move || {
-        if from.with(Option::is_some) {
-            drawn.set(true);
-        }
-    });
-    let faded = move |e: web_sys::TransitionEvent| {
-        let own = e.target().is_some_and(|t| e.current_target().is_some_and(|c| t == c));
-        if own && e.property_name() == "opacity" && from.with_untracked(Option::is_none) {
-            drawn.set(false);
-        }
-    };
+    let (drawn, _) = crate::ui::linger(move || from.get(), PLAY_MARK_FADE_MS);
     view! {
-        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true",
-            data-press-own="", on:transitionend=faded) {
-            (if drawn.get() {
+        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true", data-press-own="") {
+            (if drawn.with(Option::is_some) {
                 view! { (crate::ui::sound_bars(true)) (icon("bold/stop", "h-3 w-3")) }
             } else {
                 view! {}
@@ -811,6 +799,9 @@ pub fn playing_mark(channel: impl Fn() -> Option<Id> + 'static) -> View {
         }
     }
 }
+
+/// How long a playing mark takes to fade out (styles.css, `.play-mark`'s 0.2 s), its bars drawn until it has.
+const PLAY_MARK_FADE_MS: u32 = 200;
 
 /// What a press on a sidebar entry does first: one on its playing mark (`playing_mark`) stops the voice message playing,
 /// and says so (true), so that the entry's own press (opening the conversation) does nothing more.
