@@ -874,7 +874,7 @@ async function steps(page) {
 		await page.send("Input.insertText", {text: "browser test"})
 		await page.until(`[...document.querySelectorAll(".search-row")].some((r) => r.textContent.includes("Hello from the browser test"))`, "the message found")
 		await page.key("Enter", "Enter", 13)
-		await page.until(`(async () => { const r = await fetch("/api/search/history"); return r.ok && (await r.json()).some((p) => p.query === "browser test") })()`, "the search kept")
+		await page.until(`(async () => { const r = await fetch("/api/search/history"); return r.ok && (await r.json()).searches.some((p) => p.query === "browser test") })()`, "the search kept")
 		// Emptied, the field lists the search kept; a press makes it again, its cross forgets it.
 		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
 		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
@@ -885,7 +885,7 @@ async function steps(page) {
 		await page.click('[data-e2e="past-search"]')
 		await page.until(`document.querySelector(".search-field").value === "browser test" && [...document.querySelectorAll(".search-row")].some((r) => r.textContent.includes("Hello from the browser test"))`, "the search made again")
 		const {said: kept} = await api(page, "GET", "/api/search/history")
-		assert.deepEqual(kept?.map((p) => p.query), ["browser test"], "the server keeps it once")
+		assert.deepEqual(kept?.searches?.map((p) => p.query), ["browser test"], "the server keeps it once")
 		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
 		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
 		await page.key("Backspace", "Backspace", 8)
@@ -898,6 +898,16 @@ async function steps(page) {
 		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
 		await page.click('[data-e2e="search-clear"]')
 		await page.until(`!document.querySelector(".search-past")`, "the searches cleared")
+		// Every search is kept, the latest listed: Show more lists the older ones.
+		for (let n = 0; n <= 30; n++) assert.ok((await api(page, "POST", "/api/search/history", {query: `older ${n}`})).status < 300, `"older ${n}" not kept`)
+		const more = `[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Show more")`
+		await page.until(`document.querySelectorAll(".search-past").length === 30 && !!${more}`, "the latest 30 searches, and Show more")
+		await page.eval(`${more}.setAttribute("data-e2e", "search-more")`)
+		await page.click('[data-e2e="search-more"]')
+		await page.until(`document.querySelectorAll(".search-past").length === 31 && !${more} && document.querySelector(".search-past:last-child")?.textContent.includes("older 0")`, "the oldest search, shown by Show more")
+		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
+		await page.click('[data-e2e="search-clear"]')
+		await page.until(`!document.querySelector(".search-past")`, "the searches cleared again")
 		const {said: left} = await api(page, "GET", "/api/search/history")
 		assert.deepEqual(left, [], "the server still keeps searches once cleared")
 		// Back to the conversation; the pill opens Search too.
