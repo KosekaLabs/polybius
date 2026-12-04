@@ -1912,9 +1912,9 @@
 		padding-top: var(--top-inset);
 	}
 
-	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Waiting for you, the channels', the
-	 * parties'): one entry apart by the same gap, so a pill added under the header's sits as the lists' do. The header
-	 * grows with what it holds (its height is measured, `--bar-top`), and the list starts under it all. */
+	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Search, Tasks, Waiting for you, the
+	 * channels', the parties'): one entry apart by the same gap, so a pill added under the header's sits as the lists'
+	 * do. The header grows with what it holds (its height is measured, `--bar-top`), and the list starts under it all. */
 	.pane-head > .side-entry + .side-entry {
 		margin-top: var(--space-1-5);
 	}
@@ -2632,19 +2632,9 @@
 		animation-delay: -0.75s;
 	}
 
-	.rec-pill.paused .rec-bars > span,
-	.rec-bars.still > span {
+	.rec-pill.paused .rec-bars > span {
 		animation: none;
 		opacity: 0.45;
-	}
-
-	/* The bars of a recording held, still: a fixed rhythm of heights. */
-	.rec-bars.still > span:nth-child(odd) {
-		transform: scaleY(0.55);
-	}
-
-	.rec-bars.still > span:nth-child(3) {
-		transform: scaleY(1);
 	}
 
 	.rec-pill.paused .rec-time {
@@ -4879,9 +4869,9 @@
 	}
 
 	/* The switcher (workspaces.rs): the workspace's picture and name at the top of the sidebar, the same pill as one's
-	   own at its bottom (`.row-pill`, `.side-row`), search at its end where the gear is in one's own; it lights under the
-	   pointer and opens the menu of one's workspaces. The name alone beside the picture, as large as a title and centred
-	   on it: no chevron, no word of the connection. */
+	   own at its bottom (`.row-pill`, `.side-row`), for a head the workspace's gear at its end where the gear is in
+	   one's own; it lights under the pointer and opens the menu of one's workspaces. The name alone beside the picture,
+	   as large as a title and centred on it: no chevron, no word of the connection. */
 	.workspace-switch {
 		color: rgb(var(--text));
 	}
@@ -4914,16 +4904,6 @@
 		height: 0.5625rem;
 		pointer-events: none;
 		animation: appear var(--fast) var(--ease);
-	}
-
-	/* A group of the settings (Workspace, Installation): its title over its cards. */
-	.settings-group {
-		padding: var(--space) var(--space) 0;
-		color: rgb(var(--muted));
-		font-size: 0.8125rem;
-		font-weight: 600;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
 	}
 
 	/* A tooltip (tips.js): a small pill of glass saying what the control under the mouse, or at the keyboard's focus,
@@ -5086,39 +5066,6 @@
 	/* ---------------------------------------------------------------------------------------------------------------
 	 * The repository.
 	 * ------------------------------------------------------------------------------------------------------------- */
-
-	.ref-picker {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1-2);
-		max-width: 16rem;
-		height: 2.25rem;
-		padding: 0 var(--space);
-		border-radius: 9999px;
-		color: rgb(var(--text));
-		font-size: 0.8125rem;
-		font-weight: 500;
-	}
-
-	.code-command {
-		display: flex;
-		align-items: center;
-		gap: var(--space);
-		padding: var(--space-1-2) var(--space-1-2) var(--space-1-2) var(--space-2);
-		border-radius: var(--radius);
-		background-color: color-mix(in srgb, rgb(var(--surface)) 60%, transparent);
-		box-shadow: inset 0 0 0 1px var(--glass-edge);
-	}
-
-	.code-command pre {
-		flex: 1 1 0%;
-		min-width: 0;
-		overflow-x: auto;
-		padding: var(--space-1-2) 0;
-		font-family: var(--font-mono);
-		font-size: 0.8125rem;
-		line-height: 1.6;
-	}
 
 	.crumb {
 		display: inline-flex;
@@ -7294,10 +7241,6 @@
 		flex-direction: column;
 		gap: var(--space-2);
 		transition: opacity var(--mid) var(--ease);
-	}
-
-	.profile-figures.refreshing {
-		opacity: 0.55;
 	}
 
 	/* The calendar: a column per week, a square per day, 2 pixels of surface between them. It scrolls sideways where it

@@ -1,5 +1,5 @@
 //! The Server view: the server's resources, live, and the admin's terminals, in one view of the main area, opened from
-//! the server button of the sidebar's header as a conversation is from its entry (the tab says `Workspace · Server`).
+//! the Server pill at the top of the sidebar as a conversation is from its entry (the tab says `Workspace · Server`).
 //! Its header is a conversation's, on the same line; under it, on a computer, the stats (`monitor.rs`: a row of key
 //! numbers always in view, the cards scrolling under it, and on down behind the terminals, blurred) and the terminals
 //! (`terminal.rs`) below them, taking the rest of the height, the line between the two dragged (or moved with the arrow
@@ -10,7 +10,7 @@
 //! The view stays in the page while another shows (as the conversation stays under the settings), so the terminals go
 //! on, drawn and connected; the stats' live connection is open only while it shows.
 //!
-//! The server button sits in one's own element at the sidebar's foot, left of the gear, for whoever has the view. While
+//! The Server pill sits under the workspace's at the top of the sidebar, for whoever has the view (`side_pill`). While
 //! the page's live connection to the server is down the view says so, with the time of the last contact, and the stats
 //! and the terminals come back by themselves with it. (Nothing says the connection is up: the main area's connecting
 //! screen, with the mark, is the only sign that the page is still reaching the server.)
