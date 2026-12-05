@@ -1,10 +1,10 @@
-//! The tools that come with Polybius: what its agents build and run with (Node and npm, Wrangler, uv and Python, Rust
-//! with trunk, Playwright and its browsers, Claude Code, Codex, Antigravity), each installed by Polybius itself, as its own user and never
-//! as root, from its official source, verified before anything of it is used, into the program's folder:
-//! `tools/<tool>/<version>/`, one folder a version, with `tools/<tool>/current` the link to the one in use, replaced in
-//! one step (a container is given the version folder itself, never the link, so an update never changes what a running
-//! container sees). Two more come from the system's packages and are only told apart (ffmpeg, the Tailscale command
-//! line): the system keeps them current, and a container is not shown them when they are off.
+//! The tools that come with Polybius: what its agents build and run with (Node and npm, Wrangler, uv and Python, Rust with
+//! trunk, Playwright and its browsers, Claude Code, Codex, Antigravity), each installed by Polybius itself, as its own user and
+//! never as root, from its official source, verified before anything of it is used, into the program's folder:
+//! `tools/<tool>/<version>/`, one folder a version, with `tools/<tool>/current` the link to the one in use, replaced in one
+//! step (a container is given the version folder itself, never the link, so an update never changes what a running container
+//! sees). Two more come from the system's packages and are only told apart (ffmpeg, the Tailscale command line): the system
+//! keeps them current, and a container is not shown them when they are off.
 //!
 //! How each is checked:
 //! - Node: the release's `SHASUMS256.txt`, signed by one of Node's releasers (their public keys ship with Polybius,
@@ -1001,8 +1001,7 @@ pub fn check_program(tool: &Tool, version: &str, at: Option<&Path>) -> Result<Ch
             "uv" => (at.join("bin/uv"), asked, Vec::new()),
             "trunk" => (at.join("bin/trunk"), asked, Vec::new()),
             "claude" => (at.join("bin/claude"), asked, vec![("DISABLE_AUTOUPDATER".into(), "1".into())]),
-            "codex" => (at.join("bin/codex"), asked, Vec::new()),
-            "antigravity" => (at.join("bin/agy"), asked, Vec::new()),
+            "codex" | "antigravity" => (at.join("bin").join(program_name(tool.name)), asked, Vec::new()),
             "rust" => (at.join("cargo/bin/rustc"), asked, rust_env(version, at)),
             "playwright" => (at.join("node_modules/.bin/playwright-core"), asked, Vec::new()),
             "python" => {

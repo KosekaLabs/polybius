@@ -653,11 +653,7 @@ pub fn harness_with_home(
     args: &[&str],
 ) -> Result<tokio::process::Command, String> {
     let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
-    let tool = crate::harness::bridge::tool_of(kind).ok_or_else(|| format!("{} has no program of its own", kind.name()))?;
-    let program = crate::harness::bridge::program(layout, tool).ok_or_else(|| {
-        crate::tools::install_soon(layout, tool);
-        format!("{} is not installed on the server yet: Polybius is installing it now, try again shortly", kind.name())
-    })?;
+    let program = crate::harness::bridge::program_or_install(layout, kind)?;
     ready_folders(layout)?;
     let mut command = jail(&bwrap, true);
     if let Some(folder) = program.parent() {
@@ -778,33 +774,11 @@ pub struct SignInPage {
     pub code: Option<String>,
 }
 
-/// A text without the terminal's colours.
-fn without_colours(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // (A colour is `ESC [ … letter`.)
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        plain.push(c);
-    }
-    plain
-}
-
 /// The page a harness's sign-in gives, in what it said so far: Claude's, Google's (Antigravity), or OpenAI's with its
 /// one-time code (Codex's device sign-in).
 fn sign_in_page(kind: crate::harness::Kind, said: &str) -> Option<SignInPage> {
     use crate::harness::Kind;
-    let said = without_colours(said);
+    let said = crate::deploy::plain(said);
     let link = |marks: &[&str]| {
         said.split_whitespace().find(|w| w.starts_with("https://") && marks.iter().any(|m| w.contains(m))).map(str::to_owned)
     };
@@ -888,7 +862,7 @@ pub async fn start_sign_in(kind: crate::harness::Kind, bin: &str, layout: &Layou
         }
         if began.elapsed() > Duration::from_secs(30) || child.try_wait().ok().flatten().is_some() {
             let _ = child.kill().await;
-            let text = without_colours(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let text = crate::deploy::plain(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no answer").to_owned();
             return Err(format!("{name} did not give a sign-in page ({last})"));
         }
@@ -946,7 +920,7 @@ pub async fn finish_sign_in(bin: &str, layout: &Layout, agent: &User, code: &str
 
 /// The last line a sign-in said, but its page's address.
 fn last_said(said: &std::sync::Mutex<String>) -> String {
-    let text = without_colours(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let text = crate::deploy::plain(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     text.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with("https://")).unwrap_or("no answer").to_owned()
 }
 
@@ -983,21 +957,20 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     if bubblewrap().is_none() {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
-    // Through Polybius's own harness, its provider and model, not Claude's sign-in.
+    // Through Polybius's own harness, its provider and model, not an account's sign-in.
     let me = crate::harness::setting::agent_id(&state.db, &agent.username).await;
     let choice = crate::harness::setting::of(&state.db, me).await;
     let kind = choice.kind();
     if kind == crate::harness::Kind::Polybius {
         return crate::harness::native::unable(state, me, &choice).await;
     }
-    if let Some(tool) = crate::harness::bridge::tool_of(kind)
-        && crate::harness::bridge::program(&state.layout, tool).is_none()
+    if crate::harness::bridge::tool_of(kind).is_some()
+        && let Err(missing) = crate::harness::bridge::program_or_install(&state.layout, kind)
     {
-        crate::tools::install_soon(&state.layout, tool);
-        return Some(format!("{} is not installed on the server yet: Polybius is installing it", kind.name()));
+        return Some(missing);
     }
     if !signed_in_to(kind, bin, &state.layout, &agent.username).await {
-        let account = kind.account().unwrap_or("Claude");
+        let account = kind.account().unwrap_or("its account");
         return Some(format!("I am not signed in to {account} on my own yet: the admin does it in the settings (Agent)"));
     }
     None
@@ -5626,12 +5599,13 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod sign_in_tests {
-    use super::{sign_in_page, without_colours};
+    use super::sign_in_page;
+    use crate::deploy::plain;
     use crate::harness::Kind;
 
     #[test]
     fn each_harness_sign_in_page_is_found_in_what_it_says() {
-        assert_eq!(without_colours("\u{1b}[94mhttps://a.b/c\u{1b}[0m done"), "https://a.b/c done");
+        assert_eq!(plain("\u{1b}[94mhttps://a.b/c\u{1b}[0m done"), "https://a.b/c done");
         // Codex's device sign-in: OpenAI's page, and the code to enter there (in colours, as it prints them).
         let codex = "Welcome to Codex [v\u{1b}[90m0.174.0\u{1b}[0m]\n1. Open this link in your browser\n   \u{1b}[94mhttps://auth.openai.com/codex/device\u{1b}[0m\n\n2. Enter this one-time code \u{1b}[90m(expires in 15 minutes)\u{1b}[0m\n   \u{1b}[94mABCD-12EFG\u{1b}[0m\n";
         let page = sign_in_page(Kind::Codex, codex).unwrap();

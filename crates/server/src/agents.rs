@@ -538,14 +538,18 @@ async fn for_head(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     agent_by_id(state, id).await
 }
 
-/// The agent's Claude Code program, for signing it in and out (an admin: its account is the server's), with the
-/// workspace as it works in it; an error if it answers through an API.
-async fn claude_bin(state: &AppState, me: &User, agent: &User) -> ApiResult<(String, AppState)> {
+/// What signing the agent `agent` in or out takes (an admin: its account is the server's): the harness whose account it
+/// signs in to, the server's Claude Code program (for an agent on Claude Code) and the workspace as it works in it; an
+/// error if it works through an API.
+async fn signing(state: &AppState, me: &User, agent: &User) -> ApiResult<(Kind, String, AppState)> {
     crate::access::require_of(&state.db, me, polybius_protocol::access::Act::SignInAgent).await?;
-    match config_of(&state.db, agent).await.map(|a| a.backend) {
-        Some(Backend::ClaudeCode { bin, .. }) => Ok((bin, state_for(state, agent.id).await)),
-        Some(_) => Err(ApiError::BadRequest("The agent answers through an API: it has nothing to sign in to.".into())),
-        None => Err(ApiError::NotFound("There is no agent in this workspace.".into())),
+    let Some(config) = config_of(&state.db, agent).await else {
+        return Err(ApiError::NotFound("There is no agent in this workspace.".into()));
+    };
+    let kind = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
+    match config.backend {
+        Backend::ClaudeCode { bin, .. } if kind != Kind::Polybius => Ok((kind, bin, state_for(state, agent.id).await)),
+        _ => Err(ApiError::BadRequest("The agent works through an API: it has nothing to sign in to.".into())),
     }
 }
 
@@ -557,19 +561,9 @@ pub async fn sign_in_agent(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSignIn>> {
     let agent = agent_by_id(&state, id).await?;
-    let (bin, own) = claude_bin(&state, &me, &agent).await?;
-    let kind = signed_into(&state, &agent).await?;
+    let (kind, bin, own) = signing(&state, &me, &agent).await?;
     let page = crate::work::start_sign_in(kind, &bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
     Ok(Json(AgentSignIn { url: page.url, code: page.code }))
-}
-
-/// The harness whose account the agent `agent` signs in to: refused for one working through an API.
-async fn signed_into(state: &AppState, agent: &User) -> ApiResult<Kind> {
-    let kind = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
-    if kind == Kind::Polybius {
-        return Err(ApiError::BadRequest("The agent works through an API: it has nothing to sign in to.".into()));
-    }
-    Ok(kind)
 }
 
 /// `POST /api/agents/{id}/sign-in/code`: finishes an agent's sign-in with the code from its account's page (none for
@@ -581,7 +575,7 @@ pub async fn sign_in_agent_code(
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = agent_by_id(&state, id).await?;
-    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    let (_, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::finish_sign_in(&bin, &own.layout, &agent, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
     tracing::info!("{} signed {} in to its account", me.username, agent.username);
     setup_of(&state, &agent).await
@@ -594,7 +588,7 @@ pub async fn cancel_agent_sign_in(
     Path(id): Path<Id>,
 ) -> ApiResult<()> {
     let agent = agent_by_id(&state, id).await?;
-    claude_bin(&state, &me, &agent).await?;
+    signing(&state, &me, &agent).await?;
     crate::work::cancel_sign_in(agent.id).await;
     Ok(())
 }
@@ -606,8 +600,7 @@ pub async fn sign_out_agent(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = agent_by_id(&state, id).await?;
-    let (bin, own) = claude_bin(&state, &me, &agent).await?;
-    let kind = signed_into(&state, &agent).await?;
+    let (kind, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::sign_out(kind, &bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
     tracing::info!("{} signed {} out of its account", me.username, agent.username);
     setup_of(&state, &agent).await

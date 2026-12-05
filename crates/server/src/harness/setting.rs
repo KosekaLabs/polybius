@@ -1,9 +1,9 @@
 //! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through (Claude Code, with a
-//! subscription, signed in with its own Claude account; Polybius's own, with a model of an API through the agent's
-//! own provider, see `native` and `providers::own`; Codex or Antigravity, signed in with its own ChatGPT or Google
-//! account, see `bridge`), the model and what is known of it, and the effort (no permission
-//! mode: every agent works unrestricted in its container; one kept from before is left aside). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as JSON);
-//! until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
+//! subscription, signed in with its own Claude account; Polybius's own, with a model of an API through the agent's own
+//! provider, see `native` and `providers::own`; Codex or Antigravity, signed in with its own ChatGPT or Google account, see
+//! `bridge`), the model and what is known of it, and the effort (no permission mode: every agent works unrestricted in its
+//! container; one kept from before is left aside). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as
+//! JSON); until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
 //! reads as the default.
 
 use polybius_protocol::Id;

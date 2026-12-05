@@ -1,5 +1,6 @@
 //! The harness layer. Polybius runs its agents through coding harnesses, which give models tools for code: Claude Code,
-//! for a Claude subscription (models work best in their own), and Polybius's own (`native`), for a model of an API.
+//! for a Claude subscription (models work best in their own), Codex and Antigravity, for a ChatGPT or a Google account,
+//! through the bridge (`bridge`), and Polybius's own (`native`), for a model of an API.
 //! Every harness runs through one interface, `Harness`, so what belongs to Polybius (resident sessions, their limits
 //! and stuck detection, safe points, Stop, the places among the agents at work, the build slot, landing and signing
 //! commits, the agents' memory and the workspace) is written once, above them, and reads `HarnessEvent`, never a
@@ -14,8 +15,8 @@
 //!
 //! The process itself is Polybius's: `resident` spawns and keeps the agent's one session.
 //! The container is the same for every harness (`work::view`); a driver adds only its own program and environment.
-//! Each agent's harness, provider, model and effort are a setting (`setting`). Polybius's own harness speaks Claude
-//! Code's stream-json, and reaches its model through Polybius's gateway (`gateway`), with the agent's own provider
+//! Each agent's harness, provider, model and effort are a setting (`setting`). Polybius's own harness and the bridge speak
+//! Claude Code's stream-json, and reaches its model through Polybius's gateway (`gateway`), with the agent's own provider
 //! (`providers`).
 
 pub mod bridge;
@@ -28,65 +29,17 @@ use std::{ffi::OsString, path::PathBuf};
 
 use polybius_protocol::ToolUse;
 
-/// The harnesses Polybius knows: Claude Code, with a Claude subscription; Polybius's own, with a model of an API; OpenAI's
-/// Codex, with a ChatGPT account, and Google's Antigravity, with a Google account, both driven through the bridge (see
-/// `bridge`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    ClaudeCode,
-    Polybius,
-    Codex,
-    Antigravity,
-}
+/// The harnesses Polybius knows (see `polybius_protocol::HarnessKind`, which the web app reads too).
+pub use polybius_protocol::HarnessKind as Kind;
 
-impl Kind {
-    /// Every harness, in the order the settings list them.
-    pub const ALL: [Kind; 4] = [Kind::Polybius, Kind::ClaudeCode, Kind::Codex, Kind::Antigravity];
-
-    /// How the setting keeps it.
-    pub fn id(self) -> &'static str {
-        match self {
-            Kind::ClaudeCode => "claude-code",
-            Kind::Polybius => "polybius",
-            Kind::Codex => "codex",
-            Kind::Antigravity => "antigravity",
-        }
-    }
-
-    /// Its name, as people read it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::ClaudeCode => "Claude Code",
-            Kind::Polybius => "Polybius",
-            Kind::Codex => "Codex",
-            Kind::Antigravity => "Antigravity",
-        }
-    }
-
-    /// The account it is signed in to, as people read it (none for Polybius's own, which works with a provider's key).
-    pub fn account(self) -> Option<&'static str> {
-        match self {
-            Kind::ClaudeCode => Some("Claude"),
-            Kind::Polybius => None,
-            Kind::Codex => Some("ChatGPT"),
-            Kind::Antigravity => Some("Google"),
-        }
-    }
-
-    /// The harness kept as `id`, if it is one.
-    pub fn of(id: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|kind| kind.id() == id.trim())
-    }
-
-    /// The message that asks one of its sessions to compact its context now, its summary keeping `focus` (see
-    /// `context::idle_compaction`): Claude Code's `/compact`, which it takes headless too; none for the others, which
-    /// compact by themselves (Polybius's own and Codex at the head's mark, `SessionSpec::compact_at`; Antigravity as it
-    /// sees fit).
-    pub fn compact_command(self, focus: &str) -> Option<String> {
-        match self {
-            Kind::ClaudeCode => Some(format!("/compact {focus}")),
-            Kind::Polybius | Kind::Codex | Kind::Antigravity => None,
-        }
+/// The message that asks one of a harness's sessions to compact its context now, its summary keeping `focus` (see
+/// `context::idle_compaction`): Claude Code's `/compact`, which it takes headless too; none for the others, which
+/// compact by themselves (Polybius's own and Codex at the head's mark, `SessionSpec::compact_at`; Antigravity as it
+/// sees fit).
+pub fn compact_command(kind: Kind, focus: &str) -> Option<String> {
+    match kind {
+        Kind::ClaudeCode => Some(format!("/compact {focus}")),
+        Kind::Polybius | Kind::Codex | Kind::Antigravity => None,
     }
 }
 
