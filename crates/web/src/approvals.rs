@@ -60,6 +60,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
         "denied" => ("pull-state closed", "close-circle", tr("Denied")),
         "expired" => ("pull-state closed", "clock-circle", tr("Expired")),
         "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
+        "replaced" => ("pull-state closed", "refresh-circle", tr("Replaced")),
         _ => ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting")),
     };
     let buttons = if may_decide {
@@ -100,6 +101,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
             trf("{file} changed since this was proposed, and the two clash, so nothing was written.", &[("file", file)])
         }
         "outdated" => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
+        "replaced" => trf("Replaced by a newer proposal for {file}, which carries its changes.", &[("file", file)]),
         "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
