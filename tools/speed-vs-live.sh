@@ -1,16 +1,22 @@
 #!/bin/bash
 # Speed against the live version: the browser test's speed steps (a key typed, the caret moved, a conversation
 # scrolled, a letter erased; a message, a pill and a button hovered, a toggle pressed, views opened, the controls'
-# reactions) run on this commit's build and on the live version's, in turns, on the same machine at the same time, so
-# a busy machine weighs on both alike. Each step says its medians on a line of its own (`speed: name=ms name=ms…`).
+# reactions) run on this commit's build and on the live version's, in turns, one after the other on the same machine,
+# so a busy machine weighs on both alike. Each step says its medians on a line of its own (`speed: name=ms name=ms…`).
 # The steps run in their comparing mode (POLYBIUS_E2E_COMPARE): each measures once a round on both builds alike,
 # holding no budget, and each build's measure is the median of its rounds' (ROUNDS, 3 if not given). Fails when this
 # commit is noticeably slower on any measure: a median more than SLOWER percent (20 if not given) above the live one's,
 # and by more than its slack: SLACK ms (17, a frame) for the reactions, timed in the page from frame to frame, so
-# moving by frames; KEY_SLACK ms (5) for the keys and the scroll, timed by the millisecond. Every measure must come
+# moving by frames; KEY_SLACK ms (17 too) for the keys and the scroll, timed in the page as well, from the key's own
+# event (or the scroll) to the frame after the change, so ending on a frame as the reactions do. Every measure must come
 # from every round of both builds (both run this commit's steps): one missing means a run broke, and fails, unless it
 # is new in this commit and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
-# POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three.
+# POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three. POLYBIUS_E2E_MEASURES
+# (`record-button,menu`) narrows a comparison to some reactions, to look into one (the keys are always measured).
+# A run that fails counts for nothing, whatever it measured before failing; one still going after RUN_TIMEOUT
+# seconds (1800 if not given) is stopped and fails, saying so. Each run's whole output is kept in
+# $CI_LOGS/live/runs/ (the last comparison's). Before the first round, each build runs once untimed, so that neither
+# takes the machine's cold start.
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
 # The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
 # the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next
@@ -25,8 +31,9 @@ REPO=$PWD
 THIS_SERVER=${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$REPO/target}/debug/polybius}
 SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-17}
-KEY_SLACK=${KEY_SLACK:-5}
+KEY_SLACK=${KEY_SLACK:-17}
 ROUNDS=${ROUNDS:-3}
+RUN_TIMEOUT=${RUN_TIMEOUT:-1800}
 CI=${CI_LOGS:-$HOME/tmp/ci}
 # (The live commit as given, `POLYBIUS_LIVE_COMMIT`; else as the live program says it.)
 LIVE=${POLYBIUS_LIVE_COMMIT:-}
@@ -51,7 +58,12 @@ echo "live: $LIVE; this: $(git rev-parse HEAD) (medians of $ROUNDS rounds)"
 # rebuild the live version under each other (held until this script ends).
 mkdir -p "$CI/live"
 exec 9>"$CI/live/.lock"
-flock 9
+if ! flock -w "$RUN_TIMEOUT" 9; then
+	echo "Another comparison held the lock for over $RUN_TIMEOUT s: not compared."
+	exit 1
+fi
+RUNS="$CI/live/runs"
+rm -rf "$RUNS" && mkdir -p "$RUNS"
 
 # The live version's build, once per commit: its server and its web client, as tools/ci.sh builds them.
 TREE="$CI/live/tree"
@@ -74,16 +86,25 @@ fi
 ONLY='^(the first account|a channel is made|the app stays quick|the app reacts quickly)'
 
 # One round of the speed steps on a build, in their comparing mode: each measure it said, as words `name=ms` on one
-# line, in the order the steps said them. A run that failed says why, in this step's log.
-measure() { # measure SERVER WEB
-	local out code
-	out=$(POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$1" POLYBIUS_WEB="$2" node "$REPO/crates/web/tests/e2e/app.test.mjs" 2>&1)
+# line, in the order the steps said them; none if the run failed or ran past RUN_TIMEOUT (it says why, in this step's
+# log). Its whole output goes to its own file in $RUNS (`NAME`), as it comes. (The lock's descriptor is not passed
+# down: a server left behind never holds it.)
+measure() { # measure NAME SERVER WEB
+	local log="$RUNS/$1.log" code
+	POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$2" POLYBIUS_WEB="$3" \
+		timeout -k 30 "$RUN_TIMEOUT" node "$REPO/crates/web/tests/e2e/app.test.mjs" >"$log" 2>&1 9>&-
 	code=$?
 	if [ "$code" -ne 0 ]; then
-		echo "the run on $1 failed ($code): it ended so:" >&2
-		grep -vE '^\s*$' <<<"$out" | tail -n 15 | sed 's/^/    /' >&2
+		if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+			echo "the run $1 on $2 stopped answering: stopped after $RUN_TIMEOUT s; it ended so ($log):" >&2
+		else
+			echo "the run $1 on $2 failed ($code), so it counts for nothing; it ended so ($log):" >&2
+		fi
+		grep -vE '^\s*$' "$log" | tail -n 15 | sed 's/^/    /' >&2
+		echo
+		return
 	fi
-	grep -oE 'speed: .*' <<<"$out" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//'
+	grep -oE 'speed: .*' "$log" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//'
 	echo
 }
 
@@ -104,14 +125,17 @@ keep() { # keep THIS|THEN "name=ms …"
 middle() { tr ' ' '\n' <<<"$1" | grep -E '^[0-9]+$' | sort -n | awk '{ t[NR] = $1 } END { print t[int((NR + 1) / 2)] }'; }
 count() { set -- $1; echo $#; }
 
+# (Each build once, untimed: neither takes the machine's cold start, its files read for the first time.)
+measure warm-live "$CI/live/target/debug/polybius" "$TREE/crates/web/dist" >/dev/null
+measure warm-this "$THIS_SERVER" "$REPO/crates/web/dist" >/dev/null
 # (Each round's order the other way round from the last's: neither build always runs first.)
 for round in $(seq 1 "$ROUNDS"); do
 	if [ $((round % 2)) -eq 1 ]; then
-		live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
-		this=$(measure "$THIS_SERVER" "$REPO/crates/web/dist")
+		live=$(measure "$round-live" "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
+		this=$(measure "$round-this" "$THIS_SERVER" "$REPO/crates/web/dist")
 	else
-		this=$(measure "$THIS_SERVER" "$REPO/crates/web/dist")
-		live=$(measure "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
+		this=$(measure "$round-this" "$THIS_SERVER" "$REPO/crates/web/dist")
+		live=$(measure "$round-live" "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
 	fi
 	echo "round $round: live ${live:-none}; this ${this:-none} (ms)"
 	keep THEN "$live"

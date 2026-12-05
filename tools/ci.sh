@@ -52,15 +52,18 @@ CI_ENV="${POLYBIUS_CI_ENV:-$HOME/tmp/ci/env}"
 # (While the file POLYBIUS_ALONE_MARKER names exists, another program on this machine is timing itself alone: no
 # browser starts, the steps wait for it to go, so neither disturbs the other's timings. Not given: nothing to wait for.)
 alone_wait() { [ -n "${POLYBIUS_ALONE_MARKER:-}" ] || return 0; while [ -e "$POLYBIUS_ALONE_MARKER" ]; do sleep 20; done; }
-# The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits.
+# The browser test: every flow on a computer and on a phone's screen, the blur check and the speed limits. (A run still
+# going after RUN_TIMEOUT seconds, 1800 if not given, is stopped and fails: a page or an engine stuck never holds the
+# round for ever.)
+export RUN_TIMEOUT="${RUN_TIMEOUT:-1800}"
 alone_wait
-step "browser test" node crates/web/tests/e2e/app.test.mjs
+step "browser test" timeout -k 30 "$RUN_TIMEOUT" node crates/web/tests/e2e/app.test.mjs
 grep -hE "measured:" "$LOGS"/browser-test.log 2>/dev/null | sed 's/^/      /'
 # The same, the person's page in Gecko and in WebKit (tests/e2e/engines.mjs, through Playwright): Polybius works in all
 # three engines.
 for engine in firefox webkit; do
 	alone_wait
-	step "browser test in $engine" env POLYBIUS_E2E_ENGINE=$engine node crates/web/tests/e2e/app.test.mjs
+	step "browser test in $engine" env POLYBIUS_E2E_ENGINE=$engine timeout -k 30 "$RUN_TIMEOUT" node crates/web/tests/e2e/app.test.mjs
 	grep -hE "measured" "$LOGS/browser-test-in-$engine.log" 2>/dev/null | sed 's/^/      /'
 done
 # Speed against the live version, in each engine: no more than 20 % slower (tools/speed-vs-live.sh).
