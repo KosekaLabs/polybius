@@ -247,7 +247,7 @@ pub async fn propose(state: &AppState, place: &Place, base: Option<&str>, conten
         }
     }
     let id = first.ok_or(ApiError::Internal)?;
-    replaced.settle(state, id).await;
+    replaced.settle(state).await;
     Ok(id)
 }
 
@@ -291,7 +291,7 @@ pub async fn propose_for_channel(
         card.shown
     );
     let id = record(state, channel, None, place, &body, None, &card).await?;
-    replaced.settle(state, id).await;
+    replaced.settle(state).await;
     Ok(id)
 }
 
@@ -304,13 +304,15 @@ struct Replacing {
 }
 
 impl Replacing {
-    /// Once the new card (`by`) is posted: each card it replaces says so, and waits no more. (So no two proposals of
-    /// one agent for one file ever wait at once, which approved one after the other would clash.)
-    async fn settle(&self, state: &AppState, by: Id) {
+    /// Once the new card is posted: each card it replaces says so, everyone who sees it is told, and it waits no more.
+    /// (So no two proposals of one agent for one file ever wait at once, which approved one after the other would
+    /// clash.) Its words link to nothing: each head has their own copy of the new card, right after it.
+    async fn settle(&self, state: &AppState) {
         for &old in &self.replaced {
-            let said = format!("Replaced by a newer proposal, which carries its changes: [the new card](/?m={by}).");
+            let said = "Replaced by a newer proposal, just after it, which carries its changes.".to_owned();
             match settle_saying(&state.db, old, REPLACED, None, Some(said)).await {
-                Ok(_) => state.live.send_all(Event::WaitingChanged),
+                Ok(true) => retell(state, old).await,
+                Ok(false) => {}
                 Err(e) => tracing::error!("The proposal {old} could not be marked as replaced: {e}"),
             }
         }
@@ -319,9 +321,10 @@ impl Replacing {
 
 /// The agent's own proposals for the file a card of `kind` changes (`channel`: whose, for a channel's) still waiting,
 /// oldest first, carried into its new one (`content`, made on `base`, the file as it is now): each brought onto the
-/// file as it is now, as an approval would write it, then merged with the new one, as git merges, both changes
-/// together. Where one clashes with the new one, or no longer applies to the file, the newer stands, and the card says
-/// so. (An agent proposing again means its latest wish: it never has to repeat what is still waiting.)
+/// file as it is now, as an approval would write it (where it clashes with what changed since, the file as it is
+/// stands), then merged with the new one, as git merges, both changes together (where they clash, the new one stands),
+/// and the card says so. Each change of theirs that clashes with nothing is kept. (An agent proposing again means its
+/// latest wish, and never has to repeat what is still waiting.)
 async fn replacing(
     state: &AppState,
     kind: &str,
@@ -350,20 +353,13 @@ async fn replacing(
     };
     let mut carried = content.to_owned();
     let mut clashed = false;
+    let now = base.unwrap_or_default();
     for (_, old_base, old_content) in &waiting {
-        let old_now = match crate::instructions::resolve(base, old_base.as_deref(), old_content) {
-            Ok((_, Some(text))) => text,
-            // (Its change was made meanwhile: nothing left to carry.)
-            Ok((_, None)) => continue,
-            Err(_) => {
-                clashed = true;
-                continue;
-            }
-        };
-        match crate::instructions::merge(base.unwrap_or_default(), &old_now, &carried) {
-            Some(merged) => carried = merged,
-            None => clashed = true,
-        }
+        // (Onto the file as it is now: where the two clash, the file stands.)
+        let (old_now, apart) = crate::instructions::merge_preferring_theirs(old_base.as_deref().unwrap_or_default(), old_content, now);
+        let (merged, apart_too) = crate::instructions::merge_preferring_theirs(now, &old_now, &carried);
+        carried = merged;
+        clashed |= apart || apart_too;
     }
     let said = match (waiting.len(), clashed) {
         (0, _) => String::new(),
@@ -1411,7 +1407,7 @@ mod tests {
         assert_eq!(state_of(first).await, REPLACED);
         assert_eq!(waiting().await, [second]);
         let old = crate::chat::message_by_id(&state.db, first).await.unwrap().unwrap();
-        assert!(old.body.ends_with(&format!("Replaced by a newer proposal, which carries its changes: [the new card](/?m={second}).")), "{}", old.body);
+        assert!(old.body.ends_with("Replaced by a newer proposal, just after it, which carries its changes."), "{}", old.body);
         assert!(matches!(decide_with(&state, &ada, first, true).await, Err(ApiError::Conflict(_))));
         let new = crate::chat::message_by_id(&state.db, second).await.unwrap().unwrap();
         assert!(new.body.contains("It replaces my proposal still waiting for this file, and carries its changes too."), "{}", new.body);
@@ -1420,21 +1416,23 @@ mod tests {
         assert_eq!(decide_with(&state, &ada, second, true).await.unwrap().0.state, "allowed");
         assert_eq!(read(), "Hello.\nBe kind.\nBe brief.\n");
 
-        // Where the newer clashes with the one waiting, the newer stands, and its card says so.
+        // Where the newer clashes with the one waiting, the newer stands, and its card says so; what of the older clashes
+        // with nothing is kept.
         let base = "Hello.\nBe kind.\nBe brief.\n";
-        let loud = propose(&state, &place(&claude), Some(base), "Hello.\nBe loud.\nBe brief.\n").await.unwrap();
+        let loud = propose(&state, &place(&claude), Some(base), "Hello.\nBe loud.\nBe brief.\nSee you.\n").await.unwrap();
         let calm = propose(&state, &place(&claude), Some(base), "Hello.\nBe calm.\nBe brief.\n").await.unwrap();
         assert_eq!((state_of(loud).await.as_str(), waiting().await), (REPLACED, vec![calm]));
         let new = crate::chat::message_by_id(&state.db, calm).await.unwrap().unwrap();
         assert!(new.body.contains("Where the two clashed, this one stands."), "{}", new.body);
+        assert_eq!(new.permission.unwrap().summary, "@@ -1,3 +1,4 @@\n Hello.\n-Be kind.\n+Be calm.\n Be brief.\n+See you.\n");
         // Another agent's proposal for the same file is its own card: neither replaces the other.
-        let dees = propose(&state, &place(&dee), Some(base), "Hello.\nBe kind.\nBe brief.\nBye.\n").await.unwrap();
+        let dees = propose(&state, &place(&dee), Some(base), "Hi.\nHello.\nBe kind.\nBe brief.\n").await.unwrap();
         assert_eq!(state_of(calm).await, "pending");
         assert_eq!(waiting().await, [calm, dees]);
         // Approved one after the other, the second is merged into what the first wrote: no clash.
         assert_eq!(decide_with(&state, &ada, calm, true).await.unwrap().0.state, "allowed");
         assert_eq!(decide_with(&state, &ada, dees, true).await.unwrap().0.state, "allowed");
-        assert_eq!(read(), "Hello.\nBe calm.\nBe brief.\nBye.\n");
+        assert_eq!(read(), "Hi.\nHello.\nBe calm.\nBe brief.\nSee you.\n");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1608,10 +1606,11 @@ mod tests {
         assert_eq!((told.place, told.asker), ((c(1), None), cy.id));
         assert!(told.words.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.words);
 
-        // The head, who is not in the channel, decides one too: merged with what changed since.
-        let apart = proposed(Some("Test with cargo.\n"), "Hello.\nTest with cargo.\n").await;
+        // The head, who is not in the channel, decides one too; then one made on the file as it was, merged with what
+        // changed since.
         let edited = proposed(Some("Test with cargo.\n"), "Test with cargo.\nLint with clippy.\n").await;
         assert_eq!(decide_with(&state, &ada, edited, true).await.unwrap().0.state, "allowed");
+        let apart = proposed(Some("Test with cargo.\n"), "Hello.\nTest with cargo.\n").await;
         let merged = decide_with(&state, &ada, apart, true).await.unwrap().0;
         assert_eq!(merged.state, "allowed");
         assert_eq!(
@@ -1622,7 +1621,14 @@ mod tests {
         let clash = proposed(Some("Test with cargo.\n"), "Test with make.\n").await;
         assert!(matches!(decide_with(&state, &bo, clash, true).await, Err(ApiError::Conflict(_))));
         assert_eq!(recorded(&state.db, clash).await.unwrap().unwrap().0, "outdated");
-        let denied = proposed(Some("Hello.\nTest with cargo.\nLint with clippy.\n"), "Nothing.\n").await;
+        // A second proposal for the channel's file replaces the agent's own still waiting there, carrying it; one denied
+        // changes nothing.
+        let now = "Hello.\nTest with cargo.\nLint with clippy.\n";
+        let first = proposed(Some(now), "Hello.\nTest with cargo.\nLint with clippy.\nFormat with rustfmt.\n").await;
+        let denied = proposed(Some(now), "Hi.\nTest with cargo.\nLint with clippy.\n").await;
+        assert_eq!(recorded(&state.db, first).await.unwrap().unwrap().0, REPLACED);
+        let card = crate::chat::message_by_id(&state.db, denied).await.unwrap().unwrap();
+        assert_eq!(card.permission.unwrap().summary, "@@ -1,3 +1,4 @@\n-Hello.\n+Hi.\n Test with cargo.\n Lint with clippy.\n+Format with rustfmt.\n");
         assert_eq!(decide_with(&state, &bo, denied, false).await.unwrap().0.state, "denied");
         assert_eq!(
             crate::folders::committed_text(&state, engine.id, "AGENTS.md").await.unwrap().as_deref(),
