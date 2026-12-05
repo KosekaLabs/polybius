@@ -165,8 +165,9 @@ impl Step {
 /// does not follow `User=` for). At the processor's normal priority, never lowered (`Nice=`): its transcription worker
 /// inherits it, so voice messages come first, ahead of the agents' sessions it runs lower (`nice -n 10`) and the
 /// builds, tests and jobs it runs at the lowest. Its processes may lock a little memory, as a system's defaults let them
-/// (`LimitMEMLOCK`'s first figure, 8 MiB), and raise that as far as they need (its second): the transcription worker
-/// does, alone, to hold the model in RAM (`transcribe::worker::lock_in_ram`). An update leaves the installed unit as
+/// (`LimitMEMLOCK`'s first figure, 8 MiB), and raise that up to its second (512 MiB): the transcription worker does,
+/// alone, to hold the model's weights in RAM (`transcribe::worker::lock_in_ram`); what Polybius starts for others is
+/// held to the little (`transcribe::lock_little`). An update leaves the installed unit as
 /// it is: `polybius install` writes it again, and systemd starts the service anew with it.
 pub fn unit(install: &Install, uid: u32) -> String {
     let user = install.user.as_deref().unwrap_or(USER);
@@ -190,7 +191,7 @@ pub fn unit(install: &Install, uid: u32) -> String {
          LogsDirectory=polybius\n\
          CacheDirectory=polybius\n\
          StateDirectory=polybius\n\
-         LimitMEMLOCK=8M:infinity\n\
+         LimitMEMLOCK=8M:512M\n\
          NoNewPrivileges=yes\n\
          ProtectSystem=full\n\
          \n\
@@ -755,7 +756,7 @@ mod tests {
             "ExecStart=/opt/polybius/bin/polybius serve",
             "RuntimeDirectory=polybius",
             "RuntimeDirectoryPreserve=yes",
-            "LimitMEMLOCK=8M:infinity",
+            "LimitMEMLOCK=8M:512M",
             "NoNewPrivileges=yes",
             "ProtectSystem=full",
         ] {

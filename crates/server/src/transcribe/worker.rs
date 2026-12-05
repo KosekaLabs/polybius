@@ -4,7 +4,7 @@
 //!   ternary weights kept packed, about 120 MB, the rest as 32-bit numbers) and keeps it; each voice message is a line
 //!   sent to it, its transcript a line back. One at a time, on two of the processor's cores, at its normal priority:
 //!   a voice message comes first, ahead of the builds, tests and trainings that share the processor (all of them at
-//!   the lowest), and the model stays loaded whatever they do, held in RAM (`lock_in_ram`: locked, else its weights
+//!   the lowest), and the model stays loaded whatever they do, held in RAM (`lock_in_ram`: its weights locked, else
 //!   read every `KEEP_WARM` while nothing is asked), never swapped out. What it holds in memory is said in the
 //!   settings.
 //! - **A failure** (the model would not load, or the worker ended) is said in the settings, and the model is loaded
@@ -621,7 +621,7 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     })();
     let (engine, locked) = match loaded {
         Ok(engine) => {
-            let locked = lock_in_ram();
+            let locked = lock_in_ram(&engine);
             say(&Answer { ready: true, ..Answer::default() });
             if let Err(e) = &locked {
                 eprintln!(
@@ -693,27 +693,51 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
 /// lock them in memory (`lock_in_ram`).
 const KEEP_WARM: Duration = Duration::from_secs(60);
 
-/// Holds the worker's memory, the model's weights loaded in it, in RAM: locked, so that the system never swaps it out,
-/// however long no voice message comes (it did, within half an hour, with gigabytes free). What is in RAM now is locked
-/// (`MCL_CURRENT | MCL_ONFAULT`: the weights, read through as the model was made ready, and none of what is mapped but
-/// never used); what is allocated later for a recording is not (no `MCL_FUTURE`), and is freed as it goes. The service
-/// lets every process lock a little (`LimitMEMLOCK`'s first figure) and this one as much as it takes (its second):
-/// the worker raises its own limit to that before locking. Where it may not, nothing is locked, and the worker reads
-/// its weights again while idle instead (`KEEP_WARM`).
-fn lock_in_ram() -> std::io::Result<()> {
+/// Holds the model's weights in RAM: locked (`Redux::lock`), so that the system never swaps them out however long no
+/// voice message comes (it did, within half an hour, with gigabytes free); its weights alone, buffer by buffer, never
+/// the rest of the process (what a recording takes is freed as it goes). The service lets every process lock a little
+/// (`LimitMEMLOCK`'s first figure, a system's default) and raise that to its second, bounded: the worker does, alone,
+/// and every process Polybius starts for others (the agents' sessions and jobs, their browser, the terminals) is held
+/// to the little (`lock_little`). Where it may not lock that much, nothing is locked, and the worker reads its weights
+/// again while idle instead (`KEEP_WARM`). Answers how many bytes it locked.
+fn lock_in_ram(engine: &Engine) -> std::io::Result<usize> {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given; `mlockall` takes no pointer. All act
-    // on this process alone.
+    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given, on this process alone.
     unsafe {
         if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
             limit.rlim_cur = limit.rlim_max;
             libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
         }
-        if libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+    }
+    engine.lock()
+}
+
+/// What a process Polybius starts for others may lock in memory: a system's default (8 MiB), hard limit included.
+const LITTLE: libc::rlim_t = 8 << 20;
+
+/// Holds this process, and all it starts, to locking little memory (`LITTLE`, soft and hard: a hard limit lowered is
+/// never raised again), whatever the service allows the transcription worker: called at the start of what runs others'
+/// work (the session keeper), or between a fork and its start (`hold_to_little`). Only system calls, safe there.
+pub(crate) fn lock_little() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given, on this process alone.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_max > LITTLE {
+            limit.rlim_max = LITTLE;
+            limit.rlim_cur = limit.rlim_cur.min(LITTLE);
+            libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
         }
+    }
+}
+
+/// `command` started held to locking little memory (`lock_little`).
+pub(crate) fn hold_to_little(command: &mut tokio::process::Command) {
+    // SAFETY: run between the child's fork and its start, `lock_little` makes only system calls safe there.
+    unsafe {
+        command.pre_exec(|| {
+            lock_little();
+            Ok(())
+        });
     }
 }
 

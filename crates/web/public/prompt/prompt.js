@@ -3091,6 +3091,7 @@ function mount(host, options) {
 	let suggestTimer = 0
 	let askedFor = null // the text last asked about
 	let shownWords = "" // the words the pills show, as drawn last (drawn again only when they change)
+	let toldHow = "" // how to take or put away the words, as told to a screen reader since the box was focused
 	let takenSpace = null // {text, at}: the space after a word taken, which a full stop or a comma typed next replaces
 	// How long a pause in typing is before asking.
 	const SUGGEST_PAUSE = 450
@@ -3223,8 +3224,12 @@ function mount(host, options) {
 		)
 		suggestRow.hidden = false
 		// (After some text, Tab takes the likeliest; in an empty box, a tap or a click does.)
+		// (How to take them told once for each way since the box was focused, then the words alone: told at every pause,
+		// the whole sentence was too much to hear.)
 		const how = emptyForSuggestions() ? tr("Escape puts them away.") : tr("Tab takes {word}, Escape puts them away.")
-		suggestSaid.textContent = `${tr("Suggested: {words}.").replace("{words}", words.map((w) => w.word).join(", "))} ${how.replace("{word}", words[0].word)}`
+		const said = tr("Suggested: {words}.").replace("{words}", words.map((w) => w.word).join(", "))
+		suggestSaid.textContent = how === toldHow ? said : `${said} ${how.replace("{word}", words[0].word)}`
+		toldHow = how
 	}
 
 	// Takes the word `index` (0: the likeliest) as if typed, a space after it.
@@ -3997,6 +4002,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "focus", () => {
+		toldHow = ""
 		lastBox = instance
 		root.setAttribute("data-focus", "")
 		if (suggesting) suggestionFollows()

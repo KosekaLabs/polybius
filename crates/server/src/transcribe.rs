@@ -42,6 +42,8 @@ mod level;
 pub mod live;
 mod redux;
 mod worker;
+
+pub(crate) use worker::{hold_to_little, lock_little};
 pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
 pub use worker::{Part, Progress, Reached, Told, WORKER, worker};

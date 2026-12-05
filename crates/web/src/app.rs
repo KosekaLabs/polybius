@@ -327,7 +327,8 @@ fn swipe_for_sidebar(store: Store) {
 fn close_on_escape(store: Store) {
     use wasm_bindgen::{JsCast, closure::Closure};
     let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
-        if e.key() != "Escape" || e.default_prevented() {
+        // (Not while a composition is under way: Escape there puts back what was being composed, the box's own.)
+        if e.key() != "Escape" || e.default_prevented() || e.is_composing() || e.key_code() == 229 {
             return;
         }
         let target = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok());
@@ -341,10 +342,13 @@ fn close_on_escape(store: Store) {
             store.dialog.set(None);
             return;
         }
-        // The conversation's own layers (the agent's browser, the thread) only while the conversation shows: the
-        // other screens are drawn over it, and leave it in the page.
-        let chat = store.screen.get_untracked() == Screen::Chat && store.pane.get_untracked() == Pane::Chat;
+        // The conversation's own layers only while the conversation shows: the other screens are drawn over it, and
+        // leave it in the page. The agent's browser floats over its messages or the agent's profile; the thread goes
+        // with the messages.
+        let chat = store.screen.get_untracked() == Screen::Chat;
+        let pane = store.pane.get_untracked();
         let browser = chat
+            && matches!(pane, Pane::Chat | Pane::Profile)
             && store.browser_shown.get_untracked().is_some()
             && web_sys::window()
                 .and_then(|w| w.document())
@@ -363,7 +367,7 @@ fn close_on_escape(store: Store) {
         } else if browser {
             // (The agent's browser floats over the stage: it goes first, while it shows.)
             store.browser_shown.set(None);
-        } else if chat && store.thread.root.get_untracked().is_some() {
+        } else if chat && pane == Pane::Chat && store.thread.root.get_untracked().is_some() {
             store.thread.close();
         }
     });

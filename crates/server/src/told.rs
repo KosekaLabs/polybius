@@ -118,14 +118,21 @@ pub async fn deliver_as_work(
     words: &(dyn Fn(bool) -> String + Sync),
     wait: Duration,
     what: &str,
-) {
+) -> bool {
     let run = async |c: &Channel, job: Job, w: &str| in_session(state, config, agent, person, c, job, w).await;
     match deliver(state, agent, person, channel, thread_root, words, wait, run).await {
         Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
         Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
-        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: its session was still starting", agent.username),
-        Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
+        Ok(Delivered::Skipped) => {
+            tracing::info!("{} is not told {what}: its session was still starting", agent.username);
+            return false;
+        }
+        Err(problem) => {
+            tracing::warn!("{} could not be told {what}: {problem}", agent.username);
+            return false;
+        }
     }
+    true
 }
 
 /// Gives the agent's one session `words` of Polybius's (logged as `told`) for `person` in `channel`'s place, with `job`

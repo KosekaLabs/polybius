@@ -1452,7 +1452,12 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		assert.equal(shown(), null)
 		// With no words shown, Escape is left alone.
 		assert.ok(!key("Escape", 27).defaultPrevented)
-		// After some text, the screen reader is told Tab takes the likeliest; Shift+Tab moves the focus back as ever.
+		// After some text, the screen reader is told Tab takes the likeliest, once since the box was focused (told so
+		// already, the words alone now); focused again, it is told again. Shift+Tab moves the focus back as ever.
+		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
+		assert.equal(said().textContent, "Suggested: Tomorrow.")
+		assert.ok(key("Escape", 27).defaultPrevented)
+		editor.dispatch("focus")
 		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
 		assert.equal(said().textContent, "Suggested: Tomorrow. Tab takes Tomorrow, Escape puts them away.")
 		assert.ok(!editor.dispatch("keydown", {key: "Tab", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 9}).defaultPrevented)
