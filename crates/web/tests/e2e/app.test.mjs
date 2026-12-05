@@ -2745,6 +2745,8 @@ async function steps(page) {
 	})
 
 	await test(page, "a link to a message far back shows it, lit up, and the way back brings the latest", async () => {
+		// (Words the box will suggest, once typed again: see below.)
+		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
 		// Far more than a page of messages after the one linked: it is shown with those around it alone.
 		const far = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "The message far back", thread_root: null})
 		assert.ok(far.status < 300 && far.said?.id, `the message far back was not posted (${far.status})`)
@@ -2775,11 +2777,28 @@ async function steps(page) {
 			"the latest message was in the page as well, for a link far back"
 		)
 		await page.until(`!![...document.querySelectorAll(".to-latest.shown button")].length`, "the way back to the latest")
+		// Pressed while the box shows its suggested words (one was typing, then reaches for the way back): the words go
+		// once the press is released, never under it, so the way back, which stands above them while they show, never
+		// comes down from under the pointer between its press and its release, losing the click.
+		const editor = `document.querySelector(".pbx-editor")`
+		const suggested = `document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`
+		await page.click(".pbx-editor")
+		await page.key("End", "End", 35)
+		await page.send("Input.insertText", {text: "Shall we me"})
+		await page.until(`${suggested}?.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the suggested words")
 		await page.click(".to-latest.shown button")
 		await page.until(
 			`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("See the message far back"))`,
 			"the latest messages back"
 		)
+		await page.until(`!${suggested}`, "the suggested words put away, the box no longer focused")
+		// (The box emptied again, for the steps after: all of it chosen, then erased.)
+		await page.click(".pbx-editor")
+		for (let i = 0; i < 5 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) {
+			await page.eval(`(() => { const range = document.createRange(); range.selectNodeContents(${editor}); getSelection().removeAllRanges(); getSelection().addRange(range) })()`)
+			await page.key("Backspace", "Backspace", 8)
+		}
+		await page.until(`${editor}.textContent === ""`, "the box emptied")
 		const scroller = `document.querySelector('.msg[data-message]').closest("[class*=overflow-y-auto]")`
 		await page.until(`(() => { const e = ${scroller}; return e.scrollHeight - e.scrollTop - e.clientHeight < 4 })()`, "the conversation at its end")
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
