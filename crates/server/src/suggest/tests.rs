@@ -173,7 +173,8 @@ fn a_word_under_way_is_finished_and_one_written_whole_is_followed() {
     // A number under way, or nothing known: nothing.
     assert_eq!(after(&counts, c(TEAM), "at 10"), "");
     assert_eq!(after(&counts, c(TEAM), "I think we zz"), "");
-    // An empty box: the first word the person writes most.
+    // Nothing before (asked by an API client: the message box asks only once it holds words): the first word the
+    // person writes most.
     assert_eq!(after(&counts, c(TEAM), ""), "I");
 }
 

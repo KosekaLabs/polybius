@@ -140,12 +140,17 @@ impl Older {
         (all, more)
     }
 
-    /// The next ones, older than the last listed (`GET /api/search/history?before=`).
+    /// One page of the searches older than `before` (`GET /api/search/history?before=`).
+    async fn older_than(before: polybius_protocol::Timestamp) -> api::ApiResult<RecentSearches> {
+        api::get::<RecentSearches>(&format!("/api/search/history?before={before}")).await
+    }
+
+    /// The next ones, older than the last listed.
     fn show_more(self, store: Store, listed: &[PastSearch]) {
         let Some(before) = listed.last().map(|p| p.searched_at) else { return };
         let ask = self.ask();
         spawn_local(async move {
-            match api::get::<RecentSearches>(&format!("/api/search/history?before={before}")).await {
+            match Self::older_than(before).await {
                 Ok(page) if self.answers(ask) => {
                     self.searches.update(|o| {
                         o.retain(|p| p.searched_at > before);
@@ -182,7 +187,7 @@ impl Older {
                 if !self.answers(ask) {
                     return;
                 }
-                let Ok(page) = api::get::<RecentSearches>(&format!("/api/search/history?before={at}")).await else { return };
+                let Ok(page) = Self::older_than(at).await else { return };
                 more = page.more;
                 found.extend(page.searches);
                 before = found.last().map(|p: &PastSearch| p.searched_at);

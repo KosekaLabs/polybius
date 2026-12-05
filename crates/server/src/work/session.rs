@@ -89,9 +89,30 @@ struct People {
     channel: Channel,
 }
 
+/// A session's place held while something is under way for it (`Handle::hold`).
+struct Held<'a>(&'a Handle);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.0.shared();
+        shared.pending = shared.pending.saturating_sub(1);
+        drop(shared);
+        let _ = self.0.notes.send(Note::Settle);
+    }
+}
+
 impl Handle {
     fn shared(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One more thing under way for the session (`pending`) while what it gives back is held, so it keeps its place
+    /// among the agents at work meanwhile; none if it holds no place. Let go, the session settles.
+    fn hold(&self) -> Option<Held<'_>> {
+        let mut shared = self.shared();
+        shared.slot.as_ref()?;
+        shared.pending += 1;
+        Some(Held(self))
     }
 
     fn people(&self) -> MutexGuard<'_, People> {
@@ -1684,26 +1705,19 @@ async fn tell(at: Seat, text: &str, ask: Ask) -> bool {
         return false;
     }
     let handle = handle(at);
-    if let Some(handle) = &handle {
-        let mut shared = handle.shared();
-        if shared.slot.is_none() {
-            return false;
-        }
-        shared.pending += 1;
-    }
+    let _held = match &handle {
+        Some(handle) => match handle.hold() {
+            Some(held) => Some(held),
+            None => return false,
+        },
+        None => None,
+    };
     // (Kept, for its `notices` tool.)
     if let (Some(handle), Some(asker)) = (&handle, resident::focus(at.agent).map(|f| f.asker)) {
         let kind = if matches!(ask, Ask::LastCall) { "restart" } else { "note" };
         crate::told::log(&handle.state, handle.agent, asker, at.place, kind, text).await;
     }
-    let sent = say(at, text, ask, false).await;
-    if let Some(handle) = &handle {
-        let mut shared = handle.shared();
-        shared.pending = shared.pending.saturating_sub(1);
-        drop(shared);
-        let _ = handle.notes.send(Note::Settle);
-    }
-    sent
+    say(at, text, ask, false).await
 }
 
 /// Tells the agent's session at work in `at` something of Polybius's own for it alone (someone writing to it, coming
@@ -1778,18 +1792,8 @@ pub(super) async fn message_at_work(
     kind: &str,
 ) -> Option<bool> {
     let handle = ours(at)?;
-    {
-        let mut shared = handle.shared();
-        shared.slot.as_ref()?;
-        shared.pending += 1;
-    }
-    let took = message_for(at, channel, asker, request, text, kind).await;
-    {
-        let mut shared = handle.shared();
-        shared.pending = shared.pending.saturating_sub(1);
-    }
-    let _ = handle.notes.send(Note::Settle);
-    Some(took)
+    let _held = handle.hold()?;
+    Some(message_for(at, channel, asker, request, text, kind).await)
 }
 
 /// Whether the agent's live session (`at`'s agent's) takes words for `at`'s place: not while it is ending, nor in a
