@@ -3191,8 +3191,17 @@ function mount(host, options) {
 		drawPills()
 	}
 
-	function hidePills() {
+	// (Gone with the box's focus, they wait for a press elsewhere to land first: see `afterPress`.)
+	function hidePills(now = false) {
 		if (suggestRow.hidden) return
+		if (!now && !destroyed && !focused()) {
+			afterPress(() => {
+				if (focused()) drawPills()
+				// (A pill focused by assistive technology keeps them, while there is still a suggestion to take.)
+				else if (!suggestion || !suggestRow.contains(document.activeElement)) hidePills(true)
+			})
+			return
+		}
 		suggestRow.hidden = true
 		suggestRow.replaceChildren()
 		suggestSaid.textContent = ""
@@ -4018,13 +4027,15 @@ function mount(host, options) {
 		hideMentions()
 		ownKeyboard()?.hide?.(keyboardHooks)
 		// (Assistive technology may focus a pill before its click: the pills stay for it.)
-		if (suggesting && !suggestRow.contains(event?.relatedTarget ?? null)) afterPress(drawPills)
+		if (suggesting && !suggestRow.contains(event?.relatedTarget ?? null)) drawPills()
 	})
 
 	// A press elsewhere that takes the focus from the box puts its pills away only once it is released and its click
-	// has landed, never under it: what stands above the pills while they show (the way back to the latest, the lines
+	// has landed, never under it (`hidePills`, whatever hides them once the focus is gone: the blur, a change of the
+	// selection that follows it): what stands above the pills while they show (the way back to the latest, the lines
 	// above the box) would come down from under the pointer between its press and its release, and lose the click.
-	let pressed = false // a mouse button or a pen is down, anywhere in the page
+	// Without a press (the focus moved by a key, a tap), they go a moment later, once what moved it is done.
+	let pressed = false // the main button of a mouse or a pen is down, anywhere in the page: a click under way
 	let whenReleased = null
 	const afterPress = (then) => {
 		whenReleased = then
@@ -4035,18 +4046,27 @@ function mount(host, options) {
 		whenReleased = null
 		if (then && !destroyed) then()
 	}
-	listen(document, "pointerdown", (event) => {
-		if (event.pointerType !== "touch") pressed = true
-	}, true)
-	// (Released outside the page, the window loses its focus: as good as released.)
-	for (const [target, type] of [[document, "pointerup"], [document, "pointercancel"], [window, "blur"]]) {
-		listen(target, type, () => {
-			if (!pressed) return
-			pressed = false
-			// (The click comes after the release, in the same turn of the page: what waited goes after both.)
-			if (whenReleased) setTimeout(released)
-		}, true)
+	const release = () => {
+		if (!pressed) return
+		pressed = false
+		// (The click comes after the release, in the same turn of the page: what waited goes after both.)
+		if (whenReleased) setTimeout(released)
 	}
+	// (Only the main button makes a click: another one's press, a context menu taking its release, holds nothing.)
+	listen(document, "pointerdown", (event) => {
+		if (event.pointerType !== "touch" && event.button === 0) pressed = true
+	}, true)
+	listen(document, "pointerup", release, true)
+	listen(document, "pointercancel", release, true)
+	// (A release the page never heard of, the button found up as the pointer moves on, is a release all the same.)
+	listen(document, "pointermove", (event) => {
+		if (event.pointerType !== "touch" && (event.buttons & 1) === 0) release()
+	}, true)
+	// (The window losing the focus mid-press, to another window or a dialog of the system's, ends it too: its own blur,
+	// which goes to it alone, never an element's.)
+	listen(window, "blur", (event) => {
+		if (event.target === window) release()
+	})
 
 	listen(editor, "scroll", () => {
 		// (A preview follows its chip while the chip stays in sight in the box, as its text moves under a change of
