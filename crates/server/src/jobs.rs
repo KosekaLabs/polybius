@@ -233,14 +233,21 @@ struct Running {
 enum QueueSaid {
     /// Not yet.
     Not,
-    /// Once it has waited `SAY_QUEUED_AFTER`, if it still does.
-    Soon,
+    /// Once it has waited `SAY_QUEUED_AFTER`, if it still does: this wait (each its own number, so that a wait's timer
+    /// never speaks for a later one).
+    Soon(u64),
     /// Said (or said already for the same wait, by another of its agent's requests in the same place): once is enough.
     Said,
 }
 
 /// How long a person's request waits for a place before it says so: a place freed at once needs no word.
+#[cfg(not(test))]
 const SAY_QUEUED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const SAY_QUEUED_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The number of the latest wait for a place (see `QueueSaid::Soon`).
+static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Every piece of work under way, waiting ones included.
 static RUNNING: LazyLock<Mutex<Vec<Running>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -338,16 +345,20 @@ impl Job {
 
     /// It waits for a place among the agents at work (as many are at work as the server's settings allow): its agent
     /// shows waiting for a place; and, for a person's request (`tell`) still waiting `SAY_QUEUED_AFTER` later, whoever
-    /// asked is told why in the place (Polybius's notice, notifying nobody), once for the wait, however many of the
-    /// agent's requests there wait with it.
+    /// asked is told why in the place (Polybius's notice, notifying nobody), once, however many of the agent's requests
+    /// there wait with it. A wait over before then says nothing, and leaves it to the next one.
     pub fn queued(&self, tell: bool) {
         self.update(|job| {
             job.waiting = true;
             job.queued = true;
         });
+        let wait = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let first = tell && {
             let mut list = running();
-            list.iter_mut().find(|r| r.id == self.id && r.queue == QueueSaid::Not).map(|r| r.queue = QueueSaid::Soon).is_some()
+            list.iter_mut()
+                .find(|r| r.id == self.id && r.queue == QueueSaid::Not)
+                .map(|r| r.queue = QueueSaid::Soon(wait))
+                .is_some()
         };
         if first {
             let (state, place, agent, id) = (self.state.clone(), self.place, self.agent, self.id);
@@ -360,7 +371,7 @@ impl Job {
                         r.id != id && r.queue == QueueSaid::Said && r.job.queued && r.job.user_id == agent
                             && (r.job.channel_id, r.job.thread_root) == place
                     });
-                    list.iter_mut().find(|r| r.id == id && r.job.queued).is_some_and(|r| {
+                    list.iter_mut().find(|r| r.id == id && r.job.queued && r.queue == QueueSaid::Soon(wait)).is_some_and(|r| {
                         r.queue = QueueSaid::Said;
                         !said
                     })
@@ -381,6 +392,10 @@ impl Job {
                 job.started_at = crate::db::now();
             }
         });
+        // (A wait over before it was said: the next one says it, if it lasts.)
+        if let Some(r) = running().iter_mut().find(|r| r.id == self.id && matches!(r.queue, QueueSaid::Soon(_))) {
+            r.queue = QueueSaid::Not;
+        }
     }
 
     /// What it was doing last.
@@ -655,13 +670,14 @@ pub fn step(kind: &ToolKind) -> String {
 }
 
 /// Says in `place` that its agent waits for a place among the agents at work, and why: as many are at work as the
-/// server's settings allow (Server → Settings, "Agents at work at once"), and it starts once one of them is done. A
+/// server's settings allow (Server → Settings, "Agents at work at once"), and it starts when a place frees up and its
+/// turn comes (first come, first served). A
 /// notice nobody is notified of: whoever asked is there, waiting.
 async fn say_queued(state: &AppState, place: Place, agent: Id) {
     let Ok(Some(agent)) = crate::auth::user_by_id(&state.db, agent).await else { return };
     let said = polybius_protocol::words::words(
-        "{agent} waits for a place: as many agents are at work as the server's settings let work at once. It starts as \
-         soon as one of them is done.",
+        "{agent} waits for a place: as many agents are at work as the server's settings let work at once. It starts \
+         when a place frees up and its turn comes.",
     )
     .with("agent", &agent.display_name);
     if let Err(e) = crate::chat::post_quiet_notice(state, place.0, &agent, place.1, &said.into()).await {
@@ -762,29 +778,29 @@ mod tests {
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
         };
         let shown = |job: &Job| running().iter().find(|r| r.id == job.id).map(|r| (r.job.queued, r.job.waiting)).unwrap();
-        // Polybius's own word (a wake-up): it shows waiting for a place, and nothing is said in the place.
+        let past = || tokio::time::sleep(SAY_QUEUED_AFTER + std::time::Duration::from_millis(300));
+        // Polybius's own word (a wake-up): it shows waiting for a place, and nothing is said in the place; nor for a
+        // person's request whose wait is over before it would be said.
         let told = Job::unseen(&state, (general, None), agent, asker);
         told.queued(false);
         assert_eq!(shown(&told), (true, true));
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(said().await, 0);
-        told.started();
-        assert_eq!(shown(&told), (false, false), "started, it waits no more");
-        // A person's request: said once, however often it waits again.
         let asked = Job::unseen(&state, (general, None), agent, asker);
         asked.queued(true);
+        asked.started();
+        past().await;
+        assert_eq!(said().await, 0, "nothing said for Polybius's word, nor for a short wait");
+        told.started();
+        assert_eq!(shown(&told), (false, false), "started, it waits no more");
+        // The same request waiting again, longer: said now (the short wait's timer spoke for nothing), once, however
+        // often it waits again.
         asked.queued(true);
+        asked.queued(true);
+        past().await;
+        assert_eq!(said().await, 1);
         asked.started();
         asked.queued(true);
-        // (Said by a task of its own: waited for, then said no more.)
-        for _ in 0..100 {
-            if said().await > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(said().await, 1);
+        past().await;
+        assert_eq!(said().await, 1, "once is enough");
         drop((told, asked));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
