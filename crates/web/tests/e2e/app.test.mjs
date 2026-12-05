@@ -1411,6 +1411,10 @@ async function steps(page) {
 		await play()
 		assert.ok(await page.eval(`!!${mark}.querySelector(".rec-bars") && [...document.querySelectorAll(".play-mark > .rec-bars")].every((b) => b.parentElement.matches(".on"))`), "only a playing mark draws its bars")
 		assert.ok(
+			await page.eval(`document.querySelectorAll(".play-mark.on").length === 1 && ${mark}.closest("[data-reorder-id]")?.dataset.reorderId === ${JSON.stringify(String(channelId))}`),
+			"one playing mark, in the entry of the channel the message plays from"
+		)
+		assert.ok(
 			await page.eval(`(() => { const m = ${mark}, row = m.closest(".side-row"), face = row.querySelector(".ring-frame")
 				if (!face || !(m.compareDocumentPosition(face) & Node.DOCUMENT_POSITION_PRECEDING)) return false
 				const r = face.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
@@ -1425,6 +1429,7 @@ async function steps(page) {
 		await page.eval(`document.querySelector(".voice-stop.on").focus({focusVisible: true})`)
 		await page.key("Enter", "Enter", 13)
 		await page.until(`!${playing} && !${mark}`, "the voice message stopped from the keyboard")
+		assert.ok(await page.eval(`!!document.activeElement?.matches(".side-row")`), "the focus kept on the entry, as the stop goes")
 		// (A hidden mark holds nothing, every entry having one: its bars and its square go once it has faded out.)
 		await page.until(`[...document.querySelectorAll(".play-mark:not(.on)")].every((m) => !m.children.length)`, "the hidden marks empty once faded")
 		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
@@ -3015,6 +3020,20 @@ async function steps(page) {
 		assert.deepEqual(after, {focused: true, end: 6, keyboard: true}, "the box keeps its focus, its caret after the word, and the keyboard")
 		for (let i = 0; i < 6; i++) await page.tap('.pkb-key[aria-label="Delete"]')
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
+	})
+
+	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the
+	// sidebar is closed, as the red dot's does (nothing shows them then).
+	await test(page, "on a phone, a playing mark beats only while the sidebar shows it", async () => {
+		const beat = `(() => { const m = document.querySelector(".side-row .play-mark"); m.classList.add("on"); const a = getComputedStyle(m).animationName; m.classList.remove("on"); return a })()`
+		assert.equal(await page.eval(`!!document.querySelector(".sidebar-pane.closed")`), true, "the sidebar closed in the conversation")
+		assert.equal(await page.eval(beat), "none", "the mark beats while the sidebar is closed")
+		await page.eval(`document.querySelector(".sidebar-pane").classList.remove("closed")`)
+		try {
+			assert.equal(await page.eval(beat), "rec-mark-beat", "the mark's beat on a touch screen")
+		} finally {
+			await page.eval(`document.querySelector(".sidebar-pane").classList.add("closed")`)
+		}
 	})
 
 	// (It stood partly under the blur, as if there were more to scroll to, and only sometimes: tried at several lengths
