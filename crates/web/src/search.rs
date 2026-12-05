@@ -161,7 +161,7 @@ impl Older {
 
     /// The older ones listed, asked again after the latest changed: as many as were listed, page after page from the
     /// new latest's last, so that the list stays as long and whole. Nothing to do when none were asked for.
-    fn refresh(self, store: Store, latest: &RecentSearches) {
+    fn refresh(self, latest: &RecentSearches) {
         let want = self.searches.with_untracked(Vec::len);
         if want == 0 {
             return;
@@ -177,14 +177,15 @@ impl Older {
             let mut found = Vec::new();
             let mut more = true;
             while let (Some(at), true) = (before, more && found.len() < want) {
-                match api::get::<RecentSearches>(&format!("/api/search/history?before={at}")).await {
-                    Ok(page) => {
-                        more = page.more;
-                        found.extend(page.searches);
-                        before = found.last().map(|p: &PastSearch| p.searched_at);
-                    }
-                    Err(e) => return store.fail(e),
+                // (An asking made since takes over: this one stops; and asked in the background, a failure is not the
+                // person's to hear of: the list stays as it was until the next.)
+                if !self.answers(ask) {
+                    return;
                 }
+                let Ok(page) = api::get::<RecentSearches>(&format!("/api/search/history?before={at}")).await else { return };
+                more = page.more;
+                found.extend(page.searches);
+                before = found.last().map(|p: &PastSearch| p.searched_at);
             }
             if self.answers(ask) {
                 self.searches.set(found);
@@ -500,7 +501,7 @@ pub fn SearchView() -> View {
     let older = Older::new();
     create_effect(move || {
         store.search_history_told.track();
-        untrack(|| older.refresh(store, &store.search_history.get_clone()));
+        untrack(|| older.refresh(&store.search_history.get_clone()));
     });
 
     let words = create_memo(move || query.with(|q| words_of(q)));

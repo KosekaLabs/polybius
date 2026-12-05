@@ -2950,14 +2950,14 @@ async function steps(page) {
 		}
 		await pickAtOnce("A limit")
 		await keeps(Math.max(1, (await atOnce()).at_work), "a limit of as many as are at work")
-		const field = `[role=group][aria-label="Agents at work at once"] .stepper-value`
+		const field = `[role=group][aria-label="The limit of agents at work at once"] .stepper-value`
 		await page.until(`!!document.querySelector(${JSON.stringify(field)})`, "the limit's field")
 		await page.click(field)
 		await page.eval(`(() => { const f = document.querySelector(${JSON.stringify(field)}); f.select() })()`)
 		await page.send("Input.insertText", {text: "23"})
 		await page.key("Enter", "Enter", 13)
 		await keeps(23, "a limit typed, above any number a menu offered")
-		await page.click(`[role=group][aria-label="Agents at work at once"] .stepper-step[aria-label="One more"]`)
+		await page.click(`[role=group][aria-label="The limit of agents at work at once"] .stepper-step[aria-label="One more"]`)
 		await keeps(24, "a limit stepped up")
 		await pickAtOnce("Unlimited")
 		await keeps(null, "Unlimited again")

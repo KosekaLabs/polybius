@@ -135,8 +135,9 @@ pub fn places_card(store: Store) -> View {
             return view! {};
         }
         let current = move || limit.get().flatten();
+        // (Named apart from the menu beside it, which says whether there is a limit at all.)
         crate::ui::stepper(
-            tr("Agents at work at once").into(),
+            tr("The limit of agents at work at once").into(),
             None,
             None,
             (tr("One more").into(), tr("One less").into()),

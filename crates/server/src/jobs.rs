@@ -779,6 +779,17 @@ mod tests {
         };
         let shown = |job: &Job| running().iter().find(|r| r.id == job.id).map(|r| (r.job.queued, r.job.waiting)).unwrap();
         let past = || tokio::time::sleep(SAY_QUEUED_AFTER + std::time::Duration::from_millis(300));
+        // (What is said takes its timer and a write after it: on a loaded machine, looked for until it is there, five
+        // seconds at most.)
+        let said_once = || async {
+            for _ in 0..50 {
+                if said().await >= 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            said().await
+        };
         // Polybius's own word (a wake-up): it shows waiting for a place, and nothing is said in the place; nor for a
         // person's request whose wait is over before it would be said.
         let told = Job::unseen(&state, (general, None), agent, asker);
@@ -796,7 +807,7 @@ mod tests {
         asked.queued(true);
         asked.queued(true);
         past().await;
-        assert_eq!(said().await, 1);
+        assert_eq!(said_once().await, 1);
         asked.started();
         asked.queued(true);
         past().await;

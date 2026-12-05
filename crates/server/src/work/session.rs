@@ -3549,14 +3549,20 @@ impl Task {
             // (Once this turn's end has settled.)
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             // As any of Polybius's words: into its turn while it holds its place among the agents at work; idle, it
-            // waits for a place, then begins a turn (`told::deliver`), never one past the limit.
+            // waits for a place, then begins a turn (`told::deliver`), never one past the limit (a draft left unsent is
+            // an answer someone waits for: worth a turn of its own). Not told so (the agent's session still starting
+            // after the wait, or not reached), it is told with its next input instead.
             let what = "that its draft was left unsent";
-            let Some((own, config)) = crate::told::as_agent(&state, &me, what).await else {
-                crate::speaking::draft_left(at.agent);
-                return;
+            let told = match crate::told::as_agent(&state, &me, what).await {
+                Some((own, config)) => {
+                    let words = |_: bool| crate::speaking::DRAFT_LEFT.to_owned();
+                    crate::told::deliver_as_work(&own, &config, &me, &asker, &channel, place.1, &words, DRAFT_LEFT_WAIT, what).await
+                }
+                None => false,
             };
-            let words = |_: bool| crate::speaking::DRAFT_LEFT.to_owned();
-            crate::told::deliver_as_work(&own, &config, &me, &asker, &channel, place.1, &words, DRAFT_LEFT_WAIT, what).await;
+            if !told {
+                crate::speaking::draft_left(at.agent);
+            }
         });
     }
 

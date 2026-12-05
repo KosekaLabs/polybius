@@ -207,8 +207,9 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
     Ok(())
 }
 
-/// Tells `person`, whose powers changed, what they hold now (`Event::PowersChanged`, to them alone), in every workspace
-/// they are in: the powers over the server reach every workspace. (No one else's page is told: theirs did not change.)
+/// Tells `person`, whose powers changed, what they hold now (`Event::PowersChanged`, to them alone) and whether their
+/// Server pill shows an update's mark (`Event::UpdateAvailable`), in every workspace they are in: the powers over the
+/// server reach every workspace. (No one else's page is told: theirs did not change.)
 pub async fn tell_powers(state: &AppState, person: Id) {
     for workspace in state.install().all() {
         tell_powers_in(&workspace, person).await;
@@ -222,11 +223,12 @@ pub async fn tell_powers(state: &AppState, person: Id) {
 /// `tell_powers`, in one workspace.
 async fn tell_powers_in(state: &AppState, person: Id) {
     let (Ok(grants), Ok(users)) = (grants(&state.db).await, all_users(&state.db).await) else { return };
-    if !users.iter().any(|u| u.id == person) {
-        return;
-    }
+    let Some(user) = users.iter().find(|u| u.id == person) else { return };
     let parties = Parties::of(&users);
     state.live.send(Some(vec![person]), Event::PowersChanged(powers_from(&grants, &parties, person)));
+    // (Their Server pill's mark follows, on or off, in this workspace as in every other: one taken back never comes
+    // back stale with the power.)
+    state.live.send(Some(vec![person]), Event::UpdateAvailable { available: crate::updates::mark_for(user) });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -282,10 +284,6 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
     }
     state.live.send(Some(told), Event::AdminsChanged(admins.iter().map(|a| a.id).collect()));
     tell_powers(state, user.id).await;
-    // (Their Server pill's mark follows at once, as an admin may update.)
-    if let Some(now) = crate::auth::user_by_id(&state.db, user.id).await? {
-        state.live.send(Some(vec![user.id]), Event::UpdateAvailable { available: crate::updates::mark_for(&now) });
-    }
     Ok(admins)
 }
 
