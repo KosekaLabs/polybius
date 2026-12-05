@@ -2146,7 +2146,11 @@
 	   message without opening the conversation; on a touch screen, which has no pointer over it, the stop square shows
 	   instead, beating softly as the red dot does, and a finger finds it in a wider ring. For the keyboard, an unseen
 	   button before the entry's row does the same (`stop_button`), its focus a ring around the mark. */
+	/* (A layer of its own, always: its coming and going never repaints its row, and WebKit then paints the sidebar's
+	   rows apart from the stage, so that a change there, the recording's chip as the record button is pressed, does not
+	   repaint them: 388 ms to the chip without it, 298 with it, against 292 for the version before, 2026-12-05.) */
 	.play-mark {
+		will-change: transform;
 		position: relative;
 		display: inline-grid;
 		flex: none;
