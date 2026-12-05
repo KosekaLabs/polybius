@@ -190,6 +190,19 @@ pub fn section(store: Store, channel_id: Id) -> View {
         let folders = opened.get_clone();
         crate::open_folders::keep_data(channel_id, now_open, &folders);
     });
+    // What another of the person's devices opened or closed here shows here too (what it holds asked again, open).
+    create_effect(move || {
+        store.open_folders_taken.track();
+        let (now_open, now_opened) = crate::open_folders::data(channel_id);
+        if open.get_untracked() == now_open && opened.with_untracked(|o| *o == now_opened) {
+            return;
+        }
+        opened.set(now_opened);
+        open.set(now_open);
+        if now_open {
+            load(String::new());
+        }
+    });
     let toggle = move |_| {
         let now = !open.get_untracked();
         open.set(now);

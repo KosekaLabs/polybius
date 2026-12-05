@@ -1,15 +1,22 @@
-//! The folders open in each conversation's Files, remembered on this device (in the browser's storage, one item for
-//! all conversations, each under its id), so that they are open again when the Files show after another conversation,
-//! or after a reload: those of the tree of files (`notes.rs`), and the Data section with the folders open in it
-//! (`data_folder.rs`). Folders start closed the first time. A folder that is no longer there (deleted, renamed, moved)
+//! The folders open in each conversation's Files, the same on each of the person's devices: those of the tree of files
+//! (`notes.rs`), and the Data section with the folders open in it (`data_folder.rs`). This device keeps them (in the
+//! browser's storage, one item for all conversations, each under its id), so that they are open again at once when the
+//! Files show after another conversation, or after a reload; each change is told to the server
+//! (`PUT /api/me/open-folders/{conversation}`), which tells the person's other pages (`Event::OpenFolders`, `take`), and
+//! as the live connection opens what the server keeps is taken in (`sync`): the latest change wins, whichever device made
+//! it. Folders start closed the first time. A folder that is no longer there (deleted, renamed, moved)
 //! is forgotten as the Files find it gone, and so is a conversation whose Files have not shown for a long time; the
 //! whole stays small (`prune`). A conversation kept before identifiers, under its old number, is read under the
 //! identifier made from it (`parse`).
 
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
-use polybius_protocol::Id;
+use polybius_protocol::{Id, OpenFolders};
 use serde::{Deserialize, Serialize};
+use sycamore::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{api, store::Store};
 
 /// The browser storage's item holding them all.
 const ITEM: &str = "polybius-open-folders";
@@ -31,6 +38,10 @@ struct Opened {
     /// When its Files last showed, or something in them opened or closed, by this device's clock (milliseconds).
     #[serde(default)]
     seen: f64,
+    /// When what is open last changed, on whichever device (milliseconds, by that device's clock): the latest change
+    /// wins. (Nothing: before devices shared it, so any device's change wins.)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    changed: f64,
     /// The folders open in its tree of files, by their paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tree: Vec<String>,
@@ -42,9 +53,28 @@ struct Opened {
     data: Vec<String>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 impl Opened {
     fn is_empty(&self) -> bool {
         self.tree.is_empty() && !self.data_open && self.data.is_empty()
+    }
+
+    /// As the server keeps it.
+    fn shared(&self) -> OpenFolders {
+        #[allow(clippy::cast_possible_truncation)]
+        let changed = self.changed as i64;
+        OpenFolders { changed, tree: self.tree.clone(), data_open: self.data_open, data: self.data.clone() }
+    }
+
+    /// As the server keeps it, taken in here.
+    #[allow(clippy::cast_precision_loss)]
+    fn of_shared(shared: &OpenFolders) -> Opened {
+        let changed = shared.changed as f64;
+        Opened { seen: changed, changed, tree: tidy(shared.tree.clone()), data_open: shared.data_open, data: tidy(shared.data.clone()) }
     }
 }
 
@@ -122,21 +152,98 @@ fn read_one(conversation: Id) -> Opened {
     read().remove(&key_of(conversation)).unwrap_or_default()
 }
 
-/// Changes a conversation's entry (marking it seen now), forgets what is not worth keeping, and writes the item back.
+/// Changes a conversation's entry (marking it seen now), forgets what is not worth keeping, and writes the item back;
+/// a change of what is open is told to the server, for the person's other devices.
 fn change(conversation: Id, edit: impl FnOnce(&mut Opened)) {
     let Some(storage) = storage() else { return };
     let now = js_sys::Date::now();
     let mut book = parse(storage.get_item(ITEM).ok().flatten().as_deref());
     let opened = book.entry(key_of(conversation)).or_default();
+    let before = opened.shared();
     edit(opened);
     opened.seen = now;
+    let moved = !opened.shared().same_as(&before);
+    if moved {
+        opened.changed = now;
+    }
+    let after = opened.shared();
     prune(&mut book, now);
+    write(&storage, &book);
+    if moved {
+        tell(conversation, after);
+    }
+}
+
+fn write(storage: &web_sys::Storage, book: &Book) {
     if book.is_empty() {
         let _ = storage.remove_item(ITEM);
-    } else if let Ok(text) = serde_json::to_string(&book) {
+    } else if let Ok(text) = serde_json::to_string(book) {
         // (Storage full: what was kept before stays.)
         let _ = storage.set_item(ITEM, &text);
     }
+}
+
+/// Tells the server what is open in a conversation's Files now. (Unheard, it is told again as the live connection
+/// opens next, `sync`.)
+fn tell(conversation: Id, opened: OpenFolders) {
+    spawn_local(async move {
+        let _ = api::put::<OpenFolders>(&format!("/api/me/open-folders/{conversation}"), &opened).await;
+    });
+}
+
+/// Takes in what is open in a conversation's Files as another device changed it, unless this one changed it later;
+/// answers whether anything changed here.
+fn take_in(book: &mut Book, conversation: Id, opened: &OpenFolders) -> bool {
+    let key = key_of(conversation);
+    let here = book.get(&key).map(Opened::shared).unwrap_or_default();
+    if here.changed > opened.changed || here.same_as(opened) {
+        return false;
+    }
+    book.insert(key, Opened::of_shared(opened));
+    true
+}
+
+/// What is open in a conversation's Files, as another of the person's devices changed it (`Event::OpenFolders`): the
+/// Files showing it follow (`Store::open_folders_taken`).
+pub fn take(store: Store, conversation: Id, opened: &OpenFolders) {
+    let Some(storage) = storage() else { return };
+    let mut book = parse(storage.get_item(ITEM).ok().flatten().as_deref());
+    if take_in(&mut book, conversation, opened) {
+        prune(&mut book, js_sys::Date::now());
+        write(&storage, &book);
+        store.open_folders_taken.update(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// As the live connection opens: takes in what the server keeps where it changed later, and tells it what this device
+/// changed later (while the connection was down, say).
+pub fn sync(store: Store) {
+    spawn_local(async move {
+        let Ok(kept) = api::get::<BTreeMap<Id, OpenFolders>>("/api/me/open-folders").await else { return };
+        let Some(storage) = storage() else { return };
+        let mut book = parse(storage.get_item(ITEM).ok().flatten().as_deref());
+        let mut taken = false;
+        for (conversation, opened) in &kept {
+            taken |= take_in(&mut book, *conversation, opened);
+        }
+        let later: Vec<(Id, OpenFolders)> = book
+            .iter()
+            .filter_map(|(key, here)| {
+                let conversation = Id::parse(key)?;
+                let here = here.shared();
+                let there = kept.get(&conversation);
+                there.is_none_or(|there| here.changed > there.changed && !here.same_as(there)).then_some((conversation, here))
+            })
+            .collect();
+        if taken {
+            prune(&mut book, js_sys::Date::now());
+            write(&storage, &book);
+            store.open_folders_taken.update(|n| *n = n.wrapping_add(1));
+        }
+        for (conversation, opened) in later {
+            tell(conversation, opened);
+        }
+    });
 }
 
 /// The folders open in a conversation's tree of files, as this device left them.
@@ -179,7 +286,7 @@ mod tests {
         let id = Id::parse("q8w2e4r6t0yu").unwrap();
         assert_eq!(key_of(id), "q8w2e4r6t0yu");
         let mut book = Book::new();
-        book.insert(key_of(id), Opened { seen: 1.0, tree: vec!["docs".into()], data_open: true, data: vec!["runs".into()] });
+        book.insert(key_of(id), Opened { seen: 1.0, changed: 0.0, tree: vec!["docs".into()], data_open: true, data: vec!["runs".into()] });
         let text = serde_json::to_string(&book).unwrap();
         assert_eq!(text, r#"{"q8w2e4r6t0yu":{"seen":1.0,"tree":["docs"],"data_open":true,"data":["runs"]}}"#);
         assert_eq!(parse(Some(&text)), book);
@@ -243,6 +350,7 @@ mod tests {
         // Too many bytes: the same.
         let full = |seen: f64| Opened {
             seen,
+            changed: 0.0,
             tree: (0..MAX_FOLDERS).map(|i| format!("{i:03}{}", "t".repeat(MAX_PATH - 3))).collect(),
             data_open: true,
             data: (0..MAX_FOLDERS).map(|i| format!("{i:03}{}", "d".repeat(MAX_PATH - 3))).collect(),
@@ -256,5 +364,32 @@ mod tests {
         prune(&mut book, now);
         assert_eq!(book.len(), 50);
         assert!(serde_json::to_string(&book).unwrap().len() <= MAX_BYTES);
+    }
+
+    // What another device changed is taken in only when it changed later than what is here; what this device left
+    // open before devices shared it gives way to any device's change.
+    #[test]
+    fn the_latest_change_wins_whichever_device_made_it() {
+        let id = c(3);
+        let mut book = Book::new();
+        let there = OpenFolders { changed: 10, tree: vec!["docs".into()], ..OpenFolders::default() };
+        book.insert(key_of(id), opened(50.0, &["old"]));
+        assert!(take_in(&mut book, id, &there), "nothing changed here since devices shared it");
+        assert_eq!(read_tree(&book, id), ["docs"]);
+        // Changed here later: kept.
+        book.get_mut(&key_of(id)).unwrap().changed = 20.0;
+        book.get_mut(&key_of(id)).unwrap().tree = vec!["mine".into()];
+        assert!(!take_in(&mut book, id, &there));
+        assert_eq!(read_tree(&book, id), ["mine"]);
+        // Changed there later still: taken; the same again: nothing to take.
+        let later = OpenFolders { changed: 30, ..OpenFolders::default() };
+        assert!(take_in(&mut book, id, &later));
+        assert!(read_tree(&book, id).is_empty());
+        assert!(!take_in(&mut book, id, &later));
+        assert_eq!(book[&key_of(id)].shared(), later);
+    }
+
+    fn read_tree(book: &Book, id: Id) -> Vec<String> {
+        book[&key_of(id)].tree.clone()
     }
 }

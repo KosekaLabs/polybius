@@ -73,6 +73,7 @@ mod migration_rehearsal;
 mod mirror;
 mod monitor;
 mod notes_order;
+mod open_folders;
 mod note_titles;
 mod notices;
 mod order;
@@ -312,6 +313,8 @@ fn api() -> Router<AppState> {
         .route("/me/commits/key", post(signing::rotate))
         .route("/me/devices/{id}", patch(devices::edit).delete(devices::forget))
         .route("/me/whereabouts", put(whereabouts::tell))
+        .route("/me/open-folders", get(open_folders::view))
+        .route("/me/open-folders/{conversation}", put(open_folders::keep))
         .route("/me/devices/{id}/merge", post(devices::merge))
         .route("/me/devices/{id}/split", post(devices::split))
         .route(

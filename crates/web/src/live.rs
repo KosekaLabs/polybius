@@ -269,6 +269,8 @@ pub fn connect(store: Store) {
                 let _ = outgoing.send(Message::Text(viewing(store))).await;
                 // The drafts go again as they are now: the server may have missed changes, or restarted.
                 crate::drafts::resend();
+                // What is open in the Files, as the person's other devices left it meanwhile (and this one's told).
+                crate::open_folders::sync(store);
                 // What it knew of calls is told again; a call it was in, it joins again.
                 crate::calls::reconnected(store);
                 let received = incoming.map(Input::Received).chain(stream::once(std::future::ready(Input::Closed)));
