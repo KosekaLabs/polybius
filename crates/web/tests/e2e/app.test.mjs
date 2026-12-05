@@ -35,6 +35,8 @@ const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E
 // alike, and holds no budget (a try measured again only when it is over budget would favour the slower build); a try
 // that breaks (something never showed) is made again, as it says nothing of speed.
 const COMPARING = !!process.env.POLYBIUS_E2E_COMPARE
+// The speed step's measures to take, if not all (a comparison bisecting one: names, by commas).
+const MEASURES = process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean)
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
@@ -2277,6 +2279,8 @@ async function steps(page) {
 		// if given, comes before each try, untimed.
 		const reaction = async (what, {ready, act, shown, back, gone, tries = 7}) => {
 			const names = Object.keys(shown)
+			// (Only the measures named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`.)
+			if (MEASURES && !names.some((name) => MEASURES.includes(name))) return {}
 			const times = Object.fromEntries(names.map((name) => [name, []]))
 			for (let k = 0; k < tries; k++) {
 				if (ready) await ready()
