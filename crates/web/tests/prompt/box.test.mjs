@@ -1384,15 +1384,67 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		box.offerSuggestion("", words(["Shall", "Shall"], ["Can", "Can"]))
 		// (Blurred by a press elsewhere, they stay until it is released and its click has landed: what stands above
 		// them, the way back to the latest, would come down from under the pointer and lose the click.)
-		document.dispatch("pointerdown", {pointerType: "mouse"})
+		document.dispatch("pointerdown", {pointerType: "mouse", button: 0})
 		editor.blur()
 		editor.dispatch("blur")
 		await tick()
 		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone under a press")
+		// (Nor by the change of the selection that follows the blur in some engines.)
+		document.dispatch("selectionchange")
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone under a press, the selection changed")
+		// (An element's blur passing through the window releases nothing: only the window's own.)
+		linux.window.dispatch("blur", {target: editor})
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone at the box's blur through the window")
 		document.dispatch("pointerup", {pointerType: "mouse"})
 		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone before the press's click")
 		await tick()
 		assert.equal(shown(), null)
+		// Each other way a press ends lets them go too: cancelled, the window's own blur, the button found up as the
+		// pointer moves; and the focus back in the box before it ends keeps them.
+		const pressedAway = async () => {
+			box.focus()
+			editor.dispatch("focus")
+			box.offerSuggestion("", words(["Shall", "Shall"], ["Can", "Can"]))
+			document.dispatch("pointerdown", {pointerType: "mouse", button: 0})
+			editor.blur()
+			editor.dispatch("blur")
+			await tick()
+			assert.deepEqual(shown(), ["Shall", "Can"], "the words gone under a press")
+		}
+		for (const [end, how] of [
+			[() => document.dispatch("pointercancel", {pointerType: "mouse"}), "cancelled"],
+			[() => linux.window.dispatch("blur"), "the window's blur"],
+			[() => document.dispatch("pointermove", {pointerType: "mouse", buttons: 0}), "the button found up"],
+		]) {
+			await pressedAway()
+			end()
+			await tick()
+			assert.equal(shown(), null, `the words kept once the press ended (${how})`)
+		}
+		await pressedAway()
+		document.dispatch("pointermove", {pointerType: "mouse", buttons: 1})
+		box.focus()
+		editor.dispatch("focus")
+		document.dispatch("pointerup", {pointerType: "mouse"})
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone, the focus back in the box")
+		// (Another button's press, or a finger's, holds nothing: they go a moment after the blur.)
+		for (const press of [{pointerType: "mouse", button: 2}, {pointerType: "touch", button: 0}]) {
+			document.dispatch("pointerdown", press)
+			editor.blur()
+			editor.dispatch("blur")
+			await tick()
+			assert.equal(shown(), null, `the words kept under a press of ${JSON.stringify(press)}`)
+			document.dispatch("pointerup", press)
+			box.focus()
+			editor.dispatch("focus")
+			box.offerSuggestion("", words(["Shall", "Shall"], ["Can", "Can"]))
+		}
+		editor.blur()
+		editor.dispatch("blur")
+		await tick()
 		box.focus()
 		editor.dispatch("focus")
 		box.offerSuggestion("", words(["Shall", "Shall"], ["Sure", "Sure"]))
