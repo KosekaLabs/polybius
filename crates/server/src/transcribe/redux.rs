@@ -57,6 +57,16 @@ pub struct Redux {
     dft: Tensor,
 }
 
+/// The bytes of a memory page, the smallest the system swaps out.
+const PAGE: usize = 4096;
+
+/// Reads one value of every memory page `values` spans, so that the system counts the whole of it as in use.
+fn touch_pages<T: Copy>(values: &[T]) {
+    for value in values.iter().step_by((PAGE / std::mem::size_of::<T>().max(1)).max(1)) {
+        std::hint::black_box(*value);
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> candle_core::Error {
     candle_core::Error::Msg(e.to_string())
 }
@@ -76,6 +86,23 @@ pub fn vocabulary(tokenizer: &serde_json::Value) -> Result<Vec<String>> {
 }
 
 impl Redux {
+    /// Reads every memory page of its weights (one value a page: a few milliseconds), so that none of them is swapped
+    /// out while no voice message comes, where the worker could not lock them in memory (`worker::lock_in_ram`).
+    pub fn touch(&self) {
+        for matrix in self.ternary.values() {
+            touch_pages(&matrix.packed);
+            touch_pages(&matrix.scales);
+        }
+        for tensor in self.dense.values().chain([&self.mel, &self.dft]) {
+            let (storage, _) = tensor.storage_and_layout();
+            if let candle_core::Storage::Cpu(numbers) = &*storage
+                && let Ok(numbers) = numbers.as_slice::<f32>()
+            {
+                touch_pages(numbers);
+            }
+        }
+    }
+
     /// Loads `model.safetensors`, `ternary.json`, `config.json` and `tokenizer.json` from `folder`.
     pub fn load(folder: &Path) -> Result<Self> {
         let device = Device::Cpu;
