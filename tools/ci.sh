@@ -31,6 +31,11 @@ step() { # step NAME COMMAND...: runs it, keeps its output, says how it went
 }
 
 echo "== Polybius CI on $COMMIT${DIRTY:+ (uncommitted changes: this round does not count)}"
+# This tree's own crates are built anew, from this tree: cargo keys a workspace's crates by their path within it, so
+# another checkout sharing the build folder (CARGO_TARGET_DIR) leaves builds of its own code there that cargo takes as
+# this one's. Their dependencies stay built.
+step "own crates built anew" bash -c 'cargo clean -p polybius-server -p polybius-protocol -p polybius-web &&
+	cargo clean -p polybius-protocol -p polybius-web --target wasm32-unknown-unknown'
 # (Clippy passes only with no lint at all: `-D warnings`; cargo's own notes about the workspace do not count.)
 step "server clippy" cargo clippy -p polybius-server -p polybius-protocol --all-targets -- -D warnings
 step "server tests" cargo test -p polybius-server -p polybius-protocol
