@@ -180,7 +180,7 @@ for (const lineFeeds of [true, false]) {
 		assert.deepEqual(caretAt("ab\n\ncd", 4), {x: 0, line: 2})
 	})
 
-	// (Amon, 2026-12-04, on his phone: typing at the end of a line with voice messages below it, the caret stood on
+	// (2026-12-04, on a phone: typing at the end of a line with voice messages below it, the caret stood on
 	// the first of them, a line too low.)
 	test(`at the end of a line, voice messages on the lines below ${how}`, () => {
 		assert.deepEqual(caretAt("Fix it now@V@V", 10), {x: 100, line: 0})
