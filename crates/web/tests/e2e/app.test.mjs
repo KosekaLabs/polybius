@@ -865,15 +865,43 @@ function api(page, method, path, body) {
 // character typed, on its line, at each step; then a word after it too long to stand beside it, the caret put right
 // after the message standing before that word, on the word's line. (2026-12-04, on a phone: the caret stood on the
 // voice message below the words being typed.)
+// (The words in the box, its chips' own text and its invisible marks left out.)
+const BOX_WORDS = `(() => {
+	const walk = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
+	let all = ""
+	while (walk.nextNode()) if (!walk.currentNode.parentElement.closest(".pbx-chip")) all += walk.currentNode.data
+	return all.replace(/[\u200b\ufffc]/g, "").trim()
+})()`
+
+// A voice message picked in the box (`picked`: already so, else its play clicked or tapped, which picks it as it plays,
+// as a person playing it back before sending would) is never typed over: what is typed
+// (`how`: a computer's key, what a phone's own keyboard types, a key of Polybius's keyboard) goes after it, and it
+// stays; the letter is then erased, the voice message still there. (A recording cannot be made again.)
+async function typedBesidePicked(page, how, picked = false) {
+	const chip = ".pbx-editor .pbx-chip[data-voice]"
+	if (!picked) {
+		if (how === "tap") await page.tap(`${chip} [data-part="play"]`)
+		else await page.click(`${chip} [data-part="play"]`)
+	}
+	await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message picked")
+	const before = await page.eval(BOX_WORDS)
+	if (how === "key") {
+		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "k", code: "KeyK", windowsVirtualKeyCode: 75, text: "k"})
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "k", code: "KeyK", windowsVirtualKeyCode: 75})
+	} else if (how === "typed") await page.send("Input.insertText", {text: "k"})
+	else await page.tap('.pkb-key[aria-label="k"], .pkb-key[aria-label="K"]')
+	const after = `(() => { const chips = document.querySelectorAll(${JSON.stringify(chip)}); const selection = getSelection()
+		return chips.length === 1 && !chips[0].hasAttribute("data-sel") && ${BOX_WORDS}.split(/k/i).length === ${JSON.stringify(before)}.split(/k/i).length + 1
+			&& selection.rangeCount > 0 && !!(chips[0].compareDocumentPosition(selection.focusNode) & Node.DOCUMENT_POSITION_FOLLOWING) })()`
+	await page.until(after, `the voice message kept, the letter typed after it (${how})`)
+	if (how === "tap") await page.tap('.pkb-key[aria-label="Delete"]')
+	else await page.key("Backspace", "Backspace", 8)
+	await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1 && ${BOX_WORDS} === ${JSON.stringify(before)}`, `the letter erased, the voice message still there (${how})`)
+}
+
 async function caretBesideVoice(page, tap) {
 	const chip = ".pbx-editor .pbx-chip[data-voice]"
-	// (The words in the box, its chips' own text and its invisible marks left out.)
-	const words = `(() => {
-		const walk = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
-		let all = ""
-		while (walk.nextNode()) if (!walk.currentNode.parentElement.closest(".pbx-chip")) all += walk.currentNode.data
-		return all.replace(/[\u200b\ufffc]/g, "").trim()
-	})()`
+	const words = BOX_WORDS
 	// (The character before the selection's caret, or after it, as the page lays it out; the drawn caret beside it, on
 	// its line.)
 	const beside = (side) => `(() => {
@@ -1837,7 +1865,12 @@ async function steps(page) {
 		await sleep(1500)
 		await tap()
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message in, still picked", 30_000)
+		// A key pressed while it is picked types after it, never over it; so does what a phone's own keyboard types.
+		await typedBesidePicked(page, "key", true)
+		await typedBesidePicked(page, "typed")
 		// Delete, while it is picked, throws it away at once.
+		await page.click(`.pbx-editor .pbx-chip[data-voice] [data-part="play"]`)
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message picked again")
 		await page.key("Backspace", "Backspace", 8)
 		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message thrown away")
 		await page.key("Backspace", "Backspace", 8)
@@ -2439,11 +2472,6 @@ async function steps(page) {
 				const reads = await page.eval(`[...window.__reads].sort((a, b) => b[1] - a[1]).slice(0, 40)`)
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
-			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
-			// above it: a change of the box's own, whatever the conversation does. Its answer came in the middle of the
-			// scroll. The scroll is measured once they show, or could have.)
-			const erased = await page.eval(`performance.now()`)
-			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
@@ -3423,6 +3451,12 @@ async function steps(page) {
 		await page.eval(`document.querySelector(".pbx-editor").focus()`)
 		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
 		await caretBesideVoice(page, true)
+	})
+
+	await test(page, "on a phone, a voice message picked is never typed over by Polybius's keyboard", async () => {
+		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
+		await typedBesidePicked(page, "tap")
 	})
 }
 

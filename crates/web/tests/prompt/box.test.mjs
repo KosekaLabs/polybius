@@ -377,6 +377,68 @@ await test("a chip has no ×; a tap picks it and shows its preview, and a second
 	assert.equal(b.content(), "ab@Fcd")
 })
 
+await test("a file picked is never typed over: every keyboard types after it, and only Delete or Backspace takes it", () => {
+	let hooks = null
+	const tapped = (b) => {
+		const chip = b.editor.querySelector(".pbx-chip")
+		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
+		b.editor.dispatch("touchend", {target: chip, touches: []})
+		b.flush()
+		assert.deepEqual(b.caret(), {anchor: 2, focus: 3}, "picked")
+	}
+	// A computer's key, the phone's own keyboard (no keys, only what it types), a paste, a line broken.
+	for (const [how, act, made] of [
+		["a key", (b) => (b.key("k"), b.type("k")), "ab@F kcd"],
+		["the phone's keyboard", (b) => b.type("k"), "ab@F kcd"],
+		["a paste", (b) => b.editor.dispatch("paste", {clipboardData: {files: [], types: ["text/plain"], getData: () => "k"}}), "ab@F kcd"],
+		["a line broken", (b) => b.editor.dispatch("beforeinput", {inputType: "insertParagraph", data: null, isComposing: false, getTargetRanges: () => []}), "ab@F \ncd"],
+	]) {
+		const b = mount(linux, "ab@F cd")
+		tapped(b)
+		act(b)
+		b.flush()
+		assert.equal(b.content(), made, `the file kept, typed over by ${how}`)
+		b.box.destroy()
+	}
+	// Polybius's own keyboard: a letter, a word corrected, a tab, Enter; each after the file.
+	linux.window.polybiusKeyboard = {wanted: () => true, show: (given) => (hooks = given), hide() {}}
+	try {
+		for (const [how, act, made] of [
+			["a letter", () => hooks.insert("k"), "ab@F kcd"],
+			["a word replaced", () => hooks.replace(0, 0, "ok"), "ab@F okcd"],
+			["a tab", () => hooks.tab(), "ab@F \tcd"],
+			["Enter", () => hooks.enter(), "ab@F \ncd"],
+		]) {
+			hooks = null
+			const b = mount(linux, "ab@F cd")
+			if (!hooks) b.editor.dispatch("focus", {})
+			tapped(b)
+			assert.deepEqual({...hooks.text()}, {before: "ab" + linux.OBJECT + " ", after: "cd", code: false}, "the keyboard told the caret after it")
+			act()
+			b.flush()
+			assert.equal(b.content(), made, `the file kept, typed over by Polybius's keyboard (${how})`)
+			b.box.destroy()
+		}
+		// Backspace takes it, as Delete does.
+		hooks = null
+		const b = mount(linux, "ab@F cd")
+		if (!hooks) b.editor.dispatch("focus", {})
+		tapped(b)
+		hooks.backspace(false)
+		b.flush()
+		assert.equal(b.content(), "ab cd")
+		b.box.destroy()
+	} finally {
+		delete linux.window.polybiusKeyboard
+	}
+	const b = mount(linux, "ab@F cd")
+	tapped(b)
+	b.key("Delete")
+	b.remove("deleteContentForward")
+	assert.equal(b.content(), "ab cd")
+	b.box.destroy()
+})
+
 await test("a finger on a file: Safari's own hold is kept from it, and a finger that moves first scrolls the text", () => {
 	const b = mount(linux, "ab@Fcd")
 	const chip = b.editor.querySelector(".pbx-chip")
