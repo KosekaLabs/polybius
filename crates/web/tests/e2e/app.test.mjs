@@ -1179,6 +1179,36 @@ async function steps(page) {
 		}
 	})
 
+	// What is open in a conversation's Files follows on the person's other page: a change one page tells reaches the
+	// other's own copy, in the order the server gives (each change its next revision), closing everything included.
+	await test(page, "the folders open in the Files follow on the person's other page", async () => {
+		const other = await Page.open(browserAt, false)
+		cleanups.unshift(() => other.socket.close())
+		try {
+			await other.send("Runtime.enable")
+			await other.send("Page.navigate", {url: site})
+			await other.until(`!!document.querySelector("aside, nav")`, "the other page, signed in", LOAD_MS)
+			const copy = `Object.keys(localStorage).filter((k) => k.startsWith("polybius-open-folders-")).map((k) => JSON.parse(localStorage.getItem(k))[${JSON.stringify(channelId)}]).find(Boolean)`
+			const opened = await api(page, "PUT", `/api/me/open-folders/${channelId}`, {tree: [".polybius/Plans", ".polybius/Plans"], data_open: true})
+			assert.equal(opened.status, 200, JSON.stringify(opened.said))
+			assert.deepEqual(opened.said.tree, [".polybius/Plans"], "kept tidy")
+			const first = opened.said.revision
+			await other.until(`(${copy})?.revision === ${first} && (${copy}).tree.includes(".polybius/Plans")`, "the other page's copy")
+			// Closed everywhere: the copy says so, with the next revision, and so does the server's book.
+			const closed = await api(page, "PUT", `/api/me/open-folders/${channelId}`, {revision: 1_000_000})
+			assert.equal(closed.said.revision, first + 1, "the server's order, never the device's word")
+			await other.until(`(${copy})?.revision === ${first + 1} && !(${copy}).tree && !(${copy}).data_open`, "closed on the other page")
+			const book = await api(other, "GET", "/api/me/open-folders")
+			assert.deepEqual(book.said[channelId], {revision: first + 1})
+			// A direct conversation has no files.
+			const {said: workspace} = await api(page, "GET", "/api/workspace")
+			const direct = (workspace?.channels || []).find((c) => c.kind === "direct")
+			if (direct) assert.equal((await api(page, "PUT", `/api/me/open-folders/${direct.id}`, {})).status, 404)
+		} finally {
+			await other.send("Target.closeTarget", {targetId: other.target}, undefined).catch(() => {})
+		}
+	})
+
 	// Past the box's edges, a text that scrolls goes on only as its blurred echo: the sharp text is cut at the edges, and
 	// nothing there is a backdrop blur of the text alone, whose layers each laid a blurred copy over the sharp text and
 	// piled up into a white glow on a dark theme. The echo holds the text and follows it as it scrolls.
