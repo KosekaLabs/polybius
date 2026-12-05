@@ -86,6 +86,13 @@ for engine in firefox webkit; do
 	step "browser test in $engine" env POLYBIUS_E2E_ENGINE=$engine tools/e2e-run.sh "$RUN_TIMEOUT"
 	grep -hE "measured" "$LOGS/browser-test-in-$engine.log" 2>/dev/null | sed 's/^/      /'
 done
+# An agent's answer, in each engine: the browser test's own run with an agent (POLYBIUS_E2E_AGENT: the server's agent
+# uncontained, its harness a stand-in; see crates/web/tests/e2e/claude-stand-in.sh), its steps alone.
+for engine in chromium firefox webkit; do
+	alone_wait
+	step "agent's answer in $engine" env POLYBIUS_E2E_ENGINE=$engine POLYBIUS_E2E_AGENT=1 \
+		POLYBIUS_E2E_ONLY="^(the first account|an agent answers)" tools/e2e-run.sh "$RUN_TIMEOUT"
+done
 # Speed against the live version, in each engine: no more than 20 % slower (tools/speed-vs-live.sh).
 for engine in chromium firefox webkit; do
 	alone_wait
