@@ -151,12 +151,6 @@ pub fn apply(layout: &Layout, base: Option<&str>, content: &str, follows: Option
     let now = current(layout).map_err(|e| Unwritten::Failed(format!("could not read it: {e}")))?;
     let (default, own_now) = parts_of(now.as_deref());
     let follows = follows.unwrap_or(default.is_some());
-    // (No file, and no own part, are one to whoever writes the own part.)
-    let base = match (own_now, base) {
-        (Some(""), None) => Some(""),
-        (None, Some("")) => None,
-        _ => base,
-    };
     let content = match follows {
         true => crate::conduct::own_of(content, Some(default.unwrap_or(crate::conduct::DEFAULT))).to_owned(),
         false => crate::conduct::without_mark(content),
@@ -175,6 +169,12 @@ pub fn apply(layout: &Layout, base: Option<&str>, content: &str, follows: Option
 /// the file is still `base`; else merged with the changes made since (see `merge`), unless the two clash or the file
 /// is gone.
 pub fn resolve(now: Option<&str>, base: Option<&str>, content: &str) -> Result<(Applied, Option<String>), Unwritten> {
+    // (No file, and an empty one, are one to whoever writes it.)
+    let base = match (now, base) {
+        (Some(""), None) => Some(""),
+        (None, Some("")) => None,
+        _ => base,
+    };
     if now == base {
         let applied = if base.is_none() { Applied::Made } else { Applied::Written };
         return Ok((applied, Some(content.to_owned())));
@@ -189,10 +189,23 @@ pub fn resolve(now: Option<&str>, base: Option<&str>, content: &str) -> Result<(
 /// A three-way merge, line by line: the changes from `base` to `ours` and those from `base` to `theirs`, together, as
 /// git merges a file. None if they clash: both change the same lines (or lines next to each other) differently.
 pub fn merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    merged(base, ours, theirs, false).map(|(text, _)| text)
+}
+
+/// A three-way merge as `merge` makes it, where `theirs` stands wherever the two clash: the merged text, and whether
+/// they clashed anywhere. (A newer proposal carrying an older one: each of the older one's changes that does not clash
+/// is kept.)
+pub fn merge_preferring_theirs(base: &str, ours: &str, theirs: &str) -> (String, bool) {
+    merged(base, ours, theirs, true).unwrap_or_else(|| (theirs.to_owned(), true))
+}
+
+/// The three-way merge `merge` and `merge_preferring_theirs` make: on a clash, none, or (`theirs_stand`) theirs.
+fn merged(base: &str, ours: &str, theirs: &str, theirs_stand: bool) -> Option<(String, bool)> {
     let (base, ours, theirs): (Vec<&str>, Vec<&str>, Vec<&str>) =
         (base.split_inclusive('\n').collect(), ours.split_inclusive('\n').collect(), theirs.split_inclusive('\n').collect());
     let (to_ours, to_theirs) = (matched(&base, &ours), matched(&base, &theirs));
     let mut merged = String::new();
+    let mut clashed = false;
     let (mut b, mut o, mut t) = (0, 0, 0);
     loop {
         // The next line of the base that both kept, and what each has before it.
@@ -203,6 +216,9 @@ pub fn merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
             their
         } else if their == was {
             our
+        } else if theirs_stand {
+            clashed = true;
+            their
         } else {
             return None;
         };
@@ -211,7 +227,7 @@ pub fn merge(base: &str, ours: &str, theirs: &str) -> Option<String> {
         merged.push_str(base[i]);
         (b, o, t) = (i + 1, j + 1, k + 1);
     }
-    Some(merged)
+    Some((merged, clashed))
 }
 
 /// For each line of `old`, the line of `new` it stays as, if it does (the longest common run of lines, see `script`).
@@ -724,6 +740,15 @@ mod tests {
         // From no file: only if one side stays empty.
         assert_eq!(merge("", "x\n", "y\n"), None);
         assert_eq!(merge("", "", "y\n").as_deref(), Some("y\n"));
+        // Theirs standing where they clash: ours kept everywhere else.
+        assert_eq!(
+            merge_preferring_theirs(base, "a\nX\nc\nd\ne\nF\n", "a\nY\nc\nd\ne\nf\n"),
+            ("a\nY\nc\nd\ne\nF\n".to_owned(), true)
+        );
+        assert_eq!(merge_preferring_theirs(base, "a\nB\nc\nd\ne\nf\n", base), ("a\nB\nc\nd\ne\nf\n".to_owned(), false));
+        // No file and an empty one are one to whoever writes it.
+        assert!(matches!(resolve(None, Some(""), "x\n"), Ok((Applied::Made, Some(t))) if t == "x\n"));
+        assert!(matches!(resolve(Some(""), None, "x\n"), Ok((Applied::Written, Some(t))) if t == "x\n"));
     }
 
     #[test]
