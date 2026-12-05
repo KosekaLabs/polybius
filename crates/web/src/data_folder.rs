@@ -106,8 +106,9 @@ fn list(
             Ok(listing) if listings.is_alive() => {
                 // (Read first, written after: a signal is never written inside another's reading.)
                 let gone = opened.with_untracked(|o| gone_under(o, &path, &listing));
+                // (Forgotten on this device alone: each finds it gone itself.)
                 if !gone.is_empty() {
-                    opened.update(|o| o.retain(|p| !gone.contains(p)));
+                    crate::open_folders::quietly(|| opened.update(|o| o.retain(|p| !gone.contains(p))));
                 }
                 let next = opened.with_untracked(|o| listings.with_untracked(|all| open_unlisted(o, &path, &listing, all)));
                 listings.update(|all| {
@@ -197,8 +198,11 @@ pub fn section(store: Store, channel_id: Id) -> View {
         if open.get_untracked() == now_open && opened.with_untracked(|o| *o == now_opened) {
             return;
         }
-        opened.set(now_opened);
-        open.set(now_open);
+        // (Both at once: the folders and whether it is open are kept together, never one without the other.)
+        batch(|| {
+            opened.set(now_opened);
+            open.set(now_open);
+        });
         if now_open {
             load(String::new());
         }

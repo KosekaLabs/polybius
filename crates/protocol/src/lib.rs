@@ -2173,13 +2173,14 @@ pub struct Fault {
 
 /// What is open in one conversation's Files for a person, the same on each of their devices: the folders open in its
 /// tree of files (by their paths), whether its Data section is open and the folders open in it (by their paths in the
-/// data folder), and when this last changed (milliseconds since 1970, by the clock of the device that changed it; the
-/// latest change wins). `GET /api/me/open-folders` gives them all, by conversation; `PUT
-/// /api/me/open-folders/{conversation}` keeps one, and the person's pages are told (`Event::OpenFolders`).
+/// data folder). `PUT /api/me/open-folders/{conversation}` keeps it as a device changed it (its `revision` ignored);
+/// the server orders the changes as they reach it, each given the person's next revision, and tells the person's pages
+/// (`Event::OpenFolders`); `GET /api/me/open-folders` gives them all, by conversation. A page takes a change whose
+/// revision is newer than the one it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenFolders {
     #[serde(default)]
-    pub changed: i64,
+    pub revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tree: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2189,14 +2190,35 @@ pub struct OpenFolders {
 }
 
 impl OpenFolders {
+    /// At most this many folders in each list.
+    pub const MAX_FOLDERS: usize = 100;
+    /// A longer path is not kept.
+    pub const MAX_PATH: usize = 256;
+
     /// Whether nothing is open.
     pub fn is_empty(&self) -> bool {
         self.tree.is_empty() && !self.data_open && self.data.is_empty()
     }
 
-    /// Whether it holds what `other` does, whenever each changed.
+    /// Whether it holds what `other` does, whatever their revisions.
     pub fn same_as(&self, other: &OpenFolders) -> bool {
         self.tree == other.tree && self.data_open == other.data_open && self.data == other.data
+    }
+
+    /// A list of folders as it is kept: each once, in order, none empty or too long, at most `MAX_FOLDERS`, the ones
+    /// nearest the top first.
+    pub fn tidy(folders: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut kept: Vec<String> = folders.into_iter().filter(|f| !f.is_empty() && f.len() <= Self::MAX_PATH).collect();
+        kept.sort_by(|a, b| a.matches('/').count().cmp(&b.matches('/').count()).then_with(|| a.cmp(b)));
+        kept.dedup();
+        kept.truncate(Self::MAX_FOLDERS);
+        kept.sort();
+        kept
+    }
+
+    /// The same, its lists tidy.
+    pub fn tidied(self) -> OpenFolders {
+        OpenFolders { tree: Self::tidy(self.tree), data: Self::tidy(self.data), ..self }
     }
 }
 
