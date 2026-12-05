@@ -50,8 +50,9 @@ while IFS= read -r line; do
 	esac
 	echo '{"type":"system","subtype":"init","session_id":"s"}'
 	echo '{"type":"user","message":{"role":"user","content":"a message"},"parent_tool_use_id":null,"isReplay":true}'
-	# (The place of the latest notice in it: `{"from": "@ada", "new": true}`, escaped in the message's JSON.)
-	place=$(printf '%s' "$line" | grep -o '\\"from\\": \\"[@#][^\\]*' | tail -1 | sed 's/.*\\"//')
+	# (The place of the latest notice in it: `{"from": "@ada", "new": true}`, escaped in the message's JSON, its `@` as
+	# Polybius writes it to an agent, a full-width one, which the tools take too.)
+	place=$(printf '%s' "$line" | grep -o '\\"from\\": \\"[^\\]*' | tail -1 | sed 's/.*\\"//')
 	if [ -n "$place" ] && [ -n "$relay" ]; then
 		echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"mcp__polybius-workspace__draft","input":{}}]},"parent_tool_use_id":null}'
 		tool draft "{\"to\":\"$place\",\"text\":\"$ANSWER\"}" >&2
