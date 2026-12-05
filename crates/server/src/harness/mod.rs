@@ -18,6 +18,7 @@
 //! Code's stream-json, and reaches its model through Polybius's gateway (`gateway`), with the agent's own provider
 //! (`providers`).
 
+pub mod bridge;
 pub mod claude_code;
 pub mod native;
 pub mod setting;
@@ -27,22 +28,28 @@ use std::{ffi::OsString, path::PathBuf};
 
 use polybius_protocol::ToolUse;
 
-/// The harnesses Polybius knows: Claude Code, with a subscription; Polybius's own, with a model of an API.
+/// The harnesses Polybius knows: Claude Code, with a Claude subscription; Polybius's own, with a model of an API; OpenAI's
+/// Codex, with a ChatGPT account, and Google's Antigravity, with a Google account, both driven through the bridge (see
+/// `bridge`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     ClaudeCode,
     Polybius,
+    Codex,
+    Antigravity,
 }
 
 impl Kind {
     /// Every harness, in the order the settings list them.
-    pub const ALL: [Kind; 2] = [Kind::Polybius, Kind::ClaudeCode];
+    pub const ALL: [Kind; 4] = [Kind::Polybius, Kind::ClaudeCode, Kind::Codex, Kind::Antigravity];
 
     /// How the setting keeps it.
     pub fn id(self) -> &'static str {
         match self {
             Kind::ClaudeCode => "claude-code",
             Kind::Polybius => "polybius",
+            Kind::Codex => "codex",
+            Kind::Antigravity => "antigravity",
         }
     }
 
@@ -51,6 +58,18 @@ impl Kind {
         match self {
             Kind::ClaudeCode => "Claude Code",
             Kind::Polybius => "Polybius",
+            Kind::Codex => "Codex",
+            Kind::Antigravity => "Antigravity",
+        }
+    }
+
+    /// The account it is signed in to, as people read it (none for Polybius's own, which works with a provider's key).
+    pub fn account(self) -> Option<&'static str> {
+        match self {
+            Kind::ClaudeCode => Some("Claude"),
+            Kind::Polybius => None,
+            Kind::Codex => Some("ChatGPT"),
+            Kind::Antigravity => Some("Google"),
         }
     }
 
@@ -60,12 +79,13 @@ impl Kind {
     }
 
     /// The message that asks one of its sessions to compact its context now, its summary keeping `focus` (see
-    /// `context::idle_compaction`): Claude Code's `/compact`, which it takes headless too; none for Polybius's own
-    /// harness, which compacts at the head's mark by itself (`SessionSpec::compact_at`).
+    /// `context::idle_compaction`): Claude Code's `/compact`, which it takes headless too; none for the others, which
+    /// compact by themselves (Polybius's own and Codex at the head's mark, `SessionSpec::compact_at`; Antigravity as it
+    /// sees fit).
     pub fn compact_command(self, focus: &str) -> Option<String> {
         match self {
             Kind::ClaudeCode => Some(format!("/compact {focus}")),
-            Kind::Polybius => None,
+            Kind::Polybius | Kind::Codex | Kind::Antigravity => None,
         }
     }
 }
@@ -354,6 +374,10 @@ pub async fn driver(
             native::target(state, me, &choice).await?;
             Ok(Box::new(native::Native))
         }
+        (Kind::Codex | Kind::Antigravity, crate::agents::Backend::ClaudeCode { .. }) => {
+            Ok(Box::new(bridge::Bridge::installed(&state.layout, choice.kind())?))
+        }
+        (Kind::Codex | Kind::Antigravity, _) => Err(format!("not {}", choice.kind().name())),
     }
 }
 
@@ -367,7 +391,9 @@ mod tests {
             assert_eq!(Kind::of(kind.id()), Some(kind));
         }
         assert_eq!(Kind::of(" claude-code "), Some(Kind::ClaudeCode));
-        assert_eq!(Kind::of("codex"), None);
+        assert_eq!(Kind::of("codex"), Some(Kind::Codex));
+        assert_eq!(Kind::of("antigravity"), Some(Kind::Antigravity));
+        assert_eq!(Kind::of("gemini"), None);
         // (OpenCode is no harness of Polybius's any more: a setting that names it reads as the default.)
         assert_eq!(Kind::of("opencode"), None);
         assert_eq!((Kind::ClaudeCode.name(), Kind::Polybius.name()), ("Claude Code", "Polybius"));

@@ -145,7 +145,8 @@ Commands:
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
   agent sign-in                Signs the agent in to its own Claude account (once, in a terminal), so it can work
                                in the workspace's repositories, contained on the server (--agent HANDLE: that agent;
-                               the settings do it too, Agents).
+                               the settings do it too, Agents, and alone sign in an agent on Codex or
+                               Antigravity).
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
                                last update went.
   update apply                 Gets the update (a signed release, or in developer mode a build on the server), then
@@ -1236,7 +1237,8 @@ async fn agent_named(state: &AppState, handle: &str) -> std::result::Result<User
         .ok_or_else(|| format!("No agent here is called @{handle} (see `polybius agent list`)."))
 }
 
-/// Signs an agent in to its own Claude account (`polybius agent sign-in [--agent HANDLE]`): Claude Code's own sign-in,
+/// Signs an agent on Claude Code in to its own Claude account (`polybius agent sign-in [--agent HANDLE]`; an agent on
+/// Codex or Antigravity signs in from the settings): Claude Code's own sign-in,
 /// in this terminal, kept in that agent's folder (the workspace's first agent's, unless `--agent` names another). The
 /// server (or the workspace, the server stopped) says where the agent's folders are. Polybius never sees what is typed
 /// or kept.

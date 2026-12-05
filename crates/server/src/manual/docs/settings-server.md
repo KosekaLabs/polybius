@@ -72,7 +72,7 @@ How voice messages get their transcripts, and agents transcribe audio and video 
 
 ## Tools
 
-The tools that come with Polybius, which the agents' containers are given (see `polybius tools`): Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code, which Polybius itself needs, always (**Included**, no switch); ffmpeg and the Tailscale command line from the system's packages. Admins only.
+The tools that come with Polybius, which the agents' containers are given (see `polybius tools`): Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code, which Polybius itself needs, always (**Included**, no switch); Codex and Antigravity, installed once an agent works through one; ffmpeg and the Tailscale command line from the system's packages. Admins only.
 
 - Each tool with its version in use (and the others kept), or **Not installed yet**; one from the system says whether the system has it.
 - **Its switch**: turned off, a tool is no longer given to the agents' containers started from then on (one from the system's packages is hidden in them); those running keep what they started with.

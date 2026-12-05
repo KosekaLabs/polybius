@@ -1294,7 +1294,11 @@ async fn start_with(
     let Some(_starting) = super::starting() else { return Ok(Sent::Paused) };
     // The harness the agent works through (its setting, see `crate::harness`), with the model and effort chosen for it.
     let harness = crate::harness::driver(state, me.id, agent).await?;
-    let (model, effort) = agent.backend.chosen();
+    // (Codex and Antigravity: only what is chosen for them, never the server's Claude model; their own defaults else.)
+    let bridged = crate::harness::bridge::tool_of(harness.kind()).is_some();
+    let chosen = if bridged { crate::harness::setting::of(&state.db, Some(me.id)).await } else { Default::default() };
+    let (model, effort) =
+        if bridged { (chosen.model.as_deref(), chosen.effort.as_deref()) } else { agent.backend.chosen() };
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let at = job.seat();
     job.step("Getting the repositories ready");
