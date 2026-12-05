@@ -4018,8 +4018,35 @@ function mount(host, options) {
 		hideMentions()
 		ownKeyboard()?.hide?.(keyboardHooks)
 		// (Assistive technology may focus a pill before its click: the pills stay for it.)
-		if (suggesting && !suggestRow.contains(event?.relatedTarget ?? null)) drawPills()
+		if (suggesting && !suggestRow.contains(event?.relatedTarget ?? null)) afterPress(drawPills)
 	})
+
+	// A press elsewhere that takes the focus from the box puts its pills away only once it is released and its click
+	// has landed, never under it: what stands above the pills while they show (the way back to the latest, the lines
+	// above the box) would come down from under the pointer between its press and its release, and lose the click.
+	let pressed = false // a mouse button or a pen is down, anywhere in the page
+	let whenReleased = null
+	const afterPress = (then) => {
+		whenReleased = then
+		if (!pressed) setTimeout(released)
+	}
+	const released = () => {
+		const then = whenReleased
+		whenReleased = null
+		if (then && !destroyed) then()
+	}
+	listen(document, "pointerdown", (event) => {
+		if (event.pointerType !== "touch") pressed = true
+	}, true)
+	// (Released outside the page, the window loses its focus: as good as released.)
+	for (const [target, type] of [[document, "pointerup"], [document, "pointercancel"], [window, "blur"]]) {
+		listen(target, type, () => {
+			if (!pressed) return
+			pressed = false
+			// (The click comes after the release, in the same turn of the page: what waited goes after both.)
+			if (whenReleased) setTimeout(released)
+		}, true)
+	}
 
 	listen(editor, "scroll", () => {
 		// (A preview follows its chip while the chip stays in sight in the box, as its text moves under a change of
