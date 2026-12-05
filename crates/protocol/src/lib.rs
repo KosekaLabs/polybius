@@ -2218,7 +2218,7 @@ pub enum Event {
         available: bool,
     },
     /// An update or a rollback of Polybius started, whoever started it (sent to those who may update, in every
-    /// workspace): the settings' Updates card follows it from then on.
+    /// workspace): the Server view's Updates card follows it from then on.
     UpdateUnderWay,
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),

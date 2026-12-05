@@ -29,7 +29,8 @@
 // A key shows what it types above the finger; held, a letter offers its accents, a symbol its kin, an emoji its skin
 // tones. Shift, twice quickly for capitals; the delete key repeats while held, then by words; two spaces end a
 // sentence; held and slid, the space bar moves the caret. A sentence starts with a capital. New line breaks the line
-// and tab writes a tab (either chooses in the list of parties an @ opened, as Enter and Tab do). It suggests nothing.
+// and tab writes a tab (either chooses in the list of parties an @ opened, as Enter and Tab do; tab takes the likeliest of
+// the box's suggested words while they show). It suggests nothing itself.
 // A finger on its keys never moves it, however it slides: only the bar takes it down (a tap elsewhere never does, and a
 // control tapped takes no focus from the box). It has no send key: a thin bar lies right above it, across its width, as a phone's home indicator does.
 // Swiped down from the bar, the keyboard follows the finger and goes past a distance, else springs back; swiped up, a

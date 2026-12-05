@@ -20,6 +20,11 @@ async function test(name, body) {
 
 const fileOf = (n) => ({key: `k${n}`, name: `f${n}.png`, mime: "image/png", size: 10, kind: "image", url: ""})
 
+// A file's identifier, as the server gives it: the file once numbered `n`, as a test names one.
+const fileId = (n) => `file${String(n).padStart(8, "0")}`
+
+const voiceOf = (n, ms = 76000) => ({key: `v${n}`, id: fileId(n), name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
+
 function mount(P, text, given = null) {
 	const O = P.OBJECT
 	text = text.replaceAll("@F", O)
@@ -379,7 +384,7 @@ await test("a chip has no ×; a tap picks it and shows its preview, and a second
 
 await test("a voice message picked is never typed over: every keyboard types after it, and only Delete or Backspace takes it", async () => {
 	let hooks = null
-	const voice = () => [{key: "v0", id: 7, name: "voice.ogg", mime: "audio/ogg", size: 10, kind: "audio", url: "", voice_ms: 1200}]
+	const voice = () => [voiceOf(0)]
 	const tapped = (b) => {
 		const chip = b.editor.querySelector(".pbx-chip")
 		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
@@ -611,11 +616,6 @@ await test("the record button says the record key, as the device has it, and onl
 
 // (Objects from the box's own realm, compared as plain data.)
 const plain = (value) => JSON.parse(JSON.stringify(value))
-
-// A file's identifier, as the server gives it: the file once numbered `n`, as a test names one.
-const fileId = (n) => `file${String(n).padStart(8, "0")}`
-
-const voiceOf = (n, ms = 76000) => ({key: `v${n}`, id: fileId(n), name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
 
 // A box in a conversation's look, its callbacks heard: `heard` lists [name, ...arguments] as they come.
 function mountVoice(P, text, files, extra = {}) {
@@ -1696,8 +1696,7 @@ await test("Polybius's keyboard's Tab takes the likeliest suggested word, as Tab
 })
 
 await test("an empty box, or one holding only spaces or a file, is never asked for suggested words", async () => {
-	const voice = {key: "v0", id: 7, name: "voice.ogg", mime: "audio/ogg", size: 10, kind: "audio", url: "", voice_ms: 1200}
-	for (const initial of [{text: "", files: []}, {text: " ", files: []}, {text: `${linux.OBJECT} `, files: [voice]}]) {
+	for (const initial of [{text: "", files: []}, {text: " ", files: []}, {text: `${linux.OBJECT} `, files: [voiceOf(0)]}]) {
 		const host = new FakeElement("div")
 		const asked = []
 		const box = linux.window.polybiusPrompt.mount(host, {initial, onSuggest: (text) => asked.push(text)})

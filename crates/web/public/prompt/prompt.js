@@ -9,10 +9,10 @@
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
 //                                                  onChange, onAttach, onFiles, onRecord, onDiscard, onPlay, onSpeed,
-//                                                  onSeek, onEscape, onSuggest, onPills})
+//                                                  onSeek, onEscape, onSuggest, onPills, onCorrect})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.focus({end: true})  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
-//   box.setSuggesting(flag)  box.offerSuggestion(text, rest)  box.destroy()
+//   box.setSuggesting(flag)  box.offerSuggestion(text, words)  box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
 // end) or "bubble", for a box that is a bubble of a conversation: no glass of its own, the attach button always at its
@@ -2052,18 +2052,6 @@ function mount(host, options) {
 		edit(range.start, range.end, clean, [], kind)
 	}
 
-	function removeChip(chip) {
-		const state = scan()
-		const item = state.items.find((candidate) => candidate.node === chip)
-		if (!item) return
-		const offset = item.from
-		// The caret keeps its place among the characters around it.
-		const shift = (value) => (value > offset ? value - 1 : value)
-		const range = (focused() && readSelection(state)) || remembered
-		const kept = range ? {start: shift(range.start), end: shift(range.end), backward: range.backward} : collapsed(offset)
-		edit(offset, offset + 1, "", [], "chip", kept)
-	}
-
 	// Where a deletion of the given kind from `offset` reaches, worked out on the text, or null to leave it to the browser.
 	function deletionSpan(state, type, offset) {
 		const text = state.text
@@ -2895,8 +2883,8 @@ function mount(host, options) {
 			const range = typingRange()
 			return {before: text.slice(0, range.start), after: text.slice(range.end), code: caretInCode()}
 		},
-		// Writes `text` in place of the selection, as typing does (one step to undo for a run of it); after a file picked
-		// alone, never over it (`typingRange`).
+		// Writes `text` in place of the selection, as typing does (one step to undo for a run of it); after a voice
+		// message picked alone, never over it (`typingRange`).
 		insert(text) {
 			if (disabled) return
 			markTyping()
@@ -3106,7 +3094,7 @@ function mount(host, options) {
 	let suggestTimer = 0
 	let askedFor = null // the text last asked about
 	let shownWords = "" // the words the pills show, as drawn last (drawn again only when they change)
-	let toldHow = "" // how to take or put away the words, as told to a screen reader since the box was focused
+	let toldHow = false // whether a screen reader was told how to take or put away the words since the box was focused
 	let takenSpace = null // {text, at}: the space after a word taken, which a full stop or a comma typed next replaces
 	// How long a pause in typing is before asking.
 	const SUGGEST_PAUSE = 450
@@ -3250,12 +3238,12 @@ function mount(host, options) {
 		const coming = suggestRow.hidden
 		suggestRow.hidden = false
 		if (coming) notify("onPills", true)
-		// (How to take them told once for each way since the box was focused, then the words alone: told at every pause,
+		// (How to take them told once since the box was focused, then the words alone: told at every pause,
 		// the whole sentence was too much to hear.)
 		const how = tr("Tab takes {word}, Escape puts them away.")
 		const said = tr("Suggested: {words}.").replace("{words}", words.map((w) => w.word).join(", "))
-		suggestSaid.textContent = how === toldHow ? said : `${said} ${how.replace("{word}", words[0].word)}`
-		toldHow = how
+		suggestSaid.textContent = toldHow ? said : `${said} ${how.replace("{word}", words[0].word)}`
+		toldHow = true
 	}
 
 	// Takes the word `index` (0: the likeliest) as if typed, a space after it.
@@ -4050,7 +4038,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "focus", () => {
-		toldHow = ""
+		toldHow = false
 		lastBox = instance
 		root.setAttribute("data-focus", "")
 		if (suggesting) suggestionFollows()

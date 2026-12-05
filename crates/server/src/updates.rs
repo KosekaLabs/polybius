@@ -556,21 +556,26 @@ pub fn mark_for(user: &User) -> bool {
     may_update(user) && last().is_some_and(|c| c.something())
 }
 
-/// Checks the source now (after a check under way, if any): what is followed and its commit, the newer versions, and,
 /// Tells those who may update, in every workspace, that an update or a rollback started (`Event::UpdateUnderWay`): the
-/// Updates card open in their settings follows it, whoever started it (an agent included).
+/// Updates card open in their Server view follows it, whoever started it (an agent included).
 pub async fn tell_under_way(state: &AppState) {
+    tell_who_may_update(state, &Event::UpdateUnderWay).await;
+}
+
+/// Sends `event` to those who may update, in every workspace.
+async fn tell_who_may_update(state: &AppState, event: &Event) {
     for workspace in state.install().all() {
         match crate::auth::all_users(&workspace.db).await {
             Ok(users) => {
                 let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
-                workspace.live.send(Some(told), Event::UpdateUnderWay);
+                workspace.live.send(Some(told), event.clone());
             }
-            Err(e) => tracing::warn!("Could not tell who may update that an update started: {e}"),
+            Err(e) => tracing::warn!("Could not tell who may update: {e}"),
         }
     }
 }
 
+/// Checks the source now (after a check under way, if any): what is followed and its commit, the newer versions, and,
 /// when there is an update, the new commits. Those who may update are told when there comes to be something for them,
 /// or no longer.
 pub async fn check(state: &AppState) {
@@ -589,16 +594,7 @@ async fn check_of(state: &AppState, running: Option<&str>, followed: Option<&str
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(checked);
     drop(turn);
     if before != now_something {
-        // (Those who may update, in every workspace.)
-        for workspace in state.install().all() {
-            match crate::auth::all_users(&workspace.db).await {
-                Ok(users) => {
-                    let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
-                    workspace.live.send(Some(told), Event::UpdateAvailable { available: now_something });
-                }
-                Err(e) => tracing::warn!("Could not tell who may update about the check: {e}"),
-            }
-        }
+        tell_who_may_update(state, &Event::UpdateAvailable { available: now_something }).await;
     }
 }
 
