@@ -46,11 +46,11 @@
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
 // which takes its place as it comes (`insertFile`), the caret after it (`caretAfter`).
 //
-// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end (an empty box too, while it
-// has the focus), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with up to three
-// words, the likeliest first, each with what taking it adds (`offerSuggestion(text, [{word, rest}])`). They show as
-// pills above the box, outside its text (of three, the likeliest in the middle), until one is taken (a click or a tap;
-// after some text, Tab takes the likeliest), typing makes them no longer fit, or Escape puts them away.
+// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end (in a box that holds words,
+// never an empty one), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with up to
+// three words, the likeliest first, each with what taking it adds (`offerSuggestion(text, [{word, rest}])`). They show
+// as pills above the box, outside its text (of three, the likeliest in the middle), until one is taken (a click, a tap,
+// or Tab for the likeliest), typing makes them no longer fit, or Escape puts them away.
 //
 // Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient
@@ -3081,9 +3081,9 @@ function mount(host, options) {
 
 	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, words)`),
 	// up to three words show as thin pills of glass above the box (of three, the likeliest in the middle) while the box
-	// has the focus and the caret is at the text's end: the word under way finished, or the next word. A click or a tap
-	// on one takes it, as if typed, with a space after it (a full stop, a comma or an ellipsis typed right after takes
-	// that space's place); after some text, Tab takes the likeliest; Escape puts them away. Typing what they say keeps
+	// has the focus, holds words and the caret is at their end: the word under way finished, or the next word. A click or
+	// a tap on one takes it, as if typed, with a space after it (a full stop, a comma or an ellipsis typed right after
+	// takes that space's place); Tab takes the likeliest; Escape puts them away. Typing what they say keeps
 	// those that still fit; anything else asks again, after a pause. Nothing of them is drawn in the box: its text is
 	// never laid out again for them, whatever is typed.
 	let suggesting = false // the host suggests (`setSuggesting`)
@@ -3099,16 +3099,15 @@ function mount(host, options) {
 	// a space before ; : ! and ?, which stay as typed).
 	const AFTER_WORD = /^[.,…]$/
 
-	// Whether the box is empty for its suggestions: a box holding only spaces (the one left after a voice message, say)
-	// is.
-	function emptyForSuggestions() {
-		return model.text.trim() === "" && !model.files.length
+	// Whether the box holds words to go on from: never only spaces or files (the space a voice message leaves, say).
+	// An empty box suggests nothing.
+	function holdsWords() {
+		return model.text.split(OBJECT).join("").trim() !== ""
 	}
 
-	// The box focused, its caret collapsed at the text's end (or the box empty).
+	// The box focused, its caret collapsed at the text's end.
 	function caretAtEnd() {
 		if (!focused()) return false
-		if (emptyForSuggestions()) return true
 		const range = readSelection()
 		return !!range && range.start === range.end && range.end === model.text.length
 	}
@@ -3124,6 +3123,7 @@ function mount(host, options) {
 			!move &&
 			recordingState === "idle" &&
 			model.text.length <= 4000 &&
+			holdsWords() &&
 			caretAtEnd()
 		)
 	}
@@ -3232,10 +3232,9 @@ function mount(host, options) {
 			}),
 		)
 		suggestRow.hidden = false
-		// (After some text, Tab takes the likeliest; in an empty box, a tap or a click does.)
 		// (How to take them told once for each way since the box was focused, then the words alone: told at every pause,
 		// the whole sentence was too much to hear.)
-		const how = emptyForSuggestions() ? tr("Escape puts them away.") : tr("Tab takes {word}, Escape puts them away.")
+		const how = tr("Tab takes {word}, Escape puts them away.")
 		const said = tr("Suggested: {words}.").replace("{words}", words.map((w) => w.word).join(", "))
 		suggestSaid.textContent = how === toldHow ? said : `${said} ${how.replace("{word}", words[0].word)}`
 		toldHow = how
@@ -3383,11 +3382,10 @@ function mount(host, options) {
 				return
 			}
 		}
-		// The suggested words: after some text, Tab takes the likeliest (in an empty box, Tab moves the focus on, as
-		// anywhere); Escape puts them away.
+		// The suggested words: Tab takes the likeliest; Escape puts them away.
 		if (pillsShown()) {
 			const bare = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
-			if (key === "Tab" && bare && !emptyForSuggestions()) {
+			if (key === "Tab" && bare) {
 				event.preventDefault()
 				takeSuggestion(0)
 				return
@@ -4586,7 +4584,7 @@ function mount(host, options) {
 		const showing = !lifting && editor.firstChild !== null
 		model = {text: "", files: []}
 		remembered = null
-		// (What is suggested in an empty box may differ now: the message just sent is among the latest.)
+		// (What is suggested for the same words may differ now: the message just sent is among the latest.)
 		askedFor = null
 		resetHistory()
 		if (showing) {

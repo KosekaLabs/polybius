@@ -2193,7 +2193,6 @@
 	"Suggestions": "Suggestions",
 	"Suggested: {words}.": "Suggestions : {words}.",
 	"Tab takes {word}, Escape puts them away.": "Tab prend « {word} », Échap les écarte.",
-	"Escape puts them away.": "Échap les écarte.",
 	"Suggest as I write": "Suggérer pendant que j’écris",
 	"Up to three words above the message box: the word under way finished, or your next word, as you write it most, counted on the server from your own messages and drafts. A tap takes one; after some text, Tab takes the likeliest.": "Jusqu’à trois mots au-dessus de la zone de message : la fin du mot en cours, ou votre mot suivant, tel que vous l’écrivez le plus souvent, compté sur le serveur à partir de vos propres messages et brouillons. Un toucher en prend un ; après du texte, Tab prend le plus probable.",
 	"An agent has no suggestions.": "Un agent n’a pas de suggestions.",
