@@ -53,6 +53,12 @@ function layout() {
 				}
 				places.push({line, col, end: true})
 				where.set(node, places)
+			} else if (node.classList.contains("pbx-chip") && node.classList.contains("pbx-voice")) {
+				// (A voice message stands on a line of its own.)
+				if (col > 0) line++
+				where.set(node, {line, col: 0})
+				line++
+				col = 0
 			} else if (node.classList.contains("pbx-chip")) {
 				where.set(node, {line, col})
 				col += 3
@@ -120,7 +126,11 @@ FakeElement.prototype.getBoundingClientRect = function () {
 
 function caretAt(text, offset) {
 	text = text.replaceAll("@F", O)
-	const files = [...text].filter((c) => c === O).map((_, i) => ({key: `k${i}`, name: "a.png", mime: "image/png"}))
+	const voice = text.includes("@V")
+	text = text.replaceAll("@V", O)
+	const files = [...text]
+		.filter((c) => c === O)
+		.map((_, i) => (voice ? {key: `k${i}`, name: "voice.m4a", mime: "audio/mp4", voice_ms: 30_000} : {key: `k${i}`, name: "a.png", mime: "image/png"}))
 	const host = new FakeElement("div")
 	P.window.polybiusPrompt.mount(host, {initial: {text, files}})
 	editor = host.querySelector(".pbx-editor")
@@ -168,6 +178,12 @@ for (const lineFeeds of [true, false]) {
 	test(`the ends of words keep their place ${how}`, () => {
 		assert.deepEqual(caretAt("ab\n\ncd", 2), {x: 20, line: 0})
 		assert.deepEqual(caretAt("ab\n\ncd", 4), {x: 0, line: 2})
+	})
+
+	// (Amon, 2026-12-04, on his phone: typing at the end of a line with voice messages below it, the caret stood on
+	// the first of them, a line too low.)
+	test(`at the end of a line, voice messages on the lines below ${how}`, () => {
+		assert.deepEqual(caretAt("Fix it now@V@V", 10), {x: 100, line: 0})
 	})
 
 	test(`beside a chip starting the text ${how}`, () => {

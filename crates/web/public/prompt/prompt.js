@@ -2680,6 +2680,15 @@ function mount(host, options) {
 			if (item) {
 				const box = item.node.getBoundingClientRect()
 				const style = getComputedStyle(item.node)
+				// Right after a character, a chip next that stands on a line of its own below (a voice message, a file
+				// wrapped to the next line): the caret stays after that character, on its line, where the typing goes.
+				if (next === OBJECT && previous !== OBJECT && previous !== undefined && previous !== "\n") {
+					const left = charBox(state, offset - 1)
+					const middle = left ? left.top + left.height / 2 : 0
+					if (left && (middle < box.top - (parseFloat(style.marginTop) || 0) || middle > box.bottom)) {
+						return {x: left.right, top: left.top, height: left.height}
+					}
+				}
 				// Beside a file taller than a line (a picture, a page, a square: in the text's flow, its top on its line's
 				// top, the words beside it on that first line): the caret stands on that first line, not halfway down its
 				// side.
