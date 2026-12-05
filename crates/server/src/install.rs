@@ -162,7 +162,8 @@ impl Step {
 }
 
 /// The systemd unit of the service, for the installation `install` (its user's number `uid`, which systemd's `%U`
-/// does not follow `User=` for).
+/// does not follow `User=` for). At the processor's normal priority: its transcription worker inherits it, and voice
+/// messages come first, ahead of the builds, tests and agents' work it runs at the lowest.
 pub fn unit(install: &Install, uid: u32) -> String {
     let user = install.user.as_deref().unwrap_or(USER);
     let program = install.program.join("bin/polybius");
@@ -180,7 +181,6 @@ pub fn unit(install: &Install, uid: u32) -> String {
          Environment=XDG_RUNTIME_DIR=/run/user/{uid}\n\
          ExecStart={program} serve\n\
          Restart=on-failure\n\
-         Nice=5\n\
          RuntimeDirectory=polybius\n\
          RuntimeDirectoryPreserve=yes\n\
          LogsDirectory=polybius\n\

@@ -316,6 +316,11 @@ pub const ACCOUNT_MIGRATIONS: &[Step] = &[
     // 14: each person and agent, workspace, device, model provider and workspace's move named by an identifier, never
     // by a number; each workspace's range of ids gone: see `renumber::accounts`.
     Step::Prepared(crate::renumber::accounts::prepare, crate::renumber::accounts::SQL),
+    // 15: the transcription's busy file gone (the model stays loaded whatever else runs, see `transcribe::worker`): the
+    // path the command line named, if any, forgotten.
+    Step::Sql("
+    DELETE FROM settings WHERE key = 'transcription_card_busy_file';
+    "),
 ];
 
 /// The powers over the server, kept here.
