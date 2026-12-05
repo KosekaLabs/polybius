@@ -186,6 +186,12 @@ for (const lineFeeds of [true, false]) {
 		assert.deepEqual(caretAt("Fix it now@V@V", 10), {x: 100, line: 0})
 	})
 
+	// (And the other way round: right after a voice message, its text's first word on the line below, the caret
+	// stands before that word, where the typing goes, not at the message's right.)
+	test(`right after a voice message, words on the line below ${how}`, () => {
+		assert.deepEqual(caretAt("@Vabc", 1), {x: 0, line: 1})
+	})
+
 	// (A chip on the caret's own line keeps the caret just before it, as before that fix.)
 	test(`before a chip on the same line ${how}`, () => {
 		const spot = caretAt("ab@F", 2)

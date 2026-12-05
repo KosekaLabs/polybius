@@ -814,6 +814,98 @@ function api(page, method, path, body) {
 		.then(async (r) => ({status: r.status, said: await r.json().catch(() => null)}))`)
 }
 
+// The drawn caret beside a voice message in the box (`page`'s box holding one, alone), on a phone (`tap`: its keyboard's
+// keys typed) or a computer: words typed before it until it goes to the line below them, the caret after the last
+// character typed, on its line, at each step; then a word after it too long to stand beside it, the caret put right
+// after the message standing before that word, on the word's line. (2026-12-04, on a phone: the caret stood on the
+// voice message below the words being typed.)
+async function caretBesideVoice(page, tap) {
+	const chip = ".pbx-editor .pbx-chip[data-voice]"
+	// (The words in the box, its chips' own text and its invisible marks left out.)
+	const words = `(() => {
+		const walk = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
+		let all = ""
+		while (walk.nextNode()) if (!walk.currentNode.parentElement.closest(".pbx-chip")) all += walk.currentNode.data
+		return all.replace(/[\u200b\ufffc]/g, "").trim()
+	})()`
+	// (The character before the selection's caret, or after it, as the page lays it out; the drawn caret beside it, on
+	// its line.)
+	const beside = (side) => `(() => {
+		const selection = getSelection()
+		if (!selection.rangeCount) return false
+		const {startContainer: node, startOffset: offset} = selection.getRangeAt(0)
+		if (node.nodeType !== 3) return false
+		const [from, to] = ${JSON.stringify(side)} === "before" ? [offset - 1, offset] : [offset, offset + 1]
+		if (from < 0 || to > node.data.length) return false
+		const range = document.createRange()
+		range.setStart(node, from)
+		range.setEnd(node, to)
+		const char = [...range.getClientRects()].at(-1)
+		const caret = document.querySelector(".pbx-caret")?.getBoundingClientRect()
+		if (!char || !caret || caret.height === 0) return false
+		const middle = caret.top + caret.height / 2
+		const x = ${JSON.stringify(side)} === "before" ? char.right : char.left
+		return middle > char.top && middle < char.bottom && Math.abs(caret.left + caret.width / 2 - x) < 4 ? {char: {top: char.top, bottom: char.bottom}} : false
+	})()`
+	await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1 && !${words}`, "the box holding a voice message alone")
+	await page.eval(`(() => { const editor = document.querySelector(".pbx-editor"); editor.focus(); getSelection().collapse(editor, 0) })()`)
+	let below = false
+	for (let i = 0; i < 80 && !below; i++) {
+		if (tap && i === 0) await page.tap('.pkb-key[aria-label="F"], .pkb-key[aria-label="f"]')
+		else await page.send("Input.insertText", {text: i === 0 ? "F" : " now"})
+		const {char} = await page.until(beside("before"), `the caret after the words typed (${i + 1})`)
+		below = await page.eval(`document.querySelector(${JSON.stringify(chip)}).getBoundingClientRect().top >= ${char.bottom} - 1`)
+	}
+	assert.ok(below, "the voice message never went to the line below the words")
+	if (tap) {
+		await page.tap('.pkb-key[aria-label="x"], .pkb-key[aria-label="X"]')
+		await page.until(beside("before"), "the caret after the key typed, the voice message below")
+	}
+	// After it: a word too long to stand beside it, on the line below.
+	const word = await page.eval(`(() => {
+		const editor = document.querySelector(".pbx-editor")
+		const probe = document.createElement("span")
+		probe.style.font = getComputedStyle(editor).font
+		probe.style.position = "absolute"
+		probe.textContent = "W"
+		document.body.append(probe)
+		const each = probe.getBoundingClientRect().width
+		probe.remove()
+		const room = editor.getBoundingClientRect().right - document.querySelector(${JSON.stringify(chip)}).getBoundingClientRect().right
+		return "W".repeat(Math.min(Math.ceil(room / each) + 2, Math.floor(editor.clientWidth / each) - 2))
+	})()`)
+	await page.eval(`(() => { const editor = document.querySelector(".pbx-editor"); getSelection().collapse(editor, editor.childNodes.length) })()`)
+	await page.send("Input.insertText", {text: word})
+	await page.until(`document.querySelector(".pbx-editor").textContent.includes(${JSON.stringify(word)})`, "the long word after the voice message")
+	await page.eval(`(() => {
+		const chip = document.querySelector(${JSON.stringify(chip)})
+		let node = chip.nextSibling
+		while (node && (node.nodeType !== 3 || !node.data.includes("W"))) node = node.nextSibling
+		getSelection().collapse(node, node.data.indexOf("W"))
+	})()`)
+	const {char} = await page.until(beside("after"), "the caret right after the voice message, before the word on the line below")
+	assert.ok(await page.eval(`document.querySelector(${JSON.stringify(chip)}).getBoundingClientRect().bottom <= ${char.top} + 1`), "the long word stands beside the voice message, not below it")
+	// (The box emptied of the words, the voice message kept, for the steps after.)
+	for (const side of ["before", "after"]) {
+		await page.eval(`(() => {
+			const editor = document.querySelector(".pbx-editor")
+			const chip = document.querySelector(${JSON.stringify(chip)})
+			const range = document.createRange()
+			if (${JSON.stringify(side)} === "before") {
+				range.setStart(editor, 0)
+				range.setEndBefore(chip)
+			} else {
+				range.setStartAfter(chip)
+				range.setEnd(editor, editor.childNodes.length)
+			}
+			getSelection().removeAllRanges()
+			getSelection().addRange(range)
+		})()`)
+		await page.key("Backspace", "Backspace", 8)
+	}
+	await page.until(`!${words} && !!document.querySelector(${JSON.stringify(chip)})`, "the words gone, the voice message kept")
+}
+
 async function steps(page) {
 	// Marks the element `selector` shown whose words (or label) are `words` (the first shown, with `words` null) as
 	// `data-e2e="name"`, to click it: the one marked so before loses its mark.
@@ -1416,6 +1508,10 @@ async function steps(page) {
 		await page.until(`document.querySelector(".voice-said-text")?.innerText.trim() === ${JSON.stringify(corrected)}`, "the corrected transcript in its menu")
 		await page.click(`${chip} .pbx-voice-text`)
 		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")
+	})
+
+	await test(page, "the caret stays after the words typed, a voice message following below them", async () => {
+		await caretBesideVoice(page, false)
 	})
 
 	// (Outside the message box: what the conversation shows.)
@@ -3213,6 +3309,15 @@ async function steps(page) {
 		for (const letter of ["a", "b"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
 		await page.until(`window.e2eTyped.toLowerCase() === "ab"`, "the keys sent to the terminal")
 		await page.eval(`document.querySelector("#e2e-terminal").remove()`)
+	})
+
+	await test(page, "on a phone, the caret stays after the words typed, a voice message following below them", async () => {
+		// (Only where the steps before made a phone of the page.)
+		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
+		// (Focused as a tap beside the voice message it holds would, not on it.)
+		await page.eval(`document.querySelector(".pbx-editor").focus()`)
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
+		await caretBesideVoice(page, true)
 	})
 }
 
