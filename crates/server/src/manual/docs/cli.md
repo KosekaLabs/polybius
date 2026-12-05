@@ -261,7 +261,7 @@ Removes an agent made so. Its messages stay; its memory is kept unless `--erase-
 
 ### `polybius agent model ID|default`
 
-Sets the agent's model (`claude-opus-5-5`, `claude-sonnet-5-5`…), or the default.
+Sets the agent's model, or the default. On Claude Code, one of the models its account is offered, as the installed Claude Code lists them (`polybius agent` shows them).
 
 ### `polybius agent effort LEVEL|default`
 

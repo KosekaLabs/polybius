@@ -3516,7 +3516,7 @@ pub struct AgentSetup {
     /// What it says of a model or an effort chosen for it that its account no longer offers (it works with the default
     /// then), in the server's words.
     #[serde(default)]
-    pub outdated: Option<String>,
+    pub outdated: Option<words::Words>,
     /// Its account.
     pub id: Id,
     /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the

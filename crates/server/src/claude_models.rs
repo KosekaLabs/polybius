@@ -5,18 +5,21 @@
 //! Claude Code says them when asked to start (its stream-json `initialize` control request, answered before any
 //! message, with no conversation made): each model's value (what `--model` takes: an alias such as `opus`, a full name,
 //! or `default`), the model it stands for, its name and description, and the effort levels it takes. Polybius asks it
-//! contained in the agent's own folder, as it signs it in (`work::claude_with_folder`), keeps the answer for each agent
-//! (`KEPT`) and asks again once it is `FRESH` no more, keeping the last answer when asking fails. A session starts with
-//! the model and effort chosen for the agent only if its account still offers them (`offered`): else with Claude
-//! Code's default, which the agent's setup says (`outdated`).
+//! contained in the agent's own folder, as it signs it in (`work::claude_with_folder`), and keeps the answer for each
+//! agent (`KEPT`). A list kept is given at once, and asked again in the background once it is `FRESH` no more (one
+//! question at a time for an agent; a failed one keeps the last answer); only when none was ever had does a caller
+//! wait, at most `ANSWER`, and a failure then is not asked again for `RETRY`. A session starts with the model and
+//! effort chosen for the agent only if its account still offers them (`offered`): else with Claude Code's default,
+//! which the agent's setup says (`outdated`).
 
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
+use polybius_protocol::words::{Words, words};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -25,7 +28,9 @@ use crate::layout::Layout;
 /// How long a list is taken as it is before Claude Code is asked again.
 const FRESH: Duration = Duration::from_secs(10 * 60);
 /// How long Claude Code has to answer.
-const ANSWER: Duration = Duration::from_secs(30);
+const ANSWER: Duration = Duration::from_secs(20);
+/// How long a failure to have any list stands before Claude Code is asked again.
+const RETRY: Duration = Duration::from_secs(2 * 60);
 /// The value of the model Claude Code works with when none is named.
 pub const DEFAULT: &str = "default";
 
@@ -39,55 +44,83 @@ pub struct Model {
     /// Its name, as people read it.
     pub label: String,
     pub description: String,
-    /// The effort levels it takes, from the least (none when it takes no effort).
-    pub efforts: Vec<String>,
+    /// The effort levels it takes, from the least (empty: it takes none); none when Claude Code does not say.
+    pub efforts: Option<Vec<String>>,
 }
 
-impl Model {
-    /// Whether it is the model `name` (its value, or the model it stands for).
-    fn is(&self, name: &str) -> bool {
-        self.id == name || self.resolved.as_deref() == Some(name)
-    }
+/// What is kept for an agent: its list and when it was had, when the last failure to have one was, and the lock its
+/// questions take (one at a time).
+#[derive(Default)]
+struct Entry {
+    models: Option<(Vec<Model>, Instant)>,
+    failed: Option<Instant>,
+    asking: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Each agent's list (its folder and its username), with when it was had.
-type Kept = HashMap<(PathBuf, String), (Vec<Model>, Instant)>;
-static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+/// Each agent's, by its own folder.
+static KEPT: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Mutex::default);
 
-fn key(layout: &Layout, agent: &str) -> (PathBuf, String) {
-    (layout.home().to_path_buf(), agent.to_owned())
+fn with_entry<T>(layout: &Layout, f: impl FnOnce(&mut Entry) -> T) -> T {
+    let mut all = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(all.entry(layout.agent()).or_default())
 }
 
-/// The models Claude Code offers the agent `agent` (its username; `layout` is for it), asked of it when the list kept
-/// is not fresh (Claude Code's `bin`), else as kept; none when it was never had.
+/// The models Claude Code offers the agent `agent` (its username; `layout` is for it, Claude Code's `bin`): the list
+/// kept, at once (asked again in the background once it is not fresh); when none was ever had, asked now, unless that
+/// failed a moment ago. None when no list could be had.
 pub async fn of(bin: &str, layout: &Layout, agent: &str) -> Option<Vec<Model>> {
-    let kept = kept_with_age(layout, agent);
-    if let Some((models, at)) = &kept
-        && at.elapsed() < FRESH
-    {
-        return Some(models.clone());
+    let (kept, failed, asking) = with_entry(layout, |e| (e.models.clone(), e.failed, Arc::clone(&e.asking)));
+    if let Some((models, at)) = kept {
+        if at.elapsed() >= FRESH
+            && let Ok(held) = asking.try_lock_owned()
+        {
+            let (bin, layout, agent) = (bin.to_owned(), layout.clone(), agent.to_owned());
+            tokio::spawn(async move {
+                let _held = held;
+                refresh(&bin, &layout, &agent).await;
+            });
+        }
+        return Some(models);
     }
+    if failed.is_some_and(|at| at.elapsed() < RETRY) {
+        return None;
+    }
+    // (A question already under way is waited for, and its answer taken.)
+    let _held = asking.lock().await;
+    if let Some((models, _)) = with_entry(layout, |e| e.models.clone()) {
+        return Some(models);
+    }
+    refresh(bin, layout, agent).await
+}
+
+/// Asks Claude Code for the agent's list and keeps what it says (on a failure, when that was).
+async fn refresh(bin: &str, layout: &Layout, agent: &str) -> Option<Vec<Model>> {
     match ask(bin, layout, agent).await {
         Ok(models) if !models.is_empty() => {
-            let mut all = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            all.insert(key(layout, agent), (models.clone(), Instant::now()));
+            with_entry(layout, |e| {
+                e.models = Some((models.clone(), Instant::now()));
+                e.failed = None;
+            });
             Some(models)
         }
-        Ok(_) => kept.map(|(models, _)| models),
-        Err(e) => {
-            tracing::warn!("Claude Code did not list its models for @{agent}: {e}");
-            kept.map(|(models, _)| models)
+        found => {
+            if let Err(e) = found {
+                tracing::warn!("Claude Code did not list its models for @{agent}: {e}");
+            }
+            with_entry(layout, |e| {
+                e.failed = Some(Instant::now());
+                e.models.as_ref().map(|(models, _)| models.clone())
+            })
         }
     }
-}
-
-fn kept_with_age(layout: &Layout, agent: &str) -> Option<(Vec<Model>, Instant)> {
-    KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key(layout, agent)).cloned()
 }
 
 /// Forgets the list kept for the agent (signed in or out: its account, and so its models, may be another).
-pub fn forget(layout: &Layout, agent: &str) {
-    KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key(layout, agent));
+pub fn forget(layout: &Layout) {
+    with_entry(layout, |e| {
+        e.models = None;
+        e.failed = None;
+    });
 }
 
 /// Asks Claude Code for its models: started contained in the agent's folder, given the `initialize` control request,
@@ -143,7 +176,7 @@ fn models_in(answer: &Value) -> Vec<Model> {
         .flatten()
         .filter_map(|model| {
             let id = text(&model["value"])?;
-            let efforts = model["supportedEffortLevels"].as_array().into_iter().flatten().filter_map(text).collect();
+            let efforts = model["supportedEffortLevels"].as_array().map(|all| all.iter().filter_map(text).collect());
             Some(Model {
                 label: text(&model["displayName"]).unwrap_or_else(|| id.clone()),
                 resolved: text(&model["resolvedModel"]),
@@ -155,10 +188,19 @@ fn models_in(answer: &Value) -> Vec<Model> {
         .collect()
 }
 
-/// The model in effect for a choice of `model` (none: the default), in `models`.
+/// The model in effect for a choice of `model` (none: the default), in `models`: the one of that value, else one that
+/// stands for it (a full name chosen, offered as an alias), never the default for a model named.
 pub fn in_effect<'a>(models: &'a [Model], model: Option<&str>) -> Option<&'a Model> {
     let model = model.filter(|m| !m.is_empty()).unwrap_or(DEFAULT);
-    models.iter().find(|m| m.is(model))
+    models
+        .iter()
+        .find(|m| m.id == model)
+        .or_else(|| models.iter().find(|m| m.id != DEFAULT && m.resolved.as_deref() == Some(model)))
+}
+
+/// Whether the model in effect takes the effort `effort` (Claude Code saying nothing of its levels: as chosen).
+fn takes(model: Option<&Model>, effort: &str) -> bool {
+    model.is_none_or(|m| m.efforts.as_ref().is_none_or(|all| all.iter().any(|e| e == effort)))
 }
 
 /// The model and effort a session starts with, for those chosen (`chosen`), as far as the agent's account still offers
@@ -168,29 +210,32 @@ pub fn offered<'a>(models: Option<&[Model]>, chosen: (Option<&'a str>, Option<&'
     let Some(models) = models.filter(|m| !m.is_empty()) else { return chosen };
     let (model, effort) = chosen;
     let model = model.filter(|m| *m != DEFAULT && in_effect(models, Some(m)).is_some());
-    let takes = in_effect(models, model).map_or(&[][..], |m| &m.efforts[..]);
-    (model, effort.filter(|e| takes.iter().any(|t| t == e)))
+    let current = in_effect(models, model);
+    (model, effort.filter(|e| current.is_some() && takes(current, e)))
 }
 
 /// What the agent's setup says of a choice its account no longer offers (`models`, as listed), if it is one: the model,
 /// or the effort the model in effect does not take.
-pub fn outdated(models: &[Model], model: Option<&str>, effort: Option<&str>) -> Option<String> {
+pub fn outdated(models: &[Model], model: Option<&str>, effort: Option<&str>) -> Option<Words> {
     if models.is_empty() {
         return None;
     }
-    if let Some(model) = model.filter(|m| !m.is_empty() && *m != DEFAULT)
+    let model = model.filter(|m| !m.is_empty() && *m != DEFAULT);
+    if let Some(model) = model
         && in_effect(models, Some(model)).is_none()
     {
-        return Some(format!("{model} is no longer offered to its account: it works with the default model"));
+        return Some(words("{model} is no longer offered to its account: it works with the default model.").with("model", model));
     }
     let (Some(effort), Some(current)) = (effort.filter(|e| !e.is_empty()), in_effect(models, model)) else { return None };
-    if current.efforts.iter().any(|e| e == effort) {
+    if takes(Some(current), effort) {
         return None;
     }
-    Some(if current.efforts.is_empty() {
-        format!("{} takes no effort level: it works with its own", current.label)
+    let name: polybius_protocol::words::Value =
+        if model.is_none() { words("The default model").into() } else { current.label.clone().into() };
+    Some(if current.efforts.as_ref().is_some_and(Vec::is_empty) {
+        words("{model} takes no effort level: it works without one.").with("model", name)
     } else {
-        format!("{} takes no effort {effort}: it works with its own", current.label)
+        words("{model} takes no effort {effort}: it works with its own.").with("model", name).with("effort", effort)
     })
 }
 
@@ -206,7 +251,8 @@ mod tests {
              "description": "Opus 9", "supportedEffortLevels": ["low", "high", "max"]},
             {"value": "opus", "resolvedModel": "claude-opus-9", "displayName": "Opus 9",
              "supportedEffortLevels": ["low", "high", "max"]},
-            {"value": "claude-haiku-8", "displayName": "Haiku 8"},
+            {"value": "claude-haiku-8", "displayName": "Haiku 8", "supportedEffortLevels": []},
+            {"value": "sonnet[1m]", "displayName": "Sonnet 9 (1M)"},
             {"displayName": "no value"},
         ]}))
     }
@@ -214,11 +260,13 @@ mod tests {
     #[test]
     fn the_models_are_read_from_claude_codes_answer_in_its_order() {
         let models = listed();
-        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["default", "opus", "claude-haiku-8"]);
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["default", "opus", "claude-haiku-8", "sonnet[1m]"]);
         assert_eq!(models[1].resolved.as_deref(), Some("claude-opus-9"));
-        assert_eq!((models[2].label.as_str(), models[2].efforts.len()), ("Haiku 8", 0));
+        assert_eq!((models[2].label.as_str(), models[2].efforts.as_deref()), ("Haiku 8", Some(&[][..])));
+        assert_eq!(models[3].efforts, None, "not said");
         assert_eq!(in_effect(&models, None).unwrap().id, "default");
-        assert_eq!(in_effect(&models, Some("claude-opus-9")).unwrap().id, "default", "by the model it stands for");
+        assert_eq!(in_effect(&models, Some("claude-opus-9")).unwrap().id, "opus", "by the model it stands for, never the default");
+        assert_eq!(in_effect(&models, Some("sonnet[1m]")).unwrap().id, "sonnet[1m]");
     }
 
     #[test]
@@ -229,12 +277,16 @@ mod tests {
         assert_eq!(outdated(&models, Some("opus"), Some("max")), None);
         // A model gone: the default, the effort kept if the default takes it.
         assert_eq!(offered(Some(&models), (Some("claude-opus-1"), Some("high"))), (None, Some("high")));
-        assert!(outdated(&models, Some("claude-opus-1"), None).unwrap().contains("no longer offered"));
+        let said = |w: Option<Words>| w.map(|w| w.english()).unwrap_or_default();
+        assert!(said(outdated(&models, Some("claude-opus-1"), None)).contains("no longer offered"));
         // An effort the model does not take: left out.
         assert_eq!(offered(Some(&models), (Some("opus"), Some("xhigh"))), (Some("opus"), None));
-        assert!(outdated(&models, Some("opus"), Some("xhigh")).unwrap().contains("takes no effort xhigh"));
+        assert!(said(outdated(&models, Some("opus"), Some("xhigh"))).contains("Opus 9 takes no effort xhigh"));
         assert_eq!(offered(Some(&models), (Some("claude-haiku-8"), Some("low"))), (Some("claude-haiku-8"), None));
-        assert!(outdated(&models, Some("claude-haiku-8"), Some("low")).unwrap().contains("takes no effort level"));
+        assert!(said(outdated(&models, Some("claude-haiku-8"), Some("low"))).contains("takes no effort level"));
+        // Levels not said: the effort as chosen.
+        assert_eq!(offered(Some(&models), (Some("sonnet[1m]"), Some("max"))), (Some("sonnet[1m]"), Some("max")));
+        assert_eq!(outdated(&models, Some("sonnet[1m]"), Some("max")), None);
         // The default, named: none.
         assert_eq!(offered(Some(&models), (Some("default"), None)), (None, None));
         // Nothing known: as chosen.

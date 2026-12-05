@@ -427,8 +427,8 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         offered.iter().map(|id| effort_choice(id)).collect()
     } else if bridged {
         efforts_of(harness).iter().map(|id| effort_choice(id)).collect()
-    } else if let Some(current) = current {
-        current.efforts.iter().map(|id| effort_choice(id)).collect()
+    } else if let Some(efforts) = current.and_then(|m| m.efforts.as_ref()) {
+        efforts.iter().map(|id| effort_choice(id)).collect()
     } else if claude {
         choices(&EFFORTS)
     } else {
@@ -628,7 +628,8 @@ pub async fn sign_in_agent_code(
     let agent = agent_by_id(&state, id).await?;
     let (_, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::finish_sign_in(&bin, &own.layout, &agent, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
-    crate::claude_models::forget(&own.layout, &agent.username);
+    crate::claude_models::forget(&own.layout);
+    crate::limits::forget(agent.id).await;
     tracing::info!("{} signed {} in to its account", me.username, agent.username);
     setup_of(&state, &agent).await
 }
@@ -654,7 +655,8 @@ pub async fn sign_out_agent(
     let agent = agent_by_id(&state, id).await?;
     let (kind, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::sign_out(kind, &bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    crate::claude_models::forget(&own.layout, &agent.username);
+    crate::claude_models::forget(&own.layout);
+    crate::limits::forget(agent.id).await;
     tracing::info!("{} signed {} out of its account", me.username, agent.username);
     setup_of(&state, &agent).await
 }
@@ -693,13 +695,15 @@ async fn choose_with(
     let model = model.map(str::trim).map(|m| if claude && m == crate::claude_models::DEFAULT { "" } else { m });
     // Through Claude Code, the models its account is offered, as it lists them (none known: any Claude model's name).
     let listed = match backend {
-        Backend::ClaudeCode { bin, .. } if claude => {
+        Backend::ClaudeCode { bin, .. } if claude && (model.is_some() || effort.is_some()) => {
             let own = state_for(state, agent.id).await;
             crate::claude_models::of(bin, &own.layout, &agent.username).await.unwrap_or_default()
         }
         _ => Vec::new(),
     };
     if let Some(model) = model {
+        // (One its account is offered, as Claude Code lists it, whatever its characters; else a sane name.)
+        let listed_here = claude && listed.iter().any(|m| m.id == model);
         let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-@".contains(c));
         let fits = !claude
             || if listed.is_empty() {
@@ -707,12 +711,13 @@ async fn choose_with(
             } else {
                 crate::claude_models::in_effect(&listed, Some(model)).is_some()
             };
-        if !model.is_empty() && !(sane && fits) {
+        if !model.is_empty() && !listed_here && !(sane && fits) {
             return Err(ApiError::BadRequest(words("{model} is not a model the agent can use.").with("model", model)));
         }
     }
-    // (Through Claude Code, the model in effect once this is set, and the efforts it takes, when listed.)
-    let takes = crate::claude_models::in_effect(&listed, model.or(choice.model.as_deref())).map(|m| m.efforts.clone());
+    // (Through Claude Code, the model in effect once this is set, and the efforts it takes, when listed and said.)
+    let in_use = crate::claude_models::offered(Some(&listed), (model.or(choice.model.as_deref()), None)).0;
+    let takes = crate::claude_models::in_effect(&listed, in_use).and_then(|m| m.efforts.clone());
     // Through Polybius's harness, what its provider says of the model (none if it does not list it).
     let facts = match (api, model) {
         (true, Some(model)) if !model.is_empty() => {

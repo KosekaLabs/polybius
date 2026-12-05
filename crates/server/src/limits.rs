@@ -33,6 +33,11 @@ const KEPT: Duration = Duration::from_secs(5 * 60);
 static KEPT_ANSWERS: LazyLock<tokio::sync::Mutex<HashMap<Id, (Instant, AgentLimits)>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
+/// Forgets what was kept of the agent's limits (signed in or out: its account may be another).
+pub async fn forget(agent: Id) {
+    KEPT_ANSWERS.lock().await.remove(&agent);
+}
+
 /// `GET /api/agents/{id}/limits`: the usage limits of the agent's Claude account (a head).
 pub async fn view(
     State(state): State<AppState>,
