@@ -153,7 +153,7 @@ pub fn passkeys_card(store: Store) -> View {
     };
     let remove_one = move |key: Passkey| {
         let asked = trf("Remove the passkey {name}? It will no longer open your account.", &[("name", &key.name)]);
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&asked).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&asked) {
             return;
         }
         spawn_local(async move {

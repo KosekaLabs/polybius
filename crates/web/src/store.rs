@@ -407,8 +407,11 @@ pub struct Store {
     /// The commit the server was built from, as it last said (`version.rs` compares it with the client's).
     pub server_version: Signal<Option<String>>,
     /// Whether an update of Polybius, or a newer version of it, is out (told only to those who may update): a quiet
-    /// mark on the settings' gear.
+    /// mark on the Server pill.
     pub update_available: Signal<bool>,
+    /// The message box whose suggested words show above it, if one's do (one at a time: only a box with the focus
+    /// shows them), so that what stands above it makes room (`composer.rs`, `chat.rs`).
+    pub pills_in: Signal<Option<DraftKey>>,
     /// The cards still open that the person may decide, oldest first (`waiting.rs`).
     pub waiting: Signal<Vec<Message>>,
     /// The open tasks of every list the person sees, each list's in its order (`tasks.rs`).
@@ -628,6 +631,7 @@ impl Store {
             sending: create_signal(Vec::new()),
             server_version: create_signal(None),
             update_available: create_signal(false),
+            pills_in: create_signal(None),
             waiting: create_signal(Vec::new()),
             tasks: create_signal(Vec::new()),
             tasks_changed: create_signal(0),

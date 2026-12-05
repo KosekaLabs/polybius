@@ -119,7 +119,32 @@ pub async fn deliver_as_work(
     wait: Duration,
     what: &str,
 ) -> bool {
-    let run = async |c: &Channel, job: Job, w: &str| in_session(state, config, agent, person, c, job, w).await;
+    deliver_as_work_while(state, config, agent, person, channel, thread_root, words, wait, what, &|| true).await
+}
+
+/// `deliver_as_work`, unless what it tells of is over by the time a turn would begin for it (`still`: whether it holds
+/// yet, asked then): an agent waiting for a place may have done meanwhile what it was to be told of. Answers whether it
+/// was told, or had no need to be.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_as_work_while(
+    state: &AppState,
+    config: &Agent,
+    agent: &User,
+    person: &User,
+    channel: &Channel,
+    thread_root: Option<Id>,
+    words: &(dyn Fn(bool) -> String + Sync),
+    wait: Duration,
+    what: &str,
+    still: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let run = async |c: &Channel, job: Job, w: &str| {
+        if !still() {
+            tracing::info!("{} is not told {what}: it no longer holds", agent.username);
+            return Ok(());
+        }
+        in_session(state, config, agent, person, c, job, w).await
+    };
     match deliver(state, agent, person, channel, thread_root, words, wait, run).await {
         Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
         Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),

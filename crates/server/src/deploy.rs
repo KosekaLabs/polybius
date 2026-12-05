@@ -1031,6 +1031,8 @@ fn build_command(path: &std::ffi::OsStr, dir: &Path, args: &[&str]) -> Command {
     ];
     let mut command = Command::new("nice");
     command.arg("-n").arg("19").args(args).current_dir(dir).env_clear();
+    // (The source's build scripts run here: held to locking little memory, as others' work is.)
+    crate::processes::hold_to_little(&mut command);
     for name in KEPT {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);

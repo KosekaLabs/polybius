@@ -104,7 +104,7 @@ pub fn channel_actions(store: Store, id: Id, may_delete: bool) -> View {
             "Archive {name}? Everyone is taken out of it, you included, and no one sees it listed. It keeps its messages, files and repository, and a head brings it back from Settings → Archived channels.",
             &[("name", &name)],
         );
-        if busy.get() || !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if busy.get() || !crate::ui::confirm(&question) {
             return;
         }
         busy.set(true);

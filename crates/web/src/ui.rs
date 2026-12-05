@@ -7,6 +7,11 @@ use wasm_bindgen::JsCast;
 
 use crate::{i18n::tr, store::Store};
 
+/// Whether the person says yes to `question`, asked in the browser's own dialog (no answer, no window: no).
+pub fn confirm(question: &str) -> bool {
+    web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false)
+}
+
 /// The address of a Solar icon: `style/name` (`linear/chat-round`), or a bare name in the linear style.
 pub fn icon_url(name: &str) -> String {
     if name.contains('/') { format!("/icons/solar/{name}.svg") } else { format!("/icons/solar/linear/{name}.svg") }

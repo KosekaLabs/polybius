@@ -267,7 +267,7 @@ fn history(store: Store, past: Vec<PastSearch>, more: bool, older: Older, again:
                 button(r#type="button", class="btn btn-small", aria-label=tr("Clear recent searches"), on:click=move |_| {
                     // (Kept until forgotten, they are not all forgotten on a slip: asked first.)
                     let question = tr("Forget every recent search, on all your devices?");
-                    if !web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false) {
+                    if !crate::ui::confirm(question) {
                         return;
                     }
                     older.forget(None);

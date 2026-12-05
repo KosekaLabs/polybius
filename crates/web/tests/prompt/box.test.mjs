@@ -406,6 +406,11 @@ await test("a voice message picked is never typed over: every keyboard types aft
 			b.editor.dispatch("input", {isComposing: true})
 			b.editor.dispatch("compositionend", {})
 		}, "ab@F kcd"],
+		// (A phone's keyboard's Backspace: its key is an input method's too, then the deletion takes the voice message.)
+		["a phone's Backspace", (b) => {
+			b.editor.dispatch("keydown", {key: "Unidentified", keyCode: 229, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false})
+			b.remove("deleteContentBackward")
+		}, "ab cd"],
 		// (Dropped text, carried in its transfer.)
 		["a drop", (b) => b.editor.dispatch("beforeinput", {inputType: "insertFromDrop", data: null, dataTransfer: {getData: () => "k"}, isComposing: false, getTargetRanges: () => []}), "ab@F kcd"],
 	]) {
@@ -434,6 +439,16 @@ await test("a voice message picked is never typed over: every keyboard types aft
 			act()
 			b.flush()
 			assert.equal(b.content(), made, `the voice message kept, typed over by Polybius's keyboard (${how})`)
+			b.box.destroy()
+		}
+		// Its arrows leave it on the side they move to, as a computer's do.
+		for (const [steps, at] of [[1, 3], [-1, 2], [2, 4]]) {
+			hooks = null
+			const b = mount(linux, "ab@F cd", voice())
+			if (!hooks) b.editor.dispatch("focus", {})
+			tapped(b)
+			assert.ok(hooks.move(steps))
+			assert.equal(b.at(), at, `moved by ${steps}`)
 			b.box.destroy()
 		}
 		// Backspace takes it, as Delete does.
