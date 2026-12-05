@@ -302,7 +302,14 @@ pub fn events(event: &Value) -> Vec<HarnessEvent> {
                 vec![HarnessEvent::Fault { text: event["error"].as_str().unwrap_or("something went wrong").to_owned() }]
             }
             // What a request that summarised the conversation took (Polybius's own harness), counted as any.
-            Some("compact_usage") => spent_of(event).map(HarnessEvent::Spent).into_iter().collect(),
+            // (And what any request took, as the bridge's harnesses say it: see `bridge`.)
+            Some("compact_usage" | "request_usage") => spent_of(event).map(HarnessEvent::Spent).into_iter().collect(),
+            // The context a session of the bridge's holds, and its model's window when it says it.
+            Some("context") => {
+                let usage = event["tokens"].as_u64().map(|context| HarnessEvent::Usage { context });
+                let window = event["window"].as_u64().filter(|w| *w > 0).map(|tokens| HarnessEvent::Window { tokens });
+                usage.into_iter().chain(window).collect()
+            }
             Some("compact_boundary") => {
                 let metadata = &event["compact_metadata"];
                 vec![HarnessEvent::Compacted {

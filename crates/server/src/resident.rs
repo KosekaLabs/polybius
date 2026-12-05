@@ -88,13 +88,15 @@ pub const LIMITS: Limits = Limits {
 
 impl Limits {
     /// The limits of a session of the harness `kind`, with the admin's `limit` for its agent: every session's
-    /// (`LIMITS`), but no ping to keep its context warm for Polybius's own harness, those pings being tuned to Claude
+    /// (`LIMITS`), but no ping to keep its context warm for any but Claude Code, those pings being tuned to Claude
     /// Code's cache (kept an hour after each request, read again at a tenth of its price), which a provider's API need
     /// not have, nor price that way.
     pub fn of(kind: crate::harness::Kind, limit: Option<Duration>) -> Limits {
         let warm_for = match kind {
             crate::harness::Kind::ClaudeCode => LIMITS.warm_for,
-            crate::harness::Kind::Polybius => Duration::ZERO,
+            crate::harness::Kind::Polybius | crate::harness::Kind::Codex | crate::harness::Kind::Antigravity => {
+                Duration::ZERO
+            }
         };
         Limits { limit, warm_for, ..LIMITS }
     }

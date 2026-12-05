@@ -464,7 +464,13 @@ pub fn open_requests(listed: &[Value]) -> String {
 /// What Claude Code's `SessionStart` hook for a compaction answers, from the server's answer to `{"gate":"requests"}`
 /// (none: it could not be asked): the requests open, as context of the conversation that goes on.
 pub fn hook_output(answer: Option<&Value>) -> String {
-    let said = match answer.filter(|a| a["ok"] == true) {
+    let said = requests_words(answer);
+    json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": said } }).to_string()
+}
+
+/// What a compacted session is told, from the server's answer (`{"gate":"requests"}`), if it came.
+fn requests_words(answer: Option<&Value>) -> String {
+    match answer.filter(|a| a["ok"] == true) {
         Some(answer) => format!(
             "Your context was just compacted. The requests open for you, as Polybius lists them (answer each where it \
              was asked):\n{}",
@@ -473,8 +479,7 @@ pub fn hook_output(answer: Option<&Value>) -> String {
         None => "Your context was just compacted, and Polybius could not list the requests open for you: read the \
                  latest messages where you work (`read`) to find those not answered yet."
             .to_owned(),
-    };
-    json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": said } }).to_string()
+    }
 }
 
 /// `polybius session-context SOCKET`: the hook Claude Code runs as a compaction ends (`SessionStart`, matcher
@@ -484,7 +489,21 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
     // (What Claude Code says of the session, on the input, is not needed: the socket is the session's.)
     let mut input = String::new();
     let _ = std::io::stdin().take(1024 * 1024).read_to_string(&mut input);
-    let answer = socket.and_then(|socket| {
+    let answer = ask_requests(socket.map(std::path::Path::new));
+    println!("{}", hook_output(answer.as_ref()));
+    Ok(())
+}
+
+/// What a compacted session is told of the requests open for it, asked of the server over its workspace tools'
+/// socket (`{"gate":"requests"}`): Claude Code's hook (`session_context`) and the bridge's harnesses (see
+/// `harness::bridge`) give it the same words.
+pub fn requests_after_compaction(socket: Option<&std::path::Path>) -> String {
+    requests_words(ask_requests(socket).as_ref())
+}
+
+/// The server's answer for the requests open for the session whose workspace tools' socket is `socket`, if it came.
+fn ask_requests(socket: Option<&std::path::Path>) -> Option<Value> {
+    socket.and_then(|socket| {
         (|| -> std::io::Result<Value> {
             let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -494,9 +513,7 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
             serde_json::from_str(&line).map_err(std::io::Error::other)
         })()
         .ok()
-    });
-    println!("{}", hook_output(answer.as_ref()));
-    Ok(())
+    })
 }
 
 

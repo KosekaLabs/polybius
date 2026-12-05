@@ -424,7 +424,8 @@ pub fn party_settings(store: Store, id: Id) -> View {
 }
 
 /// Making another agent (the heads): its name and its handle. It answers from where the server's configuration says,
-/// with its own folders, memory, sessions and rights, and signs in to its own Claude account in its setup.
+/// with its own folders, memory, sessions and rights, and signs in to its harness's account (Claude, ChatGPT, Google) in
+/// its setup, or is given a provider there.
 fn new_agent(store: Store) -> View {
     let open = create_signal(false);
     let name = create_signal(String::new());
@@ -473,12 +474,11 @@ fn new_agent(store: Store) -> View {
         });
     };
     let ready = move || !busy.get() && name.with(|n| !n.trim().is_empty()) && handle.with(|h| h.trim().chars().count() >= 2);
-    // What it works through: an API (Polybius's own harness), or a subscription (Claude Code).
+    // What it works through: an API (Polybius's own harness), or its maker's account (Claude Code, Codex, Antigravity).
     let harnesses = move || {
-        let options = vec![
-            ("polybius".to_owned(), tr("Polybius (an API)").to_owned()),
-            ("claude-code".to_owned(), tr("Claude Code (a subscription)").to_owned()),
-        ];
+        let options = ["polybius", "claude-code", "codex", "antigravity"]
+            .map(|id| (id.to_owned(), crate::settings::harness_label(id, id)))
+            .to_vec();
         crate::ui::choice(options, move || Some(harness.get_clone()), move |id| harness.set(id), "", tr("Harness"), tr("Harness"))
     };
     view! {
@@ -500,10 +500,9 @@ fn new_agent(store: Store) -> View {
                     div {
                         span(class="label") { (tr("Harness")) }
                         div(class="flex flex-wrap gap-1/2") { (harnesses()) }
-                        p(class="hint") { (move || if harness.with(|h| h == "polybius") {
-                            tr("Once it is made, set up its provider, its key and its model in its setup.")
-                        } else {
-                            tr("Once it is made, sign it in to its own Claude account in its setup.")
+                        p(class="hint") { (move || match harness.with(|h| crate::settings::harness_account(h)) {
+                            None => tr("Once it is made, set up its provider, its key and its model in its setup.").to_owned(),
+                            Some(account) => trf("Once it is made, sign it in to its own {account} account in its setup.", &[("account", &account)]),
                         }) }
                     }
                     div(class="flex justify-end gap-1/2") {

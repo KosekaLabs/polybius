@@ -269,7 +269,7 @@ Sets how hard it thinks: `low`, `medium`, `high`, `xhigh` (extra) or `max`.
 
 ### `polybius agent sign-in`
 
-Signs the agent in to its own Claude account (once, in a terminal), so it can work in the workspace's repositories, contained on the server. `--agent HANDLE`: that agent. The settings do it too (Agents, Setup).
+Signs an agent on Claude Code in to its own Claude account (once, in a terminal), so it can work in the workspace's repositories, contained on the server. `--agent HANDLE`: that agent. The settings do it too (Agents, Setup), and only they sign an agent on Codex or Antigravity in to its ChatGPT or Google account.
 
 ### `polybius memory`
 

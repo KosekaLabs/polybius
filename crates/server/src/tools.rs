@@ -1,5 +1,5 @@
 //! The tools that come with Polybius: what its agents build and run with (Node and npm, Wrangler, uv and Python, Rust
-//! with trunk, Playwright and its browsers, Claude Code), each installed by Polybius itself, as its own user and never
+//! with trunk, Playwright and its browsers, Claude Code, Codex, Antigravity), each installed by Polybius itself, as its own user and never
 //! as root, from its official source, verified before anything of it is used, into the program's folder:
 //! `tools/<tool>/<version>/`, one folder a version, with `tools/<tool>/current` the link to the one in use, replaced in
 //! one step (a container is given the version folder itself, never the link, so an update never changes what a running
@@ -10,7 +10,8 @@
 //! - Node: the release's `SHASUMS256.txt`, signed by one of Node's releasers (their public keys ship with Polybius,
 //!   `tools/node-release-keys.asc`, checked by `gpgv`), then the archive's checksum in it.
 //! - uv, trunk and rustup's installer: the checksum published beside each archive, over HTTPS from their own release.
-//! - Claude Code: the checksum in the release's manifest.
+//! - Claude Code: the checksum in the release's manifest; Antigravity: the SHA-512 in its updater's manifest.
+//! - Codex: the SHA-256 GitHub's API gives for the release's archive.
 //! - Rust's toolchains: rustup checks each component's hashes itself; Python: uv checks the builds it installs.
 //! - Wrangler and Playwright: npm, from its registry, checks each package against its published integrity.
 //!
@@ -65,6 +66,8 @@ pub enum Fetch {
     Uv,
     Trunk,
     Claude,
+    Codex,
+    Antigravity,
 }
 
 /// A tool Polybius knows.
@@ -82,7 +85,7 @@ pub struct Tool {
 }
 
 /// Every tool, in the order they are installed (what one needs before it).
-pub const TOOLS: [Tool; 10] = [
+pub const TOOLS: [Tool; 12] = [
     Tool { name: "node", title: "Node and npm", always: false, needs: &[], how: How::Download(Fetch::Node) },
     Tool { name: "wrangler", title: "Wrangler", always: false, needs: &["node"], how: How::Npm("wrangler") },
     Tool { name: "uv", title: "uv", always: false, needs: &[], how: How::Download(Fetch::Uv) },
@@ -91,6 +94,9 @@ pub const TOOLS: [Tool; 10] = [
     Tool { name: "trunk", title: "trunk", always: false, needs: &["rust"], how: How::Download(Fetch::Trunk) },
     Tool { name: "playwright", title: "Playwright", always: true, needs: &["node"], how: How::Npm("playwright-core") },
     Tool { name: "claude", title: "Claude Code", always: true, needs: &[], how: How::Download(Fetch::Claude) },
+    // (Installed once an agent is set to work through it, see `install_soon`, then kept current.)
+    Tool { name: "codex", title: "Codex", always: false, needs: &[], how: How::Download(Fetch::Codex) },
+    Tool { name: "antigravity", title: "Antigravity", always: false, needs: &[], how: How::Download(Fetch::Antigravity) },
     Tool {
         name: "ffmpeg",
         title: "ffmpeg",
@@ -118,6 +124,8 @@ pub struct Sources {
     pub rust: String,
     /// Claude Code's releases (`https://downloads.claude.ai/claude-code-releases`).
     pub claude: String,
+    /// Antigravity's updater, whose manifests name its latest build.
+    pub antigravity: String,
     /// The public keys Node's checksums are signed with (armoured).
     pub node_keys: String,
 }
@@ -130,6 +138,7 @@ impl Default for Sources {
             github_api: "https://api.github.com".into(),
             rust: "https://static.rust-lang.org".into(),
             claude: "https://downloads.claude.ai/claude-code-releases".into(),
+            antigravity: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app".into(),
             node_keys: NODE_KEYS.into(),
         }
     }
@@ -375,6 +384,15 @@ pub async fn latest(layout: &Layout, sources: &Sources, tool: &Tool) -> Result<S
             let said = text(&client, &format!("{}/stable", sources.claude)).await?;
             plain_version(said.trim()).ok_or_else(|| "Claude Code's releases name no version".into())
         }
+        How::Download(Fetch::Codex) => {
+            let said = text(&client, &format!("{}/repos/openai/codex/releases/latest", sources.github_api)).await?;
+            let release: serde_json::Value = serde_json::from_str(&said).map_err(|e| format!("Codex's release: {e}"))?;
+            codex_version(release["tag_name"].as_str().unwrap_or_default()).ok_or_else(|| "Codex names no release".into())
+        }
+        How::Download(Fetch::Antigravity) => {
+            let manifest = antigravity_manifest(&client, sources).await?;
+            manifest["version"].as_str().and_then(plain_version).ok_or_else(|| "Antigravity's manifest names no version".into())
+        }
         How::Rustup => {
             let channel = text(&client, &format!("{}/dist/channel-rust-stable.toml", sources.rust)).await?;
             rust_version(&channel).ok_or_else(|| "Rust's stable channel names no version".into())
@@ -407,6 +425,43 @@ fn plain_version(said: &str) -> Option<String> {
         && said.starts_with(|c: char| c.is_ascii_digit())
         && said.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c));
     ok.then(|| said.to_owned())
+}
+
+/// Codex's version, from its release's tag (`rust-v0.174.0`): its releases of other kinds are not its program's.
+fn codex_version(tag: &str) -> Option<String> {
+    tag.strip_prefix("rust-v").and_then(plain_version)
+}
+
+/// Antigravity's platform, in its updater's words (`linux_amd64`).
+fn antigravity_platform() -> Result<&'static str, String> {
+    match platform()?.short {
+        "linux-x64" => Ok("linux_amd64"),
+        "linux-arm64" => Ok("linux_arm64"),
+        other => Err(format!("Antigravity has no build for {other}")),
+    }
+}
+
+/// Antigravity's updater's manifest for this machine: its latest build's version, address and SHA-512.
+async fn antigravity_manifest(client: &reqwest::Client, sources: &Sources) -> Result<serde_json::Value, String> {
+    let url = format!("{}/manifests/{}.json", sources.antigravity, antigravity_platform()?);
+    serde_json::from_str(&text(client, &url).await?).map_err(|e| format!("Antigravity's manifest: {e}"))
+}
+
+/// The SHA-512 of a file, in hex.
+fn sha512_of(path: &Path) -> Result<String, String> {
+    use sha2::Sha512;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hash = Sha512::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(crate::ids::hex(&hash.finalize()))
 }
 
 /// The newest long-term release in Node's `index.json` (newest first, `lts` a name for those).
@@ -671,7 +726,106 @@ async fn fetch_archive(
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
             Ok((url, "the checksum in its release's manifest".into()))
         }
+        Fetch::Codex => {
+            let triple = platform.triple.replace("-gnu", "-musl");
+            let name = format!("codex-{triple}.tar.gz");
+            let tag = format!("rust-v{version}");
+            let release = text(client, &format!("{}/repos/openai/codex/releases/tags/{tag}", sources.github_api)).await?;
+            let release: serde_json::Value = serde_json::from_str(&release).map_err(|e| format!("Codex's release: {e}"))?;
+            let want = release["assets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|asset| asset["name"] == name.as_str())
+                .and_then(|asset| asset["digest"].as_str())
+                .and_then(|digest| digest.strip_prefix("sha256:"))
+                .filter(|hash| hash.len() == 64)
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| format!("Codex's release gives no checksum for {name}"))?;
+            let url = format!("{}/openai/codex/releases/download/{tag}/{name}", sources.github);
+            let archive = work.join(&name);
+            if download(client, &url, &archive).await? != want {
+                return Err(mismatch(&name));
+            }
+            let unpacked = work.join("unpacked");
+            untar(&archive, &unpacked).await?;
+            let found = unpacked.join(format!("codex-{triple}"));
+            let found = if found.is_file() { found } else { unpacked.join("codex") };
+            if !found.is_file() {
+                return Err(format!("{name} holds no codex"));
+            }
+            place_program(&found, part, "codex")?;
+            Ok((url, "the checksum GitHub gives for the release's archive".into()))
+        }
+        Fetch::Antigravity => {
+            let manifest = antigravity_manifest(client, sources).await?;
+            if manifest["version"].as_str().and_then(plain_version).as_deref() != Some(version) {
+                return Err(format!("Antigravity's updater offers only its latest build, not {version}"));
+            }
+            // (Only over HTTPS; the tests serve it on the loopback.)
+            let url = manifest["url"].as_str().filter(|u| u.starts_with("https://") || (cfg!(test) && u.starts_with("http://127.0.0.1")));
+            let url = url.ok_or("Antigravity's manifest names no build to download")?.to_owned();
+            let want = manifest["sha512"]
+                .as_str()
+                .filter(|h| h.len() == 128)
+                .map(str::to_ascii_lowercase)
+                .ok_or("Antigravity's manifest gives no checksum")?;
+            let archive = work.join("antigravity.tar.gz");
+            download(client, &url, &archive).await?;
+            if sha512_of(&archive)? != want {
+                return Err(mismatch("Antigravity"));
+            }
+            let unpacked = work.join("unpacked");
+            untar(&archive, &unpacked).await?;
+            let found = [unpacked.join("antigravity"), unpacked.join("agy")].into_iter().find(|p| p.is_file());
+            place_program(&found.ok_or("Antigravity's archive holds no program")?, part, "agy")?;
+            Ok((url, "the SHA-512 in its updater's manifest".into()))
+        }
     }
+}
+
+/// Moves a downloaded program into a version's `bin/`, as `name`, runnable.
+fn place_program(found: &Path, part: &Path, name: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = part.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let program = bin.join(name);
+    std::fs::rename(found, &program).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+/// The program a tool of one program has in its version's `bin/` (Antigravity's is `agy`).
+pub fn program_name(tool: &str) -> &str {
+    match tool {
+        "antigravity" => "agy",
+        other => other,
+    }
+}
+
+/// The tools being installed now, by `install_soon`.
+static INSTALLING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Installs the tool `name` in the background if it is missing and not being installed already (a harness an agent was
+/// just set to work through: Codex, Antigravity), at its latest version. What went wrong is said in the server's log.
+pub fn install_soon(layout: &Layout, name: &str) {
+    let Some(tool) = tool(name) else { return };
+    if current(layout, name).is_some() {
+        return;
+    }
+    if !INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(tool.name) {
+        return;
+    }
+    let layout = layout.clone();
+    tokio::spawn(async move {
+        match install(&layout, &Sources::default(), tool, None).await {
+            Ok(Outcome::Installed(version) | Outcome::Already(version)) => {
+                tracing::info!("{} {version} is installed, and in use", tool.title);
+            }
+            Err(e) => tracing::warn!("{} could not be installed: {e}", tool.title),
+        }
+        INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(tool.name);
+    });
 }
 
 /// Runs a step of an install, its output kept for its failure.
@@ -759,7 +913,7 @@ pub fn given(tool: &Tool, version: &str, at: &Path) -> Given {
     let inside = Path::new(IN_CONTAINER).join(tool.name).join(version);
     let shown = |p: &Path| p.to_string_lossy().into_owned();
     let (path, env): (Vec<PathBuf>, Vec<(String, String)>) = match tool.name {
-        "node" | "uv" | "trunk" | "claude" => (vec![inside.join("bin")], Vec::new()),
+        "node" | "uv" | "trunk" | "claude" | "codex" | "antigravity" => (vec![inside.join("bin")], Vec::new()),
         "wrangler" => (vec![inside.join("node_modules/.bin")], Vec::new()),
         "python" => (
             Vec::new(),
@@ -847,6 +1001,8 @@ pub fn check_program(tool: &Tool, version: &str, at: Option<&Path>) -> Result<Ch
             "uv" => (at.join("bin/uv"), asked, Vec::new()),
             "trunk" => (at.join("bin/trunk"), asked, Vec::new()),
             "claude" => (at.join("bin/claude"), asked, vec![("DISABLE_AUTOUPDATER".into(), "1".into())]),
+            "codex" => (at.join("bin/codex"), asked, Vec::new()),
+            "antigravity" => (at.join("bin/agy"), asked, Vec::new()),
             "rust" => (at.join("cargo/bin/rustc"), asked, rust_env(version, at)),
             "playwright" => (at.join("node_modules/.bin/playwright-core"), asked, Vec::new()),
             "python" => {
@@ -1635,6 +1791,65 @@ mod tests {
         let refused = install(&layout, &sources, tool("claude").unwrap(), Some("2.1.401")).await.unwrap_err();
         assert!(refused.contains("does not match its checksum"), "{refused}");
         assert_eq!(current(&layout, "claude").unwrap().0, "2.1.400");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_and_antigravity_are_checked_against_their_published_checksums() {
+        let Ok(platform) = platform() else { return };
+        let root = std::env::temp_dir().join(format!("polybius-tools-harnesses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let layout = Layout::within(root.join("data"));
+        let triple = platform.triple.replace("-gnu", "-musl");
+        let codex_name = format!("codex-{triple}.tar.gz");
+        let codex = archive(&root, &codex_name, ".", &[(&format!("codex-{triple}"), "#!/bin/sh\necho codex-cli 0.174.0\n")]);
+        let agy = archive(&root, "agy.tar.gz", ".", &[("antigravity", "#!/bin/sh\necho 1.5.25\n")]);
+        let agy_sha512 = {
+            use sha2::Sha512;
+            crate::ids::hex(&Sha512::digest(&agy))
+        };
+        let release = |digest: &str| {
+            serde_json::json!({ "tag_name": "rust-v0.174.0", "assets": [
+                { "name": "codex-app-server-x.tar.gz", "digest": format!("sha256:{}", "1".repeat(64)) },
+                { "name": codex_name, "digest": format!("sha256:{digest}") },
+            ] })
+            .to_string()
+        };
+        let base = serve(vec![
+            ("/api/repos/openai/codex/releases/latest".into(), release(&sha(&codex)).into()),
+            ("/api/repos/openai/codex/releases/tags/rust-v0.174.0".into(), release(&sha(&codex)).into()),
+            ("/api/repos/openai/codex/releases/tags/rust-v0.175.0".into(), release(&"0".repeat(64)).into()),
+            (format!("/gh/openai/codex/releases/download/rust-v0.174.0/{codex_name}"), codex.clone()),
+            (format!("/gh/openai/codex/releases/download/rust-v0.175.0/{codex_name}"), codex.clone()),
+            ("/builds/antigravity.tar.gz".into(), agy),
+        ])
+        .await;
+        // (Antigravity's updater names a build elsewhere, by its address.)
+        let manifest = serde_json::json!({ "version": "1.5.25", "url": format!("{base}/builds/antigravity.tar.gz"), "sha512": agy_sha512 });
+        let agy_base =
+            serve(vec![(format!("/manifests/{}.json", antigravity_platform().unwrap()), manifest.to_string().into())]).await;
+        let sources =
+            Sources { github: format!("{base}/gh"), github_api: format!("{base}/api"), antigravity: agy_base, ..Sources::default() };
+        assert_eq!(latest(&layout, &sources, tool("codex").unwrap()).await.unwrap(), "0.174.0");
+        assert_eq!(latest(&layout, &sources, tool("antigravity").unwrap()).await.unwrap(), "1.5.25");
+        for (name, version, said, program) in
+            [("codex", "0.174.0", "codex-cli 0.174.0", "codex"), ("antigravity", "1.5.25", "1.5.25", "agy")]
+        {
+            let tool = tool(name).unwrap();
+            assert_eq!(install(&layout, &sources, tool, None).await.unwrap(), Outcome::Installed(version.into()), "{name}");
+            let (_, at) = current(&layout, name).unwrap();
+            assert!(at.join("bin").join(program).is_file());
+            assert_eq!(program_name(name), program);
+            assert_eq!(smoke(tool, version, Some(&at)).await.unwrap(), said);
+        }
+        // A checksum that does not match, or a build the updater does not offer, is refused.
+        let refused = install(&layout, &sources, tool("codex").unwrap(), Some("0.175.0")).await.unwrap_err();
+        assert!(refused.contains("does not match its checksum"), "{refused}");
+        let refused = install(&layout, &sources, tool("antigravity").unwrap(), Some("1.5.20")).await.unwrap_err();
+        assert!(refused.contains("only its latest build"), "{refused}");
+        assert_eq!(codex_version("rust-v0.174.0").as_deref(), Some("0.174.0"));
+        assert_eq!(codex_version("0.174.0"), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

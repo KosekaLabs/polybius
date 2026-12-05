@@ -3416,9 +3416,14 @@ pub struct AgentSetup {
     pub efforts: Vec<Choice>,
     pub works: bool,
     pub problem: Option<String>,
-    /// Whether it is signed in to Claude on its own (always, for an API), and whether an admin can sign it in here.
+    /// Whether it is signed in to its harness's account on its own (always, for an API), whether an admin can sign it
+    /// in here, and out; and that account's name (`Claude`, `ChatGPT`, `Google`; none for an API).
     pub signed_in: bool,
     pub can_sign_in: bool,
+    #[serde(default)]
+    pub can_sign_out: bool,
+    #[serde(default)]
+    pub account: Option<String>,
     /// Its account.
     pub id: Id,
     /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the
@@ -3455,9 +3460,12 @@ pub struct RemoveAgent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSignIn {
     pub url: String,
+    /// Codex's one-time code, to enter on OpenAI's page (the other pages give a code to paste back instead).
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
-/// What `POST /api/agents/{id}/sign-in/code` takes: the code Claude's page gave.
+/// What `POST /api/agents/{id}/sign-in/code` takes: the code Claude's or Google's page gave (empty for Codex).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentCode {
     pub code: String,
