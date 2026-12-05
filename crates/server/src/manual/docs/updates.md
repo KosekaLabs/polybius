@@ -23,7 +23,7 @@ From releases, a build that is no release (a developer build) is never offered a
 
 ## Checks
 
-Polybius checks as often as where it updates from calls for: a folder on the server every minute (a look at a folder costs nothing), any other git address every 2 minutes (a cheap look at its branches, gentle on the host), the releases every hour (GitHub answers 60 questions an hour to a server that does not sign in). It checks too when the Updates card opens and when asked (Check now, or `polybius update`): from releases, the list of the repository's releases (drafts and pre-releases are never installed); in developer mode, a cheap look at what the source has. The Updates card shows the version running and whether an update is out: the release, or in developer mode its new commits (with their authors and dates); those who may update see a quiet mark on the settings' gear meanwhile.
+Polybius checks as often as where it updates from calls for: a folder on the server every minute (a look at a folder costs nothing), any other git address every 2 minutes (a cheap look at its branches, gentle on the host), the releases every hour (GitHub answers 60 questions an hour to a server that does not sign in). It checks too when the Updates card opens and when asked (Check now, or `polybius update`): from releases, the list of the repository's releases (drafts and pre-releases are never installed); in developer mode, a cheap look at what the source has. The Updates card shows the version running and whether an update is out: the release, or in developer mode its new commits (with their authors and dates); those who may update see a quiet mark on the Server pill meanwhile.
 
 ## Releases and their signatures
 

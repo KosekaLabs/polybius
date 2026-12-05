@@ -1594,14 +1594,9 @@ pub fn Settings() -> View {
     };
     // Every device of theirs, this one too: each asks them to sign in again, and gets no notification until it has.
     let sign_out_everywhere = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(tr(
-                    "Sign out of every device, this one too? Each will ask you to sign in again, and get no notification until it has.",
-                ))
-                .ok()
-            })
-            .unwrap_or(false);
+        let confirmed = crate::ui::confirm(tr(
+            "Sign out of every device, this one too? Each will ask you to sign in again, and get no notification until it has.",
+        ));
         if !confirmed {
             return;
         }

@@ -975,7 +975,9 @@ async function caretBesideVoice(page, tap) {
 			getSelection().removeAllRanges()
 			getSelection().addRange(range)
 		})()`)
-		await page.key("Backspace", "Backspace", 8)
+		// (On a phone, its keyboard's own key: a key of a keyboard plugged in would put Polybius's away, as one does.)
+		if (tap) await page.tap('.pkb-key[aria-label="Delete"]')
+		else await page.key("Backspace", "Backspace", 8)
 	}
 	await page.until(`!${words} && !!document.querySelector(${JSON.stringify(chip)})`, "the words gone, the voice message kept")
 }
@@ -3309,8 +3311,12 @@ async function steps(page) {
 	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the
 	// sidebar is closed, as the red dot's does (nothing shows them then).
 	await test(page, "on a phone, a playing mark beats only while the sidebar shows it", async () => {
-		// (The beat is a touch screen's, a screen without hover: an engine that cannot be made one here has no beat.)
-		if (!(await page.eval(`matchMedia("(hover: none)").matches`))) throw new Unsupported("no touch screen's hover here")
+		// (The beat is a touch screen's, a screen without hover. Gecko alone cannot be made one: elsewhere, a page
+		// without it is a failure, never skipped.)
+		if (!(await page.eval(`matchMedia("(hover: none)").matches`))) {
+			if (ENGINE === "firefox") throw new Unsupported("no touch screen's hover here")
+			throw new Error("the phone's page has a mouse's hover")
+		}
 		const beat = `(() => { const m = document.querySelector(".side-row .play-mark"); m.classList.add("on"); const a = getComputedStyle(m).animationName; m.classList.remove("on"); return a })()`
 		assert.equal(await page.eval(`!!document.querySelector(".sidebar-pane.closed")`), true, "the sidebar closed in the conversation")
 		assert.equal(await page.eval(beat), "none", "the mark beats while the sidebar is closed")
@@ -3461,9 +3467,6 @@ async function steps(page) {
 
 	await test(page, "on a phone, a voice message picked is never typed over by Polybius's keyboard", async () => {
 		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
-		// (Focused anew as a tap beside the voice message would, not on it: the keys pressed at the end of the step before
-		// put Polybius's keyboard away, as a computer's keys do.)
-		await page.eval(`(() => { const editor = document.querySelector(".pbx-editor"); editor.blur(); editor.focus() })()`)
 		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
 		await typedBesidePicked(page, "tap")
 	})

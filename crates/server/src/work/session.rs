@@ -3556,7 +3556,10 @@ impl Task {
             let told = match crate::told::as_agent(&state, &me, what).await {
                 Some((own, config)) => {
                     let words = |_: bool| crate::speaking::DRAFT_LEFT.to_owned();
-                    crate::told::deliver_as_work(&own, &config, &me, &asker, &channel, place.1, &words, DRAFT_LEFT_WAIT, what).await
+                    // (Sent while it waited for a place: nothing left to tell.)
+                    let still = || own.live.drafts(|d| d.body(key).is_some());
+                    crate::told::deliver_as_work_while(&own, &config, &me, &asker, &channel, place.1, &words, DRAFT_LEFT_WAIT, what, &still)
+                        .await
                 }
                 None => false,
             };

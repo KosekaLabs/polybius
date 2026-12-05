@@ -56,6 +56,8 @@ fn kill_group(group: Option<u32>) {
 /// Runs `run` (see the module's notes).
 pub async fn execute(run: Run<'_>) -> Result<Ran, String> {
     let mut command = tokio::process::Command::new(run.program);
+    // (Run for agents, outside the jail: held to locking little memory, as the jail is.)
+    crate::processes::hold_to_little(&mut command);
     command
         .args(run.args)
         .env_clear()

@@ -412,7 +412,7 @@ fn device_menu(store: Store, devices: Signal<Option<Vec<KnownDevice>>>, id: Id, 
         let list = devices.get_clone_untracked().unwrap_or_default();
         let Some(device) = list.iter().find(|d| d.id == id).cloned() else { return };
         let confirmed =
-            |question: String| web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false);
+            |question: String| crate::ui::confirm(&question);
         match action {
             DeviceAction::MergeInto(into) => {
                 let Some(target) = list.iter().find(|d| d.id == into) else { return };

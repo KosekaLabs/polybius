@@ -981,7 +981,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             "Remove {person} from #{channel}? They will need someone in it to invite them back.",
             &[("person", &person), ("channel", &channel.name)],
         );
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         let path = format!("/api/channels/{}/members/{id}", channel.id);
@@ -1075,7 +1075,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             "Make a recovery link for {person}? It lets whoever opens it make a new passkey for their account, once, within a day, and signs out their other devices. Send it only to them.",
             &[("person", &person)],
         );
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         spawn_local(async move {

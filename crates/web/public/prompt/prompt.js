@@ -9,7 +9,7 @@
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
 //                                                  onChange, onAttach, onFiles, onRecord, onDiscard, onPlay, onSpeed,
-//                                                  onSeek, onEscape})
+//                                                  onSeek, onEscape, onSuggest, onPills})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.focus({end: true})  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
 //   box.setSuggesting(flag)  box.offerSuggestion(text, rest)  box.destroy()
@@ -50,7 +50,8 @@
 // never an empty one), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with up to
 // three words, the likeliest first, each with what taking it adds (`offerSuggestion(text, [{word, rest}])`). They show
 // as pills above the box, outside its text (of three, the likeliest in the middle), until one is taken (a click, a tap,
-// or Tab for the likeliest), typing makes them no longer fit, or Escape puts them away.
+// or Tab for the likeliest), typing makes them no longer fit, or Escape puts them away. The host is told as they come
+// and go (`onPills(shown)`), to make room for them above the box.
 //
 // Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient
@@ -2951,9 +2952,10 @@ function mount(host, options) {
 		// Moves the caret by `steps` characters (back if negative). Whether it moved.
 		move(steps) {
 			const text = current().text
-			const range = typingRange()
+			const range = selectionOrRemembered()
+			// (A selection, a voice message picked say, first collapses to the side moved to, as the arrows do.)
 			let offset = steps < 0 ? range.start : range.end
-			for (let step = 0; step < Math.abs(steps); step++) offset = steps < 0 ? previousStop(text, offset) : nextStop(text, offset)
+			for (let step = range.start === range.end ? 0 : 1; step < Math.abs(steps); step++) offset = steps < 0 ? previousStop(text, offset) : nextStop(text, offset)
 			if (offset === range.start && offset === range.end) return false
 			const next = collapsed(offset)
 			writeSelection(next)
@@ -3219,6 +3221,7 @@ function mount(host, options) {
 		suggestRow.replaceChildren()
 		suggestSaid.textContent = ""
 		shownWords = ""
+		notify("onPills", false)
 	}
 
 	// The pills: of three, the likeliest in the middle, the next on its left, the third on its right; of two, the
@@ -3244,7 +3247,9 @@ function mount(host, options) {
 				return pill
 			}),
 		)
+		const coming = suggestRow.hidden
 		suggestRow.hidden = false
+		if (coming) notify("onPills", true)
 		// (How to take them told once for each way since the box was focused, then the words alone: told at every pause,
 		// the whole sentence was too much to hear.)
 		const how = tr("Tab takes {word}, Escape puts them away.")
@@ -3342,7 +3347,12 @@ function mount(host, options) {
 		const pasted = (event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V")
 		const composes = event.isComposing || event.keyCode === 229
 		const picked = (typed || pasted || composes) && voicePicked()
-		if (picked) stepTo(afterVoice(picked))
+		steppedPast = null
+		if (picked) {
+			stepTo(afterVoice(picked))
+			// (A phone's keyboard sends that key for its Backspace too: a deletion that follows is the voice message's.)
+			if (composes) steppedPast = picked
+		}
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
 		preferUpper = false
@@ -3434,6 +3444,15 @@ function mount(host, options) {
 		const type = event.inputType || ""
 		if (disabled) {
 			event.preventDefault()
+			return
+		}
+		// (Backspace on a phone's keyboard, whose key stepped past the voice message picked: it takes the voice message,
+		// as Backspace does anywhere.)
+		const stepped = steppedPast
+		steppedPast = null
+		if (stepped && type.startsWith("delete")) {
+			event.preventDefault()
+			if (model.text[stepped.start] === OBJECT) edit(stepped.start, stepped.end, "", [], "delete", collapsed(stepped.start))
 			return
 		}
 		if (type === "historyUndo" || type === "historyRedo") {
@@ -4470,6 +4489,9 @@ function mount(host, options) {
 		const file = model.files[countObjects(model.text, 0, range.start)]
 		return isVoice(file) || isRecording(file) ? range : null
 	}
+
+	// A voice message picked that an input method's key stepped past (`voicePicked`), till the input that key brings.
+	let steppedPast = null
 
 	// Where what is typed goes while a voice message is picked: after it and the space that follows it.
 	function afterVoice(range) {
