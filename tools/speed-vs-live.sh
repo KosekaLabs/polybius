@@ -6,9 +6,8 @@
 # The steps run in their comparing mode (POLYBIUS_E2E_COMPARE): each measures once a round on both builds alike,
 # holding no budget, and each build's measure is the median of its rounds' (ROUNDS, 3 if not given). Fails when this
 # commit is noticeably slower on any measure: a median more than SLOWER percent (20 if not given) above the live one's,
-# and by more than its slack: SLACK ms (17, a frame) for the reactions, timed in the page from frame to frame, so
-# moving by frames; KEY_SLACK ms (17 too) for the keys and the scroll, timed in the page as well, from the key's own
-# event (or the scroll) to the frame after the change, so ending on a frame as the reactions do. Every measure must come
+# and by more than SLACK ms (17, a frame): every measure, the reactions, the keys and the scroll alike, is timed in the
+# page from the event to the frame after the one that drew its change, so moves by frames. Every measure must come
 # from every round of both builds (both run this commit's steps): one missing means a run broke, and fails, unless it
 # is new in this commit and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
 # POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three. POLYBIUS_E2E_MEASURES
@@ -34,7 +33,6 @@ REPO=$PWD
 THIS_SERVER=${POLYBIUS_SERVER:-${CARGO_TARGET_DIR:-$REPO/target}/debug/polybius}
 SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-17}
-KEY_SLACK=${KEY_SLACK:-17}
 ROUNDS=${ROUNDS:-3}
 SPEED_RUN_TIMEOUT=${SPEED_RUN_TIMEOUT:-600}
 CI=${CI_LOGS:-$HOME/tmp/ci}
@@ -175,8 +173,7 @@ for name in "${NAMES[@]}" $(for name in "${!THEN[@]}"; do [ -z "${THIS[$name]:-}
 	was=$(middle "$then")
 	said+=("$name $ms ms (live $was)")
 	limit=$((was * (100 + SLOWER) / 100))
-	case $name in typing | caret | scroll | erasing) slack=$KEY_SLACK ;; *) slack=$SLACK ;; esac
-	if [ "$ms" -gt "$limit" ] && [ "$((ms - was))" -gt "$slack" ]; then slow+=("$name $ms ms against $was"); fi
+	if [ "$ms" -gt "$limit" ] && [ "$((ms - was))" -gt "$SLACK" ]; then slow+=("$name $ms ms against $was"); fi
 done
 [ ${#said[@]} -gt 0 ] && echo "measured: $(IFS=';'; echo "${said[*]}" | sed 's/;/, /g')"
 if [ ${#NAMES[@]} -eq 0 ]; then

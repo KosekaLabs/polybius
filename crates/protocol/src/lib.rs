@@ -2218,7 +2218,7 @@ pub enum Event {
         available: bool,
     },
     /// An update or a rollback of Polybius started, whoever started it (sent to those who may update, in every
-    /// workspace): the settings' Updates section follows it from then on.
+    /// workspace): the settings' Updates card follows it from then on.
     UpdateUnderWay,
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),
@@ -3102,7 +3102,7 @@ pub struct EditAgentsAtOnce {
     pub limit: Option<u32>,
 }
 
-/// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
+/// A commit of Polybius's source, as the Updates card shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCommit {

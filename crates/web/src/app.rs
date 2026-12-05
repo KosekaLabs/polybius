@@ -501,8 +501,8 @@ pub fn App() -> View {
         }
     });
     // The Server view (the server's resources, the admin's terminals, the server's settings), for whoever has it
-    // (`server::has_view`): in the page from the start and kept there, as the conversation is, so its terminals go on while another
-    // view shows. Whoever no longer has it is taken back to the conversation.
+    // (`server::has_view`): in the page from the start and kept there, as the conversation is, so its terminals go on
+    // while another view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
     let search_made = create_signal(false);
     let waiting_made = create_signal(false);

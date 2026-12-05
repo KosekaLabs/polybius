@@ -219,7 +219,8 @@ impl Older {
 }
 
 /// The person's past searches, the latest first, while the field is empty: each made again with a press, or forgotten
-/// with its cross; Clear forgets them all, once confirmed. The latest are listed (`RECENT_SEARCHES`), and "Show more" lists the next.
+/// with its cross; Clear forgets them all, once confirmed. The latest are listed (`RECENT_SEARCHES`), and "Show more"
+/// lists the next.
 fn history(store: Store, past: Vec<PastSearch>, more: bool, older: Older, again: impl Fn(String) + Copy + 'static) -> View {
     let rows = past
         .iter()

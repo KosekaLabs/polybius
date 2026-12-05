@@ -9,7 +9,7 @@
 //! place of the running ones by renames, together, each keeping the one before as `.old`, and the server restarts into
 //! the new binary: the same process (to systemd, or to the terminal that started it) runs the new program, with the
 //! same arguments and environment. So the web client served is always the running server's: a page asks for a reload
-//! only when one brings a new client. What it says of how it goes is kept for the Updates section: "Updating to v1 ·
+//! only when one brings a new client. What it says of how it goes is kept for the Updates card: "Updating to v1 ·
 //! abc1234…", then "Updated to v1 · abc1234" from the new server once it serves (or why the update failed). Nothing is
 //! posted in a conversation: no message speaks for whoever started it, a person or an agent (an agent that updates says
 //! so itself, as itself). A rollback puts the `.old` ones back and restarts the same way, with the data as the update's
@@ -167,7 +167,7 @@ struct Record {
     /// The restart under way, until the new server says it serves.
     #[serde(default)]
     restart: Option<Restart>,
-    /// The last thing said about an update or a rollback, for the Updates section.
+    /// The last thing said about an update or a rollback, for the Updates card.
     #[serde(default)]
     last: Option<UpdateNotice>,
     /// The program a swap puts in place with this record, written before it (see `with_record`), until both are on
@@ -255,7 +255,7 @@ pub(crate) fn last_notice(layout: &Layout) -> Option<UpdateNotice> {
     read_record(layout).last
 }
 
-/// Keeps what was last said about an update or a rollback, for the Updates section.
+/// Keeps what was last said about an update or a rollback, for the Updates card.
 fn remember(layout: &Layout, said: &Words) {
     let mut record = read_record(layout);
     record.last = Some(UpdateNotice { text: said.english(), at: now(), words: Some(said.clone()) });
@@ -998,7 +998,7 @@ async fn build_with(ready: &Ready, dir: &Path, args: &[&str], env: &[(&str, &str
     command.envs(ready.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     command.envs(env.iter().copied());
     command
-        // (What `polybius version` says it was built from, and the Updates section.)
+        // (What `polybius version` says it was built from, and the Updates card.)
         .env("POLYBIUS_COMMIT", &ready.target.commit)
         .env("POLYBIUS_REF", &ready.target.followed)
         .env("POLYBIUS_BUILT_AT", now().to_string());
@@ -2189,7 +2189,7 @@ enum Halt {
 /// in place. Nothing may write where the next start would not read it, nor run on data another version needs. That
 /// start makes the data follow the program then in place before it opens anything, or says why it cannot and does not
 /// start; if a rollback's journal could not be kept on the disk, it cannot tell, which is said. Said in the update's log
-/// and for the Updates section first.
+/// and for the Updates card first.
 fn halt(layout: &Layout, why: &Halt) -> ! {
     let journaled = crate::rollback::journaled(layout.data());
     let said = match why {
@@ -3306,7 +3306,7 @@ fn refused(
 
 /// A version just installed did not start, and the version before was not put back (`why`): Polybius stays on the
 /// version just installed (the one that can read the data), its record kept as it was (with this start counted, so
-/// the next start tries again), what happened said in the update's log, for the Updates section and in what
+/// the next start tries again), what happened said in the update's log, for the Updates card and in what
 /// `polybius update status` says.
 fn stay(layout: &Layout, record: &Record, why: &str) {
     let failed = record.restart.as_ref().and_then(|r| r.commit.clone());
@@ -3320,7 +3320,7 @@ fn stay(layout: &Layout, record: &Record, why: &str) {
 }
 
 /// Says what a start did with a version just installed that did not start (`said`): in the update's log, and in its
-/// record (as it was, with this start counted), for the Updates section.
+/// record (as it was, with this start counted), for the Updates card.
 fn tell(layout: &Layout, record: &Record, said: &Words) {
     tracing::error!("{said}");
     note(&layout.update_log(), &said.english());
@@ -3398,7 +3398,7 @@ fn lowered(text: &str) -> String {
 }
 
 /// Called once the server serves: tidies what a rollback left beside the data, says what the restart brought, if an
-/// update or a rollback asked for it, for the Updates section, and wakes the agents.
+/// update or a rollback asked for it, for the Updates card, and wakes the agents.
 pub fn started(state: &AppState) {
     // A rollback that serves has succeeded: what it set beside the data and a backup holds goes (see `rollback`). At
     // every start, not only a rollback's: one that brought back a version without this leaves its folder to the next
@@ -3848,7 +3848,7 @@ pub(crate) mod tests {
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
         };
         let last = || last_notice(&state.layout).unwrap().text;
-        // What an update says of how it goes is kept for the Updates section, once as the restart waits for the agent.
+        // What an update says of how it goes is kept for the Updates card, once as the restart waits for the agent.
         let id = "0123456789abcdef0123456789abcdef01234567";
         let doing = words("Updating to {version}").with("version", "v1 · 0123456");
         remember(&state.layout, &words("{doing}…").with("doing", doing.clone()));

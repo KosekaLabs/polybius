@@ -135,8 +135,8 @@ pub fn open(store: Store) {
 }
 
 /// The server's own pill, under the workspace's at the top of the sidebar, for whoever has its view (`has_view`: an
-/// admin, or someone an admin granted a power over the server): its
-/// icon and name, a quiet mark while an update of Polybius is out (for those who may update), and the view it opens.
+/// admin, or someone an admin granted a power over the server): its icon and name, a quiet mark while an update of
+/// Polybius is out (for those who may update), and the view it opens.
 pub fn side_pill(store: Store) -> View {
     let has = create_selector(move || has_view(store));
     let current = create_selector(move || store.screen.get() == Screen::Server);
