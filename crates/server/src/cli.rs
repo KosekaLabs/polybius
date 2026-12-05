@@ -141,7 +141,7 @@ Commands:
                                rights (sign it in to its own Claude account in the settings, Agents).
   agent remove HANDLE --yes [--erase-memory]
                                Removes an agent made so (its messages stay; its memory is kept unless erased).
-  agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
+  agent model ID|default       Sets the agent's model: on Claude Code, one its account is offered (`agent` lists them).
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
   agent sign-in                Signs an agent on Claude Code in to its own Claude account (once, in a terminal), so
                                it can work in the workspace's repositories, contained on the server (--agent HANDLE:
@@ -1202,8 +1202,16 @@ async fn agent_command(state: &AppState, words: &[String]) -> std::result::Resul
                         None => "It works in the workspace when asked, contained on the server, unrestricted there.".to_owned(),
                         Some(reason) => format!("It only talks: {reason}."),
                     };
+                    // (Through Claude Code, the models its account is offered, and what of the choice it no longer is.)
+                    let offered = if setup.models.is_empty() {
+                        String::new()
+                    } else {
+                        let ids: Vec<&str> = setup.models.iter().map(|m| m.id.as_str()).collect();
+                        format!("\nIts account is offered: {}.", ids.join(", "))
+                    };
+                    let outdated = setup.outdated.as_ref().map_or_else(String::new, |w| format!("\n{}", w.english()));
                     Ok(format!(
-                        "{} (@{}), through {}: {}, effort {}. Its folder: {}\n{can}",
+                        "{} (@{}), through {}: {}, effort {}. Its folder: {}\n{can}{offered}{outdated}",
                         setup.name,
                         setup.username,
                         setup.backend,

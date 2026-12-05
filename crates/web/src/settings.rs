@@ -1260,7 +1260,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             };
             // (A model or an effort chosen that its account no longer offers: the server says so, in its words.)
             let outdated = match setup.outdated.clone() {
-                Some(said) => view! { p(class="hint") { (format!("{said}.")) } },
+                Some(said) => view! { p(class="hint") { (crate::i18n::said(&said)) } },
                 None => view! {},
             };
             // The harnesses it can work through: Polybius's own, with an API; Claude Code, Codex and Antigravity, with their
