@@ -164,9 +164,10 @@ impl Step {
 /// The systemd unit of the service, for the installation `install` (its user's number `uid`, which systemd's `%U`
 /// does not follow `User=` for). At the processor's normal priority, never lowered (`Nice=`): its transcription worker
 /// inherits it, so voice messages come first, ahead of the agents' sessions it runs lower (`nice -n 10`) and the
-/// builds, tests and jobs it runs at the lowest; and free to lock its memory (`LimitMEMLOCK`), so that the worker holds the
-/// model in RAM (`transcribe::worker::hold`). An update leaves the installed unit as it is: `polybius install` writes it
-/// again.
+/// builds, tests and jobs it runs at the lowest. Its processes may lock a little memory, as a system's defaults let them
+/// (`LimitMEMLOCK`'s first figure, 8 MiB), and raise that as far as they need (its second): the transcription worker
+/// does, alone, to hold the model in RAM (`transcribe::worker::lock_in_ram`). An update leaves the installed unit as
+/// it is: `polybius install` writes it again, and systemd starts the service anew with it.
 pub fn unit(install: &Install, uid: u32) -> String {
     let user = install.user.as_deref().unwrap_or(USER);
     let program = install.program.join("bin/polybius");
@@ -189,7 +190,7 @@ pub fn unit(install: &Install, uid: u32) -> String {
          LogsDirectory=polybius\n\
          CacheDirectory=polybius\n\
          StateDirectory=polybius\n\
-         LimitMEMLOCK=infinity\n\
+         LimitMEMLOCK=8M:infinity\n\
          NoNewPrivileges=yes\n\
          ProtectSystem=full\n\
          \n\
@@ -754,7 +755,7 @@ mod tests {
             "ExecStart=/opt/polybius/bin/polybius serve",
             "RuntimeDirectory=polybius",
             "RuntimeDirectoryPreserve=yes",
-            "LimitMEMLOCK=infinity",
+            "LimitMEMLOCK=8M:infinity",
             "NoNewPrivileges=yes",
             "ProtectSystem=full",
         ] {

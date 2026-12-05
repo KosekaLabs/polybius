@@ -4,7 +4,9 @@
 //!   ternary weights kept packed, about 120 MB, the rest as 32-bit numbers) and keeps it; each voice message is a line
 //!   sent to it, its transcript a line back. One at a time, on two of the processor's cores, at its normal priority:
 //!   a voice message comes first, ahead of the builds, tests and trainings that share the processor (all of them at
-//!   the lowest), and the model stays loaded whatever they do. What it holds in memory is said in the settings.
+//!   the lowest), and the model stays loaded whatever they do, held in RAM (`lock_in_ram`: locked, else its weights
+//!   read every `KEEP_WARM` while nothing is asked), never swapped out. What it holds in memory is said in the
+//!   settings.
 //! - **A failure** (the model would not load, or the worker ended) is said in the settings, and the model is loaded
 //!   again after `AFTER_FAILURE`; a voice message that cannot be transcribed arrives without a transcript, and its
 //!   sender can write one.
@@ -598,10 +600,11 @@ fn part_of(line: &str) -> Result<Result<Part, String>, String> {
 }
 
 /// `polybius redux-worker <folder>`: loads the model in `folder`, at the server's own priority, holds it in memory
-/// (`hold`), says it is ready (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON),
+/// (`lock_in_ram`), says it is ready (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON),
 /// answering each on a line of its output, until its input ends.
 pub fn worker(args: &[String]) -> mabe::Result<()> {
     use std::io::{BufRead, Write};
+    use std::sync::mpsc::RecvTimeoutError;
     let say = |answer: &Answer| {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{}", serde_json::to_string(answer).unwrap_or_default());
@@ -620,14 +623,14 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         Ok(engine) => {
             let locked = lock_in_ram();
             say(&Answer { ready: true, ..Answer::default() });
-            if !locked {
+            if let Err(e) = &locked {
                 eprintln!(
-                    "The speech-to-text model cannot be locked in memory (the service's limit of locked memory, its \
-                     LimitMEMLOCK, is too low): it is kept in use instead, a short pass every {} s while nothing is asked",
+                    "The speech-to-text model could not be locked in memory ({e}; the service may lock too little, its \
+                     LimitMEMLOCK): its weights are read every {} s instead while nothing is asked, so that they stay in RAM",
                     KEEP_WARM.as_secs()
                 );
             }
-            (engine, locked)
+            (engine, locked.is_ok())
         }
         Err(problem) => {
             say(&Answer { problem: Some(problem.clone()), ..Answer::default() });
@@ -654,16 +657,16 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         }
     });
     loop {
-        let line = match asked.recv_timeout(KEEP_WARM) {
+        // (Locked, it waits for the next line; not locked, it reads its weights again after each `KEEP_WARM` with
+        // nothing asked, so that none of them is swapped out.)
+        let next = if locked { asked.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { asked.recv_timeout(KEEP_WARM) };
+        let line = match next {
             Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // (Not locked: a pass over every weight, so that none of the model is swapped out while idle.)
-                if !locked {
-                    let _ = engine.transcribe(&vec![0.0; 1_600], &Boost::default());
-                }
+            Err(RecvTimeoutError::Timeout) => {
+                engine.touch();
                 continue;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         let answer = match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| {
             if ask.hints != hints.0 {
@@ -686,17 +689,32 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
     Ok(())
 }
 
-/// How long the worker waits with nothing asked before a pass that keeps the model in use, when it could not be locked
-/// in memory (see `lock_in_ram`).
-const KEEP_WARM: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the worker waits with nothing asked before it reads its weights again (`Redux::touch`), when it could not
+/// lock them in memory (`lock_in_ram`).
+const KEEP_WARM: Duration = Duration::from_secs(60);
 
-/// Holds the worker's memory, the model's weights loaded in it, in RAM: locked (`mlockall`), so that the system never
-/// swaps it out, however long no voice message comes (it did, within half an hour, with gigabytes free); where the
-/// service may not lock that much (its `LimitMEMLOCK`), nothing is locked, and the worker keeps the model in use instead
-/// (`KEEP_WARM`). Answers whether it locked it.
-fn lock_in_ram() -> bool {
-    // SAFETY: a plain call on this process, which takes no pointer.
-    unsafe { libc::mlockall(libc::MCL_CURRENT) == 0 }
+/// Holds the worker's memory, the model's weights loaded in it, in RAM: locked, so that the system never swaps it out,
+/// however long no voice message comes (it did, within half an hour, with gigabytes free). What is in RAM now is locked
+/// (`MCL_CURRENT | MCL_ONFAULT`: the weights, read through as the model was made ready, and none of what is mapped but
+/// never used); what is allocated later for a recording is not (no `MCL_FUTURE`), and is freed as it goes. The service
+/// lets every process lock a little (`LimitMEMLOCK`'s first figure) and this one as much as it takes (its second):
+/// the worker raises its own limit to that before locking. Where it may not, nothing is locked, and the worker reads
+/// its weights again while idle instead (`KEEP_WARM`).
+fn lock_in_ram() -> std::io::Result<()> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given; `mlockall` takes no pointer. All act
+    // on this process alone.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
+        }
+        if libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
