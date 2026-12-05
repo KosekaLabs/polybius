@@ -36,7 +36,8 @@ const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E
 // that breaks (something never showed) is made again, as it says nothing of speed.
 const COMPARING = !!process.env.POLYBIUS_E2E_COMPARE
 // The speed step's measures to take, if not all (a comparison bisecting one: names, by commas).
-const MEASURES = process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean)
+// (Only in the comparing mode: a value left in an environment never skips the budgets of the browser test itself.)
+const MEASURES = process.env.POLYBIUS_E2E_COMPARE ? process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean) : undefined
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
@@ -186,11 +187,15 @@ class Page {
 	// Waits until `expression` is true-ish in the page; gives its value.
 	async until(expression, what, ms = STEP_MS) {
 		const end = Date.now() + ms
+		const late = () => new Error(`waited ${ms / 1000} s for ${what}`)
 		for (;;) {
 			this.healthy()
-			const value = await this.eval(expression).catch(() => null)
+			// (A look that never answers, the page or its engine stuck, counts against the wait too.)
+			let timer
+			const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(late()), Math.max(0, end - Date.now()) + 1000)))
+			const value = await Promise.race([this.eval(expression).catch(() => null), lapsed]).finally(() => clearTimeout(timer))
 			if (value) return value
-			if (Date.now() > end) throw new Error(`waited ${ms / 1000} s for ${what}`)
+			if (Date.now() > end) throw late()
 			await sleep(100)
 		}
 	}
@@ -363,6 +368,11 @@ async function busy(ms) {
 	}
 }
 
+// The longest a step waits for a quiet machine (see `quiet`).
+const QUIET_AT_MOST_MS = 10 * 60_000
+// The longest a step runs: past it, it fails with what the page showed (a page or an engine stuck answers nothing).
+const STEP_AT_MOST_MS = 20 * 60_000
+
 // Waits until the machine is quiet: other work (a build, a training's checks) busy with less than one processor and a
 // half, twice running over three seconds, so a training that holds one processor for hours (as a card's does) never
 // keeps it waiting; it says when it waits and how long it did.
@@ -371,6 +381,8 @@ async function quiet() {
 	let calm = 0
 	let told = false
 	while (calm < 2) {
+		// (Never for ever: a machine busy for so long fails the step, saying so.)
+		if (Date.now() - started > QUIET_AT_MOST_MS) throw new Error(`the machine was never quiet in ${QUIET_AT_MOST_MS / 60000} min: other work kept more than one processor and a half busy`)
 		const now = await busy(3000)
 		if (now === null) return
 		if (now * cpus().length < 1.5) calm++
@@ -393,7 +405,9 @@ async function test(page, name, body) {
 	}
 	const heard = serverHeard
 	try {
-		await body()
+		let timer
+		const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min: the page or its engine stopped answering`)), STEP_AT_MOST_MS)))
+		await Promise.race([body(), lapsed]).finally(() => clearTimeout(timer))
 		await sleep(300)
 		const said = serverSaid()
 		serverHeard = said.length
@@ -841,14 +855,11 @@ async function steps(page) {
 	let channelId = null
 	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
 		// The sidebar's + is never made again while the page settles (one's profile and powers refreshed): made again
-		// under the mouse, between its press and its release, it loses the click. (Not when only measuring, as the
-		// speed comparison does: the live version measured may still have that fault.)
-		const watched = !ONLY
-		if (watched) {
-			await page.eval(`(() => { window.remadeButtons = 0; window.e2eRemade = new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
-			if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
-			window.e2eRemade.observe(document.body, {childList: true, subtree: true}); return true })()`)
-		}
+		// under the mouse, between its press and its release, it loses the click (the live version compared included:
+		// it has the fix).
+		await page.eval(`(() => { window.remadeButtons = 0; window.e2eRemade = new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
+		if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
+		window.e2eRemade.observe(document.body, {childList: true, subtree: true}); return true })()`)
 		await page.click('button[aria-label="New channel"]')
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
@@ -863,9 +874,7 @@ async function steps(page) {
 		const {said} = await api(page, "GET", "/api/workspace")
 		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
 		assert.ok(channelId, "the server has no such channel")
-		if (watched) {
-			assert.equal(await page.eval("(window.e2eRemade.disconnect(), window.remadeButtons)"), 0, "the sidebar's New channel button was made again while the page settled")
-		}
+		assert.equal(await page.eval("(window.e2eRemade.disconnect(), window.remadeButtons)"), 0, "the sidebar's New channel button was made again while the page settled")
 	})
 
 	await test(page, "a message is written and sent", async () => {
@@ -2141,14 +2150,17 @@ async function steps(page) {
 			assert.deepEqual([...new Set(unseen)], [], "animations run out of sight")
 		}
 		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
+		// (Timed in the page, as the reactions are: from the key's own event to the frame after the one that drew what
+		// it did, so neither the protocol's round trips nor where in a frame the key falls weigh on it.)
 		const keys = async (key, code, keyCode, text) => {
 			const times = []
 			for (let k = 0; k < 15; k++) {
-				const t0 = Date.now()
+				await page.eval(`(() => { window.e2eKey = null; addEventListener("keydown", (e) => { const t = e.timeStamp; requestAnimationFrame(() => requestAnimationFrame(() => (window.e2eKey = performance.now() - t))) }, {once: true, capture: true}); return true })()`)
 				await page.send("Input.dispatchKeyEvent", {type: "keyDown", key, code, windowsVirtualKeyCode: keyCode, ...(text ? {text} : {})})
 				await page.send("Input.dispatchKeyEvent", {type: "keyUp", key, code, windowsVirtualKeyCode: keyCode})
+				const {took} = await page.until(`window.e2eKey === null ? null : {took: window.e2eKey}`, `the frame after ${key}`)
+				times.push(Math.round(took))
 				await page.eval(frame)
-				times.push(Date.now() - t0)
 			}
 			return median(times)
 		}
@@ -2161,11 +2173,10 @@ async function steps(page) {
 			await page.eval(frame)
 			const before = await layouts()
 			const times = []
+			// (Timed in the page: from the scroll to the frame after the one that drew it.)
 			for (let k = 0; k < 20; k++) {
-				const t0 = Date.now()
-				await page.eval(`(${scroller}).scrollTop -= 50`)
+				times.push(Math.round(await page.eval(`new Promise((done) => { const t = performance.now(); (${scroller}).scrollTop -= 50; requestAnimationFrame(() => requestAnimationFrame(() => done(performance.now() - t))) })`)))
 				await page.eval(frame)
-				times.push(Date.now() - t0)
 			}
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
@@ -2213,9 +2224,8 @@ async function steps(page) {
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
 			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
-			// above it (the live version compared, in its placeholder's place): a change of the box's own, whatever the
-			// conversation does. Its answer came in the middle of the scroll. The scroll is measured once they show, or
-			// could have.)
+			// above it: a change of the box's own, whatever the conversation does. Its answer came in the middle of the
+			// scroll. The scroll is measured once they show, or could have.)
 			const erased = await page.eval(`performance.now()`)
 			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
@@ -2289,7 +2299,20 @@ async function steps(page) {
 		// The median times, over `tries`, from `act` to the frame that shows each of `shown`; after each try, `back`
 		// undoes it, and the next waits until `gone` says it is undone (and its transitions are over: `rest`). `ready`,
 		// if given, comes before each try, untimed.
-		const reaction = async (what, {ready, act, shown, back, gone, tries = 7}) => {
+		// (Comparing, a reaction the build cannot show, one new in this commit on the live version, leaves only its own
+		// measures out: the comparison says which, and fails unless they are named in SPEED_NEW.)
+		const reaction = async (what, how) => {
+			if (!COMPARING) return measured(what, how)
+			try {
+				return await measured(what, how)
+			} catch (error) {
+				console.log(`  not measured: ${what} (${error.message.split("\n")[0]})`)
+				await page.key("Escape", "Escape", 27).catch(() => {})
+				await backToChannel().catch(() => {})
+				return {}
+			}
+		}
+		const measured = async (what, {ready, act, shown, back, gone, tries = 7}) => {
 			const names = Object.keys(shown)
 			// (Only the reactions named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`; the
 			// keys' measures, typing, caret, scroll and erasing, are always taken.)
@@ -2350,7 +2373,8 @@ async function steps(page) {
 		}
 
 		// (Each time runs to the frame after the change, so its drawing counts whole: a frame more than the change alone.
-		// A toggle's press shows with its view, both following the place open: its budget is a view's. WebKit's, about one
+		// A toggle's press shows with its view, both following the place open: its budget is a view's. (Kept a measure
+		// of its own all the same: a press that came to show before its view, or after it, would be seen.) WebKit's, about one
 		// and a half times the live version's best on this machine, measured in comparing mode on 4 Dec 2026.)
 		const BUDGET =
 			ENGINE === "webkit"
@@ -2489,8 +2513,11 @@ async function steps(page) {
 			}
 
 			// (A measure named that none of them has, mistyped say, would leave nothing to compare.)
-			const unknown = MEASURES?.filter((name) => !(name in ms)) ?? []
+			const unknown = MEASURES?.filter((name) => !(name in ms) && !["typing", "caret", "scroll", "erasing"].includes(name)) ?? []
 			if (unknown.length) assert.fail(`POLYBIUS_E2E_MEASURES names what the speed step never measures: ${unknown.join(", ")}`)
+			// (A measure with no budget could never fail.)
+			const unbudgeted = Object.keys(ms).filter((name) => !(budgetOf(name) > 0))
+			if (unbudgeted.length) assert.fail(`measures with no budget: ${unbudgeted.join(", ")}`)
 			const over = Object.entries(ms).filter(([name, took]) => took > budgetOf(name))
 			said = Object.entries(ms).map(([name, took]) => `${name} ${took} ms (${budgetOf(name)})`).join(", ")
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE}`}: ${said}`)
@@ -3116,6 +3143,19 @@ async function steps(page) {
 		for (const letter of ["a", "b"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
 		await page.until(`window.e2eTyped.toLowerCase() === "ab"`, "the keys sent to the terminal")
 		await page.eval(`document.querySelector("#e2e-terminal").remove()`)
+	})
+}
+
+// Stopped from outside (a time limit, Ctrl-C): what it started goes too, the server and the browsers.
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+	process.on(signal, () => {
+		console.error(`FAIL stopped from outside (${signal})`)
+		for (const cleanup of cleanups.reverse()) {
+			try {
+				cleanup()
+			} catch {}
+		}
+		process.exit(1)
 	})
 }
 
