@@ -1912,6 +1912,12 @@ async function steps(page) {
 		// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
 		await page.click(".pbx-editor")
 		await page.key("End", "End", 35)
+		// Holding no words, focused, it asks for none and shows none, past the pause.
+		const suggestAsked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
+		const askedBefore = await page.eval(suggestAsked)
+		await sleep(900)
+		assert.equal(await page.eval(suggestAsked), askedBefore, "suggested words asked for a box holding no words")
+		assert.ok(await page.eval(`!${row}`), "suggested words shown in a box holding no words")
 		await page.send("Input.insertText", {text: "Shall we me"})
 		await page.until(`${likeliest} === "meet"`, "the word under way, finished, as the likeliest pill")
 		// Above the box, outside its text (the text never laid out again for them), once they have come in; the one glass.
