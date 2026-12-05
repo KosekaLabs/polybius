@@ -1448,7 +1448,6 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		assert.equal(shown(), null)
 		// With no words shown, Escape is left alone.
 		assert.ok(!key("Escape", 27).defaultPrevented)
-		// Off: nothing shows.
 		// Disabled: they go, and a click takes nothing.
 		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
 		const offered = row.querySelector(".pbx-suggest-pill")

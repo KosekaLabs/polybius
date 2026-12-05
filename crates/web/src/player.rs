@@ -791,9 +791,11 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 /// entry's own press); the picture is never covered. For the keyboard and screen readers, `stop_button` beside the
 /// entry says and does the same.
 ///
-/// Every entry has one, so a hidden mark holds nothing: its bars and its square are drawn only while it shows, and while
-/// it fades out (`ui::linger`, for its own fade), so that none of them costs the page a frame, a style or a layer while
-/// nothing plays.
+/// Every entry has one, so a hidden mark holds next to nothing: its bars and its square are drawn only while it shows,
+/// and while it fades out (`ui::linger`, for its own fade), so that none of them costs the page a frame or a style while
+/// nothing plays. The mark itself keeps a layer of its own (`will-change` in `styles.css`), empty and of no size while
+/// hidden: without it, WebKit painted the whole sidebar again whenever the stage changed (the record button's chip, 30%
+/// slower, 2026-12-05).
 pub fn playing_mark(from: ReadSignal<Option<Id>>) -> View {
     let (drawn, _) = crate::ui::linger(move || from.get(), PLAY_MARK_FADE_MS);
     view! {

@@ -47,9 +47,10 @@
 // which takes its place as it comes (`insertFile`), the caret after it (`caretAfter`).
 //
 // Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end (an empty box too, while it
-// has the focus), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with the words to
-// add (`offerSuggestion(text, rest)`), which show grey after the caret until taken (after some text, Tab or →; a click
-// or a tap on them), typed over or put away (Escape).
+// has the focus), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with up to three
+// words, the likeliest first, each with what taking it adds (`offerSuggestion(text, [{word, rest}])`). They show as
+// pills above the box, outside its text (of three, the likeliest in the middle), until one is taken (a click or a tap;
+// after some text, Tab takes the likeliest), typing makes them no longer fit, or Escape puts them away.
 //
 // Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient

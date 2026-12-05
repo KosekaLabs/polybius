@@ -1053,8 +1053,15 @@ fn ranked(
             }
             let mut found: Vec<(&str, u32)> =
                 found.into_iter().filter(|(w, _)| !words.iter().any(|k| k.as_str() == *w)).collect();
-            found.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            words.extend(found.into_iter().take(most - words.len()).map(|(word, _)| word.to_owned()));
+            // Only the few wanted are put in order: with one letter typed, thousands may match.
+            let order = |a: &(&str, u32), b: &(&str, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+            let wanted = most - words.len();
+            if found.len() > wanted {
+                found.select_nth_unstable_by(wanted, order);
+                found.truncate(wanted);
+            }
+            found.sort_unstable_by(order);
+            words.extend(found.into_iter().map(|(word, _)| word.to_owned()));
         }
     }
     words

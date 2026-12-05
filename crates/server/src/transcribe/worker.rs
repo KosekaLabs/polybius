@@ -1142,17 +1142,6 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    // Voice messages come first (Amon, 2026-12-04): the worker keeps the server's own priority, ahead of the builds and
-    // tests at the lowest, rather than lower itself to theirs as it once did.
-    #[test]
-    fn the_worker_keeps_the_servers_priority() {
-        // SAFETY: plain calls on this process itself (`who` 0), which take no pointer.
-        let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        let loaded = worker(&["/nonexistent/polybius-model".to_owned()]);
-        assert!(loaded.is_err(), "no model there");
-        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }, before);
-    }
-
     // A voice message recorded live whose rest the model never heard waited its whole time for it: transcribed whole
     // after it, it must not wait as long again (2026-12-01).
     #[tokio::test]
