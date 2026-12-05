@@ -3461,8 +3461,9 @@ async function steps(page) {
 
 	await test(page, "on a phone, a voice message picked is never typed over by Polybius's keyboard", async () => {
 		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
-		// (Focused as a tap beside the voice message would, not on it: a tap on it plays it, the keyboard staying down.)
-		await page.eval(`document.querySelector(".pbx-editor").focus()`)
+		// (Focused anew as a tap beside the voice message would, not on it: the keys pressed at the end of the step before
+		// put Polybius's keyboard away, as a computer's keys do.)
+		await page.eval(`(() => { const editor = document.querySelector(".pbx-editor"); editor.blur(); editor.focus() })()`)
 		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
 		await typedBesidePicked(page, "tap")
 	})
