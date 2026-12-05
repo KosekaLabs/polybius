@@ -159,6 +159,9 @@ const TERMINAL: &str = "terminal";
 const AUTHORSHIP: &str = "authorship";
 const CHANNEL_COMMITS: &str = "channel-instructions-commits";
 
+/// The outcome of a proposal a newer one of the same agent's, for the same file, took the place of (see `replacing`).
+const REPLACED: &str = "replaced";
+
 /// Who decides a card, as it says: the workspace's heads (the workspace's instructions, commits held for their
 /// authorship), or the channel's leads and the heads (a channel's instructions, commits held for changing them). (Cards from before heads say `admin`: their kind tells them apart.)
 const THE_HEADS: &str = "heads";
@@ -199,16 +202,15 @@ fn lines_changed(diff: &crate::instructions::Diff) -> String {
 }
 
 /// Posts a card proposing a new version of the workspace's instructions (`base`: the file as it is, none if there is
-/// none; `content`: the whole new version, kept as the card shows it), for every head to decide, whenever one does: in
-/// each head's direct conversation with the agent, every copy one request. (`place`: where the work was asked, where
-/// the agent is told what became of it.) Answers the request's id (its first card's).
-pub async fn propose(
-    state: &AppState,
-    place: &Place,
-    diff: &crate::instructions::Diff,
-    base: Option<&str>,
-    content: &str,
-) -> ApiResult<Id> {
+/// none; `content`: the whole new version), for every head to decide, whenever one does: in each head's direct
+/// conversation with the agent, every copy one request. It takes the place of the agent's own proposal for that file
+/// still waiting, if any, carrying its changes (see `replacing`): the card shows and keeps the two together. (`place`:
+/// where the work was asked, where the agent is told what became of it.) Answers the request's id (its first card's).
+pub async fn propose(state: &AppState, place: &Place, base: Option<&str>, content: &str) -> ApiResult<Id> {
+    let _one = PROPOSALS.lock().await;
+    let replaced = replacing(state, PROPOSAL, place, None, base, content).await?;
+    let content = replaced.content.as_str();
+    let diff = crate::instructions::diff(base.unwrap_or_default(), content);
     let action = format!("Change the workspace's {}", crate::work::INSTRUCTIONS);
     let card = Card {
         kind: PROPOSAL,
@@ -216,7 +218,7 @@ pub async fn propose(
         action: &action,
         summary: &diff.text,
         deciders: THE_HEADS,
-        shown: lines_changed(diff),
+        shown: format!("{}{}", replaced.said, lines_changed(&diff)),
         proposal: Some((base, content)),
         by_polybius: false,
     };
@@ -244,21 +246,27 @@ pub async fn propose(
             Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
         }
     }
-    first.ok_or(ApiError::Internal)
+    let id = first.ok_or(ApiError::Internal)?;
+    replaced.settle(state, id).await;
+    Ok(id)
 }
 
 /// Posts a card proposing a new version of the channel `channel`'s own instructions (its repository's `AGENTS.md`;
 /// `base`: the file as it is on its main branch, none if there is none; `content`: the whole new version), in that
-/// channel, for its leads and the workspace's heads to decide, whenever one does. (`place`: where the work was asked,
-/// where the agent is told what became of it.) Answers the request's id.
+/// channel, for its leads and the workspace's heads to decide, whenever one does. It takes the place of the agent's own
+/// proposal for that file still waiting, if any, carrying its changes (see `replacing`). (`place`: where the work was
+/// asked, where the agent is told what became of it.) Answers the request's id.
 pub async fn propose_for_channel(
     state: &AppState,
     place: &Place,
     channel: &Channel,
-    diff: &crate::instructions::Diff,
     base: Option<&str>,
     content: &str,
 ) -> ApiResult<Id> {
+    let _one = PROPOSALS.lock().await;
+    let replaced = replacing(state, CHANNEL_PROPOSAL, place, Some(channel.id), base, content).await?;
+    let content = replaced.content.as_str();
+    let diff = crate::instructions::diff(base.unwrap_or_default(), content);
     let action = format!("Change this channel's {}", crate::work::INSTRUCTIONS);
     let card = Card {
         kind: CHANNEL_PROPOSAL,
@@ -266,7 +274,7 @@ pub async fn propose_for_channel(
         action: &action,
         summary: &diff.text,
         deciders: THE_LEADS,
-        shown: lines_changed(diff),
+        shown: format!("{}{}", replaced.said, lines_changed(&diff)),
         proposal: Some((base, content)),
         by_polybius: false,
     };
@@ -282,7 +290,87 @@ pub async fn propose_for_channel(
         lowercase_first(&action),
         card.shown
     );
-    record(state, channel, None, place, &body, None, &card).await
+    let id = record(state, channel, None, place, &body, None, &card).await?;
+    replaced.settle(state, id).await;
+    Ok(id)
+}
+
+/// What a new proposal makes of the agent's own proposals for the same file still waiting (`kind`: which file, with
+/// `channel` for a channel's): the text the new card proposes, those it replaces, and what its card says of them.
+struct Replacing {
+    content: String,
+    replaced: Vec<Id>,
+    said: String,
+}
+
+impl Replacing {
+    /// Once the new card (`by`) is posted: each card it replaces says so, and waits no more. (So no two proposals of
+    /// one agent for one file ever wait at once, which approved one after the other would clash.)
+    async fn settle(&self, state: &AppState, by: Id) {
+        for &old in &self.replaced {
+            let said = format!("Replaced by a newer proposal, which carries its changes: [the new card](/?m={by}).");
+            match settle_saying(&state.db, old, REPLACED, None, Some(said)).await {
+                Ok(_) => state.live.send_all(Event::WaitingChanged),
+                Err(e) => tracing::error!("The proposal {old} could not be marked as replaced: {e}"),
+            }
+        }
+    }
+}
+
+/// The agent's own proposals for the file a card of `kind` changes (`channel`: whose, for a channel's) still waiting,
+/// oldest first, carried into its new one (`content`, made on `base`, the file as it is now): each brought onto the
+/// file as it is now, as an approval would write it, then merged with the new one, as git merges, both changes
+/// together. Where one clashes with the new one, or no longer applies to the file, the newer stands, and the card says
+/// so. (An agent proposing again means its latest wish: it never has to repeat what is still waiting.)
+async fn replacing(
+    state: &AppState,
+    kind: &str,
+    place: &Place,
+    channel: Option<Id>,
+    base: Option<&str>,
+    content: &str,
+) -> ApiResult<Replacing> {
+    let waiting: Vec<(Id, Option<String>, String)> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT r.request_id, p.base, p.content FROM agent_requests r
+                 JOIN instructions_proposals p ON p.request_id = r.request_id JOIN messages m ON m.id = r.message_id
+                 WHERE r.message_id = r.request_id AND r.kind = ?1 AND r.agent_id = ?2 AND r.state = 'pending'
+                   AND (?3 IS NULL OR m.channel_id = ?3)
+                 ORDER BY r.created_at, r.message_id",
+                (kind, place.agent.id, channel),
+            )
+            .await?;
+        let mut waiting = Vec::new();
+        while let Some(row) = rows.next().await? {
+            waiting.push((row.id(0)?, row.get(1)?, row.get(2)?));
+        }
+        waiting
+    };
+    let mut carried = content.to_owned();
+    let mut clashed = false;
+    for (_, old_base, old_content) in &waiting {
+        let old_now = match crate::instructions::resolve(base, old_base.as_deref(), old_content) {
+            Ok((_, Some(text))) => text,
+            // (Its change was made meanwhile: nothing left to carry.)
+            Ok((_, None)) => continue,
+            Err(_) => {
+                clashed = true;
+                continue;
+            }
+        };
+        match crate::instructions::merge(base.unwrap_or_default(), &old_now, &carried) {
+            Some(merged) => carried = merged,
+            None => clashed = true,
+        }
+    }
+    let said = match (waiting.len(), clashed) {
+        (0, _) => String::new(),
+        (_, false) => "\nIt replaces my proposal still waiting for this file, and carries its changes too.\n".to_owned(),
+        (_, true) => "\nIt replaces my proposal still waiting for this file. Where the two clashed, this one stands.\n".to_owned(),
+    };
+    Ok(Replacing { content: carried, replaced: waiting.into_iter().map(|(id, _, _)| id).collect(), said })
 }
 
 /// Posts the card of commits held for their authorship (see `work::authorship`; `action`: its title, `summary`: what
@@ -454,9 +542,10 @@ async fn record(
     Ok(message_id)
 }
 
-/// Records a request's outcome (`allowed`, `denied`, or `outdated` for a proposal or held commits), by `by` if someone
-/// decided, unless it has one already, and says it at the end of each of its cards' texts (what transcripts and
-/// notifications read): `said`, else the usual words. Answers whether this was it: the first decision wins.
+/// Records a request's outcome (`allowed`, `denied`, `outdated` for a proposal or held commits, or `replaced` for a
+/// proposal a newer one took the place of), by `by` if someone decided, unless it has one already, and says it at the
+/// end of each of its cards' texts (what transcripts and notifications read): `said`, else the usual words. Answers
+/// whether this was it: the first decision wins.
 async fn settle_saying(db: &Db, id: Id, outcome: &str, by: Option<&User>, said: Option<String>) -> ApiResult<bool> {
     let conn = db.conn().await;
     let changed = conn
@@ -721,6 +810,7 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
     let said = match recorded(db, id).await {
         Ok(Some((state, Some(by)))) if state == "allowed" => format!("{by} approved it already."),
         Ok(Some((state, Some(by)))) if state == "denied" => format!("{by} denied it already."),
+        Ok(Some((state, _))) if state == REPLACED => "A newer proposal for the same file replaced it.".to_owned(),
         Ok(Some((state, _))) if state == "outdated" => format!(
             "{} changed since it was proposed, and the proposal clashes with the change: it no longer applies.",
             crate::work::INSTRUCTIONS
@@ -1188,8 +1278,7 @@ mod tests {
         let proposed = |base: &'static str, content: &'static str| {
             let (state, place) = (state.clone(), place.clone());
             async move {
-                let diff = crate::instructions::diff(base, content);
-                propose(&state, &place, &diff, Some(base), content).await.unwrap()
+                propose(&state, &place, Some(base), content).await.unwrap()
             }
         };
         let decide_as = |who: &User, id: Id, allow: bool| {
@@ -1273,6 +1362,83 @@ mod tests {
     }
 
 
+    #[tokio::test]
+    async fn a_new_proposal_replaces_the_agents_own_still_waiting_and_carries_its_changes() {
+        let _cards = CARDS_IN_TESTS.lock().await;
+        let data = std::env::temp_dir().join(format!("polybius-proposal-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let layout = crate::layout::Layout::within(&data);
+        std::fs::create_dir_all(layout.root()).unwrap();
+        std::fs::write(layout.instructions(), "Be kind.\n").unwrap();
+        let state = crate::open_workspace(layout).await.unwrap();
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(
+                &format!("INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{u1}', 'ada', 'Ada', 'head', 0, 1), ('{u2}', 'claude', 'Claude', 'agent', 1, 2),
+                        ('{u3}', 'dee', 'Dee', 'agent', 1, 3);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{u1}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{u1}', 0), ('{c1}', '{u2}', 0),
+                                                                             ('{c1}', '{u3}', 0);",
+                    c1 = c(1),
+                    u1 = u(1),
+                    u2 = u(2),
+                    u3 = u(3),
+                ),
+            )
+            .await
+            .unwrap();
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, claude, dee) = (users[0].clone(), users[1].clone(), users[2].clone());
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let place = |agent: &User| Place { channel: general.clone(), thread_root: None, asker: ada.clone(), agent: agent.clone() };
+        let read = || std::fs::read_to_string(state.layout.instructions()).unwrap();
+        let state_of = |id: Id| {
+            let db = state.db.clone();
+            async move { recorded(&db, id).await.unwrap().unwrap().0 }
+        };
+        let waiting = || {
+            let (state, ada) = (state.clone(), ada.clone());
+            async move { waiting_for(&state, &ada).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+        };
+
+        // Claude proposes, then proposes again, each on the file as it is (as an agent writes its whole new version
+        // from its copy): one card waits, carrying both changes.
+        let first = propose(&state, &place(&claude), Some("Be kind.\n"), "Be kind.\nBe brief.\n").await.unwrap();
+        let second = propose(&state, &place(&claude), Some("Be kind.\n"), "Hello.\nBe kind.\n").await.unwrap();
+        assert_eq!(state_of(first).await, REPLACED);
+        assert_eq!(waiting().await, [second]);
+        let old = crate::chat::message_by_id(&state.db, first).await.unwrap().unwrap();
+        assert!(old.body.ends_with(&format!("Replaced by a newer proposal, which carries its changes: [the new card](/?m={second}).")), "{}", old.body);
+        assert!(matches!(decide_with(&state, &ada, first, true).await, Err(ApiError::Conflict(_))));
+        let new = crate::chat::message_by_id(&state.db, second).await.unwrap().unwrap();
+        assert!(new.body.contains("It replaces my proposal still waiting for this file, and carries its changes too."), "{}", new.body);
+        assert_eq!(new.permission.unwrap().summary, "@@ -1 +1,3 @@\n+Hello.\n Be kind.\n+Be brief.\n");
+        // Approved, it writes both.
+        assert_eq!(decide_with(&state, &ada, second, true).await.unwrap().0.state, "allowed");
+        assert_eq!(read(), "Hello.\nBe kind.\nBe brief.\n");
+
+        // Where the newer clashes with the one waiting, the newer stands, and its card says so.
+        let base = "Hello.\nBe kind.\nBe brief.\n";
+        let loud = propose(&state, &place(&claude), Some(base), "Hello.\nBe loud.\nBe brief.\n").await.unwrap();
+        let calm = propose(&state, &place(&claude), Some(base), "Hello.\nBe calm.\nBe brief.\n").await.unwrap();
+        assert_eq!((state_of(loud).await.as_str(), waiting().await), (REPLACED, vec![calm]));
+        let new = crate::chat::message_by_id(&state.db, calm).await.unwrap().unwrap();
+        assert!(new.body.contains("Where the two clashed, this one stands."), "{}", new.body);
+        // Another agent's proposal for the same file is its own card: neither replaces the other.
+        let dees = propose(&state, &place(&dee), Some(base), "Hello.\nBe kind.\nBe brief.\nBye.\n").await.unwrap();
+        assert_eq!(state_of(calm).await, "pending");
+        assert_eq!(waiting().await, [calm, dees]);
+        // Approved one after the other, the second is merged into what the first wrote: no clash.
+        assert_eq!(decide_with(&state, &ada, calm, true).await.unwrap().0.state, "allowed");
+        assert_eq!(decide_with(&state, &ada, dees, true).await.unwrap().0.state, "allowed");
+        assert_eq!(read(), "Hello.\nBe calm.\nBe brief.\nBye.\n");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// The cards of the request `id`: each card's id, its conversation and its text, in order.
     async fn copies(state: &AppState, id: Id) -> Vec<(Id, Id, String)> {
         let conn = state.db.conn().await;
@@ -1325,8 +1491,7 @@ mod tests {
         let (ada, bo, claude, cy) = (users[0].clone(), users[1].clone(), users[2].clone(), users[3].clone());
         let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let place = Place { channel: general, thread_root: None, asker: bo.clone(), agent: claude.clone() };
-        let diff = crate::instructions::diff("Be kind.\n", "Be kind.\nBe brief.\n");
-        let id = propose(&state, &place, &diff, Some("Be kind.\n"), "Be kind.\nBe brief.\n").await.unwrap();
+        let id = propose(&state, &place, Some("Be kind.\n"), "Be kind.\nBe brief.\n").await.unwrap();
 
         // One card in each head's own conversation with the agent, none where the work was asked, all one request.
         let cards = copies(&state, id).await;
@@ -1401,8 +1566,7 @@ mod tests {
         let proposed = |base: Option<&'static str>, content: &'static str| {
             let (state, place, engine) = (state.clone(), place.clone(), engine.clone());
             async move {
-                let diff = crate::instructions::diff(base.unwrap_or_default(), content);
-                propose_for_channel(&state, &place, &engine, &diff, base, content).await.unwrap()
+                propose_for_channel(&state, &place, &engine, base, content).await.unwrap()
             }
         };
         let id = proposed(None, "Test with cargo.\n").await;

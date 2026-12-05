@@ -516,8 +516,7 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
         if base.as_deref() == Some(content.as_str()) {
             continue;
         }
-        let diff = diff(base.as_deref().unwrap_or_default(), &content);
-        match crate::approvals::propose_for_channel(state, &place, &target, &diff, base.as_deref(), &content).await {
+        match crate::approvals::propose_for_channel(state, &place, &target, base.as_deref(), &content).await {
             Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} for #{} (request {id})", target.name),
             Err(e) => tracing::error!("The agent's proposal for #{}'s {INSTRUCTIONS} could not be posted: {e}", target.name),
         }
@@ -540,8 +539,7 @@ async fn offer_workspaces(state: &AppState, place: &crate::approvals::Place, con
     let own = crate::conduct::own_of(content, default);
     let put = base != Some(own);
     if put {
-        let diff = diff(base.unwrap_or_default(), own);
-        match crate::approvals::propose(state, place, &diff, base, own).await {
+        match crate::approvals::propose(state, place, base, own).await {
             Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
             Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
         }
