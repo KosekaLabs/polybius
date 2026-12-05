@@ -3275,6 +3275,8 @@ async function steps(page) {
 	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the
 	// sidebar is closed, as the red dot's does (nothing shows them then).
 	await test(page, "on a phone, a playing mark beats only while the sidebar shows it", async () => {
+		// (The beat is a touch screen's, a screen without hover: an engine that cannot be made one here has no beat.)
+		if (!(await page.eval(`matchMedia("(hover: none)").matches`))) throw new Unsupported("no touch screen's hover here")
 		const beat = `(() => { const m = document.querySelector(".side-row .play-mark"); m.classList.add("on"); const a = getComputedStyle(m).animationName; m.classList.remove("on"); return a })()`
 		assert.equal(await page.eval(`!!document.querySelector(".sidebar-pane.closed")`), true, "the sidebar closed in the conversation")
 		assert.equal(await page.eval(beat), "none", "the mark beats while the sidebar is closed")
