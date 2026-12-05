@@ -85,13 +85,10 @@ Commands:
                                server stopped); --as-is leaves one no start can end as it stands, its journal
                                removed and what it set aside put back where nothing stands, or drops the journal of
                                one taken to its end that a version from before journals ran on.
-  transcription                Says whether voice messages are transcribed (Parakeet Redux, on the processor), where
-                               that stands, and the busy file.
+  transcription                Says whether voice messages are transcribed (Parakeet Redux, on the processor), and
+                               where that stands.
   transcription on|off         Turns transcription on (the model downloaded if need be, and loaded) or off (it is let
                                go of).
-  transcription busy-file PATH|none
-                               While PATH is there (a training's marker, say), the model is not loaded, and voice
-                               messages wait for it.
   builds                       Lists the build folders Polybius cleans (the agent's and the updates'), what they
                                hold, and the last clean.
   builds clean [--dry-run]     Cleans them now: what was not used for a while, and what is over each folder's

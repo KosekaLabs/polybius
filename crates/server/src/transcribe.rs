@@ -398,7 +398,7 @@ async fn standing(state: &AppState) -> Standing {
     {
         return Standing::Failed { problem };
     }
-    worker::standing(state).await
+    worker::standing()
 }
 
 /// What the admins see.
@@ -406,7 +406,6 @@ async fn overview(state: &AppState) -> Transcription {
     Transcription {
         on: switched_on(state).await,
         stands: standing(state).await,
-        busy_file: worker::busy_file(state).await,
         corrections: corrections::kept(state).await,
         hints: hints::kept(state).await,
     }
@@ -493,11 +492,9 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
     match words {
         [] => {
             let switch = if switched_on(state).await { "on" } else { "off" };
-            let busy = worker::busy_file(state).await;
-            let busy = if busy.is_empty() { "none".to_owned() } else { busy };
             Ok(format!(
-                "Transcription: {switch} ({MODEL}, on the processor).\nNow: {}\nBusy file: {busy}.\nChange them with \
-                 `polybius transcription on|off` and `polybius transcription busy-file PATH|none`.",
+                "Transcription: {switch} ({MODEL}, on the processor).\nNow: {}\nChange it with `polybius transcription \
+                 on|off`.",
                 in_words(&standing(state).await),
             ))
         }
@@ -510,8 +507,7 @@ pub async fn command(state: &AppState, words: &[&str]) -> Result<String, String>
             }
             .into())
         }
-        ["busy-file", path] => worker::set_busy_file(state, path).await,
-        _ => Err("Usage: polybius transcription [on|off | busy-file PATH|none]".into()),
+        _ => Err("Usage: polybius transcription [on|off]".into()),
     }
 }
 
@@ -525,7 +521,6 @@ fn in_words(standing: &Standing) -> String {
         }
         Standing::Loading => "loading the model.".into(),
         Standing::Ready { held } => format!("ready, holding {held} MiB of memory."),
-        Standing::Busy => "the busy file is there: the model is not loaded, and voice messages wait.".into(),
         Standing::Failed { problem } => format!("{problem} (tried again shortly)."),
     }
 }

@@ -295,6 +295,8 @@ pub struct Store {
     pub space: Signal<Space>,
     /// Whether the person turned the suggestions in the message box off for themselves (`suggest`).
     pub suggestions_off: Signal<bool>,
+    /// One's past searches, the latest first (`search::history`), the same on every device of one's.
+    pub search_history: Signal<polybius_protocol::RecentSearches>,
     /// The workspaces one is in (this one among them), for the switcher.
     pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
@@ -348,9 +350,11 @@ pub struct Store {
     /// Counts the changes to the terminals on the server (one opened, closed or ended, from any device), so each device
     /// reads their list again.
     pub terminals_version: Signal<u32>,
-    /// Bumped whenever an agent's browser tabs change (`Event::BrowserTabsChanged`): its list, shown, is read again.
-    /// The agent whose tabs changed last (none yet), and how many changes there were.
-    pub browser_tabs_version: Signal<(Option<Id>, u32)>,
+    /// The browser tabs one may watch of each agent shown somewhere (its profile, its conversation's header or window),
+    /// read once for all of them, and again whenever the server says they changed (`browser_tabs::changed`).
+    pub browser_tabs: Signal<HashMap<Id, Vec<polybius_protocol::BrowserTab>>>,
+    /// The agent whose browser shows as a window in the stage (`browser_tabs::stage_window`), in a conversation with it.
+    pub browser_shown: Signal<Option<Id>>,
     /// The calls under way in one's conversations, by conversation (`calls.rs`).
     pub calls: Signal<HashMap<Id, polybius_protocol::Call>>,
     /// The call this page is in, if any.
@@ -458,6 +462,9 @@ pub struct Shown {
     pub target: Signal<Option<Id>>,
     /// Whether the list is to go to its end once its latest page is in (back to the latest, asked for).
     pub to_end: Signal<bool>,
+    /// Counts each time a thread is asked for or the pane closes: a thread's load shows only if it answers the latest
+    /// (one loading as the pane is closed, or another thread asked for, comes too late, and is dropped).
+    asked: Signal<u64>,
 }
 
 impl Shown {
@@ -477,11 +484,13 @@ impl Shown {
             loading_newer: create_signal(false),
             target: create_signal(None),
             to_end: create_signal(false),
+            asked: create_signal(0),
         }
     }
 
     /// Shows nothing any more (the thread's pane closes; another conversation opens).
     pub fn close(self) {
+        self.asked.set(self.asked.get_untracked().wrapping_add(1));
         self.more_before.set(false);
         self.more_after.set(false);
         self.target.set(None);
@@ -562,6 +571,7 @@ impl Store {
             channel_order: create_signal(Vec::new()),
             space: create_signal(Space::default()),
             suggestions_off: create_signal(false),
+            search_history: create_signal(polybius_protocol::RecentSearches::default()),
             workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
             invite: create_signal(None),
@@ -593,7 +603,8 @@ impl Store {
             comments_version: create_signal(0),
             archived_version: create_signal(0),
             terminals_version: create_signal(0),
-            browser_tabs_version: create_signal((None, 0)),
+            browser_tabs: create_signal(HashMap::new()),
+            browser_shown: create_signal(None),
             calls: create_signal(HashMap::new()),
             in_call: create_signal(None),
             devices_changed: create_signal((None, 0)),
@@ -700,9 +711,11 @@ impl Store {
         self.channel(id).is_some_and(|channel| access::may(&standing, act, Some(&channel)))
     }
 
-    /// Whether the person may do `act`, read without tracking (in an event's handler, or a view built once).
+    /// Whether the person may do `act`, read without tracking (in an event's handler, or a view built once). It needs
+    /// no reactive context, so it serves even where none is (a live event's, a timer's).
     pub fn may_untracked(&self, act: Act) -> bool {
-        untrack(|| self.may(act))
+        let powers = self.powers.get_untracked();
+        self.me.with_untracked(|me| me.as_ref().is_some_and(|me| access::may(&Standing::new(me, powers), act, None)))
     }
 
     /// Whether the person may watch the server's resources: an admin.
@@ -728,6 +741,30 @@ impl Store {
         spawn_local(async move {
             if let Ok(ids) = api::get::<Vec<Id>>("/api/admins").await {
                 admins.set(ids);
+            }
+        });
+    }
+
+    /// One's past searches as the server says them now, set only when they changed: the same searches told twice (the
+    /// answer to a search kept, then the live event of it) never draw the list anew, under a pointer about to press one.
+    pub fn set_search_history(&self, past: polybius_protocol::RecentSearches) {
+        if self.search_history.with_untracked(|now| *now != past) {
+            self.search_history.set(past);
+        }
+    }
+
+    /// Asks the server again whether the person has a terminal, as their powers change: taken away, it goes at once (and
+    /// with it the Server pill, when nothing else of the server is theirs); granted, it comes once the server says
+    /// terminals are on.
+    pub fn load_terminal(&self) {
+        let terminal = self.terminal;
+        if !self.may_untracked(Act::UseTerminal) {
+            terminal.set(false);
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(workspace) = api::get::<Workspace>("/api/workspace").await {
+                terminal.set(workspace.terminal);
             }
         });
     }
@@ -838,9 +875,13 @@ impl Store {
         self.channels.set(channels);
         self.space.set(workspace.space);
         let off = self.suggestions_off;
+        let searched = self.search_history;
         spawn_local(async move {
             if let Ok(suggestions) = api::get::<polybius_protocol::Suggestions>("/api/suggestions").await {
                 off.set(suggestions.off_for_me);
+            }
+            if let Ok(past) = api::get::<polybius_protocol::RecentSearches>("/api/search/history").await {
+                searched.set(past);
             }
         });
         // (The workspace the server answered is the one this page shows from now on, and the address says so.)
@@ -1216,6 +1257,8 @@ impl Store {
     /// a page at a time from the latest back to its first message (its pane shows it whole).
     pub fn open_thread(self, root: Id) {
         let Some(channel) = self.current.get_untracked() else { return };
+        let asked = self.thread.asked.get_untracked().wrapping_add(1);
+        self.thread.asked.set(asked);
         spawn_local(async move {
             let mut messages: Vec<Message> = Vec::new();
             loop {
@@ -1231,7 +1274,7 @@ impl Store {
                 }
             }
             // (Its first message is the thread's.)
-            if self.current.get_untracked() == Some(channel) {
+            if self.current.get_untracked() == Some(channel) && self.thread.asked.get_untracked() == asked {
                 self.thread.show_thread(messages);
             }
         });
@@ -1511,9 +1554,7 @@ impl Store {
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
             // (Heard above, by `waiting::heard` and `tasks::heard`.)
             Event::WaitingChanged | Event::TasksChanged { .. } => {}
-            Event::BrowserTabsChanged { agent } => {
-                self.browser_tabs_version.update(|v| *v = (Some(agent), v.1.wrapping_add(1)));
-            }
+            Event::BrowserTabsChanged { agent } => crate::browser_tabs::changed(*self, agent),
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),
             Event::CallJoined { channel_id, leg, others } => crate::calls::joined(*self, channel_id, leg, &others),
@@ -1528,9 +1569,11 @@ impl Store {
             }
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::SuggestionsChanged(suggestions) => self.suggestions_off.set(suggestions.off_for_me),
+            Event::SearchHistory(past) => self.set_search_history(past),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();
+                self.load_terminal();
             }
             Event::AdminsChanged(ids) => {
                 if self.powers.get_untracked().admin {

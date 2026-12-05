@@ -473,6 +473,10 @@ pub struct PartyStatus {
     pub writing_to: Option<WritingTo>,
     #[serde(default)]
     pub thinking: bool,
+    /// An agent asked that waits for a place among the agents at work (as many are at work as the server's settings
+    /// allow): shown waiting, never thinking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     /// While a tool use of its own is under way in its turn, the kind of the latest begun.
     #[serde(default)]
     pub tool: Option<ToolUse>,
@@ -503,6 +507,7 @@ impl PartyStatus {
             activity: None,
             writing_to: None,
             thinking: false,
+            queued: false,
             tool: None,
             subagents: 0,
             on: Vec::new(),
@@ -800,8 +805,7 @@ pub const MAX_IDLE_COMPACT: u64 = 1_000_000;
 pub const DEFAULT_IDLE_COMPACT: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
-/// only field a `PUT` takes), where that stands now, the busy file the server's command line named (a path on the
-/// server, empty for none), the corrections applied to every transcript (set with `PUT
+/// only field a `PUT` takes), where that stands now, the corrections applied to every transcript (set with `PUT
 /// /api/transcription/corrections`), and the hints weighed as each is decoded (set with `PUT
 /// /api/transcription/hints`). One model only, Parakeet Redux, on the processor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -809,8 +813,6 @@ pub struct Transcription {
     pub on: bool,
     #[serde(default)]
     pub stands: Standing,
-    #[serde(default)]
-    pub busy_file: String,
     #[serde(default)]
     pub corrections: Vec<Correction>,
     #[serde(default)]
@@ -929,8 +931,6 @@ pub enum Standing {
     Loading,
     /// The model is loaded, its process holding this many MiB of memory, ready.
     Ready { held: u64 },
-    /// The busy file is there: the model is not loaded, and voice messages wait.
-    Busy,
     /// The model failed (what it said); it is tried again shortly.
     Failed { problem: String },
 }
@@ -2228,6 +2228,9 @@ pub enum Event {
     /// The one told turned their suggestions in the message box off, or on again (sent to them alone, so that every
     /// device of theirs follows at once).
     SuggestionsChanged(Suggestions),
+    /// The one told kept a search in their history, or forgot one or all: their latest searches now, the latest first
+    /// (sent to them alone, so that every device of theirs follows at once).
+    SearchHistory(RecentSearches),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
@@ -3081,6 +3084,27 @@ pub const BUILD_LIMITS_GB: [u32; 5] = [5, 10, 20, 50, 100];
 pub const DEFAULT_BUILD_LIMIT_GB: u32 = 20;
 pub const MAX_BUILD_LIMIT_GB: u32 = 10_000;
 
+/// What `GET /api/agents/at-once` answers (the admins only): how many agents may be at work at once on the server, all
+/// its workspaces together (`limit`: none, the default, for no limit), and how many are at work now. Changed, it applies
+/// at once; lowered, it stops no work under way: the next one waits until fewer are at work, and says so.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsAtOnce {
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub at_work: u32,
+}
+
+/// What `PUT /api/agents/at-once` takes (the admins only): the limit, or none for no limit.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct EditAgentsAtOnce {
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// The limits its menu offers beside "Unlimited"; the server takes any from 1 up (another kept shows in the menu too).
+pub const AGENTS_AT_ONCE: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+
 /// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3321,11 +3345,23 @@ pub struct SuggestFor {
     pub text: String,
 }
 
-/// What comes next, as suggested: the words to add after the text as they are (empty: nothing to suggest).
+/// What comes next, as suggested: the likeliest first, then the others, `SUGGESTED` at most (none: nothing to suggest).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
-    pub text: String,
+    #[serde(default)]
+    pub choices: Vec<SuggestedWord>,
 }
+
+/// One word suggested: as it shows (`word`: the word under way finished, or the next word), and what taking it adds
+/// after the text as it is (`rest`: the rest of the word under way, or the next word after a space where it needs one).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedWord {
+    pub word: String,
+    pub rest: String,
+}
+
+/// How many words are suggested at once, at most.
+pub const SUGGESTED: usize = 3;
 
 /// What `GET /api/agents/{id}/models` answers: the models an agent's own provider lists, those of them its harness
 /// cannot speak with yet (shown with why, never chosen), or why it could not be asked.
@@ -3568,6 +3604,10 @@ pub struct AgentJob {
     pub started_at: Timestamp,
     pub step: String,
     pub waiting: bool,
+    /// It waits for a place among the agents at work (as many are at work as the server's settings allow), not only
+    /// for its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 /// What `POST /api/agent/stop` takes: where the work to stop is (only a head may stop it).
@@ -3820,6 +3860,36 @@ pub struct SearchResults {
     pub messages: Vec<Message>,
     pub files: Vec<FoundFile>,
     pub commits: Vec<FoundCommit>,
+}
+
+/// A search one made, kept for them alone (on the server, so that every device of theirs lists it): its words, and when
+/// it was last made. `GET /api/search/history` lists them, the latest first (`RecentSearches`); `POST` keeps one,
+/// `DELETE` forgets one or all.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastSearch {
+    pub id: Id,
+    pub query: String,
+    pub searched_at: Timestamp,
+}
+
+/// One's latest searches, the latest first: `RECENT_SEARCHES` at most, and whether older ones are kept beyond them.
+/// `GET /api/search/history` gives them (with `?before=`, the next ones, older than that moment), as keeping or
+/// forgetting one answers (`Event::SearchHistory` too). Every search is kept until its person forgets it: these are
+/// only what is listed at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentSearches {
+    pub searches: Vec<PastSearch>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+/// How many of one's past searches are listed at a time (`RecentSearches`): the rest follow on asking.
+pub const RECENT_SEARCHES: usize = 30;
+
+/// A search to keep in one's history (`POST /api/search/history`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepSearch {
+    pub query: String,
 }
 
 /// A file of a channel's repository found by a search: its path, and the first line holding the words, if its content

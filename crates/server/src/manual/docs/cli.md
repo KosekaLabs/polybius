@@ -189,15 +189,11 @@ Sets where the archive is, a folder of Polybius's own (`none`: no archive, and a
 
 ### `polybius transcription`
 
-Says whether voice messages are transcribed (Parakeet Redux, on the processor), where that stands, and the busy file.
+Says whether voice messages are transcribed (Parakeet Redux, on the processor), and where that stands.
 
 ### `polybius transcription on|off`
 
 Turns transcription on (the model downloaded if need be, and loaded) or off (it is let go of).
-
-### `polybius transcription busy-file PATH|none`
-
-While `PATH` exists (a training's marker, say), the model is not loaded, and voice messages wait for it. `none`: no busy file.
 
 ### `polybius builds`
 

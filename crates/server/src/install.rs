@@ -162,7 +162,10 @@ impl Step {
 }
 
 /// The systemd unit of the service, for the installation `install` (its user's number `uid`, which systemd's `%U`
-/// does not follow `User=` for).
+/// does not follow `User=` for). At the processor's normal priority, never lowered (`Nice=`): its transcription worker
+/// inherits it, so voice messages come first, ahead of the agents' sessions it runs lower (`nice -n 10`) and the
+/// builds, tests and jobs it runs at the lowest. An update leaves the installed unit as it is: `polybius install`
+/// writes it again.
 pub fn unit(install: &Install, uid: u32) -> String {
     let user = install.user.as_deref().unwrap_or(USER);
     let program = install.program.join("bin/polybius");
@@ -180,7 +183,6 @@ pub fn unit(install: &Install, uid: u32) -> String {
          Environment=XDG_RUNTIME_DIR=/run/user/{uid}\n\
          ExecStart={program} serve\n\
          Restart=on-failure\n\
-         Nice=5\n\
          RuntimeDirectory=polybius\n\
          RuntimeDirectoryPreserve=yes\n\
          LogsDirectory=polybius\n\
@@ -756,6 +758,9 @@ mod tests {
             assert!(unit.lines().any(|l| l == line), "{line} not in:\n{unit}");
         }
         assert!(!unit.contains("ProtectHome") && !unit.contains("PrivateTmp"));
+        // Voice messages come first (2026-12-04): the service, and its transcription worker with it, keeps the
+        // processor's normal priority.
+        assert!(!unit.contains("Nice="), "{unit}");
         assert!(sudoers(&install).contains("%polybius-admins ALL=(polybius) NOPASSWD: /opt/polybius/bin/polybius"));
     }
 

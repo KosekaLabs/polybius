@@ -1,8 +1,8 @@
-//! Suggestions in the message box: as someone writes, grey words after the caret say what their next word may be, or
-//! the rest of the word under way, taken with Tab (or →), or a tap on them. No model writes them: they are counted from
-//! the person's own words, on the server, and the same words always give the same suggestion. They are on for everyone;
-//! each person may turn them off for themselves (their settings, Suggestions), and every device of theirs follows at
-//! once (`Event::SuggestionsChanged`). An agent has none.
+//! Suggestions in the message box: as someone writes, up to three words in pills above the box say what their next word
+//! may be, or how the word under way may end, the likeliest first, taken with a tap (or Tab, the likeliest). No model
+//! writes them: they are counted from the person's own words, on the server, and the same words always give the same
+//! suggestions. They are on for everyone; each person may turn them off for themselves (their settings, Suggestions),
+//! and every device of theirs follows at once (`Event::SuggestionsChanged`). An agent has none.
 //!
 //! - **What they learn from:** what the person wrote themselves: their messages, with their voice messages'
 //!   transcripts, never an agent's, nor one an agent wrote in their name, nor a card (a push, a pull request, a notice
@@ -13,10 +13,11 @@
 //!   its threads with it) and everywhere. The next word is the one that most often followed the last two written,
 //!   else the last one; a word under way is finished as the words it begins most often went on, then as the most
 //!   frequent of them. At each length the place comes first, then everywhere the person wrote; equal counts go to the
-//!   first in alphabetical order. A word written whole (it is the likeliest) is followed by the next one, after a
-//!   space. A word shows as the person writes it most: its capitals, at a sentence's start and elsewhere; a word begun
-//!   in capitals is finished in capitals. Words are compared as Unicode composes them (NFC), in lowercase, with every
-//!   apostrophe as one.
+//!   first in alphabetical order. The other words suggested come after the likeliest in the same order, each run and
+//!   place adding those the ones before did not find (`SUGGESTED` in all). A word written whole (it is the likeliest)
+//!   is followed by the next ones, after a space. A word shows as the person writes it most: its capitals, at a
+//!   sentence's start and elsewhere; a word begun in capitals is finished in capitals. Words are compared as Unicode
+//!   composes them (NFC), in lowercase, with every apostrophe as one.
 //! - **Kept:** in memory, for the whole installation (`Learned`; each workspace's `Live` reaches its own people's
 //!   through `Words`). A person's counts are learned from the database when first needed (their newest messages,
 //!   `LEARN_TOKENS` words at most), then kept current from every message posted, edited or deleted that `Live` sends
@@ -39,7 +40,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    EditSuggestions, Event, Id, Message, SuggestFor, Suggestion, Suggestions, Timestamp, words::words,
+    EditSuggestions, Event, Id, Message, SUGGESTED, SuggestFor, SuggestedWord, Suggestion, Suggestions, Timestamp, words::words,
 };
 use unicode_normalization::{IsNormalized, UnicodeNormalization, char::is_combining_mark, is_nfc_quick};
 
@@ -141,8 +142,8 @@ pub async fn suggest(
     let text = tail(&form.text, MAX_TEXT);
     // (Read into words before the counts are reached: every workspace's requests wait on them.)
     let Some(asked) = Asked::new(&text, &here, &elsewhere) else { return nothing() };
-    let text = state.live.words(|w| w.suggest(me.id, channel.id, &asked));
-    Ok(Json(Suggestion { text }))
+    let choices = state.live.words(|w| w.suggest(me.id, channel.id, &asked));
+    Ok(Json(Suggestion { choices }))
 }
 
 /// Makes sure the person's counts are held, learning them if they are not (unless another request is learning them
@@ -952,8 +953,9 @@ enum Level {
 /// The two words before, as keys (none for a shorter run, or none known: after a break).
 type Before<'a> = (Option<&'a str>, Option<&'a str>);
 
-/// What is suggested for `asked`, written in the conversation `channel_id`, from `counts`.
-fn answer(counts: &Counts, channel_id: Id, asked: &Asked<'_>) -> String {
+/// What is suggested for `asked`, written in the conversation `channel_id`, from `counts`: the likeliest words first,
+/// `SUGGESTED` at most (none: nothing).
+fn answer(counts: &Counts, channel_id: Id, asked: &Asked<'_>) -> Vec<SuggestedWord> {
     let place = counts.places.get(&channel_id).copied();
     let keys = &asked.written.keys;
     let before = keys.last().map_or(START_KEY, |k| &**k);
@@ -961,21 +963,45 @@ fn answer(counts: &Counts, channel_id: Id, asked: &Asked<'_>) -> String {
     // (After a break, nothing written before counts.)
     let around: Before<'_> = if before == BREAK_KEY { (None, None) } else { (further, Some(before)) };
     let typed = key_of(&asked.beginning);
-    let Some(word) = best(counts, place, asked, around, &typed) else { return String::new() };
-    if !typed.is_empty() && word == typed {
-        // The word is written whole: the next one, after a space.
+    // (One more than shown when a word is under way: the word typed whole, if it is among them, is none of them.)
+    let words = ranked(counts, place, asked, around, &typed, if typed.is_empty() { SUGGESTED } else { SUGGESTED + 1 });
+    let Some(first) = words.first() else { return Vec::new() };
+    if !typed.is_empty() && *first == typed {
+        // The word is written whole: the next ones, after a space.
         let further = around.1.filter(|b| *b != START_KEY);
-        let Some(next) = best(counts, place, asked, (further, Some(&word)), "") else { return String::new() };
-        return format!(" {}", form_of(counts, asked, &next, false));
+        return ranked(counts, place, asked, (further, Some(first.as_str())), "", SUGGESTED)
+            .into_iter()
+            .map(|next| {
+                let word = form_of(counts, asked, &next, false);
+                SuggestedWord { rest: format!(" {word}"), word }
+            })
+            .collect();
     }
-    let form = form_of(counts, asked, &word, before == START_KEY);
+    let at_start = before == START_KEY;
     if typed.is_empty() {
-        return if asked.space { format!(" {form}") } else { form };
+        return words
+            .into_iter()
+            .map(|key| {
+                let word = form_of(counts, asked, &key, at_start);
+                SuggestedWord { rest: if asked.space { format!(" {word}") } else { word.clone() }, word }
+            })
+            .collect();
     }
-    // (The rest of the word, after what is typed as typed; in capitals if it is begun in capitals.)
+    // (The rest of each word, after what is typed as typed; in capitals if it is begun in capitals. The word typed whole
+    // is no choice: it is there already.)
     let typed_chars = composed(&asked.beginning).chars().count();
-    let rest: String = form.chars().skip(typed_chars).collect();
-    if shouted(&asked.beginning) { rest.to_uppercase() } else { rest }
+    let shout = shouted(&asked.beginning);
+    words
+        .into_iter()
+        .filter(|key| *key != typed)
+        .take(SUGGESTED)
+        .map(|key| {
+            let form = form_of(counts, asked, &key, at_start);
+            let rest: String = form.chars().skip(typed_chars).collect();
+            let rest = if shout { rest.to_uppercase() } else { rest };
+            SuggestedWord { word: format!("{}{rest}", asked.beginning), rest }
+        })
+        .collect()
 }
 
 /// Whether a word is begun in capitals: two letters or more, every one a capital.
@@ -990,16 +1016,28 @@ fn shouted(word: &str) -> bool {
     letters >= 2
 }
 
-/// The likeliest word after `before` starting with `beginning` (a key): the longest run first, the place before
-/// everywhere at each length, a word alone only when something of it is typed.
-fn best(counts: &Counts, place: Option<u32>, asked: &Asked<'_>, before: Before<'_>, beginning: &str) -> Option<String> {
+/// The likeliest words after `before` starting with `beginning` (keys), `most` at most: the longest run first, the place
+/// before everywhere at each length, a word alone only when something of it is typed; each run and place adds the words
+/// the ones before did not find, the most counted first (of equal counts, the first in alphabetical order).
+fn ranked(
+    counts: &Counts,
+    place: Option<u32>,
+    asked: &Asked<'_>,
+    before: Before<'_>,
+    beginning: &str,
+    most: usize,
+) -> Vec<String> {
     let runs: [Option<Before<'_>>; 3] = [
         before.0.is_some().then_some(before),
         before.1.is_some().then_some((None, before.1)),
         (!beginning.is_empty()).then_some((None, None)),
     ];
+    let mut words: Vec<String> = Vec::new();
     for run in runs.into_iter().flatten() {
         for level in [Level::Here, Level::Everywhere] {
+            if words.len() == most {
+                return words;
+            }
             let mut found = HashMap::new();
             let at = match level {
                 Level::Here => place,
@@ -1013,13 +1051,20 @@ fn best(counts: &Counts, place: Option<u32>, asked: &Asked<'_>, before: Before<'
             for read in asked.texts(level) {
                 followers_in(read, run, beginning, &mut found);
             }
-            // (The most counted; of equal counts, the first in alphabetical order.)
-            if let Some((word, _)) = found.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))) {
-                return Some(word.to_owned());
+            let mut found: Vec<(&str, u32)> =
+                found.into_iter().filter(|(w, _)| !words.iter().any(|k| k.as_str() == *w)).collect();
+            // Only the few wanted are put in order: with one letter typed, thousands may match.
+            let order = |a: &(&str, u32), b: &(&str, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+            let wanted = most - words.len();
+            if found.len() > wanted {
+                found.select_nth_unstable_by(wanted, order);
+                found.truncate(wanted);
             }
+            found.sort_unstable_by(order);
+            words.extend(found.into_iter().map(|(word, _)| word.to_owned()));
         }
     }
-    None
+    words
 }
 
 /// The numbers of the words before, as the counts know them (none if one of them is unknown there).
@@ -1317,9 +1362,9 @@ impl Words<'_> {
         }
     }
 
-    /// What is suggested to `user` for `asked`, in the conversation `channel_id` (empty: nothing).
-    fn suggest(&mut self, user: Id, channel_id: Id, asked: &Asked<'_>) -> String {
-        let Some(held) = self.here().held.get_mut(&user) else { return String::new() };
+    /// What is suggested to `user` for `asked`, in the conversation `channel_id`, the likeliest first (none: nothing).
+    fn suggest(&mut self, user: Id, channel_id: Id, asked: &Asked<'_>) -> Vec<SuggestedWord> {
+        let Some(held) = self.here().held.get_mut(&user) else { return Vec::new() };
         held.used = Instant::now();
         answer(&held.counts, channel_id, asked)
     }

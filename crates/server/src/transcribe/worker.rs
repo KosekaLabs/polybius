@@ -2,11 +2,9 @@
 //!
 //! - **Resident**: while transcription is on, a process of its own (`polybius redux-worker`) loads the model (its
 //!   ternary weights kept packed, about 120 MB, the rest as 32-bit numbers) and keeps it; each voice message is a line
-//!   sent to it, its transcript a line back. One at a time, on two of the processor's cores, at the lowest priority:
-//!   the server's other work comes first. What it holds in memory is said in the settings.
-//! - **Not while the busy file is there**: a path on the server named with the command line (a training's marker while
-//!   it times itself, say), there and naming no process that ended (a line `pid <n>`). The worker ends while it is,
-//!   leaving the processor to what times itself, and starts again after; voice messages wait for it (`WAIT` at most).
+//!   sent to it, its transcript a line back. One at a time, on two of the processor's cores, at its normal priority:
+//!   a voice message comes first, ahead of the builds, tests and trainings that share the processor (all of them at
+//!   the lowest), and the model stays loaded whatever they do. What it holds in memory is said in the settings.
 //! - **A failure** (the model would not load, or the worker ended) is said in the settings, and the model is loaded
 //!   again after `AFTER_FAILURE`; a voice message that cannot be transcribed arrives without a transcript, and its
 //!   sender can write one.
@@ -25,23 +23,17 @@ use polybius_protocol::Standing;
 use serde::{Deserialize, Serialize};
 
 use super::{Engine, Heard, Word, boost::Boost};
-use crate::{
-    AppState,
-    db::{set_setting, setting},
-};
+use crate::AppState;
 
-/// The installation's setting naming the busy file (its name kept from when the model ran on a graphics card).
-const BUSY_FILE: &str = "transcription_card_busy_file";
 /// How long a voice message may take.
 const LONGEST: Duration = Duration::from_secs(15 * 60);
 /// How long the worker may take to load the model.
 const LOADING: Duration = Duration::from_secs(3 * 60);
-/// How often the worker is looked after: the switch, the busy file, the process.
+/// How often the worker is looked after: the switch, the process.
 const LOOK: Duration = Duration::from_secs(2);
 /// How long after a failure the model is loaded again.
 const AFTER_FAILURE: Duration = Duration::from_secs(60);
-/// How long a voice message waits for the worker (loading, or kept off by the busy file) before it arrives without a
-/// transcript.
+/// How long a voice message waits for the worker (loading) before it arrives without a transcript.
 const WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// The worker, while the model is loaded. Its lock is the one voice message at a time (and is held while it loads).
@@ -69,30 +61,8 @@ fn now() -> std::sync::MutexGuard<'static, Now> {
     NOW.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The busy file the command line named (empty for none).
-pub async fn busy_file(state: &AppState) -> String {
-    setting(&state.accounts, BUSY_FILE).await.ok().flatten().unwrap_or_default()
-}
-
-/// `polybius transcription busy-file PATH|none`.
-pub async fn set_busy_file(state: &AppState, path: &str) -> Result<String, String> {
-    let said = |e: crate::error::ApiError| e.to_string();
-    if path == "none" {
-        set_setting(&state.accounts, BUSY_FILE, None).await.map_err(said)?;
-        return Ok("No busy file: the model stays loaded.".into());
-    }
-    if !path.starts_with('/') {
-        return Err(format!("{path} is not a full path (it starts with /)."));
-    }
-    set_setting(&state.accounts, BUSY_FILE, Some(path)).await.map_err(said)?;
-    Ok(format!("While {path} is there, the model is not loaded, and voice messages wait for it."))
-}
-
 /// Where the worker stands now (transcription being on, the model downloaded).
-pub async fn standing(state: &AppState) -> Standing {
-    if busy(&busy_file(state).await) {
-        return Standing::Busy;
-    }
+pub fn standing() -> Standing {
     let now = now();
     match (&now.held, now.loading, &now.failed) {
         // (As it holds it now: the work of a voice message takes some more, for a while.)
@@ -101,19 +71,6 @@ pub async fn standing(state: &AppState) -> Standing {
         // (Loading, or between two looks.)
         _ => Standing::Loading,
     }
-}
-
-/// Whether the busy file says the machine is busy: there, and not naming a process that ended.
-fn busy(file: &str) -> bool {
-    if file.trim().is_empty() {
-        return false;
-    }
-    let Ok(text) = std::fs::read_to_string(file.trim()) else {
-        // (There but unreadable counts as there.)
-        return Path::new(file.trim()).exists();
-    };
-    let pid = text.lines().find_map(|l| l.strip_prefix("pid ")).and_then(|p| p.trim().parse::<u32>().ok());
-    pid.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
 /// The MiB of memory the process `pid` holds (its resident set), if it runs.
@@ -266,17 +223,13 @@ async fn next_look() {
 /// When the model was last let go of after a failure (it is not loaded again before `AFTER_FAILURE`).
 static FAILED_AT: Mutex<Option<tokio::time::Instant>> = Mutex::new(None);
 
-/// One look after the worker: it ends if transcription is off or the busy file is there, and starts otherwise (the
-/// model's files downloaded first).
+/// One look after the worker: it ends if transcription is off, and starts otherwise (the model's files downloaded
+/// first).
 pub async fn follow(state: &AppState) {
     let wanted = !super::by_command() && super::switched_on(state).await;
     if !wanted {
         release("transcription is off");
         now().failed = None;
-        return;
-    }
-    if busy(&busy_file(state).await) {
-        release("the busy file came");
         return;
     }
     let models = state.layout.models();
@@ -454,7 +407,7 @@ impl Held {
             Ok(Err(problem)) => Ok(Err(problem)),
             Err(problem) => {
                 end(self.0.take());
-                // (Unless the busy file or the switch ended it, which said why.)
+                // (Unless the switch ended it, which said why.)
                 if now().held.is_some() {
                     tracing::warn!("Transcription failed: {problem}");
                     failed(format!("it failed: {problem}"));
@@ -644,7 +597,7 @@ fn part_of(line: &str) -> Result<Result<Part, String>, String> {
     })
 }
 
-/// `polybius redux-worker <folder>`: loads the model in `folder`, at the lowest priority, says it is ready
+/// `polybius redux-worker <folder>`: loads the model in `folder`, at the server's own priority, says it is ready
 /// (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON), answering each on a line of its
 /// output, until its input ends.
 pub fn worker(args: &[String]) -> mabe::Result<()> {
@@ -658,8 +611,6 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         let [dir] = args else {
             return Err("Usage: polybius redux-worker FOLDER".to_owned());
         };
-        // SAFETY: a plain call on this process itself (`who` 0), which takes no pointer.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
         let engine = Engine::load(Path::new(dir)).map_err(|e| e.to_string())?;
         // (So the first voice message does not wait for what a first run sets up.)
         engine.transcribe(&vec![0.0; 16_000], &Boost::default()).map_err(|e| e.to_string())?;
@@ -1189,23 +1140,6 @@ pub(super) mod tests {
         drop(turn);
         drop(state);
         let _ = std::fs::remove_dir_all(data);
-    }
-
-    #[test]
-    fn a_busy_file_naming_an_ended_process_is_no_longer_busy() {
-        let dir = std::env::temp_dir().join(format!("polybius-busy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("busy.marker");
-        let name = file.to_string_lossy().into_owned();
-        assert!(!busy(""));
-        assert!(!busy(&name), "not there");
-        std::fs::write(&file, format!("pid {}\nstarted now\n", std::process::id())).unwrap();
-        assert!(busy(&name), "this process runs");
-        std::fs::write(&file, "pid 4000000000\n").unwrap();
-        assert!(!busy(&name), "no such process");
-        std::fs::write(&file, "started now\n").unwrap();
-        assert!(busy(&name), "no process named: there is enough");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A voice message recorded live whose rest the model never heard waited its whole time for it: transcribed whole

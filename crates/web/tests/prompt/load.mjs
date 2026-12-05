@@ -31,6 +31,7 @@ export function load(file, platform = "Linux x86_64") {
 	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/prompt.js"))
 	source += `\n;globalThis.__pbx = {${NAMES.map((name) => `${name}: typeof ${name} === "undefined" ? undefined : ${name}`).join(", ")}}\n`
 	const frames = []
+	const observers = []
 	const context = vm.createContext({
 		// (A window that keeps its listeners, for what is pressed with the focus outside the box.)
 		window: new FakeElement("window"),
@@ -44,7 +45,12 @@ export function load(file, platform = "Linux x86_64") {
 			paddingTop: "0px",
 			marginLeft: "0px",
 		}),
+		// (Each kept, with what it calls, for a test to say a size changed: `observers`.)
 		ResizeObserver: class {
+			constructor(callback) {
+				this.callback = callback
+				observers.push(this)
+			}
 			observe() {}
 			disconnect() {}
 		},
@@ -64,5 +70,6 @@ export function load(file, platform = "Linux x86_64") {
 	vm.runInContext(source, context, {filename: file})
 	context.__pbx.window = context.window
 	context.__pbx.frames = frames
+	context.__pbx.observers = observers
 	return context.__pbx
 }

@@ -1,7 +1,7 @@
 //! The voice messages' one player, above every view: a voice message playing goes on while the person opens another
 //! conversation, Files or the settings, and starting another stops it. Meanwhile the sidebar entry of the conversation
-//! it comes from shows a stop over its picture (a party's, for a direct conversation; a channel's; one's own, for notes
-//! to self), which stops it there, without opening the conversation.
+//! it comes from shows a small playing mark beside its name (a party's, for a direct conversation; a channel's; one's
+//! own, for notes to self), which stops it there, without opening the conversation; its picture is never covered.
 //!
 //! Each voice message remembers, for its listener alone, where they stopped (`voice_positions` on the server): saved
 //! when it is paused or stopped, every few seconds while it plays, when the knob is dragged, and as the page is hidden
@@ -764,6 +764,15 @@ impl Player {
     }
 }
 
+/// What a sidebar entry shows while a voice message from its conversation (its id read by `channel`) plays, on one look
+/// at the player: the keyboard's stop, a sibling before the entry's row (`stop_button`), and whose message plays from
+/// there, for the mark beside its name (`playing_mark`, drawn wherever its row draws the name).
+pub fn playing_controls(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> (View, ReadSignal<Option<Id>>) {
+    let player = use_context::<Player>();
+    let from = playing_from(player, channel);
+    (stop_button(store, player, from), from)
+}
+
 /// Which voice message plays from a conversation now: its sender, while one does (the conversation's id read by
 /// `channel`, none for an entry with no conversation yet).
 fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> ReadSignal<Option<Id>> {
@@ -776,24 +785,58 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
     })
 }
 
-/// The veil a sidebar entry's picture wears while a voice message from its conversation plays: the picture dimmed, a
-/// stop square in the accent over it, fading in and out. It goes inside the picture's frame (under a person's presence
-/// dot), with `stop_over_picture` as the button that stops it.
-pub fn stop_veil(channel: impl Fn() -> Option<Id> + 'static) -> View {
-    let player = use_context::<Player>();
-    let from = playing_from(player, channel);
+/// The mark beside a sidebar entry's name while a voice message from its conversation plays, as light as a recording's
+/// red dot (`attachments::recording_mark`): the recording's sound bars, small, in the accent (`ui::sound_bars`), which turn
+/// into a stop square under the pointer (on a touch screen, a stop square beating softly, as the red dot does). A press on it stops the message without opening the conversation (`mark_press`, in the
+/// entry's own press); the picture is never covered. For the keyboard and screen readers, `stop_button` beside the
+/// entry says and does the same.
+///
+/// Every entry has one, so a hidden mark holds next to nothing: its bars and its square are drawn only while it shows,
+/// and while it fades out (`ui::linger`, for its own fade), so that none of them costs the page a frame or a style while
+/// nothing plays. The mark itself keeps a layer of its own (`will-change` in `styles.css`), empty and of no size while
+/// hidden: without it, WebKit painted the whole sidebar again whenever the stage changed (the record button's chip, 30%
+/// slower, 2026-12-05).
+pub fn playing_mark(from: ReadSignal<Option<Id>>) -> View {
+    let (drawn, _) = crate::ui::linger(move || from.get(), PLAY_MARK_FADE_MS);
     view! {
-        span(class=move || if from.with(Option::is_some) { "voice-veil on" } else { "voice-veil" }, aria-hidden="true") {
-            (icon("bold/stop", "h-3.5 w-3.5"))
+        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true", data-press-own="") {
+            (if drawn.with(Option::is_some) {
+                view! { (crate::ui::sound_bars(true)) (icon("bold/stop", "h-3 w-3")) }
+            } else {
+                view! {}
+            })
         }
     }
 }
 
-/// The button over a sidebar entry's picture that stops the voice message playing from its conversation, there while
-/// one does: a sibling just before the entry's row (whose press would open the conversation). See `stop_veil`.
-pub fn stop_over_picture(store: Store, channel: impl Fn() -> Option<Id> + 'static) -> View {
+/// How long a playing mark takes to fade out (styles.css, `.play-mark`'s 0.2 s), its bars drawn until it has.
+const PLAY_MARK_FADE_MS: u32 = 200;
+
+/// What a press on a sidebar entry does first: one on its playing mark (`playing_mark`) stops the voice message playing,
+/// and says so (true), so that the entry's own press (opening the conversation) does nothing more.
+pub fn mark_press() -> impl Fn(&web_sys::MouseEvent) -> bool + Copy {
     let player = use_context::<Player>();
-    let from = playing_from(player, channel);
+    move |e: &web_sys::MouseEvent| {
+        let on_mark = on_playing_mark(e);
+        if on_mark {
+            player.stop();
+        }
+        on_mark
+    }
+}
+
+/// Whether a press lands on a voice message's playing mark (`playing_mark`) while it shows.
+pub fn on_playing_mark(e: &web_sys::Event) -> bool {
+    e.target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| el.closest(".play-mark.on").ok().flatten())
+        .is_some()
+}
+
+/// The button that stops the voice message playing from a sidebar entry's conversation, there while one does, for the
+/// keyboard and screen readers (a pointer presses the mark itself, `playing_mark`): unseen, a sibling just before the
+/// entry's row (whose press would open the conversation), its focus shown as a ring around the mark.
+fn stop_button(store: Store, player: Player, from: ReadSignal<Option<Id>>) -> View {
     let label = move || match from.get() {
         Some(author) if store.is_me(author) => tr("Stop your voice message").to_owned(),
         Some(author) => match store.user(author) {

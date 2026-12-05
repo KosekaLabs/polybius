@@ -31,6 +31,12 @@ const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
 // The other people, and the sign-up's passkey, stay in Chromium.
 const ENGINE = process.env.POLYBIUS_E2E_ENGINE || "chromium"
 const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E_ONLY) : null
+// The comparison with the live version (`tools/speed-vs-live.sh`): each speed step measures once, on both builds
+// alike, and holds no budget (a try measured again only when it is over budget would favour the slower build); a try
+// that breaks (something never showed) is made again, as it says nothing of speed.
+const COMPARING = !!process.env.POLYBIUS_E2E_COMPARE
+// The speed step's measures to take, if not all (a comparison bisecting one: names, by commas).
+const MEASURES = process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean)
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
@@ -52,6 +58,8 @@ let site = ""
 let unready = false
 const cleanups = []
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+// The median of `times`.
+const median = (times) => [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
 
 // ---- What it runs on ------------------------------------------------------------------------------------------------
 
@@ -295,6 +303,23 @@ function panicsIn(said) {
 	return lines.flatMap((line, i) => (/ panicked at /.test(line) ? [`${line.trim()} ${(lines[i + 1] || "").trim()}`] : []))
 }
 
+// A headless browser has no mouse, so it says it cannot hover (`(hover: none)`): the page's own rules for devices that
+// hover are made to apply, and those for devices that cannot are set aside, as on a computer with a mouse (until the page
+// is loaded again). The page's real rules, not a stand-in: what hovering costs is measured on them.
+const HOVERING = `(() => {
+	const all = (rules) => [...rules].flatMap((r) => (r.cssRules ? [r, ...all(r.cssRules)] : [r]))
+	for (const sheet of document.styleSheets) {
+		let rules
+		try { rules = sheet.cssRules } catch { continue }
+		for (const r of all(rules)) {
+			if (!(r instanceof CSSMediaRule)) continue
+			const text = r.media.mediaText
+			if (/\\(hover: *hover\\)/.test(text)) r.media.mediaText = text.replace(/\\(hover: *hover\\)/g, "all")
+			else if (/\\(hover: *none\\)/.test(text)) r.media.mediaText = "not all"
+		}
+	}
+	return true })()`
+
 // How busy the machine's processors are with other work than this test's, all of them together, over `ms` (0 to 1;
 // null where it cannot be read). This test and what it started (the server, the browser and its processes) do not
 // count: a page that keeps drawing would otherwise never let the machine look quiet.
@@ -455,11 +480,32 @@ const BLUR_PROBLEMS = `((within) => {
 		if (ls.display === "none" || ls.visibility === "hidden") { problems.push(what + ": its layer is not shown"); continue }
 		if (px(ls.opacity) < 1) problems.push(what + ": its layer is see-through")
 		if (ls.filter && ls.filter !== "none") problems.push(what + ": its layer has a filter")
-		// The glass's full blur under the tint, or that blur alone.
+		// The glass's full blur under the tint, or that blur alone; at rest, the tint (or nothing) and no blur.
 		const bf = ls.backdropFilter || ls.webkitBackdropFilter || "none"
-		const tinted = bf === full && ls.backgroundColor === tint
-		const untinted = bf === plain && clear(ls.backgroundColor)
-		if (!tinted && !untinted) problems.push(what + ": its layer is " + bf + " over " + ls.backgroundColor + ", not the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")")
+		const resting = field.hasAttribute("data-resting")
+		const tinted = (resting ? bf === "none" : bf === full) && ls.backgroundColor === tint
+		const untinted = (resting ? bf === "none" : bf === plain) && clear(ls.backgroundColor)
+		if (!tinted && !untinted) problems.push(what + (resting ? " (at rest)" : "") + ": its layer is " + bf + " over " + ls.backgroundColor + ", not " + (resting ? "the tint (" + tint + ") with no blur, nor nothing" : "the glass's blur (" + full + ") under the tint (" + tint + "), nor that blur alone (" + plain + ")"))
+		// At rest only while nothing of the scroller it floats over (its sibling .under-bars) passes under it: none of
+		// the scroller's children reaches under it. And at rest whenever the room the scroller leaves at that end (its
+		// padding) still covers the whole field: a bar blurs only over content, as blur.js keeps it as it scrolls.
+		const scroller = [...field.parentElement.children].find((c) => c !== field && c.classList.contains("under-bars"))
+		if (scroller && vertical) {
+			const f = field.getBoundingClientRect()
+			const s = scroller.getBoundingClientRect()
+			const ss = getComputedStyle(scroller)
+			const upper = direction === "to top"
+			const under = [...scroller.children].some((c) => {
+				const r = c.getBoundingClientRect()
+				return r.height > 0 && (upper ? r.top < f.bottom - 1 : r.bottom > f.top + 1)
+			})
+			const top = s.top + scroller.clientTop
+			const covered = upper
+				? top + px(ss.paddingTop) - scroller.scrollTop >= f.bottom - 1
+				: top + scroller.scrollHeight - px(ss.paddingBottom) - scroller.scrollTop <= f.top + 1
+			if (resting && under) problems.push(what + ": at rest while content passes under it")
+			if (!resting && covered) problems.push(what + ": blurs over the scroller's room alone, not at rest")
+		} else if (resting) problems.push(what + ": at rest over no scroller")
 		// From the field's near edge to its far edge.
 		const f = field.getBoundingClientRect(), l = layer.getBoundingClientRect()
 		const ends = vertical ? [[l.top, f.top], [l.bottom, f.bottom]] : [[l.left, f.left], [l.right, f.right]]
@@ -496,6 +542,8 @@ const BLUR_PROBLEMS = `((within) => {
 
 // Fails with every problem of the blur gradients shown (in `within`, a selector, else the whole page).
 async function blursFollowTheMethod(page, within) {
+	// (Two frames first: a bar's rest follows its scroller's sizes, which the browser reports before it next paints.)
+	await page.eval(`new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))`)
 	const problems = await page.eval(`${BLUR_PROBLEMS}(${within ? `document.querySelector(${JSON.stringify(within)})` : "null"})`)
 	assert.deepEqual(problems, [], `the blur gradients stray from blur.js's method:\n  ${problems.join("\n  ")}`)
 }
@@ -753,6 +801,22 @@ function api(page, method, path, body) {
 }
 
 async function steps(page) {
+	// Marks the element `selector` shown whose words (or label) are `words` (the first shown, with `words` null) as
+	// `data-e2e="name"`, to click it: the one marked so before loses its mark.
+	const mark = (selector, words, name) =>
+		page.until(
+			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
+				const words = ${JSON.stringify(words)}
+				const e = words === null ? shown[0] : shown.find((e) => e.textContent.trim() === words) || shown.find((e) => e.getAttribute("aria-label") === words);
+				if (!e) return null
+				for (const old of document.querySelectorAll('[data-e2e="${name}"]')) old.removeAttribute("data-e2e")
+				e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
+			words === null ? `${selector} to show` : `"${words}" to show`
+		)
+
+	// Whether a heading of the page reads `words`.
+	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
+
 	await test(page, "the first account is made with its passkey", () => signUp(page, "Ada Lovelace", "ada"))
 	// In another engine, the person goes on there, signed in with the session the passkey opened.
 	if (ENGINE !== "chromium" && !stopped) {
@@ -814,6 +878,70 @@ async function steps(page) {
 				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hello from the browser test")`,
 			"the message in the conversation"
 		)
+	})
+
+	// Search is a pill of its own, below the Server pill (the first account is an admin), and Ctrl K opens it from
+	// anywhere; its filters are icons alone; a search that served is kept, and listed while the field is empty.
+	await test(page, "search opens from its pill and Ctrl K, finds a message, and keeps the search", async () => {
+		const order = await page.eval(`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tasks-entry") ? "tasks" : null).filter(Boolean)`)
+		assert.deepEqual(order.slice(0, 2), ["server", "search"], `the pills' order: ${order}`)
+		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "search is still in the workspace's pill")
+		const searching = `${heading("Search")} && document.activeElement === document.querySelector(".search-field")`
+		await page.eval(`document.activeElement?.blur()`)
+		// (⌘ K where the page takes itself for a Mac's, as WebKit's does wherever it runs; Ctrl K elsewhere.)
+		const mac = await page.eval(`/Macintosh|Mac OS X/.test(navigator.userAgent)`)
+		await page.key("k", "KeyK", 75, mac ? 4 : 2)
+		await page.until(searching, "Search, opened by its shortcut, its field ready")
+		assert.ok(
+			await page.eval(`(() => { const s = [...document.querySelectorAll(".search-filters .segment")]; return s.length === 5 && s.every((b) => b.textContent.trim() === "" && b.getAttribute("aria-label") && b.querySelector(".icon, svg")) })()`),
+			"the filters are icons alone, each named"
+		)
+		await page.send("Input.insertText", {text: "browser test"})
+		await page.until(`[...document.querySelectorAll(".search-row")].some((r) => r.textContent.includes("Hello from the browser test"))`, "the message found")
+		await page.key("Enter", "Enter", 13)
+		await page.until(`(async () => { const r = await fetch("/api/search/history"); return r.ok && (await r.json()).searches.some((p) => p.query === "browser test") })()`, "the search kept")
+		// Emptied, the field lists the search kept; a press makes it again, its cross forgets it.
+		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
+		await page.key("Backspace", "Backspace", 8)
+		const past = `[...document.querySelectorAll(".search-past .search-row")].find((r) => r.textContent.trim() === "browser test")`
+		await page.until(`!!${past}`, "the search kept, listed while the field is empty", 10_000)
+		await page.eval(`${past}.setAttribute("data-e2e", "past-search")`)
+		await page.click('[data-e2e="past-search"]')
+		await page.until(`document.querySelector(".search-field").value === "browser test" && [...document.querySelectorAll(".search-row")].some((r) => r.textContent.includes("Hello from the browser test"))`, "the search made again")
+		const {said: kept} = await api(page, "GET", "/api/search/history")
+		assert.deepEqual(kept?.searches?.map((p) => p.query), ["browser test"], "the server keeps it once")
+		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
+		await page.key("Backspace", "Backspace", 8)
+		await page.until(`!!${past}`, "the search listed again")
+		await page.click(".search-past .search-forget")
+		await page.until(`!document.querySelector(".search-past")`, "the search forgotten")
+		// Kept elsewhere (another device of the person's), searches show here at once; Clear forgets them all.
+		for (const query of ["plans", "release day"]) assert.ok((await api(page, "POST", "/api/search/history", {query})).status < 300, `"${query}" not kept`)
+		await page.until(`document.querySelectorAll(".search-past").length === 2`, "the searches kept elsewhere, shown")
+		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
+		await page.click('[data-e2e="search-clear"]')
+		await page.until(`!document.querySelector(".search-past")`, "the searches cleared")
+		// Every search is kept, the latest listed: Show more lists the older ones.
+		for (let n = 0; n <= 30; n++) assert.ok((await api(page, "POST", "/api/search/history", {query: `older ${n}`})).status < 300, `"older ${n}" not kept`)
+		const more = `[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Show more")`
+		await page.until(`document.querySelectorAll(".search-past").length === 30 && !!${more}`, "the latest 30 searches, and Show more")
+		await page.eval(`${more}.setAttribute("data-e2e", "search-more")`)
+		await page.click('[data-e2e="search-more"]')
+		await page.until(`document.querySelectorAll(".search-past").length === 31 && !${more} && document.querySelector(".search-past:last-child")?.textContent.includes("older 0")`, "the oldest search, shown by Show more")
+		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
+		await page.click('[data-e2e="search-clear"]')
+		await page.until(`!document.querySelector(".search-past")`, "the searches cleared again")
+		const {said: left} = await api(page, "GET", "/api/search/history")
+		assert.deepEqual(left, {searches: [], more: false}, "the server still keeps searches once cleared")
+		// Back to the conversation; the pill opens Search too.
+		await page.key("Escape", "Escape", 27)
+		await page.until(`!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0`, "the conversation again")
+		await page.click(".search-pill")
+		await page.until(searching, "Search, opened from its pill")
+		await page.key("Escape", "Escape", 27)
+		await page.until(`!!document.querySelector(".pbx-editor") && document.querySelector(".pbx-editor").getClientRects().length > 0`, "the conversation once more")
 	})
 
 	// The sidebar docked on a computer has no blur behind it: its glass paints the window's wash as the blur shows it,
@@ -904,9 +1032,8 @@ async function steps(page) {
 		)
 
 	await test(page, "a message is edited, and says it was", async () => {
-		// (A headless browser has no mouse, so it says it cannot hover, and a message shows its tools on hover only where
-		// one can: here, as on a computer with a mouse.)
-		await page.eval(`(() => { const s = document.createElement("style"); s.textContent = ".msg:hover > .glass.msg-actions { opacity: 1; pointer-events: auto; transform: none }"; document.head.append(s) })()`)
+		// (A message shows its tools on hover only where one can: here, as on a computer with a mouse.)
+		await page.eval(HOVERING)
 		await message("Hello from the browser test", "hello")
 		await page.hover('[data-e2e="hello"] .message-body')
 		await page.click('[data-e2e="hello"] button[aria-label="Edit"]')
@@ -1014,6 +1141,28 @@ async function steps(page) {
 		}
 	})
 
+	// The Server pill is the server's alone: a head who is no admin (Bo, made one for a moment) gets the workspace's gear,
+	// never the Server pill, and a member neither; the server refuses its views to both.
+	await test(page, "a head who is no admin sees the workspace's settings, never the Server pill", async () => {
+		const {said} = await api(page, "GET", "/api/workspace")
+		const id = said?.users?.find((u) => u.username === "bo")?.id
+		assert.ok(id, "Bo is not in the workspace")
+		const server = `!document.querySelector(".server-pill")`
+		assert.ok(await bo.eval(`${server} && !document.querySelector(".workspace-gear")`), "a member sees the Server pill or the workspace's gear")
+		const made = await api(page, "PUT", `/api/parties/${id}/head`, {head: true})
+		assert.ok(made.status < 300, `Bo was not made a head (${made.status})`)
+		try {
+			await bo.until(`!!document.querySelector(".workspace-gear")`, "the workspace's gear, on Bo's page once a head")
+			assert.ok(await bo.eval(server), "a head who is no admin sees the Server pill")
+			const refused = await api(bo, "GET", "/api/agents/at-once")
+			assert.equal(refused.status, 403, "a head who is no admin reads the server's settings")
+		} finally {
+			const back = await api(page, "PUT", `/api/parties/${id}/head`, {head: false})
+			assert.ok(back.status < 300, `Bo was not made a member again (${back.status})`)
+		}
+		await bo.until(`!document.querySelector(".workspace-gear")`, "the gear gone once Bo is a member again")
+	})
+
 	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
 	const partyRow = (on, name, tag) =>
 		on.until(
@@ -1061,7 +1210,7 @@ async function steps(page) {
 				"Ada's message, on Bo's page"
 			)
 			// (Bo's page too shows a message's tools on hover, as the steps before made Ada's.)
-			await bo.eval(`(() => { const s = document.createElement("style"); s.textContent = ".msg:hover > .glass.msg-actions { opacity: 1; pointer-events: auto; transform: none }"; document.head.append(s) })()`)
+			await bo.eval(HOVERING)
 			await bo.hover('[data-e2e="private"] .message-body')
 			await bo.click('[data-e2e="private"] button[aria-label="Reply in a thread"]')
 			await bo.until(`!!document.querySelector(".thread-pane .pbx-editor")`, "the thread, on Bo's page")
@@ -1242,6 +1391,68 @@ async function steps(page) {
 		await page.until(`!!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to play")
 		await page.click('[data-e2e="voice"] .voice-chip-play')
 		await page.until(`!document.querySelector('[data-e2e="voice"][data-playing]')`, "it to pause")
+		// While it plays, the channel's entry in the sidebar shows a playing mark beside its name, after its picture, which
+		// nothing covers: what stands at the picture's middle is the picture itself, wholly opaque.
+		const mark = `[...document.querySelectorAll(".side-row .play-mark.on")].find((m) => m.getClientRects().length > 0)`
+		const playing = `!!document.querySelector('[data-e2e="voice"][data-playing]')`
+		const play = async () => {
+			await page.click('[data-e2e="voice"] .voice-chip-play')
+			await page.until(`${playing} && !!${mark}`, "the playing mark beside the channel's name")
+		}
+		await play()
+		assert.ok(await page.eval(`!!${mark}.querySelector(".rec-bars") && [...document.querySelectorAll(".play-mark > .rec-bars")].every((b) => b.parentElement.matches(".on"))`), "only a playing mark draws its bars")
+		assert.ok(
+			await page.eval(`(() => { const m = ${mark}, row = m.closest(".side-row"), face = row.querySelector(".ring-frame")
+				if (!face || !(m.compareDocumentPosition(face) & Node.DOCUMENT_POSITION_PRECEDING)) return false
+				const r = face.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+				if (!at || !face.contains(at)) return false
+				for (let e = at; e && e !== row; e = e.parentElement) if (getComputedStyle(e).opacity !== "1") return false
+				return true })()`),
+			"the mark stands after the picture, which nothing covers"
+		)
+		// The keyboard's way: the unseen button before the entry, focused, Enter stops it; the conversation stays. (Focused
+		// as the keyboard reaches it, its focus showing: a button focused otherwise lets Enter send the message box's
+		// words, and Gecko shows the focus of a button focused by a script only when asked to.)
+		await page.eval(`document.querySelector(".voice-stop.on").focus({focusVisible: true})`)
+		await page.key("Enter", "Enter", 13)
+		await page.until(`!${playing} && !${mark}`, "the voice message stopped from the keyboard")
+		// (A hidden mark holds nothing, every entry having one: its bars and its square go once it has faded out.)
+		await page.until(`[...document.querySelectorAll(".play-mark:not(.on)")].every((m) => !m.children.length)`, "the hidden marks empty once faded")
+		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
+		// A press on the mark, from another view than the conversation (the settings): it stops the message, and opens
+		// nothing (the conversation stays away).
+		await play()
+		const own = ".side-foot .settings-button"
+		const inSettings = `document.querySelector(${JSON.stringify(own)})?.getAttribute("aria-pressed") === "true"`
+		await page.click(own)
+		await page.until(inSettings, "the settings")
+		assert.ok(await page.eval(`${playing} && !!${mark}`), "the voice message ended before its mark was pressed: it is too short for this step")
+		await page.eval(`${mark}.setAttribute("data-e2e", "play-mark")`)
+		await page.click('[data-e2e="play-mark"]')
+		await page.until(`!${playing} && !${mark}`, "the voice message stopped from its mark")
+		await sleep(300)
+		assert.ok(await page.eval(inSettings), "the press on the mark opened the conversation")
+		await page.click(own)
+		await page.until(`!(${inSettings}) && !!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`, "the conversation again")
+		// (The pointer away from one's own pill, over a word of the sidebar that shows nothing under it: left there, the
+		// pill and its gear stay lit by it, which the steps after measure.)
+		await page.hover(".side-heading .section-label")
+	})
+
+	// A pane's bar blurs only while content passes under it (blur.js, `restOver`): at rest, its tint alone, and its
+	// blur back as soon as the list scrolls under it. (The sidebar's list made long by room at its foot: its rows then
+	// pass under the header, never over the foot.)
+	await test(page, "a pane's bar blurs only while content passes under it", async () => {
+		const nav = `document.querySelector(".sidebar-pane nav.under-bars")`
+		const bar = (which) => `document.querySelector(".sidebar-pane .pane-blur.${which}")`
+		await page.until(`${nav}?.scrollTop === 0 && ${bar("upper")}?.hasAttribute("data-resting")`, "the sidebar's header at rest over the list's top")
+		await blursFollowTheMethod(page, ".sidebar-pane")
+		await page.eval(`(${nav}.style.paddingBottom = "3000px", ${nav}.scrollTop = 40, true)`)
+		await page.until(`!${bar("upper")}.hasAttribute("data-resting") && ${bar("lower")}.hasAttribute("data-resting")`, "the header's blur back as the rows pass under it, the foot still at rest")
+		await blursFollowTheMethod(page, ".sidebar-pane")
+		await page.eval(`(${nav}.scrollTop = 0, ${nav}.style.paddingBottom = "", true)`)
+		await page.until(`${bar("upper")}.hasAttribute("data-resting")`, "the header at rest again at the list's top")
+		await blursFollowTheMethod(page, ".sidebar-pane")
 	})
 
 	// (The transcript menu's header lost its blur, and the Files pane's tools stood over a tint alone,
@@ -1422,12 +1633,13 @@ async function steps(page) {
 
 	// (On a computer, a voice message started with the record key, from anywhere on the page, is picked in the box
 	// while it records and stays picked once it is in: Delete throws it away at once.)
+	// The record key (AltGr) tapped once: pressed, then let go.
+	const tap = async () => {
+		await page.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+		await sleep(40)
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
+	}
 	await test(page, "the record key records a voice message, picked from start to end", async () => {
-		const tap = async () => {
-			await page.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
-			await sleep(40)
-			await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "AltGraph", code: "AltRight", windowsVirtualKeyCode: 18})
-		}
 		// (The focus elsewhere: on the conversation.)
 		await page.eval(`document.activeElement?.blur()`)
 		await tap()
@@ -1445,24 +1657,16 @@ async function steps(page) {
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
 	})
 
-	// Marks the element `selector` shown whose words (or label) are `words` as `data-e2e="name"`, to click it.
-	const mark = (selector, words, name) =>
-		page.until(
-			`(() => { const shown = [...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => e.getClientRects().length > 0 && !e.closest("[inert]"));
-				const e = shown.find((e) => e.textContent.trim() === ${JSON.stringify(words)}) || shown.find((e) => e.getAttribute("aria-label") === ${JSON.stringify(words)});
-				if (!e) return null; e.setAttribute("data-e2e", ${JSON.stringify(name)}); return true })()`,
-			`"${words}" to show`
-		)
 
-	// Whether a heading of the page reads `words`.
-	const heading = (words) => `[...document.querySelectorAll("h1")].some((h) => h.textContent.trim() === ${JSON.stringify(words)})`
-
-	// (What the person wrote comes back grey as they write it again: the rest of the word under way, then the next word,
-	// followed as typed and taken with Tab; none once they turn them off in their settings, and back once on again.)
-	await test(page, "suggestions show in the box, followed as typed and taken with Tab", async () => {
+	// (What the person wrote comes back as they write it again, as pills above the box: how the word under way ends, then
+	// the next word, followed as typed, taken with Tab or a click, a comma taking a taken word's space; none once
+	// they turn them off in their settings, and back once on again.)
+	await test(page, "suggested words show as pills above the box, followed as typed and taken", async () => {
 		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
-		const ghost = `document.querySelector(".pbx-ghost:not([hidden]) .pbx-ghost-text")?.textContent`
+		const row = `document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`
+		const likeliest = `${row}?.querySelector(".pbx-suggest-pill[data-likeliest]")?.textContent`
 		const editor = `document.querySelector(".pbx-editor")`
+		const text = `${editor}.textContent.replace(/\\u00a0/g, " ")`
 		const empty = async () => {
 			for (let i = 0; i < 60 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
 			await page.until(`${editor}.textContent === ""`, "the box emptied")
@@ -1485,14 +1689,27 @@ async function steps(page) {
 		await page.click(".pbx-editor")
 		await page.key("End", "End", 35)
 		await page.send("Input.insertText", {text: "Shall we me"})
-		await page.until(`${ghost} === "et"`, "the rest of the word under way")
+		await page.until(`${likeliest} === "meet"`, "the word under way, finished, as the likeliest pill")
+		// Above the box, outside its text (the text never laid out again for them), once they have come in; the one glass.
+		await page.until(`${row}.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the pills come in")
+		await glassIsOneMaterial(page, ".composer-zone .pbx-suggest")
+		const placed = await page.eval(`(() => {
+			const pills = ${row}.getBoundingClientRect()
+			const box = ${row}.closest(".pbx").getBoundingClientRect()
+			return {above: pills.bottom <= box.top + 1, apart: !${row}.closest(".pbx-layer"), grown: !!${editor}.style.minHeight}
+		})()`)
+		assert.deepEqual(placed, {above: true, apart: true, grown: false}, "the pills' place")
 		await page.key("Tab", "Tab", 9)
-		await page.until(`${editor}.textContent.trim() === "Shall we meet"`, "the word taken")
-		await page.until(`${ghost} === " at"`, "the next word, after a space")
-		await page.send("Input.insertText", {text: " a"})
-		await page.until(`${ghost} === "t"`, "the rest of it, as typed")
-		await page.key("Tab", "Tab", 9)
-		await page.until(`${editor}.textContent.trim() === "Shall we meet at"`, "the suggestion taken")
+		await page.until(`${text} === "Shall we meet "`, "the word taken, a space after it")
+		await page.until(`${likeliest} === "at"`, "the next word")
+		await page.send("Input.insertText", {text: "a"})
+		await page.until(`${likeliest} === "at" && ${row}.querySelectorAll(".pbx-suggest-pill").length === 1`, "the words that still fit, as typed")
+		await page.eval(`${row}.querySelector(".pbx-suggest-pill[data-likeliest]").setAttribute("data-e2e", "pill")`)
+		await page.click('[data-e2e="pill"]')
+		await page.until(`${text} === "Shall we meet at "`, "the pill's word taken")
+		assert.ok(await page.eval(`document.activeElement === ${editor}`), "the box keeps the focus")
+		await page.send("Input.insertText", {text: ","})
+		await page.until(`${text} === "Shall we meet at, "`, "the comma in the space's place")
 		await empty()
 		// Turned off in the settings: no words show, and none are asked of the server.
 		await switchTo(false)
@@ -1503,9 +1720,9 @@ async function steps(page) {
 			const typed = await page.eval(`performance.now()`)
 			const asked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
 			// (The box asks once typing pauses: with twice that pause gone by, it would have.)
-			await page.until(`${asked} > 0 || !!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${typed} > 1000`, "the box's pause gone by")
+			await page.until(`${asked} > 0 || !!${row} || performance.now() - ${typed} > 1000`, "the box's pause gone by")
 			assert.equal(await page.eval(asked), 0, "a suggestion asked of the server once off")
-			assert.ok(await page.eval(`!document.querySelector(".pbx-ghost:not([hidden])")`), "a suggestion shown once off")
+			assert.ok(await page.eval(`!${row}`), "a suggestion shown once off")
 			await empty()
 		} finally {
 			// On again: the words come back.
@@ -1513,7 +1730,7 @@ async function steps(page) {
 		}
 		await page.click(".pbx-editor")
 		await page.send("Input.insertText", {text: "Shall we me"})
-		await page.until(`${ghost} === "et"`, "the words back once on again")
+		await page.until(`${likeliest} === "meet"`, "the words back once on again")
 		await empty()
 	})
 
@@ -1903,8 +2120,15 @@ async function steps(page) {
 		for (let i = 0; i < 60; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `${i}: ${bodies[i % bodies.length]}`, thread_root: null})
 		await page.until(`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("59: "))`, "the messages shown")
 		await page.click(".pbx-editor")
+		// Nothing moves out of sight for ever: an animation that never ends, running where nothing shows it (in a hidden
+		// element, or one faded to nothing), costs every frame, typing and scrolling included, as a hidden mark's bars
+		// did in each sidebar entry. (Something coming in, faded from nothing for a moment, ends: the suggested words'
+		// pills as the box is focused. Not while comparing with the live version, which is measured as it is.)
+		if (!COMPARING) {
+			const unseen = await page.eval(`document.getAnimations().filter((a) => a.playState === "running" && a.effect?.target instanceof Element && a.effect.getComputedTiming().endTime === Infinity).map((a) => a.effect.target).filter((t) => { for (let e = t; e; e = e.parentElement) { const s = getComputedStyle(e); if (s.visibility === "hidden" || s.opacity === "0") return true } return false }).map((t) => t.closest("[class]")?.getAttribute("class") || t.tagName)`)
+			assert.deepEqual([...new Set(unseen)], [], "animations run out of sight")
+		}
 		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
-		const median = (times) => [...times].sort((a, b) => a - b)[Math.floor(times.length / 2)]
 		const keys = async (key, code, keyCode, text) => {
 			const times = []
 			for (let k = 0; k < 15; k++) {
@@ -1977,16 +2201,17 @@ async function steps(page) {
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
 			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
-			// in its placeholder's place: a change of the box's own, which lays it out once, whatever the conversation
-			// does. Its answer came in the middle of the scroll. The scroll is measured once they show, or could have.)
+			// above it (the live version compared, in its placeholder's place): a change of the box's own, whatever the
+			// conversation does. Its answer came in the middle of the scroll. The scroll is measured once they show, or
+			// could have.)
 			const erased = await page.eval(`performance.now()`)
-			await page.until(`!!document.querySelector(".pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
+			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden]), .pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
 			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
 			console.log(`  speed: typing=${typing} caret=${caret} scroll=${scroll.ms} erasing=${erasing}`)
-			if (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0) break
+			if (COMPARING || (typing <= BUDGET.typing && caret <= BUDGET.caret && erasing <= BUDGET.erasing && scroll.ms <= BUDGET.scroll && scroll.layouts === 0)) break
 			if (attempt === 3) assert.fail(`the app is slow: ${said}`)
 		}
 		// The letters typed to measure go, so the next steps find the box empty (it keeps a draft through a reload).
@@ -1995,6 +2220,273 @@ async function steps(page) {
 		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
 		await page.key("Backspace", "Backspace", 8)
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied after measuring")
+	})
+
+	// The app reacts quickly: what a person does shows on screen within a budget, from the input to the frame that
+	// shows it (timed in the page: from the moment of the event the page answers, as the page took it in, to the frame
+	// after the one that drew the change, so that its drawing is counted whole), the median of several tries: a message, a pill and a button hovered; the header's toggle pressed (the press itself, apart from
+	// its pill's slide); a view brought into the stage (a channel to one's notes to self, the conversation to the profile,
+	// the Repo, About); and the controls: the record button and the record key's double tap to the recording shown, the
+	// sidebar's + to its dialog, a switch of the settings, a button of theirs (the mode, which draws the whole app
+	// again), a menu opened. As in the step before, a slow moment of a busy machine is measured again (three times at
+	// most) before it fails, as is a try that broke (something never showed), the budgets hold on this machine's software drawing (WebKit's its own), and what guards
+	// each engine against slowing down is the comparison with the live version, in all three
+	// (`tools/speed-vs-live.sh`).
+	await test(page, "the app reacts quickly: hovering, toggles, views and controls", async () => {
+		// Whether one of what `selector` finds shows: laid out, and not in a view kept hidden.
+		const seen = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].some((e) => e.getClientRects().length > 0 && !e.closest("[inert]"))`
+		const at = (name) => `[data-e2e="${name}"]`
+		// From now, each frame looks whether each of `shown` (name: a page expression) is true yet; for each, once it is,
+		// the time from the input to the frame after the one that drew it (a frame's callbacks run before it is drawn:
+		// the next one's, once it is drawn and composed). The input's moment is the event's own (`start`, its type: the
+		// event the page answers, a hover's move, a click, a key let go), taken as the page takes it in, the last one
+		// before the change showed: the test's own round trips to send the input are not counted. A change that shows
+		// before any such event, or a look that breaks, says so.
+		const timing = (shown, start) =>
+			page.eval(`(() => { let t0 = null; const took = (window.e2eTook = {}), began = performance.now()
+				const input = (e) => { t0 = e.timeStamp }
+				addEventListener(${JSON.stringify(start)}, input, {capture: true})
+				const left = new Map([${Object.entries(shown).map(([name, is]) => `[${JSON.stringify(name)}, () => (${is})]`).join(", ")}])
+				const look = () => {
+					for (const [name, is] of left) {
+						let yes
+						try { yes = is() } catch (e) { left.delete(name); took[name] = "could not be looked at: " + e.message; continue }
+						if (!yes) continue
+						left.delete(name)
+						if (t0 === null) { took[name] = "showed before the input"; continue }
+						const from = t0
+						requestAnimationFrame(() => (took[name] = performance.now() - from))
+					}
+					if (left.size && performance.now() - began < 10000) return requestAnimationFrame(look)
+					removeEventListener(${JSON.stringify(start)}, input, {capture: true})
+					for (const name of left.keys()) took[name] = -1
+				}
+				requestAnimationFrame(look); return true })()`)
+		// The mouse at the middle of the element `selector`, moved there or clicked (`click`), as raw input: what is
+		// timed is the page's answer to the move or the click, not the wait for the element to stand still (`still`,
+		// done before).
+		const pointer = async (selector, click) => {
+			const box = await page.still(selector)
+			const go = async () => {
+				for (const type of click ? ["mouseMoved", "mousePressed", "mouseReleased"] : ["mouseMoved"])
+					await page.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: click ? "left" : "none", clickCount: click ? 1 : 0})
+			}
+			go.start = click ? "click" : "mousemove"
+			return go
+		}
+		// The median times, over `tries`, from `act` to the frame that shows each of `shown`; after each try, `back`
+		// undoes it, and the next waits until `gone` says it is undone (and its transitions are over: `rest`). `ready`,
+		// if given, comes before each try, untimed.
+		const reaction = async (what, {ready, act, shown, back, gone, tries = 7}) => {
+			const names = Object.keys(shown)
+			// (Only the reactions named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`; the
+			// keys' measures, typing, caret, scroll and erasing, are always taken.)
+			if (MEASURES && !names.some((name) => MEASURES.includes(name))) return {}
+			const times = Object.fromEntries(names.map((name) => [name, []]))
+			for (let k = 0; k < tries; k++) {
+				if (ready) await ready()
+				const go = await act()
+				for (const [name, is] of Object.entries(shown)) assert.ok(!(await page.eval(is)), `${what}: ${name} showed before the input`)
+				await timing(shown, go.start)
+				await go()
+				const took = await page.until(`(() => { const t = window.e2eTook; return ${JSON.stringify(names)}.every((n) => n in t) ? t : null })()`, what)
+				for (const name of names) {
+					if (typeof took[name] === "string") assert.fail(`${what}: ${name} ${took[name]}`)
+					// (What was under the pointer then, to see where it went.)
+					if (!(took[name] >= 0)) {
+						const under = await page.eval(`[...document.querySelectorAll(":hover")].map((e) => e.tagName.toLowerCase() + (e.className && typeof e.className === "string" ? "." + e.className.trim().split(/\\s+/).join(".") : "")).join(" > ")`)
+						assert.fail(`${what}: ${name} never showed (under the pointer: ${under || "nothing"}; hovering devices: ${await page.eval(`matchMedia("(hover: hover)").matches`)})`)
+					}
+					times[name].push(Math.round(took[name]))
+				}
+				await back()
+				await page.until(gone, `${what}, undone`)
+				await rest()
+			}
+			return Object.fromEntries(names.map((name) => [name, median(times[name])]))
+		}
+		// Until no transition or animation of the page runs (a hover's fade going, a view's crossing), a frame more.
+		const rest = () =>
+			page.until(`document.getAnimations().every((a) => a.playState !== "running" || a.effect?.getComputedTiming().endTime === Infinity) && new Promise((r) => requestAnimationFrame(() => setTimeout(() => r(true), 0)))`, "the page at rest")
+		// (As on a computer with a mouse.)
+		await page.eval(HOVERING)
+		// The pointer away, over a word of the sidebar that shows nothing under it.
+		const away = await pointer(".side-heading .section-label", false)
+		const pressed = (selector) => `document.querySelector(${JSON.stringify(selector)})?.getAttribute("aria-pressed") === "true"`
+		// The record key tapped twice, as one input: timed from the second tap let go, which the box answers.
+		const tappedTwice = async () => {
+			await tap()
+			await sleep(120)
+			await tap()
+		}
+		tappedTwice.start = "keyup"
+		// The box emptied of what a try left in it (a voice message recorded).
+		const emptied = async () => {
+			await page.until(`!document.querySelector(".pbx-rec-chip")`, "the recording over")
+			await page.eval(`document.querySelector(".pbx-editor").focus()`)
+			await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, commands: ["selectAll"]})
+			await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65})
+			await page.key("Backspace", "Backspace", 8)
+		}
+		const boxEmpty = `!document.querySelector(".pbx-editor .pbx-chip") && document.querySelector(".pbx-editor").textContent.trim() === ""`
+		const inTheChannel = `${seen(".pbx-editor")} && ${seen('.segment[aria-label="Repo"]')}`
+		const backToChannel = async () => {
+			if (await page.eval(inTheChannel)) return
+			await mark("a, button, [role=button], li", channel, "reacts-channel")
+			await page.click(at("reacts-channel"))
+			await page.until(inTheChannel, "the channel again")
+		}
+
+		// (Each time runs to the frame after the change, so its drawing counts whole: a frame more than the change alone.
+		// A toggle's press shows with its view, both following the place open: its budget is a view's. WebKit's, about one
+		// and a half times the live version's best on this machine, measured in comparing mode on 4 Dec 2026.)
+		const BUDGET =
+			ENGINE === "webkit"
+				? {hover: 350, toggle: 600, view: 600, record: 320, plus: 300, switch: 200, mode: 1100, menu: 250}
+				: {hover: 120, toggle: 150, view: 150, record: 200, plus: 150, switch: 200, mode: 400, menu: 100}
+		const budgetOf = (name) => BUDGET[name.split("-")[0] === "view" ? "view" : name.split("-")[0]]
+		let said = ""
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			const ms = {}
+			try {
+				if (ENGINE === "webkit") await quiet()
+				// (Again at each try: a stylesheet loaded since takes it too.)
+				await page.eval(HOVERING)
+				await backToChannel()
+				// Hovered: a message (its tools come), one's own pill, the sidebar's + (their light).
+				await page.until(`(() => { const all = [...document.querySelectorAll(".msg")].filter((m) => m.getClientRects().length && !m.closest("[inert]")); if (!all.length) return null
+					for (const old of document.querySelectorAll('[data-e2e="reacts-msg"]')) old.removeAttribute("data-e2e")
+					all[Math.floor(all.length / 2)].setAttribute("data-e2e", "reacts-msg"); return true })()`, "the channel's messages")
+				await mark(".side-foot .row-pill", null, "reacts-pill")
+				await mark('button[aria-label="New conversation"]', null, "reacts-button")
+				await away()
+				await rest()
+				// (Its light: its colours, of its ground and of its words.)
+				const light = (name) => `(() => { const s = getComputedStyle(document.querySelector('${at(`reacts-${name}`)}')); return s.backgroundColor + " " + s.color })()`
+				await page.eval(`window.e2eRest = {pill: ${light("pill")}, button: ${light("button")}}`)
+				const tools = `getComputedStyle(document.querySelector('${at("reacts-msg")} > .msg-actions')).opacity`
+				Object.assign(ms, await reaction("a message hovered", {act: () => pointer(at("reacts-msg"), false), shown: {"hover-message": `${tools} !== "0"`}, back: away, gone: `${tools} === "0"`}))
+				for (const [name, what] of [["pill", "one's own pill hovered"], ["button", "a button hovered"]]) {
+					Object.assign(ms, await reaction(what, {act: () => pointer(at(`reacts-${name}`), false), shown: {[`hover-${name}`]: `${light(name)} !== window.e2eRest.${name}`}, back: away, gone: `${light(name)} === window.e2eRest.${name}`}))
+				}
+				// The channel's Repo and About, from its conversation.
+				for (const [pane, view] of [["Repo", seen('button[aria-label="New note"]')], ["About", seen(".details-stage")]]) {
+					const segment = `.segment[aria-label="${pane}"]`
+					Object.assign(ms, await reaction(`the ${pane} brought in`, {
+						act: () => pointer(segment, true),
+						shown: {[`toggle-${pane.toLowerCase()}`]: pressed(segment), [`view-${pane.toLowerCase()}`]: `${pressed(segment)} && ${view}`},
+						back: () => page.click('.segment[aria-label="Chat"]'),
+						gone: `${pressed('.segment[aria-label="Chat"]')} && !(${view}) && ${seen(".pbx-editor")}`,
+					}))
+				}
+				// From the channel to one's notes to self (a party's conversation: one's own), and back: drawn once its pill and
+				// its header say so, and its notes have taken the channel's conversation's place.
+				const notes = `${seen('.side-foot .row-pill[aria-current="page"]')} && ${seen('.segment[aria-label="Your profile"]')}`
+				const notesDrawn = `${notes} && !${seen(at("reacts-msg"))}`
+				Object.assign(ms, await reaction("one's notes to self brought in", {act: () => pointer(".side-foot .row-pill", true), shown: {"view-party": notesDrawn}, back: backToChannel, gone: inTheChannel}))
+				// In them, the header's toggle to the profile: the press, and the profile drawn.
+				await page.click(".side-foot .row-pill")
+				await page.until(notes, "one's notes to self")
+				await rest()
+				const profile = '.segment[aria-label="Your profile"]'
+				Object.assign(ms, await reaction("the profile brought in", {
+					act: () => pointer(profile, true),
+					shown: {"toggle-profile": pressed(profile), "view-profile": seen(".profile-stage:not(.details-stage)")},
+					back: () => page.click('.segment[aria-label="Chat"]'),
+					gone: `${pressed('.segment[aria-label="Chat"]')} && !(${seen(".profile-stage")})`,
+				}))
+				await backToChannel()
+				// The record button and the record key (tapped twice): the recording shown.
+				const recording = `!!document.querySelector(".pbx-rec-chip, .pbx-rec:not([hidden])")`
+				const stopped = async () => {
+					await page.click(".pbx-rec:not([hidden]), .pbx-record")
+					await emptied()
+				}
+				Object.assign(ms, await reaction("the record button", {act: () => pointer(".pbx-record", true), shown: {"record-button": recording}, back: stopped, gone: boxEmpty, tries: 5}))
+				Object.assign(ms, await reaction("the record key", {
+					// (Taps further apart than a double tap's, 400 ms, never count with those before them.)
+					ready: async () => {
+						await page.eval(`document.activeElement?.blur()`)
+						await sleep(500)
+					},
+					act: async () => tappedTwice,
+					shown: {"record-key": `!!document.querySelector(".pbx-editor .pbx-rec-chip")`},
+					back: async () => {
+						await sleep(500)
+						await tap()
+						await emptied()
+					},
+					gone: boxEmpty,
+					tries: 5,
+				}))
+				// The sidebar's + : its dialog.
+				Object.assign(ms, await reaction("the sidebar's +", {
+					act: () => pointer('button[aria-label="New conversation"]', true),
+					shown: {plus: seen("[role=dialog]")},
+					back: () => page.key("Escape", "Escape", 27),
+					gone: `!document.querySelector("[role=dialog]")`,
+				}))
+				// The settings: a switch (it shows what the server keeps, never a choice not saved: its time is what a person waits
+				// for, the server's answer included), the mode (the whole app drawn again), a menu.
+				await mark("button", "Settings", "reacts-settings")
+				await page.click(at("reacts-settings"))
+				await page.until(heading("Settings"), "the settings")
+				await rest()
+				const suggestions = '[role=switch][aria-label="Suggestions"]'
+				const checked = `document.querySelector('${suggestions}')?.getAttribute("aria-checked")`
+				Object.assign(ms, await reaction("a switch of the settings", {
+					act: () => pointer(suggestions, true),
+					shown: {switch: `${checked} === "false"`},
+					back: () => page.click(suggestions),
+					gone: `${checked} === "true"`,
+				}))
+				const was = await page.eval(`document.documentElement.getAttribute("data-mode")`)
+				const [mode, other] = was === "dark" ? ["Light", "Dark"] : ["Dark", "Light"]
+				await mark("button, [role=radio], [role=tab]", mode, "reacts-mode")
+				await mark("button, [role=radio], [role=tab]", other, "reacts-mode-back")
+				const before = await page.eval(`[...document.querySelectorAll(".segment[aria-pressed=true]")].find((s) => s.closest("[role=group]")?.contains(document.querySelector('${at("reacts-mode")}')))?.textContent.trim() || null`)
+				Object.assign(ms, await reaction("a button of the settings", {
+					act: () => pointer(at("reacts-mode"), true),
+					shown: {mode: `document.documentElement.getAttribute("data-mode") === "${mode.toLowerCase()}"`},
+					back: () => page.click(at("reacts-mode-back")),
+					gone: `document.documentElement.getAttribute("data-mode") === "${other.toLowerCase()}"`,
+				}))
+				// (The mode it had: one the device follows, if it was.)
+				if (before && before !== other) {
+					await mark("button, [role=radio], [role=tab]", before, "reacts-mode-was")
+					await page.click(at("reacts-mode-was"))
+				}
+				await page.until(
+					`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Language"));
+						if (!pill) return null; pill.setAttribute("data-e2e", "reacts-menu"); return true })()`,
+					"the Language menu"
+				)
+				Object.assign(ms, await reaction("a menu opened", {
+					act: () => pointer(at("reacts-menu"), true),
+					shown: {menu: seen(".menu-list")},
+					back: () => page.key("Escape", "Escape", 27),
+					gone: `!document.querySelector(".menu-list")`,
+				}))
+				await backToChannel()
+			} catch (e) {
+				// (A try that broke says nothing of speed: made again, from the channel, with nothing left open.)
+				if (attempt === 3) throw e
+				console.log(`  a try broke, made again: ${e.message.split("\n")[0]}`)
+				await page.key("Escape", "Escape", 27)
+				continue
+			}
+
+			// (A measure named that none of them has, mistyped say, would leave nothing to compare.)
+			const unknown = MEASURES?.filter((name) => !(name in ms)) ?? []
+			if (unknown.length) assert.fail(`POLYBIUS_E2E_MEASURES names what the speed step never measures: ${unknown.join(", ")}`)
+			const over = Object.entries(ms).filter(([name, took]) => took > budgetOf(name))
+			said = Object.entries(ms).map(([name, took]) => `${name} ${took} ms (${budgetOf(name)})`).join(", ")
+			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE}`}: ${said}`)
+			// (For the comparison with the live version, `tools/speed-vs-live.sh`.)
+			console.log(`  speed: ${Object.entries(ms).map(([name, took]) => `${name}=${took}`).join(" ")}`)
+			if (COMPARING || !over.length) break
+			if (attempt === 3) assert.fail(`the app reacts slowly: ${over.map(([name, took]) => `${name} ${took} ms (budget ${budgetOf(name)})`).join(", ")}`)
+		}
 	})
 
 	await test(page, "a link to a message far back shows it, lit up, and the way back brings the latest", async () => {
@@ -2038,7 +2530,100 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
 	})
 
-	await test(page, "the server's settings show the tools, one turned off and on again, a key never sent back", async () => {
+	// (This server sets up no agent, so none can be made: Bo stands in for one, the page told he is an agent and given
+	// his tabs, as the server would give an agent's. What the server does with an agent's tabs, its tests show.)
+	await test(page, "an agent's browser opens from its conversation's header as a window in the stage, and closes from it", async () => {
+		const {said} = await api(page, "GET", "/api/workspace")
+		const agent = said?.users?.find((u) => u.username === "bo")?.id
+		assert.ok(agent, "Bo is not in the workspace")
+		// (A toggle: one name, pressed or not.)
+		const button = `[...document.querySelectorAll(".main-head button[aria-pressed]")].find((b) => b.getAttribute("aria-label") === "Browser")`
+		const toChannel = async () => {
+			await mark("a, button, [role=button], li", channel, "back-to-channel")
+			await page.click('[data-e2e="back-to-channel"]')
+			await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
+		}
+		// (Each page while the flags are set: Bo an agent in the workspace's answer; with "e2e-agent-tabs", one tab open,
+		// which this page may watch. Its live view is not reached here.)
+		await page.send("Page.enable")
+		await page.send("Page.addScriptToEvaluateOnNewDocument", {
+			source: `(() => {
+				const id = sessionStorage.getItem("e2e-agent")
+				if (!id) return
+				const real = window.fetch
+				const json = (body) => new Response(JSON.stringify(body), {status: 200, headers: {"content-type": "application/json"}})
+				window.fetch = async function (input, init) {
+					const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+					if (/\\/api\\/(w\\/[^/]+\\/)?workspace$/.test(path.pathname)) {
+						const answer = await real.call(window, input, init)
+						if (!answer.ok) return answer
+						const workspace = await answer.json()
+						for (const user of workspace.users || []) if (user.id === id) user.is_agent = true
+						return json(workspace)
+					}
+					if (/\\/api\\/(w\\/[^/]+\\/)?browser\\/tabs$/.test(path.pathname) && path.searchParams.get("agent") === id) {
+						const tabs = sessionStorage.getItem("e2e-agent-tabs")
+						return json(tabs ? [{id: 7, agent: id, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []}] : [])
+					}
+					return real.call(window, input, init)
+				}
+			})()`,
+		})
+		const reload = async () => {
+			await page.eval(`window.e2eOld = true`)
+			await page.send("Page.reload")
+			await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", LOAD_MS)
+		}
+		try {
+			await page.eval(`sessionStorage.setItem("e2e-agent", ${JSON.stringify(agent)})`)
+			await reload()
+			// With no tab open, its conversation's header has no browser's button.
+			await partyRow(page, "Bo Builder", "bo-agent")
+			await page.click('[data-e2e="bo-agent"]')
+			await page.until(`[...document.querySelectorAll(".main-head h1")].some((h) => h.textContent.includes("Bo Builder"))`, "Bo's conversation")
+			await sleep(500)
+			assert.ok(await page.eval(`!(${button})`), "the browser's button shows while the agent has no tab")
+			await toChannel()
+			await page.eval(`sessionStorage.setItem("e2e-agent-tabs", "1")`)
+			await partyRow(page, "Bo Builder", "bo-agent")
+			await page.click('[data-e2e="bo-agent"]')
+			await page.until(`!!(${button})`, "the browser's button in the header")
+			await page.eval(`(${button}).setAttribute("data-e2e", "browser-button")`)
+			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
+			// Below the header, whole, down to just above the message box (one writes to the agent while watching it), over
+			// the conversation, which stays (never replaced).
+			const placed = await page.eval(`(() => {
+				const head = document.querySelector(".main-head").getBoundingClientRect()
+				const win = document.querySelector(".browser-window").getBoundingClientRect()
+				const box = document.querySelector(".composer-zone .pbx-editor").getBoundingClientRect()
+				const gap = box.top - win.bottom
+				return {below: win.top >= head.bottom - 1, tall: win.height > 100, above: gap >= 0 && gap <= 48, chat: !!document.querySelector(".pbx-editor")}
+			})()`)
+			assert.deepEqual(placed, {below: true, tall: true, above: true, chat: true}, "the window's place")
+			// The message box stays in reach under it: a click there writes, and the window stays.
+			await page.click(".composer-zone .pbx-editor")
+			await page.until(`document.activeElement?.closest(".pbx-editor") && !!document.querySelector(".browser-window")`, "the message box focused, the window still there")
+			await page.eval(`document.activeElement?.blur()`)
+			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "true", "the button says the browser shows")
+			// The same button hides it; no cross.
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone")
+			// Escape hides it too.
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window again")
+			await page.eval(`document.activeElement?.blur()`)
+			await page.key("Escape", "Escape", 27)
+			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
+		} finally {
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs")`)
+			await reload()
+		}
+		await toChannel()
+	})
+
+	await test(page, "the server's settings show the tools, one turned off and on again, a key never sent back, and the agents at work at once", async () => {
 		await page.click(".server-pill")
 		await page.until(heading("Server"), "the server's view")
 		// The admin's side, where the server's settings are.
@@ -2069,6 +2654,26 @@ async function steps(page) {
 		assert.ok(said.tools.find((t) => t.name === "wrangler").key_hint, "no hint of the key")
 		assert.ok(!JSON.stringify(said).includes(secret) && !JSON.stringify((await api(page, "GET", "/api/tools")).said).includes(secret), "the key sent back")
 		await api(page, "PUT", "/api/tools", {name: "wrangler", key: ""})
+		// How many agents may be at work at once: Unlimited until set, a number picked in its menu, kept by the server,
+		// and Unlimited again; nothing else is taken.
+		const atOnce = async () => (await api(page, "GET", "/api/agents/at-once")).said
+		assert.equal((await atOnce()).limit ?? null, null, "a limit on the agents at work before any was set")
+		const pickAtOnce = async (choice) => {
+			await page.until(
+				`(() => { const pill = [...document.querySelectorAll("button.menu-pill")].find((b) => b.getClientRects().length && (b.getAttribute("aria-label") || "").startsWith("Agents at work at once"));
+					if (!pill) return null; pill.setAttribute("data-e2e", "at-once"); return true })()`,
+				"the Agents at work card"
+			)
+			await page.click('[data-e2e="at-once"]')
+			await mark("[role=option]", choice, `at-once-${choice}`)
+			await page.click(`[data-e2e="at-once-${choice}"]`)
+		}
+		for (const [choice, limit] of [["2 agents", 2], ["Unlimited", null]]) {
+			await pickAtOnce(choice)
+			for (let i = 0; i < 50 && ((await atOnce()).limit ?? null) !== limit; i++) await sleep(100)
+			assert.equal((await atOnce()).limit ?? null, limit, `the server keeps ${choice} at work at once`)
+		}
+		assert.equal((await api(page, "PUT", "/api/agents/at-once", {limit: 0})).status, 400, "no agent at work at once taken")
 		await blursFollowTheMethod(page)
 		// Back to the conversation.
 		await mark("a, button, [role=button], li", channel, "back-to-channel")

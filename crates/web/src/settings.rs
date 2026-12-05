@@ -1450,7 +1450,7 @@ fn address_card(store: Store) -> View {
 }
 
 /// What the server's part of the settings is for: whoever may do one of them sees it.
-pub(crate) const SERVER_ACTS: [Act; 11] = [
+pub(crate) const SERVER_ACTS: [Act; 12] = [
     Act::Update,
     Act::CreateWorkspace,
     Act::GrantAdmin,
@@ -1459,6 +1459,7 @@ pub(crate) const SERVER_ACTS: [Act; 11] = [
     Act::CleanBuilds,
     Act::SetTranscription,
     Act::SetTools,
+    Act::SetAgentsAtOnce,
     Act::SetAddress,
     Act::GiveAgentServerAccess,
     Act::UseTerminal,
@@ -1485,6 +1486,7 @@ pub(crate) fn server_section(store: Store, powers: &[bool]) -> View {
         shown(may(Act::CleanBuilds), &|| crate::builds::builds_card(store)),
         shown(may(Act::SetTranscription), &|| crate::transcription::transcription_card(store)),
         shown(may(Act::SetTools), &|| crate::tools::tools_card(store)),
+        shown(may(Act::SetAgentsAtOnce), &|| crate::places::places_card(store)),
         shown(may(Act::SetAddress), &|| address_card(store)),
         shown(may(Act::GiveAgentServerAccess), &|| crate::manage::agents_server_card(store)),
         shown(may(Act::UseTerminal), &|| crate::error_log::error_log_card(store)),
@@ -1505,7 +1507,7 @@ pub(crate) fn has_workspace_settings(store: Store) -> bool {
     WORKSPACE_ACTS.iter().any(|act| store.may(*act))
 }
 
-/// The workspace's gear, at the end of its pill at the top of the sidebar, after search: for whoever sees its settings
+/// The workspace's gear, at the end of its pill at the top of the sidebar, always shown: for whoever sees its settings
 /// (a head), as one's own gear ends one's own pill at the bottom. It opens them (cross-faded, unless the sidebar slides
 /// away over them on a phone), and closes them when pressed again.
 pub fn workspace_button(store: Store) -> View {
@@ -1685,6 +1687,18 @@ mod tests {
         for bio in ["x".repeat(301), "a\nb\nc\nd\ne\nf".to_owned(), "a\u{7}b".to_owned()] {
             let problem = polybius_protocol::clean_bio(&bio).unwrap_err();
             assert_eq!(known_bio_problem(problem), Some(problem), "{problem:?}");
+        }
+    }
+
+    #[test]
+    fn the_server_view_is_for_admins_and_those_they_grant_a_power() {
+        // (Each act is the installation's, which only an admin holds or grants, and none is publishing, the one a head
+        // shares: so a head who is no admin, and holds no power granted, never sees the Server pill. The protocol's
+        // `the_installation_takes_a_power` checks the other half.)
+        use polybius_protocol::access::Scope;
+        for act in SERVER_ACTS.into_iter().chain([Act::WatchServer]) {
+            assert_eq!(act.scope(), Scope::Installation, "{act:?}");
+            assert_ne!(act, Act::AllowMirror);
         }
     }
 
