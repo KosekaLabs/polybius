@@ -132,13 +132,18 @@ pub struct Bridge {
 impl Bridge {
     /// The harness `kind` (Codex or Antigravity), its program as Polybius's tools have it installed now.
     pub fn installed(layout: &crate::layout::Layout, kind: Kind) -> Result<Self, String> {
-        let tool = tool_of(kind).ok_or_else(|| format!("{} is not driven through the bridge", kind.name()))?;
-        let program = program(layout, tool).ok_or_else(|| {
-            crate::tools::install_soon(layout, tool);
-            format!("{} is not installed on the server yet: Polybius is installing it now", kind.name())
-        })?;
-        Ok(Bridge { kind, program })
+        Ok(Bridge { kind, program: program_or_install(layout, kind)? })
     }
+}
+
+/// A bridged harness's program as Polybius's tools have it installed now; if it is not there yet, its install starts
+/// and the error says so.
+pub fn program_or_install(layout: &crate::layout::Layout, kind: Kind) -> Result<PathBuf, String> {
+    let tool = tool_of(kind).ok_or_else(|| format!("{} is not driven through the bridge", kind.name()))?;
+    program(layout, tool).ok_or_else(|| {
+        crate::tools::install_soon(layout, tool);
+        format!("{} is not installed on the server yet: Polybius is installing it now, try again shortly", kind.name())
+    })
 }
 
 /// The tool that holds a bridged harness's program.

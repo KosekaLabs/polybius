@@ -1,26 +1,29 @@
 //! An agent's context: the window its model works in, the mark past which its one session is compacted, and what
-//! stays through a compaction. Each harness compacts its own context as it fills (Claude Code by itself; Polybius's own,
-//! `harness::native::compact`), so an agent's session goes on for as long as it works: nothing rolls it over. What is
-//! Polybius's is written here, once for both:
+//! stays through a compaction. Each harness compacts its own context as it fills (Claude Code, Codex and Antigravity by
+//! themselves; Polybius's own, `harness::native::compact`), so an agent's session goes on for as long as it works:
+//! nothing rolls it over. What is Polybius's is written here, once for every harness:
 //!
 //! - **The window** is the heads' setting for the agent (`agent_context_window_<id>`, in tokens), or automatic: what the
 //!   harness said for its model at a turn's end (`reported`), else what the model's name says (`by_model`).
 //! - **The compaction mark** (`mark`): each turn reads the whole context again, so a long one costs on every message. A
 //!   head sets for each agent the context past which its session is compacted (100,000 to 1,000,000 tokens by
 //!   thousands, 250,000 until set). Polybius's own harness compacts at it by itself (`SessionSpec::compact_at`), and
-//!   Claude Code's automatic compaction is set to it (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, see `harness::claude_code`).
-//!   When the session of a harness Polybius asks to compact (`harness::Kind::compact_command`: Claude Code) ends a turn
+//!   Claude Code's automatic compaction is set to it (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, see `harness::claude_code`),
+//!   as Codex's is (`model_auto_compact_token_limit`, see `harness::bridge`); Antigravity compacts as it sees fit.
+//!   When the session of a harness Polybius asks to compact (`harness::compact_command`: Claude Code) ends a turn
 //!   with nothing left running and its context measured past the mark (`measured`), Polybius asks it to compact now
 //!   (`idle_compaction`), while nobody waits on it, with what its summary must keep (`FOCUS`).
 //! - **A compaction** (`HarnessEvent::Compacted`, Claude Code's `compact_boundary`, which Polybius's own harness writes
-//!   too) is read alike from both harnesses (`compacted`): the log of the place it worked for keeps it, it is counted
+//!   too) is read alike from every harness (`compacted`; the bridge writes it for Codex, Antigravity telling none): the log of the place it worked for keeps it, it is counted
 //!   for the session (its `session` tool says how many, and when the last: `status`), and its agent shows
 //!   "Compacting…" while it runs (see `harness::UnderWay`).
 //! - **The requests open** for the agent, whatever place (its one session works on them all), as Polybius keeps them
 //!   until each is answered (`pending`), are given back to its harness as it compacts (`{"gate":"requests"}` over the
-//!   workspace tools' socket, answered by `requests`): Polybius's own harness adds them to its summary, and Claude
+//!   workspace tools' socket, answered by `requests`): Polybius's own harness adds them to its summary, Claude
 //!   Code's `SessionStart` hook for a compaction (`polybius session-context SOCKET`, `session_context`) gives them back
-//!   as context of the conversation that goes on, so no compaction loses which requests are open, where, and for whom.
+//!   as context of the conversation that goes on, and the bridge gives them to Codex as a compaction ends
+//!   (`requests_after_compaction`), so no compaction loses which requests are open, where, and for whom (Antigravity,
+//!   which says nothing of its compactions, is not given them back).
 //! - **A new session** is only ever a head's doing (`new_session`): Polybius never starts one by itself.
 
 use std::{
@@ -361,7 +364,7 @@ pub fn idle_compaction(agent: Id, mark: u64) -> Option<String> {
     if session.asked_at.is_some_and(|asked| tokens < asked + ASK_AGAIN_AFTER) {
         return None;
     }
-    let command = session.kind?.compact_command(FOCUS)?;
+    let command = crate::harness::compact_command(session.kind?, FOCUS)?;
     session.asked_at = Some(tokens);
     Some(command)
 }

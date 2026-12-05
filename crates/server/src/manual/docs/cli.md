@@ -31,7 +31,7 @@ Puts the command line where every `PATH` finds it, `sudo`'s too: `/usr/local/bin
 
 ### `polybius tools`
 
-Lists the tools that come with Polybius, which the agents' containers are given: Node and npm, Wrangler, uv and Python, Rust and trunk, Playwright and its browsers, Claude Code; ffmpeg and the Tailscale command line come from the system's packages. Each with the version in use and the others kept.
+Lists the tools that come with Polybius, which the agents' containers are given: Node and npm, Wrangler, uv and Python, Rust and trunk, Playwright and its browsers, Claude Code, and Codex and Antigravity once an agent works through one; ffmpeg and the Tailscale command line come from the system's packages. Each with the version in use and the others kept.
 
 ### `polybius tools install NAME...|--all`
 

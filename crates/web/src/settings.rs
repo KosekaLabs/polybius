@@ -996,8 +996,8 @@ fn archive_card(store: Store) -> View {
 
 /// An agent's setup, in its row of the Agents card (heads; signing it in to its harness's account, admins): the
 /// harness it works through (Polybius's own, with a model of an API: its provider, its key and its model, set up here;
-/// or Claude Code, Codex or Antigravity, with its maker's account), the model it answers with and how hard it thinks, and whether it can work in
-/// the workspace.
+/// or Claude Code, Codex or Antigravity, with its maker's account), the model it answers with and how hard it thinks,
+/// and whether it can work in the workspace.
 pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
     let path = move |rest: &str| format!("/api/agents/{id}/{rest}");
     let info = create_signal(None::<AgentSetup>);
@@ -1072,8 +1072,9 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             }
         });
     };
-    // (The account's name, as the setup says it: Claude's, ChatGPT's for Codex, Google's for Antigravity.)
-    let account = move || info.with(|i| i.as_ref().and_then(|i| i.account.clone())).unwrap_or_else(|| "Claude".into());
+    // (The account's name, as the setup says it for every agent that signs in: Claude's, ChatGPT's for Codex, Google's
+    // for Antigravity.)
+    let account = move || info.with(|i| i.as_ref().and_then(|i| i.account.clone())).unwrap_or_default();
     let signing = move || match page.get_clone() {
         // Codex: a code to enter on OpenAI's page, then Finish once it is.
         Some(AgentSignIn { url, code: Some(given) }) => view! {
@@ -1354,7 +1355,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     }
                 }
             };
-            // (Its Claude account is the server's: an admin signs it in or out.)
+            // (Its harness's account (Claude, ChatGPT, Google) is the server's: an admin signs it in or out.)
             let account = if !store.may_untracked(Act::SignInAgent) {
                 view! {}
             } else if setup.can_sign_in {
@@ -1417,16 +1418,6 @@ pub fn harness_label(id: &str, label: &str) -> String {
         "codex" => tr("Codex (a ChatGPT account)").to_owned(),
         "antigravity" => tr("Antigravity (a Google account)").to_owned(),
         _ => label.to_owned(),
-    }
-}
-
-/// The account a harness's agent signs in to (none for Polybius's own, which works with a provider's key).
-pub fn harness_account(id: &str) -> Option<&'static str> {
-    match id {
-        "claude-code" => Some("Claude"),
-        "codex" => Some("ChatGPT"),
-        "antigravity" => Some("Google"),
-        _ => None,
     }
 }
 

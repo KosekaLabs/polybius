@@ -279,8 +279,8 @@ pub(crate) fn tail(log: &Path) -> String {
     lines[first..].iter().map(|l| l.chars().take(400).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
-/// A line of a program's output without its escape codes (colours) and carriage returns.
-fn plain(line: &str) -> String {
+/// A program's output without its escape codes (colours) and carriage returns.
+pub(crate) fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {

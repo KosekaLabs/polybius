@@ -25,8 +25,8 @@ Commands:
                                a link to the installed binary that follows its updates (as root, once:
                                `sudo ~/.polybius/bin/polybius link`).
   tools                        Lists the tools that come with Polybius (Node, Wrangler, uv and Python, Rust and trunk,
-                               Playwright, Claude Code; ffmpeg and Tailscale from the system), with the versions
-                               installed and the one in use.
+                               Playwright, Claude Code, Codex and Antigravity once an agent works through one; ffmpeg
+                               and Tailscale from the system), with the versions installed and the one in use.
   tools install NAME...|--all  Installs a tool's latest version (or NAME@VERSION) from its official source, checked
                                before anything of it is used, as Polybius's own user (never root), and makes it the
                                one in use.
@@ -143,10 +143,10 @@ Commands:
                                Removes an agent made so (its messages stay; its memory is kept unless erased).
   agent model ID|default       Sets the agent's model (claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5…).
   agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
-  agent sign-in                Signs the agent in to its own Claude account (once, in a terminal), so it can work
-                               in the workspace's repositories, contained on the server (--agent HANDLE: that agent;
-                               the settings do it too, Agents, and alone sign in an agent on Codex or
-                               Antigravity).
+  agent sign-in                Signs an agent on Claude Code in to its own Claude account (once, in a terminal), so
+                               it can work in the workspace's repositories, contained on the server (--agent HANDLE:
+                               that agent; the settings do it too, Agents; an agent on Codex or Antigravity signs in
+                               only there).
   update                       Checks Polybius's source for an update, and says what runs, what is out, and how the
                                last update went.
   update apply                 Gets the update (a signed release, or in developer mode a build on the server), then
@@ -1143,13 +1143,22 @@ async fn agent_command(state: &AppState, words: &[String]) -> std::result::Resul
             }
             Ok(lines.join("\n"))
         }
-        // (For `agent sign-in --agent HANDLE`, run in a terminal: the agent's handle, its own folder's name (none for
-        // the first agent's) and its name, apart by tabs.)
+        // (For `agent sign-in [--agent HANDLE]`, run in a terminal: the agent's handle, its own folder's name (none for
+        // the first agent's) and its name, apart by tabs; refused for an agent on another harness than Claude Code,
+        // which signs in from the settings.)
         ["folder"] => {
             let agent = match &named {
                 Some(handle) => agent_named(state, handle).await?,
                 None => crate::agents::first(state).await.ok_or("No agent: POLYBIUS_AGENT is not set (see the README).")?,
             };
+            let kind = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
+            if kind != crate::harness::Kind::ClaudeCode {
+                return Err(format!(
+                    "@{} works through {}: it signs in from the settings (Agents), not here.",
+                    agent.username,
+                    kind.name()
+                ));
+            }
             let folder = crate::agents::folder_of(&state.db, agent.id).await.unwrap_or_default();
             Ok(format!("{}\t{folder}\t{}", agent.username, agent.display_name))
         }
@@ -1238,10 +1247,9 @@ async fn agent_named(state: &AppState, handle: &str) -> std::result::Result<User
 }
 
 /// Signs an agent on Claude Code in to its own Claude account (`polybius agent sign-in [--agent HANDLE]`; an agent on
-/// Codex or Antigravity signs in from the settings): Claude Code's own sign-in,
-/// in this terminal, kept in that agent's folder (the workspace's first agent's, unless `--agent` names another). The
-/// server (or the workspace, the server stopped) says where the agent's folders are. Polybius never sees what is typed
-/// or kept.
+/// Codex or Antigravity signs in from the settings): Claude Code's own sign-in, in this terminal, kept in that agent's
+/// folder (the workspace's first agent's, unless `--agent` names another). The server (or the workspace, the server
+/// stopped) says where the agent's folders are. Polybius never sees what is typed or kept.
 async fn agent_sign_in(layout: &Layout, words: &[String]) -> Result<()> {
     let Some(config) = crate::agents::configured() else { bail!("No agent: POLYBIUS_AGENT is not set (see the README).") };
     let crate::agents::Backend::ClaudeCode { bin, .. } = &config.backend else {
@@ -1256,27 +1264,23 @@ async fn agent_sign_in(layout: &Layout, words: &[String]) -> Result<()> {
     let data = layout.root();
     std::fs::create_dir_all(data).context(format!("Could not make {}.", data.display()))?;
     let layout = layout.resolved().context(format!("Could not find {}.", data.display()))?;
-    // Which agent, and where its own folders are (none for the first agent's, where they always were).
-    let (username, name, layout) = match named {
-        None => (config.username.clone(), config.name.clone(), layout),
-        Some(handle) => {
-            let asked = vec!["agent".to_owned(), "folder".to_owned(), "--agent".to_owned(), handle];
-            let answer = match ask_server(&layout, &asked).await? {
-                Some(answer) => answer,
-                None => run_directly(&layout, &asked, false).await?,
-            };
-            if !answer.ok {
-                bail!("{}", answer.text.trim_end());
-            }
-            let mut parts = answer.text.trim_end().splitn(3, '\t');
-            let (username, folder, name) = (parts.next(), parts.next(), parts.next());
-            let (Some(username), Some(folder), Some(name)) = (username, folder, name) else {
-                bail!("The server's answer about that agent was not understood.")
-            };
-            let folder = Some(folder).filter(|f| !f.is_empty());
-            (username.to_owned(), name.to_owned(), layout.for_agent(folder))
-        }
+    // Which agent, and where its own folders are (none for the first agent's, where they always were); refused for
+    // an agent on another harness than Claude Code.
+    let mut asked = vec!["agent".to_owned(), "folder".to_owned()];
+    asked.extend(named.map(|handle| ["--agent".to_owned(), handle]).into_iter().flatten());
+    let answer = match ask_server(&layout, &asked).await? {
+        Some(answer) => answer,
+        None => run_directly(&layout, &asked, false).await?,
     };
+    if !answer.ok {
+        bail!("{}", answer.text.trim_end());
+    }
+    let mut parts = answer.text.trim_end().splitn(3, '\t');
+    let (Some(username), Some(folder), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+        bail!("The server's answer about that agent was not understood.")
+    };
+    let (username, name) = (username.to_owned(), name.to_owned());
+    let layout = layout.for_agent(Some(folder).filter(|f| !f.is_empty()));
     // (Its folders are made by the container's setup, which never follows a link the agent left there.)
     let claude = layout.claude_config();
     println!("Signing {name} (@{username}) in to its own Claude account (kept in {}).", claude.display());

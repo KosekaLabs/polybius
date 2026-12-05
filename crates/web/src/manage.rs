@@ -476,8 +476,8 @@ fn new_agent(store: Store) -> View {
     let ready = move || !busy.get() && name.with(|n| !n.trim().is_empty()) && handle.with(|h| h.trim().chars().count() >= 2);
     // What it works through: an API (Polybius's own harness), or its maker's account (Claude Code, Codex, Antigravity).
     let harnesses = move || {
-        let options = ["polybius", "claude-code", "codex", "antigravity"]
-            .map(|id| (id.to_owned(), crate::settings::harness_label(id, id)))
+        let options = polybius_protocol::HarnessKind::ALL
+            .map(|kind| (kind.id().to_owned(), crate::settings::harness_label(kind.id(), kind.name())))
             .to_vec();
         crate::ui::choice(options, move || Some(harness.get_clone()), move |id| harness.set(id), "", tr("Harness"), tr("Harness"))
     };
@@ -500,7 +500,7 @@ fn new_agent(store: Store) -> View {
                     div {
                         span(class="label") { (tr("Harness")) }
                         div(class="flex flex-wrap gap-1/2") { (harnesses()) }
-                        p(class="hint") { (move || match harness.with(|h| crate::settings::harness_account(h)) {
+                        p(class="hint") { (move || match harness.with(|h| polybius_protocol::HarnessKind::of(h).and_then(|kind| kind.account())) {
                             None => tr("Once it is made, set up its provider, its key and its model in its setup.").to_owned(),
                             Some(account) => trf("Once it is made, sign it in to its own {account} account in its setup.", &[("account", &account)]),
                         }) }
@@ -726,7 +726,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let idle = right(
         tr("Compaction"),
         tr(
-            "Past this context, its session is compacted: its harness compacts as it reaches it, and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
+            "Past this context, its session is compacted: its harness compacts as it reaches it (Antigravity as it sees fit), and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
         ),
         crate::context_window::idle_stepper(store, id),
     );

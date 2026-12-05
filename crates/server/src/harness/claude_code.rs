@@ -9,7 +9,7 @@
 //! - **It compacts its own context** (see `context`): by itself as it fills, at the head's mark for the agent at the
 //!   latest (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, from `SessionSpec::compact_at`: Claude Code compacts a little before
 //!   that window is full), and when Polybius asks it, idle past the mark, with a `/compact` message (which it takes
-//!   headless too, as a turn that answers nothing: `Kind::compact_command`). As a compaction ends, its `SessionStart`
+//!   headless too, as a turn that answers nothing: `harness::compact_command`). As a compaction ends, its `SessionStart`
 //!   hook for one (`settings`) gives it back the requests open for its session.
 //! - **Read** line by line (`Stream`): every turn starts with a `system`/`init` and ends with a `result`, one turn at a
 //!   time; its tool uses come in `assistant` messages and their results in `user` ones (a subagent's carry the
@@ -19,7 +19,9 @@
 //!   `compacting` as it begins, a `compact_boundary` once done, and any other `status` (none included) as it ends
 //!   otherwise. Polybius's own harness writes these too, a failed compaction's `status` saying why
 //!   (`compact_error`), and what each request that summarised its conversation took (`compact_usage`, with the
-//!   request's `message_id` and its `usage` as an assistant message gives it), which Claude Code never writes.
+//!   request's `message_id` and its `usage` as an assistant message gives it), which Claude Code never writes; the bridge
+//!   writes what each of its harness's requests took (`request_usage`) and its context (`context`, its tokens and its
+//!   window), which Claude Code never writes either.
 //! - **Its settings**, the server's, read only in the container, hold only the hook that asks Polybius before each
 //!   subagent (`settings`, see `subagents`), the one that sends what would block it to the background (see
 //!   `bash_gate`), the one that stamps each tool's result with the server's time, and the one that gives a compacted
@@ -531,8 +533,8 @@ pub(crate) mod tests {
     /// command's output (the one message it took), and a turn that answers nothing.
     #[test]
     fn a_compaction_asked_in_events() {
-        assert_eq!(Kind::ClaudeCode.compact_command("Keep the requests."), Some("/compact Keep the requests.".into()));
-        assert_eq!(Kind::Polybius.compact_command("Keep the requests."), None);
+        assert_eq!(crate::harness::compact_command(Kind::ClaudeCode, "Keep the requests."), Some("/compact Keep the requests.".into()));
+        assert_eq!(crate::harness::compact_command(Kind::Polybius, "Keep the requests."), None);
         let lines = [
             r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#,
             r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart:compact","session_id":"s"}"#,
