@@ -597,9 +597,9 @@ fn part_of(line: &str) -> Result<Result<Part, String>, String> {
     })
 }
 
-/// `polybius redux-worker <folder>`: loads the model in `folder`, at the server's own priority, says it is ready
-/// (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON), answering each on a line of its
-/// output, until its input ends.
+/// `polybius redux-worker <folder>`: loads the model in `folder`, at the server's own priority, holds it in memory
+/// (`hold`), says it is ready (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON),
+/// answering each on a line of its output, until its input ends.
 pub fn worker(args: &[String]) -> mabe::Result<()> {
     use std::io::{BufRead, Write};
     let say = |answer: &Answer| {
@@ -616,10 +616,18 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         engine.transcribe(&vec![0.0; 16_000], &Boost::default()).map_err(|e| e.to_string())?;
         Ok(engine)
     })();
-    let engine = match loaded {
+    let (engine, locked) = match loaded {
         Ok(engine) => {
+            let locked = lock_in_ram();
             say(&Answer { ready: true, ..Answer::default() });
-            engine
+            if !locked {
+                eprintln!(
+                    "The speech-to-text model cannot be locked in memory (the service's limit of locked memory, its \
+                     LimitMEMLOCK, is too low): it is kept in use instead, a short pass every {} s while nothing is asked",
+                    KEEP_WARM.as_secs()
+                );
+            }
+            (engine, locked)
         }
         Err(problem) => {
             say(&Answer { problem: Some(problem.clone()), ..Answer::default() });
@@ -635,8 +643,28 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         // owns it.
         unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
     });
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
+    // (Its input read apart, so that a while with nothing asked keeps the model in use when it is not locked.)
+    let (lines, asked) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        let line = match asked.recv_timeout(KEEP_WARM) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // (Not locked: a pass over every weight, so that none of the model is swapped out while idle.)
+                if !locked {
+                    let _ = engine.transcribe(&vec![0.0; 1_600], &Boost::default());
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let answer = match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| {
             if ask.hints != hints.0 {
                 hints = (ask.hints.clone(), engine.boost(&ask.hints));
@@ -656,6 +684,19 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         say(&answer);
     }
     Ok(())
+}
+
+/// How long the worker waits with nothing asked before a pass that keeps the model in use, when it could not be locked
+/// in memory (see `lock_in_ram`).
+const KEEP_WARM: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Holds the worker's memory, the model's weights loaded in it, in RAM: locked (`mlockall`), so that the system never
+/// swaps it out, however long no voice message comes (it did, within half an hour, with gigabytes free); where the
+/// service may not lock that much (its `LimitMEMLOCK`), nothing is locked, and the worker keeps the model in use instead
+/// (`KEEP_WARM`). Answers whether it locked it.
+fn lock_in_ram() -> bool {
+    // SAFETY: a plain call on this process, which takes no pointer.
+    unsafe { libc::mlockall(libc::MCL_CURRENT) == 0 }
 }
 
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
