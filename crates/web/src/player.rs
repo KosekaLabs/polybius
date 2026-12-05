@@ -786,10 +786,11 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 }
 
 /// The mark beside a sidebar entry's name while a voice message from its conversation plays, as light as a recording's
-/// red dot (`attachments::recording_mark`): the recording's sound bars, small, in the accent (`ui::sound_bars`), which turn
-/// into a stop square under the pointer (on a touch screen, a stop square beating softly, as the red dot does). A press on it stops the message without opening the conversation (`mark_press`, in the
-/// entry's own press); the picture is never covered. For the keyboard and screen readers, `stop_button` beside the
-/// entry says and does the same.
+/// red dot (`attachments::recording_mark`): the recording's sound bars, small, in the accent (`ui::sound_bars`), which
+/// turn into a stop square under the pointer (on a touch screen, a stop square beating softly, as the red dot does). A
+/// press on it stops the message without opening the conversation (`mark_press`, in the entry's own press); the
+/// picture is never covered. For the keyboard and screen readers, `stop_button` beside the entry says and does the
+/// same; for the pointer, its tip says what a press does.
 ///
 /// Every entry has one, so a hidden mark holds next to nothing: its bars and its square are drawn only while it shows,
 /// and while it fades out (`ui::linger`, for its own fade), so that none of them costs the page a frame or a style while
@@ -799,7 +800,12 @@ fn playing_from(player: Player, channel: impl Fn() -> Option<Id> + 'static) -> R
 pub fn playing_mark(from: ReadSignal<Option<Id>>) -> View {
     let (drawn, _) = crate::ui::linger(move || from.get(), PLAY_MARK_FADE_MS);
     view! {
-        span(class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" }, aria-hidden="true", data-press-own="") {
+        span(
+            class=move || if from.with(Option::is_some) { "play-mark on" } else { "play-mark" },
+            aria-hidden="true",
+            title=move || if from.with(Option::is_some) { tr("Stop the voice message").to_owned() } else { String::new() },
+            data-press-own="",
+        ) {
             (if drawn.with(Option::is_some) {
                 view! { (crate::ui::sound_bars(true)) (icon("bold/stop", "h-3 w-3")) }
             } else {
@@ -850,9 +856,18 @@ fn stop_button(store: Store, player: Player, from: ReadSignal<Option<Id>>) -> Vi
             r#type="button",
             class=move || if from.with(Option::is_some) { "voice-stop on" } else { "voice-stop" },
             aria-label=label,
-            title=label,
             on:click=move |e: web_sys::MouseEvent| {
                 e.stop_propagation();
+                // (The button goes once nothing plays: the focus goes to the entry's row just after it, never to the
+                // page's start.)
+                if let Some(row) = e
+                    .current_target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|b| b.next_element_sibling())
+                    .and_then(|r| r.dyn_into::<web_sys::HtmlElement>().ok())
+                {
+                    let _ = row.focus();
+                }
                 player.stop();
             },
         )

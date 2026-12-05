@@ -673,6 +673,11 @@
 			opacity: 0;
 		}
 
+		/* (Its marks' beats rest while it is closed: nothing shows them.) */
+		.sidebar-pane.closed :is(.play-mark.on, .rec-mark.on) {
+			animation: none;
+		}
+
 		/* Following a finger (a swipe in or out, `app.rs`): shown whole, and where the finger puts it, at once. */
 		.sidebar-pane[data-dragging],
 		.sidebar-pane[data-dragging]::before,
@@ -2154,7 +2159,7 @@
 		position: relative;
 		display: inline-grid;
 		flex: none;
-		height: 1.125rem;
+		height: 1rem;
 		place-items: center;
 		border-radius: 9999px;
 		color: rgb(var(--accent));
@@ -2199,6 +2204,11 @@
 	@media (hover: hover) {
 		.play-mark:hover > .rec-bars {
 			opacity: 0;
+		}
+
+		/* (Unseen under the pointer, the bars rest.) */
+		.play-mark:hover > .rec-bars > span {
+			animation-play-state: paused;
 		}
 
 		.play-mark:hover > .icon {
@@ -2247,6 +2257,10 @@
 
 	.voice-stop:focus-visible + .side-row .play-mark > .rec-bars {
 		opacity: 0;
+	}
+
+	.voice-stop:focus-visible + .side-row .play-mark > .rec-bars > span {
+		animation-play-state: paused;
 	}
 
 	.voice-stop:focus-visible + .side-row .play-mark > .icon {
