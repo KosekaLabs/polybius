@@ -2031,10 +2031,11 @@ function mount(host, options) {
 		return (!lifting && focused() && readSelection()) || remembered || atEnd()
 	}
 
-	// Where what is typed goes: in place of the selection, or after a file picked alone, never over it (`chipPicked`).
+	// Where what is typed goes: in place of the selection, or after a voice message picked alone, never over it
+	// (`voicePicked`).
 	function typingRange() {
-		const picked = chipPicked()
-		return picked ? afterChip(picked) : selectionOrRemembered()
+		const picked = voicePicked()
+		return picked ? afterVoice(picked) : selectionOrRemembered()
 	}
 
 	function insertNewline() {
@@ -2921,11 +2922,17 @@ function mount(host, options) {
 			else insertNewline()
 			revealCaret()
 		},
-		// A tab, typed; with the list of parties showing, the one chosen, as Tab does.
+		// A tab, typed; with the list of parties showing, the one chosen, and with suggested words showing, the
+		// likeliest taken, as Tab does.
 		tab() {
 			if (disabled) return
 			if (!mentions.hidden) {
 				chooseMention(chosen)
+				revealCaret()
+				return
+			}
+			if (pillsShown()) {
+				takeSuggestion(0)
 				revealCaret()
 				return
 			}
@@ -2944,7 +2951,7 @@ function mount(host, options) {
 		// Moves the caret by `steps` characters (back if negative). Whether it moved.
 		move(steps) {
 			const text = current().text
-			const range = selectionOrRemembered()
+			const range = typingRange()
 			let offset = steps < 0 ? range.start : range.end
 			for (let step = 0; step < Math.abs(steps); step++) offset = steps < 0 ? previousStop(text, offset) : nextStop(text, offset)
 			if (offset === range.start && offset === range.end) return false
@@ -3328,11 +3335,14 @@ function mount(host, options) {
 			return
 		}
 		hidePreview()
-		// A character typed (or pasted) while a file is picked goes after it: only Delete or Backspace takes it away.
+		// A character typed (or pasted) while a voice message is picked goes after it: only Delete or Backspace takes it
+		// away. So does what an input method composes (a phone's keyboard, an accent, a script of its own): its key comes
+		// first (229), and the composition it starts replaces whatever is selected, past any stopping.
 		const typed = event.key.length === 1 && !event.ctrlKey && !event.metaKey
 		const pasted = (event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V")
-		const picked = (typed || pasted) && !event.isComposing && chipPicked()
-		if (picked) stepTo(afterChip(picked))
+		const composes = event.isComposing || event.keyCode === 229
+		const picked = (typed || pasted || composes) && voicePicked()
+		if (picked) stepTo(afterVoice(picked))
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
 		preferUpper = false
@@ -3461,12 +3471,15 @@ function mount(host, options) {
 			updateMentions(true)
 			return
 		}
-		// (A keyboard that sends no keys, a phone's: what it types while a file is picked goes after it too.)
-		const picked = type.startsWith("insert") && chipPicked()
-		if (picked) {
+		// (A keyboard that sends no keys, a phone's: what it types while a voice message is picked goes after it too;
+		// a word it replaces elsewhere, a spelling corrected, is left to it.)
+		const picked = type.startsWith("insert") && voicePicked()
+		if (picked && aimsAt(event, picked)) {
 			event.preventDefault()
-			stepTo(afterChip(picked))
-			if (type === "insertText" && event.data) insertPlain(event.data, "type")
+			stepTo(afterVoice(picked))
+			const text = event.data ?? event.dataTransfer?.getData("text/plain") ?? ""
+			if (text) insertPlain(text, "type")
+			updateMentions(true)
 			return
 		}
 		if (type === "insertText" && event.data && /[\r\n]/.test(event.data)) {
@@ -3506,6 +3519,9 @@ function mount(host, options) {
 	})
 
 	listen(editor, "compositionstart", () => {
+		// (A composition begun with no key first: never over a voice message picked.)
+		const picked = voicePicked()
+		if (picked) stepTo(afterVoice(picked))
 		composing = true
 		pendingBefore = readSelection()
 	})
@@ -4358,7 +4374,7 @@ function mount(host, options) {
 	}
 
 	// The file `file` picked alone (a voice message just recorded, say), the box taking focus on a computer; what is
-	// typed while it is picked goes after it (`chipPicked`).
+	// typed while a voice message is picked goes after it (`voicePicked`).
 	function pickFile(file) {
 		const index = model.files.indexOf(file)
 		if (index < 0) return
@@ -4423,7 +4439,7 @@ function mount(host, options) {
 		recordingFile = {key: `recording-${Date.now()}`, name: "", recording: true, voice_label: label || "0:00"}
 		const {offset, insert} = chipPlace()
 		// (It starts picked, the box focused, as a file clicked: Delete throws it away at once. What is typed goes after
-		// it, never over it: `chipPicked`.)
+		// it, never over it: `voicePicked`.)
 		const at = offset + insert.indexOf(OBJECT)
 		edit(offset, offset, insert, [recordingFile], "file", {start: at, end: at + 1, backward: false})
 		// (On a computer, however it started, the record key from anywhere included: picked in a box with focus.)
@@ -4444,18 +4460,32 @@ function mount(host, options) {
 		refresh()
 	}
 
-	// A file picked alone (a voice message as it records or comes in, any file clicked or tapped): the selection, else
-	// nothing. What is typed never takes its place, only Delete or Backspace does: a key pressed by mistake would
-	// throw away a recording that cannot be made again (`typingRange`).
-	function chipPicked() {
+	// A voice message picked alone (as it records or comes in, or clicked or tapped): the selection, else nothing.
+	// What is typed never takes its place, only Delete or Backspace does: a key pressed by mistake would throw away a
+	// recording that cannot be made again (`typingRange`). (Another file picked is a selection as any: typing replaces
+	// it, and it is attached again in a moment.)
+	function voicePicked() {
 		const range = (focused() && readSelection()) || remembered
-		return range && range.end - range.start === 1 && model.text[range.start] === OBJECT ? range : null
+		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
+		const file = model.files[countObjects(model.text, 0, range.start)]
+		return isVoice(file) || isRecording(file) ? range : null
 	}
 
-	// Where what is typed goes while a file is picked: after it and the space that follows it.
-	function afterChip(range) {
+	// Where what is typed goes while a voice message is picked: after it and the space that follows it.
+	function afterVoice(range) {
 		const next = model.text[range.end]
 		return collapsed(range.end + (next === " " || next === "\t" || next === "\u00a0" ? 1 : 0))
+	}
+
+	// Whether an input (`beforeinput`) would write over the voice message picked (`picked`): it says where it writes
+	// (its target), and that takes it in; or it says nothing, writing over the selection.
+	function aimsAt(event, picked) {
+		const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
+		if (!target) return true
+		const state = scan()
+		const a = offsetOf(state, target.startContainer, target.startOffset)
+		const b = offsetOf(state, target.endContainer, target.endOffset)
+		return Math.min(a, b) <= picked.start && Math.max(a, b) >= picked.end
 	}
 
 	// What is heard so far of the voice message being recorded (the host asks the server as it records): shown in its

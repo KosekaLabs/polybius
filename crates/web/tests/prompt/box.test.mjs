@@ -20,10 +20,10 @@ async function test(name, body) {
 
 const fileOf = (n) => ({key: `k${n}`, name: `f${n}.png`, mime: "image/png", size: 10, kind: "image", url: ""})
 
-function mount(P, text) {
+function mount(P, text, given = null) {
 	const O = P.OBJECT
 	text = text.replaceAll("@F", O)
-	const files = [...text].filter((c) => c === O).map((_, i) => fileOf(i))
+	const files = given ?? [...text].filter((c) => c === O).map((_, i) => fileOf(i))
 	const host = new FakeElement("div")
 	const changes = []
 	const box = P.window.polybiusPrompt.mount(host, {initial: {text, files}, onChange: (content) => changes.push(content)})
@@ -377,8 +377,9 @@ await test("a chip has no ×; a tap picks it and shows its preview, and a second
 	assert.equal(b.content(), "ab@Fcd")
 })
 
-await test("a file picked is never typed over: every keyboard types after it, and only Delete or Backspace takes it", () => {
+await test("a voice message picked is never typed over: every keyboard types after it, and only Delete or Backspace takes it", async () => {
 	let hooks = null
+	const voice = () => [{key: "v0", id: 7, name: "voice.ogg", mime: "audio/ogg", size: 10, kind: "audio", url: "", voice_ms: 1200}]
 	const tapped = (b) => {
 		const chip = b.editor.querySelector(".pbx-chip")
 		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
@@ -392,12 +393,28 @@ await test("a file picked is never typed over: every keyboard types after it, an
 		["the phone's keyboard", (b) => b.type("k"), "ab@F kcd"],
 		["a paste", (b) => b.editor.dispatch("paste", {clipboardData: {files: [], types: ["text/plain"], getData: () => "k"}}), "ab@F kcd"],
 		["a line broken", (b) => b.editor.dispatch("beforeinput", {inputType: "insertParagraph", data: null, isComposing: false, getTargetRanges: () => []}), "ab@F \ncd"],
+		// (An input method: its key first, then a composition, which nothing stops, typed where the selection is.)
+		["a composition", (b) => {
+			b.editor.dispatch("keydown", {key: "Unidentified", keyCode: 229, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false})
+			b.editor.dispatch("compositionstart", {})
+			b.editor.dispatch("beforeinput", {inputType: "insertCompositionText", data: "k", isComposing: true, getTargetRanges: () => []})
+			const node = selection.focusNode
+			const offset = selection.focusOffset
+			assert.equal(node.nodeType, 3, "composed in the text after it")
+			node.data = node.data.slice(0, offset) + "k" + node.data.slice(offset)
+			selection.collapse(node, offset + 1)
+			b.editor.dispatch("input", {isComposing: true})
+			b.editor.dispatch("compositionend", {})
+		}, "ab@F kcd"],
+		// (Dropped text, carried in its transfer.)
+		["a drop", (b) => b.editor.dispatch("beforeinput", {inputType: "insertFromDrop", data: null, dataTransfer: {getData: () => "k"}, isComposing: false, getTargetRanges: () => []}), "ab@F kcd"],
 	]) {
-		const b = mount(linux, "ab@F cd")
+		const b = mount(linux, "ab@F cd", voice())
 		tapped(b)
 		act(b)
+		await new Promise((done) => setTimeout(done))
 		b.flush()
-		assert.equal(b.content(), made, `the file kept, typed over by ${how}`)
+		assert.equal(b.content(), made, `the voice message kept, typed over by ${how}`)
 		b.box.destroy()
 	}
 	// Polybius's own keyboard: a letter, a word corrected, a tab, Enter; each after the file.
@@ -410,18 +427,18 @@ await test("a file picked is never typed over: every keyboard types after it, an
 			["Enter", () => hooks.enter(), "ab@F \ncd"],
 		]) {
 			hooks = null
-			const b = mount(linux, "ab@F cd")
+			const b = mount(linux, "ab@F cd", voice())
 			if (!hooks) b.editor.dispatch("focus", {})
 			tapped(b)
 			assert.deepEqual({...hooks.text()}, {before: "ab" + linux.OBJECT + " ", after: "cd", code: false}, "the keyboard told the caret after it")
 			act()
 			b.flush()
-			assert.equal(b.content(), made, `the file kept, typed over by Polybius's keyboard (${how})`)
+			assert.equal(b.content(), made, `the voice message kept, typed over by Polybius's keyboard (${how})`)
 			b.box.destroy()
 		}
 		// Backspace takes it, as Delete does.
 		hooks = null
-		const b = mount(linux, "ab@F cd")
+		const b = mount(linux, "ab@F cd", voice())
 		if (!hooks) b.editor.dispatch("focus", {})
 		tapped(b)
 		hooks.backspace(false)
@@ -431,12 +448,18 @@ await test("a file picked is never typed over: every keyboard types after it, an
 	} finally {
 		delete linux.window.polybiusKeyboard
 	}
-	const b = mount(linux, "ab@F cd")
+	const b = mount(linux, "ab@F cd", voice())
 	tapped(b)
 	b.key("Delete")
 	b.remove("deleteContentForward")
 	assert.equal(b.content(), "ab cd")
 	b.box.destroy()
+	// Another file picked is a selection as any: typing replaces it.
+	const picture = mount(linux, "ab@F cd")
+	tapped(picture)
+	picture.type("k")
+	assert.equal(picture.content(), "abk cd")
+	picture.box.destroy()
 })
 
 await test("a finger on a file: Safari's own hold is kept from it, and a finger that moves first scrolls the text", () => {
@@ -1632,8 +1655,34 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 	}
 })
 
+await test("Polybius's keyboard's Tab takes the likeliest suggested word, as Tab does", () => {
+	let hooks = null
+	linux.window.polybiusKeyboard = {wanted: () => true, show: (given) => (hooks = given), hide() {}}
+	const host = new FakeElement("div")
+	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: "Shall ", files: []}, onSuggest: () => {}})
+	const editor = host.querySelector(".pbx-editor")
+	try {
+		box.setSuggesting(true)
+		box.focus()
+		editor.dispatch("focus")
+		selection.collapse(editor.firstChild, editor.firstChild.data.length)
+		document.dispatch("selectionchange")
+		box.offerSuggestion("Shall ", [{word: "we", rest: "we"}])
+		assert.equal(host.querySelector(".pbx-suggest").hidden, false)
+		hooks.tab()
+		assert.equal(box.getContent().text, "Shall we ")
+		// (No words showing: a tab, typed.)
+		hooks.tab()
+		assert.equal(box.getContent().text, "Shall we \t")
+	} finally {
+		box.destroy()
+		delete linux.window.polybiusKeyboard
+	}
+})
+
 await test("an empty box, or one holding only spaces or a file, is never asked for suggested words", async () => {
-	for (const initial of [{text: "", files: []}, {text: " ", files: []}]) {
+	const voice = {key: "v0", id: 7, name: "voice.ogg", mime: "audio/ogg", size: 10, kind: "audio", url: "", voice_ms: 1200}
+	for (const initial of [{text: "", files: []}, {text: " ", files: []}, {text: `${linux.OBJECT} `, files: [voice]}]) {
 		const host = new FakeElement("div")
 		const asked = []
 		const box = linux.window.polybiusPrompt.mount(host, {initial, onSuggest: (text) => asked.push(text)})
