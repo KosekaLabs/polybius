@@ -3356,6 +3356,9 @@ pub struct AgentLimits {
     /// When it was asked (milliseconds since 1970).
     #[serde(default)]
     pub asked: i64,
+    /// The address of the Claude account it is signed in to, as Claude Code says it.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// One window of an account's usage limit: the 5-hour one (`session`), the week's for all models (`week`), or the
@@ -3476,6 +3479,10 @@ pub struct AgentSetup {
     pub can_sign_out: bool,
     #[serde(default)]
     pub account: Option<String>,
+    /// What it says of a model or an effort chosen for it that its account no longer offers (it works with the default
+    /// then), in the server's words.
+    #[serde(default)]
+    pub outdated: Option<String>,
     /// Its account.
     pub id: Id,
     /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the

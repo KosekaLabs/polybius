@@ -135,6 +135,7 @@
 	"I work through an API, but Polybius's own program is not where it started from (it restarts soon)": "Je travaille par une API, mais le programme de Polybius n’est plus là d’où il a démarré (il redémarre bientôt)",
 	"I work through an API, but {problem}": "Je travaille par une API, mais {problem}",
 	"Limits of its Claude account": "Limites de son compte Claude",
+	"Signed in to Claude as {address}.": "Connecté à Claude en tant que {address}.",
 	"Messages": "Messages",
 	"Move to…": "Déplacer vers…",
 	"No agent is in the workspace yet.": "Aucun agent n’est encore dans l’espace de travail.",
