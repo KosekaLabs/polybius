@@ -805,8 +805,7 @@ pub const MAX_IDLE_COMPACT: u64 = 1_000_000;
 pub const DEFAULT_IDLE_COMPACT: u64 = 250_000;
 
 /// How voice messages are transcribed (`GET` and `PUT /api/transcription`, the admins): whether they are (`on`, the
-/// only field a `PUT` takes), where that stands now, the busy file the server's command line named (a path on the
-/// server, empty for none), the corrections applied to every transcript (set with `PUT
+/// only field a `PUT` takes), where that stands now, the corrections applied to every transcript (set with `PUT
 /// /api/transcription/corrections`), and the hints weighed as each is decoded (set with `PUT
 /// /api/transcription/hints`). One model only, Parakeet Redux, on the processor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -814,8 +813,6 @@ pub struct Transcription {
     pub on: bool,
     #[serde(default)]
     pub stands: Standing,
-    #[serde(default)]
-    pub busy_file: String,
     #[serde(default)]
     pub corrections: Vec<Correction>,
     #[serde(default)]
@@ -934,8 +931,6 @@ pub enum Standing {
     Loading,
     /// The model is loaded, its process holding this many MiB of memory, ready.
     Ready { held: u64 },
-    /// The busy file is there: the model is not loaded, and voice messages wait.
-    Busy,
     /// The model failed (what it said); it is tried again shortly.
     Failed { problem: String },
 }

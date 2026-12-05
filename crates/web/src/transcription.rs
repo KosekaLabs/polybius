@@ -28,10 +28,6 @@ fn standing(t: &Transcription) -> String {
         }
         Standing::Loading => tr("Loading the model…").to_owned(),
         Standing::Ready { held } => trf("Ready, holding {held} MiB of memory.", &[("held", held)]),
-        Standing::Busy => trf(
-            "Waiting: while {path} is there, the model is not loaded, and voice messages wait for it.",
-            &[("path", &t.busy_file)],
-        ),
         Standing::Failed { problem } => {
             trf("The model failed ({problem}): tried again in a minute.", &[("problem", problem)])
         }
@@ -78,7 +74,7 @@ const HINTS: usize = 1;
 
 /// Whether the line may change by itself soon, and is read again.
 fn under_way(t: &Transcription) -> bool {
-    matches!(t.stands, Standing::Downloading { .. } | Standing::Loading | Standing::Failed { .. } | Standing::Busy)
+    matches!(t.stands, Standing::Downloading { .. } | Standing::Loading | Standing::Failed { .. })
 }
 
 /// The card.
@@ -300,14 +296,13 @@ mod tests {
 
     #[test]
     fn where_it_stands() {
-        let t = |stands| Transcription { on: true, stands, busy_file: "/data/busy.marker".into(), ..Transcription::default() };
+        let t = |stands| Transcription { on: true, stands, ..Transcription::default() };
         assert!(standing(&t(Standing::Off)).starts_with("Off: voice messages arrive without"));
         assert_eq!(
             standing(&t(Standing::Downloading { done: 809_000_000, total: 1_618_000_000 })),
             "Downloading the model… 50 % of 1.5 GB."
         );
         assert_eq!(standing(&t(Standing::Ready { held: 900 })), "Ready, holding 900 MiB of memory.");
-        assert!(standing(&t(Standing::Busy)).contains("/data/busy.marker"));
         assert!(under_way(&t(Standing::Loading)) && !under_way(&t(Standing::Ready { held: 1 })));
     }
 }
