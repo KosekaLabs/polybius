@@ -758,7 +758,7 @@ mod tests {
             assert!(unit.lines().any(|l| l == line), "{line} not in:\n{unit}");
         }
         assert!(!unit.contains("ProtectHome") && !unit.contains("PrivateTmp"));
-        // Voice messages come first (Amon, 2026-12-04): the service, and its transcription worker with it, keeps the
+        // Voice messages come first (2026-12-04): the service, and its transcription worker with it, keeps the
         // processor's normal priority.
         assert!(!unit.contains("Nice="), "{unit}");
         assert!(sudoers(&install).contains("%polybius-admins ALL=(polybius) NOPASSWD: /opt/polybius/bin/polybius"));
