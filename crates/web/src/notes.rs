@@ -485,13 +485,14 @@ pub fn Folder() -> View {
             }
         }
     });
-    // A folder no longer there (deleted, renamed, moved, here or elsewhere) is forgotten once the tree says so. (Read
-    // first, written after; and an empty tree is one not loaded yet, as when another conversation opens.)
+    // A folder no longer there (deleted, renamed, moved, here or elsewhere) is forgotten once the tree says so, on this
+    // device alone (each finds it gone itself). (Read first, written after; and an empty tree is one not loaded yet, as
+    // when another conversation opens.)
     create_effect(move || {
         let Some(folders) = store.tree.with(|entries| existing_folders(entries)) else { return };
         let gone = opened.with_untracked(|o| o.iter().any(|path| !folders.contains(path)));
         if gone {
-            opened.update(|o| o.retain(|path| folders.contains(path)));
+            crate::open_folders::quietly(|| opened.update(|o| o.retain(|path| folders.contains(path))));
         }
     });
 
