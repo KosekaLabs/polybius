@@ -1668,7 +1668,7 @@ async function steps(page) {
 		const editor = `document.querySelector(".pbx-editor")`
 		const text = `${editor}.textContent.replace(/\\u00a0/g, " ")`
 		const empty = async () => {
-			for (let i = 0; i < 60 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
+			for (let i = 0; i < 160 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
 			await page.until(`${editor}.textContent === ""`, "the box emptied")
 		}
 		// Turns them on or off with the switch in one's settings, and comes back to the conversation.
@@ -1710,6 +1710,18 @@ async function steps(page) {
 		assert.ok(await page.eval(`document.activeElement === ${editor}`), "the box keeps the focus")
 		await page.send("Input.insertText", {text: ","})
 		await page.until(`${text} === "Shall we meet at, "`, "the comma in the space's place")
+		await empty()
+		// A long message, its last line full, the words showing: the box is as tall as without them, and holds no space
+		// that cannot be typed in.
+		await page.send("Input.insertText", {text: "So many words written one after another that the box holds several lines of them, then Shall we me"})
+		await page.until(`${likeliest} === "meet"`, "the words after a long message")
+		await page.until(`${row}.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the pills come in")
+		const tall = `Math.round(${editor}.closest(".pbx").getBoundingClientRect().height)`
+		const shownTall = await page.eval(tall)
+		await page.key("Escape", "Escape", 27)
+		await page.until(`!document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`, "the words put away")
+		assert.equal(await page.eval(tall), shownTall, "the box as tall with the words as without them")
+		assert.ok(!(await page.eval(`/\\s$/.test(${editor}.textContent.replace(/\\u00a0/g, " "))`)), "no space after the text")
 		await empty()
 		// Turned off in the settings: no words show, and none are asked of the server.
 		await switchTo(false)
@@ -2205,7 +2217,7 @@ async function steps(page) {
 			// conversation does. Its answer came in the middle of the scroll. The scroll is measured once they show, or
 			// could have.)
 			const erased = await page.eval(`performance.now()`)
-			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden]), .pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
+			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
@@ -2940,6 +2952,29 @@ async function steps(page) {
 				[...document.querySelectorAll("p, div")].some((e) => !e.closest(".pbx") && e.textContent.trim() === "Hi")`,
 			"the message sent from the keyboard"
 		)
+	})
+
+	// A finger's tap on a suggested word takes it as a click does, and the box keeps its focus, its caret after the word
+	// and Polybius's keyboard up (the tap takes no focus).
+	await test(page, "on a phone, a tap on a suggested word takes it, the keyboard staying up", async () => {
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "the keyboard up")
+		for (const letter of ["s", "h"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
+		const pill = `.composer-zone .pbx-suggest:not([hidden]) .pbx-suggest-pill[data-likeliest]`
+		await page.until(`document.querySelector(${JSON.stringify(pill)})?.textContent === "Shall"`, "the word under way, finished, as a pill")
+		await page.until(`document.querySelector(".composer-zone .pbx-suggest").getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the pills come in")
+		await page.tap(pill)
+		await page.until(`document.querySelector(".pbx-editor").textContent.replace(/\u00a0/g, " ") === "Shall "`, "the word taken, a space after it")
+		const after = await page.eval(`(() => {
+			const editor = document.querySelector(".pbx-editor")
+			const selection = getSelection()
+			const range = selection.rangeCount ? selection.getRangeAt(0) : null
+			const end = range && range.collapsed && (() => { const r = document.createRange(); r.selectNodeContents(editor); r.setEnd(range.endContainer, range.endOffset); return r.toString().length })()
+			return {focused: document.activeElement === editor, end, keyboard: document.documentElement.classList.contains("own-keyboard-up")}
+		})()`)
+		assert.deepEqual(after, {focused: true, end: 6, keyboard: true}, "the box keeps its focus, its caret after the word, and the keyboard")
+		for (let i = 0; i < 6; i++) await page.tap('.pkb-key[aria-label="Delete"]')
+		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
 	})
 
 	// (It stood partly under the blur, as if there were more to scroll to, and only sometimes: tried at several lengths

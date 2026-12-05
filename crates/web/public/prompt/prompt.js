@@ -25,7 +25,7 @@
 // On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard (keyboard.js) instead of the
 // system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
 // tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
-// marks no spelling (nothing is suggested, anywhere). The keyboard has no send key: while it is up, the bar above it
+// marks no spelling, and the system suggests no words (the box's own suggested words still show, above it). The keyboard has no send key: while it is up, the bar above it
 // sends, swiped up (keyboard.js, through `ready()` and `send()`), the same whatever the message holds (words, a
 // recording, files); once it is down, the box's own bar does. A box without tools (a message edited) keeps its own
 // button at its end.
@@ -1653,6 +1653,10 @@ function mount(host, options) {
 	suggestRow.setAttribute("role", "group")
 	suggestRow.setAttribute("aria-label", tr("Suggestions"))
 	suggestRow.hidden = true
+	// What a screen reader is told of them as they come: the words, the likeliest first, and how to take them (the
+	// pills themselves are left out of the keyboard's order: Tab takes the likeliest).
+	const suggestSaid = element("div", "pbx-said")
+	suggestSaid.setAttribute("aria-live", "polite")
 	root.append(
 		glass,
 		layer,
@@ -1664,7 +1668,7 @@ function mount(host, options) {
 		...(bubble && takesFiles ? [sendBar] : [])
 	)
 	root.toggleAttribute("data-touch", touchTyping())
-	root.append(suggestRow, mentions, preview)
+	root.append(suggestRow, suggestSaid, mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -3131,6 +3135,7 @@ function mount(host, options) {
 			takenSpace = null
 			if (AFTER_WORD.test(mark) && model.text[at - 1] === " " && caretAtEnd()) {
 				edit(at - 1, at + 1, `${mark} `, [], "type", collapsed(at + 1))
+				if (mark === ".") takenSpace = {text: model.text, at: at + 1}
 				return
 			}
 		}
@@ -3182,6 +3187,7 @@ function mount(host, options) {
 		if (suggestRow.hidden) return
 		suggestRow.hidden = true
 		suggestRow.replaceChildren()
+		suggestSaid.textContent = ""
 		shownWords = ""
 	}
 
@@ -3209,6 +3215,9 @@ function mount(host, options) {
 			}),
 		)
 		suggestRow.hidden = false
+		// (After some text, Tab takes the likeliest; in an empty box, a tap or a click does.)
+		const how = emptyForSuggestions() ? tr("Escape puts them away.") : tr("Tab takes {word}, Escape puts them away.")
+		suggestSaid.textContent = `${tr("Suggested: {words}.").replace("{words}", words.map((w) => w.word).join(", "))} ${how.replace("{word}", words[0].word)}`
 	}
 
 	// Takes the word `index` (0: the likeliest) as if typed, a space after it.
@@ -3222,6 +3231,9 @@ function mount(host, options) {
 		takenSpace = /\s$/.test(chosen.rest) ? null : {text: model.text, at: model.text.length}
 		suggestion = null
 		askedFor = null
+		// (A pill focused by assistive technology goes with the pills: the box takes the focus back, the caret after the
+		// word.)
+		if (suggestRow.contains(root.ownerDocument?.activeElement ?? null)) editor.focus({preventScroll: true})
 		hidePills()
 		scheduleCaret(true)
 		askSoon(SUGGEST_PAUSE)
@@ -3238,6 +3250,8 @@ function mount(host, options) {
 		if (!range || range.start !== at || range.end !== at || model.text[at - 1] !== " ") return false
 		takenSpace = null
 		edit(at - 1, at, `${data} `, [], "type", collapsed(at + 1))
+		// (Full stops typed one after another make an ellipsis: each takes the space's place again.)
+		if (data === ".") takenSpace = {text: model.text, at: at + 1}
 		return true
 	}
 
@@ -3265,6 +3279,10 @@ function mount(host, options) {
 	// A click or a tap on a pill takes its word, once the press ends where it began (a finger sliding off takes
 	// nothing); the press itself takes no focus, so the box keeps it (on a phone its keyboard stays up), as with the
 	// box's other controls.
+	// (A pill focused by assistive technology, then the focus gone elsewhere than the box: the pills go.)
+	listen(suggestRow, "focusout", (event) => {
+		if (!root.contains(event?.relatedTarget ?? null)) drawPills()
+	})
 	listen(suggestRow, "pointerdown", (event) => event.preventDefault())
 	listen(suggestRow, "mousedown", (event) => event.preventDefault())
 	listen(suggestRow, "click", (event) => {

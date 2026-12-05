@@ -2988,6 +2988,12 @@
 		transform: none;
 	}
 
+	/* Above the suggested words while they show (prompt.css's `.pbx-suggest`, thin pills in the same band above the box,
+	   which on a narrow phone reach its left), never under them. */
+	.to-latest:has(~ .composer-zone .pbx-suggest:not([hidden])) {
+		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space) + 28px + var(--space-1-2));
+	}
+
 	.to-latest.shown > div > button {
 		pointer-events: auto;
 	}
