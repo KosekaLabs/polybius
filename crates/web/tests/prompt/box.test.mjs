@@ -1366,6 +1366,10 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		box.offerSuggestion("", words(["Shall", "Shall"], ["Can", "Can"], ["We", "We"]))
 		assert.deepEqual(shown(), ["Can", "Shall", "We"])
 		assert.equal(likeliest(), "Shall")
+		// (A screen reader is told the words, the likeliest first, and how to take them.)
+		const said = () => host.querySelector(".pbx-said")
+		assert.equal(said().getAttribute("aria-live"), "polite")
+		assert.equal(said().textContent, "Suggested: Shall, Can, We. Escape puts them away.")
 		assert.ok(!key("Tab", 9).defaultPrevented)
 		assert.ok(!key("ArrowRight", 39).defaultPrevented)
 		assert.equal(box.getContent().text, "")
@@ -1448,6 +1452,30 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		assert.equal(shown(), null)
 		// With no words shown, Escape is left alone.
 		assert.ok(!key("Escape", 27).defaultPrevented)
+		// After some text, the screen reader is told Tab takes the likeliest; Shift+Tab moves the focus back as ever.
+		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
+		assert.equal(said().textContent, "Suggested: Tomorrow. Tab takes Tomorrow, Escape puts them away.")
+		assert.ok(!editor.dispatch("keydown", {key: "Tab", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 9}).defaultPrevented)
+		assert.deepEqual(shown(), ["Tomorrow"])
+		// While a voice message records, none show.
+		box.setRecording({state: "recording", label: "0:01"})
+		assert.equal(shown(), null)
+		assert.equal(said().textContent, "")
+		box.setRecording({state: "idle", label: ""})
+		// Full stops typed one after another after a word taken make an ellipsis in the space's place; so does the
+		// ellipsis character, and a full stop typed through `beforeinput` as through the browser itself.
+		for (const [marks, past, made] of [[["."], false, "Shall we. "], [[".", ".", "."], false, "Shall we... "], [["…"], false, "Shall we… "], [[".", "."], true, "Shall we.. "]]) {
+			box.setContent({text: "Shall ", files: []})
+			selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
+			document.dispatch("selectionchange")
+			box.offerSuggestion("Shall ", words(["we", "we"]))
+			assert.ok(key("Tab", 9).defaultPrevented)
+			for (const mark of marks) typedIn(mark, past)
+			assert.equal(box.getContent().text, made, `${marks.join("")}${past ? ", typed in by the browser" : ""}`)
+		}
+		box.setContent({text: "Shall you ?!", files: []})
+		selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
+		document.dispatch("selectionchange")
 		// Disabled: they go, and a click takes nothing.
 		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
 		const offered = row.querySelector(".pbx-suggest-pill")
