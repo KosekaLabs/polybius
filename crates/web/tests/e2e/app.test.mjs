@@ -894,7 +894,7 @@ async function steps(page) {
 	await test(page, "search opens from its pill and Ctrl K, finds a message, and keeps the search", async () => {
 		const order = await page.eval(`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tasks-entry") ? "tasks" : null).filter(Boolean)`)
 		assert.deepEqual(order.slice(0, 2), ["server", "search"], `the pills' order: ${order}`)
-		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "search is still in the workspace's pill")
+		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "a search button is left in the workspace's pill")
 		const searching = `${heading("Search")} && document.activeElement === document.querySelector(".search-field")`
 		await page.eval(`document.activeElement?.blur()`)
 		// (⌘ K where the page takes itself for a Mac's, as WebKit's does wherever it runs; Ctrl K elsewhere.)
@@ -930,6 +930,12 @@ async function steps(page) {
 		for (const query of ["plans", "release day"]) assert.ok((await api(page, "POST", "/api/search/history", {query})).status < 300, `"${query}" not kept`)
 		await page.until(`document.querySelectorAll(".search-past").length === 2`, "the searches kept elsewhere, shown")
 		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
+		// (Clear asks first, with the browser's own confirm: answered no, then yes.)
+		await page.eval(`window.confirm = () => false`)
+		await page.click('[data-e2e="search-clear"]')
+		await sleep(300)
+		assert.equal(await page.eval(`document.querySelectorAll(".search-past").length`), 2, "Clear forgot the searches though not confirmed")
+		await page.eval(`window.confirm = () => true`)
 		await page.click('[data-e2e="search-clear"]')
 		await page.until(`!document.querySelector(".search-past")`, "the searches cleared")
 		// Every search is kept, the latest listed: Show more lists the older ones.
@@ -939,6 +945,17 @@ async function steps(page) {
 		await page.eval(`${more}.setAttribute("data-e2e", "search-more")`)
 		await page.click('[data-e2e="search-more"]')
 		await page.until(`document.querySelectorAll(".search-past").length === 31 && !${more} && document.querySelector(".search-past:last-child")?.textContent.includes("older 0")`, "the oldest search, shown by Show more")
+		// A search kept meanwhile (here or elsewhere) lists first, and none of the older ones drops out of the list.
+		assert.ok((await api(page, "POST", "/api/search/history", {query: "older 31"})).status < 300, `"older 31" not kept`)
+		const listed = `[...document.querySelectorAll(".search-past .search-text")].map((e) => e.textContent.trim())`
+		await page.until(`(() => { const l = ${listed}; return l.length === 32 && l[0] === "older 31" && l[30] === "older 1" && l[31] === "older 0" })()`, "every search still listed after a new one")
+		// One forgotten on another device, beyond the latest, leaves the list here too.
+		const {said: page2} = await api(page, "GET", "/api/search/history")
+		const {said: beyond} = await api(page, "GET", `/api/search/history?before=${page2.searches.at(-1).searched_at}`)
+		const oldest = beyond.searches.find((p) => p.query === "older 0")
+		assert.ok(oldest, "the oldest search is not beyond the latest")
+		assert.ok((await api(page, "DELETE", `/api/search/history/${oldest.id}`)).status < 300, "the oldest search not forgotten")
+		await page.until(`(() => { const l = ${listed}; return l.length === 31 && !l.includes("older 0") })()`, "the search forgotten elsewhere, gone here")
 		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
 		await page.click('[data-e2e="search-clear"]')
 		await page.until(`!document.querySelector(".search-past")`, "the searches cleared again")
@@ -1151,7 +1168,8 @@ async function steps(page) {
 	})
 
 	// The Server pill is the server's alone: a head who is no admin (Bo, made one for a moment) gets the workspace's gear,
-	// never the Server pill, and a member neither; the server refuses its views to both.
+	// never the Server pill, and a member neither, the server refusing its settings; a member let update gets the pill
+	// (its Updates), never the server's watch.
 	await test(page, "a head who is no admin sees the workspace's settings, never the Server pill", async () => {
 		const {said} = await api(page, "GET", "/api/workspace")
 		const id = said?.users?.find((u) => u.username === "bo")?.id
@@ -1170,6 +1188,19 @@ async function steps(page) {
 			assert.ok(back.status < 300, `Bo was not made a member again (${back.status})`)
 		}
 		await bo.until(`!document.querySelector(".workspace-gear")`, "the gear gone once Bo is a member again")
+		// A member an admin lets update: the Server pill shows on their page at once, the server's watch still refused
+		// them; taken back, it goes at once.
+		const allowed = await api(page, "PUT", `/api/updates/grants/${id}`, {may_update: true})
+		assert.ok(allowed.status < 300, `Bo was not let update (${allowed.status})`)
+		try {
+			await bo.until(`!!document.querySelector(".server-pill")`, "the Server pill, on Bo's page once let update")
+			assert.equal((await api(bo, "GET", "/api/monitor")).status, 403, "one let update watches the server")
+			assert.equal((await api(bo, "GET", "/api/agents/at-once")).status, 403, "one let update reads the agents at work")
+		} finally {
+			const back = await api(page, "PUT", `/api/updates/grants/${id}`, {may_update: false})
+			assert.ok(back.status < 300, `Bo was not let update no more (${back.status})`)
+		}
+		await bo.until(`!document.querySelector(".server-pill")`, "the Server pill gone once Bo may no longer update")
 	})
 
 	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
@@ -2660,6 +2691,26 @@ async function steps(page) {
 			await page.eval(`document.activeElement?.blur()`)
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
+			// From the message box too, when it has nothing of its own to put away (one writes to the agent while watching).
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window once more")
+			await page.click(".composer-zone .pbx-editor")
+			await page.until(`!!document.activeElement?.closest(".pbx-editor")`, "the message box focused")
+			await page.key("Escape", "Escape", 27)
+			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone on Escape from the message box")
+			// Escape on another screen leaves it alone: it is there again on coming back.
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window before Search")
+			await page.click(".search-pill")
+			await page.until(`document.activeElement === document.querySelector(".search-field")`, "Search open")
+			await page.eval(`document.activeElement?.blur()`)
+			await page.key("Escape", "Escape", 27)
+			await sleep(200)
+			await partyRow(page, "Bo Builder", "bo-agent")
+			await page.click('[data-e2e="bo-agent"]')
+			await page.until(`!!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "true"`, "the browser's window kept through Escape elsewhere")
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!document.querySelector(".browser-window")`, "the browser's window put away")
 		} finally {
 			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs")`)
 			await reload()

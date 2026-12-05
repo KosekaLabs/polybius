@@ -5,7 +5,8 @@
 //! (`terminal.rs`) below them, taking the rest of the height, the line between the two dragged (or moved with the arrow
 //! keys) and kept on this device. On a phone the view fills the screen as a conversation does, and its two parts take
 //! turns, chosen in its header. Whoever may watch the server and has no terminals sees the stats alone; whoever has
-//! neither has no view.
+//! neither but holds a setting of the server (an update's, the agents at work) sees those settings alone; whoever has
+//! none of these has no view.
 //!
 //! The view stays in the page while another shows (as the conversation stays under the settings), so the terminals go
 //! on, drawn and connected; the stats' live connection is open only while it shows.
@@ -133,7 +134,8 @@ pub fn open(store: Store) {
     }
 }
 
-/// The server's own pill, under the workspace's at the top of the sidebar, for whoever has its view (an admin): its
+/// The server's own pill, under the workspace's at the top of the sidebar, for whoever has its view (`has_view`: an
+/// admin, or someone an admin granted a power over the server): its
 /// icon and name, a quiet mark while an update of Polybius is out (for those who may update), and the view it opens.
 pub fn side_pill(store: Store) -> View {
     let has = create_selector(move || has_view(store));
@@ -304,11 +306,16 @@ fn header(
     side: Signal<Side>,
     sides: ReadSignal<bool>,
 ) -> View {
+    // (What the stats say; else, for whoever has terminals there, that they are theirs; else, for whoever has only
+    // settings of the server, nothing.)
+    let store = use_context::<Store>();
     let subtitle = move || {
         if watching.get() {
             untrack(|| crate::monitor::header_line(monitor))
-        } else {
+        } else if store.terminal.get() {
             view! { p(class="truncate text-xs text-muted") { (tr("Your terminals on the server")) } }
+        } else {
+            view! {}
         }
     };
     // What the view shows. On a computer: the resources (the stats and the terminals, side by side) or the admin's

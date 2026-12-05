@@ -39,7 +39,7 @@ pub fn side_pill(store: Store) -> View {
     let current = create_selector(move || store.screen.get() == Screen::Search);
     let keys = shortcut_words();
     let mut pill = crate::ui::SidePill::new("search", "magnifier", tr("Search"), current);
-    pill.shortcut = Some(shortcut_aria());
+    pill.shortcut = (!keys.is_empty()).then(shortcut_aria);
     pill.end = if keys.is_empty() { view! {} } else { view! { kbd(class="key-hint", aria-hidden="true") { (keys) } } };
     pill.view(move || open(store))
 }
@@ -111,20 +111,24 @@ fn forget_search(store: Store, id: Option<Id>) {
 }
 
 /// The past searches listed beyond the latest the server tells (`RecentSearches`), asked with "Show more": the older
-/// ones, and whether more are kept beyond them.
+/// ones, and whether more are kept beyond them. When the latest change (a search kept or forgotten, here or on another
+/// device), the older ones listed are asked again (`refresh`), so that none drops out between the two and none
+/// forgotten elsewhere stays.
 #[derive(Clone, Copy)]
 struct Older {
     searches: Signal<Vec<PastSearch>>,
     more: Signal<Option<bool>>,
+    /// Counts the askings, so that only the latest one's answer is listed.
+    asked: Signal<u32>,
 }
 
 impl Older {
     fn new() -> Self {
-        Self { searches: create_signal(Vec::new()), more: create_signal(None) }
+        Self { searches: create_signal(Vec::new()), more: create_signal(None), asked: create_signal(0) }
     }
 
-    /// What lists: the latest, then the older ones asked for that come after them (one forgotten or made again
-    /// elsewhere meanwhile, listed once, where it is now), and whether more follow.
+    /// What lists: the latest, then the older ones asked for that come after them (listed once), and whether more
+    /// follow.
     fn with(self, latest: &RecentSearches) -> (Vec<PastSearch>, bool) {
         let mut all = latest.searches.clone();
         let last = all.last().map(|p| p.searched_at);
@@ -139,9 +143,10 @@ impl Older {
     /// The next ones, older than the last listed (`GET /api/search/history?before=`).
     fn show_more(self, store: Store, listed: &[PastSearch]) {
         let Some(before) = listed.last().map(|p| p.searched_at) else { return };
+        let ask = self.ask();
         spawn_local(async move {
             match api::get::<RecentSearches>(&format!("/api/search/history?before={before}")).await {
-                Ok(page) if self.searches.is_alive() => {
+                Ok(page) if self.answers(ask) => {
                     self.searches.update(|o| {
                         o.retain(|p| p.searched_at > before);
                         o.extend(page.searches);
@@ -154,10 +159,57 @@ impl Older {
         });
     }
 
+    /// The older ones listed, asked again after the latest changed: as many as were listed, page after page from the
+    /// new latest's last, so that the list stays as long and whole. Nothing to do when none were asked for.
+    fn refresh(self, store: Store, latest: &RecentSearches) {
+        let want = self.searches.with_untracked(Vec::len);
+        if want == 0 {
+            return;
+        }
+        let ask = self.ask();
+        let mut before = latest.searches.last().map(|p| p.searched_at);
+        if before.is_none() || !latest.more {
+            self.searches.set(Vec::new());
+            self.more.set(None);
+            return;
+        }
+        spawn_local(async move {
+            let mut found = Vec::new();
+            let mut more = true;
+            while let (Some(at), true) = (before, more && found.len() < want) {
+                match api::get::<RecentSearches>(&format!("/api/search/history?before={at}")).await {
+                    Ok(page) => {
+                        more = page.more;
+                        found.extend(page.searches);
+                        before = found.last().map(|p: &PastSearch| p.searched_at);
+                    }
+                    Err(e) => return store.fail(e),
+                }
+            }
+            if self.answers(ask) {
+                self.searches.set(found);
+                self.more.set(Some(more));
+            }
+        });
+    }
+
+    /// A new asking: the answers of those before it are no longer listed.
+    fn ask(self) -> u32 {
+        let ask = self.asked.get_untracked().wrapping_add(1);
+        self.asked.set(ask);
+        ask
+    }
+
+    /// Whether an asking's answer is still to be listed: the latest one, the view still there.
+    fn answers(self, ask: u32) -> bool {
+        self.asked.is_alive() && self.asked.get_untracked() == ask
+    }
+
     fn forget(self, id: Option<Id>) {
         match id {
             Some(id) => self.searches.update(|o| o.retain(|p| p.id != id)),
             None => {
+                self.ask();
                 self.searches.set(Vec::new());
                 self.more.set(None);
             }
@@ -166,7 +218,7 @@ impl Older {
 }
 
 /// The person's past searches, the latest first, while the field is empty: each made again with a press, or forgotten
-/// with its cross; Clear forgets them all. The latest are listed (`RECENT_SEARCHES`), and "Show more" lists the next.
+/// with its cross; Clear forgets them all, once confirmed. The latest are listed (`RECENT_SEARCHES`), and "Show more" lists the next.
 fn history(store: Store, past: Vec<PastSearch>, more: bool, older: Older, again: impl Fn(String) + Copy + 'static) -> View {
     let rows = past
         .iter()
@@ -210,7 +262,12 @@ fn history(store: Store, past: Vec<PastSearch>, more: bool, older: Older, again:
         section(class="search-section") {
             div(class="flex items-center justify-between gap-1 px-1") {
                 h2(class="section-label") { (tr("Recent searches")) }
-                button(r#type="button", class="btn btn-small", on:click=move |_| {
+                button(r#type="button", class="btn btn-small", aria-label=tr("Clear recent searches"), on:click=move |_| {
+                    // (Kept until forgotten, they are not all forgotten on a slip: asked first.)
+                    let question = tr("Forget every recent search, on all your devices?");
+                    if !web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false) {
+                        return;
+                    }
                     older.forget(None);
                     forget_search(store, None);
                 }) { (tr("Clear")) }
@@ -441,6 +498,10 @@ pub fn SearchView() -> View {
     };
 
     let older = Older::new();
+    create_effect(move || {
+        store.search_history_told.track();
+        untrack(|| older.refresh(store, &store.search_history.get_clone()));
+    });
 
     let words = create_memo(move || query.with(|q| words_of(q)));
     // The parties and the channels, from the page: a name, a handle or a topic holding every word.
@@ -659,6 +720,18 @@ pub fn SearchView() -> View {
             }
         }
     };
+    // What a screen reader is told as results come: how many were found (the rows themselves are not read out at each
+    // change, nor the past searches listed while the field is empty).
+    let said = move || {
+        if words.with(Vec::is_empty) || searching.get() || results.with(Option::is_none) {
+            return String::new();
+        }
+        let (m, f, c, p) = counts();
+        match m + f + c + p {
+            0 => trf("Nothing found for “{words}”.", &[("words", &query.get_clone().trim())]),
+            n => crate::i18n::plural(n, "{n} result found.", "{n} results found."),
+        }
+    };
     let body = move || {
         if words.with(Vec::is_empty) {
             let latest = store.search_history.get_clone();
@@ -704,8 +777,8 @@ pub fn SearchView() -> View {
             div(
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
-                aria-live="polite",
             ) {
+                p(class="sr-only", aria-live="polite") { (said) }
                 div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") { (body) }
             }
             div(

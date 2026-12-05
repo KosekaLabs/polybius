@@ -297,6 +297,8 @@ pub struct Store {
     pub suggestions_off: Signal<bool>,
     /// One's past searches, the latest first (`search::history`), the same on every device of one's.
     pub search_history: Signal<polybius_protocol::RecentSearches>,
+    /// How many times the server told the past searches (`set_search_history`), changed or not.
+    pub search_history_told: Signal<u32>,
     /// The workspaces one is in (this one among them), for the switcher.
     pub workspaces: Signal<Vec<polybius_protocol::WorkspaceEntry>>,
     /// The dialog open over the app, if any.
@@ -572,6 +574,7 @@ impl Store {
             space: create_signal(Space::default()),
             suggestions_off: create_signal(false),
             search_history: create_signal(polybius_protocol::RecentSearches::default()),
+            search_history_told: create_signal(0),
             workspaces: create_signal(Vec::new()),
             dialog: create_signal(None),
             invite: create_signal(None),
@@ -747,10 +750,13 @@ impl Store {
 
     /// One's past searches as the server says them now, set only when they changed: the same searches told twice (the
     /// answer to a search kept, then the live event of it) never draw the list anew, under a pointer about to press one.
+    /// Each telling is counted all the same (`search_history_told`): one forgotten beyond the latest leaves them as
+    /// they were, and the older ones listed are asked again.
     pub fn set_search_history(&self, past: polybius_protocol::RecentSearches) {
         if self.search_history.with_untracked(|now| *now != past) {
             self.search_history.set(past);
         }
+        self.search_history_told.update(|n| *n = n.wrapping_add(1));
     }
 
     /// Asks the server again whether the person has a terminal, as their powers change: taken away, it goes at once (and

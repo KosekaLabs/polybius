@@ -752,7 +752,6 @@ async fn execute_in(state: &AppState, words: &[String], serving: bool, root: boo
             let member = crate::auth::user_by_id(&state.db, person.id).await.map_err(said)?.is_some();
             if on && !member {
                 crate::workspaces::join(state, person.id, polybius_protocol::Role::Head).await.map_err(said)?;
-                crate::access::tell_powers(state).await;
                 return Ok(format!("{} (@{}) joined the workspace, as a head.", person.display_name, person.username));
             }
             crate::access::set_head(state, &person, on).await.map_err(said)?;

@@ -30,6 +30,13 @@ const COMMITS: usize = 30;
 const PER_REPOSITORY: usize = 15;
 /// How long a found line is kept, in characters.
 const LINE: usize = 200;
+/// The longest search, in characters: asked or kept.
+const LONGEST: usize = 200;
+
+/// What a search too long is answered.
+fn too_long() -> ApiError {
+    ApiError::BadRequest(polybius_protocol::words::words("Look for {n} characters at most.").with("n", LONGEST))
+}
 
 #[derive(Deserialize)]
 pub struct Asked {
@@ -52,8 +59,8 @@ pub async fn search(
     if words.is_empty() {
         return Ok(Json(SearchResults::default()));
     }
-    if q.trim().chars().count() > 200 {
-        return Err(ApiError::BadRequest("Look for 200 characters at most.".into()));
+    if q.trim().chars().count() > LONGEST {
+        return Err(too_long());
     }
     let places = crate::chat::conversations_of(&state.db, me.id).await?;
     let ids: Vec<Id> = places.iter().map(|c| c.id).collect();
@@ -154,9 +161,6 @@ async fn commits_in(state: &AppState, repo: &std::path::Path, head: &str, words:
     }
 }
 
-/// The longest search kept, in characters (as long as one may ask).
-const LONGEST: usize = 200;
-
 /// The person's past searches, the latest first, older than `before` if given: `RECENT_SEARCHES` at most, and whether
 /// older ones are kept beyond them.
 async fn past(state: &AppState, me: Id, before: Option<Timestamp>) -> ApiResult<RecentSearches> {
@@ -214,7 +218,7 @@ pub async fn keep(
         return Err(ApiError::BadRequest("Nothing to keep: the search is empty.".into()));
     }
     if query.chars().count() > LONGEST {
-        return Err(ApiError::BadRequest("Look for 200 characters at most.".into()));
+        return Err(too_long());
     }
     {
         let conn = state.db.conn().await;
