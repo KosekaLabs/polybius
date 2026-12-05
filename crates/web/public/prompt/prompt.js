@@ -2685,13 +2685,20 @@ function mount(host, options) {
 			if (item) {
 				const box = item.node.getBoundingClientRect()
 				const style = getComputedStyle(item.node)
-				// Right after a character, a chip next that stands on a line of its own below (a voice message, a file
-				// wrapped to the next line): the caret stays after that character, on its line, where the typing goes.
-				if (next === OBJECT && previous !== OBJECT && previous !== undefined && previous !== "\n") {
-					const left = charBox(state, offset - 1)
-					const middle = left ? left.top + left.height / 2 : 0
-					if (left && (middle < box.top - (parseFloat(style.marginTop) || 0) || middle > box.bottom)) {
-						return {x: left.right, top: left.top, height: left.height}
+				// A character on one side, the chip on the other, on another line (a voice message standing on its own
+				// line below the text, a file wrapped to the next line, words wrapped below a chip): the caret stands
+				// beside that character, on its line, where the typing goes (`pointIn` puts the caret in the text on
+				// either side of a chip). On one line when the character's middle is within the chip's line, its
+				// margins included, as a line box holds them.
+				const beforeChip = next === OBJECT && previous !== OBJECT && previous !== undefined && previous !== "\n"
+				const afterChip = previous === OBJECT && next !== OBJECT && next !== undefined && next !== "\n"
+				const character = beforeChip ? charBox(state, offset - 1) : afterChip ? charBox(state, offset) : null
+				if (character) {
+					const middle = character.top + character.height / 2
+					const lineTop = box.top - (parseFloat(style.marginTop) || 0)
+					const lineBottom = box.bottom + (parseFloat(style.marginBottom) || 0)
+					if (middle < lineTop || middle > lineBottom) {
+						return {x: beforeChip ? character.right : character.left, top: character.top, height: character.height}
 					}
 				}
 				// Beside a file taller than a line (a picture, a page, a square: in the text's flow, its top on its line's
