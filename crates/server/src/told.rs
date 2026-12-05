@@ -106,7 +106,7 @@ where
 }
 
 /// `deliver`, into the agent's one session (`config`: its configuration), and how it went logged (`what`: what it is
-/// told).
+/// told). Answers whether it was told.
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_as_work(
     state: &AppState,

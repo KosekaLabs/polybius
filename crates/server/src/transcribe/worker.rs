@@ -698,7 +698,7 @@ const KEEP_WARM: Duration = Duration::from_secs(60);
 /// the rest of the process (what a recording takes is freed as it goes). The service lets every process lock a little
 /// (`LimitMEMLOCK`'s first figure, a system's default) and raise that to its second, bounded: the worker does, alone,
 /// and every process Polybius starts for others (the agents' sessions and jobs, their browser, the terminals) is held
-/// to the little (`lock_little`). Where it may not lock that much, nothing is locked, and the worker reads its weights
+/// to the little (`processes::lock_little`). Where it may not lock that much, nothing is locked, and the worker reads its weights
 /// again while idle instead (`KEEP_WARM`). Answers how many bytes it locked.
 fn lock_in_ram(engine: &Engine) -> std::io::Result<usize> {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -710,35 +710,6 @@ fn lock_in_ram(engine: &Engine) -> std::io::Result<usize> {
         }
     }
     engine.lock()
-}
-
-/// What a process Polybius starts for others may lock in memory: a system's default (8 MiB), hard limit included.
-const LITTLE: libc::rlim_t = 8 << 20;
-
-/// Holds this process, and all it starts, to locking little memory (`LITTLE`, soft and hard: a hard limit lowered is
-/// never raised again), whatever the service allows the transcription worker: called at the start of what runs others'
-/// work (the session keeper), or between a fork and its start (`hold_to_little`). Only system calls, safe there.
-pub(crate) fn lock_little() {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given, on this process alone.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_max > LITTLE {
-            limit.rlim_max = LITTLE;
-            limit.rlim_cur = limit.rlim_cur.min(LITTLE);
-            libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
-        }
-    }
-}
-
-/// `command` started held to locking little memory (`lock_little`).
-pub(crate) fn hold_to_little(command: &mut tokio::process::Command) {
-    // SAFETY: run between the child's fork and its start, `lock_little` makes only system calls safe there.
-    unsafe {
-        command.pre_exec(|| {
-            lock_little();
-            Ok(())
-        });
-    }
 }
 
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with

@@ -1938,7 +1938,7 @@
 		padding-top: var(--top-inset);
 	}
 
-	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Search, Tasks, Waiting for you, the
+	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Search, Waiting for you, Tasks, the
 	 * channels', the parties'): one entry apart by the same gap, so a pill added under the header's sits as the lists'
 	 * do. The header grows with what it holds (its height is measured, `--bar-top`), and the list starts under it all. */
 	.pane-head > .side-entry + .side-entry {

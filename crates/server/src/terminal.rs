@@ -312,8 +312,8 @@ fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::R
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // (Locking little memory, as every process started for others: `transcribe::lock_little`.)
-            crate::transcribe::lock_little();
+            // (Locking little memory, as every process started for others: `processes::lock_little`.)
+            crate::processes::lock_little();
             Ok(())
         });
     }

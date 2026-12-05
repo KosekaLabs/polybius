@@ -161,7 +161,7 @@ impl Jail {
     fn command(&self, folder: &Path, log: &Path, command: &str) -> tokio::process::Command {
         let mut run = tokio::process::Command::new(&self.program);
         run.args(&self.args).arg(folder).arg(log).arg(command);
-        crate::transcribe::hold_to_little(&mut run);
+        crate::processes::hold_to_little(&mut run);
         run
     }
 }

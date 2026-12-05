@@ -421,7 +421,7 @@ pub struct Store {
     /// The closed task the latest link led to (`tasks::go_to`): kept among its list's closed ones in the Tasks, even when
     /// it closed before the latest, until they are folded or another link is followed.
     pub task_pin: Signal<Option<Task>>,
-    /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates section
+    /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates card
     /// follows the one under way.
     pub updates_started: Signal<u32>,
     /// What went wrong in the places one is in, each shown as a bar at the bottom of its place (`composer::fault_bar`)

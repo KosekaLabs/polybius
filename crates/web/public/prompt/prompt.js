@@ -22,13 +22,13 @@
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
-// On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard (keyboard.js) instead of the
-// system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
-// tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
-// marks no spelling, and the system suggests no words (the box's own suggested words still show, above it). The keyboard has no send key: while it is up, the bar above it
-// sends, swiped up (keyboard.js, through `ready()` and `send()`), the same whatever the message holds (words, a
-// recording, files); once it is down, the box's own bar does. A box without tools (a message edited) keeps its own
-// button at its end.
+// On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard
+// (keyboard.js) instead of the system's, which it then never calls up (`inputmode="none"`): the keyboard types,
+// deletes, breaks lines and writes tabs through the box's own editing, so undo, files and mentions work as ever. The
+// box then draws its own caret and marks no spelling, and the system suggests no words (the box's own suggested words
+// still show, above it). The keyboard has no send key: while it is up, the bar above it sends, swiped up (keyboard.js,
+// through `ready()` and `send()`), the same whatever the message holds (words, a recording, files); once it is down,
+// the box's own bar does. A box without tools (a message edited) keeps its own button at its end.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters. A
@@ -2854,7 +2854,7 @@ function mount(host, options) {
 		else editor.removeAttribute("inputmode")
 		// With it, the box draws its caret, as with a mouse (styles in prompt.css): it follows what the keyboard types
 		// frame by frame, where the system's (iOS's, which this keyboard never calls up) could stay behind, on a line
-		// below the text. And it marks no spelling: nothing is suggested while this keyboard types.
+		// below the text. And it marks no spelling (the box's own suggested words still show, above it).
 		drawsCaret = own
 		editor.spellcheck = !own
 		root.toggleAttribute("data-own-keyboard", own)

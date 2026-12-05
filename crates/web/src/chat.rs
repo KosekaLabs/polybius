@@ -332,8 +332,8 @@ pub fn Sidebar() -> View {
                 // workspaces' menu), as one's own gear ends one's own pill at the bottom.
                 (crate::settings::workspace_button(store))
             }
-            // The server, in a pill of its own under the workspace's, for whoever has its view (an admin, or someone granted
-            // a power over the server).
+            // The server, in a pill of its own under the workspace's, for whoever has its view (an admin, or someone
+            // granted a power over the server).
             (crate::server::side_pill(store))
             // Search, a pill of its own: the whole workspace, in a view of the main area (`search.rs`). (Nothing puts
             // the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the conversation beside

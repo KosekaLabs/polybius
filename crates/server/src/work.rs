@@ -544,7 +544,7 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
         command.arg("--share-net");
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    crate::transcribe::hold_to_little(&mut command);
+    crate::processes::hold_to_little(&mut command);
     command
 }
 
