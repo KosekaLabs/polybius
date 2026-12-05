@@ -88,9 +88,12 @@ where
             return Ok(Delivered::Joined);
         }
         // (Its session's process starting for a request there, not live yet, takes the words once it is: what is told
-        // goes into the session then.)
+        // goes into the session then. A request waiting for a place among the agents at work is not starting: the
+        // words wait for a place of their own, below, rather than for its wait to end.)
         let starting = !crate::resident::is_live(seat.agent)
-            && crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id);
+            && crate::jobs::snapshot()
+                .iter()
+                .any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id && !job.queued);
         if !starting {
             break;
         }

@@ -2666,8 +2666,9 @@ async function steps(page) {
 		assert.ok(said.tools.find((t) => t.name === "wrangler").key_hint, "no hint of the key")
 		assert.ok(!JSON.stringify(said).includes(secret) && !JSON.stringify((await api(page, "GET", "/api/tools")).said).includes(secret), "the key sent back")
 		await api(page, "PUT", "/api/tools", {name: "wrangler", key: ""})
-		// How many agents may be at work at once: Unlimited until set, a number picked in its menu, kept by the server,
-		// and Unlimited again; nothing else is taken.
+		// How many agents may be at work at once: Unlimited until set; A limit, starting at as many as are at work (one
+		// at least), then any number typed in its field or stepped, kept by the server; and Unlimited again; nothing else
+		// is taken.
 		const atOnce = async () => (await api(page, "GET", "/api/agents/at-once")).said
 		assert.equal((await atOnce()).limit ?? null, null, "a limit on the agents at work before any was set")
 		const pickAtOnce = async (choice) => {
@@ -2680,11 +2681,23 @@ async function steps(page) {
 			await mark("[role=option]", choice, `at-once-${choice}`)
 			await page.click(`[data-e2e="at-once-${choice}"]`)
 		}
-		for (const [choice, limit] of [["2 agents", 2], ["Unlimited", null]]) {
-			await pickAtOnce(choice)
+		const keeps = async (limit, what) => {
 			for (let i = 0; i < 50 && ((await atOnce()).limit ?? null) !== limit; i++) await sleep(100)
-			assert.equal((await atOnce()).limit ?? null, limit, `the server keeps ${choice} at work at once`)
+			assert.equal((await atOnce()).limit ?? null, limit, `the server keeps ${what}`)
 		}
+		await pickAtOnce("A limit")
+		await keeps(Math.max(1, (await atOnce()).at_work), "a limit of as many as are at work")
+		const field = `[role=group][aria-label="Agents at work at once"] .stepper-value`
+		await page.until(`!!document.querySelector(${JSON.stringify(field)})`, "the limit's field")
+		await page.click(field)
+		await page.eval(`(() => { const f = document.querySelector(${JSON.stringify(field)}); f.select() })()`)
+		await page.send("Input.insertText", {text: "23"})
+		await page.key("Enter", "Enter", 13)
+		await keeps(23, "a limit typed, above any number a menu offered")
+		await page.click(`[role=group][aria-label="Agents at work at once"] .stepper-step[aria-label="One more"]`)
+		await keeps(24, "a limit stepped up")
+		await pickAtOnce("Unlimited")
+		await keeps(null, "Unlimited again")
 		assert.equal((await api(page, "PUT", "/api/agents/at-once", {limit: 0})).status, 400, "no agent at work at once taken")
 		await blursFollowTheMethod(page)
 		// Back to the conversation.

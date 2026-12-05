@@ -2,7 +2,7 @@
 //! server, all its workspaces together: Unlimited (the default) or a number. Saved as it is picked, it applies at once;
 //! lowered, it stops no work under way, and an agent asked meanwhile waits for a place, saying so.
 
-use polybius_protocol::{AGENTS_AT_ONCE, AgentsAtOnce, EditAgentsAtOnce};
+use polybius_protocol::{AgentsAtOnce, EditAgentsAtOnce};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -18,23 +18,16 @@ use crate::{
 /// How often how many agents are at work is read again while the card shows, in a page in sight (milliseconds).
 const AT_WORK_EVERY_MS: u32 = 10_000;
 
-/// What its menu offers: Unlimited, then each number, with the one set now among them if it is not one of them (set
-/// elsewhere).
-fn offered(now: Option<u32>) -> Vec<Option<u32>> {
-    let mut numbers = AGENTS_AT_ONCE.to_vec();
-    if let Some(now) = now.filter(|n| !numbers.contains(n)) {
-        numbers.push(now);
-        numbers.sort_unstable();
-    }
-    std::iter::once(None).chain(numbers.into_iter().map(Some)).collect()
+/// The limit a menu's "A limit" starts at: as many as are at work now (at least one), so that nothing has to wait for
+/// it at once.
+fn first_limit(at_work: u32) -> u32 {
+    at_work.max(1)
 }
 
-/// A limit, in words.
-fn limit_in_words(limit: Option<u32>) -> String {
-    match limit {
-        None => tr("Unlimited").to_owned(),
-        Some(n) => plural(n, "{n} agent", "{n} agents"),
-    }
+/// A number typed in its field: any from 1 up (0 and below read as 1); anything else, none.
+fn typed_limit(typed: &str) -> Option<u32> {
+    let n = typed.trim().parse::<i64>().ok()?;
+    Some(u32::try_from(n.max(1)).unwrap_or(u32::MAX))
 }
 
 /// The card (the admins only).
@@ -115,18 +108,53 @@ pub fn places_card(store: Store) -> View {
             }
         });
     };
-    // (Rebuilt only when what it offers changes, not when a value is picked, which would close it.)
-    let choices_now = create_selector(move || limit.get().map(offered));
+    // Unlimited, or a limit: then any number from 1 up, in the app's number field (`ui::stepper`) beside the menu.
+    let limited = create_selector(move || limit.get().map(|l| l.is_some()));
     let limit_menu = move || {
-        let Some(values) = choices_now.get_clone() else { return view! {} };
-        let choices = values.into_iter().map(|v| Choice::new(v, limit_in_words(v))).collect();
+        let Some(_) = limited.get() else { return view! {} };
+        let choices = vec![Choice::new(false, tr("Unlimited").to_owned()), Choice::new(true, tr("A limit").to_owned())];
         let look = Look { name: tr("Agents at work at once"), icon: Some("users-group-rounded"), placeholder: "…", class: "" };
-        menu(choices, move || limit.get(), pick, look)
+        let choose = move |on: bool| {
+            let at_work = info.with_untracked(|i| i.map(|i| i.at_work)).unwrap_or(1);
+            pick(on.then(|| first_limit(at_work)));
+        };
+        menu(choices, move || limited.get(), choose, look)
+    };
+    // What the field shows: the limit, or what is being typed until it is kept.
+    let typed = create_signal(String::new());
+    create_effect(move || typed.set(limit.get().flatten().map(|n| n.to_string()).unwrap_or_default()));
+    let typed_in = move || match typed_limit(&typed.get_clone_untracked()) {
+        Some(n) => {
+            typed.set(n.to_string());
+            pick(Some(n));
+        }
+        None => typed.set(limit.get_untracked().flatten().map(|n| n.to_string()).unwrap_or_default()),
+    };
+    let number = move || {
+        if limited.get() != Some(true) {
+            return view! {};
+        }
+        let current = move || limit.get().flatten();
+        crate::ui::stepper(
+            tr("Agents at work at once").into(),
+            None,
+            None,
+            (tr("One more").into(), tr("One less").into()),
+            typed,
+            move || current().is_none(),
+            move |up| current().is_some_and(|n| if up { n < u32::MAX } else { n > 1 }),
+            move |up| {
+                if let Some(n) = current() {
+                    pick(Some(if up { n.saturating_add(1) } else { n.saturating_sub(1).max(1) }));
+                }
+            },
+            typed_in,
+        )
     };
     let row = setting(
         tr("Agents at work at once"),
         tr("All workspaces together. Lowered, it stops no work under way: an agent asked meanwhile waits for a place, and says so."),
-        view! { (limit_menu) },
+        view! { div(class="flex items-center gap-2") { (number) (limit_menu) } },
     );
     let at_work = move || {
         info.with(|i| i.map(|i| plural(i.at_work, "{n} agent at work now.", "{n} agents at work now."))).unwrap_or_default()
@@ -143,14 +171,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unlimited_comes_first_and_a_limit_set_elsewhere_is_offered() {
-        assert_eq!(offered(None).first(), Some(&None));
-        assert_eq!(offered(None).len(), AGENTS_AT_ONCE.len() + 1);
-        let with_five = offered(Some(5));
-        assert!(with_five.contains(&Some(5)));
-        assert_eq!(with_five.len(), AGENTS_AT_ONCE.len() + 2);
-        assert_eq!(limit_in_words(None), "Unlimited");
-        assert_eq!(limit_in_words(Some(1)), "1 agent");
-        assert_eq!(limit_in_words(Some(3)), "3 agents");
+    fn a_limit_starts_at_those_at_work_and_takes_any_number_from_one_up() {
+        assert_eq!(first_limit(0), 1);
+        assert_eq!(first_limit(5), 5);
+        assert_eq!(typed_limit(" 7 "), Some(7));
+        assert_eq!(typed_limit("0"), Some(1));
+        assert_eq!(typed_limit("-3"), Some(1));
+        assert_eq!(typed_limit("40"), Some(40), "no number above which it stops");
+        assert_eq!(typed_limit("abc"), None);
+        assert_eq!(typed_limit(""), None);
     }
 }

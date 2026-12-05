@@ -2464,11 +2464,10 @@
 	"Agents at work": "Agents au travail",
 	"Agents at work at once": "Agents au travail en même temps",
 	"All workspaces together. Lowered, it stops no work under way: an agent asked meanwhile waits for a place, and says so.": "Tous les espaces de travail ensemble. Abaissée, la limite n’arrête aucun travail en cours : un agent sollicité entre-temps attend une place, et le dit.",
-	"{n} agent": "{n} agent",
-	"{n} agents": "{n} agents",
+	"A limit": "Une limite",
 	"{n} agent at work now.": "{n} agent au travail en ce moment.",
 	"{n} agents at work now.": "{n} agents au travail en ce moment.",
 	"choose how many agents may be at work at once": "choisir combien d’agents peuvent travailler en même temps",
 	"The limit is one agent at least, or none.": "La limite est d’un agent au moins, ou aucune.",
-	"{agent} waits for a place: as many agents are at work as the server's settings let work at once. It starts as soon as one of them is done.": "{agent} attend une place : autant d’agents sont au travail que les réglages du serveur en laissent travailler en même temps. Il commence dès que l’un d’eux a fini."
+	"{agent} waits for a place: as many agents are at work as the server's settings let work at once. It starts when a place frees up and its turn comes.": "{agent} attend une place : autant d’agents sont au travail que les réglages du serveur en laissent travailler en même temps. Il commence quand une place se libère et que son tour vient."
 }

@@ -3102,9 +3102,6 @@ pub struct EditAgentsAtOnce {
     pub limit: Option<u32>,
 }
 
-/// The limits its menu offers beside "Unlimited"; the server takes any from 1 up (another kept shows in the menu too).
-pub const AGENTS_AT_ONCE: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-
 /// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
