@@ -56,6 +56,8 @@ mod designs;
 mod lanes;
 mod session;
 pub(crate) mod signed;
+#[cfg(debug_assertions)]
+pub(crate) mod uncontained;
 pub(crate) mod unmerged;
 pub(crate) mod view;
 
@@ -354,11 +356,27 @@ fn ready_tools(layout: &Layout) -> Result<(), String> {
         .map_err(|e| format!("could not make {}: {e}", lock.display()))
 }
 
-/// Bubblewrap, if the server has it: `POLYBIUS_BWRAP`, else in `/usr/bin` or `/bin`, else on the `PATH`.
+/// Bubblewrap, if the server has it: `POLYBIUS_BWRAP`, else in `/usr/bin` or `/bin`, else on the `PATH`. (A debug
+/// build running agents uncontained, see `uncontained`, needs none: its name stands for it in the commands it reads.)
 pub(crate) fn bubblewrap() -> Option<PathBuf> {
     let configured = std::env::var("POLYBIUS_BWRAP").ok().filter(|b| !b.trim().is_empty());
     let candidates = configured.map(PathBuf::from).into_iter().chain(["/usr/bin/bwrap", "/bin/bwrap"].map(PathBuf::from));
-    candidates.into_iter().find(|p| p.is_file()).or_else(|| which("bwrap"))
+    let found = candidates.into_iter().find(|p| p.is_file()).or_else(|| which("bwrap"));
+    #[cfg(debug_assertions)]
+    if found.is_none() && uncontained::on() {
+        return Some(PathBuf::from("bwrap"));
+    }
+    found
+}
+
+/// A contained command as it runs: as built, or, in a debug build running agents uncontained, its program run
+/// directly (see `uncontained`).
+pub(crate) fn as_run(command: tokio::process::Command) -> Result<tokio::process::Command, String> {
+    #[cfg(debug_assertions)]
+    if uncontained::on() {
+        return uncontained::interpret(&command);
+    }
+    Ok(command)
 }
 
 /// What one of the system's top folders is (`/bin`, `/lib`…): a link (to where it points, as written), a real folder,
@@ -641,7 +659,7 @@ pub fn claude_with_folder(bin: &str, layout: &Layout, agent: &str, args: &[&str]
     // (No browser on a server: signing in prints Claude's page instead.)
     command.arg("--setenv").arg("BROWSER").arg(system_program("false"));
     command.arg(claude.as_os_str()).args(args);
-    Ok(command)
+    as_run(command)
 }
 
 /// A bridged harness's own program (Codex's, Antigravity's: see `harness::bridge`), contained as Claude Code is for
@@ -667,7 +685,7 @@ pub fn harness_with_home(
     command.arg("--setenv").arg("HOME").arg(home.as_os_str()).args(["--setenv", "LANG", "C.UTF-8"]);
     command.arg("--setenv").arg("BROWSER").arg(system_program("false"));
     command.arg(program.as_os_str()).args(args);
-    Ok(command)
+    as_run(command)
 }
 
 /// Claude Code, contained as for signing in (see `claude_with_folder`), for an import of the agent `agent`'s old memory
@@ -708,6 +726,7 @@ pub(crate) fn claude_for_memory_import(
     command.arg("--setenv").arg("HOME").arg(home.as_os_str()).arg("--setenv").arg("CLAUDE_CONFIG_DIR").arg(config.as_os_str());
     command.args(["--setenv", "DISABLE_AUTOUPDATER", "1", "--setenv", "LANG", "C.UTF-8"]);
     command.arg(claude.as_os_str()).args(args);
+    let mut command = as_run(command)?;
     command.stdin(Stdio::piped());
     Ok(command)
 }
@@ -1206,7 +1225,7 @@ async fn in_folder(
         command.arg("--setenv").arg(key).arg(value);
     }
     command.arg("--chdir").arg(dir.as_os_str()).args(program);
-    let output = command.output().await.map_err(|e| format!("{} could not run: {e}", program[0]))?;
+    let output = as_run(command)?.output().await.map_err(|e| format!("{} could not run: {e}", program[0]))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {

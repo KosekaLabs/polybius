@@ -1402,7 +1402,7 @@ async fn start_with(
     if let Some(broker) = crate::broker::for_agent(state, me.id).await {
         given.push(broker);
     }
-    let command = contained(&bwrap, &launch, &view, &identity, &gpu, tools.as_ref(), &given, at.place, true);
+    let command = super::as_run(contained(&bwrap, &launch, &view, &identity, &gpu, tools.as_ref(), &given, at.place, true))?;
     if let Some(tools) = &tools {
         tools.set_jail(super::job_jail(&bwrap, &view, &identity, &gpu, &given, at.place));
     }

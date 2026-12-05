@@ -35,6 +35,11 @@ const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E
 // alike, and holds no budget (a try measured again only when it is over budget would favour the slower build); a try
 // that breaks (something never showed) is made again, as it says nothing of speed.
 const COMPARING = !!process.env.POLYBIUS_E2E_COMPARE
+// The run with an agent (`POLYBIUS_E2E_AGENT`, tools/ci.sh's own run of the steps it names): the server's agent runs
+// uncontained (a debug build's `POLYBIUS_AGENTS_UNCONTAINED`), its harness a stand-in for Claude Code
+// (`claude-stand-in.sh`, which answers each message with `STAND_IN_ANSWER`). Without it, the server has no agent.
+const AGENT = !!process.env.POLYBIUS_E2E_AGENT
+const STAND_IN_ANSWER = "The stand-in read your message and answers it."
 // The speed step's measures to take, if not all (a comparison bisecting one: names, by commas).
 // (Only in the comparing mode: a value left in an environment never skips the budgets of the browser test itself.)
 const MEASURES = process.env.POLYBIUS_E2E_COMPARE ? process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean) : undefined
@@ -780,7 +785,18 @@ async function main() {
 	const server = await run(
 		serverProgram,
 		[],
-		{POLYBIUS_DATA: join(data, "server"), POLYBIUS_ADDR: `127.0.0.1:${port}`, POLYBIUS_URL: origin, POLYBIUS_WEB: web, POLYBIUS_TRANSCRIBE: transcriber, POLYBIUS_ICE_SERVERS: "", RUST_LOG: "info"},
+		{
+			POLYBIUS_DATA: join(data, "server"),
+			POLYBIUS_ADDR: `127.0.0.1:${port}`,
+			POLYBIUS_URL: origin,
+			POLYBIUS_WEB: web,
+			POLYBIUS_TRANSCRIBE: transcriber,
+			POLYBIUS_ICE_SERVERS: "",
+			RUST_LOG: "info",
+			...(AGENT
+				? {POLYBIUS_AGENT: "claude-code", POLYBIUS_CLAUDE_BIN: fileURLToPath(new URL("claude-stand-in.sh", import.meta.url)), POLYBIUS_AGENTS_UNCONTAINED: "1"}
+				: {}),
+		},
 		/\?invite=([A-Za-z0-9_-]+)/,
 		"the server"
 	)
@@ -1018,6 +1034,29 @@ async function steps(page) {
 		page = await EnginePage.open(browser, cookies, site, ENGINE === "webkit" ? {permissions: ["camera", "microphone"]} : {})
 		await page.until(`!!document.querySelector("aside, nav")`, `the app in ${ENGINE}`, LOAD_MS)
 		console.log(`(the steps go on in ${ENGINE})`)
+	}
+
+	// An agent answers a message in its direct conversation (the run with an agent alone): shown at work, its draft live
+	// as it writes it, then its answer sent there, through the workspace tools as every agent answers.
+	if (AGENT) {
+		await test(page, "an agent answers a message in its conversation, its draft shown live", async () => {
+			await page.until(
+				`(() => { const row = [...document.querySelectorAll(".side-row")].find((r) => r.getClientRects().length > 0 && r.textContent.includes("Claude")); if (!row) return null
+					for (const old of document.querySelectorAll('[data-e2e="agent"]')) old.removeAttribute("data-e2e")
+					row.setAttribute("data-e2e", "agent"); return true })()`,
+				"the agent's conversation in the sidebar"
+			)
+			await page.click('[data-e2e="agent"]')
+			await page.until(`[...document.querySelectorAll(".main-head h1")].some((h) => h.textContent.includes("Claude"))`, "the agent's conversation")
+			await page.click(".pbx-editor")
+			await page.send("Input.insertText", {text: "Hello, agent"})
+			await page.until(`document.querySelector(".pbx-editor").textContent.includes("Hello, agent")`, "the words in the box")
+			await page.key("Enter", "Enter", 13)
+			const shows = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].some((e) => e.textContent.includes(${JSON.stringify(STAND_IN_ANSWER)}))`
+			// (Its session started for the message first: the repositories made ready, its harness started.)
+			await page.until(shows(".draft-live"), "the agent's draft, live as it writes it", 60_000)
+			await page.until(`${shows(".msg")} && !${shows(".draft-live")}`, "the agent's answer, sent")
+		})
 	}
 
 	const channel = "Testing room"

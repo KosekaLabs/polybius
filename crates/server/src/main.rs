@@ -802,6 +802,10 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
             if let Ok(at) = listener.local_addr() {
                 tracing::info!("Polybius listening on http://{at}");
             }
+            #[cfg(debug_assertions)]
+            if work::uncontained::on() {
+                tracing::warn!("Agents run uncontained (POLYBIUS_AGENTS_UNCONTAINED): for a test's stand-in, never a real agent");
+            }
             let mut stopped = stopped.clone();
             let app = app.clone();
             serving.push(tokio::spawn(async move {
