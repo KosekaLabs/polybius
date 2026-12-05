@@ -372,6 +372,9 @@ pub struct Store {
     pub resolve_drafts: Signal<HashMap<Id, ResolveDraft>>,
     /// The last change announced in a project folder: the channel and the path.
     pub folder_changed: Signal<Option<(Id, String)>>,
+    /// How many times what is open in a conversation's Files was taken in as another device changed it
+    /// (`open_folders::take`): the Files showing follow.
+    pub open_folders_taken: Signal<u64>,
     /// The last note or whiteboard whose text someone saved: the conversation and the path (the list of files is the
     /// same).
     pub note_saved: Signal<Option<(Id, String)>>,
@@ -599,6 +602,7 @@ impl Store {
             files_repo: create_signal(false),
             note_dirty: create_signal(false),
             folder_changed: create_signal(None),
+            open_folders_taken: create_signal(0),
             icon_target: create_signal(None),
             note_saved: create_signal(None),
             code: create_signal(CodeView::Files { path: String::new() }),
@@ -1547,6 +1551,7 @@ impl Store {
                 crate::drafts::take_stale(*self, (channel_id, thread_root), draft.as_ref());
             }
             Event::DraftTaken { channel_id, thread_root, revision } => crate::drafts::taken((channel_id, thread_root), revision),
+            Event::OpenFolders { conversation, opened } => crate::open_folders::take(*self, conversation, &opened),
             Event::DraftEnded { user_id, channel_id, thread_root, .. } => {
                 if self.is_me(user_id) {
                     crate::drafts::take_own_ended(*self, (channel_id, thread_root));

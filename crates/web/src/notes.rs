@@ -475,6 +475,16 @@ pub fn Folder() -> View {
             crate::open_folders::keep_tree(id, &folders);
         }
     });
+    // What another of the person's devices opened or closed here shows here too.
+    create_effect(move || {
+        store.open_folders_taken.track();
+        if let Some(id) = made_for {
+            let now = crate::open_folders::tree(id);
+            if opened.with_untracked(|o| *o != now) {
+                opened.set(now);
+            }
+        }
+    });
     // A folder no longer there (deleted, renamed, moved, here or elsewhere) is forgotten once the tree says so. (Read
     // first, written after; and an empty tree is one not loaded yet, as when another conversation opens.)
     create_effect(move || {

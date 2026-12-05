@@ -2171,12 +2171,46 @@ pub struct Fault {
     pub notice: words::Notice,
 }
 
+/// What is open in one conversation's Files for a person, the same on each of their devices: the folders open in its
+/// tree of files (by their paths), whether its Data section is open and the folders open in it (by their paths in the
+/// data folder), and when this last changed (milliseconds since 1970, by the clock of the device that changed it; the
+/// latest change wins). `GET /api/me/open-folders` gives them all, by conversation; `PUT
+/// /api/me/open-folders/{conversation}` keeps one, and the person's pages are told (`Event::OpenFolders`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFolders {
+    #[serde(default)]
+    pub changed: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tree: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_open: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<String>,
+}
+
+impl OpenFolders {
+    /// Whether nothing is open.
+    pub fn is_empty(&self) -> bool {
+        self.tree.is_empty() && !self.data_open && self.data.is_empty()
+    }
+
+    /// Whether it holds what `other` does, whenever each changed.
+    pub fn same_as(&self, other: &OpenFolders) -> bool {
+        self.tree == other.tree && self.data_open == other.data_open && self.data == other.data
+    }
+}
+
 /// What the server pushes through the WebSocket (`GET /api/live`) as things happen.
 // An event lives only while it is sent or applied: its size does not matter, and boxing its messages would only cost.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    /// What is open in a conversation's Files changed on one of the person's devices (`OpenFolders`): to them alone.
+    OpenFolders {
+        conversation: Id,
+        opened: OpenFolders,
+    },
     /// A message was posted. A reply also comes with its root, its reply count updated.
     MessagePosted {
         message: Message,
