@@ -13,10 +13,13 @@
 # is new in this commit and named in SPEED_NEW (`SPEED_NEW="hover-x view-y"`: the live version cannot show it yet). In the engine
 # POLYBIUS_E2E_ENGINE names (Chromium if not given): tools/ci.sh runs it in all three. POLYBIUS_E2E_MEASURES
 # (`record-button,menu`) narrows a comparison to some reactions, to look into one (the keys are always measured).
-# A run that fails counts for nothing, whatever it measured before failing; one still going after RUN_TIMEOUT
-# seconds (1800 if not given) is stopped and fails, saying so. Each run's whole output is kept in
-# $CI_LOGS/live/runs/ (the last comparison's). Before the first round, each build runs once untimed, so that neither
-# takes the machine's cold start.
+# Each run goes through tools/e2e-run.sh, with a time limit of its own, SPEED_RUN_TIMEOUT seconds (600 if not given;
+# a run takes a minute or two): one still going past it ends, saying so, with all it started. A run that fails or
+# stops so counts for nothing, whatever it measured before, and the comparison ends there, failing: the rounds it
+# would have needed can no longer be whole. Each run's whole output is kept in SPEED_LOGS/<engine>/ (the engine's
+# last comparison's; $CI_LOGS/live/runs if not given: tools/ci.sh keeps them with its own logs). Before the first
+# round, each build runs once untimed, so that neither takes the machine's cold start; one that fails there fails the
+# comparison at once.
 # tools/speed-vs-live.sh: run from anywhere, after this commit's server and web builds (as tools/ci.sh makes them).
 # The live version is POLYBIUS_LIVE_COMMIT, else the commit the live program says it runs (`$POLYBIUS_LIVE --version`:
 # the installed program by default), built once in a worktree of its own under $CI_LOGS/live (kept for the next
@@ -33,8 +36,9 @@ SLOWER=${SLOWER:-20}
 SLACK=${SLACK:-17}
 KEY_SLACK=${KEY_SLACK:-17}
 ROUNDS=${ROUNDS:-3}
-RUN_TIMEOUT=${RUN_TIMEOUT:-1800}
+SPEED_RUN_TIMEOUT=${SPEED_RUN_TIMEOUT:-600}
 CI=${CI_LOGS:-$HOME/tmp/ci}
+ENGINE=${POLYBIUS_E2E_ENGINE:-chromium}
 # (The live commit as given, `POLYBIUS_LIVE_COMMIT`; else as the live program says it.)
 LIVE=${POLYBIUS_LIVE_COMMIT:-}
 if [ -z "$LIVE" ]; then
@@ -55,14 +59,16 @@ fi
 echo "live: $LIVE; this: $(git rev-parse HEAD) (medians of $ROUNDS rounds)"
 
 # One comparison at a time, whichever worktree's CI runs it: two at once would disturb each other's timings, and
-# rebuild the live version under each other (held until this script ends).
+# rebuild the live version under each other (held until this script ends). Another one under way is waited for, as
+# long as it goes on (its runs have their time limits), saying which it is every few minutes; its process is kept
+# beside the lock (`.holder`), the lock's own file being emptied by whoever opens it.
 mkdir -p "$CI/live"
 exec 9>"$CI/live/.lock"
-if ! flock -w "$RUN_TIMEOUT" 9; then
-	echo "Another comparison held the lock for over $RUN_TIMEOUT s: not compared."
-	exit 1
-fi
-RUNS="$CI/live/runs"
+until flock -w 300 9; do
+	echo "waiting for the comparison under way (process $(cat "$CI/live/.holder" 2>/dev/null || echo "unknown")) to end"
+done
+echo $$ >"$CI/live/.holder"
+RUNS="${SPEED_LOGS:-$CI/live/runs}/$ENGINE"
 rm -rf "$RUNS" && mkdir -p "$RUNS"
 
 # The live version's build, once per commit: its server and its web client, as tools/ci.sh builds them.
@@ -86,20 +92,16 @@ fi
 ONLY='^(the first account|a channel is made|the app stays quick|the app reacts quickly)'
 
 # One round of the speed steps on a build, in their comparing mode: each measure it said, as words `name=ms` on one
-# line, in the order the steps said them; none if the run failed or ran past RUN_TIMEOUT (it says why, in this step's
-# log). Its whole output goes to its own file in $RUNS (`NAME`), as it comes. (The lock's descriptor is not passed
-# down: a server left behind never holds it.)
+# line, in the order the steps said them; none if the run failed or stopped answering (it says why, in this step's
+# log, as tools/e2e-run.sh said it). Its whole output goes to its own file in $RUNS (`NAME`), as it comes. (The lock's
+# descriptor is not passed down: a server left behind never holds it.)
 measure() { # measure NAME SERVER WEB
 	local log="$RUNS/$1.log" code
 	POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$2" POLYBIUS_WEB="$3" \
-		timeout -k 30 "$RUN_TIMEOUT" node "$REPO/crates/web/tests/e2e/app.test.mjs" >"$log" 2>&1 9>&-
+		"$REPO/tools/e2e-run.sh" "$SPEED_RUN_TIMEOUT" >"$log" 2>&1 9>&-
 	code=$?
 	if [ "$code" -ne 0 ]; then
-		if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
-			echo "the run $1 on $2 stopped answering: stopped after $RUN_TIMEOUT s; it ended so ($log):" >&2
-		else
-			echo "the run $1 on $2 failed ($code), so it counts for nothing; it ended so ($log):" >&2
-		fi
+		echo "the run $1 in $ENGINE on $2 failed ($code), so it counts for nothing; it ended so ($log):" >&2
 		grep -vE '^\s*$' "$log" | tail -n 15 | sed 's/^/    /' >&2
 		echo
 		return
@@ -125,9 +127,13 @@ keep() { # keep THIS|THEN "name=ms …"
 middle() { tr ' ' '\n' <<<"$1" | grep -E '^[0-9]+$' | sort -n | awk '{ t[NR] = $1 } END { print t[int((NR + 1) / 2)] }'; }
 count() { set -- $1; echo $#; }
 
-# (Each build once, untimed: neither takes the machine's cold start, its files read for the first time.)
-measure warm-live "$CI/live/target/debug/polybius" "$TREE/crates/web/dist" >/dev/null
-measure warm-this "$THIS_SERVER" "$REPO/crates/web/dist" >/dev/null
+# (Each build once, untimed: neither takes the machine's cold start, its files read for the first time. One that fails
+# there would fail its rounds too: not compared.)
+if [ -z "$(measure warm-live "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")" ] ||
+	[ -z "$(measure warm-this "$THIS_SERVER" "$REPO/crates/web/dist")" ]; then
+	echo "Not compared: an untimed run failed (above)."
+	exit 1
+fi
 # (Each round's order the other way round from the last's: neither build always runs first.)
 for round in $(seq 1 "$ROUNDS"); do
 	if [ $((round % 2)) -eq 1 ]; then
@@ -140,6 +146,11 @@ for round in $(seq 1 "$ROUNDS"); do
 	echo "round $round: live ${live:-none}; this ${this:-none} (ms)"
 	keep THEN "$live"
 	keep THIS "$this"
+	# (A run broken: its measures can no longer come from every round, so the rounds after would be time lost.)
+	if [ -z "$live" ] || [ -z "$this" ]; then
+		echo "Round $round broke (above): no more rounds."
+		break
+	fi
 done
 
 slow=()

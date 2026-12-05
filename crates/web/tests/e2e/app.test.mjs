@@ -368,29 +368,69 @@ async function busy(ms) {
 	}
 }
 
-// The longest a step waits for a quiet machine (see `quiet`).
-const QUIET_AT_MOST_MS = 10 * 60_000
-// The longest a step runs: past it, it fails with what the page showed (a page or an engine stuck answers nothing).
-const STEP_AT_MOST_MS = 20 * 60_000
+// The longest the run waits for a quiet machine, all its waits together (see `quiet`; POLYBIUS_E2E_QUIET_S, in seconds).
+const QUIET_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_QUIET_S || 600) * 1000
+// The longest a step runs, its waits for a quiet machine left out: past it, it fails with what the page showed (a page
+// or an engine stuck answers nothing; POLYBIUS_E2E_STEP_S, in seconds).
+const STEP_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_STEP_S || 1200) * 1000
+// The longest the whole run goes on, its waits for a quiet machine left out (POLYBIUS_E2E_RUN_S, in seconds, as
+// tools/e2e-run.sh sets it; no limit if not given): past it, it ends, saying so, with all it started.
+const RUN_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_RUN_S || 0) * 1000
+// The time waited for a quiet machine so far: the waits ended, and since when one is under way.
+let quietWaited = 0
+let quietSince = 0
+const quietSoFar = () => quietWaited + (quietSince ? Date.now() - quietSince : 0)
+// The step under way, for what a run stopped says.
+let stepNow = ""
+
+// Calls `late` once `ms` have passed from now, the time waited for a quiet machine meanwhile left out (a busy machine
+// is no stuck page); answers what calls it off.
+function deadline(ms, late) {
+	const from = Date.now()
+	const quietFrom = quietSoFar()
+	let timer
+	const look = () => {
+		const spent = Date.now() - from - (quietSoFar() - quietFrom)
+		if (spent >= ms) late()
+		else timer = setTimeout(look, ms - spent)
+	}
+	timer = setTimeout(look, ms)
+	return () => clearTimeout(timer)
+}
+
+// `promise`, or a failure once `ms` have passed without its answer (`what` gave none): for what a stuck page or engine
+// would never answer.
+function within(promise, ms, what) {
+	let timer
+	const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`${what} gave no answer in ${ms / 1000} s`)), ms)))
+	return Promise.race([promise, lapsed]).finally(() => clearTimeout(timer))
+}
 
 // Waits until the machine is quiet: other work (a build, a training's checks) busy with less than one processor and a
 // half, twice running over three seconds, so a training that holds one processor for hours (as a card's does) never
-// keeps it waiting; it says when it waits and how long it did.
+// keeps it waiting; it says when it waits and how long it did. Its time counts against no step's limit nor the run's,
+// but the run's waits together have a budget of their own (`QUIET_AT_MOST_MS`).
 async function quiet() {
 	const started = Date.now()
 	let calm = 0
 	let told = false
-	while (calm < 2) {
-		// (Never for ever: a machine busy for so long fails the step, saying so.)
-		if (Date.now() - started > QUIET_AT_MOST_MS) throw new Error(`the machine was never quiet in ${QUIET_AT_MOST_MS / 60000} min: other work kept more than one processor and a half busy`)
-		const now = await busy(3000)
-		if (now === null) return
-		if (now * cpus().length < 1.5) calm++
-		else {
-			calm = 0
-			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
-			told = true
+	quietSince = started
+	try {
+		while (calm < 2) {
+			// (Never for ever: a machine busy for so long fails the step, saying so.)
+			if (quietSoFar() > QUIET_AT_MOST_MS) throw new Error(`the machine was never quiet enough: the run waited ${QUIET_AT_MOST_MS / 60000} min for it in all, other work keeping more than one processor and a half busy`)
+			const now = await busy(3000)
+			if (now === null) return
+			if (now * cpus().length < 1.5) calm++
+			else {
+				calm = 0
+				if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
+				told = true
+			}
 		}
+	} finally {
+		quietWaited += Date.now() - started
+		quietSince = 0
 	}
 	if (told) console.log(`  quiet after ${Math.round((Date.now() - started) / 1000)} s`)
 }
@@ -404,10 +444,13 @@ async function test(page, name, body) {
 		return
 	}
 	const heard = serverHeard
+	stepNow = name
 	try {
-		let timer
-		const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min: the page or its engine stopped answering`)), STEP_AT_MOST_MS)))
-		await Promise.race([body(), lapsed]).finally(() => clearTimeout(timer))
+		let callOff
+		const lapsed = new Promise((_, fail) => {
+			callOff = deadline(STEP_AT_MOST_MS, () => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min (its waits for a quiet machine left out): the page or its engine stopped answering`)))
+		})
+		await Promise.race([body(), lapsed]).finally(() => callOff())
 		await sleep(300)
 		const said = serverSaid()
 		serverHeard = said.length
@@ -429,14 +472,17 @@ async function test(page, name, body) {
 		if (warned.length) console.error(`  the server said:\n    ${warned.slice(-10).join("\n    ")}`)
 		stopped = true
 		// What the page showed: its words here, its picture beside the browser.
-		const words = await page.eval(`document.body.innerText`).catch(() => "")
+		// (Each look given a few seconds: a page stuck answers none.)
+		const words = await within(page.eval(`document.body.innerText`), 10_000, "the page").catch(() => "")
 		console.error(`  the page said:\n    ${String(words).trim().split("\n").filter(Boolean).slice(0, 30).join("\n    ")}`)
-		const shot = await page.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
+		const shot = await within(page.send("Page.captureScreenshot", {format: "png"}), 10_000, "the page's picture").catch(() => null)
 		if (shot) {
 			const file = join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure.png")
 			writeFileSync(file, Buffer.from(shot.data, "base64"))
 			console.error(`  its picture: ${file}`)
 		}
+	} finally {
+		stepNow = ""
 	}
 }
 
@@ -2283,14 +2329,32 @@ async function steps(page) {
 		}
 		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
 		// (Timed in the page, as the reactions are: from the key's own event to the frame after the one that drew what
-		// it did, so neither the protocol's round trips nor where in a frame the key falls weigh on it.)
+		// it did, so neither the protocol's round trips nor where in a frame the key falls weigh on it. What it did: the
+		// box's text, or the drawn caret's place, changed; looked at once each frame is drawn, so that work the key
+		// leaves for a later frame is counted too.)
 		const keys = async (key, code, keyCode, text) => {
 			const times = []
 			for (let k = 0; k < 15; k++) {
-				await page.eval(`(() => { window.e2eKey = null; addEventListener("keydown", (e) => { const t = e.timeStamp; requestAnimationFrame(() => requestAnimationFrame(() => (window.e2eKey = performance.now() - t))) }, {once: true, capture: true}); return true })()`)
+				await page.eval(`(() => {
+					window.e2eKey = null
+					const look = () => document.querySelector(".pbx-editor").textContent.length + "|" + (document.querySelector(".pbx-caret")?.style.cssText ?? "")
+					addEventListener("keydown", (e) => {
+						const t = e.timeStamp
+						const before = look()
+						let frames = 0
+						const next = () => requestAnimationFrame(() => setTimeout(() => {
+							if (look() !== before) requestAnimationFrame(() => (window.e2eKey = performance.now() - t))
+							else if (++frames > 60) window.e2eKey = -1
+							else next()
+						}, 0))
+						next()
+					}, {once: true, capture: true})
+					return true
+				})()`)
 				await page.send("Input.dispatchKeyEvent", {type: "keyDown", key, code, windowsVirtualKeyCode: keyCode, ...(text ? {text} : {})})
 				await page.send("Input.dispatchKeyEvent", {type: "keyUp", key, code, windowsVirtualKeyCode: keyCode})
 				const {took} = await page.until(`window.e2eKey === null ? null : {took: window.e2eKey}`, `the frame after ${key}`)
+				if (took < 0) throw new Error(`${key} changed nothing on screen in 60 frames`)
 				times.push(Math.round(took))
 				await page.eval(frame)
 			}
@@ -2312,7 +2376,9 @@ async function steps(page) {
 			}
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
-		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 60, caret: 60, erasing: 60, scroll: 80}
+		// (Each about one and a half times to twice the engine's best on a quiet machine, timed in the page, frame to
+		// frame: Chromium and Gecko 17 ms for a key and 19 to 22 for the scroll, WebKit 67 and 150, on 5 Dec 2026.)
+		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 34, caret: 34, erasing: 34, scroll: 50}
 		// The profile mode, to find what makes a key slow: with `POLYBIUS_E2E_PROFILE` naming a folder, the first
 		// attempt's keys (typed, the caret moved, erased) are recorded there, in Chromium only (another engine has no
 		// profiler: it refuses the step), as three files:
@@ -2439,8 +2505,8 @@ async function steps(page) {
 				return await measured(what, how)
 			} catch (error) {
 				console.log(`  not measured: ${what} (${error.message.split("\n")[0]})`)
-				await page.key("Escape", "Escape", 27).catch(() => {})
-				await backToChannel().catch(() => {})
+				await within(page.key("Escape", "Escape", 27), 10_000, "the page").catch(() => {})
+				await within(backToChannel(), 60_000, "the way back to the channel").catch(() => {})
 				return {}
 			}
 		}
@@ -3321,17 +3387,24 @@ async function steps(page) {
 	})
 }
 
-// Stopped from outside (a time limit, Ctrl-C): what it started goes too, the server and the browsers.
-for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
-	process.on(signal, () => {
-		console.error(`FAIL stopped from outside (${signal})`)
-		for (const cleanup of cleanups.reverse()) {
-			try {
-				cleanup()
-			} catch {}
-		}
-		process.exit(1)
-	})
+// Ends the run now, with all it started (the server, the browsers): said so (`why`), as a failure.
+function stopNow(why) {
+	console.error(`FAIL ${why}${stepNow ? `, in the step "${stepNow}"` : ""}`)
+	console.log(`${checks} passed, ${failures + 1} failed`)
+	for (const cleanup of [...cleanups].reverse()) {
+		try {
+			cleanup()
+		} catch {}
+	}
+	process.exit(1)
+}
+
+// Stopped from outside (a time limit, Ctrl-C): what it started goes too.
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => stopNow(`stopped from outside (${signal})`))
+// Its own time limit, its waits for a quiet machine left out.
+if (RUN_AT_MOST_MS) {
+	const limit = RUN_AT_MOST_MS >= 120_000 ? `${Math.round(RUN_AT_MOST_MS / 60000)} min` : `${RUN_AT_MOST_MS / 1000} s`
+	deadline(RUN_AT_MOST_MS, () => stopNow(`the run in ${ENGINE} stopped answering after ${limit} (its waits for a quiet machine left out): stopped, with all it started`))
 }
 
 try {
@@ -3348,7 +3421,7 @@ try {
 		failures++
 		console.error(`FAIL the server panicked after the steps:\n  ${panics.join("\n  ")}`)
 	}
-	for (const cleanup of cleanups.reverse()) {
+	for (const cleanup of [...cleanups].reverse()) {
 		try {
 			cleanup()
 		} catch {}
