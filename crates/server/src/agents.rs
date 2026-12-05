@@ -46,15 +46,8 @@ use crate::{
     harness::Kind,
 };
 
-/// The Claude models an admin chooses from, newest first in each line, and how each is shown.
-pub const MODELS: [(&str, &str); 4] = [
-    ("claude-opus-5-5", "Claude Opus 5.5"),
-    ("claude-fable-5-2", "Claude Fable 5.2"),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
-    ("claude-haiku-5-5", "Claude Haiku 5.5"),
-];
-
-/// How hard the agent thinks (Claude's effort), as people read it.
+/// How hard the agent thinks (an effort level), as people read the levels Polybius has words for; another level a
+/// harness offers reads as its own name.
 pub const EFFORTS: [(&str, &str); 5] = [
     ("low", phrase("Low")),
     ("medium", phrase("Medium")),
@@ -406,16 +399,6 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
     // (Codex and Antigravity: their own programs, signed in to their makers' accounts, see `harness::bridge`.)
     let bridged = crate::harness::bridge::tool_of(harness).is_some();
     let provider = if api { crate::providers::own(state, agent.id).await? } else { None };
-    let efforts: Vec<Choice> = if api {
-        let offered = choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default();
-        offered.iter().map(|id| effort_choice(id)).collect()
-    } else if bridged {
-        efforts_of(harness).iter().map(|id| effort_choice(id)).collect()
-    } else if claude {
-        choices(&EFFORTS)
-    } else {
-        Vec::new()
-    };
     let (signed_in, can_sign_in) = match &config.backend {
         Backend::ClaudeCode { bin, .. } if !api => {
             let signed = crate::work::signed_in_to(harness, bin, &own.layout, &agent.username).await;
@@ -428,6 +411,31 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         }
         _ => (true, false),
     };
+    // Through Claude Code: the models its account is offered, as Claude Code lists them (see `claude_models`), the
+    // chosen one (none: the default) and the efforts it takes.
+    let through_claude = claude && !api && !bridged;
+    let listed = match &config.backend {
+        Backend::ClaudeCode { bin, .. } if through_claude && signed_in => {
+            crate::claude_models::of(bin, &own.layout, &agent.username).await.unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let in_use = crate::claude_models::offered(Some(&listed), (model.as_deref(), None)).0;
+    let current = crate::claude_models::in_effect(&listed, in_use);
+    let efforts: Vec<Choice> = if api {
+        let offered = choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default();
+        offered.iter().map(|id| effort_choice(id)).collect()
+    } else if bridged {
+        efforts_of(harness).iter().map(|id| effort_choice(id)).collect()
+    } else if let Some(current) = current {
+        current.efforts.iter().map(|id| effort_choice(id)).collect()
+    } else if claude {
+        choices(&EFFORTS)
+    } else {
+        Vec::new()
+    };
+    let outdated =
+        if through_claude { crate::claude_models::outdated(&listed, model.as_deref(), effort.as_deref()) } else { None };
     let kinds = crate::providers::KINDS
         .iter()
         .map(|k| polybius_protocol::ProviderKind {
@@ -456,9 +464,16 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         provider_url: provider.as_ref().map(|p| p.url.clone()),
         key_hint: provider.as_ref().and_then(|p| p.hint.clone()),
         // (Through Polybius's harness, only the model chosen for it: the environment's is a Claude model.)
-        model: if api || bridged { choice.model.clone() } else { model },
+        model: if api || bridged {
+            choice.model.clone()
+        } else if listed.is_empty() {
+            model
+        } else {
+            // (None chosen, or one no longer offered: the default it works with.)
+            Some(current.map_or(crate::claude_models::DEFAULT, |m| m.id.as_str()).to_owned())
+        },
         effort: if api || bridged { choice.effort.clone() } else { effort },
-        models: if claude && !api && !bridged { choices(&MODELS) } else { Vec::new() },
+        models: listed.iter().map(|m| Choice { id: m.id.clone(), label: m.label.clone() }).collect(),
         efforts,
         works: problem.is_none(),
         problem,
@@ -467,6 +482,7 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         // (Antigravity cannot be signed out headless.)
         can_sign_out: signed_in && !api && harness != Kind::Antigravity,
         account: harness.account().map(str::to_owned),
+        outdated,
         id: agent.id,
         first,
     }))
@@ -612,6 +628,7 @@ pub async fn sign_in_agent_code(
     let agent = agent_by_id(&state, id).await?;
     let (_, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::finish_sign_in(&bin, &own.layout, &agent, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
+    crate::claude_models::forget(&own.layout, &agent.username);
     tracing::info!("{} signed {} in to its account", me.username, agent.username);
     setup_of(&state, &agent).await
 }
@@ -637,13 +654,15 @@ pub async fn sign_out_agent(
     let agent = agent_by_id(&state, id).await?;
     let (kind, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::sign_out(kind, &bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    crate::claude_models::forget(&own.layout, &agent.username);
     tracing::info!("{} signed {} out of its account", me.username, agent.username);
     setup_of(&state, &agent).await
 }
 
-/// Sets the agent `agent`'s model and effort, each if given (empty: back to the default), in its
-/// harness's setting (see `harness::setting`). Claude Code on a Claude backend takes a Claude model (one of `MODELS`,
-/// or another by its full name) and one of `EFFORTS`; Polybius's harness, a model its provider lists (with what it says
+/// Sets the agent `agent`'s model and effort, each if given (empty: back to the default), in its harness's setting
+/// (see `harness::setting`). Claude Code on a Claude backend takes a model its account is offered and an effort that
+/// model takes, as Claude Code lists them (`claude_models`; none listed: any Claude model's full name, and one of
+/// `EFFORTS`); Polybius's harness, a model its provider lists (with what it says
 /// of it; never one it lists as speaking no API the harness speaks) or another by its name there, and an effort that
 /// model offers; another backend, any model it names.
 pub async fn choose(
@@ -670,14 +689,30 @@ async fn choose_with(
     let api = choice.kind() == Kind::Polybius;
     let bridged = crate::harness::bridge::tool_of(choice.kind()).is_some();
     let claude = !matches!(backend, Backend::OpenAi { .. }) && !api && !bridged;
-    let model = model.map(str::trim);
+    // (Claude Code's default, named: no model chosen.)
+    let model = model.map(str::trim).map(|m| if claude && m == crate::claude_models::DEFAULT { "" } else { m });
+    // Through Claude Code, the models its account is offered, as it lists them (none known: any Claude model's name).
+    let listed = match backend {
+        Backend::ClaudeCode { bin, .. } if claude => {
+            let own = state_for(state, agent.id).await;
+            crate::claude_models::of(bin, &own.layout, &agent.username).await.unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     if let Some(model) = model {
         let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-@".contains(c));
-        let fits = !claude || MODELS.iter().any(|(id, _)| *id == model) || model.starts_with("claude-");
+        let fits = !claude
+            || if listed.is_empty() {
+                model.starts_with("claude-")
+            } else {
+                crate::claude_models::in_effect(&listed, Some(model)).is_some()
+            };
         if !model.is_empty() && !(sane && fits) {
             return Err(ApiError::BadRequest(words("{model} is not a model the agent can use.").with("model", model)));
         }
     }
+    // (Through Claude Code, the model in effect once this is set, and the efforts it takes, when listed.)
+    let takes = crate::claude_models::in_effect(&listed, model.or(choice.model.as_deref())).map(|m| m.efforts.clone());
     // Through Polybius's harness, what its provider says of the model (none if it does not list it).
     let facts = match (api, model) {
         (true, Some(model)) if !model.is_empty() => {
@@ -703,7 +738,7 @@ async fn choose_with(
         let offered: Vec<String> = match (&facts, api) {
             (Some(facts), _) => facts.efforts.clone(),
             (None, true) => choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default(),
-            (None, false) if claude => EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect(),
+            (None, false) if claude => takes.clone().unwrap_or_else(|| EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect()),
             (None, false) if bridged => efforts_of(choice.kind()).into_iter().map(str::to_owned).collect(),
             (None, false) => Vec::new(),
         };
@@ -712,6 +747,8 @@ async fn choose_with(
                 words("This model offers no effort {effort}.").with("effort", effort)
             } else if choice.kind() == Kind::Codex {
                 words("Codex's effort is low, medium, high or xhigh (extra).")
+            } else if takes.is_some() {
+                words("This model offers no effort {effort}.").with("effort", effort)
             } else {
                 words("The effort is low, medium, high, xhigh (extra) or max.")
             }));
@@ -723,6 +760,13 @@ async fn choose_with(
     crate::harness::setting::change(&state.db, &agent.username, |choice| {
         if let Some(model) = model {
             choice.model = Some(model.to_owned());
+            // (A Claude model with the effort it takes, if the one before is among them.)
+            if let Some(takes) = &takes
+                && choice.effort.as_ref().is_some_and(|e| !takes.contains(e))
+                && effort.is_none()
+            {
+                choice.effort = None;
+            }
             // (A model of an API with the effort it offers, if the one before is among them.)
             if let Some(facts) = &facts
                 && choice.effort.as_ref().is_some_and(|e| !facts.efforts.contains(e))
@@ -948,13 +992,14 @@ pub(crate) async fn make(
         // (Its folder first: the agent is never seen without it, as if it were the first agent.)
         crate::db::set_setting(&state.db, &folder_key(id), Some(&folder)).await?;
         crate::accounts::mirror_parties(&state.accounts, &state.db, state.workspace.id, Some(id)).await?;
-        // Its own choices from the start, each filled in, so it can be talked to at once: through Claude, the model and
-        // effort the server's configuration names, else the first model and the default effort.
+        // Its own choices from the start, so it can be talked to at once: through Claude, the model and effort the
+        // server's configuration names, else Claude Code's default model and the default effort.
         let claude = matches!(backend, Backend::ClaudeCode { .. }) && harness.is_none_or(|k| k == Kind::ClaudeCode);
         let (model, effort) = backend.chosen();
         let choice = crate::harness::setting::Choice {
             harness: harness.map(|k| k.id().to_owned()),
-            model: claude.then(|| model.unwrap_or(MODELS[0].0).to_owned()),
+            // (No model named: Claude Code's default, whichever it is when the agent works.)
+            model: model.filter(|_| claude).map(str::to_owned),
             effort: claude.then(|| effort.unwrap_or(DEFAULT_EFFORT).to_owned()),
             ..Default::default()
         };
@@ -2134,10 +2179,7 @@ mod tests {
         // Its own choices from the start, not the first agent's, each filled in so it works at once.
         crate::harness::setting::change(&state.db, "claude", |c| c.model = Some("claude-fable-5-2".into())).await.unwrap();
         let hers = crate::harness::setting::of(&state.db, Some(aria.id)).await;
-        assert_eq!(
-            (hers.model.as_deref(), hers.effort.as_deref()),
-            (Some(MODELS[0].0), Some(DEFAULT_EFFORT))
-        );
+        assert_eq!((hers.model.as_deref(), hers.effort.as_deref()), (None, Some(DEFAULT_EFFORT)));
         assert_eq!(crate::harness::setting::of(&state.db, Some(claude.id)).await.model.as_deref(), Some("claude-fable-5-2"));
         // A direct conversation with everyone.
         for person in [ada, bo, &users[2]] {

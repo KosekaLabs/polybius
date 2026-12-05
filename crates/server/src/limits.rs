@@ -56,7 +56,9 @@ pub async fn view(
         return Ok(Json(limits.clone()));
     }
     let own = state_for(&state, agent.id).await;
-    let limits = ask(&bin, &own.layout, &agent.username).await;
+    let (mut limits, account) =
+        tokio::join!(ask(&bin, &own.layout, &agent.username), crate::work::claude_account(&bin, &own.layout, &agent.username));
+    limits.account = account;
     kept.insert(agent.id, (Instant::now(), limits.clone()));
     Ok(Json(limits))
 }
@@ -82,9 +84,9 @@ async fn ask(bin: &str, layout: &crate::layout::Layout, agent: &str) -> AgentLim
             let limits = read_limits(text, asked);
             let problem =
                 limits.is_empty().then(|| last_line(text).unwrap_or("Claude Code reports no usage limits.").to_owned());
-            AgentLimits { limits, problem, asked }
+            AgentLimits { limits, problem, asked, account: None }
         }
-        Err(problem) => AgentLimits { limits: Vec::new(), problem: Some(problem), asked },
+        Err(problem) => AgentLimits { limits: Vec::new(), problem: Some(problem), asked, account: None },
     }
 }
 

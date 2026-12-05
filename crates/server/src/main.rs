@@ -26,6 +26,7 @@ mod call_relay;
 mod calls;
 mod channel_data;
 mod chat;
+mod claude_models;
 mod cli;
 mod comments;
 mod conduct;

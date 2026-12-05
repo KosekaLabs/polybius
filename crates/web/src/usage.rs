@@ -3,8 +3,8 @@
 //! the places (conversations, threads) that took the most. Each turn reads the agent's whole context again, most of it
 //! from the cache, so a long session takes more at every turn: this shows which agent takes what, on which days, where,
 //! and how much its subagents take. Read once as the settings open. Above them, for an agent working through Claude
-//! Code, the usage limits of the Claude account it is signed in with: the 5-hour window and the week's, each with the
-//! share used and when it starts again.
+//! Code, the Claude account it is signed in with (its address) and that account's usage limits: the 5-hour window and
+//! the week's, each with the share used and when it starts again.
 
 use polybius_protocol::{AgentLimits, AgentUsage, Id, UsageDay, UsageLimit, UsagePlace};
 use sycamore::prelude::*;
@@ -54,23 +54,33 @@ fn limits_section(agent: Id) -> View {
     let shown = move || match limits.get_clone() {
         None => view! { p(class="hint mt-0") { (tr("Asking Claude Code for its account's limits…")) } },
         Some(Err(())) => view! {},
-        Some(Ok(found)) if found.limits.is_empty() => {
-            let said = found.problem.unwrap_or_default();
-            view! {
-                p(class="hint mt-0") {
-                    (tr("Claude Code reports no usage limits for its account."))
-                    (if said.is_empty() { String::new() } else { format!(" ({said})") })
-                }
-            }
-        }
         Some(Ok(found)) => {
-            let rows: Vec<View> = found.limits.iter().map(limit_row).collect();
-            view! {
-                div(class="space-y-1/2") {
-                    div(class="usage-legend") { span { (tr("Limits of its Claude account")) } }
-                    div(class="usage-days") { (rows) }
+            // (The account it is signed in to, for the heads, beside its usage.)
+            let account = match found.account.as_deref() {
+                Some(address) => {
+                    let said = trf("Signed in to Claude as {address}.", &[("address", &address)]);
+                    view! { p(class="hint mt-0") { (said) } }
                 }
-            }
+                None => view! {},
+            };
+            let limits = if found.limits.is_empty() {
+                let said = found.problem.unwrap_or_default();
+                view! {
+                    p(class="hint mt-0") {
+                        (tr("Claude Code reports no usage limits for its account."))
+                        (if said.is_empty() { String::new() } else { format!(" ({said})") })
+                    }
+                }
+            } else {
+                let rows: Vec<View> = found.limits.iter().map(limit_row).collect();
+                view! {
+                    div(class="space-y-1/2") {
+                        div(class="usage-legend") { span { (tr("Limits of its Claude account")) } }
+                        div(class="usage-days") { (rows) }
+                    }
+                }
+            };
+            view! { div(class="space-y-1/2") { (account) (limits) } }
         }
     };
     view! { div { (shown) } }

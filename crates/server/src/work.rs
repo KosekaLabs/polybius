@@ -715,10 +715,21 @@ pub(crate) fn claude_for_memory_import(
 /// Whether the agent `agent` (its username; `layout` is for it) is signed in to Claude on its own (`claude auth status`
 /// in its folder, contained).
 pub async fn signed_in(bin: &str, layout: &Layout, agent: &str) -> bool {
-    let Ok(mut command) = claude_with_folder(bin, layout, agent, &["auth", "status", "--json"]) else { return false };
+    auth_status(bin, layout, agent).await.is_some_and(|s| s["loggedIn"] == true)
+}
+
+/// The address of the Claude account the agent `agent` is signed in to (`layout` is for it), as Claude Code says it.
+pub async fn claude_account(bin: &str, layout: &Layout, agent: &str) -> Option<String> {
+    let status = auth_status(bin, layout, agent).await.filter(|s| s["loggedIn"] == true)?;
+    status["email"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned)
+}
+
+/// Claude Code's word on the agent's sign-in (`auth status --json`), if it gave one.
+async fn auth_status(bin: &str, layout: &Layout, agent: &str) -> Option<Value> {
+    let mut command = claude_with_folder(bin, layout, agent, &["auth", "status", "--json"]).ok()?;
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
-        Ok(Ok(output)) => serde_json::from_slice::<Value>(&output.stdout).is_ok_and(|s| s["loggedIn"] == true),
-        _ => false,
+        Ok(Ok(output)) => serde_json::from_slice::<Value>(&output.stdout).ok(),
+        _ => None,
     }
 }
 

@@ -1303,8 +1303,18 @@ async fn start_with(
     // (Codex and Antigravity: only what is chosen for them, never the server's Claude model; their own defaults else.)
     let bridged = crate::harness::bridge::tool_of(harness.kind()).is_some();
     let chosen = if bridged { crate::harness::setting::of(&state.db, Some(me.id)).await } else { Default::default() };
-    let (model, effort) =
-        if bridged { (chosen.model.as_deref(), chosen.effort.as_deref()) } else { agent.backend.chosen() };
+    // (Claude Code: as chosen, as far as the agent's account still offers it, see `claude_models`.)
+    let listed = match &agent.backend {
+        crate::agents::Backend::ClaudeCode { bin, .. } if harness.kind() == crate::harness::Kind::ClaudeCode => {
+            crate::claude_models::of(bin, &state.layout, &me.username).await
+        }
+        _ => None,
+    };
+    let (model, effort) = if bridged {
+        (chosen.model.as_deref(), chosen.effort.as_deref())
+    } else {
+        crate::claude_models::offered(listed.as_deref(), agent.backend.chosen())
+    };
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let at = job.seat();
     job.step("Getting the repositories ready");
