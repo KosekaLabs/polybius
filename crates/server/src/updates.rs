@@ -1358,10 +1358,9 @@ pub async fn grant(state: &AppState, user_id: Id, on: bool, by: Option<Id>) -> A
     let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} update Polybius", user.username, if on { "may now" } else { "may no longer" });
     state.live.send_all(Event::UserUpdated(user.clone()));
-    crate::access::tell_powers(state).await;
-    if on && last().is_some_and(|c| c.something()) {
-        state.live.send(Some(vec![user.id]), Event::UpdateAvailable { available: true });
-    }
+    crate::access::tell_powers(state, user.id).await;
+    // (Their Server pill's mark follows, on or off: one taken back never comes back stale with the power.)
+    state.live.send(Some(vec![user.id]), Event::UpdateAvailable { available: mark_for(&user) });
     Ok(user)
 }
 
