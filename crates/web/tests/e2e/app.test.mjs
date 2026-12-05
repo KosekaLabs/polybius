@@ -2279,7 +2279,8 @@ async function steps(page) {
 		// if given, comes before each try, untimed.
 		const reaction = async (what, {ready, act, shown, back, gone, tries = 7}) => {
 			const names = Object.keys(shown)
-			// (Only the measures named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`.)
+			// (Only the reactions named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`; the
+			// keys' measures, typing, caret, scroll and erasing, are always taken.)
 			if (MEASURES && !names.some((name) => MEASURES.includes(name))) return {}
 			const times = Object.fromEntries(names.map((name) => [name, []]))
 			for (let k = 0; k < tries; k++) {
@@ -2475,6 +2476,9 @@ async function steps(page) {
 				continue
 			}
 
+			// (A measure named that none of them has, mistyped say, would leave nothing to compare.)
+			const unknown = MEASURES?.filter((name) => !(name in ms)) ?? []
+			if (unknown.length) assert.fail(`POLYBIUS_E2E_MEASURES names what the speed step never measures: ${unknown.join(", ")}`)
 			const over = Object.entries(ms).filter(([name, took]) => took > budgetOf(name))
 			said = Object.entries(ms).map(([name, took]) => `${name} ${took} ms (${budgetOf(name)})`).join(", ")
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE}`}: ${said}`)

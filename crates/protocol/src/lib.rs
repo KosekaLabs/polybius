@@ -3348,6 +3348,7 @@ pub struct SuggestFor {
 /// What comes next, as suggested: the likeliest first, then the others, `SUGGESTED` at most (none: nothing to suggest).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
+    #[serde(default)]
     pub choices: Vec<SuggestedWord>,
 }
 

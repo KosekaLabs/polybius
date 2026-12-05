@@ -221,8 +221,8 @@
 }
 
 /* The suggested words (`drawPills`): up to three thin pills of the one glass, side by side above the box and centred
-   on it (of three, the likeliest in the middle), the likeliest in the text's colour, the others muted. Outside the text's layer: they never
-   move the text. They give way to the list of parties an @ opens. */
+   on it (of three, the likeliest in the middle), the likeliest in the text's colour, the others muted. Outside the
+   text's layer: they never move the text. They give way to the list of parties an @ opens. */
 .pbx-suggest {
 	position: absolute;
 	z-index: 4;
@@ -286,7 +286,6 @@
 		color: var(--pbx-text);
 	}
 }
-
 
 /* The text lifting away as it is sent. */
 .pbx .pbx-editor.pbx-lifting {

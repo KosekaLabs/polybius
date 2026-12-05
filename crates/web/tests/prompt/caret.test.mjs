@@ -186,6 +186,13 @@ for (const lineFeeds of [true, false]) {
 		assert.deepEqual(caretAt("Fix it now@V@V", 10), {x: 100, line: 0})
 	})
 
+	// (A chip on the caret's own line keeps the caret just before it, as before that fix.)
+	test(`before a chip on the same line ${how}`, () => {
+		const spot = caretAt("ab@F", 2)
+		assert.equal(spot.line, 0)
+		assert.ok(spot.x >= 18 && spot.x <= 24, `just before the chip (${spot.x})`)
+	})
+
 	test(`beside a chip starting the text ${how}`, () => {
 		const spot = caretAt("@Fab", 0)
 		assert.equal(spot.line, 0)
