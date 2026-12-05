@@ -95,8 +95,10 @@ pub async fn note_for(state: &AppState, at: crate::jobs::Place, agent: Id, asker
 }
 
 /// Sends Polybius's own word for `asker` (following up their request of the message `request`, if any) in `channel`'s
-/// place `at` into the agent's live session, waking it if idle (see `session::message_for`), logged as `kind` (`job` or
-/// `watch` for the agent's jobs and watches, see `agent_jobs`; `note` otherwise). Answers whether it went in.
+/// place `at` into the agent's live session while it is at work, holding its place among the agents at work (see
+/// `session::message_at_work`), logged as `kind` (`job` or `watch` for the agent's jobs and watches, see `agent_jobs`;
+/// `note` otherwise). Answers whether it went in: an idle session is woken through `resident_told`, which waits for a
+/// place first, as a person's request does.
 pub async fn message_session_as(
     at: crate::jobs::Place,
     agent: Id,
@@ -106,7 +108,7 @@ pub async fn message_session_as(
     text: &str,
     kind: &str,
 ) -> bool {
-    session::message_for(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await
+    session::message_at_work(crate::jobs::Seat::new(at, agent), channel, asker, request, text, kind).await.unwrap_or(false)
 }
 
 /// Tells every live session something of Polybius's own that concerns them all (the workspace's instructions changed):
@@ -140,28 +142,6 @@ pub const RUNNABLE: &str = "A command you cannot run yourself (it needs the serv
     (```sh), whole and ready to run as it is, saying what it does: people copy it, and an admin runs it with the \
     block's ▶ button, in their terminal on the server.";
 
-/// One piece of work at a time on the shared copies: the server is small, and a build takes all it can.
-static TURN: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-/// The places of the pieces of work under way at once: the resident sessions at work (each in copies of its own), and
-/// the one piece of work on the shared copies, if any. No limit: every agent asked works at once (their builds take
-/// turns in the build slot).
-static AT_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(tokio::sync::Semaphore::MAX_PERMITS);
-
-/// A slot, if one is free.
-fn try_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    AT_WORK.try_acquire().ok()
-}
-
-/// A slot, once one is free.
-async fn slot() -> tokio::sync::SemaphorePermit<'static> {
-    match AT_WORK.acquire().await {
-        Ok(slot) => slot,
-        // (The slots are never closed.)
-        Err(_) => std::future::pending().await,
-    }
-}
-
 /// Where a restart's wait for the agent stands (see `safe_point`).
 #[derive(Clone, Copy, Default)]
 struct Gate {
@@ -170,8 +150,6 @@ struct Gate {
     paused: bool,
     /// The requests let in before, still starting: they are waited for too.
     starting: usize,
-    /// The restart's time is up: the piece of work on the shared copies stops, and its commits come in.
-    cut: bool,
 }
 
 static GATE: LazyLock<watch::Sender<Gate>> = LazyLock::new(|| watch::Sender::new(Gate::default()));
@@ -242,25 +220,18 @@ pub enum Waiting {
 
 /// A safe point to restart at, held while the guard lives: no piece of work runs or starts. If the restart does not
 /// happen after all, dropping it lets the agent work again.
-pub struct Quiet {
-    _turn: Option<tokio::sync::MutexGuard<'static, ()>>,
-}
+pub struct Quiet(());
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        GATE.send_modify(|gate| {
-            gate.paused = false;
-            gate.cut = false;
-        });
+        GATE.send_modify(|gate| gate.paused = false);
     }
 }
 
 /// How many conversations the agent is at work in, among the places `among` takes: its resident sessions at work
-/// (bringing their changes in included), the requests let in and still starting, and the piece of work on the shared
-/// copies.
+/// (bringing their changes in included), and the requests let in and still starting.
 fn at_work(among: fn(Id) -> bool) -> usize {
-    let starting = GATE.borrow().starting;
-    starting + session::busy(among).len() + usize::from(TURN.try_lock().is_err())
+    GATE.borrow().starting + session::busy(among).len()
 }
 
 /// Waits for a safe point to restart at, and holds it. The wait holds only the restart, never the conversations: while
@@ -271,7 +242,7 @@ fn at_work(among: fn(Id) -> bool) -> usize {
 /// the sessions close. The wait has a cap: past it, nothing new starts either, and each session still at work is told
 /// that the restart comes, to commit what is done and say where it stands, and has `last_call` more. Past that, it is
 /// stopped: its commits come onto the main branch, what it left uncommitted onto a branch of its own, and what it was
-/// asked runs again after the restart (the work on the shared copies alike). `told` hears how the wait goes.
+/// asked runs again after the restart. `told` hears how the wait goes.
 pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
     let mut shown = None;
     let mut tell = |now: Waiting| {
@@ -332,11 +303,9 @@ pub async fn safe_point(wait: &Wait, mut told: impl FnMut(Waiting)) -> Quiet {
     if done {
         session::retire_all(wait.among, wait.closing).await;
     } else {
-        GATE.send_modify(|gate| gate.cut = true);
         session::cut_all(wait.among, wait.closing).await;
     }
-    let turn = tokio::time::timeout(wait.closing, TURN.lock()).await.ok();
-    Quiet { _turn: turn }
+    Quiet(())
 }
 
 /// What a session its keeper holds is told as a restart lets it go, into its turn under way.
@@ -5468,7 +5437,7 @@ pub(crate) mod tests {
         assert_eq!(why, Some(resident::Why::Stopped));
         assert_eq!(until_closed(&mut deaf_events).await, (Vec::new(), Some(resident::Why::Stopped)));
         drop(quiet);
-        assert!(!paused() && !GATE.borrow().cut);
+        assert!(!paused());
         std::fs::remove_dir_all(folder("cap")).unwrap();
     }
 

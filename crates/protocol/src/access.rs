@@ -29,6 +29,7 @@
 //! | `updates.rs` `set_grant`, `cli.rs` `update allow/deny` | `GrantUpdate` | admins (the command line: the server's holder) |
 //! | `backups.rs` | `SetBackups` | admins |
 //! | `tools.rs` the tools: which are on, their keys, updating them now | `SetTools` | admins |
+//! | `places.rs` how many agents may be at work at once | `SetAgentsAtOnce` | admins |
 //! | `archiving.rs` the archive's folder | `SetArchive` | admins |
 //! | `builds.rs` | `CleanBuilds` | admins |
 //! | `address.rs` | `SetAddress` | admins |
@@ -183,6 +184,7 @@ pub enum Act {
     CreateWorkspace,
     SetTranscription,
     SetTools,
+    SetAgentsAtOnce,
     // The workspace's.
     EditWorkspace,
     Invite,
@@ -230,7 +232,8 @@ impl Act {
             | AllowMirror
             | CreateWorkspace
             | SetTranscription
-            | SetTools => Scope::Installation,
+            | SetTools
+            | SetAgentsAtOnce => Scope::Installation,
             EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
             | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
             | SetMirror => Scope::Workspace,
@@ -260,6 +263,7 @@ impl Act {
             CreateWorkspace => words("make a workspace"),
             SetTranscription => words("choose how voice messages are transcribed"),
             SetTools => words("choose the tools the agents are given"),
+            SetAgentsAtOnce => words("choose how many agents may be at work at once"),
             EditWorkspace => words("change the workspace"),
             Invite => words("invite people"),
             SeeParties => words("see everyone's channels"),
@@ -387,7 +391,7 @@ mod tests {
         }
     }
 
-    const INSTALLATION: [Act; 17] = [
+    const INSTALLATION: [Act; 18] = [
         Act::UseTerminal,
         Act::ChangeUpdateSource,
         Act::Update,
@@ -405,6 +409,7 @@ mod tests {
         Act::CreateWorkspace,
         Act::SetTranscription,
         Act::SetTools,
+        Act::SetAgentsAtOnce,
     ];
     const WORKSPACE: [Act; 15] = [
         Act::EditWorkspace,

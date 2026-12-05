@@ -192,24 +192,15 @@ fn name(store: Store, id: Id) -> String {
 pub fn side_pill(store: Store) -> View {
     let count = create_selector(move || store.tasks.with(Vec::len));
     let current = create_selector(move || store.screen.get() == Screen::Tasks);
-    view! {
-        div(class="side-entry tasks-entry") {
-            button(
-                r#type="button",
-                class=move || if current.get() { "row-pill side-row tasks-pill active" } else { "row-pill side-row tasks-pill" },
-                aria-current=move || if current.get() { "page" } else { "false" },
-                aria-label=move || trf("Tasks: {count}", &[("count", &count.get().to_string())]),
-                on:click=move |_| open(store),
-            ) {
-                span(class="channel-badge tasks-badge h-9 w-9 flex-none") { (icon("checklist-minimalistic", "h-[18px] w-[18px]")) }
-                span(class="min-w-0 flex-1 truncate") { (tr("Tasks")) }
-                (move || {
-                    let n = count.get();
-                    if n > 0 { view! { span(class="unread-count tasks-count") { (n.to_string()) } } } else { view! {} }
-                })
-            }
-        }
-    }
+    let mut pill = crate::ui::SidePill::new("tasks", "checklist-minimalistic", tr("Tasks"), current);
+    pill.label = Some(Box::new(move || trf("Tasks: {count}", &[("count", &count.get().to_string())])));
+    pill.end = view! {
+        (move || {
+            let n = count.get();
+            if n > 0 { view! { span(class="unread-count tasks-count") { (n.to_string()) } } } else { view! {} }
+        })
+    };
+    pill.view(move || open(store))
 }
 
 /// The workspace's view: the workspace's list, then each channel's with open tasks (or a task a link led to), in the

@@ -285,6 +285,33 @@
 	background-color: var(--hover);
 }
 
+/* The categories between Shift and delete: icons with no key under them, faint, the one the strip stands in lit on a
+   key of its own. */
+.pkb-key[data-kind="category"]:not([data-on]) .pkb-face {
+	background-color: transparent;
+	box-shadow: none;
+	color: rgb(var(--muted));
+}
+
+.pkb-key[data-kind="category"] .pkb-face {
+	font-size: 17px;
+	font-weight: 500;
+}
+
+.pkb-key[data-kind="category"][data-emoji] .pkb-face {
+	font-size: 20px;
+}
+
+.pkb-key[data-kind="category"][data-emoji]:not([data-on]) .pkb-face {
+	filter: grayscale(1) opacity(0.6);
+}
+
+.pkb-key[data-kind="category"][data-on] .pkb-face {
+	background-color: var(--pkb-key-other);
+	color: rgb(var(--text));
+	filter: none;
+}
+
 /* A scroller holding the field the keyboard types into (`data-keyboard-room`: the sign-up and sign-in pages for good,
    else while the keyboard serves the field, keyboard.js) leaves room for it under its content as it rises, at its
    pace, so that every field can scroll above it, and a field scrolled into view stops above it. */

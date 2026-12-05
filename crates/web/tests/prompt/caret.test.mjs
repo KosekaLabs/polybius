@@ -53,6 +53,12 @@ function layout() {
 				}
 				places.push({line, col, end: true})
 				where.set(node, places)
+			} else if (node.classList.contains("pbx-chip") && node.classList.contains("pbx-voice")) {
+				// (A voice message stands on a line of its own.)
+				if (col > 0) line++
+				where.set(node, {line, col: 0})
+				line++
+				col = 0
 			} else if (node.classList.contains("pbx-chip")) {
 				where.set(node, {line, col})
 				col += 3
@@ -120,7 +126,11 @@ FakeElement.prototype.getBoundingClientRect = function () {
 
 function caretAt(text, offset) {
 	text = text.replaceAll("@F", O)
-	const files = [...text].filter((c) => c === O).map((_, i) => ({key: `k${i}`, name: "a.png", mime: "image/png"}))
+	const voice = text.includes("@V")
+	text = text.replaceAll("@V", O)
+	const files = [...text]
+		.filter((c) => c === O)
+		.map((_, i) => (voice ? {key: `k${i}`, name: "voice.m4a", mime: "audio/mp4", voice_ms: 30_000} : {key: `k${i}`, name: "a.png", mime: "image/png"}))
 	const host = new FakeElement("div")
 	P.window.polybiusPrompt.mount(host, {initial: {text, files}})
 	editor = host.querySelector(".pbx-editor")
@@ -170,12 +180,59 @@ for (const lineFeeds of [true, false]) {
 		assert.deepEqual(caretAt("ab\n\ncd", 4), {x: 0, line: 2})
 	})
 
+	// (2026-12-04, on a phone: typing at the end of a line with voice messages below it, the caret stood on
+	// the first of them, a line too low.)
+	test(`at the end of a line, voice messages on the lines below ${how}`, () => {
+		assert.deepEqual(caretAt("Fix it now@V@V", 10), {x: 100, line: 0})
+	})
+
+	// (A chip on the caret's own line keeps the caret just before it, as before that fix.)
+	test(`before a chip on the same line ${how}`, () => {
+		const spot = caretAt("ab@F", 2)
+		assert.equal(spot.line, 0)
+		assert.ok(spot.x >= 18 && spot.x <= 24, `just before the chip (${spot.x})`)
+	})
+
 	test(`beside a chip starting the text ${how}`, () => {
 		const spot = caretAt("@Fab", 0)
 		assert.equal(spot.line, 0)
 		assert.ok(spot.x <= 0 && spot.x > -3, `at the chip's left (${spot.x})`)
 	})
 }
+
+// The caret's own reads of the layout (where it is, the text scrolled to it, the drawn caret placed) are done once a
+// frame, whatever asks for them in it: the selection moved again and again, then the box grown to the line a key added.
+test("the caret reads the layout once a frame", () => {
+	measuresLineFeeds = true
+	caretAt("hello there", 5)
+	const observer = P.observers.at(-1)
+	const root = editor.closest(".pbx")
+	// (As an observer does once it begins to watch: the box laid out at its first sizes.)
+	observer.callback([])
+	let reads = 0
+	const counted = FakeElement.prototype.getBoundingClientRect
+	FakeElement.prototype.getBoundingClientRect = function () {
+		if (this === editor) reads++
+		return counted.call(this)
+	}
+	try {
+		const point = P.pointIn(editor, P.scanEditor(editor), 3)
+		selection.collapse(point.node, point.offset)
+		for (let i = 0; i < 3; i++) document.dispatch("selectionchange")
+		for (const frame of P.frames.splice(0)) frame()
+		assert.equal(reads, 1, "placed once for three moves of the selection in a frame")
+		// The box (and its text) at the sizes the caret was just placed against: nothing to place again.
+		const size = (target, box) => ({target, borderBoxSize: [{inlineSize: box.width, blockSize: box.height}]})
+		const sized = (target) => size(target, counted.call(target))
+		observer.callback([sized(root), sized(editor)])
+		assert.equal(reads, 1, "not placed again for the sizes it was placed against")
+		// The text grown since: placed again.
+		observer.callback([size(editor, {width: 600, height: 624})])
+		assert.equal(reads, 2, "placed again once the text's size changed")
+	} finally {
+		FakeElement.prototype.getBoundingClientRect = counted
+	}
+})
 
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)

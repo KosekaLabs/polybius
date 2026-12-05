@@ -18,11 +18,13 @@
 // tap. Right above the symbols' key, Shift; right above the emoji's, delete. Every character's key is the same size.
 //
 // In the symbols and the emoji, the two rows under the digits are a strip that a finger slides sideways, both rows
-// together, in a loop with no end: every symbol (never a letter: accents are held on the letters), or every emoji, in
+// together, in a loop with no end: every character a phone's letters lack (accented letters among them, beside those a
+// letter held offers), or every emoji, in
 // Unicode's order (emoji.js, loaded ahead; each device draws them in its own style). It follows the finger, coasts on
-// after a flick and stops on a whole column; its ends fade as keys pass them. The seven keys between Shift and delete
-// are that section's most used, the most used on the left (kept on this device as `polybius-keyboard-used`): they
-// change only as the section is opened again, never while it shows.
+// after a flick and stops on a whole column; its ends fade as keys pass them. The strip is grouped in categories (the
+// emoji's are Unicode's groups: smileys, people, animals, food…; the characters': punctuation, maths, arrows,
+// currencies, accented letters, signs), and the row between Shift and delete holds the section's categories, each an
+// icon: a tap brings the strip to where that category begins, and the one the strip stands in is lit.
 //
 // A key shows what it types above the finger; held, a letter offers its accents, a symbol its kin, an emoji its skin
 // tones. Shift, twice quickly for capitals; the delete key repeats while held, then by words; two spaces end a
@@ -51,13 +53,16 @@ const STYLESHEET = new URL("keyboard.css", import.meta.url).href
 const ICONS = new URL("../icons/solar/linear/", import.meta.url).href
 const EMOJI_DATA = new URL("emoji.js", import.meta.url).href
 
-// Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed; and what it
-// typed in the symbols and the emoji (this file writes it).
+// Where this device keeps its choices (keyboard.rs writes them), and the event that says they changed.
 const KEY = "polybius-keyboard"
-const USED = "polybius-keyboard-used"
+// What an older version kept of the symbols and emoji typed most, on this device: no longer used, removed as the page
+// loads (nothing, once it is gone). Its removal can go once every device has loaded a version without it (2027).
+const USED_BEFORE = "polybius-keyboard-used"
 const CHANGED = "polybius-keyboard"
 
 const tr = (words) => window.polybiusStrings?.[words] ?? words
+// A sentence said later, in the language shown then (with `tr`): marked so, the translations' check finds it.
+const toSay = (words) => words
 
 // ====================================================================================================================
 // The choices, as this device keeps them.
@@ -119,6 +124,10 @@ try {
 	if (coarse.matches && localStorage.getItem(HARD_KEYS) === "1") page?.classList?.add("hard-keys")
 } catch {}
 
+try {
+	localStorage.removeItem(USED_BEFORE)
+} catch {}
+
 // A key from a keyboard plugged in: a real key (not one a word being composed sends), with no keyboard on screen.
 function keyPressed(event) {
 	if (!event.isTrusted || hardKeys() || !coarse.matches || event.isComposing || event.keyCode === 229) return
@@ -157,29 +166,58 @@ const LETTERS = {
 	azerty: ["azertyuiop", "qsdfghjklm", "wxcvbn’"],
 }
 
-// The symbols' strip, page by page (two rows of ten, which the strip lays out column by column): what chat, Markdown
-// and code need most first, then the rest, never a letter. On AZERTY, the euro and the typographic apostrophe take the
-// dollar's and the straight apostrophe's places, and theirs go where those were.
-const SYMBOL_PAGES = [
-	['-/:;()$&@"', "[]#%*+=<>~"],
-	["^{}\\|_`'.,", "?!¿¡…·•°§¶"],
-	["€£¥¢₹₩₽₺₿¤", "±×÷≠≈≤≥√∞‰"],
-	["«»“”‘’‹›„‚", "–—←→↑↓©®™№"],
-	["¹²³½¼¾′″¦¬", "★☆✓✗♪♭♯†‡※"],
+// The characters' strip, by category, each in pages of two rows (which the strip lays out column by column), each
+// category its icon on the row between Shift and delete: what chat, Markdown and code need most first, then the rest.
+// On AZERTY, the euro and the typographic apostrophe take the dollar's and the straight apostrophe's places, and theirs
+// go where those were.
+const SYMBOL_GROUPS = [
+	{
+		name: toSay("Punctuation"),
+		icon: "?!",
+		pages: [
+			[".,?!'\"-/:;", "()@&$#%*_`"],
+			["[]{}<>~^\\|", "+=¿¡…·•°§¶"],
+			["«»“”‘’‹›„‚", "–—©®™№†‡※¦"],
+		],
+	},
+	{
+		name: toSay("Maths"),
+		icon: "±",
+		pages: [
+			["±×÷≠≈≤≥√∞‰", "¹²³½¼¾′″¬∑"],
+			["∫∂∆∏π∈∉∩∪⊂", "⊃∀∃∅∇∝∧∨⊕⊗"],
+		],
+	},
+	{name: toSay("Arrows"), icon: "→", pages: [["←→↑↓↔↕⇐⇒⇑⇓", "↖↗↘↙⇔↩↪⤴⤵⟶"]]},
+	{name: toSay("Currencies"), icon: "€", pages: [["€£¥¢₹₩₽₺₿¤", "₫₪₴₦₱₲₵₡₸₼"]]},
+	{
+		name: toSay("Accented letters"),
+		icon: "é",
+		pages: [
+			["àáâäãåæçèé", "êëìíîïñòóô"],
+			["õöøœùúûüýÿ", "ßðþłśźżčšž"],
+		],
+	},
+	{name: toSay("Signs"), icon: "★", pages: [["★☆✓✗♪♭♯♥♦♣", "♠●○■□▲△◆◇◊"]]},
 ]
 const AZERTY_SWAPS = {$: "€", "€": "$", "'": "’", "’": "'"}
 
-// The seven keys between Shift and delete before anything was typed there: what is most used in chat.
-const FAVOURITE_SYMBOLS = {
-	qwerty: [".", ",", "?", "!", "'", "_", "`"],
-	azerty: [".", ",", "?", "!", "’", "_", "`"],
-}
-const FAVOURITE_EMOJI = ["😂", "❤️", "👍", "🙏", "😭", "🔥", "🎉"]
-const FAVOURITES = 7
+// Each of Unicode's groups of emoji, as its key between Shift and delete shows it.
+const EMOJI_ICONS = new Map([
+	[toSay("Smileys & Emotion"), "😀"],
+	[toSay("People & Body"), "👋"],
+	[toSay("Animals & Nature"), "🐻"],
+	[toSay("Food & Drink"), "🍔"],
+	[toSay("Travel & Places"), "🚗"],
+	[toSay("Activities"), "⚽"],
+	[toSay("Objects"), "💡"],
+	[toSay("Symbols"), "🔣"],
+	[toSay("Flags"), "🏁"],
+])
 
 // The emoji until the whole set (emoji.js) has come: the most common ones.
 const FEW_EMOJI = "😀 😂 🙂 😉 😊 😍 😘 😎 🤔 😅 😭 😢 😡 👍 👎 👏 🙏 💪 👋 👀 🎉 🔥 ❤️ ✅ 💡 🚀 🙌 🤣 🥰 😴"
-let emojiSet = {list: FEW_EMOJI.split(" "), tonable: new Set()}
+let emojiSet = {list: FEW_EMOJI.split(" "), tonable: new Set(), groups: [["Smileys & Emotion", 0]]}
 
 // What a key held offers, by layout: a letter's accents (in capitals while Shift is on), then punctuation's kin.
 const ACCENTS = {
@@ -212,17 +250,55 @@ function layoutFor(choice, language) {
 
 const char = (value, extra) => ({kind: "char", char: value, w: 1, ...extra})
 
-// The strip of a section ("symbols" or "emoji") in a layout: its columns, each [top, bottom] (`null`: an empty key, at
-// the end of an odd count), in the order a finger sliding left brings them.
+// The room between Shift and delete, in keys: the categories share it out.
+const CATEGORY_ROOM = 7
+
+// The strip of a section ("symbols" or "emoji") in a layout, with its categories: its columns, each [top, bottom]
+// (`null`: an empty key, at the end of a category's odd count), in the order a finger sliding left brings them; and each
+// category's {name, icon, at} (`at`: the column it begins at). Each category begins a column of its own.
 function stripOf(layout, layer) {
+	const columns = []
+	const categories = []
 	if (layer === "emoji") {
-		const list = emojiSet.list
-		const columns = []
-		for (let at = 0; at < list.length; at += 2) columns.push([list[at], list[at + 1] ?? null])
-		return columns
+		const {list, groups} = emojiSet
+		groups.forEach(([name, from], index) => {
+			const to = groups[index + 1]?.[1] ?? list.length
+			if (to <= from) return
+			categories.push({name, icon: EMOJI_ICONS.get(name) ?? list[from], at: columns.length})
+			for (let at = from; at < to; at += 2) columns.push([list[at], at + 1 < to ? list[at + 1] : null])
+		})
+	} else {
+		const swap = (value) => (layout === "azerty" ? (AZERTY_SWAPS[value] ?? value) : value)
+		for (const {name, icon, pages} of SYMBOL_GROUPS) {
+			categories.push({name, icon, at: columns.length})
+			for (const [top, bottom] of pages) {
+				const lower = [...bottom]
+				for (const [at, value] of [...top].entries()) columns.push([swap(value), swap(lower[at])])
+			}
+		}
 	}
-	const swap = (value) => (layout === "azerty" ? (AZERTY_SWAPS[value] ?? value) : value)
-	return SYMBOL_PAGES.flatMap(([top, bottom]) => [...top].map((value, at) => [swap(value), swap([...bottom][at])]))
+	columns.categories = categories
+	return columns
+}
+
+// The category of a strip that column `pos` stands in (its index in `categories`, column 0 first): the last one begun
+// at or before it, the strip looping.
+function categoryAt(columns, pos) {
+	const categories = columns.categories ?? []
+	const at = modulo(Math.round(pos), columns.length)
+	let found = 0
+	categories.forEach((category, index) => {
+		if (category.at <= at) found = index
+	})
+	return found
+}
+
+// Where the strip at `pos` goes to show the category beginning at column `at`: the nearest place that column stands at,
+// the strip looping, so it never runs the long way round.
+function columnToward(columns, pos, at) {
+	const length = columns.length
+	const base = Math.round(pos) - modulo(Math.round(pos), length) + at
+	return [base - length, base, base + length].reduce((best, k) => (Math.abs(k - pos) < Math.abs(best - pos) ? k : best))
 }
 
 // The ten columns of a strip shown from column `from` on (whole, wrapping around its end), as two rows of characters.
@@ -238,61 +314,13 @@ function stripRows(columns, from = 0) {
 
 const modulo = (value, count) => ((value % count) + count) % count
 
-// The seven keys between Shift and delete in a section: the characters typed there most (`used`: {char: {n, t}}), the
-// most used first (the latest first among equals), then the section's own, to make seven.
-function favouritesOf(layout, layer, used) {
-	const ranked = Object.entries(used?.[layer] ?? {})
-		.filter(([value, count]) => value && count && count.n > 0)
-		.sort(([, a], [, b]) => b.n - a.n || b.t - a.t)
-		.map(([value]) => value)
-	const defaults = layer === "emoji" ? FAVOURITE_EMOJI : FAVOURITE_SYMBOLS[layout === "azerty" ? "azerty" : "qwerty"]
-	const chosen = []
-	for (const value of [...ranked, ...defaults]) {
-		if (chosen.length === FAVOURITES) break
-		if (!chosen.includes(value)) chosen.push(value)
-	}
-	return chosen
-}
-
-// What this device has typed in the symbols and the emoji, as kept (JSON): {symbols: {char: {n, t}}, emoji: {…}}.
-function readUsed(text) {
-	let given = null
-	try {
-		given = JSON.parse(text)
-	} catch {}
-	const used = {symbols: {}, emoji: {}}
-	if (!given || typeof given !== "object") return used
-	for (const layer of ["symbols", "emoji"]) {
-		for (const [value, count] of Object.entries(given[layer] ?? {})) {
-			if (typeof value === "string" && value && Number.isFinite(count?.n) && count.n > 0) {
-				used[layer][value] = {n: count.n, t: Number(count.t) || 0}
-			}
-		}
-	}
-	return used
-}
-
-// The characters a section keeps counts of: the most used ones, so that what is kept stays small.
-const USED_KEPT = 60
-
-// `used` with one more of `value` typed in `layer` at `now` (only the `USED_KEPT` most used kept).
-function noteUse(used, layer, value, now) {
-	const counts = {...(used[layer] ?? {})}
-	const was = counts[value]
-	counts[value] = {n: (was?.n ?? 0) + 1, t: now}
-	const kept = Object.entries(counts)
-		.sort(([, a], [, b]) => b.n - a.n || b.t - a.t)
-		.slice(0, USED_KEPT)
-	return {...used, [layer]: Object.fromEntries(kept)}
-}
-
 // The rows of a section ("letters", "symbols" or "emoji") of a layout, as keys: {kind, w, lead, trail} and, for a
 // character, `char`; for a section's key, `to`. The digits on top, the keys at the third row's ends (Shift right above
 // the symbols' key, delete right above the emoji's) and the bottom row are the same in every section: Shift and
 // delete, the sections' keys, tab and new line all a key and a half, around a space bar of four in the middle. In the
 // symbols and the emoji, the two rows under the digits are the strip (as it stands at its start; `strip` on each), and
-// the seven keys between Shift and delete the section's `favourites` (its own if not given).
-function rowsOf(layout, layer, favourites = null) {
+// the room between Shift and delete (seven keys') holds its categories, shared out evenly.
+function rowsOf(layout, layer) {
 	const qwerty = layout !== "azerty"
 	const chars = (row) => [...row].map((value) => char(value))
 	let first, middle, third
@@ -307,11 +335,13 @@ function rowsOf(layout, layer, favourites = null) {
 			middle[8] = char(middle[8].char, {w: 1.5, trail: 0.5})
 		}
 	} else {
-		const [top, bottom] = stripRows(stripOf(layout, layer))
+		const columns = stripOf(layout, layer)
+		const [top, bottom] = stripRows(columns)
 		first = top.map((value) => (value === null ? {kind: "blank", w: 1} : char(value)))
 		middle = bottom.map((value) => (value === null ? {kind: "blank", w: 1} : char(value)))
 		first.strip = middle.strip = true
-		third = (favourites ?? favouritesOf(layout, layer, null)).map((value) => char(value))
+		const {categories} = columns
+		third = categories.map(({name, icon, at}) => ({kind: "category", name, icon, at, w: CATEGORY_ROOM / categories.length}))
 	}
 	return [
 		chars(DIGITS),
@@ -368,7 +398,9 @@ function loadEmoji(then) {
 		.then((data) => {
 			if (!data?.EMOJI) return
 			const words = (text) => String(text || "").split(" ").filter(Boolean)
-			emojiSet = {list: words(data.EMOJI), tonable: new Set(words(data.TONABLE))}
+			const list = words(data.EMOJI)
+			const groups = Array.isArray(data.GROUPS) && data.GROUPS.length ? data.GROUPS : [["Smileys & Emotion", 0]]
+			emojiSet = {list, tonable: new Set(words(data.TONABLE)), groups}
 			then?.()
 		})
 		.catch(() => {
@@ -469,7 +501,6 @@ let slide = {up: false, timer: 0, room: 0}
 let refreshFrame = 0
 let strip = null // the strip shown: {layer, columns, el, room, track, pool: [{el, k, keys}], pos (columns), glide}
 const stripAt = {symbols: 0, emoji: 0} // where each section's strip stood
-let used = null // what this device typed in the symbols and the emoji (`readUsed`), read once
 
 function whenStyled(callback) {
 	if (!sheet) {
@@ -584,9 +615,7 @@ function prepare() {
 // Draws the keys of the section shown.
 function drawKeys() {
 	stopGlide()
-	// (The section's most used, as they stand now: they change only when it is drawn again.)
-	const favourites = state.layer === "letters" ? null : favouritesOf(state.layout, state.layer, usedNow())
-	const rows = rowsOf(state.layout, state.layer, favourites)
+	const rows = rowsOf(state.layout, state.layer)
 	drawnWith = window.polybiusStrings ?? null
 	strip = null
 	const lines = []
@@ -602,6 +631,11 @@ function drawKeys() {
 	}
 	parts.keys.replaceChildren(...lines)
 	parts.keys.dataset.layer = state.layer
+	// (Its categories lit only now that they are in: the strip was placed before.)
+	if (strip) {
+		strip.lit = null
+		lightCategory()
+	}
 	for (const button of parts.keys.querySelectorAll('.pkb-key[data-kind="layer"]')) {
 		const on = button.key.to === state.layer
 		button.toggleAttribute("data-on", on)
@@ -646,6 +680,12 @@ function keyButton(key) {
 		case "return":
 			face.append(icon("arrow-to-down-left", "pkb-return"))
 			button.setAttribute("aria-label", tr("New line"))
+			break
+		case "category":
+			face.textContent = key.icon
+			button.dataset.at = String(key.at)
+			button.setAttribute("aria-label", tr(key.name))
+			if (state.layer === "emoji") button.dataset.emoji = ""
 			break
 		case "layer":
 			button.dataset.to = key.to
@@ -714,6 +754,7 @@ function placeStrip(pos) {
 	if (!strip) return
 	strip.pos = pos
 	stripAt[strip.layer] = pos
+	lightCategory()
 	strip.track.style.transform = `translateX(${(-pos * 10).toFixed(4)}%)`
 	const first = Math.floor(pos) - 1
 	for (let k = first; k < first + STRIP_POOL; k++) {
@@ -777,6 +818,24 @@ function settled() {
 	strip?.el.removeAttribute("data-moving")
 }
 
+// The strip brought to where the category beginning at column `at` does (the nearest way round).
+function showCategory(at) {
+	if (!strip) return
+	glideTo(columnToward(strip.columns, strip.pos, at))
+}
+
+// The category the strip stands in lit, between Shift and delete (only when it changes: it is looked at each frame).
+function lightCategory() {
+	const index = categoryAt(strip.columns, strip.pos)
+	if (strip.lit === index) return
+	strip.lit = index
+	const keys = parts.keys.querySelectorAll('.pkb-key[data-kind="category"]')
+	keys.forEach((button, at) => {
+		button.toggleAttribute("data-on", at === index)
+		button.setAttribute("aria-pressed", String(at === index))
+	})
+}
+
 const clockNow = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now())
 
 // A finger slides the strip, from where it is now (the strip does not jump to it).
@@ -818,26 +877,6 @@ function endSwipe(press, event = null) {
 	const distance = Math.abs(to - strip.pos) * width
 	const ms = Math.abs(speed) > 0.05 ? clampTo((3 * distance) / Math.abs(speed), STRIP_SETTLE_MS, STRIP_GLIDE_MAX_MS) : STRIP_SETTLE_MS
 	glideTo(to, ms)
-}
-
-// What this device typed in the symbols and the emoji, read once.
-function usedNow() {
-	if (!used) {
-		let text = null
-		try {
-			text = localStorage.getItem(USED)
-		} catch {}
-		used = readUsed(text)
-	}
-	return used
-}
-
-// One more `value` typed in `layer`, kept on this device.
-function noteUsed(layer, value) {
-	used = noteUse(usedNow(), layer, value, Date.now())
-	try {
-		localStorage.setItem(USED, JSON.stringify(used))
-	} catch {}
 }
 
 // The whole set of emoji came: the emoji shown again with them, unless a finger is on the keys.
@@ -1123,6 +1162,9 @@ function onKeyUp(event) {
 		case "layer":
 			pressLayer(press.key.to)
 			break
+		case "category":
+			showCategory(press.key.at)
+			break
 	}
 }
 
@@ -1230,6 +1272,9 @@ function onKeyClick(event) {
 		case "layer":
 			pressLayer(key.to)
 			break
+		case "category":
+			showCategory(key.at)
+			break
 	}
 }
 
@@ -1249,8 +1294,6 @@ const isUpper = () => state.layer === "letters" && state.shift !== "off"
 // Types a character (in capitals while Shift is on), Shift then off unless locked.
 function commit(press, value) {
 	if (!shown) return
-	// (What is typed in the symbols and the emoji counts towards their most used, the digits aside.)
-	if (state.layer !== "letters" && !DIGITS.includes(value)) noteUsed(state.layer, value)
 	const upper = isUpper() && value === value.toLowerCase()
 	shown.insert(upper ? value.toUpperCase() : value)
 	if (state.shift === "once") {
@@ -1680,7 +1723,7 @@ function show(hooks) {
 			state.layer = "letters"
 			drawKeys()
 		} else if (fresh) setLayer("letters")
-		else if (panel.hidden && state.layer !== "letters") drawKeys() // (its most used, as they stand now)
+		else if (panel.hidden && state.layer !== "letters") drawKeys() // (the emoji as they stand now: they may have come while a key was held)
 		watchOutside(true)
 		if (drag) drag = null
 		settleBack()

@@ -4,7 +4,7 @@ The workspace's own settings, for its heads: its name, icon and default branch, 
 
 ## Where they are
 
-The workspace's pill, at the top of the sidebar, holds its icon and name (to switch workspaces), search, and for a head a gear: it opens the workspace's settings in the stage, and closes them when pressed again. The cards, each shown only to whoever may change it: Workspace, Publishing, Parties, Archived channels.
+The workspace's pill, at the top of the sidebar, holds its icon and name (to switch workspaces), and for a head a gear: it opens the workspace's settings in the stage, and closes them when pressed again. The cards, each shown only to whoever may change it: Workspace, Publishing, Parties, Archived channels.
 
 ## Workspace
 

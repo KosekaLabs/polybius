@@ -91,12 +91,15 @@ pub fn switcher(store: Store) -> View {
     // place and of the same size, the name alone beside it, as large as a title and centred on it. Nothing else: no
     // chevron (the pill itself opens the menu), and no word of the connection (the main area's connecting screen is the
     // only sign of it).
+    // (Room at its end for the workspace's gear, for whoever has it, a head: `settings::workspace_button`.)
+    let gear = create_selector(move || crate::settings::has_workspace_settings(store));
+    let gear_room = move || if gear.get() { " has-action" } else { "" };
     view! {
         (if offers.get() {
             view! {
                 button(
                     r#type="button",
-                    class="row-pill side-row has-action workspace-switch",
+                    class=move || format!("row-pill side-row workspace-switch{}", gear_room()),
                     aria-haspopup="menu",
                     aria-expanded=move || menu.with(Option::is_some).to_string(),
                     aria-label=move || trf("{name}: switch workspace", &[("name", &name.get_clone())]),
@@ -112,7 +115,7 @@ pub fn switcher(store: Store) -> View {
             }
         } else {
             view! {
-                div(class="row-pill side-row has-action workspace-switch still") {
+                div(class=move || format!("row-pill side-row workspace-switch still{}", gear_room())) {
                     span(class="relative inline-flex flex-none") { (crate::ui::workspace_icon(store, "h-9 w-9", "h-5 w-5")) }
                     h2(class="workspace-name min-w-0 flex-1 truncate") { (name.get_clone()) }
                 }

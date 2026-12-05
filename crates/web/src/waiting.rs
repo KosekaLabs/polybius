@@ -69,21 +69,10 @@ pub fn side_pill(store: Store) -> View {
     view! {
         (if count.get() > 0 || current.get() {
             let n = count.get();
-            view! {
-                div(class="side-entry waiting-entry") {
-                    button(
-                        r#type="button",
-                        class=move || if current.get() { "row-pill side-row waiting-pill active" } else { "row-pill side-row waiting-pill" },
-                        aria-current=move || if current.get() { "page" } else { "false" },
-                        aria-label=trf("Waiting for you: {count}", &[("count", &n.to_string())]),
-                        on:click=move |_| open(store),
-                    ) {
-                        span(class="channel-badge waiting-badge h-9 w-9 flex-none") { (icon("inbox-unread", "h-[18px] w-[18px]")) }
-                        span(class="min-w-0 flex-1 truncate") { (tr("Waiting for you")) }
-                        (if n > 0 { view! { span(class="unread-count waiting-count") { (n.to_string()) } } } else { view! {} })
-                    }
-                }
-            }
+            let mut pill = crate::ui::SidePill::new("waiting", "inbox-unread", tr("Waiting for you"), current);
+            pill.label = Some(Box::new(move || trf("Waiting for you: {count}", &[("count", &n.to_string())])));
+            pill.end = if n > 0 { view! { span(class="unread-count waiting-count") { (n.to_string()) } } } else { view! {} };
+            pill.view(move || open(store))
         } else {
             view! {}
         })

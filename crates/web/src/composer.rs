@@ -1363,11 +1363,11 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                 spawn_local(async move {
                     let path = format!("/api/channels/{channel_id}/suggest");
                     let Ok(suggestion) = api::post::<polybius_protocol::Suggestion>(&path, &form).await else { return };
-                    if suggestion.text.is_empty() || !handle.is_alive() {
+                    if suggestion.choices.is_empty() || !handle.is_alive() {
                         return;
                     }
                     if let Some(prompt) = handle.get_clone_untracked() {
-                        call(&prompt, "offerSuggestion", &[JsValue::from_str(&text), JsValue::from_str(&suggestion.text)]);
+                        call(&prompt, "offerSuggestion", &[JsValue::from_str(&text), to_js(&suggestion.choices)]);
                     }
                 });
             });

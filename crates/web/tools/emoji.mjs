@@ -22,6 +22,8 @@ const text = fs.readFileSync(source, "utf8")
 const unicode = /^# Version: ([\d.]+)/m.exec(text)?.[1] ?? "?"
 const all = new Set()
 const list = []
+// Each group's name and where it begins in the list (the keyboard's categories).
+const groups = []
 let group = ""
 for (const line of text.split("\n")) {
 	const named = /^# group: (.+)$/.exec(line)
@@ -35,6 +37,7 @@ for (const line of text.split("\n")) {
 	if (Number(version) > top) continue
 	all.add(emoji)
 	if (group === "Component" || toned(emoji)) continue
+	if (groups.at(-1)?.[0] !== group) groups.push([group, list.length])
 	list.push(emoji)
 }
 
@@ -55,7 +58,10 @@ export const EMOJI = ${JSON.stringify(list.join(" "))}
 
 // Those a finger holding them may give a skin tone (keyboard.js \`tonesOf\`).
 export const TONABLE = ${JSON.stringify(tonable.join(" "))}
+
+// Unicode's groups, each [its name, where it begins in EMOJI (counted in emoji)]: the keyboard's categories.
+export const GROUPS = ${JSON.stringify(groups)}
 `
 const target = fileURLToPath(new URL("../public/prompt/emoji.js", import.meta.url))
 fs.writeFileSync(target, out)
-console.log(`${list.length} emoji, ${tonable.length} with tones, written to ${target}`)
+console.log(`${list.length} emoji in ${groups.length} groups, ${tonable.length} with tones, written to ${target}`)
