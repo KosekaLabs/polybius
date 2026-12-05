@@ -3019,7 +3019,17 @@
 	/* Above the suggested words while they show (prompt.css's `.pbx-suggest`, thin pills in the same band above the box,
 	   which on a narrow phone reach its left), never under them. */
 	.to-latest:has(~ .composer-zone .pbx-suggest:not([hidden])) {
-		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space) + 28px + var(--space-1-2));
+		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space) + var(--pill-thin) + var(--space-1-2));
+	}
+
+	/* So do the lines above the box (the one saying who is writing, a failure's bar), moved on the compositor alone:
+	   the pills cover none of them, and nothing is laid out again. */
+	.composer-zone > div > :not(.draft-bubble) {
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.composer-zone:has(.pbx-suggest:not([hidden])) > div > :not(.draft-bubble) {
+		transform: translateY(calc(-1 * (var(--pill-thin) + var(--space-1-2))));
 	}
 
 	.to-latest.shown > div > button {

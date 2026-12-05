@@ -106,6 +106,8 @@
 	--sidebar-width: clamp(220px, var(--sidebar-chosen, 272px), max(220px, min(420px, 40vw)));
 	/* A sidebar entry's height (a channel, a party, one's own element at its bottom). */
 	--entry-height: 3rem;
+	/* A thin pill's height: the suggested words above the message box (prompt.css), and what makes room above them. */
+	--pill-thin: 28px;
 	/* The two lines the window's ends are laid out on, this far in from its top and its bottom (and their safe
 	   areas): the sidebar's gap from the window and its bar's padding, a space each, then half an entry. At the top,
 	   the workspace's picture, the conversation's header and the thread's are centred on it; at the bottom (the foot

@@ -223,6 +223,8 @@
 /* What a screen reader is told of the suggested words (`suggestSaid`): read, never seen. */
 .pbx-said {
 	position: absolute;
+	top: 0;
+	left: 0;
 	width: 1px;
 	height: 1px;
 	overflow: hidden;
@@ -257,7 +259,7 @@
 	flex: 0 1 auto;
 	min-width: 0;
 	max-width: 12rem;
-	height: 28px;
+	height: var(--pill-thin, 28px);
 	padding: 0 12px;
 	overflow: hidden;
 	border: 0;
@@ -273,7 +275,7 @@
 	color: var(--pbx-muted);
 	font: inherit;
 	font-size: 0.8125rem;
-	line-height: 28px;
+	line-height: var(--pill-thin, 28px);
 	white-space: nowrap;
 	text-overflow: ellipsis;
 	cursor: pointer;
