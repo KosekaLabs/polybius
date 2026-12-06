@@ -191,7 +191,7 @@ fn row(store: Store, memory: Memory, changed: Signal<u32>) -> View {
     };
     let erase = move |_| {
         let question = tr("Erase this memory for good, with its history?");
-        if !web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(question) {
             return;
         }
         spawn_local(async move {
@@ -423,7 +423,7 @@ pub fn agent_section(store: Store, agent: Id) -> View {
             "Import {name}'s old memory file? It runs as one job of {name}'s, the file read only, and all it keeps waits for you to accept it.",
             &[("name", &name)],
         );
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         spawn_local(async move {
@@ -659,7 +659,7 @@ fn browse(store: Store, agent: Id) -> View {
         let name = store.user(agent).map(|u| u.display_name).unwrap_or_default();
         let question =
             trf("Erase everything {name} remembers, people's private memories too? This cannot be undone.", &[("name", &name)]);
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         spawn_local(async move {
@@ -802,7 +802,7 @@ pub fn about_you(store: Store, agent: Id) -> View {
     let forget_all = move |_| {
         let name = store.user(agent).map(|u| u.display_name).unwrap_or_default();
         let question = trf("Have {name} forget everything it knows about you? It is erased for good.", &[("name", &name)]);
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         spawn_local(async move {

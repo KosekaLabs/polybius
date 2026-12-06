@@ -220,6 +220,19 @@
 	opacity: 1;
 }
 
+/* What a screen reader is told of the suggested words (`suggestSaid`): read, never seen. */
+.pbx-said {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+	pointer-events: none;
+}
+
 /* The suggested words (`drawPills`): up to three thin pills of the one glass, side by side above the box and centred
    on it (of three, the likeliest in the middle), the likeliest in the text's colour, the others muted. Outside the
    text's layer: they never move the text. They give way to the list of parties an @ opens. */
@@ -246,7 +259,7 @@
 	flex: 0 1 auto;
 	min-width: 0;
 	max-width: 12rem;
-	height: 28px;
+	height: var(--pill-thin, 28px);
 	padding: 0 12px;
 	overflow: hidden;
 	border: 0;
@@ -262,7 +275,7 @@
 	color: var(--pbx-muted);
 	font: inherit;
 	font-size: 0.8125rem;
-	line-height: 28px;
+	line-height: var(--pill-thin, 28px);
 	white-space: nowrap;
 	text-overflow: ellipsis;
 	cursor: pointer;

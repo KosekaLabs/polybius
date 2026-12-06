@@ -1,26 +1,29 @@
 //! An agent's context: the window its model works in, the mark past which its one session is compacted, and what
-//! stays through a compaction. Each harness compacts its own context as it fills (Claude Code by itself; Polybius's own,
-//! `harness::native::compact`), so an agent's session goes on for as long as it works: nothing rolls it over. What is
-//! Polybius's is written here, once for both:
+//! stays through a compaction. Each harness compacts its own context as it fills (Claude Code, Codex and Antigravity by
+//! themselves; Polybius's own, `harness::native::compact`), so an agent's session goes on for as long as it works:
+//! nothing rolls it over. What is Polybius's is written here, once for every harness:
 //!
 //! - **The window** is the heads' setting for the agent (`agent_context_window_<id>`, in tokens), or automatic: what the
 //!   harness said for its model at a turn's end (`reported`), else what the model's name says (`by_model`).
 //! - **The compaction mark** (`mark`): each turn reads the whole context again, so a long one costs on every message. A
 //!   head sets for each agent the context past which its session is compacted (100,000 to 1,000,000 tokens by
 //!   thousands, 250,000 until set). Polybius's own harness compacts at it by itself (`SessionSpec::compact_at`), and
-//!   Claude Code's automatic compaction is set to it (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, see `harness::claude_code`).
-//!   When the session of a harness Polybius asks to compact (`harness::Kind::compact_command`: Claude Code) ends a turn
+//!   Claude Code's automatic compaction is set to it (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, see `harness::claude_code`),
+//!   as Codex's is (`model_auto_compact_token_limit`, see `harness::bridge`); Antigravity compacts as it sees fit.
+//!   When the session of a harness Polybius asks to compact (`harness::compact_command`: Claude Code) ends a turn
 //!   with nothing left running and its context measured past the mark (`measured`), Polybius asks it to compact now
 //!   (`idle_compaction`), while nobody waits on it, with what its summary must keep (`FOCUS`).
 //! - **A compaction** (`HarnessEvent::Compacted`, Claude Code's `compact_boundary`, which Polybius's own harness writes
-//!   too) is read alike from both harnesses (`compacted`): the log of the place it worked for keeps it, it is counted
+//!   too) is read alike from every harness (`compacted`; the bridge writes it for Codex, Antigravity telling none): the log of the place it worked for keeps it, it is counted
 //!   for the session (its `session` tool says how many, and when the last: `status`), and its agent shows
 //!   "Compacting…" while it runs (see `harness::UnderWay`).
 //! - **The requests open** for the agent, whatever place (its one session works on them all), as Polybius keeps them
 //!   until each is answered (`pending`), are given back to its harness as it compacts (`{"gate":"requests"}` over the
-//!   workspace tools' socket, answered by `requests`): Polybius's own harness adds them to its summary, and Claude
+//!   workspace tools' socket, answered by `requests`): Polybius's own harness adds them to its summary, Claude
 //!   Code's `SessionStart` hook for a compaction (`polybius session-context SOCKET`, `session_context`) gives them back
-//!   as context of the conversation that goes on, so no compaction loses which requests are open, where, and for whom.
+//!   as context of the conversation that goes on, and the bridge gives them to Codex as a compaction ends
+//!   (`requests_after_compaction`), so no compaction loses which requests are open, where, and for whom (Antigravity,
+//!   which says nothing of its compactions, is not given them back).
 //! - **A new session** is only ever a head's doing (`new_session`): Polybius never starts one by itself.
 
 use std::{
@@ -361,7 +364,7 @@ pub fn idle_compaction(agent: Id, mark: u64) -> Option<String> {
     if session.asked_at.is_some_and(|asked| tokens < asked + ASK_AGAIN_AFTER) {
         return None;
     }
-    let command = session.kind?.compact_command(FOCUS)?;
+    let command = crate::harness::compact_command(session.kind?, FOCUS)?;
     session.asked_at = Some(tokens);
     Some(command)
 }
@@ -464,7 +467,13 @@ pub fn open_requests(listed: &[Value]) -> String {
 /// What Claude Code's `SessionStart` hook for a compaction answers, from the server's answer to `{"gate":"requests"}`
 /// (none: it could not be asked): the requests open, as context of the conversation that goes on.
 pub fn hook_output(answer: Option<&Value>) -> String {
-    let said = match answer.filter(|a| a["ok"] == true) {
+    let said = requests_words(answer);
+    json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": said } }).to_string()
+}
+
+/// What a compacted session is told, from the server's answer (`{"gate":"requests"}`), if it came.
+fn requests_words(answer: Option<&Value>) -> String {
+    match answer.filter(|a| a["ok"] == true) {
         Some(answer) => format!(
             "Your context was just compacted. The requests open for you, as Polybius lists them (answer each where it \
              was asked):\n{}",
@@ -473,8 +482,7 @@ pub fn hook_output(answer: Option<&Value>) -> String {
         None => "Your context was just compacted, and Polybius could not list the requests open for you: read the \
                  latest messages where you work (`read`) to find those not answered yet."
             .to_owned(),
-    };
-    json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": said } }).to_string()
+    }
 }
 
 /// `polybius session-context SOCKET`: the hook Claude Code runs as a compaction ends (`SessionStart`, matcher
@@ -484,7 +492,21 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
     // (What Claude Code says of the session, on the input, is not needed: the socket is the session's.)
     let mut input = String::new();
     let _ = std::io::stdin().take(1024 * 1024).read_to_string(&mut input);
-    let answer = socket.and_then(|socket| {
+    let answer = ask_requests(socket.map(std::path::Path::new));
+    println!("{}", hook_output(answer.as_ref()));
+    Ok(())
+}
+
+/// What a compacted session is told of the requests open for it, asked of the server over its workspace tools'
+/// socket (`{"gate":"requests"}`): Claude Code's hook (`session_context`) and the bridge's harnesses (see
+/// `harness::bridge`) give it the same words.
+pub fn requests_after_compaction(socket: Option<&std::path::Path>) -> String {
+    requests_words(ask_requests(socket).as_ref())
+}
+
+/// The server's answer for the requests open for the session whose workspace tools' socket is `socket`, if it came.
+fn ask_requests(socket: Option<&std::path::Path>) -> Option<Value> {
+    socket.and_then(|socket| {
         (|| -> std::io::Result<Value> {
             let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -494,9 +516,7 @@ pub fn session_context(socket: Option<&String>) -> mabe::Result<()> {
             serde_json::from_str(&line).map_err(std::io::Error::other)
         })()
         .ok()
-    });
-    println!("{}", hook_output(answer.as_ref()));
-    Ok(())
+    })
 }
 
 

@@ -403,6 +403,20 @@ mod tests {
             .collect()
     }
 
+    /// No language's file gives one string twice: the reader keeps the last, and the other is lost unseen.
+    #[test]
+    fn no_string_is_translated_twice() {
+        for (language, source) in FILES {
+            let mut seen = BTreeSet::new();
+            for line in source.lines() {
+                let Some((key, rest)) = literal(line.trim_start()) else { continue };
+                if rest.trim_start().starts_with(':') {
+                    assert!(seen.insert(key.clone()), "locales/{}.json gives {key:?} twice", language.code());
+                }
+            }
+        }
+    }
+
     fn with_language<T>(language: Language, f: impl FnOnce() -> T) -> T {
         let before = current();
         CURRENT.with(|c| c.set(language));

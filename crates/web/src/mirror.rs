@@ -416,7 +416,7 @@ fn key_shown(store: Store, key: String, label: &'static str, hint: &'static str,
 
 /// Whether the person agrees to `question` (asked only if `ask`).
 fn agreed(ask: bool, question: &str) -> bool {
-    !ask || web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false)
+    !ask || crate::ui::confirm(question)
 }
 
 /// The deploy key's part (a head or an admin): its public half with Copy and the step on GitHub, or the button that
@@ -554,7 +554,7 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
                 "This pushes {n} commits to {remote}, for everyone to see. Publish them?",
                 &[("remote", &remote)],
             );
-            if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+            if !crate::ui::confirm(&question) {
                 return;
             }
         }

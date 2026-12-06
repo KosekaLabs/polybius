@@ -9,10 +9,10 @@
 //
 //   const box = window.polybiusPrompt.mount(host, {placeholder, labels, look, tools, submitIcon, initial, onSubmit,
 //                                                  onChange, onAttach, onFiles, onRecord, onDiscard, onPlay, onSpeed,
-//                                                  onSeek, onEscape})
+//                                                  onSeek, onEscape, onSuggest, onPills, onCorrect})
 //   box.insertFile(file)  box.updateFile(key, patch)  box.removeFile(key)  box.getContent()  box.setContent(content)
 //   box.clear()  box.focus()  box.focus({end: true})  box.setRecording({state, label})  box.setDisabled(flag)  box.setParties(parties)
-//   box.setSuggesting(flag)  box.offerSuggestion(text, rest)  box.destroy()
+//   box.setSuggesting(flag)  box.offerSuggestion(text, words)  box.destroy()
 //
 // `look` is "glass" (the default: a pill of glass, the attach and record buttons at its start, the send button at its
 // end) or "bubble", for a box that is a bubble of a conversation: no glass of its own, the attach button always at its
@@ -22,13 +22,13 @@
 // buttons and takes no files (a message being edited: its send button saves); `submitIcon` names the send button's
 // icon (an arrow pointing up by default; a message being edited takes a check); `onEscape`, if given, hears Escape.
 //
-// On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard (keyboard.js) instead of the
-// system's, which it then never calls up (`inputmode="none"`): the keyboard types, deletes, breaks lines and writes
-// tabs through the box's own editing, so undo, files and mentions work as ever. The box then draws its own caret and
-// marks no spelling (nothing is suggested, anywhere). The keyboard has no send key: while it is up, the bar above it
-// sends, swiped up (keyboard.js, through `ready()` and `send()`), the same whatever the message holds (words, a
-// recording, files); once it is down, the box's own bar does. A box without tools (a message edited) keeps its own
-// button at its end.
+// On a touch screen (a phone, a tablet) with no keyboard plugged in typing, the box types with Polybius's own keyboard
+// (keyboard.js) instead of the system's, which it then never calls up (`inputmode="none"`): the keyboard types,
+// deletes, breaks lines and writes tabs through the box's own editing, so undo, files and mentions work as ever. The
+// box then draws its own caret and marks no spelling, and the system suggests no words (the box's own suggested words
+// still show, above it). The keyboard has no send key: while it is up, the bar above it sends, swiped up (keyboard.js,
+// through `ready()` and `send()`), the same whatever the message holds (words, a recording, files); once it is down,
+// the box's own bar does. A box without tools (a message edited) keeps its own button at its end.
 //
 // Content is {text, files}: the text holds one U+FFFC OBJECT REPLACEMENT CHARACTER where each file sits, and `files`
 // lists the files' descriptions ({key, name, mime, size, kind, url, pending, …}) in the order of those characters. A
@@ -46,11 +46,12 @@
 // of the text, as sent), so that a message sent meanwhile places it there. Stopped, it waits for its voice message,
 // which takes its place as it comes (`insertFile`), the caret after it (`caretAfter`).
 //
-// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end (an empty box too, while it
-// has the focus), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with up to three
-// words, the likeliest first, each with what taking it adds (`offerSuggestion(text, [{word, rest}])`). They show as
-// pills above the box, outside its text (of three, the likeliest in the middle), until one is taken (a click or a tap;
-// after some text, Tab takes the likeliest), typing makes them no longer fit, or Escape puts them away.
+// Suggestions (`setSuggesting(true)`): once typing pauses with the caret at the text's end (in a box that holds words,
+// never an empty one), the box asks the host how the message goes on (`onSuggest(text)`); the host answers with up to
+// three words, the likeliest first, each with what taking it adds (`offerSuggestion(text, [{word, rest}])`). They show
+// as pills above the box, outside its text (of three, the likeliest in the middle), until one is taken (a click, a tap,
+// or Tab for the likeliest), typing makes them no longer fit, or Escape puts them away. The host is told as they come
+// and go (`onPills(shown)`), to make room for them above the box.
 //
 // Parties are [{username, name, role, picture, tone, agent}]: the handle a mention writes, the name shown,
 // the role in small text, and the face (the picture's address; else an agent's star; else a person on gradient
@@ -1653,6 +1654,10 @@ function mount(host, options) {
 	suggestRow.setAttribute("role", "group")
 	suggestRow.setAttribute("aria-label", tr("Suggestions"))
 	suggestRow.hidden = true
+	// What a screen reader is told of them as they come: the words, the likeliest first, and how to take them (the
+	// pills themselves are left out of the keyboard's order: Tab takes the likeliest).
+	const suggestSaid = element("div", "pbx-said")
+	suggestSaid.setAttribute("aria-live", "polite")
 	root.append(
 		glass,
 		layer,
@@ -1664,7 +1669,7 @@ function mount(host, options) {
 		...(bubble && takesFiles ? [sendBar] : [])
 	)
 	root.toggleAttribute("data-touch", touchTyping())
-	root.append(suggestRow, mentions, preview)
+	root.append(suggestRow, suggestSaid, mentions, preview)
 
 	// ---- State -----------------------------------------------------------------------------------------------------
 
@@ -1697,7 +1702,6 @@ function mount(host, options) {
 	let touch = null // a finger on a chip: {chip, x, y, shown, part} (shown: its preview showed as the finger came down)
 	let scrub = null // a voice message's bars being dragged: {chip, bars, pointer}
 	let recordingFile = null // the voice message being recorded, in the text: while it records, and until it is in
-	let justRecorded = null // the voice message last recorded here, once in: picked as it came, typing goes after it
 	let finishTimer = 0 // a recording stopped: how long its chip waits for its voice message
 	let pointerHeld = false // a mouse button or a finger is down on the text: the browser is placing the caret
 
@@ -2028,29 +2032,24 @@ function mount(host, options) {
 		return (!lifting && focused() && readSelection()) || remembered || atEnd()
 	}
 
+	// Where what is typed goes: in place of the selection, or after a voice message picked alone, never over it
+	// (`voicePicked`).
+	function typingRange() {
+		const picked = voicePicked()
+		return picked ? afterVoice(picked) : selectionOrRemembered()
+	}
+
 	function insertNewline() {
 		if (disabled) return
-		const range = selectionOrRemembered()
+		const range = typingRange()
 		edit(range.start, range.end, "\n", [], "newline")
 	}
 
 	function insertPlain(text, kind) {
 		const clean = text.replace(/\r\n?/g, "\n").split(OBJECT).join("")
 		if (!clean) return
-		const range = selectionOrRemembered()
+		const range = typingRange()
 		edit(range.start, range.end, clean, [], kind)
-	}
-
-	function removeChip(chip) {
-		const state = scan()
-		const item = state.items.find((candidate) => candidate.node === chip)
-		if (!item) return
-		const offset = item.from
-		// The caret keeps its place among the characters around it.
-		const shift = (value) => (value > offset ? value - 1 : value)
-		const range = (focused() && readSelection(state)) || remembered
-		const kept = range ? {start: shift(range.start), end: shift(range.end), backward: range.backward} : collapsed(offset)
-		edit(offset, offset + 1, "", [], "chip", kept)
 	}
 
 	// Where a deletion of the given kind from `offset` reaches, worked out on the text, or null to leave it to the browser.
@@ -2681,13 +2680,20 @@ function mount(host, options) {
 			if (item) {
 				const box = item.node.getBoundingClientRect()
 				const style = getComputedStyle(item.node)
-				// Right after a character, a chip next that stands on a line of its own below (a voice message, a file
-				// wrapped to the next line): the caret stays after that character, on its line, where the typing goes.
-				if (next === OBJECT && previous !== OBJECT && previous !== undefined && previous !== "\n") {
-					const left = charBox(state, offset - 1)
-					const middle = left ? left.top + left.height / 2 : 0
-					if (left && (middle < box.top - (parseFloat(style.marginTop) || 0) || middle > box.bottom)) {
-						return {x: left.right, top: left.top, height: left.height}
+				// A character on one side, the chip on the other, on another line (a voice message standing on its own
+				// line below the text, a file wrapped to the next line, words wrapped below a chip): the caret stands
+				// beside that character, on its line, where the typing goes (`pointIn` puts the caret in the text on
+				// either side of a chip). On one line when the character's middle is within the chip's line, its
+				// margins included, as a line box holds them.
+				const beforeChip = next === OBJECT && previous !== OBJECT && previous !== undefined && previous !== "\n"
+				const afterChip = previous === OBJECT && next !== OBJECT && next !== undefined && next !== "\n"
+				const character = beforeChip ? charBox(state, offset - 1) : afterChip ? charBox(state, offset) : null
+				if (character) {
+					const middle = character.top + character.height / 2
+					const lineTop = box.top - (parseFloat(style.marginTop) || 0)
+					const lineBottom = box.bottom + (parseFloat(style.marginBottom) || 0)
+					if (middle < lineTop || middle > lineBottom) {
+						return {x: beforeChip ? character.right : character.left, top: character.top, height: character.height}
 					}
 				}
 				// Beside a file taller than a line (a picture, a page, a square: in the text's flow, its top on its line's
@@ -2843,7 +2849,7 @@ function mount(host, options) {
 		else editor.removeAttribute("inputmode")
 		// With it, the box draws its caret, as with a mouse (styles in prompt.css): it follows what the keyboard types
 		// frame by frame, where the system's (iOS's, which this keyboard never calls up) could stay behind, on a line
-		// below the text. And it marks no spelling: nothing is suggested while this keyboard types.
+		// below the text. And it marks no spelling (the box's own suggested words still show, above it).
 		drawsCaret = own
 		editor.spellcheck = !own
 		root.toggleAttribute("data-own-keyboard", own)
@@ -2874,10 +2880,11 @@ function mount(host, options) {
 		// The text around the caret (the selection's ends), and whether the caret is in a block of code.
 		text() {
 			const {text} = current()
-			const range = selectionOrRemembered()
+			const range = typingRange()
 			return {before: text.slice(0, range.start), after: text.slice(range.end), code: caretInCode()}
 		},
-		// Writes `text` in place of the selection, as typing does (one step to undo for a run of it).
+		// Writes `text` in place of the selection, as typing does (one step to undo for a run of it); after a voice
+		// message picked alone, never over it (`typingRange`).
 		insert(text) {
 			if (disabled) return
 			markTyping()
@@ -2904,11 +2911,17 @@ function mount(host, options) {
 			else insertNewline()
 			revealCaret()
 		},
-		// A tab, typed; with the list of parties showing, the one chosen, as Tab does.
+		// A tab, typed; with the list of parties showing, the one chosen, and with suggested words showing, the
+		// likeliest taken, as Tab does.
 		tab() {
 			if (disabled) return
 			if (!mentions.hidden) {
 				chooseMention(chosen)
+				revealCaret()
+				return
+			}
+			if (pillsShown()) {
+				takeSuggestion(0)
 				revealCaret()
 				return
 			}
@@ -2920,7 +2933,7 @@ function mount(host, options) {
 		replace(before, after, text) {
 			if (disabled) return
 			const length = current().text.length
-			const range = selectionOrRemembered()
+			const range = typingRange()
 			edit(Math.max(0, range.start - before), Math.min(length, range.end + after), text, [], "type")
 			typed()
 		},
@@ -2928,8 +2941,9 @@ function mount(host, options) {
 		move(steps) {
 			const text = current().text
 			const range = selectionOrRemembered()
+			// (A selection, a voice message picked say, first collapses to the side moved to, as the arrows do.)
 			let offset = steps < 0 ? range.start : range.end
-			for (let step = 0; step < Math.abs(steps); step++) offset = steps < 0 ? previousStop(text, offset) : nextStop(text, offset)
+			for (let step = range.start === range.end ? 0 : 1; step < Math.abs(steps); step++) offset = steps < 0 ? previousStop(text, offset) : nextStop(text, offset)
 			if (offset === range.start && offset === range.end) return false
 			const next = collapsed(offset)
 			writeSelection(next)
@@ -3070,9 +3084,9 @@ function mount(host, options) {
 
 	// Where the host suggests how the message goes on (`onSuggest(text)`, answered with `offerSuggestion(text, words)`),
 	// up to three words show as thin pills of glass above the box (of three, the likeliest in the middle) while the box
-	// has the focus and the caret is at the text's end: the word under way finished, or the next word. A click or a tap
-	// on one takes it, as if typed, with a space after it (a full stop, a comma or an ellipsis typed right after takes
-	// that space's place); after some text, Tab takes the likeliest; Escape puts them away. Typing what they say keeps
+	// has the focus, holds words and the caret is at their end: the word under way finished, or the next word. A click or
+	// a tap on one takes it, as if typed, with a space after it (a full stop, a comma or an ellipsis typed right after
+	// takes that space's place); Tab takes the likeliest; Escape puts them away. Typing what they say keeps
 	// those that still fit; anything else asks again, after a pause. Nothing of them is drawn in the box: its text is
 	// never laid out again for them, whatever is typed.
 	let suggesting = false // the host suggests (`setSuggesting`)
@@ -3080,6 +3094,7 @@ function mount(host, options) {
 	let suggestTimer = 0
 	let askedFor = null // the text last asked about
 	let shownWords = "" // the words the pills show, as drawn last (drawn again only when they change)
+	let toldHow = false // whether a screen reader was told how to take or put away the words since the box was focused
 	let takenSpace = null // {text, at}: the space after a word taken, which a full stop or a comma typed next replaces
 	// How long a pause in typing is before asking.
 	const SUGGEST_PAUSE = 450
@@ -3087,16 +3102,15 @@ function mount(host, options) {
 	// a space before ; : ! and ?, which stay as typed).
 	const AFTER_WORD = /^[.,…]$/
 
-	// Whether the box is empty for its suggestions: a box holding only spaces (the one left after a voice message, say)
-	// is.
-	function emptyForSuggestions() {
-		return model.text.trim() === "" && !model.files.length
+	// Whether the box holds words to go on from: never only spaces or files (the space a voice message leaves, say).
+	// An empty box suggests nothing.
+	function holdsWords() {
+		return model.text.split(OBJECT).join("").trim() !== ""
 	}
 
-	// The box focused, its caret collapsed at the text's end (or the box empty).
+	// The box focused, its caret collapsed at the text's end.
 	function caretAtEnd() {
 		if (!focused()) return false
-		if (emptyForSuggestions()) return true
 		const range = readSelection()
 		return !!range && range.start === range.end && range.end === model.text.length
 	}
@@ -3112,6 +3126,7 @@ function mount(host, options) {
 			!move &&
 			recordingState === "idle" &&
 			model.text.length <= 4000 &&
+			holdsWords() &&
 			caretAtEnd()
 		)
 	}
@@ -3131,6 +3146,7 @@ function mount(host, options) {
 			takenSpace = null
 			if (AFTER_WORD.test(mark) && model.text[at - 1] === " " && caretAtEnd()) {
 				edit(at - 1, at + 1, `${mark} `, [], "type", collapsed(at + 1))
+				if (mark === ".") takenSpace = {text: model.text, at: at + 1}
 				return
 			}
 		}
@@ -3178,11 +3194,22 @@ function mount(host, options) {
 		drawPills()
 	}
 
-	function hidePills() {
+	// (Gone with the box's focus, they wait for a press elsewhere to land first: see `afterPress`.)
+	function hidePills(now = false) {
 		if (suggestRow.hidden) return
+		if (!now && !destroyed && !focused()) {
+			afterPress(() => {
+				if (focused()) drawPills()
+				// (A pill focused by assistive technology keeps them, while there is still a suggestion to take.)
+				else if (!suggestion || !suggestRow.contains(document.activeElement)) hidePills(true)
+			})
+			return
+		}
 		suggestRow.hidden = true
 		suggestRow.replaceChildren()
+		suggestSaid.textContent = ""
 		shownWords = ""
+		notify("onPills", false)
 	}
 
 	// The pills: of three, the likeliest in the middle, the next on its left, the third on its right; of two, the
@@ -3208,7 +3235,15 @@ function mount(host, options) {
 				return pill
 			}),
 		)
+		const coming = suggestRow.hidden
 		suggestRow.hidden = false
+		if (coming) notify("onPills", true)
+		// (How to take them told once since the box was focused, then the words alone: told at every pause,
+		// the whole sentence was too much to hear.)
+		const how = tr("Tab takes {word}, Escape puts them away.")
+		const said = tr("Suggested: {words}.").replace("{words}", words.map((w) => w.word).join(", "))
+		suggestSaid.textContent = toldHow ? said : `${said} ${how.replace("{word}", words[0].word)}`
+		toldHow = true
 	}
 
 	// Takes the word `index` (0: the likeliest) as if typed, a space after it.
@@ -3222,6 +3257,9 @@ function mount(host, options) {
 		takenSpace = /\s$/.test(chosen.rest) ? null : {text: model.text, at: model.text.length}
 		suggestion = null
 		askedFor = null
+		// (A pill focused by assistive technology goes with the pills: the box takes the focus back, the caret after the
+		// word.)
+		if (suggestRow.contains(root.ownerDocument?.activeElement ?? null)) editor.focus({preventScroll: true})
 		hidePills()
 		scheduleCaret(true)
 		askSoon(SUGGEST_PAUSE)
@@ -3238,6 +3276,8 @@ function mount(host, options) {
 		if (!range || range.start !== at || range.end !== at || model.text[at - 1] !== " ") return false
 		takenSpace = null
 		edit(at - 1, at, `${data} `, [], "type", collapsed(at + 1))
+		// (Full stops typed one after another make an ellipsis: each takes the space's place again.)
+		if (data === ".") takenSpace = {text: model.text, at: at + 1}
 		return true
 	}
 
@@ -3265,6 +3305,10 @@ function mount(host, options) {
 	// A click or a tap on a pill takes its word, once the press ends where it began (a finger sliding off takes
 	// nothing); the press itself takes no focus, so the box keeps it (on a phone its keyboard stays up), as with the
 	// box's other controls.
+	// (A pill focused by assistive technology, then the focus gone elsewhere than the box: the pills go.)
+	listen(suggestRow, "focusout", (event) => {
+		if (!root.contains(event?.relatedTarget ?? null)) drawPills()
+	})
 	listen(suggestRow, "pointerdown", (event) => event.preventDefault())
 	listen(suggestRow, "mousedown", (event) => event.preventDefault())
 	listen(suggestRow, "click", (event) => {
@@ -3284,11 +3328,19 @@ function mount(host, options) {
 			return
 		}
 		hidePreview()
-		// A character typed (or pasted) while the recording is picked goes after it: only Delete takes it away.
+		// A character typed (or pasted) while a voice message is picked goes after it: only Delete or Backspace takes it
+		// away. So does what an input method composes (a phone's keyboard, an accent, a script of its own): its key comes
+		// first (229), and the composition it starts replaces whatever is selected, past any stopping.
 		const typed = event.key.length === 1 && !event.ctrlKey && !event.metaKey
 		const pasted = (event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V")
-		const picked = (typed || pasted) && !event.isComposing && recordingPicked()
-		if (picked) stepTo(afterRecording(picked))
+		const composes = event.isComposing || event.keyCode === 229
+		const picked = (typed || pasted || composes) && voicePicked()
+		steppedPast = null
+		if (picked) {
+			stepTo(afterVoice(picked))
+			// (A phone's keyboard sends that key for its Backspace too: a deletion that follows is the voice message's.)
+			if (composes) steppedPast = picked
+		}
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
 		preferUpper = false
@@ -3344,11 +3396,10 @@ function mount(host, options) {
 				return
 			}
 		}
-		// The suggested words: after some text, Tab takes the likeliest (in an empty box, Tab moves the focus on, as
-		// anywhere); Escape puts them away.
+		// The suggested words: Tab takes the likeliest; Escape puts them away.
 		if (pillsShown()) {
 			const bare = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
-			if (key === "Tab" && bare && !emptyForSuggestions()) {
+			if (key === "Tab" && bare) {
 				event.preventDefault()
 				takeSuggestion(0)
 				return
@@ -3381,6 +3432,15 @@ function mount(host, options) {
 		const type = event.inputType || ""
 		if (disabled) {
 			event.preventDefault()
+			return
+		}
+		// (Backspace on a phone's keyboard, whose key stepped past the voice message picked: it takes the voice message,
+		// as Backspace does anywhere.)
+		const stepped = steppedPast
+		steppedPast = null
+		if (stepped && type.startsWith("delete")) {
+			event.preventDefault()
+			if (model.text[stepped.start] === OBJECT) edit(stepped.start, stepped.end, "", [], "delete", collapsed(stepped.start))
 			return
 		}
 		if (type === "historyUndo" || type === "historyRedo") {
@@ -3418,12 +3478,15 @@ function mount(host, options) {
 			updateMentions(true)
 			return
 		}
-		// (A keyboard that sends no keys, a phone's: what it types while the recording is picked goes after it too.)
-		const picked = type.startsWith("insert") && recordingPicked()
-		if (picked) {
+		// (A keyboard that sends no keys, a phone's: what it types while a voice message is picked goes after it too;
+		// a word it replaces elsewhere, a spelling corrected, is left to it.)
+		const picked = type.startsWith("insert") && voicePicked()
+		if (picked && aimsAt(event, picked)) {
 			event.preventDefault()
-			stepTo(afterRecording(picked))
-			if (type === "insertText" && event.data) insertPlain(event.data, "type")
+			stepTo(afterVoice(picked))
+			const text = event.data ?? event.dataTransfer?.getData("text/plain") ?? ""
+			if (text) insertPlain(text, "type")
+			updateMentions(true)
 			return
 		}
 		if (type === "insertText" && event.data && /[\r\n]/.test(event.data)) {
@@ -3463,6 +3526,9 @@ function mount(host, options) {
 	})
 
 	listen(editor, "compositionstart", () => {
+		// (A composition begun with no key first: never over a voice message picked.)
+		const picked = voicePicked()
+		if (picked) stepTo(afterVoice(picked))
 		composing = true
 		pendingBefore = readSelection()
 	})
@@ -3492,7 +3558,7 @@ function mount(host, options) {
 			return
 		}
 		if (clipboard && plain === clipboard.plain) {
-			const range = selectionOrRemembered()
+			const range = typingRange()
 			edit(range.start, range.end, clipboard.text, clipboard.files.map(copyFile), "paste")
 			return
 		}
@@ -3972,6 +4038,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "focus", () => {
+		toldHow = false
 		lastBox = instance
 		root.setAttribute("data-focus", "")
 		if (suggesting) suggestionFollows()
@@ -3988,6 +4055,44 @@ function mount(host, options) {
 		ownKeyboard()?.hide?.(keyboardHooks)
 		// (Assistive technology may focus a pill before its click: the pills stay for it.)
 		if (suggesting && !suggestRow.contains(event?.relatedTarget ?? null)) drawPills()
+	})
+
+	// A press elsewhere that takes the focus from the box puts its pills away only once it is released and its click
+	// has landed, never under it (`hidePills`, whatever hides them once the focus is gone: the blur, a change of the
+	// selection that follows it): what stands above the pills while they show (the way back to the latest, the lines
+	// above the box) would come down from under the pointer between its press and its release, and lose the click.
+	// Without a press (the focus moved by a key, a tap), they go a moment later, once what moved it is done.
+	let pressed = false // the main button of a mouse or a pen is down, anywhere in the page: a click under way
+	let whenReleased = null
+	const afterPress = (then) => {
+		whenReleased = then
+		if (!pressed) setTimeout(released)
+	}
+	const released = () => {
+		const then = whenReleased
+		whenReleased = null
+		if (then && !destroyed) then()
+	}
+	const release = () => {
+		if (!pressed) return
+		pressed = false
+		// (The click comes after the release, in the same turn of the page: what waited goes after both.)
+		if (whenReleased) setTimeout(released)
+	}
+	// (Only the main button makes a click: another one's press, a context menu taking its release, holds nothing.)
+	listen(document, "pointerdown", (event) => {
+		if (event.pointerType !== "touch" && event.button === 0) pressed = true
+	}, true)
+	listen(document, "pointerup", release, true)
+	listen(document, "pointercancel", release, true)
+	// (A release the page never heard of, the button found up as the pointer moves on, is a release all the same.)
+	listen(document, "pointermove", (event) => {
+		if (event.pointerType !== "touch" && (event.buttons & 1) === 0) release()
+	}, true)
+	// (The window losing the focus mid-press, to another window or a dialog of the system's, ends it too: its own blur,
+	// which goes to it alone, never an element's.)
+	listen(window, "blur", (event) => {
+		if (event.target === window) release()
 	})
 
 	listen(editor, "scroll", () => {
@@ -4275,8 +4380,8 @@ function mount(host, options) {
 		edit(offset, offset, insert, [file], "file", collapsed(offset + insert.length))
 	}
 
-	// The file `file` picked alone, the box taking focus on a computer; and, a voice message just recorded, what is
-	// typed while it is picked goes after it (`recordingPicked`).
+	// The file `file` picked alone (a voice message just recorded, say), the box taking focus on a computer; what is
+	// typed while a voice message is picked goes after it (`voicePicked`).
 	function pickFile(file) {
 		const index = model.files.indexOf(file)
 		if (index < 0) return
@@ -4287,7 +4392,6 @@ function mount(host, options) {
 			break
 		}
 		if (at < 0) return
-		justRecorded = file
 		const range = {start: at, end: at + 1, backward: false}
 		remembered = range
 		if (!focused() && !isTouch() && !disabled && !lifting) editor.focus({preventScroll: true})
@@ -4342,7 +4446,7 @@ function mount(host, options) {
 		recordingFile = {key: `recording-${Date.now()}`, name: "", recording: true, voice_label: label || "0:00"}
 		const {offset, insert} = chipPlace()
 		// (It starts picked, the box focused, as a file clicked: Delete throws it away at once. What is typed goes after
-		// it, never over it: `recordingPicked`.)
+		// it, never over it: `voicePicked`.)
 		const at = offset + insert.indexOf(OBJECT)
 		edit(offset, offset, insert, [recordingFile], "file", {start: at, end: at + 1, backward: false})
 		// (On a computer, however it started, the record key from anywhere included: picked in a box with focus.)
@@ -4363,21 +4467,36 @@ function mount(host, options) {
 		refresh()
 	}
 
-	// The voice message being recorded, when it is picked alone (as it starts): the selection, else nothing.
-	// (So is one finishing, and the voice message just recorded while it is still picked, as it comes picked: what is
-	// typed never takes its place, only Delete does.)
-	function recordingPicked() {
-		const file = recordingFile || justRecorded
-		if (!file || !model.files.includes(file)) return null
+	// A voice message picked alone (as it records or comes in, or clicked or tapped): the selection, else nothing.
+	// What is typed never takes its place, only Delete or Backspace does: a key pressed by mistake would throw away a
+	// recording that cannot be made again (`typingRange`). (Another file picked is a selection as any: typing replaces
+	// it, and it is attached again in a moment.)
+	function voicePicked() {
+		if (!model.files.length) return null
 		const range = (focused() && readSelection()) || remembered
 		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
-		return model.files[countObjects(model.text, 0, range.start)] === file ? range : null
+		const file = model.files[countObjects(model.text, 0, range.start)]
+		return isVoice(file) || isRecording(file) ? range : null
 	}
 
-	// Where what is typed goes while the recording is picked: after it and the space that follows it.
-	function afterRecording(range) {
+	// A voice message picked that an input method's key stepped past (`voicePicked`), till the input that key brings.
+	let steppedPast = null
+
+	// Where what is typed goes while a voice message is picked: after it and the space that follows it.
+	function afterVoice(range) {
 		const next = model.text[range.end]
 		return collapsed(range.end + (next === " " || next === "\t" || next === "\u00a0" ? 1 : 0))
+	}
+
+	// Whether an input (`beforeinput`) would write over the voice message picked (`picked`): it says where it writes
+	// (its target), and that takes it in; or it says nothing, writing over the selection.
+	function aimsAt(event, picked) {
+		const target = event.getTargetRanges ? event.getTargetRanges()[0] : null
+		if (!target) return true
+		const state = scan()
+		const a = offsetOf(state, target.startContainer, target.startOffset)
+		const b = offsetOf(state, target.endContainer, target.endOffset)
+		return Math.min(a, b) <= picked.start && Math.max(a, b) >= picked.end
 	}
 
 	// What is heard so far of the voice message being recorded (the host asks the server as it records): shown in its
@@ -4508,7 +4627,7 @@ function mount(host, options) {
 		const showing = !lifting && editor.firstChild !== null
 		model = {text: "", files: []}
 		remembered = null
-		// (What is suggested in an empty box may differ now: the message just sent is among the latest.)
+		// (What is suggested for the same words may differ now: the message just sent is among the latest.)
 		askedFor = null
 		resetHistory()
 		if (showing) {

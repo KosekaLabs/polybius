@@ -480,7 +480,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
         } else {
             tr("Remove this person from the channel?")
         };
-        let confirmed = web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false);
+        let confirmed = crate::ui::confirm(question);
         if !confirmed {
             return;
         }

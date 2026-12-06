@@ -36,13 +36,14 @@ const ONLY = process.env.POLYBIUS_E2E_ONLY ? new RegExp(process.env.POLYBIUS_E2E
 // that breaks (something never showed) is made again, as it says nothing of speed.
 const COMPARING = !!process.env.POLYBIUS_E2E_COMPARE
 // The speed step's measures to take, if not all (a comparison bisecting one: names, by commas).
-const MEASURES = process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean)
+// (Only in the comparing mode: a value left in an environment never skips the budgets of the browser test itself.)
+const MEASURES = process.env.POLYBIUS_E2E_COMPARE ? process.env.POLYBIUS_E2E_MEASURES?.split(",").filter(Boolean) : undefined
 const serverProgram = process.env.POLYBIUS_SERVER || join(repo, "target/debug/polybius")
 const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
 const STEP_MS = 20_000
 // The app's first load in a fresh browser: a debug build is a large program to compile, slow on a busy machine.
-const LOAD_MS = 90_000
+const LOAD_MS = 150_000
 
 let checks = 0
 let failures = 0
@@ -186,11 +187,15 @@ class Page {
 	// Waits until `expression` is true-ish in the page; gives its value.
 	async until(expression, what, ms = STEP_MS) {
 		const end = Date.now() + ms
+		const late = () => new Error(`waited ${ms / 1000} s for ${what}`)
 		for (;;) {
 			this.healthy()
-			const value = await this.eval(expression).catch(() => null)
+			// (A look that never answers, the page or its engine stuck, counts against the wait too.)
+			let timer
+			const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(late()), Math.max(0, end - Date.now()) + 1000)))
+			const value = await Promise.race([this.eval(expression).catch(() => null), lapsed]).finally(() => clearTimeout(timer))
 			if (value) return value
-			if (Date.now() > end) throw new Error(`waited ${ms / 1000} s for ${what}`)
+			if (Date.now() > end) throw late()
 			await sleep(100)
 		}
 	}
@@ -363,22 +368,69 @@ async function busy(ms) {
 	}
 }
 
+// The longest the run waits for a quiet machine, all its waits together (see `quiet`; POLYBIUS_E2E_QUIET_S, in seconds).
+const QUIET_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_QUIET_S || 600) * 1000
+// The longest a step runs, its waits for a quiet machine left out: past it, it fails with what the page showed (a page
+// or an engine stuck answers nothing; POLYBIUS_E2E_STEP_S, in seconds).
+const STEP_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_STEP_S || 1200) * 1000
+// The longest the whole run goes on, its waits for a quiet machine left out (POLYBIUS_E2E_RUN_S, in seconds, as
+// tools/e2e-run.sh sets it; no limit if not given): past it, it ends, saying so, with all it started.
+const RUN_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_RUN_S || 0) * 1000
+// The time waited for a quiet machine so far: the waits ended, and since when one is under way.
+let quietWaited = 0
+let quietSince = 0
+const quietSoFar = () => quietWaited + (quietSince ? Date.now() - quietSince : 0)
+// The step under way, for what a run stopped says.
+let stepNow = ""
+
+// Calls `late` once `ms` have passed from now, the time waited for a quiet machine meanwhile left out (a busy machine
+// is no stuck page); answers what calls it off.
+function deadline(ms, late) {
+	const from = Date.now()
+	const quietFrom = quietSoFar()
+	let timer
+	const look = () => {
+		const spent = Date.now() - from - (quietSoFar() - quietFrom)
+		if (spent >= ms) late()
+		else timer = setTimeout(look, ms - spent)
+	}
+	timer = setTimeout(look, ms)
+	return () => clearTimeout(timer)
+}
+
+// `promise`, or a failure once `ms` have passed without its answer (`what` gave none): for what a stuck page or engine
+// would never answer.
+function within(promise, ms, what) {
+	let timer
+	const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`${what} gave no answer in ${ms / 1000} s`)), ms)))
+	return Promise.race([promise, lapsed]).finally(() => clearTimeout(timer))
+}
+
 // Waits until the machine is quiet: other work (a build, a training's checks) busy with less than one processor and a
 // half, twice running over three seconds, so a training that holds one processor for hours (as a card's does) never
-// keeps it waiting; it says when it waits and how long it did.
+// keeps it waiting; it says when it waits and how long it did. Its time counts against no step's limit nor the run's,
+// but the run's waits together have a budget of their own (`QUIET_AT_MOST_MS`).
 async function quiet() {
 	const started = Date.now()
 	let calm = 0
 	let told = false
-	while (calm < 2) {
-		const now = await busy(3000)
-		if (now === null) return
-		if (now * cpus().length < 1.5) calm++
-		else {
-			calm = 0
-			if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
-			told = true
+	quietSince = started
+	try {
+		while (calm < 2) {
+			// (Never for ever: a machine busy for so long fails the step, saying so.)
+			if (quietSoFar() > QUIET_AT_MOST_MS) throw new Error(`the machine was never quiet enough: the run waited ${QUIET_AT_MOST_MS / 60000} min for it in all, other work keeping more than one processor and a half busy`)
+			const now = await busy(3000)
+			if (now === null) return
+			if (now * cpus().length < 1.5) calm++
+			else {
+				calm = 0
+				if (!told) console.log(`  waiting for a quiet machine (${Math.round(now * 100)}% of its processors busy with other work)`)
+				told = true
+			}
 		}
+	} finally {
+		quietWaited += Date.now() - started
+		quietSince = 0
 	}
 	if (told) console.log(`  quiet after ${Math.round((Date.now() - started) / 1000)} s`)
 }
@@ -392,8 +444,13 @@ async function test(page, name, body) {
 		return
 	}
 	const heard = serverHeard
+	stepNow = name
 	try {
-		await body()
+		let callOff
+		const lapsed = new Promise((_, fail) => {
+			callOff = deadline(STEP_AT_MOST_MS, () => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min (its waits for a quiet machine left out): the page or its engine stopped answering`)))
+		})
+		await Promise.race([body(), lapsed]).finally(() => callOff())
 		await sleep(300)
 		const said = serverSaid()
 		serverHeard = said.length
@@ -415,14 +472,17 @@ async function test(page, name, body) {
 		if (warned.length) console.error(`  the server said:\n    ${warned.slice(-10).join("\n    ")}`)
 		stopped = true
 		// What the page showed: its words here, its picture beside the browser.
-		const words = await page.eval(`document.body.innerText`).catch(() => "")
+		// (Each look given a few seconds: a page stuck answers none.)
+		const words = await within(page.eval(`document.body.innerText`), 10_000, "the page").catch(() => "")
 		console.error(`  the page said:\n    ${String(words).trim().split("\n").filter(Boolean).slice(0, 30).join("\n    ")}`)
-		const shot = await page.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
+		const shot = await within(page.send("Page.captureScreenshot", {format: "png"}), 10_000, "the page's picture").catch(() => null)
 		if (shot) {
 			const file = join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure.png")
 			writeFileSync(file, Buffer.from(shot.data, "base64"))
 			console.error(`  its picture: ${file}`)
 		}
+	} finally {
+		stepNow = ""
 	}
 }
 
@@ -800,6 +860,128 @@ function api(page, method, path, body) {
 		.then(async (r) => ({status: r.status, said: await r.json().catch(() => null)}))`)
 }
 
+// The drawn caret beside a voice message in the box (`page`'s box holding one, alone), on a phone (`tap`: its keyboard's
+// keys typed) or a computer: words typed before it until it goes to the line below them, the caret after the last
+// character typed, on its line, at each step; then a word after it too long to stand beside it, the caret put right
+// after the message standing before that word, on the word's line. (2026-12-04, on a phone: the caret stood on the
+// voice message below the words being typed.)
+// (The words in the box, its chips' own text and its invisible marks left out.)
+const BOX_WORDS = `(() => {
+	const walk = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
+	let all = ""
+	while (walk.nextNode()) if (!walk.currentNode.parentElement.closest(".pbx-chip")) all += walk.currentNode.data
+	return all.replace(/[\u200b\ufffc]/g, "").trim()
+})()`
+
+// A voice message picked in the box (`picked`: already so, else its play clicked or tapped, which picks it as it plays,
+// as a person playing it back before sending would) is never typed over: what is typed
+// (`how`: a computer's key, what a phone's own keyboard types, a key of Polybius's keyboard) goes after it, and it
+// stays; the letter is then erased, the voice message still there. (A recording cannot be made again.)
+async function typedBesidePicked(page, how, picked = false) {
+	const chip = ".pbx-editor .pbx-chip[data-voice]"
+	if (!picked) {
+		if (how === "tap") await page.tap(`${chip} [data-part="play"]`)
+		else await page.click(`${chip} [data-part="play"]`)
+	}
+	await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message picked")
+	const before = await page.eval(BOX_WORDS)
+	if (how === "key") {
+		await page.send("Input.dispatchKeyEvent", {type: "keyDown", key: "k", code: "KeyK", windowsVirtualKeyCode: 75, text: "k"})
+		await page.send("Input.dispatchKeyEvent", {type: "keyUp", key: "k", code: "KeyK", windowsVirtualKeyCode: 75})
+	} else if (how === "typed") await page.send("Input.insertText", {text: "k"})
+	else await page.tap('.pkb-key[aria-label="k"], .pkb-key[aria-label="K"]')
+	const after = `(() => { const chips = document.querySelectorAll(${JSON.stringify(chip)}); const selection = getSelection()
+		return chips.length === 1 && !chips[0].hasAttribute("data-sel") && ${BOX_WORDS}.split(/k/i).length === ${JSON.stringify(before)}.split(/k/i).length + 1
+			&& selection.rangeCount > 0 && !!(chips[0].compareDocumentPosition(selection.focusNode) & Node.DOCUMENT_POSITION_FOLLOWING) })()`
+	await page.until(after, `the voice message kept, the letter typed after it (${how})`)
+	if (how === "tap") await page.tap('.pkb-key[aria-label="Delete"]')
+	else await page.key("Backspace", "Backspace", 8)
+	await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1 && ${BOX_WORDS} === ${JSON.stringify(before)}`, `the letter erased, the voice message still there (${how})`)
+}
+
+async function caretBesideVoice(page, tap) {
+	const chip = ".pbx-editor .pbx-chip[data-voice]"
+	const words = BOX_WORDS
+	// (The character before the selection's caret, or after it, as the page lays it out; the drawn caret beside it, on
+	// its line.)
+	const beside = (side) => `(() => {
+		const selection = getSelection()
+		if (!selection.rangeCount) return false
+		const {startContainer: node, startOffset: offset} = selection.getRangeAt(0)
+		if (node.nodeType !== 3) return false
+		const [from, to] = ${JSON.stringify(side)} === "before" ? [offset - 1, offset] : [offset, offset + 1]
+		if (from < 0 || to > node.data.length) return false
+		const range = document.createRange()
+		range.setStart(node, from)
+		range.setEnd(node, to)
+		const char = [...range.getClientRects()].at(-1)
+		const caret = document.querySelector(".pbx-caret")?.getBoundingClientRect()
+		if (!char || !caret || caret.height === 0) return false
+		const middle = caret.top + caret.height / 2
+		const x = ${JSON.stringify(side)} === "before" ? char.right : char.left
+		return middle > char.top && middle < char.bottom && Math.abs(caret.left + caret.width / 2 - x) < 4 ? {char: {top: char.top, bottom: char.bottom}} : false
+	})()`
+	await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1 && !${words}`, "the box holding a voice message alone")
+	await page.eval(`(() => { const editor = document.querySelector(".pbx-editor"); editor.focus(); getSelection().collapse(editor, 0) })()`)
+	let below = false
+	for (let i = 0; i < 80 && !below; i++) {
+		if (tap && i === 0) await page.tap('.pkb-key[aria-label="F"], .pkb-key[aria-label="f"]')
+		else await page.send("Input.insertText", {text: i === 0 ? "F" : " now"})
+		const {char} = await page.until(beside("before"), `the caret after the words typed (${i + 1})`)
+		below = await page.eval(`document.querySelector(${JSON.stringify(chip)}).getBoundingClientRect().top >= ${char.bottom} - 1`)
+	}
+	assert.ok(below, "the voice message never went to the line below the words")
+	if (tap) {
+		await page.tap('.pkb-key[aria-label="x"], .pkb-key[aria-label="X"]')
+		await page.until(beside("before"), "the caret after the key typed, the voice message below")
+	}
+	// After it: a word too long to stand beside it, on the line below.
+	const word = await page.eval(`(() => {
+		const editor = document.querySelector(".pbx-editor")
+		const probe = document.createElement("span")
+		probe.style.font = getComputedStyle(editor).font
+		probe.style.position = "absolute"
+		probe.textContent = "W"
+		document.body.append(probe)
+		const each = probe.getBoundingClientRect().width
+		probe.remove()
+		const room = editor.getBoundingClientRect().right - document.querySelector(${JSON.stringify(chip)}).getBoundingClientRect().right
+		return "W".repeat(Math.min(Math.ceil(room / each) + 2, Math.floor(editor.clientWidth / each) - 2))
+	})()`)
+	await page.eval(`(() => { const editor = document.querySelector(".pbx-editor"); getSelection().collapse(editor, editor.childNodes.length) })()`)
+	await page.send("Input.insertText", {text: word})
+	await page.until(`document.querySelector(".pbx-editor").textContent.includes(${JSON.stringify(word)})`, "the long word after the voice message")
+	await page.eval(`(() => {
+		const chip = document.querySelector(${JSON.stringify(chip)})
+		let node = chip.nextSibling
+		while (node && (node.nodeType !== 3 || !node.data.includes("W"))) node = node.nextSibling
+		getSelection().collapse(node, node.data.indexOf("W"))
+	})()`)
+	const {char} = await page.until(beside("after"), "the caret right after the voice message, before the word on the line below")
+	assert.ok(await page.eval(`document.querySelector(${JSON.stringify(chip)}).getBoundingClientRect().bottom <= ${char.top} + 1`), "the long word stands beside the voice message, not below it")
+	// (The box emptied of the words, the voice message kept, for the steps after.)
+	for (const side of ["before", "after"]) {
+		await page.eval(`(() => {
+			const editor = document.querySelector(".pbx-editor")
+			const chip = document.querySelector(${JSON.stringify(chip)})
+			const range = document.createRange()
+			if (${JSON.stringify(side)} === "before") {
+				range.setStart(editor, 0)
+				range.setEndBefore(chip)
+			} else {
+				range.setStartAfter(chip)
+				range.setEnd(editor, editor.childNodes.length)
+			}
+			getSelection().removeAllRanges()
+			getSelection().addRange(range)
+		})()`)
+		// (On a phone, its keyboard's own key: a key of a keyboard plugged in would put Polybius's away, as one does.)
+		if (tap) await page.tap('.pkb-key[aria-label="Delete"]')
+		else await page.key("Backspace", "Backspace", 8)
+	}
+	await page.until(`!${words} && !!document.querySelector(${JSON.stringify(chip)})`, "the words gone, the voice message kept")
+}
+
 async function steps(page) {
 	// Marks the element `selector` shown whose words (or label) are `words` (the first shown, with `words` null) as
 	// `data-e2e="name"`, to click it: the one marked so before loses its mark.
@@ -841,14 +1023,11 @@ async function steps(page) {
 	let channelId = null
 	await test(page, "a channel is made from the sidebar, and opens with its message box", async () => {
 		// The sidebar's + is never made again while the page settles (one's profile and powers refreshed): made again
-		// under the mouse, between its press and its release, it loses the click. (Not when only measuring, as the
-		// speed comparison does: the live version measured may still have that fault.)
-		const watched = !ONLY
-		if (watched) {
-			await page.eval(`(() => { window.remadeButtons = 0; window.e2eRemade = new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
-			if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
-			window.e2eRemade.observe(document.body, {childList: true, subtree: true}); return true })()`)
-		}
+		// under the mouse, between its press and its release, it loses the click (the live version compared included:
+		// it has the fix).
+		await page.eval(`(() => { window.remadeButtons = 0; window.e2eRemade = new MutationObserver((changes) => { for (const c of changes) for (const n of c.removedNodes)
+		if (n.nodeType === 1 && c.target.closest?.(".side-heading, nav") && (n.matches('button[aria-label="New channel"]') || n.querySelector('.side-heading button[aria-label="New channel"]'))) window.remadeButtons++ })
+		window.e2eRemade.observe(document.body, {childList: true, subtree: true}); return true })()`)
 		await page.click('button[aria-label="New channel"]')
 		await page.click('input[placeholder="Website redesign"]')
 		await page.send("Input.insertText", {text: channel})
@@ -863,9 +1042,7 @@ async function steps(page) {
 		const {said} = await api(page, "GET", "/api/workspace")
 		channelId = said?.channels?.find((c) => c.display_name === channel)?.id
 		assert.ok(channelId, "the server has no such channel")
-		if (watched) {
-			assert.equal(await page.eval("(window.e2eRemade.disconnect(), window.remadeButtons)"), 0, "the sidebar's New channel button was made again while the page settled")
-		}
+		assert.equal(await page.eval("(window.e2eRemade.disconnect(), window.remadeButtons)"), 0, "the sidebar's New channel button was made again while the page settled")
 	})
 
 	await test(page, "a message is written and sent", async () => {
@@ -885,7 +1062,7 @@ async function steps(page) {
 	await test(page, "search opens from its pill and Ctrl K, finds a message, and keeps the search", async () => {
 		const order = await page.eval(`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tasks-entry") ? "tasks" : null).filter(Boolean)`)
 		assert.deepEqual(order.slice(0, 2), ["server", "search"], `the pills' order: ${order}`)
-		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "search is still in the workspace's pill")
+		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "a search button is left in the workspace's pill")
 		const searching = `${heading("Search")} && document.activeElement === document.querySelector(".search-field")`
 		await page.eval(`document.activeElement?.blur()`)
 		// (⌘ K where the page takes itself for a Mac's, as WebKit's does wherever it runs; Ctrl K elsewhere.)
@@ -921,6 +1098,12 @@ async function steps(page) {
 		for (const query of ["plans", "release day"]) assert.ok((await api(page, "POST", "/api/search/history", {query})).status < 300, `"${query}" not kept`)
 		await page.until(`document.querySelectorAll(".search-past").length === 2`, "the searches kept elsewhere, shown")
 		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
+		// (Clear asks first, with the browser's own confirm: answered no, then yes.)
+		await page.eval(`window.confirm = () => false`)
+		await page.click('[data-e2e="search-clear"]')
+		await sleep(300)
+		assert.equal(await page.eval(`document.querySelectorAll(".search-past").length`), 2, "Clear forgot the searches though not confirmed")
+		await page.eval(`window.confirm = () => true`)
 		await page.click('[data-e2e="search-clear"]')
 		await page.until(`!document.querySelector(".search-past")`, "the searches cleared")
 		// Every search is kept, the latest listed: Show more lists the older ones.
@@ -930,6 +1113,17 @@ async function steps(page) {
 		await page.eval(`${more}.setAttribute("data-e2e", "search-more")`)
 		await page.click('[data-e2e="search-more"]')
 		await page.until(`document.querySelectorAll(".search-past").length === 31 && !${more} && document.querySelector(".search-past:last-child")?.textContent.includes("older 0")`, "the oldest search, shown by Show more")
+		// A search kept meanwhile (here or elsewhere) lists first, and none of the older ones drops out of the list.
+		assert.ok((await api(page, "POST", "/api/search/history", {query: "older 31"})).status < 300, `"older 31" not kept`)
+		const listed = `[...document.querySelectorAll(".search-past .search-text")].map((e) => e.textContent.trim())`
+		await page.until(`(() => { const l = ${listed}; return l.length === 32 && l[0] === "older 31" && l[30] === "older 1" && l[31] === "older 0" })()`, "every search still listed after a new one")
+		// One forgotten on another device, beyond the latest, leaves the list here too.
+		const {said: page2} = await api(page, "GET", "/api/search/history")
+		const {said: beyond} = await api(page, "GET", `/api/search/history?before=${page2.searches.at(-1).searched_at}`)
+		const oldest = beyond.searches.find((p) => p.query === "older 0")
+		assert.ok(oldest, "the oldest search is not beyond the latest")
+		assert.ok((await api(page, "DELETE", `/api/search/history/${oldest.id}`)).status < 300, "the oldest search not forgotten")
+		await page.until(`(() => { const l = ${listed}; return l.length === 31 && !l.includes("older 0") })()`, "the search forgotten elsewhere, gone here")
 		await page.eval(`[...document.querySelectorAll(".search-section button")].find((b) => b.textContent.trim() === "Clear").setAttribute("data-e2e", "search-clear")`)
 		await page.click('[data-e2e="search-clear"]')
 		await page.until(`!document.querySelector(".search-past")`, "the searches cleared again")
@@ -974,8 +1168,9 @@ async function steps(page) {
 			await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied here")
 			await other.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied on the other page")
 			// The other page reconnects (as a phone waking up does) and says again what it holds: the box here stays empty.
+			await other.eval(`window.e2eOld = true`)
 			await other.send("Page.reload")
-			await other.until(`!!document.querySelector(".pbx-editor")`, "the other page again", LOAD_MS)
+			await other.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the other page again", LOAD_MS)
 			await new Promise((done) => setTimeout(done, 1500))
 			assert.equal(await page.eval(`document.querySelector(".pbx-editor").textContent.trim()`), "", "the box here took an old copy back")
 		} finally {
@@ -1142,7 +1337,8 @@ async function steps(page) {
 	})
 
 	// The Server pill is the server's alone: a head who is no admin (Bo, made one for a moment) gets the workspace's gear,
-	// never the Server pill, and a member neither; the server refuses its views to both.
+	// never the Server pill, and a member neither, the server refusing its settings; a member let update gets the pill
+	// (its Updates), never the server's watch.
 	await test(page, "a head who is no admin sees the workspace's settings, never the Server pill", async () => {
 		const {said} = await api(page, "GET", "/api/workspace")
 		const id = said?.users?.find((u) => u.username === "bo")?.id
@@ -1161,6 +1357,19 @@ async function steps(page) {
 			assert.ok(back.status < 300, `Bo was not made a member again (${back.status})`)
 		}
 		await bo.until(`!document.querySelector(".workspace-gear")`, "the gear gone once Bo is a member again")
+		// A member an admin lets update: the Server pill shows on their page at once, the server's watch still refused
+		// them; taken back, it goes at once.
+		const allowed = await api(page, "PUT", `/api/updates/grants/${id}`, {may_update: true})
+		assert.ok(allowed.status < 300, `Bo was not let update (${allowed.status})`)
+		try {
+			await bo.until(`!!document.querySelector(".server-pill")`, "the Server pill, on Bo's page once let update")
+			assert.equal((await api(bo, "GET", "/api/monitor")).status, 403, "one let update watches the server")
+			assert.equal((await api(bo, "GET", "/api/agents/at-once")).status, 403, "one let update reads the agents at work")
+		} finally {
+			const back = await api(page, "PUT", `/api/updates/grants/${id}`, {may_update: false})
+			assert.ok(back.status < 300, `Bo was not let update no more (${back.status})`)
+		}
+		await bo.until(`!document.querySelector(".server-pill")`, "the Server pill gone once Bo may no longer update")
 	})
 
 	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
@@ -1228,8 +1437,9 @@ async function steps(page) {
 			await sleep(1500)
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
 			// After a reload too (as the server tells it).
+			await page.eval(`window.e2eOld = true`)
 			await page.send("Page.reload")
-			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again", 30_000)
+			await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", LOAD_MS)
 			await sleep(1000)
 			// (Its row found once the page has settled: the sidebar is drawn again as the workspace comes.)
 			await partyRow(page, "Bo Builder", "bo")
@@ -1326,7 +1536,8 @@ async function steps(page) {
 	await test(page, "the record button records a voice message, and stops it", async () => {
 		await page.click(".pbx-record")
 		await page.until(`!!document.querySelector(".pbx-chip, .pbx-rec:not([hidden])")`, "the recording to start")
-		await sleep(1500)
+		// (Long enough to stay playing while a slower engine clicks into Settings and presses its playing mark.)
+		await sleep(3500)
 		page.healthy()
 		// Its transcript's menu, opened while it records (nothing heard yet), stays open as it stops and is uploaded,
 		// and shows its transcript once it is made, without being opened again.
@@ -1378,6 +1589,10 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".pbx-preview .voice-said-text")`, "its menu closed")
 	})
 
+	await test(page, "the caret stays after the words typed, a voice message following below them", async () => {
+		await caretBesideVoice(page, false)
+	})
+
 	// (Outside the message box: what the conversation shows.)
 	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx"))`
 
@@ -1402,6 +1617,10 @@ async function steps(page) {
 		await play()
 		assert.ok(await page.eval(`!!${mark}.querySelector(".rec-bars") && [...document.querySelectorAll(".play-mark > .rec-bars")].every((b) => b.parentElement.matches(".on"))`), "only a playing mark draws its bars")
 		assert.ok(
+			await page.eval(`document.querySelectorAll(".play-mark.on").length === 1 && ${mark}.closest("[data-reorder-id]")?.dataset.reorderId === ${JSON.stringify(String(channelId))}`),
+			"one playing mark, in the entry of the channel the message plays from"
+		)
+		assert.ok(
 			await page.eval(`(() => { const m = ${mark}, row = m.closest(".side-row"), face = row.querySelector(".ring-frame")
 				if (!face || !(m.compareDocumentPosition(face) & Node.DOCUMENT_POSITION_PRECEDING)) return false
 				const r = face.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
@@ -1416,11 +1635,16 @@ async function steps(page) {
 		await page.eval(`document.querySelector(".voice-stop.on").focus({focusVisible: true})`)
 		await page.key("Enter", "Enter", 13)
 		await page.until(`!${playing} && !${mark}`, "the voice message stopped from the keyboard")
+		assert.ok(await page.eval(`!!document.activeElement?.matches(".side-row")`), "the focus kept on the entry, as the stop goes")
 		// (A hidden mark holds nothing, every entry having one: its bars and its square go once it has faded out.)
 		await page.until(`[...document.querySelectorAll(".play-mark:not(.on)")].every((m) => !m.children.length)`, "the hidden marks empty once faded")
 		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
 		// A press on the mark, from another view than the conversation (the settings): it stops the message, and opens
-		// nothing (the conversation stays away).
+		// nothing (the conversation stays away). (Back to its start first: the plays above kept its place, so a slower
+		// engine could let a short message finish while the mark is being clicked.)
+		await page.eval(`document.querySelector('[data-e2e="voice"] [data-part="bars"]').focus()`)
+		await page.key("Home", "Home", 36)
+		await page.until(`document.querySelector('[data-e2e="voice"] [data-part="bars"]')?.getAttribute("aria-valuenow") === "0"`, "the voice message back at its start")
 		await play()
 		const own = ".side-foot .settings-button"
 		const inSettings = `document.querySelector(${JSON.stringify(own)})?.getAttribute("aria-pressed") === "true"`
@@ -1650,7 +1874,12 @@ async function steps(page) {
 		await sleep(1500)
 		await tap()
 		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message in, still picked", 30_000)
+		// A key pressed while it is picked types after it, never over it; so does what a phone's own keyboard types.
+		await typedBesidePicked(page, "key", true)
+		await typedBesidePicked(page, "typed")
 		// Delete, while it is picked, throws it away at once.
+		await page.click(`.pbx-editor .pbx-chip[data-voice] [data-part="play"]`)
+		await page.until(`!!document.querySelector(".pbx-editor .pbx-chip[data-voice][data-sel]")`, "the voice message picked again")
 		await page.key("Backspace", "Backspace", 8)
 		await page.until(`!document.querySelector(".pbx-editor .pbx-chip")`, "the voice message thrown away")
 		await page.key("Backspace", "Backspace", 8)
@@ -1668,7 +1897,11 @@ async function steps(page) {
 		const editor = `document.querySelector(".pbx-editor")`
 		const text = `${editor}.textContent.replace(/\\u00a0/g, " ")`
 		const empty = async () => {
-			for (let i = 0; i < 60 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) await page.key("Backspace", "Backspace", 8)
+			// (All of it chosen, then erased, as a person would; a few times, should a key not take it all.)
+			for (let i = 0; i < 5 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) {
+				await page.eval(`(() => { const range = document.createRange(); range.selectNodeContents(${editor}); getSelection().removeAllRanges(); getSelection().addRange(range) })()`)
+				await page.key("Backspace", "Backspace", 8)
+			}
 			await page.until(`${editor}.textContent === ""`, "the box emptied")
 		}
 		// Turns them on or off with the switch in one's settings, and comes back to the conversation.
@@ -1688,6 +1921,12 @@ async function steps(page) {
 		// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
 		await page.click(".pbx-editor")
 		await page.key("End", "End", 35)
+		// Holding no words, focused, it asks for none and shows none, past the pause.
+		const suggestAsked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
+		const askedBefore = await page.eval(suggestAsked)
+		await sleep(900)
+		assert.equal(await page.eval(suggestAsked), askedBefore, "suggested words asked for a box holding no words")
+		assert.ok(await page.eval(`!${row}`), "suggested words shown in a box holding no words")
 		await page.send("Input.insertText", {text: "Shall we me"})
 		await page.until(`${likeliest} === "meet"`, "the word under way, finished, as the likeliest pill")
 		// Above the box, outside its text (the text never laid out again for them), once they have come in; the one glass.
@@ -1696,9 +1935,9 @@ async function steps(page) {
 		const placed = await page.eval(`(() => {
 			const pills = ${row}.getBoundingClientRect()
 			const box = ${row}.closest(".pbx").getBoundingClientRect()
-			return {above: pills.bottom <= box.top + 1, apart: !${row}.closest(".pbx-layer"), grown: !!${editor}.style.minHeight}
+			return {above: pills.bottom <= box.top + 1, apart: !${row}.closest(".pbx-layer")}
 		})()`)
-		assert.deepEqual(placed, {above: true, apart: true, grown: false}, "the pills' place")
+		assert.deepEqual(placed, {above: true, apart: true}, "the pills' place")
 		await page.key("Tab", "Tab", 9)
 		await page.until(`${text} === "Shall we meet "`, "the word taken, a space after it")
 		await page.until(`${likeliest} === "at"`, "the next word")
@@ -1711,6 +1950,46 @@ async function steps(page) {
 		await page.send("Input.insertText", {text: ","})
 		await page.until(`${text} === "Shall we meet at, "`, "the comma in the space's place")
 		await empty()
+		// A long message, the words showing: the box, the composer and the room the page keeps for it are as tall as
+		// without them, and the box holds no space under its text that cannot be typed in (the inline word that was
+		// once in the box grew it past its own limit, leaving a band of nothing under the last line). Over several
+		// lines, then long enough for the box to scroll.
+		const sizes = `(() => {
+			const editor = ${editor}
+			const range = document.createRange()
+			range.selectNodeContents(editor)
+			const lines = [...range.getClientRects()].filter((r) => r.height > 0)
+			const top = editor.getBoundingClientRect().top
+			const below = editor.scrollHeight - (Math.max(...lines.map((r) => r.bottom)) - top + editor.scrollTop) - parseFloat(getComputedStyle(editor).paddingBottom)
+			return {
+				box: Math.round(editor.closest(".pbx").getBoundingClientRect().height),
+				composer: editor.closest(".composer-zone").offsetHeight,
+				kept: getComputedStyle(editor.closest(".main-area")).getPropertyValue("--composer-height").trim(),
+				text: editor.scrollHeight,
+				lines: Math.round(editor.scrollHeight / parseFloat(getComputedStyle(editor).lineHeight)),
+				scrolls: editor.closest(".pbx").hasAttribute("data-overflows"),
+				emptyBelow: below > parseFloat(getComputedStyle(editor).lineHeight) / 2,
+			}
+		})()`
+		for (const scrolling of [false, true]) {
+			const sentence = "So many words written one after another that the box holds several lines of them. "
+			for (let i = 0; i < 30; i++) {
+				const now = await page.eval(sizes)
+				if (scrolling ? now.scrolls : now.lines >= 3) break
+				await page.send("Input.insertText", {text: sentence})
+			}
+			await page.send("Input.insertText", {text: "Shall we me"})
+			await page.until(`${likeliest} === "meet"`, "the words after a long message")
+			await page.until(`${row}.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the pills come in")
+			const shown = await page.eval(sizes)
+			assert.ok(scrolling ? shown.scrolls : shown.lines >= 3 && !shown.scrolls, `the box not ${scrolling ? "scrolling" : "over several lines"} (${JSON.stringify(shown)})`)
+			await page.key("Escape", "Escape", 27)
+			await page.until(`!document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`, "the words put away")
+			const without = await page.eval(sizes)
+			assert.deepEqual(shown, without, `the box ${scrolling ? "scrolling" : "over several lines"}, with the words and without them`)
+			assert.equal(shown.emptyBelow, false, "space under the text that cannot be typed in")
+			await empty()
+		}
 		// Turned off in the settings: no words show, and none are asked of the server.
 		await switchTo(false)
 		try {
@@ -2129,14 +2408,21 @@ async function steps(page) {
 			assert.deepEqual([...new Set(unseen)], [], "animations run out of sight")
 		}
 		const frame = `new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)))`
+		// (Timed in the page, as the reactions are: from the key's own event to the frame after the one that drew what
+		// it did, so neither the protocol's round trips nor where in a frame the key falls weigh on it. What a key does
+		// in the box is done in its own event (its text, a millisecond or two after the key), drawn in the next frame:
+		// the measure ends on the frame after that one. Waiting instead for the change to be seen, with an observer,
+		// was tried (5 Dec 2026): it found the same change in the key's own event, yet measured a frame more in
+		// Chromium and never ended in WebKit, so the measure stays on frames.)
 		const keys = async (key, code, keyCode, text) => {
 			const times = []
 			for (let k = 0; k < 15; k++) {
-				const t0 = Date.now()
+				await page.eval(`(() => { window.e2eKey = null; addEventListener("keydown", (e) => { const t = e.timeStamp; requestAnimationFrame(() => requestAnimationFrame(() => (window.e2eKey = performance.now() - t))) }, {once: true, capture: true}); return true })()`)
 				await page.send("Input.dispatchKeyEvent", {type: "keyDown", key, code, windowsVirtualKeyCode: keyCode, ...(text ? {text} : {})})
 				await page.send("Input.dispatchKeyEvent", {type: "keyUp", key, code, windowsVirtualKeyCode: keyCode})
+				const {took} = await page.until(`window.e2eKey === null ? null : {took: window.e2eKey}`, `the frame after ${key}`)
+				times.push(Math.round(took))
 				await page.eval(frame)
-				times.push(Date.now() - t0)
 			}
 			return median(times)
 		}
@@ -2149,15 +2435,16 @@ async function steps(page) {
 			await page.eval(frame)
 			const before = await layouts()
 			const times = []
+			// (Timed in the page: from the scroll to the frame after the one that drew it.)
 			for (let k = 0; k < 20; k++) {
-				const t0 = Date.now()
-				await page.eval(`(${scroller}).scrollTop -= 50`)
+				times.push(Math.round(await page.eval(`new Promise((done) => { const t = performance.now(); (${scroller}).scrollTop -= 50; requestAnimationFrame(() => requestAnimationFrame(() => done(performance.now() - t))) })`)))
 				await page.eval(frame)
-				times.push(Date.now() - t0)
 			}
 			return {ms: median(times), layouts: (await layouts()) - before}
 		}
-		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 60, caret: 60, erasing: 60, scroll: 80}
+		// (Each about one and a half times to twice the engine's best on a quiet machine, timed in the page, frame to
+		// frame: Chromium and Gecko 17 ms for a key and 19 to 22 for the scroll, WebKit 67 and 150, on 5 Dec 2026.)
+		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 34, caret: 34, erasing: 34, scroll: 50}
 		// The profile mode, to find what makes a key slow: with `POLYBIUS_E2E_PROFILE` naming a folder, the first
 		// attempt's keys (typed, the caret moved, erased) are recorded there, in Chromium only (another engine has no
 		// profiler: it refuses the step), as three files:
@@ -2200,12 +2487,6 @@ async function steps(page) {
 				const reads = await page.eval(`[...window.__reads].sort((a, b) => b[1] - a[1]).slice(0, 40)`)
 				writeFileSync(join(profile, "keys.reads.txt"), reads.map(([at, n]) => `${String(n).padStart(6)}  ${at}`).join("\n") + "\n")
 			}
-			// (The box, emptied and focused, asks after a pause for the words a message might start with, and shows them
-			// above it (the live version compared, in its placeholder's place): a change of the box's own, whatever the
-			// conversation does. Its answer came in the middle of the scroll. The scroll is measured once they show, or
-			// could have.)
-			const erased = await page.eval(`performance.now()`)
-			await page.until(`!!document.querySelector(".pbx-suggest:not([hidden]), .pbx-ghost:not([hidden])") || performance.now() - ${erased} > 2000`, "the emptied box's suggestion")
 			const scroll = await scrolled()
 			said = `a key typed ${typing} ms (budget ${BUDGET.typing}), the caret moved ${caret} ms (${BUDGET.caret}), a letter erased ${erasing} ms (${BUDGET.erasing}), a scroll ${scroll.ms} ms (${BUDGET.scroll}), ${scroll.layouts} layouts while scrolling (none)`
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE} (layouts not counted there)`}: ${said}`)
@@ -2277,7 +2558,20 @@ async function steps(page) {
 		// The median times, over `tries`, from `act` to the frame that shows each of `shown`; after each try, `back`
 		// undoes it, and the next waits until `gone` says it is undone (and its transitions are over: `rest`). `ready`,
 		// if given, comes before each try, untimed.
-		const reaction = async (what, {ready, act, shown, back, gone, tries = 7}) => {
+		// (Comparing, a reaction the build cannot show, one new in this commit on the live version, leaves only its own
+		// measures out: the comparison says which, and fails unless they are named in SPEED_NEW.)
+		const reaction = async (what, how) => {
+			if (!COMPARING) return measured(what, how)
+			try {
+				return await measured(what, how)
+			} catch (error) {
+				console.log(`  not measured: ${what} (${error.message.split("\n")[0]})`)
+				await within(page.key("Escape", "Escape", 27), 10_000, "the page").catch(() => {})
+				await within(backToChannel(), 60_000, "the way back to the channel").catch(() => {})
+				return {}
+			}
+		}
+		const measured = async (what, {ready, act, shown, back, gone, tries = 7}) => {
 			const names = Object.keys(shown)
 			// (Only the reactions named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`; the
 			// keys' measures, typing, caret, scroll and erasing, are always taken.)
@@ -2338,7 +2632,8 @@ async function steps(page) {
 		}
 
 		// (Each time runs to the frame after the change, so its drawing counts whole: a frame more than the change alone.
-		// A toggle's press shows with its view, both following the place open: its budget is a view's. WebKit's, about one
+		// A toggle's press shows with its view, both following the place open: its budget is a view's. (Kept a measure
+		// of its own all the same: a press that came to show before its view, or after it, would be seen.) WebKit's, about one
 		// and a half times the live version's best on this machine, measured in comparing mode on 4 Dec 2026.)
 		const BUDGET =
 			ENGINE === "webkit"
@@ -2477,8 +2772,11 @@ async function steps(page) {
 			}
 
 			// (A measure named that none of them has, mistyped say, would leave nothing to compare.)
-			const unknown = MEASURES?.filter((name) => !(name in ms)) ?? []
+			const unknown = MEASURES?.filter((name) => !(name in ms) && !["typing", "caret", "scroll", "erasing"].includes(name)) ?? []
 			if (unknown.length) assert.fail(`POLYBIUS_E2E_MEASURES names what the speed step never measures: ${unknown.join(", ")}`)
+			// (A measure with no budget could never fail.)
+			const unbudgeted = Object.keys(ms).filter((name) => !(budgetOf(name) > 0))
+			if (unbudgeted.length) assert.fail(`measures with no budget: ${unbudgeted.join(", ")}`)
 			const over = Object.entries(ms).filter(([name, took]) => took > budgetOf(name))
 			said = Object.entries(ms).map(([name, took]) => `${name} ${took} ms (${budgetOf(name)})`).join(", ")
 			console.log(`  measured${ENGINE === "chromium" ? "" : ` in ${ENGINE}`}: ${said}`)
@@ -2490,6 +2788,8 @@ async function steps(page) {
 	})
 
 	await test(page, "a link to a message far back shows it, lit up, and the way back brings the latest", async () => {
+		// (Words the box will suggest, once typed again: see below.)
+		for (let i = 0; i < 2; i++) await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "Shall we meet at noon tomorrow?", thread_root: null})
 		// Far more than a page of messages after the one linked: it is shown with those around it alone.
 		const far = await api(page, "POST", `/api/channels/${channelId}/messages`, {body: "The message far back", thread_root: null})
 		assert.ok(far.status < 300 && far.said?.id, `the message far back was not posted (${far.status})`)
@@ -2498,8 +2798,9 @@ async function steps(page) {
 		await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the message far back](/?m=${far.said.id}).`, thread_root: null})
 		// (The page loaded again, so that it holds only the latest messages, as one opened later would: those posted
 		// while it watched are all in it.)
+		await page.eval(`window.e2eOld = true`)
 		await page.send("Page.reload")
-		await page.until(`!!document.querySelector(".pbx-editor")`, "the page again", 30_000)
+		await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", LOAD_MS)
 		const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === "the message far back")`
 		await page.until(`!!${link}`, "the link to it, shown as a link")
 		await page.eval(`${link}.scrollIntoView({block: "center"})`)
@@ -2520,11 +2821,28 @@ async function steps(page) {
 			"the latest message was in the page as well, for a link far back"
 		)
 		await page.until(`!![...document.querySelectorAll(".to-latest.shown button")].length`, "the way back to the latest")
+		// Pressed while the box shows its suggested words (one was typing, then reaches for the way back): the words go
+		// once the press is released, never under it, so the way back, which stands above them while they show, never
+		// comes down from under the pointer between its press and its release, losing the click.
+		const editor = `document.querySelector(".pbx-editor")`
+		const suggested = `document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`
+		await page.click(".pbx-editor")
+		await page.key("End", "End", 35)
+		await page.send("Input.insertText", {text: "Shall we me"})
+		await page.until(`${suggested}?.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the suggested words")
 		await page.click(".to-latest.shown button")
 		await page.until(
 			`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("See the message far back"))`,
 			"the latest messages back"
 		)
+		await page.until(`!${suggested}`, "the suggested words put away, the box no longer focused")
+		// (The box emptied again, for the steps after: all of it chosen, then erased.)
+		await page.click(".pbx-editor")
+		for (let i = 0; i < 5 && (await page.eval(`${editor}.textContent.length`)) > 0; i++) {
+			await page.eval(`(() => { const range = document.createRange(); range.selectNodeContents(${editor}); getSelection().removeAllRanges(); getSelection().addRange(range) })()`)
+			await page.key("Backspace", "Backspace", 8)
+		}
+		await page.until(`${editor}.textContent === ""`, "the box emptied")
 		const scroller = `document.querySelector('.msg[data-message]').closest("[class*=overflow-y-auto]")`
 		await page.until(`(() => { const e = ${scroller}; return e.scrollHeight - e.scrollTop - e.clientHeight < 4 })()`, "the conversation at its end")
 		await page.until(`!document.querySelector(".to-latest.shown")`, "the way back put away")
@@ -2616,6 +2934,26 @@ async function steps(page) {
 			await page.eval(`document.activeElement?.blur()`)
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
+			// From the message box too, when it has nothing of its own to put away (one writes to the agent while watching).
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window once more")
+			await page.click(".composer-zone .pbx-editor")
+			await page.until(`!!document.activeElement?.closest(".pbx-editor")`, "the message box focused")
+			await page.key("Escape", "Escape", 27)
+			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone on Escape from the message box")
+			// Escape on another screen leaves it alone: it is there again on coming back.
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window before Search")
+			await page.click(".search-pill")
+			await page.until(`document.activeElement === document.querySelector(".search-field")`, "Search open")
+			await page.eval(`document.activeElement?.blur()`)
+			await page.key("Escape", "Escape", 27)
+			await sleep(200)
+			await partyRow(page, "Bo Builder", "bo-agent")
+			await page.click('[data-e2e="bo-agent"]')
+			await page.until(`!!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "true"`, "the browser's window kept through Escape elsewhere")
+			await page.click('[data-e2e="browser-button"]')
+			await page.until(`!document.querySelector(".browser-window")`, "the browser's window put away")
 		} finally {
 			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs")`)
 			await reload()
@@ -2654,8 +2992,9 @@ async function steps(page) {
 		assert.ok(said.tools.find((t) => t.name === "wrangler").key_hint, "no hint of the key")
 		assert.ok(!JSON.stringify(said).includes(secret) && !JSON.stringify((await api(page, "GET", "/api/tools")).said).includes(secret), "the key sent back")
 		await api(page, "PUT", "/api/tools", {name: "wrangler", key: ""})
-		// How many agents may be at work at once: Unlimited until set, a number picked in its menu, kept by the server,
-		// and Unlimited again; nothing else is taken.
+		// How many agents may be at work at once: Unlimited until set; A limit, starting at as many as are at work (one
+		// at least), then any number typed in its field or stepped, kept by the server; and Unlimited again; nothing else
+		// is taken.
 		const atOnce = async () => (await api(page, "GET", "/api/agents/at-once")).said
 		assert.equal((await atOnce()).limit ?? null, null, "a limit on the agents at work before any was set")
 		const pickAtOnce = async (choice) => {
@@ -2668,11 +3007,23 @@ async function steps(page) {
 			await mark("[role=option]", choice, `at-once-${choice}`)
 			await page.click(`[data-e2e="at-once-${choice}"]`)
 		}
-		for (const [choice, limit] of [["2 agents", 2], ["Unlimited", null]]) {
-			await pickAtOnce(choice)
+		const keeps = async (limit, what) => {
 			for (let i = 0; i < 50 && ((await atOnce()).limit ?? null) !== limit; i++) await sleep(100)
-			assert.equal((await atOnce()).limit ?? null, limit, `the server keeps ${choice} at work at once`)
+			assert.equal((await atOnce()).limit ?? null, limit, `the server keeps ${what}`)
 		}
+		await pickAtOnce("A limit")
+		await keeps(Math.max(1, (await atOnce()).at_work), "a limit of as many as are at work")
+		const field = `[role=group][aria-label="The limit of agents at work at once"] .stepper-value`
+		await page.until(`!!document.querySelector(${JSON.stringify(field)})`, "the limit's field")
+		await page.click(field)
+		await page.eval(`(() => { const f = document.querySelector(${JSON.stringify(field)}); f.select() })()`)
+		await page.send("Input.insertText", {text: "23"})
+		await page.key("Enter", "Enter", 13)
+		await keeps(23, "a limit typed, above any number a menu offered")
+		await page.click(`[role=group][aria-label="The limit of agents at work at once"] .stepper-step[aria-label="One more"]`)
+		await keeps(24, "a limit stepped up")
+		await pickAtOnce("Unlimited")
+		await keeps(null, "Unlimited again")
 		assert.equal((await api(page, "PUT", "/api/agents/at-once", {limit: 0})).status, 400, "no agent at work at once taken")
 		await blursFollowTheMethod(page)
 		// Back to the conversation.
@@ -2942,6 +3293,49 @@ async function steps(page) {
 		)
 	})
 
+	// A finger's tap on a suggested word takes it as a click does, and the box keeps its focus, its caret after the word
+	// and Polybius's keyboard up (the tap takes no focus).
+	await test(page, "on a phone, a tap on a suggested word takes it, the keyboard staying up", async () => {
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "the keyboard up")
+		for (const letter of ["s", "h"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
+		const pill = `.composer-zone .pbx-suggest:not([hidden]) .pbx-suggest-pill[data-likeliest]`
+		await page.until(`document.querySelector(${JSON.stringify(pill)})?.textContent === "Shall"`, "the word under way, finished, as a pill")
+		await page.until(`document.querySelector(".composer-zone .pbx-suggest").getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the pills come in")
+		await page.tap(pill)
+		await page.until(`document.querySelector(".pbx-editor").textContent.replace(/\u00a0/g, " ") === "Shall "`, "the word taken, a space after it")
+		const after = await page.eval(`(() => {
+			const editor = document.querySelector(".pbx-editor")
+			const selection = getSelection()
+			const range = selection.rangeCount ? selection.getRangeAt(0) : null
+			const end = range && range.collapsed && (() => { const r = document.createRange(); r.selectNodeContents(editor); r.setEnd(range.endContainer, range.endOffset); return r.toString().length })()
+			return {focused: document.activeElement === editor, end, keyboard: document.documentElement.classList.contains("own-keyboard-up")}
+		})()`)
+		assert.deepEqual(after, {focused: true, end: 6, keyboard: true}, "the box keeps its focus, its caret after the word, and the keyboard")
+		for (let i = 0; i < 6; i++) await page.tap('.pkb-key[aria-label="Delete"]')
+		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
+	})
+
+	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the
+	// sidebar is closed, as the red dot's does (nothing shows them then).
+	await test(page, "on a phone, a playing mark beats only while the sidebar shows it", async () => {
+		// (The beat is a touch screen's, a screen without hover. Gecko and WebKit under Playwright cannot be made one:
+		// in Chromium, a phone's page without it is a failure, never skipped.)
+		if (!(await page.eval(`matchMedia("(hover: none)").matches`))) {
+			if (ENGINE !== "chromium") throw new Unsupported("no touch screen's hover here")
+			throw new Error("the phone's page has a mouse's hover")
+		}
+		const beat = `(() => { const m = document.querySelector(".side-row .play-mark"); m.classList.add("on"); const a = getComputedStyle(m).animationName; m.classList.remove("on"); return a })()`
+		assert.equal(await page.eval(`!!document.querySelector(".sidebar-pane.closed")`), true, "the sidebar closed in the conversation")
+		assert.equal(await page.eval(beat), "none", "the mark beats while the sidebar is closed")
+		await page.eval(`document.querySelector(".sidebar-pane").classList.remove("closed")`)
+		try {
+			assert.equal(await page.eval(beat), "rec-mark-beat", "the mark's beat on a touch screen")
+		} finally {
+			await page.eval(`document.querySelector(".sidebar-pane").classList.add("closed")`)
+		}
+	})
+
 	// (It stood partly under the blur, as if there were more to scroll to, and only sometimes: tried at several lengths
 	// and with the server's answer coming before, during and after the box shrinks back.)
 	await test(page, "on a phone, a message just sent stands whole above the box", async () => {
@@ -3069,6 +3463,41 @@ async function steps(page) {
 		await page.until(`window.e2eTyped.toLowerCase() === "ab"`, "the keys sent to the terminal")
 		await page.eval(`document.querySelector("#e2e-terminal").remove()`)
 	})
+
+	await test(page, "on a phone, the caret stays after the words typed, a voice message following below them", async () => {
+		// (Only where the steps before made a phone of the page.)
+		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
+		// (Focused as a tap beside the voice message it holds would, not on it.)
+		await page.eval(`document.querySelector(".pbx-editor").focus()`)
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
+		await caretBesideVoice(page, true)
+	})
+
+	await test(page, "on a phone, a voice message picked is never typed over by Polybius's keyboard", async () => {
+		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
+		await typedBesidePicked(page, "tap")
+	})
+}
+
+// Ends the run now, with all it started (the server, the browsers): said so (`why`), as a failure.
+function stopNow(why) {
+	console.error(`FAIL ${why}${stepNow ? `, in the step "${stepNow}"` : ""}`)
+	console.log(`${checks} passed, ${failures + 1} failed`)
+	for (const cleanup of [...cleanups].reverse()) {
+		try {
+			cleanup()
+		} catch {}
+	}
+	process.exit(1)
+}
+
+// Stopped from outside (a time limit, Ctrl-C): what it started goes too.
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => stopNow(`stopped from outside (${signal})`))
+// Its own time limit, its waits for a quiet machine left out.
+if (RUN_AT_MOST_MS) {
+	const limit = RUN_AT_MOST_MS >= 120_000 ? `${Math.round(RUN_AT_MOST_MS / 60000)} min` : `${RUN_AT_MOST_MS / 1000} s`
+	deadline(RUN_AT_MOST_MS, () => stopNow(`the run in ${ENGINE} stopped answering after ${limit} (its waits for a quiet machine left out): stopped, with all it started`))
 }
 
 try {
@@ -3085,7 +3514,7 @@ try {
 		failures++
 		console.error(`FAIL the server panicked after the steps:\n  ${panics.join("\n  ")}`)
 	}
-	for (const cleanup of cleanups.reverse()) {
+	for (const cleanup of [...cleanups].reverse()) {
 		try {
 			cleanup()
 		} catch {}

@@ -32,7 +32,7 @@ pub fn own_card(store: Store) -> View {
     };
     card(
         tr("Suggestions"),
-        tr("Up to three words above the message box: the word under way finished, or your next word, as you write it most, counted on the server from your own messages and drafts. A tap takes one; after some text, Tab takes the likeliest."),
+        tr("Up to three words above the message box once it holds words: the word under way finished, or your next word, as you write it most, counted on the server from your own messages and drafts. A tap takes one; Tab takes the likeliest."),
         content,
     )
 }

@@ -7,6 +7,11 @@ use wasm_bindgen::JsCast;
 
 use crate::{i18n::tr, store::Store};
 
+/// Whether the person says yes to `question`, asked in the browser's own dialog (no answer, no window: no).
+pub fn confirm(question: &str) -> bool {
+    web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false)
+}
+
 /// The address of a Solar icon: `style/name` (`linear/chat-round`), or a bare name in the linear style.
 pub fn icon_url(name: &str) -> String {
     if name.contains('/') { format!("/icons/solar/{name}.svg") } else { format!("/icons/solar/linear/{name}.svg") }
@@ -167,11 +172,12 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
     }
 }
 
-/// One of the sidebar's own pills, below the workspace's (the Server, Search, Tasks, Waiting for you): its badge's icon,
-/// its name (said in the language shown: `tr`), and the view it opens, lit while that view shows. `kind` names it (`server`: `.server-entry`,
-/// `.server-pill`, `.server-badge`); `label`, what a screen reader says of it, when more than its name; `mark`, a mark on
-/// its badge's corner; `end`, what follows its name (a count, a shortcut's keys); `shortcut`, its keys as a screen reader
-/// is told them. Every such pill is this one, so that they look and behave alike.
+/// One of the sidebar's own pills, below the workspace's (the Server, Search, Waiting for you, Tasks): its badge's
+/// icon, its name (said in the language shown: `tr`), and the view it opens, lit while that view shows. `kind` names it
+/// (`server`: `.server-entry`, `.server-pill`, `.server-badge`); `label`, what a screen reader says of it, when more
+/// than its name; `mark`, a mark on its badge's corner; `end`, what follows its name (a count, a shortcut's keys);
+/// `shortcut`, its keys as a screen reader is told them. Every such pill is this one, so that they look and behave
+/// alike.
 pub struct SidePill {
     pub kind: &'static str,
     pub icon: &'static str,

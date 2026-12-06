@@ -302,8 +302,8 @@ fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::R
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
     // SAFETY: between fork and exec the child only makes system calls that are async-signal-safe: the terminal's
-    // signals as the system has them, a session of its own, and the terminal (its standard input by then) as that
-    // session's controlling terminal.
+    // signals as the system has them, a session of its own, the terminal (its standard input by then) as that
+    // session's controlling terminal, and a lower limit of locked memory.
     unsafe {
         command.pre_exec(|| {
             for signal in TERMINAL_SIGNALS {
@@ -312,6 +312,8 @@ fn spawn(shell: &Shell, inputrc: Option<&FsPath>, cols: u16, rows: u16) -> io::R
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // (Locking little memory, as every process started for others: `processes::lock_little`.)
+            crate::processes::lock_little();
             Ok(())
         });
     }

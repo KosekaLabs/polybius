@@ -424,7 +424,8 @@ pub fn party_settings(store: Store, id: Id) -> View {
 }
 
 /// Making another agent (the heads): its name and its handle. It answers from where the server's configuration says,
-/// with its own folders, memory, sessions and rights, and signs in to its own Claude account in its setup.
+/// with its own folders, memory, sessions and rights, and signs in to its harness's account (Claude, ChatGPT, Google) in
+/// its setup, or is given a provider there.
 fn new_agent(store: Store) -> View {
     let open = create_signal(false);
     let name = create_signal(String::new());
@@ -473,12 +474,11 @@ fn new_agent(store: Store) -> View {
         });
     };
     let ready = move || !busy.get() && name.with(|n| !n.trim().is_empty()) && handle.with(|h| h.trim().chars().count() >= 2);
-    // What it works through: an API (Polybius's own harness), or a subscription (Claude Code).
+    // What it works through: an API (Polybius's own harness), or its maker's account (Claude Code, Codex, Antigravity).
     let harnesses = move || {
-        let options = vec![
-            ("polybius".to_owned(), tr("Polybius (an API)").to_owned()),
-            ("claude-code".to_owned(), tr("Claude Code (a subscription)").to_owned()),
-        ];
+        let options = polybius_protocol::HarnessKind::ALL
+            .map(|kind| (kind.id().to_owned(), crate::settings::harness_label(kind.id(), kind.name())))
+            .to_vec();
         crate::ui::choice(options, move || Some(harness.get_clone()), move |id| harness.set(id), "", tr("Harness"), tr("Harness"))
     };
     view! {
@@ -500,10 +500,9 @@ fn new_agent(store: Store) -> View {
                     div {
                         span(class="label") { (tr("Harness")) }
                         div(class="flex flex-wrap gap-1/2") { (harnesses()) }
-                        p(class="hint") { (move || if harness.with(|h| h == "polybius") {
-                            tr("Once it is made, set up its provider, its key and its model in its setup.")
-                        } else {
-                            tr("Once it is made, sign it in to its own Claude account in its setup.")
+                        p(class="hint") { (move || match harness.with(|h| polybius_protocol::HarnessKind::of(h).and_then(|kind| kind.account())) {
+                            None => tr("Once it is made, set up its provider, its key and its model in its setup.").to_owned(),
+                            Some(account) => trf("Once it is made, sign it in to its own {account} account in its setup.", &[("account", &account)]),
                         }) }
                     }
                     div(class="flex justify-end gap-1/2") {
@@ -727,7 +726,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let idle = right(
         tr("Compaction"),
         tr(
-            "Past this context, its session is compacted: its harness compacts as it reaches it, and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
+            "Past this context, its session is compacted: its harness compacts as it reaches it (Antigravity as it sees fit), and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
         ),
         crate::context_window::idle_stepper(store, id),
     );
@@ -981,7 +980,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             "Remove {person} from #{channel}? They will need someone in it to invite them back.",
             &[("person", &person), ("channel", &channel.name)],
         );
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         let path = format!("/api/channels/{}/members/{id}", channel.id);
@@ -1075,7 +1074,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
             "Make a recovery link for {person}? It lets whoever opens it make a new passkey for their account, once, within a day, and signs out their other devices. Send it only to them.",
             &[("person", &person)],
         );
-        if !web_sys::window().and_then(|w| w.confirm_with_message(&question).ok()).unwrap_or(false) {
+        if !crate::ui::confirm(&question) {
             return;
         }
         spawn_local(async move {
@@ -1109,7 +1108,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
         None => view! {},
     };
     let updates = if may_grant_update {
-        // (A person updates only from a terminal on the server: what this lets them is the Updates section.)
+        // (A person updates only from a terminal on the server: what this lets them is the Updates card.)
         right(
             tr("May update"),
             tr("Sees Polybius's updates in the server's settings, checks for them and chooses what is followed. Updating itself is done from a terminal on the server."),

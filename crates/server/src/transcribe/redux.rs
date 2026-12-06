@@ -57,6 +57,35 @@ pub struct Redux {
     dft: Tensor,
 }
 
+/// The bytes of a memory page, the smallest the system swaps out.
+const PAGE: usize = 4096;
+
+/// Reads one value of every memory page `values` spans, so that the system counts the whole of it as in use.
+fn touch_pages<T: Copy>(values: &[T]) {
+    for value in values.iter().step_by((PAGE / std::mem::size_of::<T>().max(1)).max(1)) {
+        std::hint::black_box(*value);
+    }
+}
+
+/// Locks the memory `values` spans in RAM (`mlock`): the system never swaps it out.
+fn lock_pages<T>(values: &[T]) -> std::io::Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `mlock` reads no memory; it is given a range this slice owns, alive as long as the model is.
+    if unsafe { libc::mlock(values.as_ptr().cast(), std::mem::size_of_val(values)) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// One of the model's buffers of weights, as kept in memory.
+enum Weights<'a> {
+    Bytes(&'a [u8]),
+    Numbers(&'a [f32]),
+}
+
 fn err(e: impl std::fmt::Display) -> candle_core::Error {
     candle_core::Error::Msg(e.to_string())
 }
@@ -76,6 +105,56 @@ pub fn vocabulary(tokenizer: &serde_json::Value) -> Result<Vec<String>> {
 }
 
 impl Redux {
+    /// Each of its buffers of weights, as kept in memory: the ternary matrices, packed, their scales, and the dense
+    /// tensors (with the front end's tables).
+    fn each_weights(&self, mut each: impl FnMut(Weights<'_>)) {
+        for matrix in self.ternary.values() {
+            each(Weights::Bytes(&matrix.packed));
+            each(Weights::Numbers(&matrix.scales));
+        }
+        for tensor in self.dense.values().chain([&self.mel, &self.dft]) {
+            let (storage, _) = tensor.storage_and_layout();
+            if let candle_core::Storage::Cpu(numbers) = &*storage
+                && let Ok(numbers) = numbers.as_slice::<f32>()
+            {
+                each(Weights::Numbers(numbers));
+            }
+        }
+    }
+
+    /// Locks its weights in RAM, and nothing else of the process (`mlock`, buffer by buffer), so that the system never
+    /// swaps them out however long no voice message comes (`worker::lock_in_ram`); answers how many bytes. Should one
+    /// fail (the process may not lock that much), none stays locked.
+    pub fn lock(&self) -> std::io::Result<usize> {
+        let mut locked = Ok(0);
+        self.each_weights(|weights| {
+            if let Ok(bytes) = &mut locked {
+                let done = match weights {
+                    Weights::Bytes(values) => lock_pages(values).map(|()| values.len()),
+                    Weights::Numbers(values) => lock_pages(values).map(|()| std::mem::size_of_val(values)),
+                };
+                match done {
+                    Ok(more) => *bytes += more,
+                    Err(e) => locked = Err(e),
+                }
+            }
+        });
+        if locked.is_err() {
+            // SAFETY: undoes this process's locks, taking no pointer.
+            unsafe { libc::munlockall() };
+        }
+        locked
+    }
+
+    /// Reads every memory page of its weights (one value a page: a few milliseconds), so that none of them is swapped
+    /// out while no voice message comes, where the worker could not lock them in memory (`worker::lock_in_ram`).
+    pub fn touch(&self) {
+        self.each_weights(|weights| match weights {
+            Weights::Bytes(values) => touch_pages(values),
+            Weights::Numbers(values) => touch_pages(values),
+        });
+    }
+
     /// Loads `model.safetensors`, `ternary.json`, `config.json` and `tokenizer.json` from `folder`.
     pub fn load(folder: &Path) -> Result<Self> {
         let device = Device::Cpu;

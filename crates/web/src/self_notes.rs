@@ -406,7 +406,7 @@ fn note_menu(
         }
         Action::Delete => {
             let confirmed =
-                web_sys::window().and_then(|w| w.confirm_with_message(tr("Delete this note?")).ok()).unwrap_or(false);
+                crate::ui::confirm(tr("Delete this note?"));
             if confirmed {
                 spawn_local(async move {
                     match api::delete::<()>(&format!("/api/messages/{id}")).await {
@@ -904,7 +904,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
         move |file: &Attachment| {
             if file.kind == AttachmentKind::Voice {
                 let sure =
-                    web_sys::window().and_then(|w| w.confirm_with_message(tr("Delete this voice note?")).ok()).unwrap_or(false);
+                    crate::ui::confirm(tr("Delete this voice note?"));
                 if !sure {
                     return;
                 }

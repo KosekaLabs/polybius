@@ -1,0 +1,380 @@
+//! The bridge's sides, each spoken with as its harness's program would (its lines given, what the bridge sends it read
+//! back), and what they write read as Polybius reads it (`claude_code::stream`).
+
+use std::{
+    io::Write,
+    sync::{Arc, Mutex},
+};
+
+use serde_json::{Value, json};
+
+use super::{
+    Config, Mcp,
+    acp::Acp,
+    codex::Codex,
+    run::{Flow, Out, Peer, SENT, Side},
+};
+use crate::harness::{HarnessEvent, Spent, ToolKind};
+
+/// A writer whose bytes the test reads back.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Written {
+    /// What Polybius reads of the lines written since last asked.
+    fn events(&self) -> Vec<HarnessEvent> {
+        let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+        let mut protocol = crate::harness::claude_code::stream();
+        String::from_utf8(bytes).unwrap().lines().flat_map(|line| protocol.read(line)).collect()
+    }
+}
+
+/// What the bridge sent the harness since last asked.
+fn sent() -> Vec<Value> {
+    SENT.with(|sent| std::mem::take(&mut *sent.borrow_mut()))
+}
+
+/// A session's configuration in a folder of the test's own.
+fn config(name: &str, harness: &str, resuming: bool) -> (Config, std::path::PathBuf) {
+    let folder = std::env::temp_dir().join(format!("polybius-bridge-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("system.md"), "You are an agent of the workspace.").unwrap();
+    std::fs::write(folder.join("memory.md"), "Ada likes short answers.").unwrap();
+    let config = Config {
+        harness: harness.into(),
+        program: "/bin/false".into(),
+        session: "s-1".into(),
+        resuming,
+        state: folder.clone(),
+        system: folder.join("system.md"),
+        memory: Some(folder.join("memory.md")),
+        socket: None,
+        mcp: Mcp { name: "polybius-workspace".into(), command: "/run/polybius/polybius".into(), args: vec!["mcp-workspace".into()] },
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some("max".into()),
+        compact_at: Some(400_000),
+        tool_timeout: 240,
+    };
+    (config, folder)
+}
+
+#[test]
+fn codex_is_started_given_messages_and_read() {
+    let (config, folder) = config("codex", "codex", false);
+    let written = Written::default();
+    let mut out = Out::new(Box::new(written.clone()), "s-1");
+    let mut peer = Peer::detached(false);
+    let mut codex = Codex::new(config.clone());
+    sent();
+    // Its command line: unrestricted by its own word, the workspace tools as its MCP server, compacting at the mark.
+    let args = codex.args().join(" ");
+    assert!(args.starts_with("app-server "), "{args}");
+    assert!(args.contains(r#"mcp_servers."polybius-workspace".command="/run/polybius/polybius""#), "{args}");
+    assert!(args.contains(r#"mcp_servers."polybius-workspace".args=["mcp-workspace"]"#), "{args}");
+    assert!(args.contains("model_auto_compact_token_limit=400000"), "{args}");
+    // It says who it is, then starts the thread once answered.
+    assert_eq!(codex.start(&mut peer, &mut out), Flow::Go);
+    let first = sent();
+    assert_eq!(first[0]["method"], "initialize");
+    assert!(first[0].get("jsonrpc").is_none(), "Codex's JSON-RPC leaves the field out");
+    // (A message that comes before its thread waits for it.)
+    codex.message("Hello".into(), &mut peer, &mut out);
+    assert!(sent().is_empty());
+    codex.line(&json!({ "id": 1, "result": { "userAgent": "x" } }), &mut peer, &mut out);
+    let thread = sent();
+    assert_eq!(thread[0]["method"], "initialized");
+    assert_eq!(thread[1]["method"], "thread/start");
+    let params = &thread[1]["params"];
+    assert_eq!((params["approvalPolicy"].as_str(), params["sandbox"].as_str()), (Some("never"), Some("danger-full-access")));
+    assert_eq!(params["model"], "gpt-6.2-sol");
+    let told = params["developerInstructions"].as_str().unwrap();
+    assert!(told.contains("You are an agent") && told.contains("Ada likes short answers."), "{told}");
+    // Its thread kept, the message waiting starts a turn, at Codex's own most for the most effort.
+    codex.line(&json!({ "id": 2, "result": { "thread": { "id": "t-9" } } }), &mut peer, &mut out);
+    assert_eq!(config.kept_id().as_deref(), Some("t-9"));
+    let turn = sent();
+    assert_eq!(turn[0]["method"], "turn/start");
+    assert_eq!(turn[0]["params"]["threadId"], "t-9");
+    assert_eq!(turn[0]["params"]["effort"], "xhigh");
+    assert_eq!(turn[0]["params"]["input"][0]["text"], "Hello");
+    assert!(written.events().is_empty(), "nothing is said taken before Codex takes it");
+    codex.line(&json!({ "id": 3, "result": { "turn": { "id": "u-1" } } }), &mut peer, &mut out);
+    assert_eq!(written.events(), [HarnessEvent::Began, HarnessEvent::Taken]);
+    // A message while it works steers the turn, taken once Codex says so.
+    codex.message("One more thing".into(), &mut peer, &mut out);
+    let steer = sent();
+    assert_eq!((steer[0]["method"].as_str(), steer[0]["params"]["expectedTurnId"].as_str()), (Some("turn/steer"), Some("u-1")));
+    codex.line(&json!({ "id": 4, "result": {} }), &mut peer, &mut out);
+    assert_eq!(written.events(), [HarnessEvent::Taken]);
+    // Its tool uses, in Claude Code's words.
+    let item = json!({ "type": "commandExecution", "id": "c-1", "command": "cargo test", "status": "inProgress" });
+    codex.line(&json!({ "method": "item/started", "params": { "item": item } }), &mut peer, &mut out);
+    let done = json!({ "type": "commandExecution", "id": "c-1", "command": "cargo test", "status": "failed" });
+    codex.line(&json!({ "method": "item/completed", "params": { "item": done } }), &mut peer, &mut out);
+    let call = json!({ "type": "mcpToolCall", "id": "m-1", "server": "polybius-workspace", "tool": "send", "arguments": { "to": "@ada" }, "status": "completed" });
+    codex.line(&json!({ "method": "item/completed", "params": { "item": call } }), &mut peer, &mut out);
+    assert_eq!(
+        written.events(),
+        [
+            HarnessEvent::Tool { id: Some("c-1".into()), kind: ToolKind::Shell { command: "cargo test".into() }, own: true },
+            HarnessEvent::ToolDone { id: Some("c-1".into()), is_error: true },
+            HarnessEvent::Tool {
+                id: Some("m-1".into()),
+                kind: ToolKind::Mcp { server: "polybius-workspace".into(), tool: "send".into() },
+                own: true
+            },
+            HarnessEvent::ToolDone { id: Some("m-1".into()), is_error: false },
+        ]
+    );
+    // Its subagents, by the call that spawned each.
+    let spawn = json!({ "type": "collabAgentToolCall", "id": "sa-1", "tool": "spawnAgent", "prompt": "Review the change", "receiverThreadIds": ["th-2"], "status": "completed" });
+    codex.line(&json!({ "method": "item/completed", "params": { "item": spawn } }), &mut peer, &mut out);
+    let started = json!({ "type": "subAgentActivity", "id": "act-1", "kind": "started", "agentThreadId": "th-2" });
+    codex.line(&json!({ "method": "item/completed", "params": { "item": started } }), &mut peer, &mut out);
+    let ended = json!({ "type": "subAgentActivity", "id": "act-2", "kind": "completed", "agentThreadId": "th-2" });
+    codex.line(&json!({ "method": "item/completed", "params": { "item": ended } }), &mut peer, &mut out);
+    use crate::harness::SubagentEvent;
+    assert_eq!(
+        written.events(),
+        [
+            HarnessEvent::Tool { id: Some("sa-1".into()), kind: ToolKind::Subagent { description: "Review the change".into() }, own: true },
+            HarnessEvent::ToolDone { id: Some("sa-1".into()), is_error: false },
+            HarnessEvent::Subagent(SubagentEvent::Started { id: "sa-1".into(), task: Some("th-2".into()), background: true }),
+            HarnessEvent::Subagent(SubagentEvent::Ended { id: Some("sa-1".into()), task: Some("th-2".into()), failed: false }),
+        ]
+    );
+    // What each request took, the context and the window.
+    let usage = json!({ "threadId": "t-9", "turnId": "u-1", "tokenUsage": {
+        "last": { "inputTokens": 50_000, "cachedInputTokens": 45_000, "outputTokens": 900, "reasoningOutputTokens": 300, "totalTokens": 50_900 },
+        "total": { "inputTokens": 50_000, "cachedInputTokens": 45_000, "outputTokens": 900, "reasoningOutputTokens": 300, "totalTokens": 50_900 },
+        "modelContextWindow": 400_000 } });
+    codex.line(&json!({ "method": "thread/tokenUsage/updated", "params": usage }), &mut peer, &mut out);
+    assert_eq!(
+        written.events(),
+        [
+            HarnessEvent::Spent(Spent {
+                message: Some("codex-u-1-1".into()),
+                input: 5000,
+                cache_read: 45_000,
+                cache_write: 0,
+                output: 900,
+                subagent: false
+            }),
+            HarnessEvent::Usage { context: 50_000 },
+            HarnessEvent::Window { tokens: 400_000 },
+        ]
+    );
+    // Its approvals, were it to ask any, are granted.
+    codex.line(&json!({ "id": 70, "method": "item/commandExecution/requestApproval", "params": {} }), &mut peer, &mut out);
+    assert_eq!(sent()[0], json!({ "id": 70, "result": { "decision": "accept" } }));
+    // Its compaction, and the turn's end with its last words.
+    codex.line(&json!({ "method": "item/started", "params": { "item": { "type": "contextCompaction", "id": "k" } } }), &mut peer, &mut out);
+    codex.line(&json!({ "method": "item/completed", "params": { "item": { "type": "contextCompaction", "id": "k" } } }), &mut peer, &mut out);
+    let note = sent();
+    assert_eq!(note[0]["method"], "turn/steer", "the requests open are given back to the turn under way");
+    assert!(note[0]["params"]["input"][0]["text"].as_str().unwrap().contains("Your context was just compacted"));
+    let said = json!({ "type": "agentMessage", "id": "a-1", "text": "All green." });
+    codex.line(&json!({ "method": "item/completed", "params": { "item": said } }), &mut peer, &mut out);
+    codex.line(&json!({ "method": "turn/completed", "params": { "threadId": "t-9", "turn": { "id": "u-1", "status": "completed" } } }), &mut peer, &mut out);
+    let events = written.events();
+    assert!(events.contains(&HarnessEvent::Compacting));
+    assert!(events.contains(&HarnessEvent::Compacted { trigger: "auto".into(), before_tokens: 50_000 }));
+    assert_eq!(events.last(), Some(&HarnessEvent::Result { text: "All green.".into(), is_error: false }));
+    assert!(!codex.in_turn());
+    // A failed turn says why.
+    codex.message("Again".into(), &mut peer, &mut out);
+    sent();
+    codex.line(&json!({ "id": 6, "result": { "turn": { "id": "u-2" } } }), &mut peer, &mut out);
+    let failed = json!({ "id": "u-2", "status": "failed", "error": { "message": "usage limit reached" } });
+    codex.line(&json!({ "method": "turn/completed", "params": { "threadId": "t-9", "turn": failed } }), &mut peer, &mut out);
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "usage limit reached".into(), is_error: true }));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_session_carried_on_goes_on_from_its_own_thread_or_is_said_lost() {
+    // Kept: Codex resumes it by its id.
+    let (kept, folder) = config("codex-resume", "codex", true);
+    kept.keep_id("t-kept");
+    let written = Written::default();
+    let mut out = Out::new(Box::new(written.clone()), "s-1");
+    let mut peer = Peer::detached(false);
+    let mut codex = Codex::new(kept);
+    sent();
+    codex.start(&mut peer, &mut out);
+    codex.line(&json!({ "id": 1, "result": {} }), &mut peer, &mut out);
+    let resume = sent();
+    assert_eq!((resume[2]["method"].as_str(), resume[2]["params"]["threadId"].as_str()), (Some("thread/resume"), Some("t-kept")));
+    // Gone: said as Claude Code says it, so Polybius starts the session anew.
+    assert_eq!(codex.line(&json!({ "id": 2, "error": { "code": -32600, "message": "no rollout" } }), &mut peer, &mut out), Flow::End(1));
+    assert_eq!(
+        written.events(),
+        [HarnessEvent::Result { text: "No conversation found with session ID: s-1".into(), is_error: true }]
+    );
+    let _ = std::fs::remove_dir_all(folder);
+    // Never kept: lost at once.
+    let (never, folder) = config("acp-resume", "antigravity", true);
+    let mut acp = Acp::new(never);
+    let mut peer = Peer::detached(true);
+    acp.start(&mut peer, &mut out);
+    assert_eq!(acp.line(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }), &mut peer, &mut out), Flow::End(1));
+    assert!(matches!(written.events().as_slice(), [HarnessEvent::Result { is_error: true, .. }]));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn antigravity_is_started_given_messages_and_read() {
+    let (config, folder) = config("acp", "antigravity", false);
+    let written = Written::default();
+    let mut out = Out::new(Box::new(written.clone()), "s-1");
+    let mut peer = Peer::detached(true);
+    let mut acp = Acp::new(config.clone());
+    sent();
+    assert_eq!(acp.args(), ["acp", "--dangerously-skip-permissions", "--disable-telemetry"]);
+    acp.start(&mut peer, &mut out);
+    let first = sent();
+    assert_eq!((first[0]["method"].as_str(), first[0]["jsonrpc"].as_str()), (Some("initialize"), Some("2.0")));
+    assert_eq!(first[0]["params"]["protocolVersion"], 1);
+    acp.message("Hello".into(), &mut peer, &mut out);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1 } }), &mut peer, &mut out);
+    let new = sent();
+    assert_eq!(new[0]["method"], "session/new");
+    let params = &new[0]["params"];
+    assert_eq!(params["mcpServers"][0]["name"], "polybius-workspace");
+    assert_eq!(params["mcpServers"][0]["env"], json!([]));
+    let told = params["_meta"]["antigravity"]["systemPrompt"]["append"].as_str().unwrap();
+    assert!(told.contains("You are an agent") && told.contains("Ada likes short answers."));
+    // Its session open: its model and thinking level set as it offers them, the message waiting given.
+    let options = json!([
+        { "id": "model", "category": "model", "type": "select", "options": [{ "value": "gpt-6.2-sol", "name": "GPT" }] },
+        { "id": "thinking", "category": "thought_level", "type": "select", "options": [{ "value": "high", "name": "High" }, { "value": "max", "name": "Max" }] },
+    ]);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "g-1", "configOptions": options } }), &mut peer, &mut out);
+    assert_eq!(config.kept_id().as_deref(), Some("g-1"));
+    let set = sent();
+    let methods: Vec<&str> = set.iter().filter_map(|m| m["method"].as_str()).collect();
+    assert_eq!(methods, ["session/set_config_option", "session/set_config_option", "session/prompt"]);
+    assert_eq!((set[0]["params"]["configId"].as_str(), set[0]["params"]["value"].as_str()), (Some("model"), Some("gpt-6.2-sol")));
+    assert_eq!((set[1]["params"]["configId"].as_str(), set[1]["params"]["value"].as_str()), (Some("thinking"), Some("max")));
+    assert_eq!(set[2]["params"]["prompt"][0]["text"], "Hello");
+    let prompt = set[2]["id"].as_u64().unwrap();
+    assert_eq!(written.events(), [HarnessEvent::Began, HarnessEvent::Taken]);
+    // A message while it works waits for the prompt's end.
+    acp.message("Also this".into(), &mut peer, &mut out);
+    assert!(sent().is_empty());
+    assert!(written.events().is_empty());
+    // Its tool calls, its words, its context.
+    let update = |u: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "g-1", "update": u } });
+    acp.line(&update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Looking." } })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "tool_call", "toolCallId": "x-1", "title": "Run tests", "kind": "execute", "status": "pending", "rawInput": { "command": "cargo test" } })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "x-1", "status": "completed" })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "tool_call", "toolCallId": "x-2", "title": "polybius-workspace/send", "kind": "other", "status": "in_progress", "rawInput": { "to": "@ada" } })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "x-2", "status": "failed" })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "usage_update", "used": 120_000, "size": 1_000_000 })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done, " } })), &mut peer, &mut out);
+    acp.line(&update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "all green." } })), &mut peer, &mut out);
+    let events: Vec<HarnessEvent> = written.events().into_iter().filter(|e| *e != HarnessEvent::Other).collect();
+    assert_eq!(
+        events,
+        [
+            HarnessEvent::Tool { id: Some("x-1".into()), kind: ToolKind::Shell { command: "cargo test".into() }, own: true },
+            HarnessEvent::ToolDone { id: Some("x-1".into()), is_error: false },
+            HarnessEvent::Tool {
+                id: Some("x-2".into()),
+                kind: ToolKind::Mcp { server: "polybius-workspace".into(), tool: "send".into() },
+                own: true
+            },
+            HarnessEvent::ToolDone { id: Some("x-2".into()), is_error: true },
+            HarnessEvent::Usage { context: 120_000 },
+            HarnessEvent::Window { tokens: 1_000_000 },
+        ]
+    );
+    // A permission it still asks for is granted.
+    let ask = json!({ "jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": { "options": [
+        { "optionId": "no", "kind": "reject_once" }, { "optionId": "yes", "kind": "allow_once" }, { "optionId": "always", "kind": "allow_always" } ] } });
+    acp.line(&ask, &mut peer, &mut out);
+    assert_eq!(sent()[0]["result"]["outcome"], json!({ "outcome": "selected", "optionId": "always" }));
+    // The turn ends with its prompt's answer, its last words and what it took; the message that waited is the next.
+    let usage = json!({ "inputTokens": 900, "cachedReadTokens": 119_000, "outputTokens": 300, "thoughtTokens": 200 });
+    acp.line(&json!({ "jsonrpc": "2.0", "id": prompt, "result": { "stopReason": "end_turn", "usage": usage } }), &mut peer, &mut out);
+    assert_eq!(
+        written.events(),
+        [
+            HarnessEvent::Spent(Spent {
+                message: Some(format!("agy-g-1-{prompt}")),
+                input: 900,
+                cache_read: 119_000,
+                cache_write: 0,
+                output: 500,
+                subagent: false
+            }),
+            HarnessEvent::Window { tokens: 1_000_000 },
+            HarnessEvent::Result { text: "Done, all green.".into(), is_error: false },
+            HarnessEvent::Began,
+            HarnessEvent::Taken,
+        ]
+    );
+    let next = sent();
+    assert_eq!(next[0]["params"]["prompt"][0]["text"], "Also this");
+    assert!(acp.in_turn());
+    let id = next[0]["id"].as_u64().unwrap();
+    acp.line(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "quota" } }), &mut peer, &mut out);
+    assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "quota".into(), is_error: true }));
+    assert!(!acp.in_turn());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_launch_names_the_bridge_its_harness_and_its_tools() {
+    // (What it is given is read back from the configuration it writes.)
+    let config = r#"{"harness":"codex","program":"/opt/polybius/tools/codex/0.174.0/bin/codex","session":"s","resuming":false,
+        "state":"/run/polybius/bridge","system":"/run/polybius/system-prompt.md","mcp":{"name":"polybius-workspace",
+        "command":"/run/polybius/polybius","args":[]},"tool_timeout":240}"#;
+    let read: Config = serde_json::from_str(config).unwrap();
+    assert_eq!((read.memory, read.model, read.compact_at), (None, None, None));
+    assert!(super::runs(&["agent".into(), "bridge".into(), "x".into()]));
+    assert!(!super::runs(&["agent".into(), "run".into()]));
+    assert_eq!(super::tool_of(crate::harness::Kind::Antigravity), Some("antigravity"));
+    assert_eq!(crate::tools::program_name("antigravity"), "agy");
+}
+
+#[test]
+fn the_loop_ends_with_its_input_and_says_when_the_harness_stops() {
+    use super::run::{Incoming, drive};
+    let (config, folder) = config("loop", "codex", false);
+    let written = Written::default();
+    let mut out = Out::new(Box::new(written.clone()), "s-1");
+    // Polybius's input ends: the session closes, quietly.
+    let (send, inbox) = std::sync::mpsc::channel();
+    send.send(Incoming::Line("not json".into())).unwrap();
+    send.send(Incoming::Closed).unwrap();
+    let mut codex = Codex::new(config.clone());
+    assert_eq!(drive(&mut codex, &mut Peer::detached(false), &mut out, &inbox, "Codex"), 0);
+    assert!(written.events().is_empty());
+    // The harness stops in a turn: the turn ends failed, and the bridge with it.
+    let (send, inbox) = std::sync::mpsc::channel();
+    for line in [json!({ "id": 1, "result": {} }), json!({ "id": 2, "result": { "thread": { "id": "t" } } })] {
+        send.send(Incoming::Line(line.to_string())).unwrap();
+    }
+    send.send(Incoming::Message("Hi".into())).unwrap();
+    send.send(Incoming::Line(json!({ "id": 3, "result": { "turn": { "id": "u" } } }).to_string())).unwrap();
+    send.send(Incoming::Ended).unwrap();
+    let mut codex = Codex::new(config);
+    assert_eq!(drive(&mut codex, &mut Peer::detached(false), &mut out, &inbox, "Codex"), 1);
+    assert_eq!(
+        written.events(),
+        [HarnessEvent::Began, HarnessEvent::Taken, HarnessEvent::Result { text: "Codex stopped".into(), is_error: true }]
+    );
+    let _ = std::fs::remove_dir_all(folder);
+}

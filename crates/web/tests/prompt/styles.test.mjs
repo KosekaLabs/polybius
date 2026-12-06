@@ -33,6 +33,14 @@ test("the text draws each character as itself: no ligature, no contextual altern
 	for (const feature of ["liga", "calt", "clig"]) assert.match(editor, new RegExp(`"${feature}"\\s+0`), feature)
 })
 
+test("the suggested words stand above the box, out of its flow: they never make it taller", () => {
+	const row = rule(".pbx-suggest")
+	assert.match(row, /position:\s*absolute/)
+	assert.match(row, /bottom:\s*calc\(100%/)
+	assert.ok(!/\.pbx-layer[^{]*\.pbx-suggest/.test(css), "no rule places the pills in the text's layer")
+	assert.ok(!/min-height:[^;]*suggest/.test(css), "no height reserved for them")
+})
+
 test("in a conversation, no send button but for a message edited; the record button never steps aside", () => {
 	assert.match(rule('.pbx[data-look="bubble"] .pbx-record[hidden],\n.pbx[data-look="bubble"]:not([data-tools="none"]) .pbx-send,\n.pbx[data-look="bubble"][data-tools="none"]:not([data-ready]) .pbx-send'), /display:\s*none/)
 	assert.ok(!/\[data-ready\][^{,]*\.pbx-record\s*[,{]/.test(css), "no rule hides the record button once there is something to send")

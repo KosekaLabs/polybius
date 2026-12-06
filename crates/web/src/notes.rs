@@ -381,10 +381,6 @@ fn prompt(message: &str, default: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn confirm(message: &str) -> bool {
-    web_sys::window().and_then(|w| w.confirm_with_message(message).ok()).unwrap_or(false)
-}
-
 /// Reloads the tree of the conversation open. A direct conversation has none: the pane stays made while one is open
 /// (it went back to the chat), and asks for nothing.
 fn load_tree(store: Store, channel_id: Id) {
@@ -636,7 +632,7 @@ pub fn Folder() -> View {
             store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
             return;
         }
-        if !confirm(&trf("Delete {path}? This cannot be undone.", &[("path", &path)])) {
+        if !crate::ui::confirm(&trf("Delete {path}? This cannot be undone.", &[("path", &path)])) {
             return;
         }
         spawn_local(async move {
@@ -662,7 +658,7 @@ pub fn Folder() -> View {
             store.notice.set(Some(tr("The note open is still saving. Try again in a moment.").into()));
             return;
         }
-        if !confirm(&trf("Archive {path}? It leaves the repository and is kept in the server's archive.", &[("path", &path)])) {
+        if !crate::ui::confirm(&trf("Archive {path}? It leaves the repository and is kept in the server's archive.", &[("path", &path)])) {
             return;
         }
         spawn_local(async move {

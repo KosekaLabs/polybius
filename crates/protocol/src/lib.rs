@@ -76,6 +76,58 @@ impl Theme {
     }
 }
 
+/// The harnesses Polybius runs its agents through: Claude Code, with a Claude subscription; Polybius's own, with a model
+/// of an API; OpenAI's Codex, with a ChatGPT account, and Google's Antigravity, with a Google account, both driven
+/// through the server's bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HarnessKind {
+    ClaudeCode,
+    Polybius,
+    Codex,
+    Antigravity,
+}
+
+impl HarnessKind {
+    /// Every harness, in the order the settings list them.
+    pub const ALL: [HarnessKind; 4] =
+        [HarnessKind::Polybius, HarnessKind::ClaudeCode, HarnessKind::Codex, HarnessKind::Antigravity];
+
+    /// How the setting keeps it.
+    pub fn id(self) -> &'static str {
+        match self {
+            HarnessKind::ClaudeCode => "claude-code",
+            HarnessKind::Polybius => "polybius",
+            HarnessKind::Codex => "codex",
+            HarnessKind::Antigravity => "antigravity",
+        }
+    }
+
+    /// Its name, as people read it.
+    pub fn name(self) -> &'static str {
+        match self {
+            HarnessKind::ClaudeCode => "Claude Code",
+            HarnessKind::Polybius => "Polybius",
+            HarnessKind::Codex => "Codex",
+            HarnessKind::Antigravity => "Antigravity",
+        }
+    }
+
+    /// The account it is signed in to, as people read it (none for Polybius's own, which works with a provider's key).
+    pub fn account(self) -> Option<&'static str> {
+        match self {
+            HarnessKind::ClaudeCode => Some("Claude"),
+            HarnessKind::Polybius => None,
+            HarnessKind::Codex => Some("ChatGPT"),
+            HarnessKind::Antigravity => Some("Google"),
+        }
+    }
+
+    /// The harness kept as `id`, if it is one.
+    pub fn of(id: &str) -> Option<HarnessKind> {
+        HarnessKind::ALL.into_iter().find(|kind| kind.id() == id.trim())
+    }
+}
+
 /// Whether a theme is shown light, dark, or as the system says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2218,7 +2270,7 @@ pub enum Event {
         available: bool,
     },
     /// An update or a rollback of Polybius started, whoever started it (sent to those who may update, in every
-    /// workspace): the settings' Updates section follows it from then on.
+    /// workspace): the Server view's Updates card follows it from then on.
     UpdateUnderWay,
     /// The channels' order changed, or a channel joined it (sent to each person with their own channels in it).
     ChannelOrder(ChannelOrder),
@@ -3102,10 +3154,7 @@ pub struct EditAgentsAtOnce {
     pub limit: Option<u32>,
 }
 
-/// The limits its menu offers beside "Unlimited"; the server takes any from 1 up (another kept shows in the menu too).
-pub const AGENTS_AT_ONCE: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-
-/// A commit of Polybius's source, as the Updates section shows it: its id, its message's first line, its author and
+/// A commit of Polybius's source, as the Updates card shows it: its id, its message's first line, its author and
 /// when it was made (empty, or none, when they are not known yet).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCommit {
@@ -3419,9 +3468,14 @@ pub struct AgentSetup {
     pub efforts: Vec<Choice>,
     pub works: bool,
     pub problem: Option<String>,
-    /// Whether it is signed in to Claude on its own (always, for an API), and whether an admin can sign it in here.
+    /// Whether it is signed in to its harness's account on its own (always, for an API), whether an admin can sign it
+    /// in here, and out; and that account's name (`Claude`, `ChatGPT`, `Google`; none for an API).
     pub signed_in: bool,
     pub can_sign_in: bool,
+    #[serde(default)]
+    pub can_sign_out: bool,
+    #[serde(default)]
+    pub account: Option<String>,
     /// Its account.
     pub id: Id,
     /// Whether it is the workspace's first agent, the one the server's configuration sets up: its handle is the
@@ -3453,14 +3507,17 @@ pub struct RemoveAgent {
     pub erase_memory: bool,
 }
 
-/// What `POST /api/agents/{id}/sign-in` answers: Claude's page where an admin signs the agent in, and gets the code to
-/// give back.
+/// What `POST /api/agents/{id}/sign-in` answers: the page where an admin signs the agent in to its harness's account
+/// (Claude's and Google's give a code to paste back; OpenAI's takes Codex's `code`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSignIn {
     pub url: String,
+    /// Codex's one-time code, to enter on OpenAI's page (the other pages give a code to paste back instead).
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
-/// What `POST /api/agents/{id}/sign-in/code` takes: the code Claude's page gave.
+/// What `POST /api/agents/{id}/sign-in/code` takes: the code Claude's or Google's page gave (empty for Codex).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentCode {
     pub code: String,

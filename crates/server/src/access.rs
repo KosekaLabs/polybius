@@ -207,25 +207,28 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
     Ok(())
 }
 
-/// Tells each party of every workspace whose powers may have changed what they hold now (`Event::PowersChanged`, to them
-/// alone): the powers over the server reach every workspace.
-pub async fn tell_powers(state: &AppState) {
+/// Tells `person`, whose powers changed, what they hold now (`Event::PowersChanged`, to them alone) and whether their
+/// Server pill shows an update's mark (`Event::UpdateAvailable`), in every workspace they are in: the powers over the
+/// server reach every workspace. (No one else's page is told: theirs did not change.)
+pub async fn tell_powers(state: &AppState, person: Id) {
     for workspace in state.install().all() {
-        tell_powers_in(&workspace).await;
+        tell_powers_in(&workspace, person).await;
     }
     // (A state the installation does not serve: a test's, or the command line's.)
     if state.install().by_id(state.workspace.id).is_none() {
-        tell_powers_in(state).await;
+        tell_powers_in(state, person).await;
     }
 }
 
 /// `tell_powers`, in one workspace.
-async fn tell_powers_in(state: &AppState) {
+async fn tell_powers_in(state: &AppState, person: Id) {
     let (Ok(grants), Ok(users)) = (grants(&state.db).await, all_users(&state.db).await) else { return };
+    let Some(user) = users.iter().find(|u| u.id == person) else { return };
     let parties = Parties::of(&users);
-    for user in &users {
-        state.live.send(Some(vec![user.id]), Event::PowersChanged(powers_from(&grants, &parties, user.id)));
-    }
+    state.live.send(Some(vec![person]), Event::PowersChanged(powers_from(&grants, &parties, person)));
+    // (Their Server pill's mark follows, on or off, in this workspace as in every other: one taken back never comes
+    // back stale with the power.)
+    state.live.send(Some(vec![person]), Event::UpdateAvailable { available: crate::updates::mark_for(user) });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -280,7 +283,7 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
         told.push(user.id);
     }
     state.live.send(Some(told), Event::AdminsChanged(admins.iter().map(|a| a.id).collect()));
-    tell_powers(state).await;
+    tell_powers(state, user.id).await;
     Ok(admins)
 }
 
@@ -340,8 +343,6 @@ pub async fn set_head(state: &AppState, user: &User, on: bool) -> ApiResult<User
     let user = user_by_id(&state.db, user.id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} a head", user.username, if on { "is now" } else { "is no longer" });
     state.live.send_all(Event::UserUpdated(user.clone()));
-    // (Passing watching on goes with being a head.)
-    tell_powers(state).await;
     Ok(user)
 }
 

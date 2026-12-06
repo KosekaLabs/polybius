@@ -88,9 +88,12 @@ where
             return Ok(Delivered::Joined);
         }
         // (Its session's process starting for a request there, not live yet, takes the words once it is: what is told
-        // goes into the session then.)
+        // goes into the session then. A request waiting for a place among the agents at work is not starting: the
+        // words wait for a place of their own, below, rather than for its wait to end.)
         let starting = !crate::resident::is_live(seat.agent)
-            && crate::jobs::snapshot().iter().any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id);
+            && crate::jobs::snapshot()
+                .iter()
+                .any(|job| (job.channel_id, job.thread_root) == place && job.user_id == agent.id && !job.queued);
         if !starting {
             break;
         }
@@ -103,7 +106,7 @@ where
 }
 
 /// `deliver`, into the agent's one session (`config`: its configuration), and how it went logged (`what`: what it is
-/// told).
+/// told). Answers whether it was told.
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_as_work(
     state: &AppState,
@@ -115,14 +118,46 @@ pub async fn deliver_as_work(
     words: &(dyn Fn(bool) -> String + Sync),
     wait: Duration,
     what: &str,
-) {
-    let run = async |c: &Channel, job: Job, w: &str| in_session(state, config, agent, person, c, job, w).await;
+) -> bool {
+    deliver_as_work_while(state, config, agent, person, channel, thread_root, words, wait, what, &|| true).await
+}
+
+/// `deliver_as_work`, unless what it tells of is over by the time a turn would begin for it (`still`: whether it holds
+/// yet, asked then): an agent waiting for a place may have done meanwhile what it was to be told of. Answers whether it
+/// was told, or had no need to be.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_as_work_while(
+    state: &AppState,
+    config: &Agent,
+    agent: &User,
+    person: &User,
+    channel: &Channel,
+    thread_root: Option<Id>,
+    words: &(dyn Fn(bool) -> String + Sync),
+    wait: Duration,
+    what: &str,
+    still: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let run = async |c: &Channel, job: Job, w: &str| {
+        if !still() {
+            tracing::info!("{} is not told {what}: it no longer holds", agent.username);
+            return Ok(());
+        }
+        in_session(state, config, agent, person, c, job, w).await
+    };
     match deliver(state, agent, person, channel, thread_root, words, wait, run).await {
         Ok(Delivered::Joined) => tracing::info!("{} is told in its session {what}", agent.username),
         Ok(Delivered::Ran) => tracing::info!("{} was told {what}", agent.username),
-        Ok(Delivered::Skipped) => tracing::info!("{} is not told {what}: its session was still starting", agent.username),
-        Err(problem) => tracing::warn!("{} could not be told {what}: {problem}", agent.username),
+        Ok(Delivered::Skipped) => {
+            tracing::info!("{} is not told {what}: its session was still starting", agent.username);
+            return false;
+        }
+        Err(problem) => {
+            tracing::warn!("{} could not be told {what}: {problem}", agent.username);
+            return false;
+        }
     }
+    true
 }
 
 /// Gives the agent's one session `words` of Polybius's (logged as `told`) for `person` in `channel`'s place, with `job`

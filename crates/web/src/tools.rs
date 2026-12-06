@@ -1,6 +1,6 @@
 //! The Tools card of the server's settings (the admins only): the tools that come with Polybius, which its agents'
 //! containers are given (Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code always,
-//! Polybius needing them; ffmpeg and Tailscale from the system's packages), each with its version in use and a switch
+//! Polybius needing them; Codex and Antigravity once an agent works through one; ffmpeg and Tailscale from the system's packages), each with its version in use and a switch
 //! (those always there say so instead), a key for those that take one (sealed on the server, only its hint ever shown
 //! again, and used only outside the containers), when their versions were last checked, and an update now.
 

@@ -1,9 +1,10 @@
-//! The Updates section of the settings (the admins, and those an admin lets update): the version running, whether an
-//! update is out (its new commits, or the release) or a newer version, the last check and a check now, an update
-//! (followed step by step, through the server's restart) and a rollback, the last notice; then where updates come from
-//! (the project's releases, or developer mode's git source: the admins' to change), what is followed there (a version,
-//! a tag, and in developer mode `dev` or another branch), and for the admins, who else may update. When Polybius cannot replace its own files (a package manager installed it), it
-//! only says an update is out, and how to get it.
+//! The Updates card of the Server view's settings (the admins, and those an admin lets update): the version running,
+//! whether an update is out (its new commits, or the release) or a newer version, the last check and a check now, an
+//! update (followed step by step, through the server's restart) and a rollback, the last notice; then where updates
+//! come from (the project's releases, or developer mode's git source: the admins' to change), what is followed there (a
+//! version, a tag, and in developer mode `dev` or another branch), and for the admins, who else may update. When
+//! Polybius cannot replace its own files (a package manager installed it), it only says an update is out, and how to
+//! get it.
 
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{EditUpdates, Id, UpdateCommit, UpdateGrant, UpdateMode, UpdateState, Updates, User, access::Act};
@@ -25,7 +26,7 @@ const POLL: u32 = 2_000;
 const AWAY_LIMIT: u32 = 90;
 /// How many of the new commits are shown.
 const SHOWN: usize = 8;
-/// The id of the Updates section in the settings.
+/// The id of the Updates card in the settings.
 pub const UPDATES: &str = "updates";
 
 /// A commit as people read it: its first seven characters.
@@ -76,7 +77,7 @@ fn grant(store: Store, id: Id, on: bool) {
     });
 }
 
-/// A party's "May update" switch (an admin only), saved at once. The Updates section and the Agents and Members cards
+/// A party's "May update" switch (an admin only), saved at once. The Updates card and the Agents and Members cards
 /// show the same switch, so each follows the others.
 pub(crate) fn update_switch(store: Store, id: Id) -> View {
     let on = create_selector(move || store.user(id).is_some_and(|u| u.may_update));
@@ -177,7 +178,7 @@ fn follow_choices(names: &[String], releases: bool) -> Vec<Choice<String>> {
     choices
 }
 
-/// The Updates section (the admins, and those an admin lets update).
+/// The Updates card (the admins, and those an admin lets update).
 pub fn updates_card(store: Store) -> View {
     let info = create_signal(None::<Updates>);
     // The server did not answer while an update was followed: it is restarting.

@@ -720,7 +720,7 @@ pub fn here(store: Store, channel_id: Id, thread_root: Option<Id>) -> View {
     });
     // (Over the message box's blur past its top edge, which would blur it: `prompt.css`, `.pbx-band`.)
     view! {
-        div(class="relative z-[3]", aria-live="polite") {
+        div(class="over-box relative z-[3]", aria-live="polite") {
             (match words.get_clone() {
                 Some(text) => view! {
                     div(class="spawn mb-1/2 flex items-center gap-1/2 pl-2 text-xs text-muted") {

@@ -18,8 +18,8 @@ Cards from before agents worked unrestricted (a command, a file change or a plan
 
 ## How a card waits
 
-No card expires: each waits, with its Approve and Deny, until someone who may decide does, through the end of the work and restarts, and the decision takes effect at once. The agent is told what became of it, where it was asked. An agent's `requests` tool lists its requests and what became of them.
+No card expires: each waits, with its Approve and Deny, until someone who may decide does, through the end of the work and restarts, and the decision takes effect at once. One exception: an agent that proposes a new version of a file while its own proposal for that same file still waits replaces it. The waiting card says "Replaced", and the new one, posted right after it, carries both changes, merged as git merges them: where the two clash, the newer stands, every other change of the older one is kept, and the new card says so. So one agent never has two cards waiting for one file, which approved one after the other could clash. Another agent's proposal for the same file stays its own card; approved after the first, it is merged into what the first wrote. The agent is told what became of an approved or denied card, where it was asked. An agent's `requests` tool lists its requests and what became of them.
 
 ## Waiting for you
 
-Every open card a person may decide shows in their **Waiting for you** view, a pill in the sidebar below the Server pill while one waits, so nothing waits unseen in a conversation they have not opened.
+Every open card a person may decide shows in their **Waiting for you** view, a pill in the sidebar below the Search pill while one waits, so nothing waits unseen in a conversation they have not opened.

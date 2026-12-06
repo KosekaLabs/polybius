@@ -20,10 +20,15 @@ async function test(name, body) {
 
 const fileOf = (n) => ({key: `k${n}`, name: `f${n}.png`, mime: "image/png", size: 10, kind: "image", url: ""})
 
-function mount(P, text) {
+// A file's identifier, as the server gives it: the file once numbered `n`, as a test names one.
+const fileId = (n) => `file${String(n).padStart(8, "0")}`
+
+const voiceOf = (n, ms = 76000) => ({key: `v${n}`, id: fileId(n), name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
+
+function mount(P, text, given = null) {
 	const O = P.OBJECT
 	text = text.replaceAll("@F", O)
-	const files = [...text].filter((c) => c === O).map((_, i) => fileOf(i))
+	const files = given ?? [...text].filter((c) => c === O).map((_, i) => fileOf(i))
 	const host = new FakeElement("div")
 	const changes = []
 	const box = P.window.polybiusPrompt.mount(host, {initial: {text, files}, onChange: (content) => changes.push(content)})
@@ -377,6 +382,106 @@ await test("a chip has no ×; a tap picks it and shows its preview, and a second
 	assert.equal(b.content(), "ab@Fcd")
 })
 
+await test("a voice message picked is never typed over: every keyboard types after it, and only Delete or Backspace takes it", async () => {
+	let hooks = null
+	const voice = () => [voiceOf(0)]
+	const tapped = (b) => {
+		const chip = b.editor.querySelector(".pbx-chip")
+		b.editor.dispatch("touchstart", {target: chip, touches: [{clientX: 5, clientY: 5}]})
+		b.editor.dispatch("touchend", {target: chip, touches: []})
+		b.flush()
+		assert.deepEqual(b.caret(), {anchor: 2, focus: 3}, "picked")
+	}
+	// A computer's key, the phone's own keyboard (no keys, only what it types), a paste, a line broken.
+	for (const [how, act, made] of [
+		["a key", (b) => (b.key("k"), b.type("k")), "ab@F kcd"],
+		["the phone's keyboard", (b) => b.type("k"), "ab@F kcd"],
+		["a paste", (b) => b.editor.dispatch("paste", {clipboardData: {files: [], types: ["text/plain"], getData: () => "k"}}), "ab@F kcd"],
+		["a line broken", (b) => b.editor.dispatch("beforeinput", {inputType: "insertParagraph", data: null, isComposing: false, getTargetRanges: () => []}), "ab@F \ncd"],
+		// (An input method: its key first, then a composition, which nothing stops, typed where the selection is.)
+		["a composition", (b) => {
+			b.editor.dispatch("keydown", {key: "Unidentified", keyCode: 229, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false})
+			b.editor.dispatch("compositionstart", {})
+			b.editor.dispatch("beforeinput", {inputType: "insertCompositionText", data: "k", isComposing: true, getTargetRanges: () => []})
+			const node = selection.focusNode
+			const offset = selection.focusOffset
+			assert.equal(node.nodeType, 3, "composed in the text after it")
+			node.data = node.data.slice(0, offset) + "k" + node.data.slice(offset)
+			selection.collapse(node, offset + 1)
+			b.editor.dispatch("input", {isComposing: true})
+			b.editor.dispatch("compositionend", {})
+		}, "ab@F kcd"],
+		// (A phone's keyboard's Backspace: its key is an input method's too, then the deletion takes the voice message.)
+		["a phone's Backspace", (b) => {
+			b.editor.dispatch("keydown", {key: "Unidentified", keyCode: 229, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false})
+			b.remove("deleteContentBackward")
+		}, "ab cd"],
+		// (Dropped text, carried in its transfer.)
+		["a drop", (b) => b.editor.dispatch("beforeinput", {inputType: "insertFromDrop", data: null, dataTransfer: {getData: () => "k"}, isComposing: false, getTargetRanges: () => []}), "ab@F kcd"],
+	]) {
+		const b = mount(linux, "ab@F cd", voice())
+		tapped(b)
+		act(b)
+		await new Promise((done) => setTimeout(done))
+		b.flush()
+		assert.equal(b.content(), made, `the voice message kept, typed over by ${how}`)
+		b.box.destroy()
+	}
+	// Polybius's own keyboard: a letter, a word corrected, a tab, Enter; each after the file.
+	linux.window.polybiusKeyboard = {wanted: () => true, show: (given) => (hooks = given), hide() {}}
+	try {
+		for (const [how, act, made] of [
+			["a letter", () => hooks.insert("k"), "ab@F kcd"],
+			["a word replaced", () => hooks.replace(0, 0, "ok"), "ab@F okcd"],
+			["a tab", () => hooks.tab(), "ab@F \tcd"],
+			["Enter", () => hooks.enter(), "ab@F \ncd"],
+		]) {
+			hooks = null
+			const b = mount(linux, "ab@F cd", voice())
+			if (!hooks) b.editor.dispatch("focus", {})
+			tapped(b)
+			assert.deepEqual({...hooks.text()}, {before: "ab" + linux.OBJECT + " ", after: "cd", code: false}, "the keyboard told the caret after it")
+			act()
+			b.flush()
+			assert.equal(b.content(), made, `the voice message kept, typed over by Polybius's keyboard (${how})`)
+			b.box.destroy()
+		}
+		// Its arrows leave it on the side they move to, as a computer's do.
+		for (const [steps, at] of [[1, 3], [-1, 2], [2, 4]]) {
+			hooks = null
+			const b = mount(linux, "ab@F cd", voice())
+			if (!hooks) b.editor.dispatch("focus", {})
+			tapped(b)
+			assert.ok(hooks.move(steps))
+			assert.equal(b.at(), at, `moved by ${steps}`)
+			b.box.destroy()
+		}
+		// Backspace takes it, as Delete does.
+		hooks = null
+		const b = mount(linux, "ab@F cd", voice())
+		if (!hooks) b.editor.dispatch("focus", {})
+		tapped(b)
+		hooks.backspace(false)
+		b.flush()
+		assert.equal(b.content(), "ab cd")
+		b.box.destroy()
+	} finally {
+		delete linux.window.polybiusKeyboard
+	}
+	const b = mount(linux, "ab@F cd", voice())
+	tapped(b)
+	b.key("Delete")
+	b.remove("deleteContentForward")
+	assert.equal(b.content(), "ab cd")
+	b.box.destroy()
+	// Another file picked is a selection as any: typing replaces it.
+	const picture = mount(linux, "ab@F cd")
+	tapped(picture)
+	picture.type("k")
+	assert.equal(picture.content(), "abk cd")
+	picture.box.destroy()
+})
+
 await test("a finger on a file: Safari's own hold is kept from it, and a finger that moves first scrolls the text", () => {
 	const b = mount(linux, "ab@Fcd")
 	const chip = b.editor.querySelector(".pbx-chip")
@@ -511,11 +616,6 @@ await test("the record button says the record key, as the device has it, and onl
 
 // (Objects from the box's own realm, compared as plain data.)
 const plain = (value) => JSON.parse(JSON.stringify(value))
-
-// A file's identifier, as the server gives it: the file once numbered `n`, as a test names one.
-const fileId = (n) => `file${String(n).padStart(8, "0")}`
-
-const voiceOf = (n, ms = 76000) => ({key: `v${n}`, id: fileId(n), name: "voice.webm", mime: "audio/webm", size: 9, kind: "file", voice_ms: ms, transcript: "hello there"})
 
 // A box in a conversation's look, its callbacks heard: `heard` lists [name, ...arguments] as they come.
 function mountVoice(P, text, files, extra = {}) {
@@ -1357,25 +1457,102 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		await new Promise((done) => setTimeout(done, 520))
 		assert.deepEqual(asked, [])
 		assert.equal(shown(), null)
-		// Focused: asked after the pause, and shown, the likeliest in the middle; Tab and → are left alone in an empty
-		// box (Tab moves the focus on).
+		// Focused but empty, still nothing asked: Tab and → are left alone (Tab moves the focus on).
 		box.focus()
 		editor.dispatch("focus")
 		await new Promise((done) => setTimeout(done, 520))
-		assert.deepEqual(asked, [""])
-		box.offerSuggestion("", words(["Shall", "Shall"], ["Can", "Can"], ["We", "We"]))
-		assert.deepEqual(shown(), ["Can", "Shall", "We"])
-		assert.equal(likeliest(), "Shall")
+		assert.deepEqual(asked, [])
 		assert.ok(!key("Tab", 9).defaultPrevented)
 		assert.ok(!key("ArrowRight", 39).defaultPrevented)
 		assert.equal(box.getContent().text, "")
+		// Holding words, the caret at their end: asked after the pause, and shown, the likeliest in the middle.
+		box.setContent({text: "Hi ", files: []})
+		selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
+		document.dispatch("selectionchange")
+		await new Promise((done) => setTimeout(done, 520))
+		assert.deepEqual(asked, ["Hi "])
+		box.offerSuggestion("Hi ", words(["Shall", "Shall"], ["Can", "Can"], ["We", "We"]))
+		assert.deepEqual(shown(), ["Can", "Shall", "We"])
+		assert.equal(likeliest(), "Shall")
+		// (A screen reader is told the words, the likeliest first, and how to take them.)
+		const said = () => host.querySelector(".pbx-said")
+		assert.equal(said().getAttribute("aria-live"), "polite")
+		assert.equal(said().textContent, "Suggested: Shall, Can, We. Tab takes Shall, Escape puts them away.")
 		// (Blurred, they go; focused again, they are asked again.)
+		const tick = () => new Promise((done) => setTimeout(done))
 		editor.blur()
 		editor.dispatch("blur")
+		await tick()
 		assert.equal(shown(), null)
 		box.focus()
 		editor.dispatch("focus")
-		box.offerSuggestion("", words(["Shall", "Shall"], ["Sure", "Sure"]))
+		box.offerSuggestion("Hi ", words(["Shall", "Shall"], ["Can", "Can"]))
+		// (Blurred by a press elsewhere, they stay until it is released and its click has landed: what stands above
+		// them, the way back to the latest, would come down from under the pointer and lose the click.)
+		document.dispatch("pointerdown", {pointerType: "mouse", button: 0})
+		editor.blur()
+		editor.dispatch("blur")
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone under a press")
+		// (Nor by the change of the selection that follows the blur in some engines.)
+		document.dispatch("selectionchange")
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone under a press, the selection changed")
+		// (An element's blur passing through the window releases nothing: only the window's own.)
+		linux.window.dispatch("blur", {target: editor})
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone at the box's blur through the window")
+		document.dispatch("pointerup", {pointerType: "mouse"})
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone before the press's click")
+		await tick()
+		assert.equal(shown(), null)
+		// Each other way a press ends lets them go too: cancelled, the window's own blur, the button found up as the
+		// pointer moves; and the focus back in the box before it ends keeps them.
+		const pressedAway = async () => {
+			box.focus()
+			editor.dispatch("focus")
+			box.offerSuggestion("Hi ", words(["Shall", "Shall"], ["Can", "Can"]))
+			document.dispatch("pointerdown", {pointerType: "mouse", button: 0})
+			editor.blur()
+			editor.dispatch("blur")
+			await tick()
+			assert.deepEqual(shown(), ["Shall", "Can"], "the words gone under a press")
+		}
+		for (const [end, how] of [
+			[() => document.dispatch("pointercancel", {pointerType: "mouse"}), "cancelled"],
+			[() => linux.window.dispatch("blur"), "the window's blur"],
+			[() => document.dispatch("pointermove", {pointerType: "mouse", buttons: 0}), "the button found up"],
+		]) {
+			await pressedAway()
+			end()
+			await tick()
+			assert.equal(shown(), null, `the words kept once the press ended (${how})`)
+		}
+		await pressedAway()
+		document.dispatch("pointermove", {pointerType: "mouse", buttons: 1})
+		box.focus()
+		editor.dispatch("focus")
+		document.dispatch("pointerup", {pointerType: "mouse"})
+		await tick()
+		assert.deepEqual(shown(), ["Shall", "Can"], "the words gone, the focus back in the box")
+		// (Another button's press, or a finger's, holds nothing: they go a moment after the blur.)
+		for (const press of [{pointerType: "mouse", button: 2}, {pointerType: "touch", button: 0}]) {
+			document.dispatch("pointerdown", press)
+			editor.blur()
+			editor.dispatch("blur")
+			await tick()
+			assert.equal(shown(), null, `the words kept under a press of ${JSON.stringify(press)}`)
+			document.dispatch("pointerup", press)
+			box.focus()
+			editor.dispatch("focus")
+			box.offerSuggestion("Hi ", words(["Shall", "Shall"], ["Can", "Can"]))
+		}
+		editor.blur()
+		editor.dispatch("blur")
+		await tick()
+		box.focus()
+		editor.dispatch("focus")
+		box.offerSuggestion("Hi ", words(["Shall", "Shall"], ["Sure", "Sure"]))
 		assert.deepEqual(shown(), ["Shall", "Sure"], "of two, the likeliest first")
 		// Typed as they say: those that still fit stay; Tab takes the likeliest, a space after it.
 		// (`past`: the browser types it in itself, with no `beforeinput` first.)
@@ -1399,13 +1576,13 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		typedIn("Sh")
 		assert.deepEqual(shown(), ["Shall"])
 		assert.ok(key("Tab", 9).defaultPrevented)
-		assert.equal(box.getContent().text, "Shall ")
+		assert.equal(box.getContent().text, "Hi Shall ")
 		assert.equal(shown(), null)
 		// (A comma typed right after takes its space's place.)
 		typedIn(",")
-		assert.equal(box.getContent().text, "Shall, ")
+		assert.equal(box.getContent().text, "Hi Shall, ")
 		typedIn("!")
-		assert.equal(box.getContent().text, "Shall, !", "only right after the word taken")
+		assert.equal(box.getContent().text, "Hi Shall, !", "only right after the word taken")
 		// (The browser typing the comma in itself, past `beforeinput`: in the space's place all the same.)
 		box.setContent({text: "Shall ", files: []})
 		selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
@@ -1448,6 +1625,35 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 		assert.equal(shown(), null)
 		// With no words shown, Escape is left alone.
 		assert.ok(!key("Escape", 27).defaultPrevented)
+		// After some text, the screen reader is told Tab takes the likeliest, once since the box was focused (told so
+		// already, the words alone now); focused again, it is told again. Shift+Tab moves the focus back as ever.
+		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
+		assert.equal(said().textContent, "Suggested: Tomorrow.")
+		assert.ok(key("Escape", 27).defaultPrevented)
+		editor.dispatch("focus")
+		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
+		assert.equal(said().textContent, "Suggested: Tomorrow. Tab takes Tomorrow, Escape puts them away.")
+		assert.ok(!editor.dispatch("keydown", {key: "Tab", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 9}).defaultPrevented)
+		assert.deepEqual(shown(), ["Tomorrow"])
+		// While a voice message records, none show.
+		box.setRecording({state: "recording", label: "0:01"})
+		assert.equal(shown(), null)
+		assert.equal(said().textContent, "")
+		box.setRecording({state: "idle", label: ""})
+		// Full stops typed one after another after a word taken make an ellipsis in the space's place; so does the
+		// ellipsis character, and a full stop typed through `beforeinput` as through the browser itself.
+		for (const [marks, past, made] of [[["."], false, "Shall we. "], [[".", ".", "."], false, "Shall we... "], [["…"], false, "Shall we… "], [[".", "."], true, "Shall we.. "]]) {
+			box.setContent({text: "Shall ", files: []})
+			selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
+			document.dispatch("selectionchange")
+			box.offerSuggestion("Shall ", words(["we", "we"]))
+			assert.ok(key("Tab", 9).defaultPrevented)
+			for (const mark of marks) typedIn(mark, past)
+			assert.equal(box.getContent().text, made, `${marks.join("")}${past ? ", typed in by the browser" : ""}`)
+		}
+		box.setContent({text: "Shall you ?!", files: []})
+		selection.collapse(editor.firstChild ?? editor, (editor.firstChild ?? editor).data?.length ?? 0)
+		document.dispatch("selectionchange")
 		// Disabled: they go, and a click takes nothing.
 		box.offerSuggestion("Shall you ?!", words(["Tomorrow", " Tomorrow"]))
 		const offered = row.querySelector(".pbx-suggest-pill")
@@ -1464,21 +1670,49 @@ await test("suggested words are asked in a pause, shown as pills above the box, 
 	}
 })
 
-await test("a box holding only spaces is asked for suggested words as an empty one", async () => {
+await test("Polybius's keyboard's Tab takes the likeliest suggested word, as Tab does", () => {
+	let hooks = null
+	linux.window.polybiusKeyboard = {wanted: () => true, show: (given) => (hooks = given), hide() {}}
 	const host = new FakeElement("div")
-	const asked = []
-	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: " ", files: []}, onSuggest: (text) => asked.push(text)})
-	const row = host.querySelector(".pbx-suggest")
+	const box = linux.window.polybiusPrompt.mount(host, {initial: {text: "Shall ", files: []}, onSuggest: () => {}})
+	const editor = host.querySelector(".pbx-editor")
 	try {
 		box.setSuggesting(true)
 		box.focus()
-		host.querySelector(".pbx-editor").dispatch("focus")
-		await new Promise((done) => setTimeout(done, 520))
-		assert.deepEqual(asked, [" "])
-		box.offerSuggestion(" ", [{word: "Good", rest: "Good"}])
-		assert.deepEqual(row.hidden ? null : row.querySelectorAll(".pbx-suggest-pill").map((p) => p.textContent), ["Good"])
+		editor.dispatch("focus")
+		selection.collapse(editor.firstChild, editor.firstChild.data.length)
+		document.dispatch("selectionchange")
+		box.offerSuggestion("Shall ", [{word: "we", rest: "we"}])
+		assert.equal(host.querySelector(".pbx-suggest").hidden, false)
+		hooks.tab()
+		assert.equal(box.getContent().text, "Shall we ")
+		// (No words showing: a tab, typed.)
+		hooks.tab()
+		assert.equal(box.getContent().text, "Shall we \t")
 	} finally {
 		box.destroy()
+		delete linux.window.polybiusKeyboard
+	}
+})
+
+await test("an empty box, or one holding only spaces or a file, is never asked for suggested words", async () => {
+	for (const initial of [{text: "", files: []}, {text: " ", files: []}, {text: `${linux.OBJECT} `, files: [voiceOf(0)]}]) {
+		const host = new FakeElement("div")
+		const asked = []
+		const box = linux.window.polybiusPrompt.mount(host, {initial, onSuggest: (text) => asked.push(text)})
+		const row = host.querySelector(".pbx-suggest")
+		try {
+			box.setSuggesting(true)
+			box.focus()
+			host.querySelector(".pbx-editor").dispatch("focus")
+			await new Promise((done) => setTimeout(done, 520))
+			assert.deepEqual(asked, [], `asked for ${JSON.stringify(initial.text)}`)
+			// (Words offered all the same, the host answering late: none shows.)
+			box.offerSuggestion(initial.text, [{word: "Good", rest: "Good"}])
+			assert.equal(row.hidden, true, `shown for ${JSON.stringify(initial.text)}`)
+		} finally {
+			box.destroy()
+		}
 	}
 })
 
