@@ -1168,8 +1168,9 @@ async function steps(page) {
 			await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied here")
 			await other.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied on the other page")
 			// The other page reconnects (as a phone waking up does) and says again what it holds: the box here stays empty.
+			await other.eval(`window.e2eOld = true`)
 			await other.send("Page.reload")
-			await other.until(`!!document.querySelector(".pbx-editor")`, "the other page again", LOAD_MS)
+			await other.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the other page again", LOAD_MS)
 			await new Promise((done) => setTimeout(done, 1500))
 			assert.equal(await page.eval(`document.querySelector(".pbx-editor").textContent.trim()`), "", "the box here took an old copy back")
 		} finally {
@@ -1436,8 +1437,9 @@ async function steps(page) {
 			await sleep(1500)
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread again once left")
 			// After a reload too (as the server tells it).
+			await page.eval(`window.e2eOld = true`)
 			await page.send("Page.reload")
-			await page.until(`!!document.querySelector(".pbx-editor")`, "the page again", 30_000)
+			await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", LOAD_MS)
 			await sleep(1000)
 			// (Its row found once the page has settled: the sidebar is drawn again as the workspace comes.)
 			await partyRow(page, "Bo Builder", "bo")
@@ -2795,8 +2797,9 @@ async function steps(page) {
 		await api(page, "POST", `/api/channels/${channelId}/messages`, {body: `See [the message far back](/?m=${far.said.id}).`, thread_root: null})
 		// (The page loaded again, so that it holds only the latest messages, as one opened later would: those posted
 		// while it watched are all in it.)
+		await page.eval(`window.e2eOld = true`)
 		await page.send("Page.reload")
-		await page.until(`!!document.querySelector(".pbx-editor")`, "the page again", 30_000)
+		await page.until(`!window.e2eOld && !!document.querySelector(".pbx-editor")`, "the page again", LOAD_MS)
 		const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === "the message far back")`
 		await page.until(`!!${link}`, "the link to it, shown as a link")
 		await page.eval(`${link}.scrollIntoView({block: "center"})`)
