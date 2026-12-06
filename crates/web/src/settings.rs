@@ -1169,14 +1169,18 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                 ),
             };
             let through_api = setup.harness == "polybius";
-            // Its provider's models, asked once for each way its provider is set up.
+            let lists_models =
+                (through_api && setup.provider_kind.is_some()) || (setup.harness == "antigravity" && setup.signed_in);
+            // Its provider's or harness's models, asked once for each setup.
             let set_up = format!(
-                "{}|{}|{}",
+                "{}|{}|{}|{}|{}",
+                setup.harness,
+                setup.signed_in,
                 setup.provider_kind.as_deref().unwrap_or_default(),
                 setup.provider_url.as_deref().unwrap_or_default(),
                 setup.key_hint.as_deref().unwrap_or_default()
             );
-            if through_api && setup.provider_kind.is_some() && listed_for.get_clone_untracked().as_ref() != Some(&set_up) {
+            if lists_models && listed_for.get_clone_untracked().as_ref() != Some(&set_up) {
                 listed_for.set(Some(set_up.clone()));
                 listed.set(Vec::new());
                 unspoken.set(Vec::new());
@@ -1195,6 +1199,11 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                         Err(e) => store.fail(e),
                     }
                 });
+            } else if !lists_models && listed_for.get_clone_untracked().is_some() {
+                listed_for.set(None);
+                listed.set(Vec::new());
+                unspoken.set(Vec::new());
+                listing_problem.set(None);
             }
             let models = if setup.models.is_empty() {
                 // Any model the backend (or the provider) knows, written out; a provider's own are offered as one types.
@@ -1219,7 +1228,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     view! { p(class="hint") { (said) } }
                 };
                 let problem = move || match listing_problem.get_clone() {
-                    Some(problem) if through_api => {
+                    Some(problem) if lists_models => {
                         // (The problem is the server's, in its words.)
                         let said = trf("Its models could not be listed: {problem}.", &[("problem", &problem)]);
                         view! { p(class="hint") { (said) } }

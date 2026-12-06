@@ -101,13 +101,23 @@ impl Acp {
     fn opened(&mut self, result: &Value, peer: &mut Peer, out: &mut Out) {
         let Some(session) = self.session.clone() else { return };
         if let Some(model) = self.config.model.clone() {
-            let offered = result["models"]["availableModels"].as_array().is_some_and(|m| !m.is_empty());
-            if offered {
-                let id = peer.request("session/set_model", json!({ "sessionId": session, "modelId": model }));
+            let available = result["models"]["availableModels"].as_array();
+            let exact = available.and_then(|list| {
+                list.iter().find_map(|m| {
+                    let id = m["modelId"].as_str()?;
+                    let name = m["name"].as_str().unwrap_or_default();
+                    (id.eq_ignore_ascii_case(&model) || name.eq_ignore_ascii_case(&model)).then(|| id.to_owned())
+                })
+            });
+            if let Some(model_id) = exact {
+                let id = peer.request("session/set_model", json!({ "sessionId": session, "modelId": model_id }));
                 self.asked.insert(id, Asked::Other);
             } else if let Some((option, value)) = config_option(result, "model", &model) {
                 let params = json!({ "sessionId": session, "configId": option, "value": value });
                 let id = peer.request("session/set_config_option", params);
+                self.asked.insert(id, Asked::Other);
+            } else if available.is_some_and(|m| !m.is_empty()) {
+                let id = peer.request("session/set_model", json!({ "sessionId": session, "modelId": model }));
                 self.asked.insert(id, Asked::Other);
             } else {
                 out.fault(&format!("Antigravity offers no model {model}: it works with its own default"));

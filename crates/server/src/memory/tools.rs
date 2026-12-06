@@ -45,36 +45,19 @@ pub fn listing() -> Vec<Value> {
     vec![
         json!({
             "name": "remember",
-            "description": "Keeps something in your memory, for the person you work for. A `fact` is what is true now, \
-                under a key (`release.day`, `bo.language`): writing the same key again replaces its text (the old one \
-                kept in its history); without a key, a close fact already kept is shown back first, to replace (call \
-                again with its key) or keep both (`new` true). An `episode` is what happened (who, when, where): never \
-                changed, a correction is a new one. A `skill` is how something is done here, under a \
-                slug (its key): written again, it replaces. The audience is the conversation's by default: private \
-                to the person in a direct conversation, the channel's in a channel. A memory for the whole workspace \
-                waits for a head to accept it when the person you work for is not one. Answers its id.",
+            "description": "Saves a `fact` (keyed, replaceable), `episode` (event log), or `skill` (slugged Markdown guide) to memory. Default audience is the current conversation. Returns memory id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["episode", "fact", "skill"], "description": "A `fact` (true now, \
-                        under a key), an `episode` (what happened) or a `skill` (how something is done here)." },
-                    "text": { "type": "string", "description": "What to remember, plainly: 4,000 characters at most (a \
-                        skill's Markdown, 16,000)." },
-                    "key": { "type": "string", "description": "A fact's key or a skill's slug: letters, digits, dots, \
-                        hyphens and underscores (`project.release.status`, `deploy-the-website`); an episode has none." },
-                    "summary": { "type": "string", "description": "A skill's one line saying what it is for (its first \
-                        line if not given)." },
-                    "about": { "type": "string", "description": "Whom it is about, as @username: they can always see, \
-                        correct and erase it." },
-                    "audience": { "type": "string", "description": "Who may recall it: `workspace` (everyone), `channel` \
-                        (this channel's members) or `#name` (a channel's), `member` (only the person you work for), \
-                        or `agent` (your own notes, recalled whoever you work for). Not given: the conversation's." },
-                    "pin": { "type": "boolean", "description": "A fact always in your core (for its audience)." },
-                    "due": { "type": "string", "description": "When a commitment comes due, in UTC (`2026-11-20 09:00`): \
-                        it shows in your core from then on, and Polybius wakes you then, once, where you write it (to \
-                        be woken when you wait on something no notice will tell you of)." },
-                    "new": { "type": "boolean", "description": "true: keep this fact beside a close one, rather than be \
-                        shown it." },
+                    "kind": { "type": "string", "enum": ["episode", "fact", "skill"], "description": "Memory kind." },
+                    "text": { "type": "string", "description": "Content (<=4,000 chars; skills <=16,000)." },
+                    "key": { "type": "string", "description": "Fact key or skill slug (none for episodes)." },
+                    "summary": { "type": "string", "description": "One-line skill summary." },
+                    "about": { "type": "string", "description": "Subject `@username`." },
+                    "audience": { "type": "string", "description": "`workspace`, `channel`, `#name`, `member`, or `agent`." },
+                    "pin": { "type": "boolean", "description": "Pin fact in core memory." },
+                    "due": { "type": "string", "description": "UTC wake time (`YYYY-MM-DD HH:MM`)." },
+                    "new": { "type": "boolean", "description": "Keep beside a close existing fact." },
                 },
                 "required": ["kind", "text"],
             },

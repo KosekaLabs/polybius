@@ -1948,12 +1948,7 @@ pub fn fingerprint(reads_server: bool, offered: Offered) -> String {
 }
 
 /// What the request's `for` is, on every tool that reaches Polybius (see `with_for`).
-const FOR: &str = "The message of the request this call is for, its id (each notice names it): its person's rights, in \
-    its place. Without it, the one request open, else the one you work on now while it is open, else your own rights \
-    only; with several people's requests open, a call that acts for someone needs it. It names a request still open, or \
-    one answered in the last day (to follow it up; the one a job or a watch was set for, however long ago, in the turn \
-    its end begins), but update, terminal, the server tools, archive, release, location and a message in someone's name \
-    need one still open.";
+const FOR: &str = "Request message id this call acts for (from its notice); omit when one request is open, else own rights.";
 
 /// Every tool Polybius may give an agent, as the tool server lists them (those that read the server and the memory tools
 /// included: the self-test's longest launch, and the tests).
@@ -1988,73 +1983,48 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "read",
-            "description": "Reads a conversation you are in, oldest first: your direct conversation with a party, or a \
-                channel you are in, or a thread in either. Only what the person you work for can see too; and the \
-                archived channels the heads let you read. With `new`, what is new there since you last read it (your \
-                own messages included, and what you had read and was edited since): what a notice tells you of, with \
-                the arguments it gives. Without `new`, `before` or `through`, what is new if anything is, else the latest \
-                messages. \
-                Each message comes with its author, their role and the time, its files where you find them \
-                (`[attached: name, at path]`) and its voice messages' transcripts (timed blocks, a line each: \
-                `[0:12–0:31] what was said`, `[0:31–0:36] …` for a pause, the quiet at the start and end included; one \
-                block with no pause as its text alone). A message you had read and was \
-                edited since comes as how many times it was edited, not its text again: `edits` shows what changed \
-                (or ask with `whole` true for its text).",
+            "description": "Reads messages in a DM, channel, or thread (oldest first), with attachments and voice transcripts. Defaults to unread messages if any, else latest. Edited messages show edit count (`edits` or `whole: true` for full text).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "from": { "type": "string", "description": format!("Where to read: {place}.") },
-                    "thread": { "type": "string", "description": "A thread's first message id, to read that thread." },
-                    "new": { "type": "boolean", "description": "true: only what is new there since you last read it; \
-                        false: the latest messages, read or not." },
-                    "limit": { "type": "integer", "description": "How many messages, 50 if not given, at most 200 (with \
-                        `new`, the newest of what is new)." },
-                    "before": { "type": "string", "description": "Only messages older than this message (its id), to page back." },
-                    "through": { "type": "string", "description": "Only messages up to and including this one (its id): to \
-                        read from a message back." },
-                    "whole": { "type": "boolean", "description": "true: the whole text of messages you had read and \
-                        were edited since, too, not only how many times they were edited." },
+                    "from": { "type": "string", "description": format!("Where: {place}.") },
+                    "thread": { "type": "string", "description": "Thread root message id." },
+                    "new": { "type": "boolean", "description": "true: unread only; false: latest." },
+                    "limit": { "type": "integer", "description": "Max messages (default 50, max 200)." },
+                    "before": { "type": "string", "description": "Messages older than this id." },
+                    "through": { "type": "string", "description": "Messages up to and including this id." },
+                    "whole": { "type": "boolean", "description": "Include full text of edited messages." },
                 },
                 "required": ["from"],
             },
         },
         {
             "name": "search",
-            "description": "Finds the messages holding every word you give (in their text, or a voice message's \
-                transcript; letters' case aside), in one conversation you may read (`in`, as with `read`) or in every \
-                conversation and channel you are in, newest first. Each comes as `read` shows it, with where it is \
-                (`in`) and its thread, if it is in one: `read` takes it from there (with `through` its id, or \
-                `thread`). Marks nothing read.",
+            "description": "Finds messages containing all given words (text or voice transcript, case-insensitive), newest first. Marks nothing read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "The words to find, all of them, anywhere in a message \
-                        (8 at most): `release day`, `Ada passkey`." },
-                    "in": { "type": "string", "description": format!("Where to look, if in one place only: {place}.") },
-                    "limit": { "type": "integer", "description": "How many messages, 20 if not given, at most 50." },
-                    "before": { "type": "string", "description": "Only messages older than this message (its id), to page back." },
+                    "text": { "type": "string", "description": "Words to match (up to 8)." },
+                    "in": { "type": "string", "description": format!("Optional place: {place}.") },
+                    "limit": { "type": "integer", "description": "Max results (default 20, max 50)." },
+                    "before": { "type": "string", "description": "Only messages older than this id." },
                 },
                 "required": ["text"],
             },
         },
         {
             "name": "post",
-            "description": "Posts a short message as you at once, to a party (in your direct conversation with them, \
-                opened if needed) or in a channel the person you work for is in, in a thread if given: for one-off \
-                messages; answer through `draft` and `send`. When you pass a message on, say whom it is from; with \
-                `in_their_name`, it goes as the person you work for, when they ask you to write for them. At most 10 \
-                messages a minute, sent ones included. A clock time is written with its zone (`00:04 UTC`): one \
-                without is refused. Answers the message's id.",
+            "description": "Posts a short one-off message to a DM, channel, or thread (answer requests via `draft`+`send`). Clock times must include a zone (e.g. `00:04 UTC`). Returns message id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "description": format!("Where to post: {place}.") },
-                    "text": { "type": "string", "description": "The message, in Markdown." },
-                    "thread": { "type": "string", "description": "A thread's first message id, to answer in that thread." },
+                    "text": { "type": "string", "description": "Message in Markdown." },
+                    "thread": { "type": "string", "description": "Thread root message id." },
                     "wake": wake,
                     "in_their_name": {
                         "type": "boolean",
-                        "description": "true: posts it in the name of the person you work for, as they asked you to (only when they did, and only where they may write: a channel they are in, or their direct conversation with someone). It is their message (their name, the notifications as from them), shown as written by you for them. Only if they let the agents write for them (their settings).",
+                        "description": "true: post on behalf of the requester (when explicitly asked and permitted in their settings).",
                     },
                 },
                 "required": ["to", "text"],
@@ -2081,11 +2051,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "attach",
-            "description": "Adds a file to your draft in a place (made if there is none): a file in your own folders \
-                (your copies of the repositories, your inbox, your home), never through a link, 100 MB at most, 20 files \
-                a message at most. Each shows as a miniature (a picture, a video's frame, a document's page, or its \
-                kind's icon), sound as a player. Name it in your draft's words as `[attached: name]` where it goes, \
-                as `read` shows files: it stands there once sent; a file not named shows after the words.",
+            "description": "Attaches a file from your folders (<=100 MB, <=20 per message) to your draft. Reference it inline as `[attached: name]`.", 
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2113,12 +2079,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "terminal",
-            "description": "Reads one of the server's terminals, if an admin lets you (a setting of yours, with no \
-                card; else it is refused): one read-only snapshot of its last lines as plain text, its secret-looking \
-                values hidden, with the terminal's name and the time. Only when terminals are on and one is open or \
-                kept: a terminal whose shell ended (it exited, or Polybius restarted) stays readable as it last was, \
-                and says when it ended, until an admin deletes it. Read one only when the request needs what it shows, \
-                say exactly why, and never pass on a secret you read.",
+            "description": "Reads a read-only redacted snapshot of a server terminal (when permitted by admin). Give `reason`.", 
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2134,19 +2095,11 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "update",
-            "description": "Updates Polybius: installs what it follows (its newest release of a version, or a tag; in \
-                developer mode a build of its source's branch or tag, as set in Server → Settings → Updates), then restarts into the new version. Only when an admin lets you update \
-                and the person you work for has a terminal on the server (people update only from there), and not while a call is under way (a restart ends it) or your own \
-                subagents or background commands run. It starts in the background and answers at once; Polybius restarts only once \
-                your work ends, so after calling it, say that it started and end your turn at once (do not wait for it \
-                or check on it): once it is back, Polybius wakes you to carry on. Its notice says how it goes. With \
-                `after_turn`, it starts only once this turn ends and your commits of it are in, so that it takes them: \
-                call it last, then end your turn.",
+            "description": "Starts a Polybius server update in the background and restarts once your turn ends (admin/permitted only; not during calls or running jobs). End your turn after calling; Polybius wakes you when back.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "after_turn": { "type": "boolean", "description": "true: start it once this turn ends and its \
-                        commits are in (they come in only then), rather than now, from what is in already." },
+                    "after_turn": { "type": "boolean", "description": "true: start after this turn ends so its commits are included." },
                 },
             },
         },
@@ -2161,30 +2114,15 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "logs",
-            "description": "Reads a log by time, never by line: the workspace's (`workspace`, the default) or a \
-                channel's (`#name`). Each is kept by Polybius as one Markdown file a day (UTC), every entry under its \
-                moment, outside git: the workspace's in the workspace's folder, a channel's in its data folder's \
-                `logs/`. Polybius writes in them what happened: `work` (an agent's work beginning and ending, for whom, \
-                how it went), `notice` (what Polybius said in a conversation), `commits` (commits coming in), `card` \
-                (cards decided), `server` (updates, starts), `session` (compactions), `wake-up`, `voice` (transcriptions), \
-                `people` (joining, channels made), `settings`, `task` (tasks added, moved, done, dropped) and `error` \
-                (what went wrong: the workspace's error log); and `note`, what agents and people wrote (`log`), the project's history included. Gives the entries \
-                from `from` to `to`, oldest first, each with its moment, kind, who and where (the newest `last` if \
-                there are more). The workspace's shows only what is about the conversations the person you work for is \
-                in, unless they have a terminal on the server. To trace back what went on, and before you work in a \
-                channel: what was decided and done there.",
+            "description": "Reads workspace (`workspace`, default) or channel (`#name`) UTC log entries by time range, oldest first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "place": { "type": "string", "description": "`workspace` (the default), or `#channel`." },
-                    "from": { "type": "string", "description": "From when, in UTC: `2026-11-22 09:30`, or a day \
-                        (`2026-11-22`, from its start). A day before `to` if not given." },
-                    "to": { "type": "string", "description": "Until when, in UTC (a day: to its end). Now if not \
-                        given." },
-                    "kind": { "type": "string", "description": "Only entries of this kind (`note`, `work`, `notice`, \
-                        `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `task`, `error`)." },
-                    "last": { "type": "integer", "description": "At most so many entries, the newest of the span \
-                        (100 if not given, at most 500)." },
+                    "place": { "type": "string", "description": "`workspace` (default) or `#channel`." },
+                    "from": { "type": "string", "description": "Start UTC (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM`; default 24h before `to`)." },
+                    "to": { "type": "string", "description": "End UTC (default now)." },
+                    "kind": { "type": "string", "description": "Filter kind (`note`, `work`, `notice`, `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `task`, `error`)." },
+                    "last": { "type": "integer", "description": "Max entries (default 100, max 500)." },
                 },
             },
         },
@@ -2225,26 +2163,17 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "release",
-            "description": "Cuts a release of a channel's repository by the versioning its channel follows, for \
-                someone who may change that channel; never write a version or a version tag by hand. Phased \
-                Versioning (the default): `generation` cuts the next version branch (v1, v2…) from the main branch; \
-                `phase` with a `name` tags a version branch's last commit vN-name.0 (the name's first letter follows \
-                the last phase's: a first, after z a again); `revision` tags it vN-phase.i+1. Semantic Versioning: \
-                `major`, `minor`, `patch` tag the main branch's last commit vX.Y.Z. Before tagging, it sets the \
-                version in the root Cargo.toml (and Cargo.lock) and in the files .oyo.toml lists (`version-files`), \
-                in a commit on that branch. Merge what the release holds onto the branch first; `dry_run` says what \
-                it would make, making nothing.",
+            "description": "Cuts a release branch or tag for a channel repo (updates version files and tags; Phased: `generation`/`phase`/`revision`; SemVer: `major`/`minor`/`patch`). See `docs` for full rules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "channel": { "type": "string", "description": "The channel, `#name`." },
+                    "channel": { "type": "string", "description": "Channel `#name`." },
                     "action": { "type": "string", "enum": ["generation", "phase", "revision", "major", "minor", "patch"],
-                        "description": "What to cut: `generation`, `phase` or `revision` (Phased Versioning); `major`, \
-                        `minor` or `patch` (Semantic Versioning)." },
-                    "name": { "type": "string", "description": "The new phase's name (`phase`): lowercase letters." },
-                    "number": { "type": "integer", "description": "The generation's number (`generation`), if not the next." },
-                    "branch": { "type": "string", "description": "The version branch (`phase`, `revision`): its latest if not given." },
-                    "dry_run": { "type": "boolean", "description": "true: only say what it would make." },
+                        "description": "Release action." },
+                    "name": { "type": "string", "description": "Phase name (lowercase letters)." },
+                    "number": { "type": "integer", "description": "Generation number (default next)." },
+                    "branch": { "type": "string", "description": "Version branch (default latest)." },
+                    "dry_run": { "type": "boolean", "description": "true: preview only." },
                 },
                 "required": ["channel", "action"],
             },
@@ -2277,13 +2206,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "presence",
-            "description": "Whether a party is here, as everyone sees it in the sidebar (never where they are): \
-                online (active in the last five minutes), idle (connected, not active since: since when), available \
-                (an agent set up and ready, not at work), in another workspace (connected in another workspace of the server, and \
-                nothing more of it) or offline (when they were last online), the devices they are on, what they are doing (writing, and whether to you; \
-                recording; an agent thinking, or the kind of tool it uses: reading, editing, executing, searching, \
-                browsing, delegating, planning, remembering, memorizing, writing, working), an agent's subagents, and the calls \
-                under way (where and who, for those you may see; how many others). Without `party`, everyone.",
+            "description": "Shows online/idle/offline/available status, devices, activity, subagents, and active calls for `@party` or everyone.", 
             "inputSchema": {
                 "type": "object",
                 "properties": { "party": { "type": "string", "description": "A party, as @username." } },
@@ -2291,13 +2214,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "profile",
-            "description": "What a party's profile shows, for anyone, whatever channels you share with them: their \
-                name, username, role, whether an agent, bio and GitHub account; for a person, when they joined the \
-                workspace and who invited them; the channels they are in, with their role in each; a person's devices, \
-                each with its theme and mode and whether it is open; the commits that count as theirs over the last \
-                year (the contribution calendar's numbers: in all, the last 30 and 7 days, by project, the busiest day, \
-                the latest); and their time connected (the last 7 and 30 days and all that is kept, on a phone and on a \
-                computer, and by day over the last week).",
+            "description": "Returns a party's profile: name, role, bio, GitHub, channels, devices, commit stats, and screen time.", 
             "inputSchema": {
                 "type": "object",
                 "properties": { "party": { "type": "string", "description": "A party, as @username." } },
@@ -2306,13 +2223,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "may",
-            "description": "What a party may see and change, by Polybius's rules: check it before you tell someone \
-                something or change something for them. You are autonomous and work with your own rights, so whether \
-                the person asking may have what they ask is yours to check. In general: their role, whether they reach \
-                every channel (a head), their channels, whether they may update Polybius, and whether what you read of \
-                the server may be passed on to them. As asked: whether they see a conversation (`see`), may change a \
-                channel's repository (`change`), may know one of your memories (`memory`). The workspace's instructions \
-                may say more: follow them too.",
+            "description": "Checks a party's permissions: role, channels, update rights, and optionally `see`, `change`, or `memory` access.", 
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2327,13 +2238,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "session",
-            "description": "Where your one session stands: the requests open in it, whatever place (each with its \
-                message, to name as `for`, its place, who asked and since when) and the one your tools act for now; \
-                when its process started, its limit (the admin's setting), when it ends and the time left (you are told \
-                twenty minutes before to round things up), your subagents running (in all, and the most you may \
-                run), your background tasks, how full your context is (its tokens, its window, where your harness \
-                compacts it, and how often it did), when you next wake up on your own (your scheduled wake-ups), and \
-                an update or restart under way.",
+            "description": "Returns current session status: open requests (`for` ids), runtime/limit, subagents, context usage, wake-ups, and pending updates.", 
             "inputSchema": { "type": "object", "properties": {} },
         },
         {
@@ -2393,35 +2298,15 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "transcribe",
-            "description": "Speech written down by the server's model (Parakeet Redux, on its processor: nothing \
-                leaves the server), in the language spoken, which the model finds itself (some twenty-five European \
-                languages). Either a message's voice recordings heard again (`message` alone): one transcribed before \
-                by another model, or cut short, and this gives what was said; the message keeps its own transcript (its \
-                sender corrects theirs). Or any audio or video file (MP3, M4A, \
-                MP4, MOV, MKV, WebM, Ogg, WAV, AIFF, FLAC…): a message's file (`message` and `file`, its name as `read` \
-                shows it), or one in your folders or a channel's data folder (`path`, as your container shows it). \
-                A call answers within three minutes with what was heard by then (how much sound that is depends on \
-                the server: its processor, and how busy it is): a longer file \
-                (or a long stretch, an hour at most) takes several calls, its answer's `next` saying so and where to go \
-                on from (`from` \"12:34.56\", no word lost or repeated); `from` and `to` choose any stretch. Both come \
-                as timed blocks, a line each, their times first: `[0:12–0:31] what was said`, or `[0:31–0:36] …` for a \
-                pause, the quiet at the start and end included (`[0:00–0:04] …`): they span the whole stretch heard. \
-                A stretch with no speech at all comes back empty: no block, not even its quiet. Polybius keeps \
-                nothing of it: write the text wherever the work needs it, when the person you work for wants it kept. \
-                Only a message the person you work for can see too.",
+            "description": "Transcribes a message's voice recordings (`message`), a message audio/video file (`message`+`file`), or a local audio/video file (`path`) locally into timed blocks. Long files return `next` to continue via `from`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string", "description": "The message's id." },
-                    "file": { "type": "string", "description": "One of the message's files, by its name: an audio or \
-                        video file to transcribe (without it, the message's voice recordings)." },
-                    "path": { "type": "string", "description": "An audio or video file in your own folders (your \
-                        copies, your inbox, your home) or in a channel's data folder (read only ones too), as your \
-                        container shows it." },
-                    "from": { "type": ["number", "string"], "description": "Where to start in a file: seconds (`90`) or \
-                        `m:ss` / `h:mm:ss` (`1:30`, `12:34.56`), as an answer's `next` gives it. Its start if not given." },
-                    "to": { "type": ["number", "string"], "description": "Where to stop in a file, as `from`. Its end \
-                        (an hour after `from` at most) if not given." },
+                    "message": { "type": "string", "description": "Message id." },
+                    "file": { "type": "string", "description": "Attachment name (omit for voice messages)." },
+                    "path": { "type": "string", "description": "Container path to audio/video file." },
+                    "from": { "type": ["number", "string"], "description": "Start time (seconds or `m:ss`/`h:mm:ss`)." },
+                    "to": { "type": ["number", "string"], "description": "End time (up to 1h after `from`)." },
                 },
             },
         },
@@ -2474,13 +2359,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "requests",
-            "description": "Your requests and what became of them, newest first: your proposals for an AGENTS.md (the \
-                workspace's or a channel's) and your commits held for a head (and, from before agents worked \
-                unrestricted, what you asked to do as you worked and your reads of a terminal). Each with its id, \
-                what it asks, where, for whom, whether it waits or was approved or denied, by whom and when; a terminal's \
-                read approved then keeps its snapshot (ask for that request alone to read it). Cards never expire: what \
-                Polybius tells you of a decision, you find here too. Only those of work asked by the person you work for \
-                (all, for a head).",
+            "description": "Lists your approval cards/proposals (AGENTS.md proposals, held commits, terminal reads) and their outcomes, newest first.", 
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2493,64 +2372,37 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "task",
-            "description": "Changes one task of a ranked list (a channel's, or the workspace's for what is tied to no \
-                channel), for the person you work for: `add` puts in a new one, asked by them (last in the list: only \
-                the workspace's heads, or a channel's leads in its list, place one at a `rank`); `edit` gives it a new \
-                `title` or `text`; `move` gives it a new `rank` (heads and leads only); `start` says you are on it, \
-                `wait` that it waits (`waiting_on`: a person, a card, another agent), `open` that it waits its turn \
-                again; `patch` records a temporary solution that landed while the final one is still to come (`note`: what \
-                landed; `final`: the final solution; `agreed`: the message in which whoever asked agreed to it), the \
-                task staying in its list; `done` closes it once its work landed (`note`: what landed; `review`: what your subagent's \
-                review found and ran; refused until a subagent of yours ran to its end since the task began), `drop` \
-                takes it out unfinished (`note`: why, and who decided). Every change is told to the list's people and \
-                written in its log. Answers the task (its ID, rank and title, and `cite`: how to cite it to people, the \
-                ID as a link), with how many stay open and the first.",
+            "description": "Creates or updates a task in a channel or workspace list (`add`, `edit`, `move`, `start`, `wait`, `open`, `patch`, `done`, `drop`). `done` requires a completed subagent review. See `docs` for full rules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "patch", "done", "drop"],
-                        "description": "What to do." },
-                    "list": { "type": "string", "description": "For `add`: the list, `#channel` or `workspace`." },
-                    "task": { "type": "string", "description": "The task's ID (all but `add`), as `tasks` shows it: \
-                        letters and digits, never its rank." },
-                    "title": { "type": "string", "description": "What it is, in a few words (one line, 200 characters at \
-                        most)." },
-                    "text": { "type": "string", "description": "What is asked, in full, in Markdown (16,000 characters at \
-                        most): enough for whoever does it, without the conversation." },
-                    "rank": { "type": "integer", "description": "Its place (1: first), for `add` or `move`: heads and \
-                        leads only." },
-                    "message": { "type": "string", "description": "For `add`: the message it was asked in, as `read` gives \
-                        its id." },
-                    "waiting_on": { "type": "string", "description": "For `wait`: what it waits for, in a few words." },
-                    "note": { "type": "string", "description": "For `done`: what landed (commits, where it is, what is \
-                        left); for `patch`: what landed for now and what it leaves out; for `drop`: why, and who \
-                        decided." },
-                    "final": { "type": "string", "description": "For `patch`: the final, clean solution still to come." },
-                    "agreed": { "type": "string", "description": "For `patch`: the message in which whoever asked for \
-                        the task agreed to a temporary solution, as `read` gives its id." },
-                    "review": { "type": "string", "description": "For `done`: what your subagent's review found, what it \
-                        ran (the tests, the rehearsal) and what you changed after it." },
+                        "description": "Action." },
+                    "list": { "type": "string", "description": "For `add`: `#channel` or `workspace`." },
+                    "task": { "type": "string", "description": "Task ID (all but `add`; not rank)." },
+                    "title": { "type": "string", "description": "Short title (<=200 chars)." },
+                    "text": { "type": "string", "description": "Full Markdown spec (<=16,000 chars)." },
+                    "rank": { "type": "integer", "description": "1-based rank (`add`/`move`, heads/leads only)." },
+                    "message": { "type": "string", "description": "For `add`: asking message id." },
+                    "waiting_on": { "type": "string", "description": "For `wait`: blocker." },
+                    "note": { "type": "string", "description": "Summary for `done`, `patch`, or `drop`." },
+                    "final": { "type": "string", "description": "For `patch`: final clean solution still to come." },
+                    "agreed": { "type": "string", "description": "For `patch`: message id agreeing to the temp patch." },
+                    "review": { "type": "string", "description": "For `done`: subagent review findings, tests run, fixes." },
                 },
                 "required": ["action"],
             },
         },
         {
             "name": "tasks",
-            "description": "The tasks, in their order (1 first): a list's (`#channel`, or `workspace`), or every list the \
-                person you work for sees (the workspace's, then each channel's with tasks). Each with its ID, rank, \
-                title, how to cite it to people (`cite`: the ID as a link, the rank and the title), text (cut short \
-                past 600 characters: `task` for one whole), who asked and when, the message it came from, its state \
-                (open, under way, waiting and on what) and the agent on it; with `closed`, the latest done or dropped \
-                instead, with how each ended. Each list says whether that person may set its \
-                order (`may_rank`). Look at it before you start work, and after a compaction: the first open task is next.",
+            "description": "Lists ranked open tasks (or `closed: true` for recent done/dropped) in `#channel`, `workspace`, or all visible lists.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "list": { "type": "string", "description": "`#channel`, or `workspace`; not given: every list." },
-                    "task": { "type": "string", "description": "One task, whole, by its ID." },
-                    "closed": { "type": "boolean", "description": "true: the latest closed tasks (done or dropped)." },
-                    "limit": { "type": "integer", "description": "With `closed`: how many per list (50 if not given, at \
-                        most 200)." },
+                    "list": { "type": "string", "description": "`#channel`, `workspace`, or omit for all." },
+                    "task": { "type": "string", "description": "Single task ID for full text." },
+                    "closed": { "type": "boolean", "description": "true: recent done/dropped tasks." },
+                    "limit": { "type": "integer", "description": "Max per list when `closed` (default 50, max 200)." },
                 },
             },
         },
@@ -2588,23 +2440,14 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "job",
-            "description": "Starts a long command as a job: it runs in your container as this session does (the same \
-                folders and rights), at the lowest priority, apart from this session, so it lives on when the session's \
-                process ends or is cut, and through Polybius's restarts. Its output goes to a log in your files \
-                (`~/tmp/jobs/<number>.log`). When it ends, Polybius tells your session its exit code and the log's \
-                last lines, in the place you started it from, waking it if idle: no need to poll it or keep a background command \
-                alive. It runs 24 hours at most unless you say (`hours`, 7 days at most). Use it for what outlasts a \
-                turn (a training chain, a long build or test run); follow the project's rules for the graphics card.",
+            "description": "Starts a detached low-priority bash job that outlives session restarts, logs to `~/tmp/jobs/<id>.log`, and wakes your session when done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "The command, run by bash." },
-                    "purpose": { "type": "string", "description": "What it is for, in a few words: said back when \
-                        it ends, and in `jobs`." },
-                    "folder": { "type": "string", "description": "The folder it runs in, as your container shows \
-                        it: /workspace if not given." },
-                    "hours": { "type": "number", "description": "How long it may run before it is stopped: 24 if not \
-                        given, at most 168." },
+                    "command": { "type": "string", "description": "Bash command." },
+                    "purpose": { "type": "string", "description": "Short label." },
+                    "folder": { "type": "string", "description": "Working folder (default `/workspace`)." },
+                    "hours": { "type": "number", "description": "Max runtime in hours (default 24, max 168)." },
                 },
                 "required": ["command", "purpose"],
             },
@@ -2621,19 +2464,13 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "watch",
-            "description": "Waits for a path your container shows (a file or a folder: in your copies, the data \
-                folders, your home) to appear, change, disappear, or contain a text, and tells your session once it \
-                does, in the place you set it from, waking it if idle: instead of polling it with a background command. Polybius \
-                looks every few seconds; a watch fires once, and ends unfired after 24 hours unless you say (`hours`, \
-                7 days at most), and you are told then too. What already holds is said at once, and nothing is set.",
+            "description": "Watches a container path until it appears, changes, disappears, or contains `text`, waking your session once (instead of polling).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The path, as your container shows it (absolute, from \
-                        /workspace, or from `~`)." },
+                    "path": { "type": "string", "description": "Container path (`/workspace/...` or `~/...`)." },
                     "until": { "type": "string", "enum": ["appears", "changes", "disappears", "contains"],
-                        "description": "What to wait for: `contains` if `text` is given, else `changes` if the path is \
-                        there now, else `appears`. A folder changes when what it holds does." },
+                        "description": "Condition (defaults to `contains` if `text` set, else `changes`/`appears`)." },
                     "text": { "type": "string", "description": "For `contains`: the text the file is to hold (its last \
                         megabyte is read)." },
                     "note": { "type": "string", "description": "What it is for, said back when it fires." },
@@ -3963,5 +3800,22 @@ pub(crate) mod tests {
         assert!(log(1, json!({ "place": "#team", "text": "  " })).await.unwrap_err().contains("Say what happened"));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn mcp_tool_schemas_fit_antigravity_budget() {
+        let tools = listing_for(&[])["tools"].as_array().unwrap().clone();
+        let mut total = 0usize;
+        let mut max_tool = (0usize, String::new());
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap_or_default().to_owned();
+            let size = serde_json::to_string(tool).unwrap().len();
+            total += size;
+            if size > max_tool.0 {
+                max_tool = (size, name);
+            }
+        }
+        assert!(total < 55_000, "all MCP tool schemas total {total} bytes (must stay under 55,000 for Antigravity)");
+        assert!(max_tool.0 < 1_550, "MCP tool {} is {} bytes (must stay under 1,550)", max_tool.1, max_tool.0);
     }
 }
