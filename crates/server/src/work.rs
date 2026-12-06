@@ -4886,7 +4886,7 @@ pub(crate) mod tests {
         }
         command.args(["--proc", "/proc", "--dev", "/dev", "--unshare-all", "--die-with-parent", "--clearenv"]);
         let path = std::env::join_paths(given.path.iter().cloned().chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])).unwrap();
-        command.arg("--setenv").arg("PATH").arg(path).args(["/bin/sh", "-c", "uv && ! test -w /opt/polybius/tools/uv"]);
+        command.arg("--setenv").arg("PATH").arg(path).args(["/bin/sh", "-c", "uv && ! test -w /opt/polybius/tools/uv/0.13.10"]);
         let out = command.output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "uv 0.13.10");

@@ -4472,6 +4472,7 @@ function mount(host, options) {
 	// recording that cannot be made again (`typingRange`). (Another file picked is a selection as any: typing replaces
 	// it, and it is attached again in a moment.)
 	function voicePicked() {
+		if (!model.files.length) return null
 		const range = (focused() && readSelection()) || remembered
 		if (!range || range.end - range.start !== 1 || model.text[range.start] !== OBJECT) return null
 		const file = model.files[countObjects(model.text, 0, range.start)]
