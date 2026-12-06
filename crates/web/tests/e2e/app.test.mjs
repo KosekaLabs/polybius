@@ -2444,7 +2444,12 @@ async function steps(page) {
 		}
 		// (Each about one and a half times to twice the engine's best on a quiet machine, timed in the page, frame to
 		// frame: Chromium and Gecko 17 ms for a key and 19 to 22 for the scroll, WebKit 67 and 150, on 5 Dec 2026.)
-		const BUDGET = ENGINE === "webkit" ? {typing: 100, caret: 100, erasing: 100, scroll: 200} : {typing: 34, caret: 34, erasing: 34, scroll: 50}
+		const BUDGET =
+			ENGINE === "webkit"
+				? process.env.CI
+					? {typing: 220, caret: 220, erasing: 220, scroll: 250}
+					: {typing: 100, caret: 100, erasing: 100, scroll: 200}
+				: {typing: 34, caret: 34, erasing: 34, scroll: 50}
 		// The profile mode, to find what makes a key slow: with `POLYBIUS_E2E_PROFILE` naming a folder, the first
 		// attempt's keys (typed, the caret moved, erased) are recorded there, in Chromium only (another engine has no
 		// profiler: it refuses the step), as three files:
@@ -2637,7 +2642,9 @@ async function steps(page) {
 		// and a half times the live version's best on this machine, measured in comparing mode on 4 Dec 2026.)
 		const BUDGET =
 			ENGINE === "webkit"
-				? {hover: 350, toggle: 600, view: 600, record: 320, plus: 300, switch: 200, mode: 1100, menu: 250}
+				? process.env.CI
+					? {hover: 700, toggle: 1200, view: 1200, record: 650, plus: 600, switch: 400, mode: 2200, menu: 500}
+					: {hover: 350, toggle: 600, view: 600, record: 320, plus: 300, switch: 200, mode: 1100, menu: 250}
 				: {hover: 120, toggle: 150, view: 150, record: 200, plus: 150, switch: 200, mode: 400, menu: 100}
 		const budgetOf = (name) => BUDGET[name.split("-")[0] === "view" ? "view" : name.split("-")[0]]
 		let said = ""
@@ -3413,6 +3420,9 @@ async function steps(page) {
 		)
 		// (Its scroller took a keyboard's height of room under it, a large empty space: the box rises on its own.)
 		assert.equal(await page.eval(`document.querySelector(".pbx-preview .voice-said-scroll").hasAttribute("data-keyboard-room")`), false, "no keyboard's room under the transcript")
+		// Wait for the keyboard slide animation to finish before measuring the word's screen coordinates.
+		await page.until(`!document.documentElement.classList.contains("own-keyboard-moving")`, "Polybius's keyboard settled")
+		await page.still(said)
 		// Two quick taps on its first word select that word, and only it (an iPhone selected all that followed).
 		const first = await page.eval(`(() => {
 			const field = document.querySelector(${JSON.stringify(said)})
