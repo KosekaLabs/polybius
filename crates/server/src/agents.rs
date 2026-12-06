@@ -497,7 +497,8 @@ pub async fn models(
     let agent = for_head(&state, &me, id).await?;
     let harness = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
     if harness == Kind::Antigravity {
-        return Ok(Json(match antigravity_models(&state.layout, &agent.username).await {
+        let own = state_for(&state, agent.id).await;
+        return Ok(Json(match antigravity_models(&own.layout, &agent.username).await {
             Ok(models) => polybius_protocol::ProviderModels { models, ..Default::default() },
             Err(problem) => polybius_protocol::ProviderModels { problem: Some(problem), ..Default::default() },
         }));
