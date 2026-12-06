@@ -92,20 +92,7 @@ jobs:
           ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
           set -o pipefail
           if ! cargo test -p polybius-server -p polybius-protocol 2>&1 | tee /tmp/server-tests.log; then
-            python3 - << 'EOF'
-          import re
-          txt = open("/tmp/server-tests.log").read()
-          blocks = re.findall(r"---- [^
-]+ stdout ----
-(?:.*?
-){1,12}", txt)
-          for b in blocks[:4]:
-              msg = " | ".join(l.strip() for l in b.strip().splitlines()[:6])
-              print("::error::" + msg[:900])
-          for line in txt.splitlines():
-              if line.startswith("test result: FAILED"):
-                  print("::error::" + line)
-          EOF
+            python3 -c 'import re; txt=open("/tmp/server-tests.log").read(); blocks=re.findall(r"---- [^\n]+ stdout ----\n(?:.*?\n){1,12}",txt); [print("::error::"+" | ".join(l.strip() for l in b.strip().splitlines()[:6])[:900]) for b in blocks[:4]]; [print("::error::"+l) for l in txt.splitlines() if l.startswith("test result: FAILED")]'
             exit 1
           fi
 
@@ -256,12 +243,7 @@ jobs:
           fi
           set -o pipefail
           if ! tools/e2e-run.sh 1800 2>&1 | tee /tmp/e2e.log; then
-            python3 - << 'EOF'
-          lines = open("/tmp/e2e.log").read().splitlines()
-          shown = [l for l in lines if not l.startswith("skipped ")]
-          msg = " | ".join(l.strip() for l in shown[-20:] if l.strip())
-          print("::error::" + msg[:1800])
-          EOF
+            python3 -c 'lines=[l for l in open("/tmp/e2e.log").read().splitlines() if not l.startswith("skipped ")]; print("::error::"+" | ".join(l.strip() for l in lines[-20:] if l.strip())[:1800])'
             exit 1
           fi
 
@@ -364,10 +346,6 @@ jobs:
           fi
           set -o pipefail
           if ! POLYBIUS_LIVE_COMMIT="$BASE_SHA" tools/speed-vs-live.sh 2>&1 | tee /tmp/speed.log; then
-            python3 - << 'EOF'
-          lines = open("/tmp/speed.log").read().splitlines()
-          msg = " | ".join(l.strip() for l in lines[-15:] if l.strip())
-          print("::error::" + msg[:1800])
-          EOF
+            python3 -c 'lines=open("/tmp/speed.log").read().splitlines(); print("::error::"+" | ".join(l.strip() for l in lines[-15:] if l.strip())[:1800])'
             exit 1
           fi
