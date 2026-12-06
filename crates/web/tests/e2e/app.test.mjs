@@ -43,7 +43,7 @@ const web = process.env.POLYBIUS_WEB || join(repo, "crates/web/dist")
 const VERSIONS = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
 const STEP_MS = 20_000
 // The app's first load in a fresh browser: a debug build is a large program to compile, slow on a busy machine.
-const LOAD_MS = 90_000
+const LOAD_MS = 150_000
 
 let checks = 0
 let failures = 0
