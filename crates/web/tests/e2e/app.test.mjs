@@ -1637,7 +1637,11 @@ async function steps(page) {
 		await page.until(`[...document.querySelectorAll(".play-mark:not(.on)")].every((m) => !m.children.length)`, "the hidden marks empty once faded")
 		assert.ok(await page.eval(`!!document.querySelector('[data-e2e="voice"]')?.getClientRects().length`), "Enter on the stop changed the conversation")
 		// A press on the mark, from another view than the conversation (the settings): it stops the message, and opens
-		// nothing (the conversation stays away).
+		// nothing (the conversation stays away). (Back to its start first: the plays above kept its place, so a slower
+		// engine could let a short message finish while the mark is being clicked.)
+		await page.eval(`document.querySelector('[data-e2e="voice"] [data-part="bars"]').focus()`)
+		await page.key("Home", "Home", 36)
+		await page.until(`document.querySelector('[data-e2e="voice"] [data-part="bars"]')?.getAttribute("aria-valuenow") === "0"`, "the voice message back at its start")
 		await play()
 		const own = ".side-foot .settings-button"
 		const inSettings = `document.querySelector(${JSON.stringify(own)})?.getAttribute("aria-pressed") === "true"`
