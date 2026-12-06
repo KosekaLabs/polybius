@@ -196,7 +196,7 @@ class Page {
 			const value = await Promise.race([this.eval(expression).catch(() => null), lapsed]).finally(() => clearTimeout(timer))
 			if (value) return value
 			if (Date.now() > end) throw late()
-			await sleep(100)
+			await sleep(50)
 		}
 	}
 
@@ -217,7 +217,7 @@ class Page {
 			e.scrollIntoView({block: "center", behavior: "instant"}); const r = e.getBoundingClientRect(); return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`
 		for (const end = Date.now() + STEP_MS; ; ) {
 			const before = await this.until(where, `${selector} to show, still`)
-			await sleep(150)
+			await sleep(80)
 			const box = await this.eval(where).catch(() => null)
 			if (box && box.x === before.x && box.y === before.y) return box
 			if (Date.now() > end) throw new Error(`waited ${STEP_MS / 1000} s for ${selector} to stay still`)
@@ -451,7 +451,7 @@ async function test(page, name, body) {
 			callOff = deadline(STEP_AT_MOST_MS, () => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min (its waits for a quiet machine left out): the page or its engine stopped answering`)))
 		})
 		await Promise.race([body(), lapsed]).finally(() => callOff())
-		await sleep(300)
+		await sleep(100)
 		const said = serverSaid()
 		serverHeard = said.length
 		const panics = panicsIn(said.slice(heard))

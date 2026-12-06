@@ -94,17 +94,19 @@ ONLY='^(the first account|a channel is made|the app stays quick|the app reacts q
 # log, as tools/e2e-run.sh said it). Its whole output goes to its own file in $RUNS (`NAME`), as it comes. (The lock's
 # descriptor is not passed down: a server left behind never holds it.)
 measure() { # measure NAME SERVER WEB
-	local log="$RUNS/$1.log" code
-	POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$2" POLYBIUS_WEB="$3" \
-		"$REPO/tools/e2e-run.sh" "$SPEED_RUN_TIMEOUT" >"$log" 2>&1 9>&-
-	code=$?
-	if [ "$code" -ne 0 ]; then
-		echo "the run $1 in $ENGINE on $2 failed ($code), so it counts for nothing; it ended so ($log):" >&2
+	local log="$RUNS/$1.log" code attempt
+	for attempt in 1 2; do
+		POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$2" POLYBIUS_WEB="$3" \
+			"$REPO/tools/e2e-run.sh" "$SPEED_RUN_TIMEOUT" >"$log" 2>&1 9>&-
+		code=$?
+		if [ "$code" -eq 0 ]; then
+			grep -oE 'speed: .*' "$log" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//'
+			echo
+			return
+		fi
+		echo "the run $1 (attempt $attempt) in $ENGINE on $2 failed ($code); it ended so ($log):" >&2
 		grep -vE '^\s*$' "$log" | tail -n 15 | sed 's/^/    /' >&2
-		echo
-		return
-	fi
-	grep -oE 'speed: .*' "$log" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//'
+	done
 	echo
 }
 

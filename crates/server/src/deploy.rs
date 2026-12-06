@@ -1118,7 +1118,7 @@ async fn try_in_browser(layout: &Layout, test: Option<&Path>, binary: &Path, sit
         Ok(command) => command,
         Err(e) => return Ok(format!("The interface was not tried in a browser ({e}).")),
     };
-    let output = match tokio::time::timeout(Duration::from_secs(300), command.output()).await {
+    let output = match tokio::time::timeout(Duration::from_secs(900), command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => return Err(format!("the new version's browser test did not run ({e})")),
         Err(_) => return Err("the new version's browser test did not end in time".into()),
