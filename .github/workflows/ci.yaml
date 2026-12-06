@@ -1,5 +1,6 @@
 # Polybius CI: every check that can run on GitHub runs here in parallel.
-# - Rust clippy, tests and build for server & protocol (`server`)
+# - Rust clippy and debug build for server & protocol (`server-build`)
+# - Full Rust test suite for server & protocol (`server-tests`)
 # - WASM clippy, unit tests, debug and release builds for the web client (`web`)
 # - All JavaScript island tests (`js`)
 # - Dependency advisory check (`audit`)
@@ -29,8 +30,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  server:
-    name: Server clippy, tests and build
+  server-build:
+    name: Server clippy and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: server-v1
+
+      - name: Clippy
+        run: cargo clippy -p polybius-server -p polybius-protocol --all-targets -- -D warnings
+
+      - name: Build server for E2E
+        run: cargo build -p polybius-server
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: polybius-server
+          path: target/debug/polybius
+          retention-days: 1
+          if-no-files-found: error
+
+  server-tests:
+    name: Server and protocol tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -43,8 +75,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -57,30 +87,27 @@ jobs:
           git config --global user.name "Polybius CI"
           git config --global user.email "ci@example.com"
 
-      - name: Clippy
-        run: cargo clippy -p polybius-server -p polybius-protocol --all-targets -- -D warnings
-
       - name: Server and protocol tests
         run: |
           ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
           set -o pipefail
           if ! cargo test -p polybius-server -p polybius-protocol 2>&1 | tee /tmp/server-tests.log; then
-            grep -E "FAILED|panicked at|assertion" /tmp/server-tests.log | tail -n 10 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
+            python3 - << 'EOF'
+          import re
+          txt = open("/tmp/server-tests.log").read()
+          blocks = re.findall(r"---- [^
+]+ stdout ----
+(?:.*?
+){1,12}", txt)
+          for b in blocks[:4]:
+              msg = " | ".join(l.strip() for l in b.strip().splitlines()[:6])
+              print("::error::" + msg[:900])
+          for line in txt.splitlines():
+              if line.startswith("test result: FAILED"):
+                  print("::error::" + line)
+          EOF
             exit 1
           fi
-
-      - name: Build server for E2E
-        run: cargo build -p polybius-server
-
-      - name: Upload server binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: polybius-server
-          path: target/debug/polybius
-          retention-days: 1
-          if-no-files-found: error
 
   web:
     name: Web clippy, tests and build
@@ -166,7 +193,7 @@ jobs:
 
   e2e:
     name: Browser E2E (${{ matrix.engine }})
-    needs: [server, web]
+    needs: [server-build, web]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -229,9 +256,12 @@ jobs:
           fi
           set -o pipefail
           if ! tools/e2e-run.sh 1800 2>&1 | tee /tmp/e2e.log; then
-            grep -E "^(ok |FAIL |  Error:|  AssertionError|  the server|  its picture)" /tmp/e2e.log | tail -n 12 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
+            python3 - << 'EOF'
+          lines = open("/tmp/e2e.log").read().splitlines()
+          shown = [l for l in lines if not l.startswith("skipped ")]
+          msg = " | ".join(l.strip() for l in shown[-20:] if l.strip())
+          print("::error::" + msg[:1800])
+          EOF
             exit 1
           fi
 
@@ -246,7 +276,7 @@ jobs:
 
   speed-vs-live:
     name: Speed vs base (${{ matrix.engine }})
-    needs: [server, web]
+    needs: [server-build, web]
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
@@ -334,8 +364,10 @@ jobs:
           fi
           set -o pipefail
           if ! POLYBIUS_LIVE_COMMIT="$BASE_SHA" tools/speed-vs-live.sh 2>&1 | tee /tmp/speed.log; then
-            grep -E "^(Slower|Not |FAIL |the run |measured:|round )" /tmp/speed.log | tail -n 10 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
+            python3 - << 'EOF'
+          lines = open("/tmp/speed.log").read().splitlines()
+          msg = " | ".join(l.strip() for l in lines[-15:] if l.strip())
+          print("::error::" + msg[:1800])
+          EOF
             exit 1
           fi
