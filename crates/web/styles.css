@@ -1628,23 +1628,20 @@
 		grid-template-columns: minmax(0, 1fr);
 	}
 
-	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > * {
-		order: 2;
-	}
-
+	/* Controls keep their default `order: 0`, avoiding a universal `> *` selector under `:has()`. */
 	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .label {
-		order: 0;
+		order: -2;
 		margin-bottom: var(--space-1-3);
 	}
 
 	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint:not(.text-record) {
-		order: 1;
+		order: -1;
 		margin-top: 0;
 		margin-bottom: var(--space);
 	}
 
 	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint.text-record {
-		order: 3;
+		order: 1;
 	}
 
 	/* (Its control keeps its own width: a choice or a button is not stretched across.) */
@@ -2967,13 +2964,13 @@
 	   message's hover; so does a paragraph or a list there that holds a file or a picture. The first message of a
 	   group keeps the inset above, the last below, as does every message on its sides. A message someone read keeps
 	   the room their pictures need below (`.receipts`). */
-	/* Computed in Rust (chat.rs, `plain_html_edges` + `followed_ids`) rather than nested `:has()` rules, which
-	   made every pane switch and message hover recalculate styles across every message in the list. */
+	/* Plain-text edge classes computed in Rust (`plain_html_edges` in chat.rs) instead of nested descendant `:has()`
+	   selectors, paired with an O(1) adjacent-sibling `:has(+ .msg-follow)` check for the bottom inset. */
 	.msg.msg-join-top {
 		padding-top: var(--msg-join);
 	}
 
-	.msg.msg-join-bottom {
+	.msg.msg-join-bottom:has(+ .msg-follow) {
 		padding-bottom: var(--msg-join);
 	}
 
@@ -3231,7 +3228,7 @@
 	   (a mask), so a gap rings the one over it in whatever lies behind: the conversation, a thread's glass, the
 	   message's hover, in every theme. The message keeps room for them below its last block, which they never cover.
 	   Named on a hover, a focus or a long press (reads.rs). */
-	.msg:has(> .receipts) {
+	.msg.msg-has-receipts {
 		padding-bottom: max(var(--msg-inset), calc(var(--read-at) + var(--read-face) / 2 + var(--space-1-4)));
 	}
 
