@@ -2,8 +2,8 @@
 //! bridge says `initialize`, opens the session (`session/new`, with the workspace tools as its MCP server and Polybius's
 //! words appended to its system prompt, `_meta.antigravity.systemPrompt.append`) or carries it on (`session/resume`, else
 //! `session/load`, by the id it kept), sets its model and effort where it offers them, then gives each message as a
-//! prompt (`session/prompt`), one at a time: a message that comes while one runs waits for its end, then is the next
-//! (ACP says nothing of a prompt during a prompt). What it says as it works (`session/update`: its words, its tool
+//! prompt (`session/prompt`), steering mid-turn by sending new prompts immediately while a turn is under way (Antigravity
+//! injects the new prompt between steps and resolves the earlier prompt early; the turn ends once all prompts finish). What it says as it works (`session/update`: its words, its tool
 //! calls, its context) and what each prompt took (its answer's `usage`, when it gives one) is written as Claude Code's
 //! stream-json; the permissions it still asks for are granted (it runs unrestricted, its permissions skipped). It
 //! compacts its context by itself, saying nothing of it over ACP.
@@ -81,13 +81,16 @@ impl Acp {
         })
     }
 
-    /// Sends a prompt of `texts` (each a message of Polybius's, taken as it is sent): a turn begins.
+    /// Sends a prompt of `texts` (each a message of Polybius's, taken as it is sent): begins a turn if none runs,
+    /// else steers the running turn mid-flight.
     fn prompt(&mut self, texts: Vec<String>, peer: &mut Peer, out: &mut Out) {
         let Some(session) = self.session.clone() else { return };
-        out.began();
-        self.text.clear();
-        self.error = None;
-        self.after_tool = false;
+        if self.prompts.is_empty() {
+            out.began();
+            self.text.clear();
+            self.error = None;
+            self.after_tool = false;
+        }
         let blocks: Vec<Value> = texts.iter().map(|text| json!({ "type": "text", "text": text })).collect();
         let id = peer.request("session/prompt", json!({ "sessionId": session, "prompt": blocks }));
         self.asked.insert(id, Asked::Prompt);
@@ -215,11 +218,13 @@ impl Acp {
                     let output = count("outputTokens") + count("thoughtTokens");
                     out.spent(&message, count("inputTokens"), count("cachedReadTokens"), count("cachedWriteTokens"), output);
                 }
-                self.open.end_all(out);
-                out.result(&self.text, self.error.as_deref(), self.window, self.context);
-                self.text.clear();
-                self.error = None;
-                self.next(peer, out);
+                if self.prompts.is_empty() {
+                    self.open.end_all(out);
+                    out.result(&self.text, self.error.as_deref(), self.window, self.context);
+                    self.text.clear();
+                    self.error = None;
+                    self.next(peer, out);
+                }
             }
             Asked::Other => {
                 if let Some(error) = error {
@@ -299,8 +304,9 @@ fn config_option(result: &Value, category: &str, wanted: &str) -> Option<(String
 /// A tool call of Antigravity's, as Claude Code would name it (its name, its input), by its kind, its title, its raw
 /// input and the places it names; a call of the MCP server `server`'s by its tool's name.
 pub fn tool(call: &Value, server: &str) -> (String, Value) {
-    let raw = &call["rawInput"];
+    let raw = if call["rawInput"].is_null() { &call["args"] } else { &call["rawInput"] };
     let title = call["title"].as_str().unwrap_or_default();
+    let call_name = call["name"].as_str().unwrap_or_default();
     let text = |keys: &[&str]| {
         keys.iter().find_map(|k| raw[*k].as_str()).map(str::to_owned).unwrap_or_else(|| title.to_owned())
     };
@@ -310,23 +316,51 @@ pub fn tool(call: &Value, server: &str) -> (String, Value) {
             .and_then(|l| l.first())
             .and_then(|l| l["path"].as_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| text(&["path", "file_path", "filePath", "AbsolutePath", "TargetFile"]))
+            .unwrap_or_else(|| text(&["path", "Path", "file_path", "filePath", "AbsolutePath", "TargetFile"]))
     };
     // (A call of the workspace tools is named by them, its server's name first, then the tool's.)
-    if let Some(rest) = title.strip_prefix("mcp__").unwrap_or(title).strip_prefix(server) {
-        let rest = rest.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        if !name.is_empty() {
-            return (format!("mcp__{server}__{name}"), raw.clone());
+    for candidate in [call_name, title] {
+        if let Some(rest) = candidate.strip_prefix("mcp__").unwrap_or(candidate).strip_prefix(server) {
+            let rest = rest.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+            let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() {
+                return (format!("mcp__{server}__{name}"), raw.clone());
+            }
         }
     }
     match call["kind"].as_str().unwrap_or_default() {
-        "execute" => ("Bash".to_owned(), json!({ "command": text(&["command", "CommandLine", "cmd"]) })),
-        "read" => ("Read".to_owned(), json!({ "file_path": path() })),
-        "edit" | "delete" | "move" => ("Edit".to_owned(), json!({ "file_path": path() })),
-        "search" => ("Grep".to_owned(), json!({ "pattern": text(&["query", "pattern", "Query"]) })),
-        "fetch" => ("WebFetch".to_owned(), json!({ "url": text(&["url", "Url"]) })),
-        _ => (if title.is_empty() { "tool".to_owned() } else { title.to_owned() }, raw.clone()),
+        "execute" => return ("Bash".to_owned(), json!({ "command": text(&["command", "CommandLine", "cmd"]) })),
+        "read" => return ("Read".to_owned(), json!({ "file_path": path() })),
+        "edit" | "delete" | "move" => return ("Edit".to_owned(), json!({ "file_path": path() })),
+        "search" => return ("Grep".to_owned(), json!({ "pattern": text(&["query", "pattern", "Query"]) })),
+        "fetch" => return ("WebFetch".to_owned(), json!({ "url": text(&["url", "Url"]) })),
+        _ => {}
+    }
+    match call_name {
+        "run_command" | "command_status" | "send_command_input" => {
+            ("Bash".to_owned(), json!({ "command": text(&["command", "CommandLine", "cmd"]) }))
+        }
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" => {
+            ("Read".to_owned(), json!({ "file_path": path() }))
+        }
+        "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+            ("Edit".to_owned(), json!({ "file_path": path() }))
+        }
+        "grep_search" | "find_by_name" | "list_dir" => {
+            ("Grep".to_owned(), json!({ "pattern": text(&["query", "pattern", "Query", "Pattern"]) }))
+        }
+        "search_web" | "read_url_content" => ("WebFetch".to_owned(), json!({ "url": text(&["url", "Url", "query"]) })),
+        "invoke_subagent" | "define_subagent" => ("Agent".to_owned(), raw.clone()),
+        _ => (
+            if !title.is_empty() {
+                title.to_owned()
+            } else if !call_name.is_empty() {
+                call_name.to_owned()
+            } else {
+                "tool".to_owned()
+            },
+            raw.clone(),
+        ),
     }
 }
 
@@ -353,7 +387,7 @@ impl Side for Acp {
 
     fn message(&mut self, text: String, peer: &mut Peer, out: &mut Out) -> Flow {
         let open = self.session.is_some() && !self.asked.values().any(|a| matches!(a, Asked::Initialize | Asked::New | Asked::Resume | Asked::Load));
-        if open && self.prompts.is_empty() {
+        if open {
             self.prompt(vec![text], peer, out);
         } else {
             self.queued.push(text);

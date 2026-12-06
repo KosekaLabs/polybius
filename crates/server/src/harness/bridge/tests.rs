@@ -270,10 +270,14 @@ fn antigravity_is_started_given_messages_and_read() {
     assert_eq!(set[2]["params"]["prompt"][0]["text"], "Hello");
     let prompt = set[2]["id"].as_u64().unwrap();
     assert_eq!(written.events(), [HarnessEvent::Began, HarnessEvent::Taken]);
-    // A message while it works waits for the prompt's end.
+    // A message while it works steers the running turn immediately via a second session/prompt.
     acp.message("Also this".into(), &mut peer, &mut out);
-    assert!(sent().is_empty());
-    assert!(written.events().is_empty());
+    let steered = sent();
+    assert_eq!(steered.len(), 1);
+    assert_eq!(steered[0]["method"], "session/prompt");
+    assert_eq!(steered[0]["params"]["prompt"][0]["text"], "Also this");
+    let prompt2 = steered[0]["id"].as_u64().unwrap();
+    assert_eq!(written.events(), [HarnessEvent::Taken]);
     // Its tool calls, its words, its context.
     let update = |u: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "g-1", "update": u } });
     acp.line(&update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Looking." } })), &mut peer, &mut out);
@@ -305,14 +309,18 @@ fn antigravity_is_started_given_messages_and_read() {
         { "optionId": "no", "kind": "reject_once" }, { "optionId": "yes", "kind": "allow_once" }, { "optionId": "always", "kind": "allow_always" } ] } });
     acp.line(&ask, &mut peer, &mut out);
     assert_eq!(sent()[0]["result"]["outcome"], json!({ "outcome": "selected", "optionId": "always" }));
-    // The turn ends with its prompt's answer, its last words and what it took; the message that waited is the next.
+    // The earlier prompt resolves early without closing the turn while the steering prompt is still running.
+    acp.line(&json!({ "jsonrpc": "2.0", "id": prompt, "result": { "stopReason": "end_turn" } }), &mut peer, &mut out);
+    assert!(written.events().is_empty());
+    assert!(acp.in_turn());
+    // The turn ends once the steering prompt finishes, with its last words and what it took.
     let usage = json!({ "inputTokens": 900, "cachedReadTokens": 119_000, "outputTokens": 300, "thoughtTokens": 200 });
-    acp.line(&json!({ "jsonrpc": "2.0", "id": prompt, "result": { "stopReason": "end_turn", "usage": usage } }), &mut peer, &mut out);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": prompt2, "result": { "stopReason": "end_turn", "usage": usage } }), &mut peer, &mut out);
     assert_eq!(
         written.events(),
         [
             HarnessEvent::Spent(Spent {
-                message: Some(format!("agy-g-1-{prompt}")),
+                message: Some(format!("agy-g-1-{prompt2}")),
                 input: 900,
                 cache_read: 119_000,
                 cache_write: 0,
@@ -321,13 +329,9 @@ fn antigravity_is_started_given_messages_and_read() {
             }),
             HarnessEvent::Window { tokens: 1_000_000 },
             HarnessEvent::Result { text: "Done, all green.".into(), is_error: false },
-            HarnessEvent::Began,
-            HarnessEvent::Taken,
         ]
     );
-    let next = sent();
-    assert_eq!(next[0]["params"]["prompt"][0]["text"], "Also this");
-    assert!(acp.in_turn());
+    assert!(!acp.in_turn());
     let id = next[0]["id"].as_u64().unwrap();
     acp.line(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "quota" } }), &mut peer, &mut out);
     assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "quota".into(), is_error: true }));
