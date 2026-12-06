@@ -6,4 +6,7 @@ ignore = [
     # paste is unmaintained, not vulnerable; it comes in through Sycamore (sycamore-core, sycamore-reactive) and goes
     # away when Sycamore drops it.
     "RUSTSEC-2024-0436",
+    # crypto-bigint 0.5.5 comes in through p256 0.13.2 (latest stable; 0.14 is pre-release) via elliptic-curve 0.13.8.
+    # Review and remove once p256 releases a stable version on crypto-bigint >= 0.7.6.
+    "RUSTSEC-2026-0387",
 ]
