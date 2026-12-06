@@ -971,24 +971,27 @@ fn message_view(
             }
         })
     });
+    let is_followed = followed.map(|f| create_selector(move || f.with(|set| set.contains(&id))));
+    let is_editing = create_selector(move || editing.get() == Some(id));
+    let row_node = create_node_ref();
     // (While it is edited in place, its tools are put away: they would float over the box and its save button.)
     let class = move || {
-        let is_editing = editing.get() == Some(id);
+        let editing_here = is_editing.get();
         let mut out = String::from(base);
-        if is_editing {
+        if editing_here {
             out.push_str(" msg-editing");
         } else if held.get() {
             out.push_str(" msg-held");
         } else if pressing.get() {
             out.push_str(" msg-pressing");
         }
-        if !is_editing {
+        if !editing_here {
             let (top, bottom) = plain_edges.get();
             if !with_header && top {
                 out.push_str(" msg-join-top");
             }
             if bottom
-                && followed.is_some_and(|f| f.with(|set| set.contains(&id)))
+                && is_followed.is_some_and(|f| f.get())
                 && !has_receipts.is_some_and(|r| r.get())
                 && !has_apart_attachments.get()
                 && (in_thread || replies.get() == 0)
@@ -997,11 +1000,20 @@ fn message_view(
                 out.push_str(" msg-join-bottom");
             }
         }
+        // Keep `.lit` if `ui::light` added it imperatively to this row while its reactive classes update.
+        if row_node
+            .try_get()
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|el| el.class_list().contains("lit"))
+        {
+            out.push_str(" lit");
+        }
         out
     };
 
     view! {
         div(
+            r#ref=row_node,
             class=class,
             tabindex="-1",
             data-message=id.to_string(),
