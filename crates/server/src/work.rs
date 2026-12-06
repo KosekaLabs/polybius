@@ -544,6 +544,7 @@ fn jail(bwrap: &FsPath, network: bool) -> tokio::process::Command {
         command.arg("--share-net");
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    crate::processes::hold_to_little(&mut command);
     command
 }
 
@@ -643,6 +644,32 @@ pub fn claude_with_folder(bin: &str, layout: &Layout, agent: &str, args: &[&str]
     Ok(command)
 }
 
+/// A bridged harness's own program (Codex's, Antigravity's: see `harness::bridge`), contained as Claude Code is for
+/// signing in (`claude_with_folder`): in the agent's own home, where it keeps its sign-in, with no browser to open.
+pub fn harness_with_home(
+    layout: &Layout,
+    agent: &str,
+    kind: crate::harness::Kind,
+    args: &[&str],
+) -> Result<tokio::process::Command, String> {
+    let bwrap = bubblewrap().ok_or("the server has no bubblewrap")?;
+    let program = crate::harness::bridge::program_or_install(layout, kind)?;
+    ready_folders(layout)?;
+    let mut command = jail(&bwrap, true);
+    if let Some(folder) = program.parent() {
+        command.arg("--ro-bind").arg(folder.as_os_str()).arg(folder.as_os_str());
+    }
+    let (binds, home, _) = view::signing_in(layout, agent);
+    for bind in &binds {
+        command.args(bind.args());
+    }
+    command.args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"]);
+    command.arg("--setenv").arg("HOME").arg(home.as_os_str()).args(["--setenv", "LANG", "C.UTF-8"]);
+    command.arg("--setenv").arg("BROWSER").arg(system_program("false"));
+    command.arg(program.as_os_str()).args(args);
+    Ok(command)
+}
+
 /// Claude Code, contained as for signing in (see `claude_with_folder`), for an import of the agent `agent`'s old memory
 /// file (see `memory::import`): its memory files shown empty (its own and those set aside: the part it sorts is given
 /// in what it is asked), its workspace tools (this program, read only, and their socket), in an empty folder of its
@@ -695,29 +722,112 @@ pub async fn signed_in(bin: &str, layout: &Layout, agent: &str) -> bool {
     }
 }
 
-/// A sign-in under way from the settings: Claude Code waiting for the code from Claude's page, what it said, and when
-/// it began (it is given up after ten minutes).
+/// Whether the agent `agent` (its username; `layout` is for it) is signed in to the account of the harness `kind`
+/// (Claude Code's `bin` for Claude): Claude Code's and Codex's own word for it (`auth status`, `login status`), and
+/// for Antigravity whether it lists its models (which it refuses to anyone not signed in).
+pub async fn signed_in_to(kind: crate::harness::Kind, bin: &str, layout: &Layout, agent: &str) -> bool {
+    use crate::harness::Kind;
+    let asked: &[&str] = match kind {
+        Kind::ClaudeCode | Kind::Polybius => return signed_in(bin, layout, agent).await,
+        Kind::Codex => &["login", "status"],
+        Kind::Antigravity => &["models"],
+    };
+    // (Antigravity asks Google: its answer is kept a while, so a turn does not wait for it each time it starts, and
+    // one that could not be had, Google out of reach, is the last known.)
+    let key = (layout.home().to_path_buf(), agent.to_owned());
+    let kept = SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied();
+    if kind == Kind::Antigravity
+        && let Some((yes, at)) = kept
+        && at.elapsed() < Duration::from_secs(if yes { 10 * 60 } else { 60 })
+    {
+        return yes;
+    }
+    let Ok(mut command) = harness_with_home(layout, agent, kind, asked) else { return false };
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let yes = match tokio::time::timeout(Duration::from_secs(30), command.status()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => return kept.is_some_and(|(yes, _)| yes),
+    };
+    if kind == Kind::Antigravity {
+        SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, (yes, std::time::Instant::now()));
+    }
+    yes
+}
+
+/// What Antigravity last said of each agent's sign-in (by its folder's installation and its username), and when.
+static SIGNED_IN: LazyLock<std::sync::Mutex<std::collections::HashMap<SignedInKey, (bool, std::time::Instant)>>> =
+    LazyLock::new(Default::default);
+
+/// An agent, for `SIGNED_IN`: its folder's installation, and its username.
+type SignedInKey = (PathBuf, String);
+
+/// Forgets what was last known of the agent `agent`'s sign-in (it just signed in, or out).
+fn forget_signed_in(layout: &Layout, agent: &str) {
+    let key = (layout.home().to_path_buf(), agent.to_owned());
+    SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+}
+
+/// What a sign-in shows the admin: the page to open, and, for Codex, the code to enter there (the others give a code
+/// on their page, to paste back).
+pub struct SignInPage {
+    pub url: String,
+    pub code: Option<String>,
+}
+
+/// The page a harness's sign-in gives, in what it said so far: Claude's, Google's (Antigravity), or OpenAI's with its
+/// one-time code (Codex's device sign-in).
+fn sign_in_page(kind: crate::harness::Kind, said: &str) -> Option<SignInPage> {
+    use crate::harness::Kind;
+    let said = crate::deploy::plain(said);
+    let link = |marks: &[&str]| {
+        said.split_whitespace().find(|w| w.starts_with("https://") && marks.iter().any(|m| w.contains(m))).map(str::to_owned)
+    };
+    match kind {
+        Kind::Codex => {
+            let url = link(&["auth.openai.com"])?;
+            let code = said.split_whitespace().find(|w| {
+                let parts: Vec<&str> = w.split('-').collect();
+                parts.len() == 2
+                    && parts.iter().all(|p| p.len() >= 4 && p.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+            })?;
+            Some(SignInPage { url, code: Some(code.to_owned()) })
+        }
+        Kind::Antigravity => link(&["accounts.google.com"]).map(|url| SignInPage { url, code: None }),
+        Kind::ClaudeCode | Kind::Polybius => link(&["oauth/authorize"]).map(|url| SignInPage { url, code: None }),
+    }
+}
+
+/// A sign-in under way from the settings: the harness waiting for the code from its page (or, Codex, for the code it
+/// gave to be entered there), what it said, and when it began (it is given up after ten minutes).
 struct SigningIn {
     child: tokio::process::Child,
     said: std::sync::Arc<std::sync::Mutex<String>>,
     began: std::time::Instant,
+    kind: crate::harness::Kind,
 }
 
 /// The sign-ins under way, one per agent at most.
 static SIGNING_IN: LazyLock<tokio::sync::Mutex<std::collections::HashMap<Id, SigningIn>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Starts signing the agent `agent` in from the settings, to its own Claude account: Claude Code's own sign-in,
-/// contained, in the agent's folder (`layout` is for it). Answers Claude's page, where an admin signs in and gets the
-/// code that `finish_sign_in` passes on. Polybius never keeps the code nor sees what Claude Code keeps.
-pub async fn start_sign_in(bin: &str, layout: &Layout, agent: &User) -> Result<String, String> {
+/// Starts signing the agent `agent` in from the settings, to the account of its harness `kind`: the harness's own
+/// sign-in, contained, in the agent's folder (`layout` is for it; Claude Code's `bin` for Claude). Answers the page
+/// where an admin signs in: Claude's and Google's give a code that `finish_sign_in` passes on; OpenAI's takes the code
+/// Codex gave, which this answers too. Polybius never keeps a code nor sees what the harness keeps.
+pub async fn start_sign_in(kind: crate::harness::Kind, bin: &str, layout: &Layout, agent: &User) -> Result<SignInPage, String> {
+    use crate::harness::Kind;
+    let name = kind.name();
     let mut held = SIGNING_IN.lock().await;
     if let Some(mut old) = held.remove(&agent.id) {
         let _ = old.child.kill().await;
     }
-    let mut command = claude_with_folder(bin, layout, &agent.username, &["auth", "login"])?;
-    command.stdin(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("Claude Code could not be started: {e}"))?;
+    let mut command = match kind {
+        Kind::Codex => harness_with_home(layout, &agent.username, kind, &["login", "--device-auth"])?,
+        Kind::Antigravity => harness_with_home(layout, &agent.username, kind, &["acp", "--login"])?,
+        Kind::ClaudeCode | Kind::Polybius => claude_with_folder(bin, layout, &agent.username, &["auth", "login"])?,
+    };
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut child = command.spawn().map_err(|e| format!("{name} could not be started: {e}"))?;
     let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     for stream in [
         child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -742,60 +852,76 @@ pub async fn start_sign_in(bin: &str, layout: &Layout, agent: &User) -> Result<S
             }
         });
     }
-    // Claude's page comes within seconds.
-    let page = |text: &str| {
-        text.split_whitespace().find(|w| w.starts_with("https://") && w.contains("oauth/authorize")).map(str::to_owned)
-    };
+    // The page comes within seconds.
     let began = std::time::Instant::now();
     loop {
-        let found = page(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        if let Some(url) = found {
-            held.insert(agent.id, SigningIn { child, said, began });
-            return Ok(url);
+        let found = sign_in_page(kind, &said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if let Some(page) = found {
+            held.insert(agent.id, SigningIn { child, said, began, kind });
+            return Ok(page);
         }
         if began.elapsed() > Duration::from_secs(30) || child.try_wait().ok().flatten().is_some() {
             let _ = child.kill().await;
-            let text = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let text = crate::deploy::plain(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no answer").to_owned();
-            return Err(format!("Claude Code did not give a sign-in page ({last})"));
+            return Err(format!("{name} did not give a sign-in page ({last})"));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-/// Finishes the agent `agent`'s sign-in under way with the code from Claude's page.
+/// Finishes the agent `agent`'s sign-in under way: with the code from Claude's or Google's page, passed on; for Codex,
+/// once its code was entered on OpenAI's page (no code is needed then), waiting for Codex to see it.
 pub async fn finish_sign_in(bin: &str, layout: &Layout, agent: &User, code: &str) -> Result<(), String> {
+    use crate::harness::Kind;
     let code = code.trim();
-    if code.is_empty() || code.len() > 2048 || code.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("That is not a code from Claude's page.".into());
-    }
-    let mut held = SIGNING_IN.lock().await;
-    let Some(mut signing) = held.remove(&agent.id) else { return Err("No sign-in is under way: start again.".into()) };
+    // (Taken out of the sign-ins under way, so another agent's is never held up while this one ends.)
+    let Some(mut signing) = SIGNING_IN.lock().await.remove(&agent.id) else {
+        return Err("No sign-in is under way: start again.".into());
+    };
+    let kind = signing.kind;
+    let (name, account) = (kind.name(), kind.account().unwrap_or("its account"));
     if signing.began.elapsed() > Duration::from_secs(10 * 60) {
         let _ = signing.child.kill().await;
         return Err("The sign-in waited too long: start again.".into());
     }
-    let Some(mut stdin) = signing.child.stdin.take() else { return Err("Claude Code stopped listening: start again.".into()) };
-    stdin.write_all(format!("{code}\n").as_bytes()).await.map_err(|e| format!("Claude Code stopped listening ({e})"))?;
-    drop(stdin);
-    let ended = tokio::time::timeout(Duration::from_secs(90), signing.child.wait()).await;
-    if !matches!(ended, Ok(Ok(status)) if status.success()) {
-        let _ = signing.child.kill().await;
-        let text = signing.said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let last = text
-            .lines()
-            .map(str::trim)
-            .rfind(|l| !l.is_empty() && !l.contains("oauth/authorize"))
-            .unwrap_or("no answer")
-            .to_owned();
-        return Err(format!("Claude did not take the code ({last})"));
+    if kind == Kind::Codex {
+        // Codex signs in by itself once its code is entered on OpenAI's page: not yet, it goes on waiting.
+        let ended = tokio::time::timeout(Duration::from_secs(15), signing.child.wait()).await;
+        match ended {
+            Err(_) => {
+                SIGNING_IN.lock().await.insert(agent.id, signing);
+                return Err("Codex has not been signed in yet: enter its code on OpenAI's page, then Finish.".into());
+            }
+            Ok(Ok(status)) if status.success() => {}
+            Ok(_) => return Err(format!("Codex was not signed in ({}): start again.", last_said(&signing.said))),
+        }
+    } else {
+        if code.is_empty() || code.len() > 4096 || code.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            SIGNING_IN.lock().await.insert(agent.id, signing);
+            return Err(format!("That is not a code from {account}'s page."));
+        }
+        let Some(mut stdin) = signing.child.stdin.take() else { return Err(format!("{name} stopped listening: start again.")) };
+        stdin.write_all(format!("{code}\n").as_bytes()).await.map_err(|e| format!("{name} stopped listening ({e})"))?;
+        drop(stdin);
+        let ended = tokio::time::timeout(Duration::from_secs(90), signing.child.wait()).await;
+        if !matches!(ended, Ok(Ok(status)) if status.success()) {
+            let _ = signing.child.kill().await;
+            return Err(format!("{account} did not take the code ({}): start again.", last_said(&signing.said)));
+        }
     }
-    drop(held);
-    if signed_in(bin, layout, &agent.username).await {
+    forget_signed_in(layout, &agent.username);
+    if signed_in_to(kind, bin, layout, &agent.username).await {
         Ok(())
     } else {
-        Err("Claude Code finished, but the agent is not signed in: start again.".into())
+        Err(format!("{name} finished, but the agent is not signed in: start again."))
     }
+}
+
+/// The last line a sign-in said, but its page's address.
+fn last_said(said: &std::sync::Mutex<String>) -> String {
+    let text = crate::deploy::plain(&said.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    text.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with("https://")).unwrap_or("no answer").to_owned()
 }
 
 /// Gives up the agent `agent`'s sign-in under way.
@@ -805,12 +931,20 @@ pub async fn cancel_sign_in(agent: Id) {
     }
 }
 
-/// Signs the agent `agent` (its username; `layout` is for it) out of Claude (`claude auth logout`, contained).
-pub async fn sign_out(bin: &str, layout: &Layout, agent: &str) -> Result<(), String> {
-    let mut command = claude_with_folder(bin, layout, agent, &["auth", "logout"])?;
-    match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
-        Ok(Ok(_)) if !signed_in(bin, layout, agent).await => Ok(()),
-        _ => Err("Claude Code could not sign the agent out".into()),
+/// Signs the agent `agent` (its username; `layout` is for it) out of its harness `kind`'s account (Claude Code's
+/// `auth logout`, Codex's `logout`, contained). Antigravity has no way to sign out headless.
+pub async fn sign_out(kind: crate::harness::Kind, bin: &str, layout: &Layout, agent: &str) -> Result<(), String> {
+    use crate::harness::Kind;
+    let mut command = match kind {
+        Kind::ClaudeCode | Kind::Polybius => claude_with_folder(bin, layout, agent, &["auth", "logout"])?,
+        Kind::Codex => harness_with_home(layout, agent, kind, &["logout"])?,
+        Kind::Antigravity => return Err("Antigravity cannot be signed out from here".into()),
+    };
+    let done = tokio::time::timeout(Duration::from_secs(30), command.output()).await;
+    forget_signed_in(layout, agent);
+    match done {
+        Ok(Ok(_)) if !signed_in_to(kind, bin, layout, agent).await => Ok(()),
+        _ => Err(format!("{} could not sign the agent out", kind.name())),
     }
 }
 
@@ -823,14 +957,21 @@ pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
     if bubblewrap().is_none() {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
-    // Through Polybius's own harness, its provider and model, not Claude's sign-in.
+    // Through Polybius's own harness, its provider and model, not an account's sign-in.
     let me = crate::harness::setting::agent_id(&state.db, &agent.username).await;
     let choice = crate::harness::setting::of(&state.db, me).await;
-    if choice.kind() == crate::harness::Kind::Polybius {
+    let kind = choice.kind();
+    if kind == crate::harness::Kind::Polybius {
         return crate::harness::native::unable(state, me, &choice).await;
     }
-    if !signed_in(bin, &state.layout, &agent.username).await {
-        return Some("I am not signed in to Claude on my own yet: the admin does it in the settings (Agent)".into());
+    if crate::harness::bridge::tool_of(kind).is_some()
+        && let Err(missing) = crate::harness::bridge::program_or_install(&state.layout, kind)
+    {
+        return Some(missing);
+    }
+    if !signed_in_to(kind, bin, &state.layout, &agent.username).await {
+        let account = kind.account().unwrap_or("its account");
+        return Some(format!("I am not signed in to {account} on my own yet: the admin does it in the settings (Agent)"));
     }
     None
 }
@@ -4745,7 +4886,7 @@ pub(crate) mod tests {
         }
         command.args(["--proc", "/proc", "--dev", "/dev", "--unshare-all", "--die-with-parent", "--clearenv"]);
         let path = std::env::join_paths(given.path.iter().cloned().chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])).unwrap();
-        command.arg("--setenv").arg("PATH").arg(path).args(["/bin/sh", "-c", "uv && ! test -w /opt/polybius/tools/uv"]);
+        command.arg("--setenv").arg("PATH").arg(path).args(["/bin/sh", "-c", "uv && ! test -w /opt/polybius/tools/uv/0.13.10"]);
         let out = command.output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "uv 0.13.10");
@@ -5453,5 +5594,31 @@ pub(crate) mod tests {
         let args: Vec<_> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|a| a == "--share-net"), "{args:?}");
         assert!(args.iter().any(|a| a == "--unshare-all"), "{args:?}");
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::sign_in_page;
+    use crate::deploy::plain;
+    use crate::harness::Kind;
+
+    #[test]
+    fn each_harness_sign_in_page_is_found_in_what_it_says() {
+        assert_eq!(plain("\u{1b}[94mhttps://a.b/c\u{1b}[0m done"), "https://a.b/c done");
+        // Codex's device sign-in: OpenAI's page, and the code to enter there (in colours, as it prints them).
+        let codex = "Welcome to Codex [v\u{1b}[90m0.174.0\u{1b}[0m]\n1. Open this link in your browser\n   \u{1b}[94mhttps://auth.openai.com/codex/device\u{1b}[0m\n\n2. Enter this one-time code \u{1b}[90m(expires in 15 minutes)\u{1b}[0m\n   \u{1b}[94mABCD-12EFG\u{1b}[0m\n";
+        let page = sign_in_page(Kind::Codex, codex).unwrap();
+        assert_eq!((page.url.as_str(), page.code.as_deref()), ("https://auth.openai.com/codex/device", Some("ABCD-12EFG")));
+        // (Not before the code is said.)
+        assert!(sign_in_page(Kind::Codex, &codex[..codex.find("2. Enter").unwrap()]).is_none());
+        // Antigravity's: Google's page, a code to paste back.
+        let google = "Open this link in a browser to log in with Google:\r\n\r\n  https://accounts.google.com/o/oauth2/auth?client_id=x&prompt=consent\r\n\r\nThen paste the authorization code";
+        let page = sign_in_page(Kind::Antigravity, google).unwrap();
+        assert_eq!((page.url.as_str(), page.code), ("https://accounts.google.com/o/oauth2/auth?client_id=x&prompt=consent", None));
+        // Claude's.
+        let claude = "Browser didn't open? Use the url below: https://claude.ai/oauth/authorize?code=true&x=1";
+        assert_eq!(sign_in_page(Kind::ClaudeCode, claude).unwrap().url, "https://claude.ai/oauth/authorize?code=true&x=1");
+        assert!(sign_in_page(Kind::ClaudeCode, google).is_none());
     }
 }

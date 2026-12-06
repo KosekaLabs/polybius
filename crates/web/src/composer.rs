@@ -1371,8 +1371,17 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
                     }
                 });
             });
+            // Its suggested words come and go: what stands above the box makes room for them.
+            let on_pills = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                if value.as_bool() == Some(true) {
+                    store.pills_in.set(Some(key));
+                } else if store.pills_in.get_untracked() == Some(key) {
+                    store.pills_in.set(None);
+                }
+            });
             set("onCorrect", &on_correct.into_js_value());
             set("onSuggest", &on_suggest.into_js_value());
+            set("onPills", &on_pills.into_js_value());
             match mount.call2(&api_object, &element, &options) {
                 Ok(prompt) if handle.is_alive() => {
                     PROMPTS.with(|p| p.borrow_mut().insert(key, prompt.clone()));
@@ -1388,6 +1397,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
         });
     });
     on_cleanup(move || {
+        if store.pills_in.get_untracked() == Some(key) {
+            store.pills_in.set(None);
+        }
         if let Some(prompt) = handle.get_clone_untracked() {
             PROMPTS.with(|p| {
                 let mut prompts = p.borrow_mut();
@@ -1528,7 +1540,10 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
 
     view! {
         div(
-            class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+            class=move || {
+                let pills = if store.pills_in.get() == Some(key) { " pills" } else { "" };
+                format!("composer-zone{pills} absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]")
+            },
             data-size-var="--composer-height --stage-foot",
             // (In a conversation, on the stage, whose blur over the message box stays whatever shows: a conversation,
             // a profile, the settings, the cards waiting (`--stage-foot`, styles.css). A thread's, outside it, on its
@@ -1576,7 +1591,7 @@ fn fault_bar(store: Store, key: DraftKey) -> View {
                 let said = crate::i18n::notice(&fault.notice);
                 let at = crate::time::clock(fault.at);
                 view! {
-                    div(class="fault-bar spawn relative z-[3] mb-1/2", role="alert") {
+                    div(class="fault-bar over-box spawn relative z-[3] mb-1/2", role="alert") {
                         (icon("danger-triangle", "h-4 w-4 shrink-0"))
                         span(class="min-w-0 flex-1") { (said) }
                         span(class="fault-time") { (at) }

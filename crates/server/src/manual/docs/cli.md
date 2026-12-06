@@ -31,7 +31,7 @@ Puts the command line where every `PATH` finds it, `sudo`'s too: `/usr/local/bin
 
 ### `polybius tools`
 
-Lists the tools that come with Polybius, which the agents' containers are given: Node and npm, Wrangler, uv and Python, Rust and trunk, Playwright and its browsers, Claude Code; ffmpeg and the Tailscale command line come from the system's packages. Each with the version in use and the others kept.
+Lists the tools that come with Polybius, which the agents' containers are given: Node and npm, Wrangler, uv and Python, Rust and trunk, Playwright and its browsers, Claude Code, and Codex and Antigravity once an agent works through one; ffmpeg and the Tailscale command line come from the system's packages. Each with the version in use and the others kept.
 
 ### `polybius tools install NAME...|--all`
 
@@ -269,7 +269,7 @@ Sets how hard it thinks: `low`, `medium`, `high`, `xhigh` (extra) or `max`.
 
 ### `polybius agent sign-in`
 
-Signs the agent in to its own Claude account (once, in a terminal), so it can work in the workspace's repositories, contained on the server. `--agent HANDLE`: that agent. The settings do it too (Agents, Setup).
+Signs an agent on Claude Code in to its own Claude account (once, in a terminal), so it can work in the workspace's repositories, contained on the server. `--agent HANDLE`: that agent. The settings do it too (Agents, Setup), and only they sign an agent on Codex or Antigravity in to its ChatGPT or Google account.
 
 ### `polybius memory`
 

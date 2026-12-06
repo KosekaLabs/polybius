@@ -899,6 +899,8 @@ fn main() -> Result<()> {
         Some("session-run") => return supervisor::main(args.get(1..).unwrap_or_default()),
         // Polybius's own harness, in the agent's container (see `harness::native`).
         Some("agent") if harness::native::runs(&args) => return harness::native::run::main(args.get(2)),
+        // The bridge to Codex's and Antigravity's own programs, in the agent's container (see `harness::bridge`).
+        Some("agent") if harness::bridge::runs(&args) => return harness::bridge::run::main(args.get(2)),
         // The speech-to-text model in a process of its own, one voice message at a time (see `transcribe`).
         Some(transcribe::WORKER) => return transcribe::worker(args.get(1..).unwrap_or_default()),
         _ => {}

@@ -89,9 +89,30 @@ struct People {
     channel: Channel,
 }
 
+/// A session's place held while something is under way for it (`Handle::hold`).
+struct Held<'a>(&'a Handle);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.0.shared();
+        shared.pending = shared.pending.saturating_sub(1);
+        drop(shared);
+        let _ = self.0.notes.send(Note::Settle);
+    }
+}
+
 impl Handle {
     fn shared(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One more thing under way for the session (`pending`) while what it gives back is held, so it keeps its place
+    /// among the agents at work meanwhile; none if it holds no place. Let go, the session settles.
+    fn hold(&self) -> Option<Held<'_>> {
+        let mut shared = self.shared();
+        shared.slot.as_ref()?;
+        shared.pending += 1;
+        Some(Held(self))
     }
 
     fn people(&self) -> MutexGuard<'_, People> {
@@ -918,13 +939,13 @@ async fn take_slot(job: &Job, tell: bool) -> Result<Option<Slot>, String> {
     }
     let at = job.seat();
     let word = PLACED.lock().unwrap_or_else(PoisonError::into_inner).entry(at.agent).or_default().clone();
-    let result = {
+    let result = 'look: {
         // (Listening before looking, so that a place the session takes between the two is not missed.)
         let woken = word.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
         if ours(at).is_some_and(|handle| handle.shared().slot.is_some()) {
-            return Ok(None);
+            break 'look Ok(None);
         }
         job.queued(tell);
         tokio::select! {
@@ -1273,7 +1294,11 @@ async fn start_with(
     let Some(_starting) = super::starting() else { return Ok(Sent::Paused) };
     // The harness the agent works through (its setting, see `crate::harness`), with the model and effort chosen for it.
     let harness = crate::harness::driver(state, me.id, agent).await?;
-    let (model, effort) = agent.backend.chosen();
+    // (Codex and Antigravity: only what is chosen for them, never the server's Claude model; their own defaults else.)
+    let bridged = crate::harness::bridge::tool_of(harness.kind()).is_some();
+    let chosen = if bridged { crate::harness::setting::of(&state.db, Some(me.id)).await } else { Default::default() };
+    let (model, effort) =
+        if bridged { (chosen.model.as_deref(), chosen.effort.as_deref()) } else { agent.backend.chosen() };
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let at = job.seat();
     job.step("Getting the repositories ready");
@@ -1668,18 +1693,31 @@ fn nearing_note(ends_at: i64) -> String {
 const WARM_NOTE: &str = "A note from Polybius: nothing needs you. This only keeps your context warm in your model's \
     cache while your background work runs, so its end costs less. Answer only the word quiet, with no tool call.";
 
+/// How long the word that a draft was left unsent waits for a session still starting there (see `told::deliver`).
+const DRAFT_LEFT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// What a session still at work at its limit is told.
 const REACHED_NOTE: &str = "Your session has reached its limit: finish now and say where you stopped.";
 
 /// Tells a place's session something of Polybius's own (`ask`, saying `text`): its turn under way takes the message,
 /// or it begins one for it, even near its limit. Only a session running something is told (one only bringing its
-/// changes in would begin a turn for nothing). Answers whether it was sent.
+/// changes in would begin a turn for nothing), and only while it holds its place among the agents at work, counted
+/// under the same look (see `message_at_work`): one gone idle meanwhile is not told here (its caller gives the words
+/// to `resident_told`, which waits for a place). Answers whether it was sent.
 async fn tell(at: Seat, text: &str, ask: Ask) -> bool {
     if !resident::at_work(at.agent) {
         return false;
     }
+    let handle = handle(at);
+    let _held = match &handle {
+        Some(handle) => match handle.hold() {
+            Some(held) => Some(held),
+            None => return false,
+        },
+        None => None,
+    };
     // (Kept, for its `notices` tool.)
-    if let (Some(handle), Some(asker)) = (handle(at), resident::focus(at.agent).map(|f| f.asker)) {
+    if let (Some(handle), Some(asker)) = (&handle, resident::focus(at.agent).map(|f| f.asker)) {
         let kind = if matches!(ask, Ask::LastCall) { "restart" } else { "note" };
         crate::told::log(&handle.state, handle.agent, asker, at.place, kind, text).await;
     }
@@ -1758,18 +1796,8 @@ pub(super) async fn message_at_work(
     kind: &str,
 ) -> Option<bool> {
     let handle = ours(at)?;
-    {
-        let mut shared = handle.shared();
-        shared.slot.as_ref()?;
-        shared.pending += 1;
-    }
-    let took = message_for(at, channel, asker, request, text, kind).await;
-    {
-        let mut shared = handle.shared();
-        shared.pending = shared.pending.saturating_sub(1);
-    }
-    let _ = handle.notes.send(Note::Settle);
-    Some(took)
+    let _held = handle.hold()?;
+    Some(message_for(at, channel, asker, request, text, kind).await)
 }
 
 /// Whether the agent's live session (`at`'s agent's) takes words for `at`'s place: not while it is ending, nor in a
@@ -3522,10 +3550,28 @@ impl Task {
         if !crate::speaking::draft_to_tell(at, draft) {
             return;
         }
+        let (place, channel) = self.handle.focus();
+        let asker = self.handle.asker();
+        let (state, me) = (self.state.clone(), self.me.clone());
         tokio::spawn(async move {
             // (Once this turn's end has settled.)
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if !message(at, crate::speaking::DRAFT_LEFT, "note", Ask::Note { place: at.place }).await {
+            // As any of Polybius's words: into its turn while it holds its place among the agents at work; idle, it
+            // waits for a place, then begins a turn (`told::deliver`), never one past the limit (a draft left unsent is
+            // an answer someone waits for: worth a turn of its own). Not told so (the agent's session still starting
+            // after the wait, or not reached), it is told with its next input instead.
+            let what = "that its draft was left unsent";
+            let told = match crate::told::as_agent(&state, &me, what).await {
+                Some((own, config)) => {
+                    let words = |_: bool| crate::speaking::DRAFT_LEFT.to_owned();
+                    // (Sent while it waited for a place: nothing left to tell.)
+                    let still = || own.live.drafts(|d| d.body(key).is_some());
+                    crate::told::deliver_as_work_while(&own, &config, &me, &asker, &channel, place.1, &words, DRAFT_LEFT_WAIT, what, &still)
+                        .await
+                }
+                None => false,
+            };
+            if !told {
                 crate::speaking::draft_left(at.agent);
             }
         });

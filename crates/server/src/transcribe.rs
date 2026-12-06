@@ -42,6 +42,7 @@ mod level;
 pub mod live;
 mod redux;
 mod worker;
+
 pub use blocks::{clock, plain};
 pub use redux::{Said as Heard, Word};
 pub use worker::{Part, Progress, Reached, Told, WORKER, worker};
@@ -256,8 +257,8 @@ fn download_soon(models: PathBuf) {
     });
 }
 
-/// What the recording at `path` says, by the model (waiting for it, if it is busy, loading or kept off by the busy
-/// file, until `until`: see `deadline`): no word when it hears no speech.
+/// What the recording at `path` says, by the model (waiting for it, if it is busy or loading, until `until`: see
+/// `deadline`): no word when it hears no speech.
 pub async fn transcript(state: &AppState, path: &Path, until: tokio::time::Instant) -> Result<Heard, String> {
     let ask = worker::Ask { audio: path.to_string_lossy().into_owned(), ..worker::Ask::default() };
     part(state, ask, until).await

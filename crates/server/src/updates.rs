@@ -22,14 +22,14 @@
 //!
 //! A check is cheap: in developer mode `git ls-remote` of the source, every minute for a folder on the server and every
 //! 2 minutes for a remote host (see `LOCAL_EVERY`); from releases, one request for the list of releases, every hour.
-//! Also when the Updates section opens and when asked. It compares the commit of what is followed with the one the
+//! Also when the Updates card opens and when asked. It compares the commit of what is followed with the one the
 //! running build came from; only when they differ does it fetch that commit into the build folder, to list the new
 //! commits. It also tells when a newer version is out: a newer version branch than the one followed ("Polybius v2 is
 //! out", never moved to by itself: a new version may need care), or newer tags than the one followed. Those who may
 //! update see a quiet mark while there is something.
 //!
 //! An update is the machinery of `deploy`, fed with the source and the commit followed; what it says of how it goes
-//! shows in the Updates section, never in a conversation (no message speaks for whoever started it). When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
+//! shows in the Updates card, never in a conversation (no message speaks for whoever started it). When Polybius cannot replace its own files (installed by a package manager: its binary's folder is not its
 //! user's to change), or `POLYBIUS_UPDATES=notify` says so, it only says that an update is out, and how to get it.
 //!
 //! Who updates, the only way an update starts: people only from a terminal on the server (`polybius update apply`,
@@ -80,13 +80,13 @@ const FIRST_VERSION: u32 = 1;
 /// host is asked over the network: every 2 minutes (720 small requests a day, as often as continuous integration
 /// commonly polls a repository, and never more often), so no host is hammered and a commit shows within minutes.
 /// Releases come from GitHub's API, which lets an address without a token ask 60 times an hour, shared with whatever
-/// else on the machine asks: every hour. A check when the Updates section opens comes at most once a minute (`FRESH`).
+/// else on the machine asks: every hour. A check when the Updates card opens comes at most once a minute (`FRESH`).
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const REMOTE_EVERY: Duration = Duration::from_secs(2 * 60);
 const RELEASES_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long after the start the first check comes.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-/// A check this recent (in milliseconds) is not made again when the Updates section opens.
+/// A check this recent (in milliseconds) is not made again when the Updates card opens.
 const FRESH: i64 = 60_000;
 /// How long the source may take to say what it has.
 const LOOK_TIME: Duration = Duration::from_secs(60);
@@ -556,21 +556,26 @@ pub fn mark_for(user: &User) -> bool {
     may_update(user) && last().is_some_and(|c| c.something())
 }
 
-/// Checks the source now (after a check under way, if any): what is followed and its commit, the newer versions, and,
 /// Tells those who may update, in every workspace, that an update or a rollback started (`Event::UpdateUnderWay`): the
-/// Updates section open in their settings follows it, whoever started it (an agent included).
+/// Updates card open in their Server view follows it, whoever started it (an agent included).
 pub async fn tell_under_way(state: &AppState) {
+    tell_who_may_update(state, &Event::UpdateUnderWay).await;
+}
+
+/// Sends `event` to those who may update, in every workspace.
+async fn tell_who_may_update(state: &AppState, event: &Event) {
     for workspace in state.install().all() {
         match crate::auth::all_users(&workspace.db).await {
             Ok(users) => {
                 let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
-                workspace.live.send(Some(told), Event::UpdateUnderWay);
+                workspace.live.send(Some(told), event.clone());
             }
-            Err(e) => tracing::warn!("Could not tell who may update that an update started: {e}"),
+            Err(e) => tracing::warn!("Could not tell who may update: {e}"),
         }
     }
 }
 
+/// Checks the source now (after a check under way, if any): what is followed and its commit, the newer versions, and,
 /// when there is an update, the new commits. Those who may update are told when there comes to be something for them,
 /// or no longer.
 pub async fn check(state: &AppState) {
@@ -589,16 +594,7 @@ async fn check_of(state: &AppState, running: Option<&str>, followed: Option<&str
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(checked);
     drop(turn);
     if before != now_something {
-        // (Those who may update, in every workspace.)
-        for workspace in state.install().all() {
-            match crate::auth::all_users(&workspace.db).await {
-                Ok(users) => {
-                    let told: Vec<Id> = users.iter().filter(|u| may_update(u)).map(|u| u.id).collect();
-                    workspace.live.send(Some(told), Event::UpdateAvailable { available: now_something });
-                }
-                Err(e) => tracing::warn!("Could not tell who may update about the check: {e}"),
-            }
-        }
+        tell_who_may_update(state, &Event::UpdateAvailable { available: now_something }).await;
     }
 }
 
@@ -1358,10 +1354,8 @@ pub async fn grant(state: &AppState, user_id: Id, on: bool, by: Option<Id>) -> A
     let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} update Polybius", user.username, if on { "may now" } else { "may no longer" });
     state.live.send_all(Event::UserUpdated(user.clone()));
-    crate::access::tell_powers(state).await;
-    if on && last().is_some_and(|c| c.something()) {
-        state.live.send(Some(vec![user.id]), Event::UpdateAvailable { available: true });
-    }
+    // (Their powers and their Server pill's mark follow, in every workspace.)
+    crate::access::tell_powers(state, user.id).await;
     Ok(user)
 }
 

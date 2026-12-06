@@ -1,6 +1,6 @@
 //! What `/proc` says of the server's processes: each one's parent, read the one way every caller shares (`running`'s
-//! background tasks, `withdraw`'s containers); and a process held by a pidfd
-//! (`Held`), whose number is never taken for another's.
+//! background tasks, `withdraw`'s containers); a process held by a pidfd (`Held`), whose number is never taken for
+//! another's; and what the processes Polybius starts for others may lock in memory (`lock_little`).
 
 use std::{
     collections::HashMap,
@@ -87,6 +87,35 @@ pub fn parents_in(proc: &Path) -> HashMap<i32, i32> {
 /// Each process's parent, as `/proc` lists them now.
 pub fn parents() -> HashMap<i32, i32> {
     parents_in(Path::new("/proc"))
+}
+
+/// What a process Polybius starts for others may lock in memory: a system's default (8 MiB), hard limit included.
+const LITTLE: libc::rlim_t = 8 << 20;
+
+/// Holds this process, and all it starts, to locking little memory (`LITTLE`, soft and hard: a hard limit lowered is
+/// never raised again), whatever the service allows the transcription worker: called at the start of what runs others'
+/// work (the session keeper), or between a fork and its start (`hold_to_little`). Only system calls, safe there.
+pub(crate) fn lock_little() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given, on this process alone.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_max > LITTLE {
+            limit.rlim_max = LITTLE;
+            limit.rlim_cur = limit.rlim_cur.min(LITTLE);
+            libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
+        }
+    }
+}
+
+/// `command` started held to locking little memory (`lock_little`).
+pub(crate) fn hold_to_little(command: &mut tokio::process::Command) {
+    // SAFETY: run between the child's fork and its start, `lock_little` makes only system calls safe there.
+    unsafe {
+        command.pre_exec(|| {
+            lock_little();
+            Ok(())
+        });
+    }
 }
 
 #[cfg(test)]

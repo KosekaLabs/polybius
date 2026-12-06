@@ -41,7 +41,9 @@ pub async fn view(
 ) -> ApiResult<Json<AgentLimits>> {
     crate::access::require_role(&me, Act::ManageAgent)?;
     let agent = agent_by_id(&state, id).await?;
-    let Some(Backend::ClaudeCode { bin, .. }) = config_of(&state.db, &agent).await.map(|a| a.backend) else {
+    let kind = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
+    let backend = config_of(&state.db, &agent).await.map(|a| a.backend).filter(|_| kind == crate::harness::Kind::ClaudeCode);
+    let Some(Backend::ClaudeCode { bin, .. }) = backend else {
         return Err(ApiError::BadRequest(
             "The agent does not work through Claude Code: it has no Claude account's limits.".into(),
         ));

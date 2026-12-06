@@ -1,8 +1,9 @@
 //! Each agent's harness, as the heads choose it (Settings, Agent): the harness it works through (Claude Code, with a
-//! subscription, signed in with its own Claude account; or Polybius's own, with a model of an API through the agent's
-//! own provider, see `native` and `providers::own`), the model and what is known of it, and the effort (no permission
-//! mode: every agent works unrestricted in its container; one kept from before is left aside). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as JSON);
-//! until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
+//! subscription, signed in with its own Claude account; Polybius's own, with a model of an API through the agent's own
+//! provider, see `native` and `providers::own`; Codex or Antigravity, signed in with its own ChatGPT or Google account, see
+//! `bridge`), the model and what is known of it, and the effort (no permission mode: every agent works unrestricted in its
+//! container; one kept from before is left aside). Kept for each agent in the workspace's settings (`agent_harness_<id>`, as
+//! JSON); until a head chooses, the defaults. A setting kept from before names a harness Polybius no longer has (OpenCode): it
 //! reads as the default.
 
 use polybius_protocol::Id;
@@ -220,7 +221,7 @@ mod tests {
         assert_eq!(of(db, Some(claude.id)).await.effort, None);
         // A person is no agent; a harness Polybius does not know is Claude Code.
         assert!(change(db, "ada", |_| {}).await.is_err());
-        let odd = Choice { harness: Some("codex".into()), ..Choice::default() };
+        let odd = Choice { harness: Some("gemini".into()), ..Choice::default() };
         assert_eq!(odd.kind(), Kind::ClaudeCode);
         // One kept for OpenCode is the default as it is read, and kept so as the server starts.
         let opencode = r#"{"harness":"opencode","provider":"4","model":"qwen3:8b","permissions":"plan"}"#;

@@ -122,6 +122,8 @@ pub fn main(spec: Option<&String>) -> mabe::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let _ = std::fs::remove_file(path);
     let spec: Spec = serde_json::from_str(&text)?;
+    // (The sessions it keeps lock little memory: what the service lets the transcription worker lock is for it alone.)
+    crate::processes::lock_little();
     let (read_end, write_end) = ready_pipe()?;
     // (Before any thread: the second process runs on, its own session's leader, apart from whoever started the
     // first.)

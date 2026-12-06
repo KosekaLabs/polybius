@@ -994,10 +994,10 @@ fn archive_card(store: Store) -> View {
     card(tr("Archive"), "", content)
 }
 
-/// An agent's setup, in its row of the Agents card (heads; signing it in to its own Claude account, admins): the
+/// An agent's setup, in its row of the Agents card (heads; signing it in to its harness's account, admins): the
 /// harness it works through (Polybius's own, with a model of an API: its provider, its key and its model, set up here;
-/// or Claude Code, with a subscription), the model it answers with and how hard it thinks, and whether it can work in
-/// the workspace.
+/// or Claude Code, Codex or Antigravity, with its maker's account), the model it answers with and how hard it thinks,
+/// and whether it can work in the workspace.
 pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
     let path = move |rest: &str| format!("/api/agents/{id}/{rest}");
     let info = create_signal(None::<AgentSetup>);
@@ -1010,8 +1010,9 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
     let listing_problem = create_signal(None::<String>);
     let url_text = create_signal(String::new());
     let key_text = create_signal(String::new());
-    // Signing in: Claude's page once it is given, the code pasted from it, and whether a step is on its way.
-    let page = create_signal(None::<String>);
+    // Signing in: the account's page once it is given (with Codex's code to enter there), the code pasted from it, and
+    // whether a step is on its way.
+    let page = create_signal(None::<AgentSignIn>);
     let code = create_signal(String::new());
     let busy = create_signal(false);
     let start = move |_| {
@@ -1025,7 +1026,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             match started {
                 Ok(sign_in) => {
                     code.set(String::new());
-                    page.set(Some(sign_in.url));
+                    page.set(Some(sign_in));
                 }
                 Err(e) => store.fail(e),
             }
@@ -1071,25 +1072,49 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             }
         });
     };
+    // (The account's name, as the setup says it for every agent that signs in: Claude's, ChatGPT's for Codex, Google's
+    // for Antigravity.)
+    let account = move || info.with(|i| i.as_ref().and_then(|i| i.account.clone())).unwrap_or_default();
     let signing = move || match page.get_clone() {
-        Some(url) => view! {
+        // Codex: a code to enter on OpenAI's page, then Finish once it is.
+        Some(AgentSignIn { url, code: Some(given) }) => view! {
             form(class="space-y-1", on:submit=finish) {
-                p(class="text-sm") { (tr("Sign in on Claude's page with the account this agent is to use; it then gives a code to paste here.")) }
-                a(class="btn btn-glass w-fit", href=url, target="_blank", rel="noopener") {
-                    (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open Claude's page"))
-                }
-                div(class="flex items-end gap-1/2") {
-                    label(class="block min-w-0 flex-1") {
-                        span(class="label") { (tr("Code")) }
-                        input(class="field", autocomplete="off", bind:value=code)
+                p(class="text-sm") { (tr("Open OpenAI's page, sign in with the ChatGPT account this agent is to use, and enter this code there; then finish here.")) }
+                p(class="text-lg font-semibold tracking-widest select-all") { (given) }
+                div(class="flex flex-wrap items-center gap-1/2") {
+                    a(class="btn btn-glass w-fit", href=url, target="_blank", rel="noopener") {
+                        (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (tr("Open OpenAI's page"))
                     }
-                    button(r#type="submit", class="btn btn-primary h-11", disabled=move || busy.get() || code.with(|c| c.trim().is_empty())) {
+                    button(r#type="submit", class="btn btn-primary", disabled=move || busy.get()) {
                         (move || if busy.get() { tr("Signing in…") } else { tr("Finish") })
                     }
-                    button(r#type="button", class="btn h-11", on:click=cancel) { (tr("Cancel")) }
+                    button(r#type="button", class="btn", on:click=cancel) { (tr("Cancel")) }
                 }
             }
         },
+        Some(AgentSignIn { url, code: None }) => {
+            let name = account();
+            let how = trf("Sign in on {account}'s page with the account this agent is to use; it then gives a code to paste here.", &[("account", &name)]);
+            let open = trf("Open {account}'s page", &[("account", &name)]);
+            view! {
+                form(class="space-y-1", on:submit=finish) {
+                    p(class="text-sm") { (how) }
+                    a(class="btn btn-glass w-fit", href=url, target="_blank", rel="noopener") {
+                        (icon("square-arrow-right-up", "h-[18px] w-[18px]")) (open)
+                    }
+                    div(class="flex items-end gap-1/2") {
+                        label(class="block min-w-0 flex-1") {
+                            span(class="label") { (tr("Code")) }
+                            input(class="field", autocomplete="off", bind:value=code)
+                        }
+                        button(r#type="submit", class="btn btn-primary h-11", disabled=move || busy.get() || code.with(|c| c.trim().is_empty())) {
+                            (move || if busy.get() { tr("Signing in…") } else { tr("Finish") })
+                        }
+                        button(r#type="button", class="btn h-11", on:click=cancel) { (tr("Cancel")) }
+                    }
+                }
+            }
+        }
         None => view! {},
     };
     spawn_local(async move {
@@ -1224,19 +1249,15 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                 );
                 view! { div(class="flex flex-wrap gap-1/2") { (list) } }
             };
-            // The harnesses it can work through: Polybius's own, with an API; Claude Code, with a subscription.
+            // The harnesses it can work through: Polybius's own, with an API; Claude Code, Codex and Antigravity, with their
+            // makers' accounts.
             let harnesses = if setup.harnesses.is_empty() {
                 view! {}
             } else {
-                let named = |id: &str, label: &str| match id {
-                    "polybius" => tr("Polybius (an API)").to_owned(),
-                    "claude-code" => tr("Claude Code (a subscription)").to_owned(),
-                    _ => label.to_owned(),
-                };
                 let choices = setup
                     .harnesses
                     .iter()
-                    .map(|h| polybius_protocol::Choice { id: h.id.clone(), label: named(&h.id, &h.label) })
+                    .map(|h| polybius_protocol::Choice { id: h.id.clone(), label: harness_label(&h.id, &h.label) })
                     .collect();
                 let list = chips(
                     choices,
@@ -1248,7 +1269,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     div {
                         span(class="label") { (tr("Harness")) }
                         div(class="flex flex-wrap items-center gap-1/2") { (list) }
-                        p(class="hint") { (tr("What it works through on the server: Polybius's own harness, with a model of an API (its provider, key and model, set up here), or Claude Code, with its Claude subscription.")) }
+                        p(class="hint") { (tr("What it works through on the server: Polybius's own harness, with a model of an API (its provider, key and model, set up here); Claude Code, with its Claude subscription; Codex, with its ChatGPT account; or Antigravity, with its Google account.")) }
                     }
                 }
             };
@@ -1334,7 +1355,7 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                     }
                 }
             };
-            // (Its Claude account is the server's: an admin signs it in or out.)
+            // (Its harness's account (Claude, ChatGPT, Google) is the server's: an admin signs it in or out.)
             let account = if !store.may_untracked(Act::SignInAgent) {
                 view! {}
             } else if setup.can_sign_in {
@@ -1344,7 +1365,11 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                             view! {
                                 button(r#type="button", class="btn btn-primary w-fit", disabled=move || busy.get(), on:click=start) {
                                     (icon("login-3", "h-[18px] w-[18px]"))
-                                    (move || if busy.get() { tr("Opening Claude's page…") } else { tr("Sign in to Claude") })
+                                    (move || if busy.get() {
+                                        trf("Opening {account}'s page…", &[("account", &account())])
+                                    } else {
+                                        trf("Sign in to {account}", &[("account", &account())])
+                                    })
                                 }
                             }
                         } else {
@@ -1353,11 +1378,17 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
                         (signing)
                     }
                 }
-            } else if setup.signed_in && setup.backend == "Claude Code" {
+            } else if setup.signed_in && setup.account.is_some() {
+                let signed = trf("Signed in to {account} on its own.", &[("account", &account())]);
+                let out = setup.can_sign_out;
                 view! {
                     div(class="flex flex-wrap items-center gap-1/2") {
-                        span(class="text-sm text-muted") { (tr("Signed in to Claude on its own.")) }
-                        button(r#type="button", class="btn btn-small", disabled=move || busy.get(), on:click=sign_out) { (tr("Sign out")) }
+                        span(class="text-sm text-muted") { (signed) }
+                        (if out {
+                            view! { button(r#type="button", class="btn btn-small", disabled=move || busy.get(), on:click=sign_out) { (tr("Sign out")) } }
+                        } else {
+                            view! {}
+                        })
                     }
                 }
             } else {
@@ -1377,6 +1408,17 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
         }
     };
     view! { div(class="space-y-2") { (body) } }
+}
+
+/// A harness an agent can work through, as people read it (`label`, the server's, for one this version does not name).
+pub fn harness_label(id: &str, label: &str) -> String {
+    match id {
+        "polybius" => tr("Polybius (an API)").to_owned(),
+        "claude-code" => tr("Claude Code (a subscription)").to_owned(),
+        "codex" => tr("Codex (a ChatGPT account)").to_owned(),
+        "antigravity" => tr("Antigravity (a Google account)").to_owned(),
+        _ => label.to_owned(),
+    }
 }
 
 /// Where people open Polybius (admins): its address, and its port, which can change.
@@ -1594,14 +1636,9 @@ pub fn Settings() -> View {
     };
     // Every device of theirs, this one too: each asks them to sign in again, and gets no notification until it has.
     let sign_out_everywhere = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|w| {
-                w.confirm_with_message(tr(
-                    "Sign out of every device, this one too? Each will ask you to sign in again, and get no notification until it has.",
-                ))
-                .ok()
-            })
-            .unwrap_or(false);
+        let confirmed = crate::ui::confirm(tr(
+            "Sign out of every device, this one too? Each will ask you to sign in again, and get no notification until it has.",
+        ));
         if !confirmed {
             return;
         }

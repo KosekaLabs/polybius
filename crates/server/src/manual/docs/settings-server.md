@@ -58,7 +58,7 @@ Only Polybius's own build folders: the agent's builds and the updates'. Whole pi
 
 How many agents may be at work at once on the server, all its workspaces together. Admins only.
 
-- **Agents at work at once**: **Unlimited** (the default), or a number. It applies as it is picked, with no restart. Lowered, it stops no work under way: an agent asked while as many are at work waits for a place, shows **Waiting for a place…** (never Thinking…), and, if it still waits a few seconds later, Polybius says in the conversation why, once, notifying nobody; it starts as soon as one of them is done.
+- **Agents at work at once**: **Unlimited** (the default), or **A limit**: any number from 1 up, in the field beside it (it starts at as many as are at work then). It applies as it is picked, with no restart. Lowered, it stops no work under way: an agent asked while as many are at work waits for a place, shows **Waiting for a place…** (never Thinking…), and, if it still waits a few seconds later, Polybius says in the conversation why, once, notifying nobody; it starts when a place frees up and its turn comes (first come, first served). An agent whose turn has ended but whose background work (a command of its harness, a subagent) still runs is at work, and keeps its place until that ends.
 - It says how many agents are at work now.
 
 ## Transcription
@@ -72,7 +72,7 @@ How voice messages get their transcripts, and agents transcribe audio and video 
 
 ## Tools
 
-The tools that come with Polybius, which the agents' containers are given (see `polybius tools`): Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code, which Polybius itself needs, always (**Included**, no switch); ffmpeg and the Tailscale command line from the system's packages. Admins only.
+The tools that come with Polybius, which the agents' containers are given (see `polybius tools`): Node and npm, Wrangler, uv and Python, Rust and trunk; Playwright and Claude Code, which Polybius itself needs, always (**Included**, no switch); Codex and Antigravity, installed once an agent works through one; ffmpeg and the Tailscale command line from the system's packages. Admins only.
 
 - Each tool with its version in use (and the others kept), or **Not installed yet**; one from the system says whether the system has it.
 - **Its switch**: turned off, a tool is no longer given to the agents' containers started from then on (one from the system's packages is hidden in them); those running keep what they started with.

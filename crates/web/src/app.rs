@@ -327,31 +327,47 @@ fn swipe_for_sidebar(store: Store) {
 fn close_on_escape(store: Store) {
     use wasm_bindgen::{JsCast, closure::Closure};
     let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
-        if e.key() != "Escape" || e.default_prevented() {
+        // (Not while a composition is under way: Escape there puts back what was being composed, the box's own.)
+        if e.key() != "Escape" || e.default_prevented() || e.is_composing() || e.key_code() == 229 {
             return;
         }
-        let writing = e
-            .target()
-            .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+        let target = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok());
+        let writing = target
+            .as_ref()
             .is_some_and(|el| matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT") || el.is_content_editable());
+        // The message box, when Escape has nothing of its own to cancel there (its @ list, its suggested words: it
+        // takes those itself, first).
+        let in_box = target.as_ref().is_some_and(|el| el.closest(".composer-zone .pbx-editor").ok().flatten().is_some());
         if store.dialog.get_untracked().is_some() {
             store.dialog.set(None);
             return;
         }
+        // The conversation's own layers only while the conversation shows: the other screens are drawn over it, and
+        // leave it in the page. The agent's browser floats over its messages or the agent's profile; the thread goes
+        // with the messages.
+        let chat = store.screen.get_untracked() == Screen::Chat;
+        let pane = store.pane.get_untracked();
+        let browser = chat
+            && matches!(pane, Pane::Chat | Pane::Profile)
+            && store.browser_shown.get_untracked().is_some()
+            && web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.query_selector(".browser-window").ok().flatten())
+                .is_some();
         if writing {
+            // (The agent's browser shows so that one writes to the agent while watching it: Escape hides it from the
+            // message box too.)
+            if in_box && browser && !store.sidebar_open.get_untracked() {
+                store.browser_shown.set(None);
+            }
             return;
         }
         if store.sidebar_open.get_untracked() {
             store.sidebar_open.set(false);
-        } else if store.browser_shown.get_untracked().is_some()
-            && web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.query_selector(".browser-window").ok().flatten())
-                .is_some()
-        {
+        } else if browser {
             // (The agent's browser floats over the stage: it goes first, while it shows.)
             store.browser_shown.set(None);
-        } else if store.thread.root.get_untracked().is_some() {
+        } else if chat && pane == Pane::Chat && store.thread.root.get_untracked().is_some() {
             store.thread.close();
         }
     });
@@ -484,9 +500,9 @@ pub fn App() -> View {
             let _ = root.class_list().toggle_with_force("terminal-on", on);
         }
     });
-    // The Server view (the server's resources, the admin's terminals), for whoever may watch the server or has terminals
-    // on it: in the page from the start and kept there, as the conversation is, so its terminals go on while another
-    // view shows. Whoever no longer has it is taken back to the conversation.
+    // The Server view (the server's resources, the admin's terminals, the server's settings), for whoever has it
+    // (`server::has_view`): in the page from the start and kept there, as the conversation is, so its terminals go on
+    // while another view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
     let search_made = create_signal(false);
     let waiting_made = create_signal(false);

@@ -44,7 +44,7 @@
 //! - **After:** the conversation is the summary (`summary_message`, with the agent's plan as its todo tool last set it,
 //!   and the requests open for it as Polybius lists them, `{"gate":"requests"}`), the turn's opening messages, then the
 //!   tail: one line added to its file (`Conversation::compacted`, nothing before it lost), and Polybius is told as
-//!   Claude Code tells it (`compact_boundary`), so it reads both harnesses' compactions alike, with what each summary's
+//!   Claude Code tells it (`compact_boundary`), so it reads every harness's compactions alike, with what each summary's
 //!   request took (`compact_usage`) for the agent's usage.
 
 use std::ops::Range;

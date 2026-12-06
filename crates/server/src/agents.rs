@@ -403,10 +403,14 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         .collect();
     // Through Polybius's harness: its own provider, the model chosen of those it lists, the efforts that model offers.
     let api = harness == Kind::Polybius;
+    // (Codex and Antigravity: their own programs, signed in to their makers' accounts, see `harness::bridge`.)
+    let bridged = crate::harness::bridge::tool_of(harness).is_some();
     let provider = if api { crate::providers::own(state, agent.id).await? } else { None };
     let efforts: Vec<Choice> = if api {
         let offered = choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default();
         offered.iter().map(|id| effort_choice(id)).collect()
+    } else if bridged {
+        efforts_of(harness).iter().map(|id| effort_choice(id)).collect()
     } else if claude {
         choices(&EFFORTS)
     } else {
@@ -414,8 +418,13 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
     };
     let (signed_in, can_sign_in) = match &config.backend {
         Backend::ClaudeCode { bin, .. } if !api => {
-            let signed = crate::work::signed_in(bin, &own.layout, &agent.username).await;
-            (signed, !signed && crate::work::claude_with_folder(bin, &own.layout, &agent.username, &[]).is_ok())
+            let signed = crate::work::signed_in_to(harness, bin, &own.layout, &agent.username).await;
+            let can = if bridged {
+                crate::work::harness_with_home(&own.layout, &agent.username, harness, &[]).is_ok()
+            } else {
+                crate::work::claude_with_folder(bin, &own.layout, &agent.username, &[]).is_ok()
+            };
+            (signed, !signed && can)
         }
         _ => (true, false),
     };
@@ -432,7 +441,14 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         name: config.name.clone(),
         username: config.username.clone(),
         // (Through Polybius's harness, its answers come from an API, whatever the server's configuration says.)
-        backend: if api { "an API, through Polybius's own harness" } else { kind_name(&config.backend) }.to_owned(),
+        backend: if api {
+            "an API, through Polybius's own harness"
+        } else if bridged {
+            harness.name()
+        } else {
+            kind_name(&config.backend)
+        }
+        .to_owned(),
         harness: harness.id().to_owned(),
         harnesses,
         provider_kind: provider.as_ref().map(|p| p.kind.clone()),
@@ -440,17 +456,29 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
         provider_url: provider.as_ref().map(|p| p.url.clone()),
         key_hint: provider.as_ref().and_then(|p| p.hint.clone()),
         // (Through Polybius's harness, only the model chosen for it: the environment's is a Claude model.)
-        model: if api { choice.model.clone() } else { model },
-        effort: if api { choice.effort.clone() } else { effort },
-        models: if claude && !api { choices(&MODELS) } else { Vec::new() },
+        model: if api || bridged { choice.model.clone() } else { model },
+        effort: if api || bridged { choice.effort.clone() } else { effort },
+        models: if claude && !api && !bridged { choices(&MODELS) } else { Vec::new() },
         efforts,
         works: problem.is_none(),
         problem,
         signed_in,
         can_sign_in,
+        // (Antigravity cannot be signed out headless.)
+        can_sign_out: signed_in && !api && harness != Kind::Antigravity,
+        account: harness.account().map(str::to_owned),
         id: agent.id,
         first,
     }))
+}
+
+/// The efforts a bridged harness offers: Codex's reasoning efforts (its most is `xhigh`), Antigravity's.
+fn efforts_of(harness: Kind) -> Vec<&'static str> {
+    let all = EFFORTS.iter().map(|(id, _)| *id);
+    match harness {
+        Kind::Codex => all.filter(|id| *id != "max").collect(),
+        _ => all.collect(),
+    }
 }
 
 /// An effort a model offers, as people read it (Claude's words where they are the same, else its own).
@@ -510,30 +538,36 @@ async fn for_head(state: &AppState, me: &User, id: Id) -> ApiResult<User> {
     agent_by_id(state, id).await
 }
 
-/// The agent's Claude Code program, for signing it in and out (an admin: its account is the server's), with the
-/// workspace as it works in it; an error if it answers through an API.
-async fn claude_bin(state: &AppState, me: &User, agent: &User) -> ApiResult<(String, AppState)> {
+/// What signing the agent `agent` in or out takes (an admin: its account is the server's): the harness whose account it
+/// signs in to, the server's Claude Code program (for an agent on Claude Code) and the workspace as it works in it; an
+/// error if it works through an API.
+async fn signing(state: &AppState, me: &User, agent: &User) -> ApiResult<(Kind, String, AppState)> {
     crate::access::require_of(&state.db, me, polybius_protocol::access::Act::SignInAgent).await?;
-    match config_of(&state.db, agent).await.map(|a| a.backend) {
-        Some(Backend::ClaudeCode { bin, .. }) => Ok((bin, state_for(state, agent.id).await)),
-        Some(_) => Err(ApiError::BadRequest("The agent answers through an API: it has nothing to sign in to.".into())),
-        None => Err(ApiError::NotFound("There is no agent in this workspace.".into())),
+    let Some(config) = config_of(&state.db, agent).await else {
+        return Err(ApiError::NotFound("There is no agent in this workspace.".into()));
+    };
+    let kind = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
+    match config.backend {
+        Backend::ClaudeCode { bin, .. } if kind != Kind::Polybius => Ok((kind, bin, state_for(state, agent.id).await)),
+        _ => Err(ApiError::BadRequest("The agent works through an API: it has nothing to sign in to.".into())),
     }
 }
 
-/// `POST /api/agents/{id}/sign-in`: starts signing an agent in to its own Claude account; answers Claude's page.
+/// `POST /api/agents/{id}/sign-in`: starts signing an agent in to its harness's account (Claude, ChatGPT for Codex,
+/// Google for Antigravity); answers the page to sign in on, and for Codex the code to enter there.
 pub async fn sign_in_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSignIn>> {
     let agent = agent_by_id(&state, id).await?;
-    let (bin, own) = claude_bin(&state, &me, &agent).await?;
-    let url = crate::work::start_sign_in(&bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    Ok(Json(AgentSignIn { url }))
+    let (kind, bin, own) = signing(&state, &me, &agent).await?;
+    let page = crate::work::start_sign_in(kind, &bin, &own.layout, &agent).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    Ok(Json(AgentSignIn { url: page.url, code: page.code }))
 }
 
-/// `POST /api/agents/{id}/sign-in/code`: finishes an agent's sign-in with the code from Claude's page.
+/// `POST /api/agents/{id}/sign-in/code`: finishes an agent's sign-in with the code from its account's page (none for
+/// Codex, whose code was entered on OpenAI's page).
 pub async fn sign_in_agent_code(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -541,9 +575,9 @@ pub async fn sign_in_agent_code(
     Json(form): Json<AgentCode>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = agent_by_id(&state, id).await?;
-    let (bin, own) = claude_bin(&state, &me, &agent).await?;
+    let (_, bin, own) = signing(&state, &me, &agent).await?;
     crate::work::finish_sign_in(&bin, &own.layout, &agent, &form.code).await.map_err(|e| ApiError::BadRequest(e.into()))?;
-    tracing::info!("{} signed {} in to Claude", me.username, agent.username);
+    tracing::info!("{} signed {} in to its account", me.username, agent.username);
     setup_of(&state, &agent).await
 }
 
@@ -554,21 +588,21 @@ pub async fn cancel_agent_sign_in(
     Path(id): Path<Id>,
 ) -> ApiResult<()> {
     let agent = agent_by_id(&state, id).await?;
-    claude_bin(&state, &me, &agent).await?;
+    signing(&state, &me, &agent).await?;
     crate::work::cancel_sign_in(agent.id).await;
     Ok(())
 }
 
-/// `POST /api/agents/{id}/sign-out`: signs an agent out of its Claude account.
+/// `POST /api/agents/{id}/sign-out`: signs an agent out of its harness's account.
 pub async fn sign_out_agent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<AgentSetup>> {
     let agent = agent_by_id(&state, id).await?;
-    let (bin, own) = claude_bin(&state, &me, &agent).await?;
-    crate::work::sign_out(&bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
-    tracing::info!("{} signed {} out of Claude", me.username, agent.username);
+    let (kind, bin, own) = signing(&state, &me, &agent).await?;
+    crate::work::sign_out(kind, &bin, &own.layout, &agent.username).await.map_err(|e| ApiError::Conflict(e.into()))?;
+    tracing::info!("{} signed {} out of its account", me.username, agent.username);
     setup_of(&state, &agent).await
 }
 
@@ -599,7 +633,8 @@ async fn choose_with(
 ) -> ApiResult<()> {
     let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
     let api = choice.kind() == Kind::Polybius;
-    let claude = !matches!(backend, Backend::OpenAi { .. }) && !api;
+    let bridged = crate::harness::bridge::tool_of(choice.kind()).is_some();
+    let claude = !matches!(backend, Backend::OpenAi { .. }) && !api && !bridged;
     let model = model.map(str::trim);
     if let Some(model) = model {
         let sane = model.len() <= 100 && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-@".contains(c));
@@ -634,11 +669,14 @@ async fn choose_with(
             (Some(facts), _) => facts.efforts.clone(),
             (None, true) => choice.facts.as_ref().map(|f| f.efforts.clone()).unwrap_or_default(),
             (None, false) if claude => EFFORTS.iter().map(|(e, _)| (*e).to_owned()).collect(),
+            (None, false) if bridged => efforts_of(choice.kind()).into_iter().map(str::to_owned).collect(),
             (None, false) => Vec::new(),
         };
         if !offered.iter().any(|e| e == effort) {
             return Err(ApiError::BadRequest(if api {
                 words("This model offers no effort {effort}.").with("effort", effort)
+            } else if choice.kind() == Kind::Codex {
+                words("Codex's effort is low, medium, high or xhigh (extra).")
             } else {
                 words("The effort is low, medium, high, xhigh (extra) or max.")
             }));
@@ -683,7 +721,12 @@ pub async fn choose_harness(state: &AppState, agent: &User, harness: &str) -> Ap
         }
         choice.harness = Some(kind.id().to_owned());
     })
-    .await
+    .await?;
+    // (Codex's and Antigravity's own programs come with Polybius's tools: installed once an agent works through them.)
+    if let Some(tool) = crate::harness::bridge::tool_of(kind) {
+        crate::tools::install_soon(&state.layout, tool);
+    }
+    Ok(())
 }
 
 /// Sets the agent `agent`'s own provider up, through Polybius's harness (as a head `me` gives it): its kind, its
@@ -825,7 +868,7 @@ async fn free_folder(state: &AppState, handle: &str) -> String {
 /// Makes another agent in the workspace (a head): its account with the name and handle given, its own folders (named
 /// after its handle, see `Layout::for_agent`), the harness given (Claude Code by default), Polybius's memory, and a
 /// direct conversation with everyone. It answers from where the server's configuration says, as the first agent does,
-/// and signs in to its own Claude account in the settings. Answers its account.
+/// and signs in to its harness's account in the settings (or is given a provider there). Answers its account.
 pub async fn create(state: &AppState, me: &User, form: &polybius_protocol::NewAgent) -> ApiResult<User> {
     make(state, me, form, configured().map(|a| a.backend)).await
 }
@@ -2284,7 +2327,9 @@ mod tests {
         assert_eq!(harness_for(&code, "claude-code").unwrap(), Kind::ClaudeCode);
         assert_eq!(harness_for(&code, "polybius").unwrap(), Kind::Polybius);
         assert!(matches!(harness_for(&code, "opencode"), Err(ApiError::BadRequest(_))));
-        assert!(matches!(harness_for(&code, "codex"), Err(ApiError::BadRequest(_))));
+        assert_eq!(harness_for(&code, "codex").unwrap(), Kind::Codex);
+        assert_eq!(harness_for(&code, "antigravity").unwrap(), Kind::Antigravity);
+        assert!(matches!(harness_for(&code, "gemini"), Err(ApiError::BadRequest(_))));
         let api = Backend::Anthropic { key: "k".into(), model: "claude-opus-5-5".into(), effort: None };
         assert!(matches!(harness_for(&api, "claude-code"), Err(ApiError::BadRequest(_))));
     }

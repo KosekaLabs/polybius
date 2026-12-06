@@ -48,7 +48,7 @@ mkdir -p "$OUT"
 
 if [ -z "$SERVER" ]; then
 	COMMIT=$(git rev-parse HEAD)
-	# (What `polybius version` and the Updates section say it is.)
+	# (What `polybius version` and the Updates card say it is.)
 	POLYBIUS_COMMIT=$COMMIT POLYBIUS_REF=$TAG POLYBIUS_BUILT_AT="$(date +%s)000" \
 		${CARGO:-cargo} build --release --locked -p polybius-server --target "$TARGET"
 	SERVER="${CARGO_TARGET_DIR:-$PWD/target}/$TARGET/release/polybius"

@@ -287,6 +287,8 @@ async fn launch(layout: &Layout) -> Result<Engine, String> {
     let mut command = if uncontained {
         let mut command = tokio::process::Command::new(&program);
         command.kill_on_drop(true);
+        // (Pages from anywhere, outside the jail: held to locking little memory, as the jail is.)
+        crate::processes::hold_to_little(&mut command);
         command
     } else {
         crate::work::browser(&program, &profile).map_err(|e| format!("the browser cannot run contained: {e}"))?

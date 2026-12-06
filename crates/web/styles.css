@@ -412,6 +412,13 @@
 		overflow: hidden;
 	}
 
+	/* With Polybius's own keyboard (themes.css), its foot follows the message box as that one slides up and down with
+	   the keyboard, at the same pace, rather than jump while the box glides; as does the way back to the latest
+	   messages (.to-latest). */
+	:root.own-keyboard .browser-window {
+		transition: bottom var(--keyboard-slide) var(--keyboard-curve);
+	}
+
 	/* (While it shows, the message box under it stands above it, so what the box opens over itself, its suggested words
 	   and the list of parties an @ opens, shows over the window's foot rather than behind it.) */
 	.conversation-stage:has(> .browser-window) .composer-zone {
@@ -671,6 +678,11 @@
 		.sidebar-pane.closed::before,
 		.sidebar-pane.closed > * {
 			opacity: 0;
+		}
+
+		/* (Its marks' beats rest while it is closed: nothing shows them.) */
+		.sidebar-pane.closed :is(.play-mark.on, .rec-mark.on) {
+			animation: none;
 		}
 
 		/* Following a finger (a swipe in or out, `app.rs`): shown whole, and where the finger puts it, at once. */
@@ -1616,23 +1628,20 @@
 		grid-template-columns: minmax(0, 1fr);
 	}
 
-	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > * {
-		order: 2;
-	}
-
+	/* Controls keep their default `order: 0`, avoiding a universal `> *` selector under `:has()`. */
 	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .label {
-		order: 0;
+		order: -2;
 		margin-bottom: var(--space-1-3);
 	}
 
 	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint:not(.text-record) {
-		order: 1;
+		order: -1;
 		margin-top: 0;
 		margin-bottom: var(--space);
 	}
 
 	:is(label, div):has(> .label):has(> .hint:not(.text-record)) > .hint.text-record {
-		order: 3;
+		order: 1;
 	}
 
 	/* (Its control keeps its own width: a choice or a button is not stretched across.) */
@@ -1926,7 +1935,7 @@
 		padding-top: var(--top-inset);
 	}
 
-	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Search, Tasks, Waiting for you, the
+	/* The sidebar's pills, wherever they stack (the workspace's, the server's, Search, Waiting for you, Tasks, the
 	 * channels', the parties'): one entry apart by the same gap, so a pill added under the header's sits as the lists'
 	 * do. The header grows with what it holds (its height is measured, `--bar-top`), and the list starts under it all. */
 	.pane-head > .side-entry + .side-entry {
@@ -2154,7 +2163,7 @@
 		position: relative;
 		display: inline-grid;
 		flex: none;
-		height: 1.125rem;
+		height: 1rem;
 		place-items: center;
 		border-radius: 9999px;
 		color: rgb(var(--accent));
@@ -2199,6 +2208,11 @@
 	@media (hover: hover) {
 		.play-mark:hover > .rec-bars {
 			opacity: 0;
+		}
+
+		/* (Unseen under the pointer, the bars rest.) */
+		.play-mark:hover > .rec-bars > span {
+			animation-play-state: paused;
 		}
 
 		.play-mark:hover > .icon {
@@ -2249,6 +2263,10 @@
 		opacity: 0;
 	}
 
+	.voice-stop:focus-visible + .side-row .play-mark > .rec-bars > span {
+		animation-play-state: paused;
+	}
+
 	.voice-stop:focus-visible + .side-row .play-mark > .icon {
 		opacity: 1;
 		transform: none;
@@ -2292,12 +2310,12 @@
 		color: rgb(var(--accent));
 	}
 
-	/* A quiet mark on the gear while an update of Polybius is out (for those who may update): the "new" marker, small,
-	 * at the gear's upper right, still while the gear turns. */
+	/* A quiet mark on the Server pill's icon while an update of Polybius is out (for those who may update): the "new"
+	 * marker, small, at the icon's upper right. */
 	.dot.update-mark {
 		position: absolute;
-		top: 0.375rem;
-		right: 0.375rem;
+		top: 0;
+		right: 0;
 		width: 0.4375rem;
 		height: 0.4375rem;
 		pointer-events: none;
@@ -2946,22 +2964,14 @@
 	   message's hover; so does a paragraph or a list there that holds a file or a picture. The first message of a
 	   group keeps the inset above, the last below, as does every message on its sides. A message someone read keeps
 	   the room their pictures need below (`.receipts`). */
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .msg-edited:first-child) {
+	/* Plain-text edge classes computed in Rust (`plain_html_edges` in chat.rs) instead of nested descendant `:has()`
+	   selectors, paired with an O(1) adjacent-sibling `:has(+ .msg-follow)` check for the bottom inset. */
+	.msg.msg-join-top {
 		padding-top: var(--msg-join);
 	}
 
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .msg-edited) {
+	.msg.msg-join-bottom:has(+ .msg-follow) {
 		padding-bottom: var(--msg-join);
-	}
-
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child :is(.file-chip, .doc-chip, img)) {
-		padding-top: var(--msg-inset);
-	}
-
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, .doc-chip, img)) {
-		padding-bottom: var(--msg-inset);
 	}
 
 	/* The way back to a conversation's latest messages (chat.rs `back_to_latest`): the one glass, round, in the column
@@ -2986,6 +2996,30 @@
 	.to-latest.shown {
 		opacity: 1;
 		transform: none;
+	}
+
+	:root.own-keyboard .to-latest {
+		transition:
+			opacity var(--fast) var(--ease),
+			transform var(--fast) var(--ease),
+			bottom var(--keyboard-slide) var(--keyboard-curve);
+	}
+
+	/* Above the suggested words while they show (prompt.css's `.pbx-suggest`, thin pills in the same band above the box,
+	   which on a narrow phone reach its left), never under them. */
+	.to-latest.over-pills {
+		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space) + var(--pill-thin) + var(--space-1-2));
+	}
+
+	/* So do the lines above the box (`.over-box`: the one saying who is writing, a failure's bar), moved on the
+	   compositor alone: the pills cover none of them, and nothing is laid out again. (Classes the app sets as the pills
+	   come and go, never a `:has()` to match again at every change of the page.) */
+	.over-box {
+		transition: transform var(--fast) var(--ease);
+	}
+
+	.composer-zone.pills .over-box {
+		transform: translateY(calc(-1 * (var(--pill-thin) + var(--space-1-2))));
 	}
 
 	.to-latest.shown > div > button {
@@ -3194,7 +3228,7 @@
 	   (a mask), so a gap rings the one over it in whatever lies behind: the conversation, a thread's glass, the
 	   message's hover, in every theme. The message keeps room for them below its last block, which they never cover.
 	   Named on a hover, a focus or a long press (reads.rs). */
-	.msg:has(> .receipts) {
+	.msg.msg-has-receipts {
 		padding-bottom: max(var(--msg-inset), calc(var(--read-at) + var(--read-face) / 2 + var(--space-1-4)));
 	}
 
@@ -6413,13 +6447,6 @@
 		font-weight: 500;
 		line-height: 1.25rem;
 		box-shadow: inset 0 0 0 1px var(--glass-edge);
-	}
-
-	/* The server's own pill, under the workspace's (an admin's): its icon in a soft circle, as a channel's, and the
-	 * update's quiet mark on it while one is out. */
-	.server-pill .dot.update-mark {
-		top: 0;
-		right: 0;
 	}
 
 	/* (The Server view's own "Reconnecting…" line, and a browser tab's.) */

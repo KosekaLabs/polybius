@@ -4,7 +4,9 @@
 //!   ternary weights kept packed, about 120 MB, the rest as 32-bit numbers) and keeps it; each voice message is a line
 //!   sent to it, its transcript a line back. One at a time, on two of the processor's cores, at its normal priority:
 //!   a voice message comes first, ahead of the builds, tests and trainings that share the processor (all of them at
-//!   the lowest), and the model stays loaded whatever they do. What it holds in memory is said in the settings.
+//!   the lowest), and the model stays loaded whatever they do, held in RAM (`lock_in_ram`: its weights locked, else
+//!   read every `KEEP_WARM` while nothing is asked), never swapped out. What it holds in memory is said in the
+//!   settings.
 //! - **A failure** (the model would not load, or the worker ended) is said in the settings, and the model is loaded
 //!   again after `AFTER_FAILURE`; a voice message that cannot be transcribed arrives without a transcript, and its
 //!   sender can write one.
@@ -597,11 +599,12 @@ fn part_of(line: &str) -> Result<Result<Part, String>, String> {
     })
 }
 
-/// `polybius redux-worker <folder>`: loads the model in `folder`, at the server's own priority, says it is ready
-/// (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON), answering each on a line of its
-/// output, until its input ends.
+/// `polybius redux-worker <folder>`: loads the model in `folder`, at the server's own priority, holds it in memory
+/// (`lock_in_ram`), says it is ready (`{"ready":true}`), then transcribes what each line of its input asks (`Ask`, JSON),
+/// answering each on a line of its output, until its input ends.
 pub fn worker(args: &[String]) -> mabe::Result<()> {
     use std::io::{BufRead, Write};
+    use std::sync::mpsc::RecvTimeoutError;
     let say = |answer: &Answer| {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{}", serde_json::to_string(answer).unwrap_or_default());
@@ -616,10 +619,18 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         engine.transcribe(&vec![0.0; 16_000], &Boost::default()).map_err(|e| e.to_string())?;
         Ok(engine)
     })();
-    let engine = match loaded {
+    let (engine, locked) = match loaded {
         Ok(engine) => {
+            let locked = lock_in_ram(&engine);
             say(&Answer { ready: true, ..Answer::default() });
-            engine
+            if let Err(e) = &locked {
+                eprintln!(
+                    "The speech-to-text model could not be locked in memory ({e}; the service may lock too little, its \
+                     LimitMEMLOCK): its weights are read every {} s instead while nothing is asked, so that they stay in RAM",
+                    KEEP_WARM.as_secs()
+                );
+            }
+            (engine, locked.is_ok())
         }
         Err(problem) => {
             say(&Answer { problem: Some(problem.clone()), ..Answer::default() });
@@ -635,8 +646,28 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         // owns it.
         unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
     });
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
+    // (Its input read apart, so that a while with nothing asked keeps the model in use when it is not locked.)
+    let (lines, asked) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        // (Locked, it waits for the next line; not locked, it reads its weights again after each `KEEP_WARM` with
+        // nothing asked, so that none of them is swapped out.)
+        let next = if locked { asked.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { asked.recv_timeout(KEEP_WARM) };
+        let line = match next {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                engine.touch();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let answer = match serde_json::from_str::<Ask>(&line).map_err(|e| e.to_string()).and_then(|ask| {
             if ask.hints != hints.0 {
                 hints = (ask.hints.clone(), engine.boost(&ask.hints));
@@ -656,6 +687,29 @@ pub fn worker(args: &[String]) -> mabe::Result<()> {
         say(&answer);
     }
     Ok(())
+}
+
+/// How long the worker waits with nothing asked before it reads its weights again (`Redux::touch`), when it could not
+/// lock them in memory (`lock_in_ram`).
+const KEEP_WARM: Duration = Duration::from_secs(60);
+
+/// Holds the model's weights in RAM: locked (`Redux::lock`), so that the system never swaps them out however long no
+/// voice message comes (it did, within half an hour, with gigabytes free); its weights alone, buffer by buffer, never
+/// the rest of the process (what a recording takes is freed as it goes). The service lets every process lock a little
+/// (`LimitMEMLOCK`'s first figure, a system's default) and raise that to its second, bounded: the worker does, alone,
+/// and every process Polybius starts for others (the agents' sessions and jobs, their browser, the terminals) is held
+/// to the little (`processes::lock_little`). Where it may not lock that much, nothing is locked, and the worker reads its weights
+/// again while idle instead (`KEEP_WARM`). Answers how many bytes it locked.
+fn lock_in_ram(engine: &Engine) -> std::io::Result<usize> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` and `setrlimit` read and write the one `rlimit` given, on this process alone.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit);
+        }
+    }
+    engine.lock()
 }
 
 /// What `ask` names (`file`, when it was handed over), its loudness levelled (`level`), transcribed by `engine` with
