@@ -188,6 +188,14 @@ jobs:
           name: polybius-web-dist
           path: crates/web/dist
 
+      - name: Cache browser binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/pw-browsers
+            target/e2e-browser
+          key: browsers-${{ runner.os }}-${{ matrix.engine }}-v1
+
       - name: Install Playwright and browser dependencies
         run: |
           chmod +x target/debug/polybius
@@ -273,6 +281,14 @@ jobs:
         with:
           name: polybius-web-dist
           path: crates/web/dist
+
+      - name: Cache browser binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/pw-browsers
+            target/e2e-browser
+          key: browsers-${{ runner.os }}-${{ matrix.engine }}-v1
 
       - name: Install Playwright and browser dependencies
         run: |
