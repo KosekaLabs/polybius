@@ -2967,22 +2967,14 @@
 	   message's hover; so does a paragraph or a list there that holds a file or a picture. The first message of a
 	   group keeps the inset above, the last below, as does every message on its sides. A message someone read keeps
 	   the room their pictures need below (`.receipts`). */
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .msg-edited:first-child) {
+	/* Computed in Rust (chat.rs, `plain_html_edges` + `followed_ids`) rather than nested `:has()` rules, which
+	   made every pane switch and message hover recalculate styles across every message in the list. */
+	.msg.msg-join-top {
 		padding-top: var(--msg-join);
 	}
 
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child:is(p, ul, ol, h1, h2, h3, h4, h5, h6)),
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .msg-edited) {
+	.msg.msg-join-bottom {
 		padding-bottom: var(--msg-join);
-	}
-
-	.msg-follow:has(.msg-blocks > .msg-text:first-child > .message-body:first-child > :first-child :is(.file-chip, .doc-chip, img)) {
-		padding-top: var(--msg-inset);
-	}
-
-	.msg:not(:has(> .receipts)):has(+ .msg-follow):has(.msg-blocks > .msg-text:last-child > .message-body:last-child > :last-child :is(.file-chip, .doc-chip, img)) {
-		padding-bottom: var(--msg-inset);
 	}
 
 	/* The way back to a conversation's latest messages (chat.rs `back_to_latest`): the one glass, round, in the column

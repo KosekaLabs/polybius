@@ -3315,10 +3315,10 @@ async function steps(page) {
 	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the
 	// sidebar is closed, as the red dot's does (nothing shows them then).
 	await test(page, "on a phone, a playing mark beats only while the sidebar shows it", async () => {
-		// (The beat is a touch screen's, a screen without hover. Gecko alone cannot be made one: elsewhere, a page
-		// without it is a failure, never skipped.)
+		// (The beat is a touch screen's, a screen without hover. Gecko and WebKit under Playwright cannot be made one:
+		// in Chromium, a phone's page without it is a failure, never skipped.)
 		if (!(await page.eval(`matchMedia("(hover: none)").matches`))) {
-			if (ENGINE === "firefox") throw new Unsupported("no touch screen's hover here")
+			if (ENGINE !== "chromium") throw new Unsupported("no touch screen's hover here")
 			throw new Error("the phone's page has a mouse's hover")
 		}
 		const beat = `(() => { const m = document.querySelector(".side-row .play-mark"); m.classList.add("on"); const a = getComputedStyle(m).animationName; m.classList.remove("on"); return a })()`
