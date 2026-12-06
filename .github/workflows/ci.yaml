@@ -91,7 +91,7 @@ jobs:
         run: |
           ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
           set -o pipefail
-          if ! cargo test -p polybius-server -p polybius-protocol 2>&1 | tee /tmp/server-tests.log; then
+          if ! cargo test -p polybius-server -p polybius-protocol -- --test-threads=2 2>&1 | tee /tmp/server-tests.log; then
             python3 -c 'import re,subprocess,os; txt=open("/tmp/server-tests.log").read(); names=re.findall(r"---- ([^\s]+) stdout ----",txt); [print("::error::"+l) for l in txt.splitlines() if l.startswith("test result: FAILED")]; [print("::error::"+(" | ".join(subprocess.run(["cargo","test","-p","polybius-server","--",n,"--exact","--nocapture"],capture_output=True,text=True,env={**os.environ,"RUST_LOG":"polybius_server=warn"}).stdout.splitlines()[-15:]))[:1800]) for n in names[:2]]'
             exit 1
           fi

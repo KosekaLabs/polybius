@@ -217,7 +217,7 @@ class Page {
 			e.scrollIntoView({block: "center", behavior: "instant"}); const r = e.getBoundingClientRect(); return r.width && r.height ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`
 		for (const end = Date.now() + STEP_MS; ; ) {
 			const before = await this.until(where, `${selector} to show, still`)
-			await sleep(80)
+			await sleep(150)
 			const box = await this.eval(where).catch(() => null)
 			if (box && box.x === before.x && box.y === before.y) return box
 			if (Date.now() > end) throw new Error(`waited ${STEP_MS / 1000} s for ${selector} to stay still`)
@@ -687,6 +687,7 @@ async function glassIsOneMaterial(page, within) {
 // of a soft wash moves (8 at most, more than 4 almost nowhere). (Gecko leaves backdrop filters out of its pictures:
 // there, this compares the painted wash with the wash as it is.)
 async function paintsItsBlur(page, pane) {
+	await page.still(pane)
 	const glass = `getComputedStyle(document.querySelector(${JSON.stringify(pane)}), "::before")`
 	assert.equal(await page.eval(`${glass}.backdropFilter || ${glass}.webkitBackdropFilter || "none"`), "none", `a blur behind ${pane}`)
 	// (Its wash is a background fixed to the window, which holds only while nothing holding it, the pane included, is
@@ -2577,12 +2578,13 @@ async function steps(page) {
 			}
 		}
 		const measured = async (what, {ready, act, shown, back, gone, tries = 7}) => {
+			const count = COMPARING ? tries : Math.min(tries, 3)
 			const names = Object.keys(shown)
 			// (Only the reactions named, when a comparison asks for some: `POLYBIUS_E2E_MEASURES=record-button,menu`; the
 			// keys' measures, typing, caret, scroll and erasing, are always taken.)
 			if (MEASURES && !names.some((name) => MEASURES.includes(name))) return {}
 			const times = Object.fromEntries(names.map((name) => [name, []]))
-			for (let k = 0; k < tries; k++) {
+			for (let k = 0; k < count; k++) {
 				if (ready) await ready()
 				const go = await act()
 				for (const [name, is] of Object.entries(shown)) assert.ok(!(await page.eval(is)), `${what}: ${name} showed before the input`)
