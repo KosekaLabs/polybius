@@ -1614,9 +1614,11 @@ pub fn Conversation() -> View {
         untrack(move || {
             let chat_made = create_signal(false);
             let folder_made = create_signal(false);
+            let details_made = create_signal(false);
             create_effect(move || match pane.get() {
                 Pane::Chat if !chat_made.get_untracked() => chat_made.set(true),
                 Pane::Folder if !folder_made.get_untracked() => folder_made.set(true),
+                Pane::Details if !details_made.get_untracked() => details_made.set(true),
                 _ => {}
             });
             // The other party's profile (one's own in one's notes to self), made each time it shows: as the settings
@@ -1641,9 +1643,10 @@ pub fn Conversation() -> View {
                     }
                 })
             };
-            // A channel's details and settings, made each time they show, in the stage as the profile is.
+            // A channel's details and settings, made the first time they show and kept while the channel stays open,
+            // as its chat and files are.
             let details = move || {
-                if pane.get() != Pane::Details {
+                if !details_made.get() {
                     return view! {};
                 }
                 let Some(id) = current.filter(|id| store.channel(*id).is_some_and(|c| c.kind == ChannelKind::Channel)) else {
