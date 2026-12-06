@@ -40,6 +40,9 @@ struct Place {
     /// What the server was last told.
     sent: Option<DraftUpdate>,
     sent_at: f64,
+    /// When this device last wrote in this place (0.0 if only heard from the server or another device).
+    /// Kept separate from `sent_at` so resending on reconnect (`all`) never marks another device's draft busy here.
+    written_at: f64,
     /// Whether a later update waits for its turn.
     waiting: bool,
     /// The revision of the server's copy this page last heard of (`DraftUpdate::base`): none for a draft begun here.
@@ -49,7 +52,7 @@ struct Place {
 impl Place {
     /// A place whose draft is `current`, the server told `sent`.
     fn new(current: DraftUpdate, sent: Option<DraftUpdate>) -> Place {
-        Place { current, sent, sent_at: 0.0, waiting: false, base: None }
+        Place { current, sent, sent_at: 0.0, written_at: 0.0, waiting: false, base: None }
     }
 }
 
@@ -76,7 +79,11 @@ impl Outbox {
         let place = self.0.entry(key).or_insert_with(|| Place::new(DraftUpdate::empty_in(key), None));
         change(&mut place.current);
         let told = place.sent.as_ref().map_or_else(|| place.current == DraftUpdate::empty_in(key), |sent| *sent == place.current);
-        if told || place.waiting {
+        if told {
+            return Next::Nothing;
+        }
+        place.written_at = now;
+        if place.waiting {
             return Next::Nothing;
         }
         let since = now - place.sent_at;
@@ -98,6 +105,7 @@ impl Outbox {
         }
         place.sent = Some(place.current.clone());
         place.sent_at = now;
+        place.written_at = now;
         Some(place.current.clone())
     }
 
@@ -109,6 +117,7 @@ impl Outbox {
         }
         place.sent = Some(place.current.clone());
         place.sent_at = now;
+        place.written_at = now;
         Some(place.current.clone())
     }
 
@@ -139,6 +148,7 @@ impl Outbox {
                 place.waiting = false;
                 place.sent = Some(place.current.clone());
                 place.sent_at = now;
+                place.written_at = now;
                 place.current.clone()
             })
             .collect();
@@ -151,10 +161,10 @@ impl Outbox {
         self.0.contains_key(&key)
     }
 
-    /// Whether this device is writing in a place now: a change waiting its turn, one told in the last `QUIET_MS`, or a
-    /// recording under way. Then what another device writes there does not replace it.
+    /// Whether this device is writing in a place now: a change waiting its turn, one written here in the last
+    /// `QUIET_MS`, or a recording under way. Then what another device writes there does not replace it.
     fn busy(&self, key: DraftKey, now: f64) -> bool {
-        self.0.get(&key).is_some_and(|p| p.waiting || p.current.recording || now - p.sent_at < QUIET_MS)
+        self.0.get(&key).is_some_and(|p| p.waiting || p.current.recording || (p.written_at > 0.0 && now - p.written_at < QUIET_MS))
     }
 
     /// A place's draft as this page holds it, to send again at once (its last update was refused).
@@ -163,6 +173,7 @@ impl Outbox {
         place.waiting = false;
         place.sent = Some(place.current.clone());
         place.sent_at = now;
+        place.written_at = now;
         Some(place.current.clone())
     }
 
@@ -727,6 +738,18 @@ mod tests {
         assert_eq!(all, told);
         // The emptied one is forgotten once told; the other is still known.
         assert_eq!(outbox.all(3_000.0), vec![with_body("Kept")]);
+    }
+
+    #[test]
+    fn resending_a_server_draft_on_connect_does_not_make_the_place_busy() {
+        let mut outbox = Outbox::default();
+        assert!(outbox.known(here(), with_body("From elsewhere")));
+        assert_eq!(outbox.all(1_000.0), vec![with_body("From elsewhere")]);
+        assert!(!outbox.busy(here(), 1_050.0));
+        // A change written here does make the place busy for QUIET_MS.
+        assert_eq!(outbox.change(here(), |u| u.body = "Edited here".into(), 2_000.0), Next::Send(with_body("Edited here")));
+        assert!(outbox.busy(here(), 2_500.0));
+        assert!(!outbox.busy(here(), 2_000.0 + QUIET_MS));
     }
 
     #[test]
