@@ -454,6 +454,122 @@ fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
 /// first of a group); on one's own, who has read it, on its corner (from `receipts`). It is built once; each part reads only what
 /// it shows from the store, so a reply arriving does not reset an edit in progress, and a transcript arriving does not
 /// stop a voice message playing.
+/// The ids of messages immediately followed by a continuation message (`.msg-follow`) in the same list.
+type Followed = ReadSignal<std::collections::HashSet<Id>>;
+
+fn followed_ids(rows: &[Row]) -> std::collections::HashSet<Id> {
+    rows.windows(2).filter(|w| !w[1].with_header).map(|w| w[0].message.id).collect()
+}
+
+/// Whether the first and last top-level blocks of rendered message HTML are plain text blocks
+/// (`p`, `ul`, `ol`, `h1`..`h6`) containing no embedded media chip or image (`.file-chip`, `.doc-chip`, `<img>`),
+/// matching the tightened inset between consecutive messages in a group (`.msg-join-top`, `.msg-join-bottom`).
+fn plain_html_edges(html: &str) -> (bool, bool) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut first: Option<(&str, &str)> = None;
+    let mut last: Option<(&str, &str)> = None;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'<' {
+            break;
+        }
+        let start = i;
+        if html[i..].starts_with("<!--") {
+            if let Some(end) = html[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let name_start = i + 1;
+        let mut name_end = name_start;
+        while name_end < len && bytes[name_end].is_ascii_alphanumeric() {
+            name_end += 1;
+        }
+        let tag = &html[name_start..name_end];
+        let Some(gt_rel) = html[name_end..].find('>') else { break };
+        let open_end = name_end + gt_rel + 1;
+        let self_closing = open_end >= 2 && bytes[open_end - 2] == b'/'
+            || matches!(tag, "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "col" | "wbr");
+        let block_end = if self_closing {
+            open_end
+        } else {
+            let mut depth = 1usize;
+            let mut pos = open_end;
+            while pos < len && depth > 0 {
+                let Some(lt_rel) = html[pos..].find('<') else {
+                    pos = len;
+                    break;
+                };
+                pos += lt_rel;
+                if html[pos..].starts_with("<!--") {
+                    if let Some(end) = html[pos + 4..].find("-->") {
+                        pos += 4 + end + 3;
+                        continue;
+                    }
+                    pos = len;
+                    break;
+                }
+                let closing = pos + 1 < len && bytes[pos + 1] == b'/';
+                let t_start = pos + if closing { 2 } else { 1 };
+                let mut t_end = t_start;
+                while t_end < len && bytes[t_end].is_ascii_alphanumeric() {
+                    t_end += 1;
+                }
+                let t_name = &html[t_start..t_end];
+                let Some(g_rel) = html[t_end..].find('>') else {
+                    pos = len;
+                    break;
+                };
+                let next_pos = t_end + g_rel + 1;
+                let sc = next_pos >= 2 && bytes[next_pos - 2] == b'/'
+                    || matches!(t_name, "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "col" | "wbr");
+                if t_name.eq_ignore_ascii_case(tag) {
+                    if closing {
+                        depth -= 1;
+                    } else if !sc {
+                        depth += 1;
+                    }
+                }
+                pos = next_pos;
+            }
+            pos
+        };
+        let slice = &html[start..block_end];
+        if first.is_none() {
+            first = Some((tag, slice));
+        }
+        last = Some((tag, slice));
+        i = block_end;
+    }
+    let is_plain = |(tag, slice): (&str, &str)| -> bool {
+        let plain_tag = matches!(tag, "p" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        plain_tag && !has_media_child(slice)
+    };
+    (first.is_some_and(is_plain), last.is_some_and(is_plain))
+}
+
+fn has_media_child(slice: &str) -> bool {
+    if slice.contains("<img") {
+        return true;
+    }
+    let mut rest = slice;
+    while let Some(idx) = rest.find("class=\"") {
+        rest = &rest[idx + 7..];
+        let Some(end) = rest.find('"') else { break };
+        let classes = &rest[..end];
+        if classes.split_whitespace().any(|c| matches!(c, "file-chip" | "doc-chip")) {
+            return true;
+        }
+        rest = &rest[end + 1..];
+    }
+    false
+}
+
 fn message_view(
     store: Store,
     initial: Message,
@@ -461,6 +577,7 @@ fn message_view(
     in_thread: bool,
     editing: Editing,
     receipts: Receipts,
+    followed: Option<Followed>,
 ) -> View {
     let Editing(editing, draft) = editing;
     let id = initial.id;
@@ -827,12 +944,60 @@ fn message_view(
         (false, false) => "msg msg-follow group",
         (false, true) => "msg msg-via msg-follow group",
     };
+    // Whether this message's top/bottom edges are plain text (or `(edited)`), so consecutive messages in a group
+    // sit closer without CSS `:has()` rules walking every message's DOM on every view switch.
+    let plain_msg = initial.anchor.is_none() && initial.push.is_none() && initial.pull.is_none() && initial.permission.is_none() && !update;
+    let has_attachments_init = !initial.attachments.is_empty();
+    let has_apart_attachments = create_selector(move || {
+        has_attachments_init
+            && current.with(|m| {
+                m.as_ref().is_some_and(|m| {
+                    placed.with(|p| m.attachments.iter().any(|a| !p.contains(&a.id)))
+                })
+            })
+    });
+    let has_receipts = mine.then(|| create_selector(move || receipts.with(|r| r.get(&id).is_some_and(|v| !v.is_empty()))));
+    let plain_edges = create_selector(move || {
+        if !plain_msg {
+            return (false, false);
+        }
+        let edited = text.with(|t| t.as_ref().is_some_and(|t| t.1));
+        rendered.with(|(html, _)| {
+            if html.is_empty() {
+                (edited, edited)
+            } else {
+                let (top, bottom) = plain_html_edges(html);
+                (top, edited || bottom)
+            }
+        })
+    });
     // (While it is edited in place, its tools are put away: they would float over the box and its save button.)
-    let class = move || match (editing.get() == Some(id), held.get(), pressing.get()) {
-        (true, _, _) => format!("{base} msg-editing"),
-        (false, true, _) => format!("{base} msg-held"),
-        (false, false, true) => format!("{base} msg-pressing"),
-        (false, false, false) => base.to_owned(),
+    let class = move || {
+        let is_editing = editing.get() == Some(id);
+        let mut out = String::from(base);
+        if is_editing {
+            out.push_str(" msg-editing");
+        } else if held.get() {
+            out.push_str(" msg-held");
+        } else if pressing.get() {
+            out.push_str(" msg-pressing");
+        }
+        if !is_editing {
+            let (top, bottom) = plain_edges.get();
+            if !with_header && top {
+                out.push_str(" msg-join-top");
+            }
+            if bottom
+                && followed.is_some_and(|f| f.with(|set| set.contains(&id)))
+                && !has_receipts.is_some_and(|r| r.get())
+                && !has_apart_attachments.get()
+                && (in_thread || replies.get() == 0)
+                && thread_writers.with(Vec::is_empty)
+            {
+                out.push_str(" msg-join-bottom");
+            }
+        }
+        out
     };
 
     view! {
@@ -994,13 +1159,13 @@ fn rows(messages: &[Message]) -> Vec<Row> {
     rows
 }
 
-fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing, receipts: Receipts) -> View {
+fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing, receipts: Receipts, followed: Followed) -> View {
     // Built here, outside `view!`, so that nothing re-runs them: each part of the message updates itself.
     let divider = match row.day {
         Some(day) => view! { div(class="day-pill glass-chip") { (day) } },
         None => view! {},
     };
-    let message = message_view(store, row.message, row.with_header, in_thread, editing, receipts);
+    let message = message_view(store, row.message, row.with_header, in_thread, editing, receipts, Some(followed));
     view! { (divider) (message) }
 }
 
@@ -1829,6 +1994,7 @@ fn conversation_body(
             glide_to_end(list);
         }
     };
+    let followed = create_memo(move || laid_out.with(|rows| followed_ids(rows)));
     view! {
         div(
             r#ref=list,
@@ -1856,7 +2022,7 @@ fn conversation_body(
                 })
                 Keyed(
                     list=laid_out,
-                    view=move |row| row_view(store, row, false, editing, receipts),
+                    view=move |row| row_view(store, row, false, editing, receipts, followed),
                     key=|row| (row.message.id, row.with_header, row.day.clone()),
                 )
                 (sending_view)
@@ -1987,7 +2153,8 @@ pub fn ThreadPanel() -> View {
         let channel_id = root.channel_id;
         untrack(move || {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
-            let root_view = message_view(store, root.clone(), true, true, editing, receipts);
+            let followed = create_memo(move || replies.with(|rows| followed_ids(rows)));
+            let root_view = message_view(store, root.clone(), true, true, editing, receipts, None);
             let composer_view = composer(store, channel_id, Some(root_id), thread_box_words());
             let sending_view = crate::sending::bubbles(store, (channel_id, Some(root_id)));
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
@@ -2026,7 +2193,7 @@ pub fn ThreadPanel() -> View {
                             }
                             Keyed(
                                 list=replies,
-                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts),
+                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts, followed),
                                 key=|row| (row.message.id, row.with_header),
                             )
                             (sending_view)
@@ -2150,5 +2317,20 @@ mod tests {
         // Never past its ends.
         assert_eq!(held_scroll_top(false, 100.0, 100.0, 1_300.0, 400.0, 700.0), 0.0);
         assert_eq!(held_scroll_top(false, 1_200.0, 1_200.0, 1_250.0, 700.0, 500.0), 1_250.0);
+    }
+
+    #[test]
+    fn plain_html_edges_match_tight_message_joining() {
+        assert_eq!(plain_html_edges("<p>Hello</p>"), (true, true));
+        assert_eq!(plain_html_edges("<ul><li>a</li><li>b</li></ul>"), (true, true));
+        assert_eq!(plain_html_edges("<h2>Title</h2><p>Body</p>"), (true, true));
+        assert_eq!(plain_html_edges("<pre><code>fn main() {}</code></pre>"), (false, false));
+        assert_eq!(plain_html_edges("<p>Lead</p><blockquote><p>Quote</p></blockquote>"), (true, false));
+        assert_eq!(plain_html_edges("<blockquote><p>Quote</p></blockquote><p>Tail</p>"), (false, true));
+        assert_eq!(plain_html_edges("<p><img src=\"/x.png\" alt=\"\"></p>"), (false, false));
+        assert_eq!(plain_html_edges("<p><span class=\"file-chip\">a</span></p><p>after</p>"), (false, true));
+        assert_eq!(plain_html_edges("<p>before</p><p><span class=\"doc-chip\">doc</span></p>"), (true, false));
+        assert_eq!(plain_html_edges("<p>mentions file-chip in prose</p>"), (true, true));
+        assert_eq!(plain_html_edges(""), (false, false));
     }
 }
