@@ -1,102 +1,152 @@
-# Make sure that the git branches and the runners are properly set.
-# Polybius: the server and the protocol run the cross-platform matrix; the web client (WebAssembly, built by Trunk)
-# has its own job, since it only targets browsers.
+# Polybius CI: every check that can run on GitHub runs here in parallel.
+# - Rust clippy, tests and build for server & protocol (`server`)
+# - WASM clippy, unit tests, debug and release builds for the web client (`web`)
+# - All JavaScript island tests (`js`)
+# - Dependency advisory check (`audit`)
+# - Full browser E2E suite in Chromium, Firefox and WebKit (`e2e`)
+# - Interleaved speed comparison against the previous/base commit in all three engines (`speed-vs-live`)
+#
+# Called by release.yaml on version tags via workflow_call.
 
-name: CI/CD
+name: CI
 
-# (On a tag, the release workflow runs it first: see release.yaml.)
 on:
   push:
-    branches: [dev, v0, v1]
+    branches: [dev, "v*"]
   pull_request:
-    branches: [dev, v0, v1]
+    branches: [dev, "v*"]
+  workflow_dispatch:
   workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  ci:
+  server:
+    name: Server clippy, tests and build
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Linux (build and test)
-          - target: aarch64-unknown-linux-gnu
-            test: true
-          - target: armv7-unknown-linux-gnueabi
-            test: true
-          - target: armv7-unknown-linux-gnueabihf
-            test: true
-          - target: arm-unknown-linux-gnueabi
-            test: true
-          - target: arm-unknown-linux-gnueabihf
-            test: true
-          - target: i586-unknown-linux-gnu
-            test: true
-          - target: i686-unknown-linux-gnu
-            test: true
-          - target: x86_64-unknown-linux-gnu
-            test: true
-
-          # Android (build-only targets)
-          - target: aarch64-linux-android
-            test: false
-          - target: armv7-linux-androideabi
-            test: true
-          - target: arm-linux-androideabi
-            test: true
-          - target: i686-linux-android
-            test: false
-          - target: x86_64-linux-android
-            test: false
-
-          # Windows (skips tests to avoid Wine issues)
-          - target: i686-pc-windows-gnu
-            test: false
-          - target: x86_64-pc-windows-gnu
-            test: false
-
     steps:
-      - name: Checkout the code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install cross
-        uses: taiki-e/install-action@cross
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg
 
-      - name: Build
-        run: cross build --target ${{ matrix.target }} --workspace --exclude polybius-web --all-features --verbose
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Run tests
-        if: matrix.test == true
-        run: cross test --target ${{ matrix.target }} --workspace --exclude polybius-web --all-features --verbose
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: server-v1
+
+      - name: Configure git identity for tests
+        run: |
+          git config --global init.defaultBranch dev
+          git config --global user.name "Polybius CI"
+          git config --global user.email "ci@example.com"
+
+      - name: Clippy
+        run: cargo clippy -p polybius-server -p polybius-protocol --all-targets -- -D warnings
+
+      - name: Server and protocol tests
+        run: |
+          ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+          cargo test -p polybius-server -p polybius-protocol
+
+      - name: Build server for E2E
+        run: cargo build -p polybius-server
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: polybius-server
+          path: target/debug/polybius
+          retention-days: 1
+          if-no-files-found: error
 
   web:
+    name: Web clippy, tests and build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout the code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Add the WebAssembly target
-        run: rustup target add wasm32-unknown-unknown
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: web-v1
 
       - name: Install Trunk
         uses: taiki-e/install-action@v2
         with:
           tool: trunk
 
-      - name: Build the web client
+      - name: Clippy (wasm32)
         working-directory: crates/web
-        run: trunk build --release
+        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
 
-  audit:
+      - name: Web unit tests
+        working-directory: crates/web
+        run: cargo test
+
+      - name: Build web client (debug, for E2E)
+        working-directory: crates/web
+        run: trunk build
+
+      - name: Upload web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: polybius-web-dist
+          path: crates/web/dist
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Build web client (release)
+        working-directory: crates/web
+        run: trunk build --release --dist "$RUNNER_TEMP/web-release"
+
+  js:
+    name: JavaScript tests
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout the code
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run all JS island tests
+        run: |
+          for t in crates/web/tests/prompt/*.test.mjs crates/web/tests/voice/*.test.mjs crates/web/tests/ui/*.test.mjs; do
+            echo "==> $t"
+            node "$t"
+          done
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install cargo-audit
@@ -105,5 +155,153 @@ jobs:
           tool: cargo-audit
 
       # (Known vulnerabilities in the dependencies; the advisories accepted on purpose are in `.cargo/audit.toml`.)
-      - name: Audit the dependencies
+      - name: Audit dependencies
         run: cargo audit
+
+  e2e:
+    name: Browser E2E (${{ matrix.engine }})
+    needs: [server, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: polybius-server
+          path: target/debug
+
+      - name: Download web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: polybius-web-dist
+          path: crates/web/dist
+
+      - name: Install Playwright and browser dependencies
+        run: |
+          chmod +x target/debug/polybius
+          mkdir -p /tmp/pw /tmp/pw-browsers
+          npm --prefix /tmp/pw install --no-save playwright-core
+          export PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers
+          # Chromium is used for passkey sign-up and the second person even on Firefox/WebKit runs.
+          /tmp/pw/node_modules/.bin/playwright-core install-deps chromium
+          if [ "${{ matrix.engine }}" != "chromium" ]; then
+            /tmp/pw/node_modules/.bin/playwright-core install --with-deps "${{ matrix.engine }}"
+          fi
+
+      - name: Run browser E2E (${{ matrix.engine }})
+        env:
+          POLYBIUS_E2E_ENGINE: ${{ matrix.engine }}
+          POLYBIUS_PLAYWRIGHT: /tmp/pw
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/pw-browsers
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          POLYBIUS_SERVER: ${{ github.workspace }}/target/debug/polybius
+          POLYBIUS_WEB: ${{ github.workspace }}/crates/web/dist
+        run: |
+          if [ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+            export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+          fi
+          tools/e2e-run.sh 1800
+
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-failure-${{ matrix.engine }}
+          path: target/e2e-failure*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  speed-vs-live:
+    name: Speed vs base (${{ matrix.engine }})
+    needs: [server, web]
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: speed-base-v1
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: polybius-server
+          path: target/debug
+
+      - name: Download web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: polybius-web-dist
+          path: crates/web/dist
+
+      - name: Install Playwright and browser dependencies
+        run: |
+          chmod +x target/debug/polybius
+          mkdir -p /tmp/pw /tmp/pw-browsers
+          npm --prefix /tmp/pw install --no-save playwright-core
+          export PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers
+          /tmp/pw/node_modules/.bin/playwright-core install-deps chromium
+          if [ "${{ matrix.engine }}" != "chromium" ]; then
+            /tmp/pw/node_modules/.bin/playwright-core install --with-deps "${{ matrix.engine }}"
+          fi
+
+      - name: Compare speed against base commit (${{ matrix.engine }})
+        env:
+          POLYBIUS_E2E_ENGINE: ${{ matrix.engine }}
+          POLYBIUS_PLAYWRIGHT: /tmp/pw
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/pw-browsers
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          CARGO_BUILD_JOBS: "4"
+          CI_LOGS: /tmp/ci-speed
+          POLYBIUS_SERVER: ${{ github.workspace }}/target/debug/polybius
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+            export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Base commit $BASE_SHA is not present in history; skipping comparison."
+            exit 0
+          fi
+          POLYBIUS_LIVE_COMMIT="$BASE_SHA" tools/speed-vs-live.sh
