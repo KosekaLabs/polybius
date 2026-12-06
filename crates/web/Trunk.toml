@@ -28,3 +28,7 @@ watch = [
   "../protocol/src",
 ]
 ignore = ["dist"]
+
+# Polybius uses Tailwind CSS v3 (tailwind.config.js and @tailwind directives).
+[tools]
+tailwindcss = "3.3.5"
