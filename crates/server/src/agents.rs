@@ -495,6 +495,13 @@ pub async fn models(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<polybius_protocol::ProviderModels>> {
     let agent = for_head(&state, &me, id).await?;
+    let harness = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
+    if harness == Kind::Antigravity {
+        return Ok(Json(match antigravity_models(&state.layout, &agent.username).await {
+            Ok(models) => polybius_protocol::ProviderModels { models, ..Default::default() },
+            Err(problem) => polybius_protocol::ProviderModels { problem: Some(problem), ..Default::default() },
+        }));
+    }
     let Some(provider) = crate::providers::own(&state, agent.id).await? else {
         let problem = Some("Set its provider up first.".to_owned());
         return Ok(Json(polybius_protocol::ProviderModels { problem, ..Default::default() }));
@@ -513,6 +520,33 @@ pub async fn models(
         }
         Err(problem) => polybius_protocol::ProviderModels { problem: Some(problem), ..Default::default() },
     }))
+}
+
+/// Parses `agy models` output (`<id>\t<label>` per line, ignoring status lines without a tab).
+fn parse_antigravity_models(stdout: &str) -> Vec<Choice> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(id, label)| (id.trim(), label.trim()))
+        .filter(|(id, _)| !id.is_empty())
+        .map(|(id, label)| Choice { id: id.to_owned(), label: if label.is_empty() { id.to_owned() } else { label.to_owned() } })
+        .collect()
+}
+
+/// Asks Antigravity (`agy models`, contained in the agent's own home) for the models its Google account offers.
+async fn antigravity_models(layout: &crate::layout::Layout, agent: &str) -> Result<Vec<Choice>, String> {
+    let mut command = crate::work::harness_with_home(layout, agent, Kind::Antigravity, &["models"])?;
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), command.output())
+        .await
+        .map_err(|_| "Antigravity took too long to list its models".to_owned())?
+        .map_err(|e| format!("Antigravity could not list its models ({e})"))?;
+    if !output.status.success() {
+        let problem = String::from_utf8_lossy(&output.stderr);
+        let detail = problem.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("sign in to Google first").trim();
+        return Err(detail.to_owned());
+    }
+    Ok(parse_antigravity_models(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// The models `provider` lists, with what it says of each.
@@ -2319,6 +2353,15 @@ mod tests {
         drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn antigravity_models_are_parsed_from_tab_lines() {
+        let out = "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+        let got = parse_antigravity_models(out);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].id.as_str(), got[0].label.as_str()), ("gemini-4-neon-high", "Gemini 4 Neon (High)"));
+        assert_eq!((got[1].id.as_str(), got[1].label.as_str()), ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"));
     }
 
     #[test]
