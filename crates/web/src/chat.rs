@@ -454,13 +454,6 @@ fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
 /// first of a group); on one's own, who has read it, on its corner (from `receipts`). It is built once; each part reads only what
 /// it shows from the store, so a reply arriving does not reset an edit in progress, and a transcript arriving does not
 /// stop a voice message playing.
-/// The ids of messages immediately followed by a continuation message (`.msg-follow`) in the same list.
-type Followed = ReadSignal<std::collections::HashSet<Id>>;
-
-fn followed_ids(rows: &[Row]) -> std::collections::HashSet<Id> {
-    rows.windows(2).filter(|w| !w[1].with_header).map(|w| w[0].message.id).collect()
-}
-
 /// Whether the first and last top-level blocks of rendered message HTML are plain text blocks
 /// (`p`, `ul`, `ol`, `h1`..`h6`) containing no embedded media chip or image (`.file-chip`, `.doc-chip`, `<img>`),
 /// matching the tightened inset between consecutive messages in a group (`.msg-join-top`, `.msg-join-bottom`).
@@ -577,7 +570,6 @@ fn message_view(
     in_thread: bool,
     editing: Editing,
     receipts: Receipts,
-    followed: Option<Followed>,
 ) -> View {
     let Editing(editing, draft) = editing;
     let id = initial.id;
@@ -641,26 +633,32 @@ fn message_view(
     };
     let at = initial.created_at;
     let usernames: Vec<String> = store.users.with_untracked(|users| users.iter().map(|u| u.username.clone()).collect());
-    // Its text rendered, each file it placed there as a chip where it sits, and which files those are (the others show
-    // after it). A transcript arriving, or corrected, shows in its pill's preview.
+    let plain_msg = initial.anchor.is_none()
+        && initial.push.is_none()
+        && initial.pull.is_none()
+        && initial.permission.is_none()
+        && !update;
+    // Its text rendered, each file it placed there as a chip where it sits, which files those are (the others show
+    // after it), and whether its top/bottom edges are plain text blocks (for `.msg-join-top` / `.msg-join-bottom`).
+    // A transcript arriving, or corrected, shows in its pill's preview.
     let rendered = create_selector(move || {
         current.with(|m| match m {
-            Some(m) if !m.body.trim().is_empty() => crate::markdown::render_message(
-                &crate::i18n::body_of(m),
-                &usernames,
-                &m.attachments,
-                Some((m.channel_id, m.author_id)),
-            ),
-            _ => (String::new(), Vec::new()),
+            Some(m) if !m.body.trim().is_empty() => {
+                let (html, placed) = crate::markdown::render_message(
+                    &crate::i18n::body_of(m),
+                    &usernames,
+                    &m.attachments,
+                    Some((m.channel_id, m.author_id)),
+                );
+                let (top, bottom) = if plain_msg { plain_html_edges(&html) } else { (false, false) };
+                (html, placed, top, bottom)
+            }
+            _ => (String::new(), Vec::new(), false, false),
         })
     });
-    let placed = create_selector(move || rendered.with(|(_, placed)| placed.clone()));
-    let read = if mine {
-        let readers = create_selector(move || receipts.with(|r| r.get(&id).cloned().unwrap_or_default()));
-        crate::reads::receipts_view(store, readers)
-    } else {
-        view! {}
-    };
+    let placed = create_selector(move || rendered.with(|(_, placed, _, _)| placed.clone()));
+    let readers = mine.then(|| create_selector(move || receipts.with(|r| r.get(&id).cloned().unwrap_or_default())));
+    let read = readers.map_or_else(|| view! {}, |r| crate::reads::receipts_view(store, r));
 
     let start_edit = move |_| {
         draft.set(text.with_untracked(|t| t.as_ref().map(|t| t.0.clone()).unwrap_or_default()));
@@ -851,7 +849,7 @@ fn message_view(
             } else {
                 // The text and whether it was edited, as one block (none, for a message that is only its files).
                 let edited = text.with(|t| t.as_ref().is_some_and(|t| t.1));
-                let html = rendered.with(|(html, _)| html.clone());
+                let html = rendered.with(|(html, _, _, _)| html.clone());
                 if html.is_empty() && !edited {
                     return view! {};
                 }
@@ -944,76 +942,47 @@ fn message_view(
         (false, false) => "msg msg-follow group",
         (false, true) => "msg msg-via msg-follow group",
     };
-    // Whether this message's top/bottom edges are plain text (or `(edited)`), so consecutive messages in a group
-    // sit closer without CSS `:has()` rules walking every message's DOM on every view switch.
-    let plain_msg = initial.anchor.is_none() && initial.push.is_none() && initial.pull.is_none() && initial.permission.is_none() && !update;
     let has_attachments_init = !initial.attachments.is_empty();
-    let has_apart_attachments = create_selector(move || {
-        has_attachments_init
-            && current.with(|m| {
-                m.as_ref().is_some_and(|m| {
-                    placed.with(|p| m.attachments.iter().any(|a| !p.contains(&a.id)))
-                })
-            })
-    });
-    let has_receipts = mine.then(|| create_selector(move || receipts.with(|r| r.get(&id).is_some_and(|v| !v.is_empty()))));
-    let plain_edges = create_selector(move || {
-        if !plain_msg {
-            return (false, false);
-        }
-        let edited = text.with(|t| t.as_ref().is_some_and(|t| t.1));
-        rendered.with(|(html, _)| {
-            if html.is_empty() {
-                (edited, edited)
-            } else {
-                let (top, bottom) = plain_html_edges(html);
-                (top, edited || bottom)
-            }
-        })
-    });
-    let is_followed = followed.map(|f| create_selector(move || f.with(|set| set.contains(&id))));
-    let is_editing = create_selector(move || editing.get() == Some(id));
-    let row_node = create_node_ref();
     // (While it is edited in place, its tools are put away: they would float over the box and its save button.)
     let class = move || {
-        let editing_here = is_editing.get();
+        let is_editing = editing.get() == Some(id);
         let mut out = String::from(base);
-        if editing_here {
+        if is_editing {
             out.push_str(" msg-editing");
         } else if held.get() {
             out.push_str(" msg-held");
         } else if pressing.get() {
             out.push_str(" msg-pressing");
         }
-        if !editing_here {
-            let (top, bottom) = plain_edges.get();
+        let has_readers = readers.is_some_and(|r| r.with(|v| !v.is_empty()));
+        if has_readers {
+            out.push_str(" msg-has-receipts");
+        }
+        if !is_editing && plain_msg {
+            let edited = text.with(|t| t.as_ref().is_some_and(|t| t.1));
+            let (top, bottom) = rendered.with(|(html, _, top, bottom)| {
+                if html.is_empty() { (edited, edited) } else { (*top, edited || *bottom) }
+            });
             if !with_header && top {
                 out.push_str(" msg-join-top");
             }
             if bottom
-                && is_followed.is_some_and(|f| f.get())
-                && !has_receipts.is_some_and(|r| r.get())
-                && !has_apart_attachments.get()
+                && !has_readers
+                && (!has_attachments_init
+                    || !current.with(|m| {
+                        m.as_ref().is_some_and(|m| placed.with(|p| m.attachments.iter().any(|a| !p.contains(&a.id))))
+                    }))
                 && (in_thread || replies.get() == 0)
                 && thread_writers.with(Vec::is_empty)
             {
                 out.push_str(" msg-join-bottom");
             }
         }
-        // Keep `.lit` if `ui::light` added it imperatively to this row while its reactive classes update.
-        if row_node
-            .try_get()
-            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
-            .is_some_and(|el| el.class_list().contains("lit"))
-        {
-            out.push_str(" lit");
-        }
         out
     };
 
     view! {
         div(
-            r#ref=row_node,
             class=class,
             tabindex="-1",
             data-message=id.to_string(),
@@ -1171,13 +1140,13 @@ fn rows(messages: &[Message]) -> Vec<Row> {
     rows
 }
 
-fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing, receipts: Receipts, followed: Followed) -> View {
+fn row_view(store: Store, row: Row, in_thread: bool, editing: Editing, receipts: Receipts) -> View {
     // Built here, outside `view!`, so that nothing re-runs them: each part of the message updates itself.
     let divider = match row.day {
         Some(day) => view! { div(class="day-pill glass-chip") { (day) } },
         None => view! {},
     };
-    let message = message_view(store, row.message, row.with_header, in_thread, editing, receipts, Some(followed));
+    let message = message_view(store, row.message, row.with_header, in_thread, editing, receipts);
     view! { (divider) (message) }
 }
 
@@ -2006,7 +1975,6 @@ fn conversation_body(
             glide_to_end(list);
         }
     };
-    let followed = create_memo(move || laid_out.with(|rows| followed_ids(rows)));
     view! {
         div(
             r#ref=list,
@@ -2034,7 +2002,7 @@ fn conversation_body(
                 })
                 Keyed(
                     list=laid_out,
-                    view=move |row| row_view(store, row, false, editing, receipts, followed),
+                    view=move |row| row_view(store, row, false, editing, receipts),
                     key=|row| (row.message.id, row.with_header, row.day.clone()),
                 )
                 (sending_view)
@@ -2165,8 +2133,7 @@ pub fn ThreadPanel() -> View {
         let channel_id = root.channel_id;
         untrack(move || {
             let place = store.channel(channel_id).map(|c| store.title(&c)).unwrap_or_default();
-            let followed = create_memo(move || replies.with(|rows| followed_ids(rows)));
-            let root_view = message_view(store, root.clone(), true, true, editing, receipts, None);
+            let root_view = message_view(store, root.clone(), true, true, editing, receipts);
             let composer_view = composer(store, channel_id, Some(root_id), thread_box_words());
             let sending_view = crate::sending::bubbles(store, (channel_id, Some(root_id)));
             let drafts_view = crate::drafts::live_bubbles(store, channel_id, Some(root_id));
@@ -2205,7 +2172,7 @@ pub fn ThreadPanel() -> View {
                             }
                             Keyed(
                                 list=replies,
-                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts, followed),
+                                view=move |row| row_view(store, Row { day: None, ..row }, true, editing, receipts),
                                 key=|row| (row.message.id, row.with_header),
                             )
                             (sending_view)

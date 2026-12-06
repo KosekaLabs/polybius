@@ -1536,7 +1536,8 @@ async function steps(page) {
 	await test(page, "the record button records a voice message, and stops it", async () => {
 		await page.click(".pbx-record")
 		await page.until(`!!document.querySelector(".pbx-chip, .pbx-rec:not([hidden])")`, "the recording to start")
-		await sleep(1500)
+		// (Long enough to stay playing while a slower engine clicks into Settings and presses its playing mark.)
+		await sleep(3500)
 		page.healthy()
 		// Its transcript's menu, opened while it records (nothing heard yet), stays open as it stops and is uploaded,
 		// and shows its transcript once it is made, without being opened again.
