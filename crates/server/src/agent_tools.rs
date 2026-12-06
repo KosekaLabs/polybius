@@ -2377,7 +2377,7 @@ fn workspace_listing() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "patch", "done", "drop"],
-                        "description": "Action." },
+                        "description": "Action to perform." },
                     "list": { "type": "string", "description": "For `add`: `#channel` or `workspace`." },
                     "task": { "type": "string", "description": "Task ID (all but `add`; not rank)." },
                     "title": { "type": "string", "description": "Short title (<=200 chars)." },
