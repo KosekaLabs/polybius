@@ -251,8 +251,10 @@ function layoutFor(choice, language) {
 
 const char = (value, extra) => ({kind: "char", char: value, w: 1, ...extra})
 
-// The room between Shift and delete, in keys: the categories share it out.
+// The room between Shift and delete, in keys: up to this many categories share it out evenly; more than this many
+// slide sideways in a circle, showing `CATEGORY_ROOM` at a time.
 const CATEGORY_ROOM = 7
+const CATEGORY_POOL = CATEGORY_ROOM + 3
 
 // The strip of a section ("symbols" or "emoji") in a layout, with its categories: its columns, each [top, bottom]
 // (`null`: an empty key, at the end of a category's odd count), in the order a finger sliding left brings them; and each
@@ -302,6 +304,17 @@ function columnToward(columns, pos, at) {
 	return [base - length, base, base + length].reduce((best, k) => (Math.abs(k - pos) < Math.abs(best - pos) ? k : best))
 }
 
+// Where a looping window of `visible` slots (over `count` items) at `pos` moves to bring `index` into view
+// (the nearest way round), or `null` if it already stands wholly inside it.
+function categoryWindowTarget(count, visible, pos, index) {
+	if (count <= visible) return null
+	const center = pos + (visible - 1) / 2
+	const base = Math.round(center) - modulo(Math.round(center), count) + index
+	const nearest = [base - count, base, base + count].reduce((best, k) => (Math.abs(k - center) < Math.abs(best - center) ? k : best))
+	if (nearest >= Math.ceil(pos) && nearest <= Math.floor(pos) + visible - 1) return null
+	return nearest < pos ? nearest : nearest - visible + 1
+}
+
 // The ten columns of a strip shown from column `from` on (whole, wrapping around its end), as two rows of characters.
 function stripRows(columns, from = 0) {
 	const rows = [[], []]
@@ -342,7 +355,18 @@ function rowsOf(layout, layer) {
 		middle = bottom.map((value) => (value === null ? {kind: "blank", w: 1} : char(value)))
 		first.strip = middle.strip = true
 		const {categories} = columns
-		third = categories.map(({name, icon, at}) => ({kind: "category", name, icon, at, w: CATEGORY_ROOM / categories.length}))
+		if (categories.length > CATEGORY_ROOM) {
+			third = [{kind: "category-strip", categories, w: CATEGORY_ROOM}]
+		} else {
+			third = categories.map(({name, icon, at}, index) => ({
+				kind: "category",
+				name,
+				icon,
+				at,
+				index,
+				w: CATEGORY_ROOM / categories.length,
+			}))
+		}
 	}
 	return [
 		chars(DIGITS),
@@ -500,8 +524,10 @@ let gripTapped = 0 // when a finger last tapped the bar (a second tap soon after
 let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
 let slide = {up: false, timer: 0, room: 0}
 let refreshFrame = 0
-let strip = null // the strip shown: {layer, columns, el, room, track, pool: [{el, k, keys}], pos (columns), glide}
+let strip = null // the strip shown: {layer, columns, items, visible, rows, measureKey, el, room, track, pool, pos, glide, save, fill, onPlace}
+let catStrip = null // the looping categories' strip shown when a section has more than CATEGORY_ROOM categories
 const stripAt = {symbols: 0, emoji: 0} // where each section's strip stood
+const catStripAt = {symbols: 0, emoji: 0} // where each section's categories' strip stood
 
 function whenStyled(callback) {
 	if (!sheet) {
@@ -615,10 +641,12 @@ function prepare() {
 
 // Draws the keys of the section shown.
 function drawKeys() {
-	stopGlide()
+	stopGlide(strip)
+	stopGlide(catStrip)
 	const rows = rowsOf(state.layout, state.layer)
 	drawnWith = window.polybiusStrings ?? null
 	strip = null
+	catStrip = null
 	const lines = []
 	for (const row of rows) {
 		if (row.strip) {
@@ -627,7 +655,10 @@ function drawKeys() {
 			continue
 		}
 		const line = element("div", "pkb-row")
-		for (const key of row) line.append(keyButton(key))
+		for (const key of row) {
+			if (key.kind === "category-strip") line.append(buildCategoryStrip(key.categories))
+			else line.append(keyButton(key))
+		}
 		lines.push(line)
 	}
 	parts.keys.replaceChildren(...lines)
@@ -635,7 +666,7 @@ function drawKeys() {
 	// (Its categories lit only now that they are in: the strip was placed before.)
 	if (strip) {
 		strip.lit = null
-		lightCategory()
+		lightCategory(false)
 	}
 	for (const button of parts.keys.querySelectorAll('.pkb-key[data-kind="layer"]')) {
 		const on = button.key.to === state.layer
@@ -716,25 +747,87 @@ function buildStrip() {
 	const track = element("div", "pkb-strip-track")
 	room.append(track)
 	el.append(room)
+	const columns = stripOf(state.layout, state.layer)
+	// (Where it stood when last shown, a whole column, within the strip's length.)
+	const pos = modulo(Math.round(stripAt[state.layer] || 0), columns.length)
+	const layer = state.layer
 	const pool = []
+	strip = {
+		layer,
+		columns,
+		items: columns,
+		visible: 10,
+		rows: 2,
+		measureKey: "strip",
+		el,
+		room,
+		track,
+		pool,
+		pos,
+		glide: 0,
+		save: (value) => {
+			stripAt[layer] = value
+		},
+		fill: (column, pair) => {
+			fillKey(column.keys[0], pair[0])
+			fillKey(column.keys[1], pair[1])
+		},
+		onPlace: () => lightCategory(true),
+	}
 	for (let at = 0; at < STRIP_POOL; at++) {
 		const column = element("div", "pkb-strip-column")
-		const keys = [stripKey(), stripKey()]
+		const keys = [stripKey(strip), stripKey(strip)]
 		column.append(...keys)
 		track.append(column)
 		pool.push({el: column, k: null, keys})
 	}
-	const columns = stripOf(state.layout, state.layer)
-	// (Where it stood when last shown, a whole column, within the strip's length.)
-	const pos = modulo(Math.round(stripAt[state.layer] || 0), columns.length)
-	strip = {layer: state.layer, columns, el, room, track, pool, pos, glide: 0}
-	placeStrip(pos)
+	placeStrip(strip, pos)
 	return el
 }
 
-function stripKey() {
+function buildCategoryStrip(categories) {
+	const el = element("div", "pkb-cat-strip")
+	const room = element("div", "pkb-strip-room")
+	const track = element("div", "pkb-strip-track")
+	room.append(track)
+	el.append(room)
+	const layer = state.layer
+	const pos = modulo(Math.round(catStripAt[layer] || 0), categories.length)
+	const pool = []
+	catStrip = {
+		layer,
+		items: categories,
+		visible: CATEGORY_ROOM,
+		rows: 1,
+		measureKey: "catStrip",
+		el,
+		room,
+		track,
+		pool,
+		pos,
+		glide: 0,
+		save: (value) => {
+			catStripAt[layer] = value
+		},
+		fill: (column, category, index) => {
+			fillCategoryKey(column.keys[0], category, index)
+		},
+		onPlace: null,
+	}
+	for (let at = 0; at < CATEGORY_POOL; at++) {
+		const column = element("div", "pkb-strip-column")
+		const button = stripKey(catStrip)
+		column.append(button)
+		track.append(column)
+		pool.push({el: column, k: null, keys: [button]})
+	}
+	placeStrip(catStrip, pos)
+	return el
+}
+
+function stripKey(owner) {
 	const button = keyButton({kind: "blank", w: 1})
-	button.inStrip = true
+	button.inStrip = owner
 	return button
 }
 
@@ -749,87 +842,127 @@ function fillKey(button, value) {
 	else delete button.dataset.emoji
 }
 
-// The strip at `pos` (in columns from its start, a fraction while it slides): its track moved, and the columns that
-// came into view filled.
-function placeStrip(pos) {
-	if (!strip) return
-	strip.pos = pos
-	stripAt[strip.layer] = pos
-	lightCategory()
-	strip.track.style.transform = `translateX(${(-pos * 10).toFixed(4)}%)`
+// A key of the categories' strip shows `category` (at `index` in its section's categories).
+function fillCategoryKey(button, category, index) {
+	button.key = {kind: "category", name: category.name, icon: category.icon, at: category.at, index, w: 1}
+	button.dataset.kind = "category"
+	button.dataset.at = String(category.at)
+	button.dataset.index = String(index)
+	button.firstChild.textContent = category.icon
+	button.setAttribute("aria-label", tr(category.name))
+	if (state.layer === "emoji") button.dataset.emoji = ""
+	else delete button.dataset.emoji
+	const on = strip?.lit === index
+	button.toggleAttribute("data-on", on)
+	button.setAttribute("aria-pressed", String(on))
+}
+
+// A strip `target` at `pos` (in columns from its start, a fraction while it slides): its track moved, and the slots
+// that came into view filled.
+function placeStrip(target, pos) {
+	if (!target) return
+	target.pos = pos
+	target.save(pos)
+	if (target.onPlace) target.onPlace()
+	target.track.style.transform = `translateX(${((-pos * (100 / target.visible)) || 0).toFixed(4)}%)`
 	const first = Math.floor(pos) - 1
-	for (let k = first; k < first + STRIP_POOL; k++) {
-		const column = strip.pool[modulo(k, STRIP_POOL)]
+	for (let k = first; k < first + target.pool.length; k++) {
+		const column = target.pool[modulo(k, target.pool.length)]
 		if (column.k === k) continue
 		column.k = k
 		column.el.style.transform = `translateX(${k * 100}%)`
-		const [top, bottom] = strip.columns[modulo(k, strip.columns.length)]
-		fillKey(column.keys[0], top)
-		fillKey(column.keys[1], bottom)
+		const index = modulo(k, target.items.length)
+		target.fill(column, target.items[index], index)
 	}
 }
 
-// A column's width (pixels), as measured.
-function stripColumn() {
-	const room = measured().strip
-	return room && room.width > 0 ? room.width / 10 : 36
+// A column's width (pixels), as measured, for `target`.
+function stripColumn(target = strip) {
+	if (!target) return 36
+	const room = measured()[target.measureKey]
+	return room && room.width > 0 ? room.width / target.visible : 36
 }
 
-// The key of the strip under (x, y), from where the strip stands (its keys move: their measured places would not do).
-function stripKeyAt(x, y) {
-	const room = measured().strip
-	if (!strip || !room) return null
-	const k = Math.floor(strip.pos + (x - room.left) / stripColumn())
-	const row = y - room.top < room.height / 2 ? 0 : 1
-	return strip.pool.find((column) => column.k === k)?.keys[row] ?? null
+// The key of `target` under (x, y), from where it stands (its keys move: their measured places would not do).
+function stripKeyAt(target, x, y) {
+	if (!target) return null
+	const room = measured()[target.measureKey]
+	if (!room) return null
+	const k = Math.floor(target.pos + (x - room.left) / stripColumn(target))
+	const row = target.rows === 1 ? 0 : y - room.top < room.height / 2 ? 0 : 1
+	return target.pool.find((column) => column.k === k)?.keys[row] ?? null
 }
 
-// Slides the strip to the whole column `to`, easing out over `ms` (at once with less motion asked for).
-function glideTo(to, ms = STRIP_SETTLE_MS) {
-	if (!strip) return
-	stopGlide()
-	const from = strip.pos
+// Slides `target` to the whole column `to`, easing out over `ms` (at once with less motion asked for).
+function glideTo(target, to, ms = STRIP_SETTLE_MS) {
+	if (!target) return
+	stopGlide(target)
+	const from = target.pos
 	if (from === to || reducedMotion.matches || !(ms > 0)) {
-		placeStrip(to)
-		settled()
+		placeStrip(target, to)
+		settled(target)
 		return
 	}
 	const start = clockNow()
 	const step = () => {
-		if (!strip) return
+		if (target !== strip && target !== catStrip) return
 		const t = Math.min(1, (clockNow() - start) / ms)
-		placeStrip(from + (to - from) * (1 - (1 - t) ** 3))
-		if (t < 1) strip.glide = requestAnimationFrame(step)
+		placeStrip(target, from + (to - from) * (1 - (1 - t) ** 3))
+		if (t < 1) target.glide = requestAnimationFrame(step)
 		else {
-			strip.glide = 0
-			settled()
+			target.glide = 0
+			settled(target)
 		}
 	}
-	strip.glide = requestAnimationFrame(step)
+	target.glide = requestAnimationFrame(step)
 }
 
-function stopGlide() {
-	if (!strip?.glide) return
-	cancelAnimationFrame(strip.glide)
-	strip.glide = 0
+function stopGlide(target = strip) {
+	if (!target?.glide) return
+	cancelAnimationFrame(target.glide)
+	target.glide = 0
 }
 
-// The strip came to rest: its ends fade back to the pane's margin.
-function settled() {
-	strip?.el.removeAttribute("data-moving")
+// A strip came to rest: its ends fade back.
+function settled(target = strip) {
+	target?.el.removeAttribute("data-moving")
 }
 
 // The strip brought to where the category beginning at column `at` does (the nearest way round).
 function showCategory(at) {
 	if (!strip) return
-	glideTo(columnToward(strip.columns, strip.pos, at))
+	glideTo(strip, columnToward(strip.columns, strip.pos, at))
 }
 
 // The category the strip stands in lit, between Shift and delete (only when it changes: it is looked at each frame).
-function lightCategory() {
+// When the categories themselves sit in a looping strip (`catStrip`), brings the lit one into view (`animate` false
+// jumps at once, as when the section first draws).
+function lightCategory(animate = true) {
 	const index = categoryAt(strip.columns, strip.pos)
 	if (strip.lit === index) return
 	strip.lit = index
+	if (catStrip) {
+		for (const column of catStrip.pool) {
+			const button = column.keys[0]
+			const on = button.key?.index === index
+			button.toggleAttribute("data-on", on)
+			button.setAttribute("aria-pressed", String(on))
+		}
+		const swiping = [...presses.values()].some((p) => p.swipe?.strip === catStrip)
+		if (!swiping) {
+			const to = categoryWindowTarget(catStrip.items.length, catStrip.visible, catStrip.pos, index)
+			if (to !== null) {
+				if (animate) {
+					catStrip.el.setAttribute("data-moving", "")
+					glideTo(catStrip, to)
+				} else {
+					placeStrip(catStrip, to)
+					settled(catStrip)
+				}
+			}
+		}
+		return
+	}
 	const keys = parts.keys.querySelectorAll('.pkb-key[data-kind="category"]')
 	keys.forEach((button, at) => {
 		button.toggleAttribute("data-on", at === index)
@@ -839,15 +972,15 @@ function lightCategory() {
 
 const clockNow = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now())
 
-// A finger slides the strip, from where it is now (the strip does not jump to it).
-function startSwipe(press, event) {
+// A finger slides `target`, from where it is now (it does not jump to it).
+function startSwipe(target, press, event) {
 	clearTimeout(press.timer)
 	press.done = true
 	press.button.removeAttribute("data-pressed")
 	hidePreview()
-	stopGlide()
-	press.swipe = {from: event.clientX, pos: strip.pos, trail: [{x: event.clientX, time: Date.now()}]}
-	strip.el.setAttribute("data-moving", "")
+	stopGlide(target)
+	press.swipe = {strip: target, from: event.clientX, pos: target.pos, trail: [{x: event.clientX, time: Date.now()}]}
+	target.el.setAttribute("data-moving", "")
 	buzz()
 }
 
@@ -856,13 +989,14 @@ function moveSwipe(press, event) {
 	const {swipe} = press
 	swipe.trail.push({x: event.clientX, time: now})
 	while (swipe.trail.length > 2 && now - swipe.trail[0].time > 100) swipe.trail.shift()
-	placeStrip(swipe.pos - (event.clientX - swipe.from) / stripColumn())
+	placeStrip(swipe.strip, swipe.pos - (event.clientX - swipe.from) / stripColumn(swipe.strip))
 }
 
 // The finger let go (`event`, where; none: taken away): flicked, the strip coasts on as far as its speed carries it,
 // slowing down; then, or else, it settles on the nearest whole column.
 function endSwipe(press, event = null) {
-	if (!press.swipe || !strip) return
+	const target = press.swipe?.strip
+	if (!target) return
 	if (event) moveSwipe(press, event)
 	const last = press.swipe.trail.at(-1)
 	// (Its speed over the last tenth of a second before it let go: none if it stood still meanwhile; over a frame at
@@ -872,12 +1006,12 @@ function endSwipe(press, event = null) {
 	const first = trail[0]
 	const raw = event && trail.length > 1 ? (last.x - first.x) / Math.max(16, last.time - first.time) : 0
 	const speed = clampTo(raw, -STRIP_SPEED_MAX, STRIP_SPEED_MAX)
-	const width = stripColumn()
-	const to = Math.round(strip.pos - (speed * STRIP_COAST_MS) / width)
+	const width = stripColumn(target)
+	const to = Math.round(target.pos - (speed * STRIP_COAST_MS) / width)
 	// (Leaving as fast as the finger went: an ease out starts at three times its mean speed.)
-	const distance = Math.abs(to - strip.pos) * width
+	const distance = Math.abs(to - target.pos) * width
 	const ms = Math.abs(speed) > 0.05 ? clampTo((3 * distance) / Math.abs(speed), STRIP_SETTLE_MS, STRIP_GLIDE_MAX_MS) : STRIP_SETTLE_MS
-	glideTo(to, ms)
+	glideTo(target, to, ms)
 }
 
 // The whole set of emoji came: the emoji shown again with them, unless a finger is on the keys.
@@ -942,6 +1076,11 @@ function measured() {
 		const rect = strip.room.getBoundingClientRect()
 		room = {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height}
 	}
+	let catRoom = null
+	if (catStrip) {
+		const rect = catStrip.room.getBoundingClientRect()
+		catRoom = {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height}
+	}
 	geometry = {
 		keys,
 		width: panel.clientWidth,
@@ -949,6 +1088,7 @@ function measured() {
 		frame: {left: frame.left, top: frame.top},
 		inset: inset ?? {x: 3, y: 5},
 		strip: room,
+		catStrip: catRoom,
 	}
 	return geometry
 }
@@ -958,8 +1098,9 @@ const remeasure = () => {
 
 // The key under a finger at (x, y), by the measured places (a finger on the gap between two faces is on its key).
 function keyAt(x, y) {
-	const {keys, strip: room} = measured()
-	if (room && x >= room.left && x < room.right && y >= room.top && y < room.bottom) return stripKeyAt(x, y)
+	const {keys, strip: room, catStrip: catRoom} = measured()
+	if (room && x >= room.left && x < room.right && y >= room.top && y < room.bottom) return stripKeyAt(strip, x, y)
+	if (catRoom && x >= catRoom.left && x < catRoom.right && y >= catRoom.top && y < catRoom.bottom) return stripKeyAt(catStrip, x, y)
 	for (const {button, box} of keys) if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) return button
 	return null
 }
@@ -968,7 +1109,7 @@ function keyAt(x, y) {
 function keyNear(x, y) {
 	let nearest = null
 	let distance = Infinity
-	const {keys, strip: room} = measured()
+	const {keys, strip: room, catStrip: catRoom} = measured()
 	const away = (box) => {
 		const dx = Math.max(box.left - x, 0, x - box.right)
 		const dy = Math.max(box.top - y, 0, y - box.bottom)
@@ -981,9 +1122,13 @@ function keyNear(x, y) {
 			nearest = button
 		}
 	}
-	// (Beside the strip: its key at that end of its row.)
+	// (Beside either strip: its key at that end of its row.)
 	if (room && room.width && room.height && away(room) < distance) {
-		return stripKeyAt(clampTo(x, room.left, room.right - 1), clampTo(y, room.top, room.bottom - 1))
+		distance = away(room)
+		nearest = stripKeyAt(strip, clampTo(x, room.left, room.right - 1), clampTo(y, room.top, room.bottom - 1))
+	}
+	if (catRoom && catRoom.width && catRoom.height && away(catRoom) < distance) {
+		nearest = stripKeyAt(catStrip, clampTo(x, catRoom.left, catRoom.right - 1), clampTo(y, catRoom.top, catRoom.bottom - 1))
 	}
 	return nearest
 }
@@ -1029,12 +1174,12 @@ function onKeyDown(event) {
 		x: event.clientX,
 		y: event.clientY,
 		time: Date.now(),
-		inStrip: Boolean(button.inStrip),
+		strip: button.inStrip ?? null,
 	}
 	presses.set(event.pointerId, press)
-	// A finger on the strip while it coasts stops it there, and types nothing (as a scroller caught); it may slide it on.
-	if (press.inStrip && strip?.glide) {
-		stopGlide()
+	// A finger on a strip while it coasts stops it there, and types nothing (as a scroller caught); it may slide it on.
+	if (press.strip?.glide) {
+		stopGlide(press.strip)
 		press.caught = true
 		press.done = true
 		return
@@ -1082,9 +1227,9 @@ function onKeyMove(event) {
 	}
 	const dx = event.clientX - press.x
 	const dy = event.clientY - press.y
-	// Sideways on the strip: it slides with the finger, and nothing is typed.
-	if (press.inStrip && strip && !press.rolled && Math.abs(dx) > STRIP_START && Math.abs(dx) > Math.abs(dy)) {
-		startSwipe(press, event)
+	// Sideways on a strip: it slides with the finger, and nothing is typed or picked.
+	if (press.strip && !press.rolled && Math.abs(dx) > STRIP_START && Math.abs(dx) > Math.abs(dy)) {
+		startSwipe(press.strip, press, event)
 		moveSwipe(press, event)
 		return
 	}
@@ -1134,9 +1279,9 @@ function onKeyUp(event) {
 	const press = presses.get(event.pointerId)
 	if (!press) return
 	presses.delete(event.pointerId)
-	// The strip let go of: it coasts on, or settles; a finger that caught it lets it settle.
+	// A strip let go of: it coasts on, or settles; a finger that caught it lets it settle.
 	if (press.swipe) endSwipe(press, event)
-	else if (press.caught && strip) glideTo(Math.round(strip.pos))
+	else if (press.caught && press.strip) glideTo(press.strip, Math.round(press.strip.pos))
 	release(press)
 	lastPressed = {button: press.button, time: Date.now()}
 	if (press.done || !shown) return
@@ -1366,10 +1511,10 @@ function stopRepeat() {
 // A key's face, as measured, in the keyboard's own frame.
 function faceBox(button) {
 	const room = measured()
-	if (button.inStrip && strip && room.strip) {
+	if (button.inStrip === strip && strip && room.strip) {
 		// (A key of the strip: from where the strip stands.)
 		const column = strip.pool.find((each) => each.keys.includes(button))
-		const width = stripColumn()
+		const width = stripColumn(strip)
 		const height = room.strip.height / 2
 		const {x, y} = room.inset
 		return {
@@ -1747,10 +1892,11 @@ function hide(hooks, now = false) {
 		presses.clear()
 		if (grip) endGrip(false)
 		stopRepeat()
-		if (strip) {
-			stopGlide()
-			placeStrip(Math.round(strip.pos))
-			settled()
+		for (const target of [strip, catStrip]) {
+			if (!target) continue
+			stopGlide(target)
+			placeStrip(target, Math.round(target.pos))
+			settled(target)
 		}
 		watchOutside(false)
 		drag = null

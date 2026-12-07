@@ -322,6 +322,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[tokio::test]
+    async fn search_only_returns_what_the_person_may_see() {
+        use axum::extract::{Query, State};
+        use polybius_protocol::testing::{c, m, u};
+
+        use super::{Asked, search};
+        use crate::auth::CurrentUser;
+        let (state, data, users) = crate::agent_tools::tests::workspace("search-access").await;
+        let (ada, bo, cy) = (users[0].clone(), users[1].clone(), users[2].clone());
+        // c1 (#general): Ada, Bo; c2 (#design): Cy only; c4 (DM): Bo <-> Cy; c5 (archived): Ada, Bo.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO channels (id, kind, name, created_by, created_at, archived_at)
+                 VALUES ('{c5}', 'channel', 'old', '{u1}', 0, 100);
+                 INSERT INTO members (channel_id, user_id, joined_at)
+                 VALUES ('{c5}', '{u1}', 0), ('{c5}', '{u2}', 0);
+                 INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at)
+                 VALUES ('{m1}', '{c1}', '{u1}', NULL, 'obsidian-secret in general', 2000),
+                        ('{m2}', '{c2}', '{u3}', NULL, 'obsidian-secret in design', 2001),
+                        ('{m3}', '{c4}', '{u2}', NULL, 'obsidian-secret in dm', 2002),
+                        ('{m4}', '{c5}', '{u1}', NULL, 'obsidian-secret in archived', 2003);",
+                u1 = u(1),
+                u2 = u(2),
+                u3 = u(3),
+                c1 = c(1),
+                c2 = c(2),
+                c4 = c(4),
+                c5 = c(5),
+                m1 = m(10),
+                m2 = m(11),
+                m3 = m(12),
+                m4 = m(13),
+            ))
+            .await
+            .unwrap();
+        let id_ada = crate::repos::Identity::of(&ada, &state.public_origin);
+        let id_cy = crate::repos::Identity::of(&cy, &state.public_origin);
+        crate::folders::rewrite_text(&state, c(1), "notes.md", "docs: add obsidian-secret", &id_ada, |_| {
+            Ok::<_, ()>(((), Some("obsidian-secret line\n".to_owned())))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        crate::folders::rewrite_text(&state, c(2), "secret.md", "docs: add obsidian-secret", &id_cy, |_| {
+            Ok::<_, ()>(((), Some("obsidian-secret line\n".to_owned())))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let query = || Query(Asked { q: Some("obsidian-secret".to_owned()) });
+        // Bo sees #general (messages, files, commits) and his DM with Cy, never #design or the archived channel.
+        let bo_got = search(State(state.clone()), CurrentUser(bo.clone()), query()).await.unwrap().0;
+        let bo_msg_ch: Vec<_> = bo_got.messages.iter().map(|msg| msg.channel_id).collect();
+        assert!(bo_msg_ch.contains(&c(1)) && bo_msg_ch.contains(&c(4)), "Bo sees his channel and DM: {bo_msg_ch:?}");
+        assert!(!bo_msg_ch.contains(&c(2)) && !bo_msg_ch.contains(&c(5)), "Bo never sees non-member or archived: {bo_msg_ch:?}");
+        assert_eq!(bo_got.files.iter().map(|f| f.channel_id).collect::<Vec<_>>(), [c(1)]);
+        assert_eq!(bo_got.commits.iter().map(|k| k.channel_id).collect::<Vec<_>>(), [c(1)]);
+
+        // Cy sees #design (messages, files, commits) and her DM with Bo, never #general or the archived channel.
+        let cy_got = search(State(state.clone()), CurrentUser(cy.clone()), query()).await.unwrap().0;
+        let cy_msg_ch: Vec<_> = cy_got.messages.iter().map(|msg| msg.channel_id).collect();
+        assert!(cy_msg_ch.contains(&c(2)) && cy_msg_ch.contains(&c(4)), "Cy sees her channel and DM: {cy_msg_ch:?}");
+        assert!(!cy_msg_ch.contains(&c(1)) && !cy_msg_ch.contains(&c(5)), "Cy never sees #general or archived: {cy_msg_ch:?}");
+        assert_eq!(cy_got.files.iter().map(|f| f.channel_id).collect::<Vec<_>>(), [c(2)]);
+        assert_eq!(cy_got.commits.iter().map(|k| k.channel_id).collect::<Vec<_>>(), [c(2)]);
+
+        // Even a head (Ada) sees only channels she is in, never Bo <-> Cy's private DM or non-member #design or archived.
+        let ada_got = search(State(state.clone()), CurrentUser(ada.clone()), query()).await.unwrap().0;
+        let ada_msg_ch: Vec<_> = ada_got.messages.iter().map(|msg| msg.channel_id).collect();
+        assert_eq!(ada_msg_ch, [c(1)], "Ada sees only #general: {ada_msg_ch:?}");
+        assert_eq!(ada_got.files.iter().map(|f| f.channel_id).collect::<Vec<_>>(), [c(1)]);
+        assert_eq!(ada_got.commits.iter().map(|k| k.channel_id).collect::<Vec<_>>(), [c(1)]);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn a_search_is_its_words_lowercase() {
         assert_eq!(words_of("  Release  DAY "), ["release", "day"]);

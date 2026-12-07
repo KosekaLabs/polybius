@@ -248,8 +248,8 @@ pub fn stage_window(store: Store, agent: Id) -> View {
             };
             let tab = move || shown.get().map_or_else(|| view! {}, |id| untrack(|| tab_view(store, id)));
             view! {
-                div(class="browser-window glass pane", role="region", aria-label=tr("Browser")) {
-                    div(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain p-2", data-scroll-edges="fade") {
+                div(class="browser-window glass layered pane", role="region", aria-label=tr("Browser")) {
+                    div(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-2", data-scroll-edges="fade") {
                         div(class="space-y-1") {
                             (choice)
                             (tab)

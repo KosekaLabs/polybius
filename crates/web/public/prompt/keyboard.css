@@ -424,6 +424,41 @@
 	height: var(--pkb-row);
 }
 
+/* The categories' row between Shift and delete, when there are more than seven: one row that slides sideways in a
+   circle, like the strip above it, its ends fading softly while it moves. */
+.pkb-cat-strip {
+	--pkb-fade: 0px;
+	position: relative;
+	flex: 7 1 0;
+	min-width: 0;
+	height: 100%;
+	overflow: hidden;
+	touch-action: none;
+	-webkit-mask-image: linear-gradient(
+		to right,
+		transparent 0,
+		black var(--pkb-fade),
+		black calc(100% - var(--pkb-fade)),
+		transparent 100%
+	);
+	mask-image: linear-gradient(
+		to right,
+		transparent 0,
+		black var(--pkb-fade),
+		black calc(100% - var(--pkb-fade)),
+		transparent 100%
+	);
+	transition: --pkb-fade 0.24s ease-out;
+}
+
+.pkb-cat-strip[data-moving] {
+	--pkb-fade: 16px;
+}
+
+.pkb-cat-strip .pkb-strip-column {
+	width: calc(100% / 7);
+}
+
 /* The space bar slid: it moves the caret, the other keys fade, as a trackpad. */
 .pkb-keys:has([data-sliding]) .pkb-key:not([data-sliding]) .pkb-face {
 	opacity: 0.35;

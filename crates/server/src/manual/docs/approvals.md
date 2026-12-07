@@ -22,4 +22,4 @@ No card expires: each waits, with its Approve and Deny, until someone who may de
 
 ## Waiting for you
 
-Every open card a person may decide shows in their **Waiting for you** view, a pill in the sidebar below the Search pill while one waits, so nothing waits unseen in a conversation they have not opened.
+Every open card a person may decide shows in their **Waiting for you** view, a pill in the sidebar below the Tickets pill while one waits, so nothing waits unseen in a conversation they have not opened.
