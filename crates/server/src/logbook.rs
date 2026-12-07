@@ -3,7 +3,7 @@
 //! (`logs/2026-11-22.md` there: its people see it, read only, in its Files, and it is in the backups). Polybius writes
 //! in them what an agent would need to trace back what went on: work beginning and ending (whose, where, for whom, how
 //! it went), commits coming in, cards decided, updates and restarts, sessions' compactions, wake-ups, voice messages transcribed,
-//! people joining, channels made and settings changed, tasks added and closed (see `tasks`), and errors (the workspace's, kind `error`, see `faults`). Agents
+//! people joining, channels made and settings changed, tickets added and closed (see `tickets`), and errors (the workspace's, kind `error`, see `faults`). Agents
 //! write a channel's with their `log` tool. A log is read by time, never by line: the `logs` tool takes a place and a
 //! span, and Polybius gathers the entries from the day files, oldest first, each with its moment.
 //!
@@ -55,11 +55,11 @@ pub mod kind {
     pub const SETTINGS: &str = "settings";
     /// Something that went wrong (the workspace's error log, see `faults`).
     pub const ERROR: &str = "error";
-    /// A task added, moved, edited, started, waiting, done or dropped (see `tasks`).
-    pub const TASK: &str = "task";
+    /// A ticket added, moved, edited, started, waiting, done or dropped (see `tickets`).
+    pub const TICKET: &str = "ticket";
     /// Every kind, as the tools list them.
     pub const ALL: [&str; 13] =
-        [NOTE, WORK, NOTICE, COMMITS, CARD, SERVER, SESSION, WAKE, VOICE, PEOPLE, SETTINGS, ERROR, TASK];
+        [NOTE, WORK, NOTICE, COMMITS, CARD, SERVER, SESSION, WAKE, VOICE, PEOPLE, SETTINGS, ERROR, TICKET];
 }
 
 /// A log: the workspace's, or a channel's (a direct conversation's entries go into the workspace's).

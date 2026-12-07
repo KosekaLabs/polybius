@@ -1104,7 +1104,7 @@ async function steps(page) {
 	// Search is a pill of its own, below the Server pill (the first account is an admin), and Ctrl K opens it from
 	// anywhere; its filters are icons alone; a search that served is kept, and listed while the field is empty.
 	await test(page, "search opens from its pill and Ctrl K, finds a message, and keeps the search", async () => {
-		const order = await page.eval(`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tasks-entry") ? "tasks" : null).filter(Boolean)`)
+		const order = await page.eval(`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tickets-entry") ? "tickets" : null).filter(Boolean)`)
 		assert.deepEqual(order.slice(0, 2), ["server", "search"], `the pills' order: ${order}`)
 		assert.ok(await page.eval(`!document.querySelector(".pane-head .search-button") && [...document.querySelectorAll(".pane-head [aria-label='Search']")].every((e) => e.closest(".search-entry"))`), "a search button is left in the workspace's pill")
 		const searching = `${heading("Search")} && document.activeElement === document.querySelector(".search-field")`
@@ -2250,42 +2250,42 @@ async function steps(page) {
 	// (A document's page used to be written into its miniature's HTML: in a message's paragraph, its title or its
 	// paragraphs made the browser close that paragraph and the miniature with it, the page spilling out into the
 	// conversation, each time the conversation was shown again.)
-	// A channel's tasks: added in its Tasks (stacked last), one moved first by a head, one done; the sidebar's Tasks shows
+	// A channel's tickets: added in its Tickets (stacked last), one moved first by a head, one done; the sidebar's Tickets shows
 	// what is left, under the channel's name.
-	await test(page, "tasks are added in a channel, ordered, done, and shown in the workspace's Tasks", async () => {
+	await test(page, "tickets are added in a channel, ordered, done, and shown in the workspace's Tickets", async () => {
 		const stage = ".conversation-stage"
-		await mark(`${stage} button, ${stage} [role=tab], ${stage} [role=radio]`, "Tasks", "tasks")
-		await page.click('[data-e2e="tasks"]')
-		const titles = `[...document.querySelectorAll(".tasks-stage .tasks-list-wrap > .tasks-list .tasks-title-text")].map((t) => t.textContent.trim()).join(" | ")`
+		await mark(`${stage} button, ${stage} [role=tab], ${stage} [role=radio]`, "Tickets", "tickets")
+		await page.click('[data-e2e="tickets"]')
+		const titles = `[...document.querySelectorAll(".tickets-stage .tickets-list-wrap > .tickets-list .tickets-title-text")].map((t) => t.textContent.trim()).join(" | ")`
 		for (const title of ["Write the release notes", "Check the links"]) {
-			await page.until(`!!document.querySelector('.tasks-stage input[placeholder="Add a task…"]')`, "the box to add a task")
-			await page.click('.tasks-stage input[placeholder="Add a task…"]')
+			await page.until(`!!document.querySelector('.tickets-stage input[placeholder="Add a ticket…"]')`, "the box to add a ticket")
+			await page.click('.tickets-stage input[placeholder="Add a ticket…"]')
 			await page.send("Input.insertText", {text: title})
 			await page.key("Enter", "Enter", 13)
-			await page.until(`${titles}.includes(${JSON.stringify(title)})`, `the task "${title}" in the list`)
+			await page.until(`${titles}.includes(${JSON.stringify(title)})`, `the ticket "${title}" in the list`)
 		}
-		assert.equal(await page.eval(titles), "Write the release notes | Check the links", "the tasks are not stacked in the order given")
+		assert.equal(await page.eval(titles), "Write the release notes | Check the links", "the tickets are not stacked in the order given")
 		// Ada heads the workspace: she moves the second first.
-		await page.eval(`[...document.querySelectorAll(".tasks-stage .tasks-title")].find((b) => b.textContent.includes("Check the links")).setAttribute("data-e2e", "second")`)
+		await page.eval(`[...document.querySelectorAll(".tickets-stage .tickets-title")].find((b) => b.textContent.includes("Check the links")).setAttribute("data-e2e", "second")`)
 		await page.click('[data-e2e="second"]')
-		await mark(".tasks-stage .tasks-actions button", "Move first", "first")
+		await mark(".tickets-stage .tickets-actions button", "Move first", "first")
 		await page.click('[data-e2e="first"]')
-		await page.until(`${titles} === "Check the links | Write the release notes"`, "the task moved first")
-		const {said} = await api(page, "GET", `/api/tasks?channel=${channelId}`)
+		await page.until(`${titles} === "Check the links | Write the release notes"`, "the ticket moved first")
+		const {said} = await api(page, "GET", `/api/tickets?channel=${channelId}`)
 		assert.deepEqual(said.map((t) => [t.rank, t.title]), [[1, "Check the links"], [2, "Write the release notes"]])
 		// Done: it leaves the list, and shows among what was done lately.
-		await mark(".tasks-stage .tasks-actions button", "Done", "done-task")
-		await page.click('[data-e2e="done-task"]')
-		await page.until(`${titles} === "Write the release notes"`, "the task done, out of the list")
-		await mark(".tasks-stage .tasks-closed-toggle", "What was done lately", "closed")
+		await mark(".tickets-stage .tickets-actions button", "Done", "done-ticket")
+		await page.click('[data-e2e="done-ticket"]')
+		await page.until(`${titles} === "Write the release notes"`, "the ticket done, out of the list")
+		await mark(".tickets-stage .tickets-closed-toggle", "What was done lately", "closed")
 		await page.click('[data-e2e="closed"]')
-		await page.until(`[...document.querySelectorAll(".tasks-stage .tasks-row.closed .tasks-title-text")].some((t) => t.textContent.trim() === "Check the links")`, "the task among what was done")
-		// The sidebar's Tasks: one open, under the channel's name.
-		await page.until(`document.querySelector(".tasks-pill .tasks-count")?.textContent.trim() === "1"`, "one task open in the sidebar's Tasks")
-		await page.click(".tasks-pill")
+		await page.until(`[...document.querySelectorAll(".tickets-stage .tickets-row.closed .tickets-title-text")].some((t) => t.textContent.trim() === "Check the links")`, "the ticket among what was done")
+		// The sidebar's Tickets: one open, under the channel's name.
+		await page.until(`document.querySelector(".tickets-pill .tickets-count")?.textContent.trim() === "1"`, "one ticket open in the sidebar's Tickets")
+		await page.click(".tickets-pill")
 		await page.until(
-			`[...document.querySelectorAll(".tasks-page .tasks-pane")].some((p) => p.querySelector(".tasks-heading")?.textContent.trim() === ${JSON.stringify(channel)} && p.textContent.includes("Write the release notes"))`,
-			"the channel's task in the workspace's Tasks"
+			`[...document.querySelectorAll(".tickets-page .tickets-pane")].some((p) => p.querySelector(".tickets-heading")?.textContent.trim() === ${JSON.stringify(channel)} && p.textContent.includes("Write the release notes"))`,
+			"the channel's ticket in the workspace's Tickets"
 		)
 		await blursFollowTheMethod(page)
 		await mark("aside button, nav button, aside li, nav li", channel, "back")
@@ -2295,65 +2295,65 @@ async function steps(page) {
 		await page.until(`!!document.querySelector(".pbx-editor")`, "the conversation again")
 	})
 
-	// (The conversation shows: its message box, in the view in front, not the Tasks.)
-	const conversationShown = `(() => { const editor = document.querySelector(".pbx-editor"); return !!editor && !editor.closest(".view-layer.away, [inert]") && !document.querySelector(".tasks-page")?.closest(".view-layer:not(.away)") })()`
+	// (The conversation shows: its message box, in the view in front, not Tickets.)
+	const conversationShown = `(() => { const editor = document.querySelector(".pbx-editor"); return !!editor && !editor.closest(".view-layer.away, [inert]") && !document.querySelector(".tickets-page")?.closest(".view-layer:not(.away)") })()`
 	// (A notice saying `words`, among those shown, and its close button.)
 	const toastSaying = (words) => `[...document.querySelectorAll(".toast")].find((t) => t.textContent.includes(${JSON.stringify(words)}))`
 
-	// A task's link (`/?t=<id>`), in a message: the workspace's Tasks open on the task, lit up a moment; one done since
-	// shows among what was done, unfolded. Each row shows its task's ID, discreetly.
-	await test(page, "a link to a task opens the Tasks on it, lit up, even once it is done", async () => {
-		const {said: open} = await api(page, "GET", `/api/tasks?channel=${channelId}`)
-		const {said: closed} = await api(page, "GET", `/api/tasks?channel=${channelId}&closed=true`)
+	// A ticket's link (`/?t=<id>`), in a message: the workspace's Tickets open on the ticket, lit up a moment; one done since
+	// shows among what was done, unfolded. Each row shows its ticket's ID, discreetly.
+	await test(page, "a link to a ticket opens Tickets on it, lit up, even once it is done", async () => {
+		const {said: open} = await api(page, "GET", `/api/tickets?channel=${channelId}`)
+		const {said: closed} = await api(page, "GET", `/api/tickets?channel=${channelId}&closed=true`)
 		const notes = open.find((t) => t.title === "Write the release notes")
 		const links = closed.find((t) => t.title === "Check the links")
-		assert.ok(notes && links, "the tasks of the step before are not there")
-		assert.match(notes.id, /^[a-z0-9]{12}$/, "a task's ID is not twelve letters and digits")
+		assert.ok(notes && links, "the tickets of the step before are not there")
+		assert.match(notes.id, /^[a-z0-9]{12}$/, "a ticket's ID is not twelve letters and digits")
 		const body = `See [the notes](/?t=${notes.id}) and [the links](/?t=${links.id}).`
 		const posted = await api(page, "POST", `/api/channels/${channelId}/messages`, {body, thread_root: null})
 		assert.ok(posted.status < 300, `the message with the links was not posted (${posted.status})`)
 		const linked = [
-			["the notes", notes, ".tasks-list-wrap > .tasks-list"],
-			["the links", links, ".tasks-closed .tasks-list"],
+			["the notes", notes, ".tickets-list-wrap > .tickets-list"],
+			["the links", links, ".tickets-closed .tickets-list"],
 		]
-		for (const [words, task, where] of linked) {
+		for (const [words, ticket, where] of linked) {
 			const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === ${JSON.stringify(words)})`
 			await page.until(`!!${link}`, `the link to ${words}, shown as a link`)
 			await page.eval(`${link}.scrollIntoView({block: "center"})`)
 			await page.eval(`${link}.click()`)
-			const row = `document.querySelector('.tasks-page ${where} [data-task="${task.id}"]')`
-			await page.until(`!!${row} && ${row}.classList.contains("lit")`, `the task behind ${words}, lit up in the Tasks`)
-			const shownId = await page.eval(`${row}.querySelector(".tasks-id").textContent.trim()`)
-			assert.equal(shownId, task.id, "the row does not show its task's ID")
+			const row = `document.querySelector('.tickets-page ${where} [data-ticket="${ticket.id}"]')`
+			await page.until(`!!${row} && ${row}.classList.contains("lit")`, `the ticket behind ${words}, lit up in Tickets`)
+			const shownId = await page.eval(`${row}.querySelector(".tickets-id").textContent.trim()`)
+			assert.equal(shownId, ticket.id, "the row does not show its ticket's ID")
 			await mark("aside button, nav button, aside li, nav li", channel, "back")
 			await page.click('[data-e2e="back"]')
 			await page.until(conversationShown, "the conversation again")
 		}
 	})
 
-	// The page opened at a task's link (`/?t=<id>`, from another app, say): the workspace's Tasks come up on it, lit up,
-	// once its lists are read, and the link leaves the address. A link to a task there is not (gone, or in a list the
+	// The page opened at a ticket's link (`/?t=<id>`, from another app, say): the workspace's Tickets come up on it, lit up,
+	// once its lists are read, and the link leaves the address. A link to a ticket there is not (gone, or in a list the
 	// person does not see: the server says neither apart) is said so, over the conversation.
-	await test(page, "the page opened at a task's link shows the Tasks on it, and one to no task says so", async () => {
-		const {said: open} = await api(page, "GET", `/api/tasks?channel=${channelId}`)
+	await test(page, "the page opened at a ticket's link shows Tickets on it, and one to no ticket says so", async () => {
+		const {said: open} = await api(page, "GET", `/api/tickets?channel=${channelId}`)
 		const notes = open.find((t) => t.title === "Write the release notes")
-		assert.ok(notes, "the task of the steps before is not there")
+		assert.ok(notes, "the ticket of the steps before is not there")
 		const opened = async (id) => {
 			const address = new URL(await page.eval(`location.href`))
 			address.searchParams.set("t", id)
 			await page.eval(`window.e2eOld = true`)
 			await page.send("Page.navigate", {url: address.href})
-			await page.until(`!window.e2eOld && document.readyState === "complete"`, "the page opened at the task's link", LOAD_MS)
+			await page.until(`!window.e2eOld && document.readyState === "complete"`, "the page opened at the ticket's link", LOAD_MS)
 		}
 		await opened(notes.id)
-		const row = `document.querySelector('.tasks-page .tasks-list-wrap > .tasks-list [data-task="${notes.id}"]')`
-		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the task, lit up in the Tasks the page opened on", LOAD_MS)
-		assert.equal(await page.eval(`new URLSearchParams(location.search).has("t")`), false, "the task's link stays in the address")
-		// (Twelve letters, as an ID may be, of no task.)
+		const row = `document.querySelector('.tickets-page .tickets-list-wrap > .tickets-list [data-ticket="${notes.id}"]')`
+		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the ticket, lit up in Tickets the page opened on", LOAD_MS)
+		assert.equal(await page.eval(`new URLSearchParams(location.search).has("t")`), false, "the ticket's link stays in the address")
+		// (Twelve letters, as an ID may be, of no ticket.)
 		await opened("zzzzzzzzzzzz")
-		const told = toastSaying("That task is gone")
-		await page.until(`!!${told}`, "the person told the task is gone", LOAD_MS)
-		await page.until(conversationShown, "the conversation, the page opened at a link to no task")
+		const told = toastSaying("That ticket is gone")
+		await page.until(`!!${told}`, "the person told the ticket is gone", LOAD_MS)
+		await page.until(conversationShown, "the conversation, the page opened at a link to no ticket")
 		await page.eval(`${told}.querySelector(".toast-close").click()`)
 		await page.until(`!${told}`, "the notice closed")
 	})
@@ -2382,37 +2382,37 @@ async function steps(page) {
 		await page.until(`!document.querySelector(".thread-pane")`, "the thread closed")
 	})
 
-	// A link to a task done long ago, before the latest a list shows as done (50): the Tasks unfold what was done with
+	// A link to a ticket done long ago, before the latest a list shows as done (50): Tickets unfold what was done with
 	// it among them, in its place by when it was done, lit up.
-	await test(page, "a link to a task done before the latest shown opens the Tasks on it, among them", async () => {
-		const {said: closed} = await api(page, "GET", `/api/tasks?channel=${channelId}&closed=true`)
+	await test(page, "a link to a ticket done before the latest shown opens Tickets on it, among them", async () => {
+		const {said: closed} = await api(page, "GET", `/api/tickets?channel=${channelId}&closed=true`)
 		const links = closed.find((t) => t.title === "Check the links")
-		assert.ok(links, "the task done in the steps before is not there")
+		assert.ok(links, "the ticket done in the steps before is not there")
 		// (Fifty-one done after it, made and closed here: it is no longer among the latest fifty.)
 		const made = await page.eval(`(async () => {
 			const send = (method, path, body) => fetch(path, {method, headers: {"content-type": "application/json", "x-polybius": "1"}, body: JSON.stringify(body)}).then((r) => r.ok ? r.json() : Promise.reject(new Error(method + " " + path + ": " + r.status)))
 			for (let i = 1; i <= 51; i++) {
-				const task = await send("POST", "/api/tasks", {channel_id: ${JSON.stringify(channelId)}, title: "Done later " + i})
-				await send("PATCH", "/api/tasks/" + task.id, {close: "done"})
+				const ticket = await send("POST", "/api/tickets", {channel_id: ${JSON.stringify(channelId)}, title: "Done later " + i})
+				await send("PATCH", "/api/tickets/" + ticket.id, {close: "done"})
 			}
 			return true
 		})()`)
-		assert.equal(made, true, "the tasks done after it were not made")
-		const {said: latest} = await api(page, "GET", `/api/tasks?channel=${channelId}&closed=true`)
-		assert.ok(latest.length === 50 && !latest.some((t) => t.id === links.id), "the task is still among the latest done")
+		assert.equal(made, true, "the tickets done after it were not made")
+		const {said: latest} = await api(page, "GET", `/api/tickets?channel=${channelId}&closed=true`)
+		assert.ok(latest.length === 50 && !latest.some((t) => t.id === links.id), "the ticket is still among the latest done")
 		const body = `Done long ago: [the old links](/?t=${links.id}).`
 		const posted = await api(page, "POST", `/api/channels/${channelId}/messages`, {body, thread_root: null})
 		assert.ok(posted.status < 300, `the message with the link was not posted (${posted.status})`)
 		const link = `[...document.querySelectorAll(".message-body a")].find((a) => a.textContent === "the old links")`
-		await page.until(`!!${link}`, "the link to the task done long ago, shown as a link")
+		await page.until(`!!${link}`, "the link to the ticket done long ago, shown as a link")
 		await page.eval(`${link}.scrollIntoView({block: "center"})`)
 		await page.eval(`${link}.click()`)
-		const card = `[...document.querySelectorAll(".tasks-page .tasks-pane")].find((p) => p.querySelector(".tasks-heading")?.textContent.trim() === ${JSON.stringify(channel)})`
-		const row = `${card}?.querySelector('.tasks-closed .tasks-list [data-task="${links.id}"]')`
-		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the task done long ago, lit up among what was done")
-		const rows = await page.eval(`[...${card}.querySelectorAll(".tasks-closed .tasks-list [data-task]")].map((r) => r.dataset.task)`)
-		assert.equal(rows.length, 51, "what was done does not show the latest fifty and the task linked to")
-		assert.equal(rows.at(-1), links.id, "the task done long ago is not last, in its place by when it was done")
+		const card = `[...document.querySelectorAll(".tickets-page .tickets-pane")].find((p) => p.querySelector(".tickets-heading")?.textContent.trim() === ${JSON.stringify(channel)})`
+		const row = `${card}?.querySelector('.tickets-closed .tickets-list [data-ticket="${links.id}"]')`
+		await page.until(`!!${row} && ${row}.classList.contains("lit")`, "the ticket done long ago, lit up among what was done")
+		const rows = await page.eval(`[...${card}.querySelectorAll(".tickets-closed .tickets-list [data-ticket]")].map((r) => r.dataset.ticket)`)
+		assert.equal(rows.length, 51, "what was done does not show the latest fifty and the ticket linked to")
+		assert.equal(rows.at(-1), links.id, "the ticket done long ago is not last, in its place by when it was done")
 		await mark("aside button, nav button, aside li, nav li", channel, "back")
 		await page.click('[data-e2e="back"]')
 		await page.until(conversationShown, "the conversation again")

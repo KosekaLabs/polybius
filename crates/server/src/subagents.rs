@@ -458,7 +458,7 @@ pub async fn edit(
     let agent = agent_for(&state, &me, id).await?;
     if form.max < MIN_SUBAGENTS {
         return Err(crate::error::ApiError::BadRequest(
-            "An agent runs at least one subagent: the review each task needs before it is closed.".into(),
+            "An agent runs at least one subagent: the review each ticket needs before it is closed.".into(),
         ));
     }
     crate::db::set_setting(&state.db, &key(agent.id), Some(&form.max.to_string())).await?;

@@ -61,7 +61,7 @@
 //! | `access.rs` grant or take back the lead | `GrantLead` | its leads, heads |
 //! | `archive.rs` archive | `ArchiveChannel` | its leads, heads |
 //! | `chat.rs` delete someone's message (pushes included); `files.rs` correct someone's transcript; `pulls.rs` edit someone's pull request | `Moderate` | its leads, heads |
-//! | `tasks.rs` place a task at a rank, move one, order a list; edit or drop someone else's task | `RankTasks` | its leads, heads (the workspace's list: heads) |
+//! | `tickets.rs` place a ticket at a rank, move one, order a list; edit or drop someone else's ticket | `RankTickets` | its leads, heads (the workspace's list: heads) |
 //! | `approvals.rs` decide a proposal for the channel's `AGENTS.md`, `propose_for_channel` | `DecideChannelInstructions` | its leads, heads |
 //! | `agents.rs` `wake_up` (whom a scheduled wake-up is for) | (the head who turned them on, else the first head) | |
 //! | `cli.rs` the person a command acts as | (the first head) | |
@@ -207,7 +207,7 @@ pub enum Act {
     GrantLead,
     ArchiveChannel,
     Moderate,
-    RankTasks,
+    RankTickets,
     DecideChannelInstructions,
 }
 
@@ -237,7 +237,7 @@ impl Act {
             EditWorkspace | Invite | SeeParties | RenameParty | MakeHead | CreateChannel | OrderChannels | SeeArchived
             | UnarchiveChannel | DeleteChannel | ManageAgent | StopAgentWork | DecideForHeads | ReachEveryChannel
             | SetMirror => Scope::Workspace,
-            EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate | RankTasks
+            EditChannel | ManageChannelMembers | GrantLead | ArchiveChannel | Moderate | RankTickets
             | DecideChannelInstructions => Scope::Channel,
         }
     }
@@ -284,7 +284,7 @@ impl Act {
             GrantLead => words("decide who leads this channel"),
             ArchiveChannel => words("archive this channel"),
             Moderate => words("change or delete what someone else wrote here"),
-            RankTasks => words("change the tasks' order"),
+            RankTickets => words("change the tickets' order"),
             DecideChannelInstructions => words("decide what this channel's AGENTS.md says"),
         }
     }
@@ -434,7 +434,7 @@ mod tests {
         Act::GrantLead,
         Act::ArchiveChannel,
         Act::Moderate,
-        Act::RankTasks,
+        Act::RankTickets,
         Act::DecideChannelInstructions,
     ];
 

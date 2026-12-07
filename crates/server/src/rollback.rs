@@ -1422,7 +1422,7 @@ pub fn instructions_back(plan: &Plan, data: &Path) -> usize {
 pub struct Counts {
     pub messages: i64,
     pub edited: i64,
-    pub tasks: i64,
+    pub tickets: i64,
     pub channels: i64,
     pub files: i64,
     pub accounts: i64,
@@ -1460,7 +1460,7 @@ impl Counts {
                 since,
             )
             .await,
-            tasks: count(conn, "SELECT COUNT(*) FROM tasks WHERE created_at > ?1 OR updated_at > ?1", since).await,
+            tickets: count(conn, "SELECT COUNT(*) FROM tickets WHERE created_at > ?1 OR updated_at > ?1", since).await,
             channels: count(conn, "SELECT COUNT(*) FROM channels WHERE created_at > ?1 AND kind <> 'direct'", since).await,
             files: count(conn, "SELECT COUNT(*) FROM attachments WHERE created_at > ?1", since).await,
             accounts: 0,
@@ -1471,7 +1471,7 @@ impl Counts {
     fn add(&mut self, other: Counts) {
         self.messages += other.messages;
         self.edited += other.edited;
-        self.tasks += other.tasks;
+        self.tickets += other.tickets;
         self.channels += other.channels;
         self.files += other.files;
         self.accounts += other.accounts;
@@ -1501,10 +1501,10 @@ impl Counts {
         all
     }
 
-    /// In words: "12 new messages, 2 messages edited (by their authors or Polybius), 3 tasks added or changed, 0
+    /// In words: "12 new messages, 2 messages edited (by their authors or Polybius), 3 tickets added or changed, 0
     /// channels, 1 file and 0 accounts".
     pub fn said(&self) -> Words {
-        words("{messages}, {edited}, {tasks}, {channels}, {files} and {accounts}")
+        words("{messages}, {edited}, {tickets}, {channels}, {files} and {accounts}")
             .with("messages", counted(self.messages, "{n} new message", "{n} new messages"))
             .with(
                 "edited",
@@ -1514,7 +1514,7 @@ impl Counts {
                     "{n} messages edited (by their authors or Polybius)",
                 ),
             )
-            .with("tasks", counted(self.tasks, "{n} task added or changed", "{n} tasks added or changed"))
+            .with("tickets", counted(self.tickets, "{n} ticket added or changed", "{n} tickets added or changed"))
             .with("channels", counted(self.channels, "{n} new channel", "{n} new channels"))
             .with("files", counted(self.files, "{n} new file", "{n} new files"))
             .with("accounts", counted(self.accounts, "{n} new account", "{n} new accounts"))
@@ -2571,10 +2571,10 @@ pub(crate) mod tests {
 
     #[test]
     fn what_goes_is_said_with_its_counts() {
-        let mut counts = Counts { messages: 12, edited: 1, tasks: 3, channels: 0, files: 2, accounts: 1, instructions: 0 };
+        let mut counts = Counts { messages: 12, edited: 1, tickets: 3, channels: 0, files: 2, accounts: 1, instructions: 0 };
         assert_eq!(
             counts.said().english(),
-            "12 new messages, 1 message edited (by its author or Polybius), 3 tasks added or changed, 0 new channels, 2 new \
+            "12 new messages, 1 message edited (by its author or Polybius), 3 tickets added or changed, 0 new channels, 2 new \
              files and 1 new account"
         );
         // The workspace's instructions said apart, only when they go back.

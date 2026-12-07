@@ -195,7 +195,7 @@ pub fn copy_shown(store: Store, text: String, shown: Signal<bool>, after: impl F
 }
 
 /// A pill showing `label` and the icon `glyph` (its classes: `class`, `.sha` and those of its place), as a commit's id
-/// and a task's are: pressed, it copies what `text` gives and says so as `copy_shown` does, a check in place of its icon
+/// and a ticket's are: pressed, it copies what `text` gives and says so as `copy_shown` does, a check in place of its icon
 /// and its title (`title`) saying it is done (`done`) meanwhile.
 pub fn copy_pill(
     store: Store,

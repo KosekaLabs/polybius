@@ -80,7 +80,7 @@ mod updates;
 mod usage;
 mod transcription;
 mod version;
-mod tasks;
+mod tickets;
 mod waiting;
 mod wakeups;
 mod welcome;

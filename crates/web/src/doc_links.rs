@@ -10,9 +10,9 @@
 //! Only those in the channel see its documents: anyone else (or a channel that is not there) is told they have no
 //! access, and shown nothing of it.
 //!
-//! Links to a message (`/?m=<id>`) and to a task (`/?t=<id>`, by its identifier) are followed here too, from a message,
+//! Links to a message (`/?m=<id>`) and to a ticket (`/?t=<id>`, by its identifier) are followed here too, from a message,
 //! a note or a log, or as the page's own address: the message shows in its conversation (`Store::go_to_message`), the
-//! task in the Tasks (`tasks::go_to`).
+//! ticket in Tickets (`tickets::go_to`).
 
 use std::cell::RefCell;
 
@@ -32,8 +32,8 @@ const OPEN_DOC_EVENT: &str = "polybius-open-doc";
 /// The event a followed link sends to go to a message (its id).
 const OPEN_MESSAGE_EVENT: &str = "polybius-open-message";
 
-/// The event a followed link sends to go to a task (its identifier).
-const OPEN_TASK_EVENT: &str = "polybius-open-task";
+/// The event a followed link sends to go to a ticket (its identifier).
+const OPEN_TICKET_EVENT: &str = "polybius-open-ticket";
 
 /// A document of a channel, as a link names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +179,7 @@ pub fn from_href(href: &str) -> Option<DocLink> {
     parse_address(href, origin().as_deref())
 }
 
-/// What an address of the app (see `query_of`) names by `name` in its query (`m` a message, `t` a task), and the
+/// What an address of the app (see `query_of`) names by `name` in its query (`m` a message, `t` a ticket), and the
 /// workspace it names (`w`), if any.
 fn named_in(url: &str, origin: Option<&str>, name: &str) -> Option<(Option<String>, String)> {
     let (query, _) = query_of(url, origin)?;
@@ -207,17 +207,17 @@ pub fn parse_message_address(url: &str, origin: Option<&str>) -> Option<(Option<
     Some((workspace, message))
 }
 
-/// A task's address, as a link or the page's own address has it (`/?t=<id>`, `w` if it names the workspace), on this
-/// server (`origin`, when written out in full) or relative: the workspace it names, and the task's identifier (letters
+/// A ticket's address, as a link or the page's own address has it (`/?t=<id>`, `w` if it names the workspace), on this
+/// server (`origin`, when written out in full) or relative: the workspace it names, and the ticket's identifier (letters
 /// and digits, in any case, as the server takes it: answered in lowercase).
-pub fn parse_task_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, String)> {
-    let (workspace, task) = named_in(url, origin, "t")?;
-    let task = task.to_ascii_lowercase();
-    let fine = (1..=32).contains(&task.len()) && task.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    fine.then_some((workspace, task))
+pub fn parse_ticket_address(url: &str, origin: Option<&str>) -> Option<(Option<String>, String)> {
+    let (workspace, ticket) = named_in(url, origin, "t")?;
+    let ticket = ticket.to_ascii_lowercase();
+    let fine = (1..=32).contains(&ticket.len()) && ticket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    fine.then_some((workspace, ticket))
 }
 
-/// An address relative to the server (`message_address`, `task_address`) written out in full, to paste anywhere (as it
+/// An address relative to the server (`message_address`, `ticket_address`) written out in full, to paste anywhere (as it
 /// is, while the page does not know its origin yet).
 pub fn absolute(address: &str) -> String {
     match origin() {
@@ -234,8 +234,8 @@ pub fn message_address(id: Id) -> String {
     }
 }
 
-/// A task's address, relative to the server: `/?w=<workspace>&t=<id>` (the workspace the page shows).
-pub fn task_address(id: &str) -> String {
+/// A ticket's address, relative to the server: `/?w=<workspace>&t=<id>` (the workspace the page shows).
+pub fn ticket_address(id: &str) -> String {
     match crate::api::workspace() {
         Some(workspace) => format!("/?w={}&t={id}", encode(&workspace)),
         None => format!("/?t={id}"),
@@ -249,14 +249,14 @@ pub fn follow_message(href: &str, e: &web_sys::MouseEvent) -> bool {
     follow_named(href, e, workspace, OPEN_MESSAGE_EVENT, &JsValue::from_str(id.as_str()))
 }
 
-/// Follows a link to a task clicked anywhere (`notes::follow_link`): the Tasks show it here (in another workspace, the
+/// Follows a link to a ticket clicked anywhere (`notes::follow_link`): Tickets show it here (in another workspace, the
 /// page goes there); with Ctrl or ⌘, in a new tab.
-pub fn follow_task(href: &str, e: &web_sys::MouseEvent) -> bool {
-    let Some((workspace, id)) = parse_task_address(href, origin().as_deref()) else { return false };
-    follow_named(href, e, workspace, OPEN_TASK_EVENT, &JsValue::from_str(&id))
+pub fn follow_ticket(href: &str, e: &web_sys::MouseEvent) -> bool {
+    let Some((workspace, id)) = parse_ticket_address(href, origin().as_deref()) else { return false };
+    follow_named(href, e, workspace, OPEN_TICKET_EVENT, &JsValue::from_str(&id))
 }
 
-/// Follows a link to what an address names (a message, a task), once found to be one: in a new tab with Ctrl or ⌘; in
+/// Follows a link to what an address names (a message, a ticket), once found to be one: in a new tab with Ctrl or ⌘; in
 /// another workspace, the page goes there; here, `event` tells the page, with `detail`.
 fn follow_named(href: &str, e: &web_sys::MouseEvent, workspace: Option<String>, event: &str, detail: &JsValue) -> bool {
     let Some(window) = web_sys::window() else { return true };
@@ -284,10 +284,10 @@ pub fn message_in_address() -> Option<Id> {
     Some(id)
 }
 
-/// The task named in the page's address (`?t=…`), if any, taken out of it (the workspace stays named): shown once the
+/// The ticket named in the page's address (`?t=…`), if any, taken out of it (the workspace stays named): shown once the
 /// workspace is in.
-pub fn task_in_address() -> Option<String> {
-    let (_, id) = parse_task_address(&web_sys::window()?.location().search().ok()?, None)?;
+pub fn ticket_in_address() -> Option<String> {
+    let (_, id) = parse_ticket_address(&web_sys::window()?.location().search().ok()?, None)?;
     forget_in_address("t");
     Some(id)
 }
@@ -396,12 +396,12 @@ pub fn listen(store: Store) {
     });
     let _ = window.add_event_listener_with_callback(OPEN_MESSAGE_EVENT, on_message.as_ref().unchecked_ref());
     on_message.forget(); // lives as long as the page
-    let on_task = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
+    let on_ticket = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |e: web_sys::CustomEvent| {
         let Some(id) = e.detail().as_string() else { return };
-        crate::tasks::go_to(store, id);
+        crate::tickets::go_to(store, id);
     });
-    let _ = window.add_event_listener_with_callback(OPEN_TASK_EVENT, on_task.as_ref().unchecked_ref());
-    on_task.forget(); // lives as long as the page
+    let _ = window.add_event_listener_with_callback(OPEN_TICKET_EVENT, on_ticket.as_ref().unchecked_ref());
+    on_ticket.forget(); // lives as long as the page
 }
 
 /// A document's link followed: in another workspace, the page goes there (and opens it); here, it opens.
@@ -550,18 +550,18 @@ mod tests {
     }
 
     #[test]
-    fn a_task_s_address_names_it_by_its_identifier_on_this_server_only() {
+    fn a_ticket_s_address_names_it_by_its_identifier_on_this_server_only() {
         let origin = Some("https://polybius.example");
         let (here, in_team) = (Some((None, "k3j9x0aq2m7b".into())), Some((Some("team".into()), "k3j9x0aq2m7b".into())));
-        assert_eq!(parse_task_address("/?t=k3j9x0aq2m7b", None), here);
-        assert_eq!(parse_task_address("?w=team&t=k3j9x0aq2m7b", None), in_team);
-        assert_eq!(parse_task_address("https://polybius.example/?t=k3j9x0aq2m7b#x", origin), here);
-        assert_eq!(parse_task_address("https://elsewhere.example/?t=k3j9x0aq2m7b", origin), None);
+        assert_eq!(parse_ticket_address("/?t=k3j9x0aq2m7b", None), here);
+        assert_eq!(parse_ticket_address("?w=team&t=k3j9x0aq2m7b", None), in_team);
+        assert_eq!(parse_ticket_address("https://polybius.example/?t=k3j9x0aq2m7b#x", origin), here);
+        assert_eq!(parse_ticket_address("https://elsewhere.example/?t=k3j9x0aq2m7b", origin), None);
         // In any case, as the server takes it.
-        assert_eq!(parse_task_address("/?t=K3J9x0AQ2M7B", None), here);
-        assert_eq!(parse_task_address("https://polybius.example/?w=team&t=K3J9X0AQ2M7B", origin), in_team);
+        assert_eq!(parse_ticket_address("/?t=K3J9x0AQ2M7B", None), here);
+        assert_eq!(parse_ticket_address("https://polybius.example/?w=team&t=K3J9X0AQ2M7B", origin), in_team);
         for not_one in ["/?t=", "/?t=É3J9", "/?t=a%20b", "/?t=a-b", "/?m=4942", "/?c=hq&file=Base.md", "t=k3j9x0aq2m7b"] {
-            assert_eq!(parse_task_address(not_one, None), None, "{not_one}");
+            assert_eq!(parse_ticket_address(not_one, None), None, "{not_one}");
         }
     }
 
