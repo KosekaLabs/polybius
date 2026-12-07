@@ -747,9 +747,21 @@ pub async fn choose_harness(state: &AppState, agent: &User, harness: &str) -> Ap
     let config = config_of(&state.db, agent)
         .await
         .ok_or_else(|| ApiError::NotFound("There is no agent (POLYBIUS_AGENT is not set).".into()))?;
-    let kind = harness_for(&config.backend, harness)?;
+    let kind = choose_harness_with(state, agent, &config.backend, harness).await?;
+    // (Codex's and Antigravity's own programs come with Polybius's tools: installed once an agent works through them.)
+    if let Some(tool) = crate::harness::bridge::tool_of(kind) {
+        crate::tools::install_soon(&state.layout, tool);
+    }
+    Ok(())
+}
+
+/// `choose_harness`, for an agent answering through `backend`.
+async fn choose_harness_with(state: &AppState, agent: &User, backend: &Backend, harness: &str) -> ApiResult<Kind> {
+    let kind = harness_for(backend, harness)?;
+    let mut changed = false;
     crate::harness::setting::change(&state.db, &agent.username, |choice| {
         if choice.kind() != kind {
+            changed = true;
             choice.model = None;
             choice.effort = None;
             choice.facts = None;
@@ -757,11 +769,11 @@ pub async fn choose_harness(state: &AppState, agent: &User, harness: &str) -> Ap
         choice.harness = Some(kind.id().to_owned());
     })
     .await?;
-    // (Codex's and Antigravity's own programs come with Polybius's tools: installed once an agent works through them.)
-    if let Some(tool) = crate::harness::bridge::tool_of(kind) {
-        crate::tools::install_soon(&state.layout, tool);
+    if changed {
+        crate::context::reset_session(state, agent.id).await;
+        tracing::info!("{} switched harness to {}: its session starts anew", agent.username, kind.name());
     }
-    Ok(())
+    Ok(kind)
 }
 
 /// Sets the agent `agent`'s own provider up, through Polybius's harness (as a head `me` gives it): its kind, its
@@ -2376,5 +2388,29 @@ mod tests {
         assert!(matches!(harness_for(&code, "gemini"), Err(ApiError::BadRequest(_))));
         let api = Backend::Anthropic { key: "k".into(), model: "claude-opus-5-5".into(), effort: None };
         assert!(matches!(harness_for(&api, "claude-code"), Err(ApiError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn switching_an_agents_harness_resets_its_session() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("agent-switch-harness").await;
+        let claude = &users[3];
+        let code = Backend::ClaudeCode { bin: "claude".into(), model: None, effort: None };
+        // Seed an existing Claude Code session (as an established agent has before switching).
+        crate::jobs::keep_agent_session(&state.db, claude.id, "old-claude-session", Some(Kind::ClaudeCode)).await;
+        assert_eq!(crate::jobs::agent_session(&state.db, claude.id).await.as_deref(), Some("old-claude-session"));
+
+        // Re-selecting the same harness keeps the session intact.
+        choose_harness_with(&state, claude, &code, "claude-code").await.unwrap();
+        assert_eq!(crate::jobs::agent_session(&state.db, claude.id).await.as_deref(), Some("old-claude-session"));
+
+        // Switching to Antigravity forgets the old session and clears model/effort.
+        crate::harness::setting::change(&state.db, &claude.username, |c| c.model = Some("claude-opus-5-5".into())).await.unwrap();
+        choose_harness_with(&state, claude, &code, "antigravity").await.unwrap();
+        assert_eq!(crate::jobs::agent_session(&state.db, claude.id).await, None, "old harness session must be forgotten");
+        let after = crate::harness::setting::of(&state.db, Some(claude.id)).await;
+        assert_eq!((after.kind(), after.model.as_deref()), (Kind::Antigravity, None));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

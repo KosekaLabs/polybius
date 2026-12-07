@@ -1020,6 +1020,11 @@ Retired: agents no longer ask for this, so nothing was done.'
     CREATE UNIQUE INDEX search_history_words ON search_history (user_id, words);
     CREATE INDEX search_history_latest ON search_history (user_id, searched_at);
     "),
+    // 61: which harness owns each agent's kept session (`agent_session.harness`, none for sessions kept before):
+    // switching an agent to another harness starts a new session rather than trying to resume the old harness's.
+    Step::Sql("
+    ALTER TABLE agent_session ADD COLUMN harness TEXT;
+    "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,

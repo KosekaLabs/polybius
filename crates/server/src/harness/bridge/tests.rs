@@ -332,6 +332,8 @@ fn antigravity_is_started_given_messages_and_read() {
         ]
     );
     assert!(!acp.in_turn());
+    acp.message("Next".into(), &mut peer, &mut out);
+    let next = sent();
     let id = next[0]["id"].as_u64().unwrap();
     acp.line(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "quota" } }), &mut peer, &mut out);
     assert_eq!(written.events().last(), Some(&HarnessEvent::Result { text: "quota".into(), is_error: true }));

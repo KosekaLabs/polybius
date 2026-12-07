@@ -242,6 +242,16 @@ pub async fn edit_mark(
 
 // A new session.
 
+/// Lets go of the agent's session: forgets its kept id, retires any live process once idle (taking no new messages),
+/// and clears its measured context. Its next input starts a new conversation, seeded once from its memory and open
+/// requests. Used when a head starts a session anew (`new_session`) or switches the agent's harness
+/// (`agents::choose_harness`).
+pub async fn reset_session(state: &AppState, agent: Id) {
+    crate::jobs::forget_agent_session(&state.db, agent).await;
+    crate::resident::retire_soon(agent);
+    sessions().remove(&agent);
+}
+
 /// `POST /api/agents/{id}/session/new`: a head starts the agent's session anew (it keeps failing, or its conversation
 /// is broken). Its conversation is let go: its process closes once idle, and its next input starts a new conversation,
 /// seeded once from its memory and the requests it has open. Nothing else ever starts one.
@@ -251,10 +261,7 @@ pub async fn new_session(
     Path(id): Path<Id>,
 ) -> ApiResult<axum::http::StatusCode> {
     let agent = agent_for(&state, &me, id).await?;
-    let own = crate::agents::state_for(&state, agent.id).await;
-    crate::jobs::forget_agent_session(&own.db, agent.id).await;
-    crate::resident::renew_when_idle(agent.id);
-    sessions().remove(&agent.id);
+    reset_session(&state, agent.id).await;
     tracing::info!("{} started {}'s session anew", me.username, agent.username);
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -585,7 +592,7 @@ mod tests {
     async fn only_a_head_starts_an_agents_session_anew() {
         let (state, data, users) = crate::agent_tools::tests::workspace("context-new-session").await;
         let (head, member, agent) = (&users[0], &users[1], &users[3]);
-        crate::jobs::keep_agent_session(&state.db, agent.id, "s1").await;
+        crate::jobs::keep_agent_session(&state.db, agent.id, "s1", Some(crate::harness::Kind::ClaudeCode)).await;
         let start = |who: &User| new_session(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
         assert!(matches!(start(member).await, Err(ApiError::Forbidden(_))));
         assert_eq!(crate::jobs::agent_session(&state.db, agent.id).await.as_deref(), Some("s1"));

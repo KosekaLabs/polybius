@@ -596,7 +596,7 @@
 	"Choose conflict by conflict": "Choisir conflit par conflit",
 	"Choose the icon": "Choisir l’icône",
 	"Choose two different branches.": "Choisissez deux branches différentes.",
-	"Claude Code answered with an error: {said}": "Claude Code a répondu par une erreur : {said}",
+	"{harness} answered with an error: {said}": "{harness} a répondu par une erreur : {said}",
 	"Clay": "Argile",
 	"Clean by itself": "Nettoyer de lui-même",
 	"Clean now": "Nettoyer maintenant",
