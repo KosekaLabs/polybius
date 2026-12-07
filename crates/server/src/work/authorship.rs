@@ -377,9 +377,32 @@ fn known(refs: &Refs, held: &HashSet<String>) -> String {
 }
 
 /// What a revision list leaves out besides (`known`): the agent's commits of the channel `channel` that came in
-/// before, signed, as the copy still holds them as it made them (see `signed`).
-async fn came_in(state: &AppState, channel: Id) -> String {
-    super::signed::brought(state, channel).await.into_iter().map(|id| format!("^{id}\n")).collect()
+/// before, signed, as the copy still holds them as it made them (see `signed`). Only commits still present as objects
+/// in `repo` are emitted: unreachable unsigned objects are pruned once `git gc` runs, and passing a pruned hash to
+/// `git log --stdin` / `git rev-list --stdin` would fail with `fatal: bad object`.
+async fn came_in(state: &AppState, repo: &FsPath, channel: Id) -> String {
+    let ids = super::signed::brought(state, channel).await;
+    if ids.is_empty() {
+        return String::new();
+    }
+    let query: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let Ok(ran) = state
+        .git
+        .run(repo, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(query.into_bytes()), MAX_LOG)
+        .await
+    else {
+        return String::new();
+    };
+    if !ran.ok {
+        return String::new();
+    }
+    ran.text()
+        .lines()
+        .filter_map(|line| {
+            let (oid, kind) = line.split_once(' ')?;
+            (kind == "commit" && is_object_id(oid)).then(|| format!("^{oid}\n"))
+        })
+        .collect()
 }
 
 /// The commits of `tip` that bringing it into the repository of `channel` would add: those on none of its branches,
@@ -393,7 +416,7 @@ async fn new_commits(
     held: &HashSet<String>,
 ) -> Result<Vec<Commit>, String> {
     let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
-    let revs = format!("{tip}\n{}{}", known(&refs, held), came_in(state, channel).await);
+    let revs = format!("{tip}\n{}{}", known(&refs, held), came_in(state, repo, channel).await);
     let ran =
         state.git.run(repo, &["log", "--stdin", FORMAT], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok {
@@ -420,7 +443,7 @@ async fn unknown(
         return Ok(Vec::new());
     }
     revs.push_str(&known(&refs, held));
-    revs.push_str(&came_in(state, channel).await);
+    revs.push_str(&came_in(state, repo, channel).await);
     let ran =
         state.git.run(repo, &["rev-list", "--stdin"], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok || ran.truncated {
@@ -1522,5 +1545,22 @@ mod tests {
         assert_eq!(names_in_words(&["A".into(), "B".into(), "C".into()]), "A, B and C");
         let five: Vec<String> = ["A", "B", "C", "D", "E"].iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(names_in_words(&five), "A, B, C and 2 more");
+    }
+
+    #[tokio::test]
+    async fn came_in_skips_pruned_unsigned_commits_without_breaking_git_log() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("came-in-pruned").await;
+        let ada = &users[0];
+        let channel = crate::chat::make_channel(&state, ada, "proj", "", None, Vec::new()).await.unwrap();
+        let repo = state.git.path_of(channel.id);
+        let tip = state.git.refs(&repo).await.unwrap().get("refs/heads/dev").unwrap().1.clone();
+        // Record a fake pruned unsigned object ID as remembered, just as git gc pruning leaves behind.
+        let pruned = "01f1636f0963ceca8a780889b7117d7f1a9733c4".to_owned();
+        super::super::signed::remember(&state, channel.id, &[(pruned, tip.clone())]).await;
+        let held = HashSet::new();
+        assert!(new_commits(&state, &repo, channel.id, &tip, &held).await.is_ok());
+        assert!(unknown(&state, &repo, channel.id, std::slice::from_ref(&tip), &held).await.is_ok());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
