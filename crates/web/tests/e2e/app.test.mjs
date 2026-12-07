@@ -1705,6 +1705,69 @@ async function steps(page) {
 		await caretBesideVoice(page, false)
 	})
 
+	// Where a word stands in the box (its first character's left edge, or the right edge of its last, with `after`),
+	// halfway down its line.
+	const at = (word, after = false) => `(() => {
+		const walker = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
+		for (let node; (node = walker.nextNode()); ) {
+			const found = node.data.indexOf(${JSON.stringify(word)})
+			if (found < 0) continue
+			const range = document.createRange()
+			const char = ${after} ? found + ${word.length} - 1 : found
+			range.setStart(node, char)
+			range.setEnd(node, char + 1)
+			const box = range.getBoundingClientRect()
+			return {x: ${after} ? box.right - 1 : box.left + 1, y: box.top + box.height / 2}
+		}
+		return null
+	})()`
+	// The box's words before its file, and after it (the invisible characters that hold the caret left out).
+	const around = `(() => {
+		const editor = document.querySelector(".pbx-editor")
+		const chip = editor.querySelector(".pbx-chip")
+		if (!chip) return null
+		const [before, after] = [document.createRange(), document.createRange()]
+		before.setStart(editor, 0)
+		before.setEndBefore(chip)
+		after.setStartAfter(chip)
+		after.setEnd(editor, editor.childNodes.length)
+		const bare = (range) => range.toString().replace(/[\u200b-\u200d\u2060\ufeff]/g, "").trim()
+		return {before: bare(before), after: bare(after)}
+	})()`
+
+	await test(page, "a voice message in the box is dragged without playing, and clicked without moving to play", async () => {
+		const chip = ".pbx-editor .pbx-chip[data-voice]"
+		await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1`, "the voice message in the box")
+		await page.eval(`(() => { const e = document.querySelector(".pbx-editor"); e.focus(); getSelection().collapse(e, 0) })()`)
+		await page.send("Input.insertText", {text: "Words first"})
+		await page.until(`(() => { const a = ${around}; return a && a.before === "Words first" && a.after === "" })()`, "words before the voice message")
+		// Dragged from its bars: moves before the words and does NOT play.
+		const start = await page.until(at("Words"), "the words in the box")
+		await page.drag(await page.middle(`${chip} [data-part="bars"]`), start)
+		await page.until(`(() => { const a = ${around}; return a && a.before === "" && a.after === "Words first" })()`, "voice chip dragged before the words from bars", 5_000)
+		await sleep(250)
+		assert.equal(await page.eval(`document.querySelector(${JSON.stringify(chip)}).hasAttribute("data-playing")`), false, "dragging voice bars must not play it")
+		// Dragged from its play button: moves back after the words and does NOT play.
+		const end = await page.until(at("first", true), "the words' end in the box")
+		await page.drag(await page.middle(`${chip} [data-part="play"]`), {x: end.x + 2, y: end.y})
+		await page.until(`(() => { const a = ${around}; return a && a.before === "Words first" && a.after === "" })()`, "voice chip dragged after the words from play", 5_000)
+		await sleep(250)
+		assert.equal(await page.eval(`document.querySelector(${JSON.stringify(chip)}).hasAttribute("data-playing")`), false, "dragging voice play button must not play it")
+		// Clicked without moving: plays, then pauses.
+		await page.click(`${chip} [data-part="play"]`)
+		await page.until(`document.querySelector(${JSON.stringify(chip)}).hasAttribute("data-playing")`, "clicking play without moving starts playback")
+		await page.click(`${chip} [data-part="play"]`)
+		await page.until(`!document.querySelector(${JSON.stringify(chip)}).hasAttribute("data-playing")`, "clicking play again pauses playback")
+		// Clear the words so the next step sends the voice message cleanly.
+		await page.eval(`(() => {
+			const e = document.querySelector(".pbx-editor"), c = document.querySelector(${JSON.stringify(chip)})
+			const r = document.createRange(); r.setStart(e, 0); r.setEndBefore(c)
+			const s = getSelection(); s.removeAllRanges(); s.addRange(r)
+		})()`)
+		await page.key("Backspace", "Backspace", 8)
+		await page.until(`!${BOX_WORDS}`, "words cleared before sending voice message")
+	})
+
 	// (Outside the message box: what the conversation shows.)
 	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx"))`
 
@@ -2190,36 +2253,6 @@ async function steps(page) {
 			await page.send("Fetch.disable")
 		}
 	})
-
-	// Where a character of the box's words is on the page: the left edge of the first character of `word` (or the
-	// right edge of its last, with `after`), halfway down its line.
-	const at = (word, after = false) => `(() => {
-		const walker = document.createTreeWalker(document.querySelector(".pbx-editor"), NodeFilter.SHOW_TEXT)
-		for (let node; (node = walker.nextNode()); ) {
-			const found = node.data.indexOf(${JSON.stringify(word)})
-			if (found < 0) continue
-			const range = document.createRange()
-			const char = ${after} ? found + ${word.length} - 1 : found
-			range.setStart(node, char)
-			range.setEnd(node, char + 1)
-			const box = range.getBoundingClientRect()
-			return {x: ${after} ? box.right - 1 : box.left + 1, y: box.top + box.height / 2}
-		}
-		return null
-	})()`
-	// The box's words before its file, and after it (the invisible characters that hold the caret left out).
-	const around = `(() => {
-		const editor = document.querySelector(".pbx-editor")
-		const chip = editor.querySelector(".pbx-chip")
-		if (!chip) return null
-		const [before, after] = [document.createRange(), document.createRange()]
-		before.setStart(editor, 0)
-		before.setEndBefore(chip)
-		after.setStartAfter(chip)
-		after.setEnd(editor, editor.childNodes.length)
-		const bare = (range) => range.toString().replace(/[\u200b-\u200d\u2060\ufeff]/g, "").trim()
-		return {before: bare(before), after: bare(after)}
-	})()`
 
 	await test(page, "a file is moved in the box with a mouse, then with a finger", async () => {
 		await page.click(".pbx-editor")

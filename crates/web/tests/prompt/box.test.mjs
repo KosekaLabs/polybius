@@ -688,10 +688,10 @@ function mountVoice(P, text, files, extra = {}) {
 	const named = (name) => heard.filter(([n]) => n === name)
 	const parts = (chip) => chip.querySelectorAll("[data-part]").map((node) => node.dataset.part)
 	const part = (chip, name) => chip.querySelector(`[data-part="${name}"]`)
-	const click = (target) => editor.dispatch("click", {target, ctrlKey: false, metaKey: false})
-	const tap = (target) => {
-		editor.dispatch("pointerdown", {target, pointerType: "touch", button: 0, pointerId: 7, isPrimary: true, clientX: 0, clientY: 0})
-		editor.dispatch("touchstart", {target, touches: [{clientX: 5, clientY: 5}]})
+	const click = (target, extra = {}) => editor.dispatch("click", {target, ctrlKey: false, metaKey: false, ...extra})
+	const tap = (target, point = {clientX: 5, clientY: 5}) => {
+		editor.dispatch("pointerdown", {target, pointerType: "touch", button: 0, pointerId: 7, isPrimary: true, clientX: point.clientX, clientY: point.clientY})
+		editor.dispatch("touchstart", {target, touches: [{clientX: point.clientX, clientY: point.clientY}]})
 		return editor.dispatch("touchend", {target, touches: []})
 	}
 	const shown = () => box.getContent().text.replaceAll(P.OBJECT, "@F")
@@ -747,20 +747,17 @@ await test("a voice message's parts act in the box: play, speed, its transcript 
 	b.editor.dispatch("pointerover", {target: chip, pointerType: "mouse", buttons: 0})
 	await new Promise((done) => setTimeout(done, 350))
 	assert.equal(preview.hidden, true)
-	// Its bars, pressed then dragged: where the pointer is, as a fraction of them.
+	// Its bars: press alone does nothing yet (so dragging moves the chip); releasing without moving seeks, and plays nothing.
 	const bars = b.part(chip, "bars")
 	bars.getBoundingClientRect = () => ({left: 100, top: 0, right: 300, bottom: 30, width: 200, height: 30})
 	const down = b.editor.dispatch("pointerdown", {target: bars, pointerType: "mouse", button: 0, pointerId: 3, isPrimary: true, clientX: 150, clientY: 10})
 	assert.ok(down.defaultPrevented, "no caret moved")
-	assert.ok(chip.hasAttribute("data-dragging"))
-	document.dispatch("pointermove", {pointerId: 3, clientX: 350, clientY: 10, preventDefault() {}})
-	document.dispatch("pointermove", {pointerId: 4, clientX: 200, clientY: 10, preventDefault() {}})
-	document.dispatch("pointerup", {pointerId: 3})
-	document.dispatch("pointermove", {pointerId: 3, clientX: 200, clientY: 10, preventDefault() {}})
+	assert.equal(b.named("onSeek").length, 0, "press alone does not seek yet")
+	document.dispatch("pointerup", {pointerId: 3, clientX: 150, clientY: 10})
+	b.click(bars, {clientX: 150, clientY: 10})
+	b.tap(bars, {clientX: 350, clientY: 10})
 	assert.deepEqual(b.named("onSeek").map(([, file, fraction]) => [file.id, fraction]), [[fileId(5), 0.25], [fileId(5), 1]])
-	assert.ok(!chip.hasAttribute("data-dragging"))
-	b.click(bars)
-	assert.equal(b.named("onPlay").length, 2, "the bars' click plays nothing")
+	assert.equal(b.named("onPlay").length, 2, "the bars' click or tap plays nothing")
 	// Not uploaded yet: nothing to play, speed up or move in.
 	b.box.updateFile("v5", {id: null, pending: true})
 	b.click(b.part(chip, "play"))
@@ -1386,26 +1383,104 @@ await test("Escape puts a file being moved back where it was, and nothing is sai
 	}
 })
 
-await test("a voice message moves too, and its lift does not play it; its bars seek and never move it", () => {
+await test("a voice message moves from any part (play, bars, speed, transcript) without firing its action", async () => {
 	const b = mountVoice(linux, "hi @F there", [voiceOf(5)])
 	const forget = screenOf(linux, b.editor)
 	try {
 		const chip = b.editor.querySelector(".pbx-chip")
 		const play = b.part(chip, "play")
+		const bars = b.part(chip, "bars")
+		bars.getBoundingClientRect = () => ({left: 100, top: 0, right: 300, bottom: 30, width: 200, height: 30})
+		// Dragging from play moves the chip and suppresses its trailing click (no play).
 		b.editor.dispatch("pointerdown", {target: play, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, clientX: 35, clientY: 0})
 		document.dispatch("pointermove", {pointerId: 1, clientX: 115, clientY: 0})
 		document.dispatch("pointerup", {pointerId: 1, clientX: 115, clientY: 0})
 		assert.equal(b.shown(), "hi  there@F")
 		b.click(play)
 		assert.equal(b.named("onPlay").length, 0, "the click its lift brings plays nothing")
-		// Pressed on its bars: it seeks, where it is.
-		const bars = b.part(chip, "bars")
-		b.editor.dispatch("pointerdown", {target: bars, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 5, clientY: 0})
-		document.dispatch("pointermove", {pointerId: 2, clientX: 25, clientY: 0})
-		document.dispatch("pointerup", {pointerId: 2, clientX: 25, clientY: 0})
+		// Dragging from its bars moves the chip too and neither seeks nor plays.
+		b.editor.dispatch("pointerdown", {target: bars, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 95, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 2, clientX: 5, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 2, clientX: 5, clientY: 0})
+		assert.equal(b.shown(), "@Fhi  there")
+		b.click(bars, {clientX: 150, clientY: 10})
+		assert.equal(b.named("onSeek").length, 0, "dragging bars never seeks")
+		assert.equal(b.named("onPlay").length, 0, "dragging bars never plays")
+		// A fresh press and release right after (without waiting) still triggers its action.
+		b.editor.dispatch("pointerdown", {target: bars, pointerType: "mouse", button: 0, pointerId: 3, isPrimary: true, clientX: 150, clientY: 10})
+		document.dispatch("pointerup", {pointerId: 3, clientX: 150, clientY: 10})
+		b.click(bars, {clientX: 150, clientY: 10})
+		assert.equal(b.named("onSeek").length, 1, "releasing without moving on bars seeks")
+		// Touch: moving before hold pans (scrolls) without playing; holding lifts and moves from bars without playing/seeking.
+		b.editor.scrollTop = 50
+		b.editor.dispatch("pointerdown", {target: play, pointerType: "touch", button: 0, pointerId: 4, isPrimary: true, clientX: 5, clientY: 0})
+		b.editor.dispatch("touchstart", {target: play, touches: [{clientX: 5, clientY: 0}]})
+		b.editor.dispatch("touchmove", {target: play, touches: [{clientX: 5, clientY: 40}]})
+		const panEnd = b.editor.dispatch("touchend", {target: play, touches: []})
+		assert.ok(panEnd.defaultPrevented, "a touch pan prevents any synthetic click")
+		b.click(play)
+		assert.equal(b.named("onPlay").length, 0, "panning a voice chip never plays")
+		b.editor.dispatch("pointerdown", {target: bars, pointerType: "touch", button: 0, pointerId: 5, isPrimary: true, clientX: 5, clientY: 0})
+		b.editor.dispatch("touchstart", {target: bars, touches: [{clientX: 5, clientY: 0}]})
+		await sleep(400)
+		assert.ok(chip.hasAttribute("data-moving"), "holding bars lifts the voice chip")
+		b.editor.dispatch("touchmove", {target: bars, touches: [{clientX: 115, clientY: 0}]})
+		b.editor.dispatch("touchend", {target: bars, touches: []})
 		assert.equal(b.shown(), "hi  there@F")
-		assert.ok(!chip.hasAttribute("data-moving"))
+		b.click(bars, {clientX: 200, clientY: 10})
+		assert.equal(b.named("onSeek").length, 1, "touch drag on bars never seeks")
+		assert.equal(b.named("onPlay").length, 0, "touch drag on bars never plays")
 	} finally {
+		forget()
+		b.box.destroy()
+	}
+})
+
+await test("an audio file chip moves from play or track without playing or seeking, and acts on click without moving", () => {
+	const actions = []
+	const prev = linux.window.polybiusAudioFiles
+	linux.window.polybiusAudioFiles = {
+		show() {},
+		measure: () => Promise.resolve(0),
+		toggle(el) { actions.push(["toggle", el.dataset.audio]) },
+		nextSpeed(el) { actions.push(["speed", el.dataset.audio]) },
+		seekTo(el, _track, x) { actions.push(["seek", el.dataset.audio, x]) },
+	}
+	const audioFile = {key: "a1", id: fileId(9), name: "clip.mp3", url: "/api/attachments/a1", content_type: "audio/mpeg", audio_ms: 12000}
+	const b = mountVoice(linux, "hi @F there", [audioFile])
+	const forget = screenOf(linux, b.editor)
+	try {
+		const chip = b.editor.querySelector(".pbx-chip.pbx-audio")
+		const play = b.part(chip, "play")
+		const track = b.part(chip, "track")
+		const speed = b.part(chip, "speed")
+		// Dragging by play moves the chip and triggers no action.
+		b.editor.dispatch("pointerdown", {target: play, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, clientX: 35, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 1, clientX: 115, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 1, clientX: 115, clientY: 0})
+		assert.equal(b.shown(), "hi  there@F")
+		b.click(play)
+		assert.deepEqual(actions, [], "dragging audio play triggers nothing")
+		// Dragging by track moves it back and triggers no seek.
+		b.editor.dispatch("pointerdown", {target: track, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, clientX: 95, clientY: 0})
+		document.dispatch("pointermove", {pointerId: 2, clientX: 5, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 2, clientX: 5, clientY: 0})
+		assert.equal(b.shown(), "@Fhi  there")
+		b.click(track, {clientX: 140, clientY: 5})
+		assert.deepEqual(actions, [], "dragging audio track triggers no seek")
+		// Clicking without moving triggers play, speed, and track seek.
+		b.editor.dispatch("pointerdown", {target: play, pointerType: "mouse", button: 0, pointerId: 3, isPrimary: true, clientX: 5, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 3, clientX: 5, clientY: 0})
+		b.click(play)
+		b.editor.dispatch("pointerdown", {target: speed, pointerType: "mouse", button: 0, pointerId: 4, isPrimary: true, clientX: 5, clientY: 0})
+		document.dispatch("pointerup", {pointerId: 4, clientX: 5, clientY: 0})
+		b.click(speed)
+		b.editor.dispatch("pointerdown", {target: track, pointerType: "mouse", button: 0, pointerId: 5, isPrimary: true, clientX: 140, clientY: 5})
+		document.dispatch("pointerup", {pointerId: 5, clientX: 140, clientY: 5})
+		b.click(track, {clientX: 140, clientY: 5})
+		assert.deepEqual(actions, [["toggle", "/api/attachments/a1"], ["speed", "/api/attachments/a1"], ["seek", "/api/attachments/a1", 140]])
+	} finally {
+		linux.window.polybiusAudioFiles = prev
 		forget()
 		b.box.destroy()
 	}
