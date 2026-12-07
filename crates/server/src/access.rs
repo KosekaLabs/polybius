@@ -278,13 +278,30 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
         crate::access::admins(&state.db).await?
     };
     tracing::info!("@{} {} an admin", user.username, if on { "is now" } else { "is no longer" });
-    let mut told: Vec<Id> = admins.iter().map(|a| a.id).collect();
-    if !on {
-        told.push(user.id);
-    }
-    state.live.send(Some(told), Event::AdminsChanged(admins.iter().map(|a| a.id).collect()));
+    tell_admins(state, user.id, on).await;
     tell_powers(state, user.id).await;
     Ok(admins)
+}
+
+/// Tells the admins (and whoever just stopped being one) the new admin list in every served workspace: admin powers
+/// reach the whole installation.
+async fn tell_admins(state: &AppState, changed: Id, on: bool) {
+    for workspace in state.install().all() {
+        tell_admins_in(&workspace, changed, on).await;
+    }
+    if state.install().by_id(state.workspace.id).is_none() {
+        tell_admins_in(state, changed, on).await;
+    }
+}
+
+/// `tell_admins`, in one workspace.
+async fn tell_admins_in(state: &AppState, changed: Id, on: bool) {
+    let Ok(ids) = admins(&state.db).await.map(|list| list.into_iter().map(|a| a.id).collect::<Vec<_>>()) else { return };
+    let mut told = ids.clone();
+    if !on {
+        told.push(changed);
+    }
+    state.live.send(Some(told), Event::AdminsChanged(ids));
 }
 
 /// `GET /api/admins`: who is an admin (the admins only).
@@ -701,6 +718,39 @@ pub(crate) mod tests {
         assert!(matches!(address, Err(ApiError::Forbidden(_))));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn admin_changes_broadcast_to_every_workspace() {
+        let two = crate::workspaces::tests::two("admins-broadcast").await;
+        // Join Bo into `second` too so both workspaces have Ada + Bo.
+        let bo_second = crate::workspaces::join(&two.second, two.bo.id, Role::Member).await.unwrap();
+        assert_eq!(bo_second.id, two.bo.id);
+        let mut first_live = two.first.live.listen();
+        let mut second_live = two.second.live.listen();
+        // Grant admin via `first`; BOTH workspaces receive `Event::AdminsChanged([ada, bo])`.
+        set_admin(&two.first, &two.bo, true, Some(two.ada.id)).await.unwrap();
+        let expected = vec![two.ada.id, two.bo.id];
+        assert!(
+            first_live.drain().iter().any(|(to, e)| *to == Some(expected.clone()) && *e == Event::AdminsChanged(expected.clone())),
+            "first workspace did not hear AdminsChanged"
+        );
+        assert!(
+            second_live.drain().iter().any(|(to, e)| *to == Some(expected.clone()) && *e == Event::AdminsChanged(expected.clone())),
+            "second workspace did not hear AdminsChanged"
+        );
+        // Revoke admin via `first`; BOTH workspaces tell Ada and Bo the new list `[ada]`.
+        set_admin(&two.first, &two.bo, false, Some(two.ada.id)).await.unwrap();
+        let told = vec![two.ada.id, two.bo.id];
+        let left = vec![two.ada.id];
+        assert!(
+            first_live.drain().iter().any(|(to, e)| *to == Some(told.clone()) && *e == Event::AdminsChanged(left.clone())),
+            "first workspace did not hear admin revocation"
+        );
+        assert!(
+            second_live.drain().iter().any(|(to, e)| *to == Some(told.clone()) && *e == Event::AdminsChanged(left.clone())),
+            "second workspace did not hear admin revocation"
+        );
     }
 
     /// A party as the server reads them for a request that checks what they may do.

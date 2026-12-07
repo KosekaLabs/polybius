@@ -1118,6 +1118,27 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
     } else {
         view! {}
     };
+    let may_recover = create_selector(move || {
+        if store.may(Act::GrantAdmin) {
+            return true;
+        }
+        if store.user(id).is_some_and(|u| u.may_update) {
+            return false;
+        }
+        places.with(|all| {
+            all.as_ref().is_some_and(|all| all.iter().find(|p| p.party == id).is_some_and(|p| p.may_recover))
+        })
+    });
+    let recovery_button = move || {
+        if !may_recover.get() {
+            return view! {};
+        }
+        view! {
+            button(r#type="button", class="btn btn-small btn-glass shrink-0", title=tr("A link to make a new passkey, for someone who lost theirs"), on:click=make_recovery) {
+                (tr("Recovery link"))
+            }
+        }
+    };
     view! {
         div(class="space-y-1") {
             div(class="flex items-center gap-1") {
@@ -1130,9 +1151,7 @@ fn member_row(store: Store, id: Id, places: Signal<Option<Vec<PartyChannels>>>, 
                     span(class="block truncate text-xs text-faint") { (who.with(|(_, handle)| handle.clone())) }
                 }
                 (head_button)
-                button(r#type="button", class="btn btn-small btn-glass shrink-0", title=tr("A link to make a new passkey, for someone who lost theirs"), on:click=make_recovery) {
-                    (tr("Recovery link"))
-                }
+                (recovery_button)
             }
             (recovery_part)
             (if untrack(|| store.may(Act::RenameParty)) { person_handle(store, id) } else { view! {} })

@@ -1230,6 +1230,11 @@ pub struct ChannelName {
 pub struct PartyChannels {
     pub party: Id,
     pub channels: Vec<ChannelName>,
+    /// Whether the viewer may make a recovery link for this party (an installation admin always may for any person
+    /// here; a non-admin head only for a person with no server powers who belongs to no workspace the head does not
+    /// also head).
+    #[serde(default)]
+    pub may_recover: bool,
 }
 
 /// The space everyone here belongs to: its name, its icon and what its heads chose for it.
