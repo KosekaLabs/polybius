@@ -134,25 +134,36 @@ pub async fn keep(db: &crate::db::Db, place: Place, agent: Id, id: &str, seen: O
 }
 
 /// The agent `agent`'s one session, as its harness knows it (its id): the same whichever place it is asked in, until
-/// a head starts it anew (see `forget_agent_session`).
+/// a head starts it anew or switches its harness (see `forget_agent_session`).
 pub async fn agent_session(db: &crate::db::Db, agent: Id) -> Option<String> {
-    let conn = db.conn().await;
-    let mut rows = conn.query("SELECT session_id FROM agent_session WHERE agent_id = ?1", [agent]).await.ok()?;
-    let row = rows.next().await.ok()??;
-    row.get(0).ok()
+    agent_session_entry(db, agent).await.map(|(id, _)| id)
 }
 
-/// Keeps `id` as the agent `agent`'s one session.
-pub async fn keep_agent_session(db: &crate::db::Db, agent: Id, id: &str) {
+/// The agent `agent`'s kept session id and the harness that opened it (none for sessions kept before the harness was
+/// recorded).
+pub async fn agent_session_entry(db: &crate::db::Db, agent: Id) -> Option<(String, Option<crate::harness::Kind>)> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT session_id, harness FROM agent_session WHERE agent_id = ?1", [agent]).await.ok()?;
+    let row = rows.next().await.ok()??;
+    let id: String = row.get(0).ok()?;
+    let harness = row.get::<Option<String>>(1).ok().flatten().and_then(|s| crate::harness::Kind::of(&s));
+    Some((id, harness))
+}
+
+/// Keeps `id` as the agent `agent`'s one session, owned by `harness` (if known).
+pub async fn keep_agent_session(db: &crate::db::Db, agent: Id, id: &str, harness: Option<crate::harness::Kind>) {
     let now = crate::db::now();
+    let kind = harness.map(crate::harness::Kind::id);
     let conn = db.conn().await;
     let kept = conn
         .execute(
-            "INSERT INTO agent_session (agent_id, session_id, started_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+            "INSERT INTO agent_session (agent_id, session_id, harness, started_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT (agent_id) DO UPDATE SET
                  started_at = CASE WHEN session_id = excluded.session_id THEN started_at ELSE excluded.started_at END,
-                 session_id = excluded.session_id, updated_at = excluded.updated_at",
-            (agent, id, now),
+                 session_id = excluded.session_id,
+                 harness = excluded.harness,
+                 updated_at = excluded.updated_at",
+            (agent, id, kind, now),
         )
         .await;
     if let Err(e) = kept {
@@ -973,9 +984,23 @@ mod tests {
         assert_eq!(session(&db, place, u(7)).await.unwrap().seen, seen(9));
         // Each agent's one session, kept until a head starts it anew.
         assert_eq!(agent_session(&db, u(7)).await, None);
-        keep_agent_session(&db, u(7), "s-7").await;
-        keep_agent_session(&db, u(8), "s-8").await;
+        keep_agent_session(&db, u(7), "s-7", None).await;
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT started_at FROM agent_session WHERE agent_id = ?1", [u(7)]).await.unwrap();
+        let started_before: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+        drop(conn);
+        // Backfilling the harness for the same session_id preserves started_at.
+        keep_agent_session(&db, u(7), "s-7", Some(crate::harness::Kind::ClaudeCode)).await;
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT started_at FROM agent_session WHERE agent_id = ?1", [u(7)]).await.unwrap();
+        let started_after: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+        drop(conn);
+        assert_eq!(started_before, started_after);
+        keep_agent_session(&db, u(8), "s-8", Some(crate::harness::Kind::Antigravity)).await;
         assert_eq!(agent_session(&db, u(7)).await.as_deref(), Some("s-7"));
+        assert_eq!(agent_session_entry(&db, u(8)).await, Some(("s-8".into(), Some(crate::harness::Kind::Antigravity))));
         forget_agent_session(&db, u(7)).await;
         assert_eq!((agent_session(&db, u(7)).await, agent_session(&db, u(8)).await.as_deref()), (None, Some("s-8")));
         drop(db);

@@ -213,6 +213,9 @@ struct Shared {
     /// (see `Handle::back_in`): nothing of its is said or shown there any more, whatever it was given there, works on
     /// there, or is told of there (see `Shared::out`, `Shared::placed`).
     left: std::collections::HashSet<Id>,
+    /// If the harness emitted an error `Result` before emitting `init` (`began == false`), its text is held here so
+    /// `start_with` reports that one error rather than posting a duplicate notice beside `"its session did not begin"`.
+    failed_before_begin: Option<String>,
 }
 
 /// How long someone whose request was open in a session still counts among those its commits may be for, if its
@@ -977,6 +980,9 @@ async fn deliver(
 ) -> Result<(), Undelivered> {
     // (Held until the session counts the message, so a restart that begins meanwhile waits for it.)
     let Some(_starting) = super::starting() else { return Err(Undelivered::Paused) };
+    if resident::ending(at.agent) {
+        return Err(Undelivered::Refused("it is ending".into()));
+    }
     let gave = {
         let mut shared = handle.shared();
         let gave = shared.slot.is_none();
@@ -1315,8 +1321,23 @@ async fn start_with(
     crate::inbox::empty(&state.layout)?;
     real_folders(state.layout.root(), &state.layout.agent_inbox())?;
     // The agent's one session goes on (a new process, the same conversation), what it read in this place as it was.
-    // With its tools, people's messages go in as notices.
-    let session = crate::jobs::agent_session(&state.db, me.id).await;
+    // With its tools, people's messages go in as notices. If the kept session belonged to another harness (e.g. an
+    // agent switched from Claude Code to Antigravity), start fresh rather than trying to resume it.
+    let folder = state.layout.agent_session();
+    let session = match crate::jobs::agent_session_entry(&state.db, me.id).await {
+        Some((kept_id, stored)) if session_matches_harness(stored, harness.kind(), &folder, &kept_id) => Some(kept_id),
+        Some((kept_id, stored)) => {
+            tracing::info!(
+                "{}'s kept session {kept_id} belonged to {} (now {}): starting a new session",
+                me.username,
+                stored.map_or("another harness", crate::harness::Kind::name),
+                harness.kind().name(),
+            );
+            crate::jobs::forget_agent_session(&state.db, me.id).await;
+            None
+        }
+        None => None,
+    };
     let marks = crate::jobs::session(&state.db, at.place, me.id).await;
     let notices = tools.is_some();
     let (prompt, seen, seen_at) = match first {
@@ -1353,7 +1374,6 @@ async fn start_with(
         }
         None => prompt,
     };
-    let folder = state.layout.agent_session();
     let spec = crate::harness::SessionSpec {
         view: &view,
         folder: &folder,
@@ -1397,6 +1417,7 @@ async fn start_with(
         taken: 0,
         dropped: Default::default(),
         left: Default::default(),
+        failed_before_begin: None,
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let calls = tools.iter().map(crate::agent_tools::Tools::calls).collect();
@@ -1449,6 +1470,7 @@ async fn start_with(
     let task = Task {
         state: state.clone(),
         me: me.clone(),
+        harness: harness.kind(),
         channel: channel.clone(),
         channels: HashMap::from([(channel.id, channel.clone())]),
         at,
@@ -1477,11 +1499,43 @@ async fn start_with(
         // The slot comes back, for the work to be done as before once the session has closed.
         *slot = handle.shared().slot.take();
         close(at).await;
-        return Err("its session did not begin".into());
+        let why = handle.shared().failed_before_begin.take();
+        return Err(match why {
+            Some(said) => format!("{} answered with an error: {said}", harness.kind().name()),
+            None => "its session did not begin".into(),
+        });
     }
-    crate::jobs::keep_agent_session(&state.db, me.id, &id).await;
+    if crate::harness::setting::of(&state.db, Some(me.id)).await.kind() != harness.kind() {
+        resident::retire_soon(at.agent);
+    } else {
+        crate::jobs::keep_agent_session(&state.db, me.id, &id, Some(harness.kind())).await;
+    }
     crate::jobs::keep(&state.db, at.place, me.id, &id, seen, seen_at).await;
     Ok(Sent::In)
+}
+
+/// Whether a kept `agent_session` entry can be resumed by `current`.
+/// - When its harness is recorded (`Some(kind)`), it must match `current`.
+/// - When it was kept before Polybius recorded the harness (`None`), check the on-disk session state in `folder` so an
+///   agent already switched to another harness starts fresh instead of failing to resume another harness's session.
+fn session_matches_harness(
+    stored: Option<crate::harness::Kind>,
+    current: crate::harness::Kind,
+    folder: &Path,
+    session_id: &str,
+) -> bool {
+    use crate::harness::Kind;
+    if let Some(kind) = stored {
+        return kind == current;
+    }
+    match current {
+        Kind::Codex | Kind::Antigravity => crate::harness::bridge::has_kept_id_for(folder, session_id, current),
+        Kind::Polybius => crate::harness::native::has_conversation(folder, session_id),
+        Kind::ClaudeCode => {
+            !crate::harness::bridge::has_kept_id(folder, session_id)
+                && !crate::harness::native::has_conversation(folder, session_id)
+        }
+    }
 }
 
 /// What a new conversation of the agent's session is told first: that it is new, where its memory is, and the requests
@@ -2131,7 +2185,15 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         true => (at.place, channel.clone()),
         false => (focus, focus_channel),
     };
-    let harness = crate::harness::driver(state, me.id, &agent).await?;
+    let configured = crate::harness::setting::of(&state.db, Some(me.id)).await.kind();
+    let recorded_harness = record.harness.as_deref().and_then(crate::harness::Kind::of);
+    let (running_harness, protocol) = match recorded_harness {
+        Some(running) if running != configured => (running, crate::harness::claude_code::stream()),
+        _ => {
+            let harness = crate::harness::driver(state, me.id, &agent).await?;
+            (harness.kind(), harness.protocol())
+        }
+    };
     let user = |id: Id| async move { crate::auth::user_by_id(&state.db, id).await.ok().flatten() };
     let mut recent = Vec::new();
     for (id, _) in &record.people {
@@ -2230,6 +2292,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
         taken: record.taken,
         dropped,
         left,
+        failed_before_begin: None,
     };
     let following = tools.iter().map(crate::agent_tools::Tools::following).collect();
     let calls = tools.iter().map(crate::agent_tools::Tools::calls).collect();
@@ -2249,7 +2312,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     for following in &handle.following {
         following.set(&now, focus);
     }
-    let limits = resident::Limits::of(harness.kind(), crate::session_limit::limit(state, me.id).await);
+    let limits = resident::Limits::of(running_harness, crate::session_limit::limit(state, me.id).await);
     let mut kept_state = resident::State::new(std::time::Instant::now());
     kept_state.pending = record.pending;
     kept_state.running = record.running;
@@ -2259,15 +2322,22 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     kept_state.finishing = record.finishing;
     let age = Duration::from_millis(record.age_ms);
     let context = crate::jobs::Context::new(focus, now.id, None);
-    resident::adopt(at.agent, context, harness.protocol(), events, limits, &record.socket, kept_state, age)
+    resident::adopt(at.agent, context, protocol, events, limits, &record.socket, kept_state, age)
         .await
         .map_err(|e| format!("its keeper could not be reached: {e}"))?;
     // (Only now: one that could not be taken back answers none of them, and they run again as any others.)
     TAKEN_BACK.lock().unwrap_or_else(PoisonError::into_inner).extend(requests);
     crate::subagents::restore(at.agent, &record.subagents);
     // Its context is measured anew from its next request, what was kept of its compactions going on (see `context`).
-    if let Some(session) = crate::jobs::agent_session(&state.db, me.id).await {
-        crate::context::began(me.id, &session, harness.kind());
+    // If its harness changed (or its session was reset), retire this process once idle so the next turn starts anew.
+    let session_folder = state.layout.agent_session();
+    if running_harness == configured
+        && let Some((session, stored)) = crate::jobs::agent_session_entry(&state.db, me.id).await
+        && session_matches_harness(stored, running_harness, &session_folder, &session)
+    {
+        crate::context::began(me.id, &session, running_harness);
+    } else {
+        resident::retire_soon(at.agent);
     }
     handles().insert(at.agent, handle.clone());
     // (Its copy of a channel archived while the server was away, or of one it was taken out of, is let go at once, as it
@@ -2281,6 +2351,7 @@ async fn adopt(state: &AppState, me: &User, record: kept::Record, said: &str) ->
     let task = Task {
         state: state.clone(),
         me: me.clone(),
+        harness: running_harness,
         channels: HashMap::from([(channel.id, channel.clone()), (focus_channel.id, focus_channel)]),
         channel,
         at,
@@ -2427,6 +2498,8 @@ fn taken_back_asks(kept: &[kept::KeptAsk], out: impl Fn(&Place) -> bool) -> VecD
 struct Task {
     state: AppState,
     me: User,
+    /// The harness this session process runs through (for error notices).
+    harness: crate::harness::Kind,
     /// The conversation its process began in (`at`'s).
     channel: Channel,
     /// The conversations of the places it is asked in, as it learnt them.
@@ -2606,7 +2679,11 @@ impl Task {
                     }
                 }
                 Wake::Happened(Some(Happening::Result { text, is_error })) => {
-                    self.answered(&mut jobs, text, is_error, stopped.is_some()).await;
+                    if began {
+                        self.answered(&mut jobs, text, is_error, stopped.is_some()).await;
+                    } else if is_error && !text.is_empty() {
+                        self.handle.shared().failed_before_begin = Some(text);
+                    }
                 }
                 // Let go for a restart, its keeper holding it on: kept for the server back from it (see `adopt`).
                 Wake::Happened(Some(Happening::Closed { why: Some(Why::Released) })) => {
@@ -3034,6 +3111,7 @@ impl Task {
             .collect();
         Some(kept::Record {
             version: crate::deploy::COMMIT.map(str::to_owned),
+            harness: Some(self.harness.id().to_owned()),
             socket: self.sockets.join(crate::keeper::SOCKET),
             people,
             now,
@@ -3172,7 +3250,10 @@ impl Task {
         let wrote = self.rested();
         let (answer, failure) = if is_error {
             let said = if text.is_empty() { "unknown".to_owned() } else { text };
-            (String::new(), Some(words("Claude Code answered with an error: {said}").with("said", said)))
+            (
+                String::new(),
+                Some(words("{harness} answered with an error: {said}").with("harness", self.harness.name()).with("said", said)),
+            )
         } else if self.speaks {
             if !stopped {
                 crate::speaking::turn_ended(self.at.agent, &text);
@@ -3727,6 +3808,7 @@ pub(crate) mod tests {
             taken: 4,
             dropped: Default::default(),
             left: Default::default(),
+            failed_before_begin: None,
         };
         // A turn that took three messages from two places (and a note of Polybius's for a third) answers each where it
         // asked: Ada's two in #4 where the first asked, Bo's in his thread.
@@ -3912,6 +3994,7 @@ pub(crate) mod tests {
             taken: 0,
             dropped: Default::default(),
             left: Default::default(),
+            failed_before_begin: None,
         };
         let people = Mutex::new(People { now: asker.clone(), place, channel: channel.clone() });
         Arc::new(Handle {
@@ -3935,6 +4018,7 @@ pub(crate) mod tests {
         Task {
             state: state.clone(),
             me: agent.clone(),
+            harness: crate::harness::Kind::ClaudeCode,
             channel: channel.clone(),
             channels: HashMap::from([(channel.id, channel.clone())]),
             at,
@@ -5004,7 +5088,7 @@ pub(crate) mod tests {
         let (state, root, users) = crate::agent_tools::tests::workspace("session-kept-tools").await;
         let (bo, agent) = (&users[1], &users[3]);
         let _turn = crate::resident::tests::agent_turn(agent.id).await;
-        crate::jobs::keep_agent_session(&state.db, agent.id, "its-conversation").await;
+        crate::jobs::keep_agent_session(&state.db, agent.id, "its-conversation", Some(crate::harness::Kind::ClaudeCode)).await;
         let socket = root.join("keeper").join("one.sock");
         std::fs::create_dir_all(root.join("keeper")).unwrap();
         let kept_with = |fingerprint: Option<String>| {
@@ -5498,5 +5582,105 @@ pub(crate) mod tests {
     /// A message as it is kept.
     async fn posted_message(state: &AppState, id: Id) -> Message {
         crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn agent_session_records_its_harness_and_rejects_mismatched_harnesses() {
+        use crate::harness::Kind;
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-harness-match").await;
+        let agent = &users[3];
+        let folder = state.layout.agent_session();
+        std::fs::create_dir_all(&folder).unwrap();
+
+        // Recording a harness stores and reads it back.
+        crate::jobs::keep_agent_session(&state.db, agent.id, "sess-1", Some(Kind::Antigravity)).await;
+        assert_eq!(
+            crate::jobs::agent_session_entry(&state.db, agent.id).await,
+            Some(("sess-1".to_owned(), Some(Kind::Antigravity)))
+        );
+        assert!(session_matches_harness(Some(Kind::Antigravity), Kind::Antigravity, &folder, "sess-1"));
+        assert!(!session_matches_harness(Some(Kind::ClaudeCode), Kind::Antigravity, &folder, "sess-1"));
+        assert!(!session_matches_harness(Some(Kind::Codex), Kind::Antigravity, &folder, "sess-1"));
+        assert!(!session_matches_harness(Some(Kind::Antigravity), Kind::ClaudeCode, &folder, "sess-1"));
+
+        // Legacy rows (kept before the harness column existed, stored = None):
+        // - Switching Claude Code -> Antigravity / Codex has no bridge .id file -> does NOT resume.
+        assert!(!session_matches_harness(None, Kind::Antigravity, &folder, "claude-old-id"));
+        assert!(!session_matches_harness(None, Kind::Codex, &folder, "claude-old-id"));
+        // - Switching Claude Code -> Polybius native has no conversation jsonl -> does NOT resume.
+        assert!(!session_matches_harness(None, Kind::Polybius, &folder, "claude-old-id"));
+        // - Existing Claude Code session with no bridge/native files still resumes on Claude Code.
+        assert!(session_matches_harness(None, Kind::ClaudeCode, &folder, "claude-old-id"));
+
+        // - Existing bridged session (has bridge/<id>.id) resumes on bridge, not on Claude Code or Polybius.
+        let bridge_dir = folder.join(crate::harness::bridge::FOLDER);
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        std::fs::write(bridge_dir.join("bridge-id.id"), "agy-session-42").unwrap();
+        assert!(session_matches_harness(None, Kind::Antigravity, &folder, "bridge-id"));
+        assert!(session_matches_harness(None, Kind::Codex, &folder, "bridge-id"));
+        assert!(!session_matches_harness(None, Kind::ClaudeCode, &folder, "bridge-id"));
+        assert!(!session_matches_harness(None, Kind::Polybius, &folder, "bridge-id"));
+        // - When bridge.json records which bridged harness created that session, the other bridged harness rejects it.
+        std::fs::write(folder.join("bridge.json"), r#"{"harness":"codex","session":"bridge-id"}"#).unwrap();
+        assert!(session_matches_harness(None, Kind::Codex, &folder, "bridge-id"));
+        assert!(!session_matches_harness(None, Kind::Antigravity, &folder, "bridge-id"));
+
+        // - Existing Polybius native session (has polybius/conversations/<id>.jsonl) resumes on Polybius, not Claude Code.
+        let native_dir = folder.join(crate::harness::native::FOLDER).join("conversations");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::write(native_dir.join("native-id.jsonl"), "{}\n").unwrap();
+        assert!(session_matches_harness(None, Kind::Polybius, &folder, "native-id"));
+        assert!(!session_matches_harness(None, Kind::ClaudeCode, &folder, "native-id"));
+        assert!(!session_matches_harness(None, Kind::Antigravity, &folder, "native-id"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_begin_error_is_deferred_to_start_with_and_posts_no_duplicate_notice() {
+        let (state, root, users) = crate::agent_tools::tests::workspace("session-pre-begin-error").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let general = crate::chat::all_channels(&state.db).await.unwrap().into_iter().next().unwrap();
+        let at = Seat::new((general.id, None), agent.id);
+        let (events, happenings) = mpsc::unbounded_channel();
+        let (notes, noted) = mpsc::unbounded_channel();
+        let (finished, done) = watch::channel(false);
+        let handle = handle_with_calls(&state, &general, at.place, agent, ada, Vec::new(), Vec::new(), notes, done);
+        let task = Task {
+            state: state.clone(),
+            me: agent.clone(),
+            harness: crate::harness::Kind::Antigravity,
+            channel: general.clone(),
+            channels: HashMap::from([(general.id, general.clone())]),
+            at,
+            copies: Vec::new(),
+            kept: false,
+            restarting: false,
+            marked: Default::default(),
+            tools: None,
+            speaks: true,
+            handle: handle.clone(),
+            subagents: None,
+            under_way_in: Default::default(),
+            adopted: false,
+            sockets: PathBuf::new(),
+            own_copies: None,
+        };
+        let follow = tokio::spawn(task.follow(happenings, noted, finished));
+        events.send((agent.id, Happening::Result { text: "auth expired".into(), is_error: true })).unwrap();
+        events.send((agent.id, Happening::Closed { why: None })).unwrap();
+        drop(events);
+        follow.await.unwrap();
+        assert_eq!(handle.shared().failed_before_begin.as_deref(), Some("auth expired"));
+        // Nothing was posted as a conversation message by Task::follow before begin.
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [general.id]).await.unwrap();
+        let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        drop(rows);
+        drop(conn);
+        assert_eq!(count, 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

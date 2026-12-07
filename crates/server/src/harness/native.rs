@@ -92,6 +92,11 @@ pub struct WorkspaceSocket {
 /// Polybius's own harness.
 pub struct Native;
 
+/// Whether Polybius's own harness has a kept conversation file for `session` in `folder` (`Layout::agent_session`).
+pub fn has_conversation(folder: &Path, session: &str) -> bool {
+    conversation::Conversation::file(&folder.join(FOLDER).join("conversations"), session).is_file()
+}
+
 impl Harness for Native {
     fn kind(&self) -> Kind {
         Kind::Polybius

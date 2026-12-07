@@ -63,6 +63,9 @@ pub(in crate::work) struct Record {
     /// The commit of the server that kept it (see `deploy::COMMIT`): a session taken back by another version renews
     /// itself once idle.
     pub version: Option<String>,
+    /// The harness this session's process runs through (`Kind::id`; none in a record kept by an older version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// Its keeper's socket.
     pub socket: PathBuf,
     /// Whose requests were open in it since all its copies held last came in (see `Shared::asked`; each with when it was
@@ -205,6 +208,7 @@ pub(in crate::work) mod tests {
     pub(in crate::work) fn a_record(socket: &str, before: Id, now: Id) -> Record {
         Record {
             version: Some("abc1234".into()),
+            harness: Some("claude-code".into()),
             socket: socket.into(),
             people: vec![(before, 10), (now, 20)],
             now,

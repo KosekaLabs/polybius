@@ -980,6 +980,15 @@ pub async fn close(agent: Id) {
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
 }
 
+/// Marks the agent's session as retiring without waiting for it to close: it takes no new messages, finishes what it
+/// is doing, and closes once idle. Answers whether one was live there.
+pub fn retire_soon(agent: Id) -> bool {
+    let Some(session) = find(agent) else { return false };
+    session.retiring.store(true, Ordering::SeqCst);
+    session.check.notify_one();
+    true
+}
+
 /// Asks the agent's session to end once it is idle (its turns answered, its background tasks done), taking no more
 /// messages meanwhile, and waits until it has closed.
 pub async fn retire(agent: Id) {
@@ -2048,6 +2057,29 @@ pub(crate) mod tests {
         assert!(seen.contains(&Happening::Result { text: "It finished.".into(), is_error: false }));
         tokio::time::timeout(Duration::from_secs(2), retiring).await.unwrap().unwrap();
         std::fs::remove_dir_all(folder("retire")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retire_soon_closes_an_idle_session_and_refuses_new_messages() {
+        let place = u(9016008);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        spawn_with(place, asked(place, u(7)), fake_claude("retire-soon"), sender, QUICK).unwrap();
+        send(Queued::for_tests(), place, "hello").await.unwrap();
+        loop {
+            if let Happening::Result { .. } = next(&mut events).await {
+                break;
+            }
+        }
+        assert!(retire_soon(place));
+        assert!(ending(place));
+        loop {
+            if let Happening::Closed { why } = next(&mut events).await {
+                assert_eq!(why, Some(Why::Retired));
+                break;
+            }
+        }
+        assert!(!is_live(place));
+        std::fs::remove_dir_all(folder("retire-soon")).unwrap();
     }
 
     #[tokio::test]

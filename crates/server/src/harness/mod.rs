@@ -11,7 +11,7 @@
 //!   its command line), from a `SessionSpec`, which names no harness;
 //! - `protocol`: for each of its sessions' processes, what Polybius writes on its input (a message, or Polybius's own
 //!   word) and what each line of its output means (`HarnessEvent`);
-//! - `kind`: which it is, for the settings and Polybius's words ("Claude Code answered with an error").
+//! - `kind`: which it is, for the settings and Polybius's words ("{harness} answered with an error").
 //!
 //! The process itself is Polybius's: `resident` spawns and keeps the agent's one session.
 //! The container is the same for every harness (`work::view`); a driver adds only its own program and environment.

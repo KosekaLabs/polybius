@@ -118,9 +118,37 @@ impl Config {
     /// The file that holds the harness's id for Polybius's session (one per session, so a session started anew never
     /// goes on from another's).
     fn id_file(&self) -> String {
-        let safe: String = self.session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        format!("{safe}.id")
+        id_file_for(&self.session)
     }
+}
+
+/// The file name that holds a bridged harness's own id for Polybius's session `session`.
+fn id_file_for(session: &str) -> String {
+    let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    format!("{safe}.id")
+}
+
+/// Whether a bridged harness has a kept id for Polybius's session `session` in `folder` (`Layout::agent_session`).
+pub fn has_kept_id(folder: &Path, session: &str) -> bool {
+    let path = folder.join(FOLDER).join(id_file_for(session));
+    std::fs::read_to_string(path).ok().is_some_and(|id| !id.trim().is_empty())
+}
+
+/// Whether `folder` (`Layout::agent_session`) has a kept bridge session id for `session` that is compatible with
+/// `kind`: checks the `.id` file and, if `bridge.json` records `session` for a different harness, rejects it.
+pub fn has_kept_id_for(folder: &Path, session: &str, kind: Kind) -> bool {
+    if !has_kept_id(folder, session) {
+        return false;
+    }
+    if let Ok(text) = std::fs::read_to_string(folder.join("bridge.json"))
+        && let Ok(config) = serde_json::from_str::<Value>(&text)
+        && config["session"].as_str() == Some(session)
+        && let Some(recorded) = config["harness"].as_str().and_then(Kind::of)
+        && recorded != kind
+    {
+        return false;
+    }
+    true
 }
 
 /// A harness Polybius drives through the bridge, its program at its real place on the server.
