@@ -9,12 +9,12 @@
 //                                                    a menu's text, which never stops at a hard edge as it scrolls
 //   data-size-var="--name [--other]"                 the element's height, in px, kept in --name (and each other) on its parent
 //
-// The method, the same everywhere: a field is its ramp, `--blur-ramp` (styles.css, a registered length), stretched to
-// `--blur-fade` ramps (themes.css), over which what passes under it goes from sharp to the glass's full blur
-// (`--blur-radius`) and saturation, its tint coming in with it; then, past the ramp, full blur and full tint to the
-// field's far edge: what a bar floats over is always fully blurred, whatever its size, and the ramp says only how far
-// before the bar the blur begins. A field without a ramp of its own is all ramp. Only the ramp's length differs from
-// place to place: the blur, the tint and the fade are the same.
+// The method, the same everywhere: a field is its ramp, `--blur-ramp` (styles.css, a registered length — shared via
+// `--blur-distance` across every bar content passes under), stretched to `--blur-fade` ramps (themes.css), over which
+// what passes under it goes from sharp to the glass's full blur (`--blur-radius`) and saturation, its tint coming in
+// with it; then, past the ramp, full blur and full tint to the field's far edge: what a bar floats over is always fully
+// blurred, whatever its size, and the ramp says only how far before the bar the blur begins. A field without a ramp of
+// its own is all ramp. The distance, the blur, the tint and the fade are shared everywhere.
 //
 // A field is drawn in one pass: one layer, the full blur over its whole box (`--blur`, the glass's own) under the
 // tint, masked to fade in along the ramp, so the sharp content shows through where the mask is clear and the fully

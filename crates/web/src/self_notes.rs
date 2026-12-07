@@ -237,7 +237,7 @@ fn grid(store: Store, open: Signal<Option<Opened>>, new_note: impl Fn() + Copy +
         div(
             r#ref=scroller,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) - var(--space));",
+            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) - var(--space));",
             on:scroll=move |_| more(),
         ) {
             div(class="mx-auto w-full max-w-[60rem]") {
@@ -1061,7 +1061,7 @@ fn editor(store: Store, channel_id: Id, opened: Opened, open: Signal<Option<Open
         div(class="view-layer note-open-layer") {
             div(
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--space)); scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--space)); scroll-padding-top: calc(var(--header-height, 64px) + var(--blur-distance));",
             ) {
                 div(class="mx-auto w-full max-w-[44rem]") {
                     div(class="note-sheet") {

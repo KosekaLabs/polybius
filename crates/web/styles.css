@@ -356,7 +356,7 @@
 	}
 
 	.pane-blur {
-		--blur-ramp: var(--bar-ramp);
+		--blur-ramp: var(--blur-distance);
 		position: absolute;
 		left: 0;
 		right: 0;
@@ -368,14 +368,14 @@
 	   rim went soft, and the pane's edge looked blurred. Rounded as the pane, it meets the rim along the corners too.) */
 	.pane-blur.upper {
 		top: 1px;
-		height: calc(var(--bar-top, 0px) + var(--bar-ramp) - 1px);
+		height: calc(var(--bar-top, 0px) + var(--blur-distance) - 1px);
 		border-top-left-radius: inherit;
 		border-top-right-radius: inherit;
 	}
 
 	.pane-blur.lower {
 		bottom: 1px;
-		height: calc(var(--bar-bottom, 0px) + var(--bar-ramp) - 1px);
+		height: calc(var(--bar-bottom, 0px) + var(--blur-distance) - 1px);
 		border-bottom-left-radius: inherit;
 		border-bottom-right-radius: inherit;
 	}
@@ -383,16 +383,16 @@
 	/* The scroller under the bars: rounded like its pane, and what the keyboard reaches is scrolled clear of them. */
 	.under-bars {
 		border-radius: inherit;
-		scroll-padding-top: calc(var(--bar-top, 0px) + var(--bar-ramp));
-		scroll-padding-bottom: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
+		scroll-padding-top: calc(var(--bar-top, 0px) + var(--blur-distance));
+		scroll-padding-bottom: calc(var(--bar-bottom, 0px) + var(--blur-distance));
 	}
 
 	.under-bars.from-top {
-		padding-top: calc(var(--bar-top, 0px) + var(--bar-ramp));
+		padding-top: calc(var(--bar-top, 0px) + var(--blur-distance));
 	}
 
 	.under-bars.to-bottom {
-		padding-bottom: calc(var(--bar-bottom, 0px) + var(--bar-ramp));
+		padding-bottom: calc(var(--bar-bottom, 0px) + var(--blur-distance));
 	}
 
 	.pane {
@@ -954,7 +954,7 @@
 		right: calc(-1 * var(--reach-right, 0px));
 		z-index: 25;
 		display: none;
-		height: calc(var(--header-height, 64px) + var(--header-ramp));
+		height: calc(var(--header-height, 64px) + var(--blur-distance));
 		background-image: linear-gradient(
 			to bottom,
 			color-mix(in srgb, rgb(var(--accent)) 26%, transparent) 0%,
@@ -983,24 +983,24 @@
 	}
 
 	.menu-blur.upper {
-		--blur-ramp: var(--header-ramp);
+		--blur-ramp: var(--blur-distance);
 		top: 0;
 		z-index: 20;
-		height: calc(var(--header-height, 64px) + var(--header-ramp));
+		height: calc(var(--header-height, 64px) + var(--blur-distance));
 	}
 
 	.menu-blur.lower {
-		--blur-ramp: var(--composer-ramp);
+		--blur-ramp: var(--blur-distance);
 		bottom: 0;
 		z-index: 4;
-		height: calc(var(--composer-height, 90px) + var(--composer-ramp));
+		height: calc(var(--composer-height, 90px) + var(--blur-distance));
 	}
 
 	/* Polybius's own keyboard in the page (themes.css): the blur rises with the composer, on the compositor, and reaches
 	   down past the window's bottom all the while, so what passes behind the keyboard and around it is blurred too. */
 	:root.own-keyboard .menu-blur.lower {
 		bottom: calc(-1 * var(--own-keyboard, 0px));
-		height: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--own-keyboard, 0px));
+		height: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--own-keyboard, 0px));
 		transform: translateY(calc(-1 * var(--keyboard-lift, 0px)));
 		transition:
 			left 0.42s var(--ease-out),
@@ -1011,11 +1011,11 @@
 	/* On a phone, the server's stats, which scroll down to the window's bottom without a message box, pass under a
 	   blur there too, short, over the home indicator (and as tall as a bar of buttons more). */
 	.menu-blur.edge-blur {
-		--blur-ramp: var(--header-ramp);
+		--blur-ramp: var(--blur-distance);
 		bottom: 0;
 		z-index: 20;
 		display: none;
-		height: calc(var(--safe-bottom) + var(--header-ramp));
+		height: calc(var(--safe-bottom) + var(--blur-distance));
 	}
 
 	@media (max-width: 767px) {
@@ -1030,15 +1030,15 @@
 	   composer.rs), never remade per view. The views carry none of their own. Over a channel's files (panes with bars
 	   of their own) and the server's resources (the key numbers' bar, the terminals' pane) neither shows. */
 	.main-area > .stage-blur.upper {
-		height: calc(var(--stage-head, var(--header-height, 64px)) + var(--header-ramp));
+		height: calc(var(--stage-head, var(--header-height, 64px)) + var(--blur-distance));
 	}
 
 	.main-area > .stage-blur.lower {
-		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));
+		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));
 	}
 
 	:root.own-keyboard .main-area > .stage-blur.lower {
-		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp) + var(--own-keyboard, 0px));
+		height: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance) + var(--own-keyboard, 0px));
 	}
 
 	.main-area[data-head="none"] > .stage-blur.upper,
@@ -6158,8 +6158,8 @@
 	   computer (on a phone they do not show). */
 	@media (min-width: 768px) {
 		.server-view .server-blur {
-			--blur-ramp: var(--bar-ramp);
-			height: calc(var(--details-top) + var(--bar-ramp));
+			--blur-ramp: var(--blur-distance);
+			height: calc(var(--details-top) + var(--blur-distance));
 		}
 	}
 
@@ -6241,8 +6241,8 @@
 	.server-details-scroll {
 		position: absolute;
 		inset: calc(-1 * var(--details-top)) calc(-1 * var(--space)) calc(-1 * var(--space));
-		padding: calc(var(--details-top) + var(--bar-ramp)) var(--space) var(--space);
-		scroll-padding-top: calc(var(--details-top) + var(--bar-ramp));
+		padding: calc(var(--details-top) + var(--blur-distance)) var(--space) var(--space);
+		scroll-padding-top: calc(var(--details-top) + var(--blur-distance));
 		overflow-y: auto;
 		container: stats / inline-size;
 	}
@@ -6259,19 +6259,19 @@
 	@media (min-width: 768px) {
 		.server-view.both .server-details-scroll {
 			bottom: calc(-1 * (var(--space-2) + var(--terminal-height, 0px) + var(--safe-bottom)));
-			padding-bottom: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--bar-ramp));
-			scroll-padding-bottom: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--bar-ramp));
+			padding-bottom: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--blur-distance));
+			scroll-padding-bottom: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--blur-distance));
 		}
 	}
 
 	/* The blur the cards pass under behind the terminals: from a bar's ramp above the pane down to the window's bottom,
 	   growing as the message box's does, under the pane's glass. */
 	.server-view .terminal-blur {
-		--blur-ramp: var(--bar-ramp);
+		--blur-ramp: var(--blur-distance);
 		bottom: 0;
 		z-index: 20;
 		display: none;
-		height: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--bar-ramp));
+		height: calc(var(--space) + var(--terminal-height, 0px) + var(--safe-bottom) + var(--blur-distance));
 	}
 
 	@media (min-width: 768px) {
@@ -6444,9 +6444,9 @@
 		.server-details-scroll,
 		.server-view.stats-only .server-details-scroll {
 			bottom: calc(-1 * (var(--space) + var(--safe-bottom)));
-			padding-top: calc(var(--header-height, 64px) + var(--header-ramp));
+			padding-top: calc(var(--header-height, 64px) + var(--blur-distance));
 			padding-bottom: calc(var(--space-3) + var(--safe-bottom));
-			scroll-padding-top: calc(var(--header-height, 64px) + var(--header-ramp));
+			scroll-padding-top: calc(var(--header-height, 64px) + var(--blur-distance));
 		}
 	}
 
@@ -6965,12 +6965,12 @@
 	/* (A pixel short of the pane's top, its glass's lit rim: .pane-blur. Over the tabs, icons included: an icon is
 	   masked, and a masked box is painted as a positioned one, over a blur coming before it with no order of its own.) */
 	.terminal-tabs-blur {
-		--blur-ramp: var(--bar-ramp);
+		--blur-ramp: var(--blur-distance);
 		position: absolute;
 		z-index: 1;
 		top: 1px;
 		bottom: 0;
-		width: calc(var(--term-gap) + 2.25rem + var(--bar-ramp));
+		width: calc(var(--term-gap) + 2.25rem + var(--blur-distance));
 		visibility: hidden;
 		pointer-events: none;
 		/* (Any time stretches over the whole scroll; `auto` is not understood everywhere, and none would be no time.) */
