@@ -28,7 +28,7 @@
 //!   (ACP says nothing of a prompt during a prompt).
 //! - **What Claude Code's hooks do** (a command that would block sent to the background, the heads' cap on subagents
 //!   asked before each, the server's time stamped on each tool's result) the bridged harnesses do not have: their own
-//!   programs run their commands and subagents as they do. Their subagents are counted (Codex's), not capped.
+//!   programs run their commands and subagents as they do. Their subagents are counted (Codex's and Antigravity's), not capped.
 
 pub mod acp;
 pub mod codex;

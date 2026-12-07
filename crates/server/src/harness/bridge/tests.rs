@@ -384,3 +384,180 @@ fn the_loop_ends_with_its_input_and_says_when_the_harness_stops() {
     );
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn antigravity_subagents_are_counted_and_recorded_as_reviews() {
+    use crate::harness::SubagentEvent;
+    let (config, folder) = config("agy-subagent", "antigravity", false);
+    let written = Written::default();
+    let mut out = Out::new(Box::new(written.clone()), "s-1");
+    let mut peer = Peer::detached(true);
+    let mut acp = Acp::new(config);
+    sent();
+    acp.start(&mut peer, &mut out);
+    sent();
+    acp.message("Review this".into(), &mut peer, &mut out);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1 } }), &mut peer, &mut out);
+    sent();
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "g-sa" } }), &mut peer, &mut out);
+    let prompt_id = sent().pop().unwrap()["id"].as_u64().unwrap();
+    written.events();
+
+    let update = |u: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "g-sa", "update": u } });
+    let agent = crate::ids::u(987_651);
+    let task1 = polybius_protocol::Id::constant("agytask00001");
+    let task2 = polybius_protocol::Id::constant("agytask00002");
+    let since = crate::db::now() - 1_000;
+
+    // define_subagent only defines a template and must NOT count as a review subagent.
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "def-1", "name": "define_subagent",
+        "status": "in_progress", "kind": "other", "title": "Run define_subagent",
+        "rawInput": { "Name": "reviewer" }
+    })), &mut peer, &mut out);
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "def-1", "name": "define_subagent",
+        "status": "completed", "kind": "other"
+    })), &mut peer, &mut out);
+    for ev in written.events() {
+        assert!(!matches!(ev, HarnessEvent::Subagent(_)), "define_subagent must not emit SubagentEvent: {ev:?}");
+        crate::subagents::took(agent, &ev);
+    }
+    assert!(crate::subagents::review_for(agent, since, task1).is_none());
+
+    // A failed invoke_subagent starts and ends failed, so it is NOT recorded as a valid review.
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "sa-fail", "name": "invoke_subagent",
+        "status": "in_progress", "kind": "other", "title": "Run invoke_subagent",
+        "rawInput": { "Role": "Failed Reviewer", "TypeName": "research" }
+    })), &mut peer, &mut out);
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "sa-fail", "name": "invoke_subagent",
+        "status": "failed", "kind": "other"
+    })), &mut peer, &mut out);
+    let fail_events = written.events();
+    assert!(fail_events.contains(&HarnessEvent::Subagent(SubagentEvent::Started {
+        id: "sa-fail".into(),
+        task: Some("sa-fail".into()),
+        background: true,
+    })));
+    assert!(fail_events.contains(&HarnessEvent::Subagent(SubagentEvent::Ended {
+        id: Some("sa-fail".into()),
+        task: Some("sa-fail".into()),
+        failed: true,
+    })));
+    for ev in &fail_events {
+        crate::subagents::took(agent, ev);
+    }
+    assert_eq!(crate::subagents::at_work_of(agent), 0);
+    assert!(crate::subagents::review_for(agent, since, task1).is_none());
+
+    // A completed invoke_subagent counts while running and is recorded as a review for task(done).
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "sa-ok", "name": "invoke_subagent",
+        "status": "in_progress", "kind": "other", "title": "Run invoke_subagent",
+        "rawInput": { "Role": "Code Reviewer", "TypeName": "research" }
+    })), &mut peer, &mut out);
+    let start_events = written.events();
+    assert_eq!(
+        start_events,
+        [
+            HarnessEvent::Tool {
+                id: Some("sa-ok".into()),
+                kind: ToolKind::Subagent { description: "Code Reviewer".into() },
+                own: true,
+            },
+            HarnessEvent::Subagent(SubagentEvent::Started {
+                id: "sa-ok".into(),
+                task: Some("sa-ok".into()),
+                background: true,
+            }),
+        ]
+    );
+    for ev in &start_events {
+        crate::subagents::took(agent, ev);
+    }
+    assert_eq!(crate::subagents::at_work_of(agent), 1);
+
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "sa-ok", "name": "invoke_subagent",
+        "status": "completed", "kind": "other"
+    })), &mut peer, &mut out);
+    let end_events = written.events();
+    assert_eq!(
+        end_events,
+        [
+            HarnessEvent::ToolDone { id: Some("sa-ok".into()), is_error: false },
+            HarnessEvent::Subagent(SubagentEvent::Ended {
+                id: Some("sa-ok".into()),
+                task: Some("sa-ok".into()),
+                failed: false,
+            }),
+        ]
+    );
+    for ev in &end_events {
+        crate::subagents::took(agent, ev);
+    }
+    assert_eq!(crate::subagents::at_work_of(agent), 0);
+    let review = crate::subagents::review_for(agent, since, task1).expect("completed review recorded");
+    assert_eq!(review.description, "Code Reviewer");
+
+    // One-shot completed invoke_subagent with empty Role falls back to TypeName, and duplicate updates are ignored.
+    let task3 = polybius_protocol::Id::constant("agytask00003");
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "sa-oneshot", "name": "invoke_subagent",
+        "status": "completed", "kind": "other", "title": "Run invoke_subagent",
+        "rawInput": { "Role": "  ", "TypeName": "research" }
+    })), &mut peer, &mut out);
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "sa-oneshot", "name": "invoke_subagent",
+        "status": "completed", "kind": "other"
+    })), &mut peer, &mut out);
+    let oneshot_events = written.events();
+    assert_eq!(
+        oneshot_events,
+        [
+            HarnessEvent::Tool {
+                id: Some("sa-oneshot".into()),
+                kind: ToolKind::Subagent { description: "research".into() },
+                own: true,
+            },
+            HarnessEvent::Subagent(SubagentEvent::Started {
+                id: "sa-oneshot".into(),
+                task: Some("sa-oneshot".into()),
+                background: true,
+            }),
+            HarnessEvent::ToolDone { id: Some("sa-oneshot".into()), is_error: false },
+            HarnessEvent::Subagent(SubagentEvent::Ended {
+                id: Some("sa-oneshot".into()),
+                task: Some("sa-oneshot".into()),
+                failed: false,
+            }),
+        ]
+    );
+    for ev in &oneshot_events {
+        crate::subagents::took(agent, ev);
+    }
+    assert_eq!(crate::subagents::at_work_of(agent), 0);
+    let oneshot_review = crate::subagents::review_for(agent, since, task3).expect("one-shot review recorded");
+    assert_eq!(oneshot_review.description, "research");
+
+    // An unclosed invoke_subagent is cleaned up as failed when the prompt finishes so at_work never leaks.
+    acp.line(&update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "sa-leak", "name": "invoke_subagent",
+        "status": "in_progress", "kind": "other", "title": "Run invoke_subagent",
+        "rawInput": { "TypeName": "research" }
+    })), &mut peer, &mut out);
+    for ev in written.events() {
+        crate::subagents::took(agent, &ev);
+    }
+    assert_eq!(crate::subagents::at_work_of(agent), 1);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": prompt_id, "result": { "stopReason": "end_turn" } }), &mut peer, &mut out);
+    for ev in written.events() {
+        crate::subagents::took(agent, &ev);
+    }
+    assert_eq!(crate::subagents::at_work_of(agent), 0);
+    assert!(crate::subagents::review_for(agent, since, task2).is_none());
+
+    let _ = std::fs::remove_dir_all(folder);
+}
