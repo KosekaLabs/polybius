@@ -343,13 +343,13 @@ struct Replacing {
 }
 
 impl Replacing {
-    /// Once the new card is posted (`first_id`: its request id; `posted`: each copy `(channel_id, message_id)`): each
-    /// card it replaces says so and links to the newer copy in that same conversation (falling back to `first_id`),
-    /// everyone who sees it is told, and it waits no more. (So no two proposals of one agent for one file ever wait at
-    /// once, which approved one after the other would clash.)
-    async fn settle(&self, state: &AppState, first_id: Id, posted: &[(Id, Id)]) {
+    /// Once the new card is posted (`posted`: each copy `(channel_id, message_id)`): each card it replaces says so and
+    /// links to the newer copy in that same conversation (never into another person's DM), everyone who sees it is
+    /// told, and it waits no more. (So no two proposals of one agent for one file ever wait at once, which approved one
+    /// after the other would clash.)
+    async fn settle(&self, state: &AppState, _first_id: Id, posted: &[(Id, Id)]) {
         for &old in &self.replaced {
-            match settle_replaced(&state.db, old, first_id, posted).await {
+            match settle_replaced(&state.db, old, posted, self.clashed).await {
                 Ok(true) => retell(state, old).await,
                 Ok(false) => {}
                 Err(e) => tracing::error!("The proposal {old} could not be marked as replaced: {e}"),
@@ -586,9 +586,10 @@ async fn record(
 }
 
 /// Marks each pending copy of `old_request` as `replaced` and links it (`replaced_by`, and a message link in its text)
-/// to the copy of the newer proposal in that same conversation (`posted`: `(channel_id, message_id)`), falling back to
-/// `first_new` when that conversation got no copy of the newer proposal. Answers whether any pending row changed.
-async fn settle_replaced(db: &Db, old_request: Id, first_new: Id, posted: &[(Id, Id)]) -> ApiResult<bool> {
+/// to the copy of the newer proposal in that same conversation (`posted`: `(channel_id, message_id)`). When that
+/// conversation got no copy of the newer proposal (e.g. a demoted head's DM), no cross-conversation link is written.
+/// Answers whether any pending row changed.
+async fn settle_replaced(db: &Db, old_request: Id, posted: &[(Id, Id)], clashed: bool) -> ApiResult<bool> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
@@ -607,17 +608,24 @@ async fn settle_replaced(db: &Db, old_request: Id, first_new: Id, posted: &[(Id,
     let decided = now();
     let mut settled = false;
     for (old_message, channel_id) in cards {
-        let target = posted.iter().find(|&&(c, _)| c == channel_id).map(|&(_, m)| m).unwrap_or(first_new);
+        let target: Option<Id> = posted.iter().find(|&&(c, _)| c == channel_id).map(|&(_, m)| m);
         let changed = conn
             .execute(
-                "UPDATE agent_requests SET state = ?1, decided_by = NULL, decided_at = ?2, replaced_by = ?3
-                 WHERE message_id = ?4 AND state = 'pending'",
-                (REPLACED, decided, target, old_message),
+                "UPDATE agent_requests SET state = ?1, decided_by = NULL, decided_at = ?2, replaced_by = ?3, replaced_clashed = ?4
+                 WHERE message_id = ?5 AND state = 'pending'",
+                (REPLACED, decided, target, i64::from(clashed), old_message),
             )
             .await?;
         if changed > 0 {
             settled = true;
-            let said = format!("\n\nReplaced by [a newer proposal](/?m={target}), which carries its changes.");
+            let said = match (target, clashed) {
+                (Some(t), true) => {
+                    format!("\n\nReplaced by [a newer proposal](/?m={t}); where the two clashed, the newer one stands.")
+                }
+                (Some(t), false) => format!("\n\nReplaced by [a newer proposal](/?m={t}), which carries its changes."),
+                (None, true) => "\n\nReplaced by a newer proposal; where the two clashed, the newer one stands.".to_owned(),
+                (None, false) => "\n\nReplaced by a newer proposal, which carries its changes.".to_owned(),
+            };
             conn.execute("UPDATE messages SET body = body || ?1 WHERE id = ?2", (said.as_str(), old_message)).await?;
         }
     }
@@ -1520,6 +1528,9 @@ mod tests {
         let loud = propose(&state, &place(&claude), Some(base), "Hello.\nBe loud.\nBe brief.\nSee you.\n").await.unwrap();
         let calm = propose(&state, &place(&claude), Some(base), "Hello.\nBe calm.\nBe brief.\n").await.unwrap();
         assert_eq!((state_of(loud).await.as_str(), waiting().await), (REPLACED, vec![calm]));
+        let loud_msg = crate::chat::message_by_id(&state.db, loud).await.unwrap().unwrap();
+        assert!(loud_msg.body.contains("where the two clashed, the newer one stands."), "{}", loud_msg.body);
+        assert!(loud_msg.permission.unwrap().replaced_clashed);
         let new = crate::chat::message_by_id(&state.db, calm).await.unwrap().unwrap();
         assert!(new.body.contains("Where the two clashed, this one stands."), "{}", new.body);
         let new_card = new.permission.unwrap();
@@ -1595,11 +1606,15 @@ mod tests {
             let expected_new = p2_copies.iter().find(|(_, c, _)| c == chan).map(|(m, _, _)| *m).unwrap();
             let old = crate::chat::message_by_id(&state.db, *old_msg).await.unwrap().unwrap();
             assert!(
-                old.body.ends_with(&format!("Replaced by [a newer proposal](/?m={expected_new}), which carries its changes.")),
+                old.body.ends_with(&format!(
+                    "Replaced by [a newer proposal](/?m={expected_new}); where the two clashed, the newer one stands."
+                )),
                 "{}",
                 old.body
             );
-            assert_eq!(old.permission.unwrap().replaced_by, Some(expected_new));
+            let old_card = old.permission.unwrap();
+            assert_eq!(old_card.replaced_by, Some(expected_new));
+            assert!(old_card.replaced_clashed);
         }
         let p2_msg = crate::chat::message_by_id(&state.db, p2).await.unwrap().unwrap();
         let p2_card = p2_msg.permission.unwrap();
@@ -1610,6 +1625,24 @@ mod tests {
             std::fs::read_to_string(state.layout.instructions()).unwrap(),
             "Line 1 (head).\nLine 2 (p2).\nLine 3.\nLine 4 (p1).\n"
         );
+
+        // If a head (`cy`) is demoted between proposals, the newer proposal goes only to remaining heads (`ada`):
+        // `cy`'s old card is still marked replaced, but never leaks a link into `ada`'s DM (`replaced_by` is None).
+        let after_p2 = "Line 1 (head).\nLine 2 (p2).\nLine 3.\nLine 4 (p1).\n";
+        let both_heads = propose(&state, &place, Some(after_p2), "Line 1 (head).\nLine 2 (p2).\nLine 3 (a).\nLine 4 (p1).\n").await.unwrap();
+        let both_copies = copies(&state, both_heads).await;
+        let (cy_dm, _) = crate::chat::direct_between(&state, cy.id, claude.id).await.unwrap();
+        let cy_old = both_copies.iter().find(|(_, ch, _)| *ch == cy_dm.id).map(|(m, _, _)| *m).unwrap();
+        state.db.conn().await.execute("UPDATE users SET role = 'member' WHERE id = ?1", [cy.id]).await.unwrap();
+        let ada_only = propose(&state, &place, Some(after_p2), "Line 1 (head).\nLine 2 (p2).\nLine 3 (b).\nLine 4 (p1).\n").await.unwrap();
+        let cy_msg = crate::chat::message_by_id(&state.db, cy_old).await.unwrap().unwrap();
+        assert_eq!(cy_msg.permission.as_ref().unwrap().state, REPLACED);
+        assert_eq!(cy_msg.permission.as_ref().unwrap().replaced_by, None);
+        assert!(cy_msg.permission.as_ref().unwrap().replaced_clashed);
+        assert!(!cy_msg.body.contains("/?m="), "never link across DMs: {}", cy_msg.body);
+        assert!(cy_msg.body.contains("where the two clashed, the newer one stands."), "{}", cy_msg.body);
+        assert_eq!(decide_with(&state, &ada, ada_only, true).await.unwrap().0.state, "allowed");
+        state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [cy.id]).await.unwrap();
 
         // Multi-waiting precedence (two older waiting proposals from before replacement existed): old1 and old2 both
         // change Line 1 differently, while new touches only Line 3. Newest-first merge means old2 beats old1.

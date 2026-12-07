@@ -492,7 +492,12 @@ pub fn Folder() -> View {
         let Some(folders) = store.tree.with(|entries| existing_folders(entries)) else { return };
         let gone = opened.with_untracked(|o| o.iter().any(|path| !folders.contains(path)));
         if gone {
-            crate::open_folders::quietly(|| opened.update(|o| o.retain(|path| folders.contains(path))));
+            let retained: std::collections::HashSet<String> =
+                opened.with_untracked(|o| o.iter().filter(|path| folders.contains(*path)).cloned().collect());
+            if let Some(id) = made_for {
+                crate::open_folders::quietly(|| crate::open_folders::keep_tree(id, &retained));
+            }
+            opened.set(retained);
         }
     });
 

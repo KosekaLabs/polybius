@@ -47,19 +47,23 @@ pub fn section(store: Store, agent: Id, harness: Signal<Option<String>>) -> View
 fn limits_section(agent: Id, harness: Signal<Option<String>>) -> View {
     let limits = create_signal(None::<Result<AgentLimits, ()>>);
     let asked = create_signal(false);
+    let epoch = create_signal(0u32);
     create_effect(move || {
         let is_claude = harness.with(|h| h.as_deref() == Some("claude-code"));
         if is_claude && !asked.get_untracked() {
             asked.set(true);
             limits.set(None);
+            let mine = epoch.get_untracked().wrapping_add(1);
+            epoch.set(mine);
             spawn_local(async move {
                 let got = api::get::<AgentLimits>(&format!("/api/agents/{agent}/limits")).await;
-                if limits.is_alive() {
+                if limits.is_alive() && epoch.get_untracked() == mine {
                     limits.set(Some(got.map_err(|_| ())));
                 }
             });
         } else if !is_claude && asked.get_untracked() {
             asked.set(false);
+            epoch.set(epoch.get_untracked().wrapping_add(1));
             limits.set(None);
         }
     });

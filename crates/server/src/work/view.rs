@@ -338,14 +338,30 @@ impl View {
         (self.host_of(&shown).as_deref() == Some(path)).then_some(shown)
     }
 
+    /// Every harness's settings and sign-in folder inside the container (`~/.claude`, `~/.codex`, `~/.gemini`).
+    pub fn harness_dirs(&self) -> Vec<PathBuf> {
+        vec![self.config.clone(), self.home.join(".codex"), self.home.join(".gemini")]
+    }
+
+    /// A copy of this view that masks every harness's settings and sign-in folder read-only (for detached background
+    /// jobs, which never need any harness's credentials).
+    pub fn without_harness_dirs(&self) -> View {
+        let mut copy = self.clone();
+        for dir in self.harness_dirs() {
+            if !copy.masks.contains(&dir) {
+                copy.masks.push(dir);
+            }
+        }
+        copy
+    }
+
     /// The agent's own folders, where it may attach files from (see `agent_tools`), each as the container shows it and
     /// where it is on the server, every harness's settings and sign-in folder aside; and the channels' data folders,
     /// where it may read files from.
     pub fn folders(&self, layout: &Layout) -> Folders {
         let on_server =
             |shown: &[PathBuf]| shown.iter().filter_map(|shown| Some((shown.clone(), self.host_of(shown)?))).collect();
-        let hidden = vec![self.config.clone(), self.home.join(".codex"), self.home.join(".gemini")];
-        Folders::new(Path::new(WORKSPACE), layout.root(), &self.home, on_server(&self.own), hidden)
+        Folders::new(Path::new(WORKSPACE), layout.root(), &self.home, on_server(&self.own), self.harness_dirs())
             .reading(on_server(&self.readable))
     }
 
@@ -651,7 +667,14 @@ mod tests {
         let engine = channel(c(7), "engine");
         let copy = layout.copy_of(&engine, None);
         let copies = [copy_of(engine, copy.clone(), layout.repository(c(7)), true)];
-        for folder in [copy.clone(), layout.agent_home().join(".claude"), layout.agent_tmp(), layout.agent_inbox()] {
+        for folder in [
+            copy.clone(),
+            layout.agent_home().join(".claude"),
+            layout.agent_home().join(".codex"),
+            layout.agent_home().join(".gemini"),
+            layout.agent_tmp(),
+            layout.agent_inbox(),
+        ] {
             std::fs::create_dir_all(folder).unwrap();
         }
         std::fs::write(copy.join("a.md"), "a").unwrap();
@@ -659,6 +682,8 @@ mod tests {
         std::fs::write(layout.agent_tmp().join("out.txt"), "out").unwrap();
         std::fs::write(layout.agent_inbox().join("pic.jpg"), "jpg").unwrap();
         std::fs::write(layout.agent_home().join(".claude/.credentials.json"), "{}").unwrap();
+        std::fs::write(layout.agent_home().join(".codex/auth.json"), "{}").unwrap();
+        std::fs::write(layout.agent_home().join(".gemini/oauth_creds.json"), "{}").unwrap();
         let sessions = layout.agent_session();
         let given = Given {
             layout: &layout,
@@ -670,14 +695,15 @@ mod tests {
             masks: &[],
             sessions: &sessions,
         };
-        let folders = View::of(&given).folders(&layout);
+        let view = View::of(&given);
+        let folders = view.folders(&layout);
         let found = |given: &str| folders.attachable(given);
         assert_eq!(found("/workspace/engine/a.md"), Ok(copy.join("a.md")));
         assert_eq!(found("engine/a.md"), Ok(copy.join("a.md")), "from the working folder");
         assert_eq!(found("~/plot.png"), Ok(layout.agent_home().join("plot.png")));
         assert_eq!(found("/home/claude/tmp/out.txt"), Ok(layout.agent_tmp().join("out.txt")));
         assert_eq!(found("/home/claude/inbox/pic.jpg"), Ok(layout.agent_inbox().join("pic.jpg")));
-        // Never outside the agent's own folders, nor by its path on the server, nor its sign-in, nor through `..`.
+        // Never outside the agent's own folders, nor by its path on the server, nor any harness sign-in, nor through `..`.
         let on_server = layout.agent_tmp().join("out.txt").to_string_lossy().into_owned();
         for refused in [
             on_server.as_str(),
@@ -685,10 +711,20 @@ mod tests {
             "/workspace/engine.git/HEAD",
             "/workspace/other/a.md",
             "/home/claude/.claude/.credentials.json",
+            "/home/claude/.codex/auth.json",
+            "/home/claude/.gemini/oauth_creds.json",
             "~/../../etc/passwd",
             layout.database().to_str().unwrap(),
         ] {
             assert!(found(refused).is_err(), "{refused}");
+        }
+        // Detached jobs hide every harness config/auth folder with read-only empty tmpfs masks.
+        let job_args: Vec<String> = view.without_harness_dirs().args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        for dir in ["/home/claude/.claude", "/home/claude/.codex", "/home/claude/.gemini"] {
+            assert!(
+                job_args.windows(4).any(|w| w == ["--tmpfs", dir, "--remount-ro", dir]),
+                "missing mask for {dir}: {job_args:?}"
+            );
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

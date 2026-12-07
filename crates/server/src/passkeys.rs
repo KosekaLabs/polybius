@@ -633,39 +633,65 @@ pub async fn remove(
 
 // ---- Recovery ----------------------------------------------------------------------------------------------------------
 
-/// Whether `me` (already known to hold `Act::Invite`, i.e. a head of this workspace) may make a recovery link for
-/// `them` (a non-agent, non-removed member of this workspace).
+/// Checks under an already-held connection to `accounts` whether `creator` (a non-agent person) may make or hold a
+/// valid recovery link for `target`.
 ///
-/// Accounts, passkeys and server grants are installation-wide, so a non-admin head may never make a recovery link for
-/// an installation admin, anyone holding a server power, or anyone who also belongs to another live workspace `me` does
-/// not head.
-pub(crate) async fn check_recovery(state: &AppState, me: &User, them: &User) -> ApiResult<()> {
-    let grants = crate::access::grants(&state.accounts).await?;
-    let is_admin = !me.is_agent && grants.iter().any(|g| g.user_id == me.id && g.power == crate::access::ADMIN);
+/// Accounts, passkeys and server grants are installation-wide, so a non-admin head may never make or use a recovery
+/// link for an installation admin, anyone holding a server power, or anyone who belongs to any workspace (live or
+/// archived) that `creator` does not head.
+async fn check_recovery_conn(conn: &turso::Connection, creator: Id, target: Id) -> ApiResult<()> {
+    let mut rows = conn.query("SELECT is_agent FROM users WHERE id = ?1", [creator]).await?;
+    if rows.next().await?.is_none_or(|row| row.get::<i64>(0).unwrap_or(1) != 0) {
+        return Err(ApiError::Forbidden("Only a head may make a recovery link.".into()));
+    }
+    drop(rows);
+    let mut is_admin = false;
+    let mut target_has_grant = false;
+    let mut rows = conn.query("SELECT user_id, power FROM grants", ()).await?;
+    while let Some(row) = rows.next().await? {
+        let uid = row.id(0)?;
+        let power: String = row.get(1)?;
+        if uid == creator && power == crate::access::ADMIN {
+            is_admin = true;
+        }
+        if uid == target {
+            target_has_grant = true;
+        }
+    }
+    drop(rows);
     if is_admin {
         return Ok(());
     }
-    if grants.iter().any(|g| g.user_id == them.id) {
+    if target_has_grant {
         return Err(ApiError::Forbidden(
             "Only an admin may make a recovery link for someone with server powers.".into(),
         ));
     }
-    let my_heads: std::collections::HashSet<Id> = crate::accounts::memberships(&state.accounts, me.id)
-        .await?
-        .into_iter()
-        .filter(|(_, role)| *role == polybius_protocol::Role::Head)
-        .map(|(w, _)| w.id)
-        .collect();
-    let theirs = crate::accounts::memberships(&state.accounts, them.id).await?;
-    if theirs.into_iter().any(|(w, _)| !my_heads.contains(&w.id)) {
-        return Err(ApiError::Forbidden(
-            "Only an admin may make a recovery link for someone who belongs to another workspace you do not head.".into(),
-        ));
+    let mut my_heads = std::collections::HashSet::new();
+    let mut rows = conn.query("SELECT workspace_id, role FROM workspace_members WHERE user_id = ?1", [creator]).await?;
+    while let Some(row) = rows.next().await? {
+        if crate::accounts::role_of(&row.get::<String>(1)?) == polybius_protocol::Role::Head {
+            my_heads.insert(row.id(0)?);
+        }
+    }
+    drop(rows);
+    if my_heads.is_empty() {
+        return Err(ApiError::Forbidden("Only a head may make a recovery link.".into()));
+    }
+    let mut rows = conn.query("SELECT workspace_id FROM workspace_members WHERE user_id = ?1", [target]).await?;
+    while let Some(row) = rows.next().await? {
+        if !my_heads.contains(&row.id(0)?) {
+            return Err(ApiError::Forbidden(
+                "Only an admin may make a recovery link for someone who belongs to another workspace you do not head."
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }
 
-/// Which parties in `users` `me` (a head of this workspace) may make a recovery link for, matching `check_recovery`.
+/// Which parties in `users` `me` (a head of this workspace) may make a recovery link for, matching
+/// `check_recovery_conn` (including archived workspaces).
 pub(crate) async fn recoverable(state: &AppState, me: &User, users: &[User]) -> ApiResult<std::collections::HashSet<Id>> {
     let grants = crate::access::grants(&state.accounts).await?;
     let is_admin = !me.is_agent && grants.iter().any(|g| g.user_id == me.id && g.power == crate::access::ADMIN);
@@ -673,17 +699,7 @@ pub(crate) async fn recoverable(state: &AppState, me: &User, users: &[User]) -> 
         return Ok(users.iter().filter(|u| !u.is_agent && !u.removed).map(|u| u.id).collect());
     }
     let granted: std::collections::HashSet<Id> = grants.into_iter().map(|g| g.user_id).collect();
-    let mut rows = state
-        .accounts
-        .conn()
-        .await
-        .query(
-            "SELECT m.user_id, m.workspace_id, m.role
-             FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
-             WHERE w.archived_at IS NULL",
-            (),
-        )
-        .await?;
+    let mut rows = state.accounts.conn().await.query("SELECT user_id, workspace_id, role FROM workspace_members", ()).await?;
     let mut memberships: Vec<(Id, Id, polybius_protocol::Role)> = Vec::new();
     while let Some(row) = rows.next().await? {
         memberships.push((row.id(0)?, row.id(1)?, crate::accounts::role_of(&row.get::<String>(2)?)));
@@ -714,30 +730,46 @@ pub async fn make_recovery(
         .await?
         .filter(|u| !u.is_agent && !u.removed)
         .ok_or_else(|| ApiError::NotFound("This person is not in the workspace.".into()))?;
-    check_recovery(&state, &me, &them).await?;
     let token = new_token()?;
     let created = now();
     let conn = state.accounts.conn().await;
+    check_recovery_conn(&conn, me.id, them.id).await?;
     conn.execute("DELETE FROM recoveries WHERE user_id = ?1 AND used_at IS NULL", [them.id]).await?;
     conn.execute(
         "INSERT INTO recoveries (token_hash, user_id, created_by, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         (token_hash(&token), them.id, me.id, created, created + RECOVERY_MS),
     )
     .await?;
+    drop(conn);
     tracing::info!("{} made a recovery link for {}", me.username, them.username);
     Ok(Json(Recovery { token, expires_at: created + RECOVERY_MS }))
+}
+
+/// The account a recovery link opens, checked atomically under `conn`: unused, unexpired, and its creator still
+/// permitted to recover that account (no server powers or unheaded workspaces acquired since it was made).
+async fn recovery_user_conn(conn: &turso::Connection, hash: &str) -> ApiResult<Option<Id>> {
+    let mut rows = conn
+        .query(
+            "SELECT user_id, created_by FROM recoveries WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+            (hash, now()),
+        )
+        .await?;
+    let Some(row) = rows.next().await? else { return Ok(None) };
+    let user_id = row.id(0)?;
+    let created_by = row.id_if_any(1)?;
+    drop(rows);
+    if let Some(creator) = created_by
+        && check_recovery_conn(conn, creator, user_id).await.is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(user_id))
 }
 
 /// The account a recovery link opens, if it can still be used.
 async fn recovery_user(state: &AppState, token: &str) -> ApiResult<Option<Id>> {
     let conn = state.accounts.conn().await;
-    let mut rows = conn
-        .query(
-            "SELECT user_id FROM recoveries WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
-            (token_hash(token.trim()), now()),
-        )
-        .await?;
-    Ok(rows.next().await?.map(|row| row.id(0)).transpose()?)
+    recovery_user_conn(&conn, &token_hash(token.trim())).await
 }
 
 /// `GET /api/passkeys/recover/{token}`: whose account a recovery link is for, and whether it can still be used.
@@ -776,11 +808,14 @@ pub async fn recover_finish(
     let answer = form.answer.ok_or_else(refused)?;
     let pending = take(&answer.ceremony)?;
     let Purpose::Add { user, handle, recovery: Some(hash) } = &pending.purpose else { return Err(refused()) };
-    if *hash != token_hash(form.token.trim()) || recovery_user(&state, &form.token).await? != Some(*user) {
+    if *hash != token_hash(form.token.trim()) {
         return Err(ApiError::Forbidden("This recovery link is not valid: it was used, or it expired.".into()));
     }
     let made = check_made(&answer.credential, &pending)?;
     let conn = state.accounts.conn().await;
+    if recovery_user_conn(&conn, hash).await? != Some(*user) {
+        return Err(ApiError::Forbidden("This recovery link is not valid: it was used, or it expired.".into()));
+    }
     let spent = conn.execute("UPDATE recoveries SET used_at = ?1 WHERE token_hash = ?2 AND used_at IS NULL", (now(), hash.as_str())).await?;
     if spent == 0 {
         return Err(ApiError::Forbidden("This recovery link is not valid: it was used, or it expired.".into()));
@@ -1156,6 +1191,82 @@ mod tests {
         assert!(make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(cy.id)).await.is_ok());
         let listed_for_bo = crate::parties::list(State(two.first.clone()), CurrentUser(bo.clone())).await.unwrap().0;
         assert!(listed_for_bo.iter().find(|p| p.party == cy.id).unwrap().may_recover);
+
+        // Even if `second` is archived, a non-admin head of `first` who does NOT head `second` cannot recover Cy.
+        crate::workspaces::join(&two.second, bo.id, polybius_protocol::Role::Member).await.unwrap();
+        two.first
+            .accounts
+            .conn()
+            .await
+            .execute("UPDATE workspaces SET archived_at = 1 WHERE id = ?1", [two.second.workspace.id])
+            .await
+            .unwrap();
+        assert!(matches!(
+            make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(cy.id)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let listed_for_bo = crate::parties::list(State(two.first.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        assert!(!listed_for_bo.iter().find(|p| p.party == cy.id).unwrap().may_recover);
+        two.first
+            .accounts
+            .conn()
+            .await
+            .execute("UPDATE workspaces SET archived_at = NULL WHERE id = ?1", [two.second.workspace.id])
+            .await
+            .unwrap();
+
+        // A recovery link pre-issued by non-admin head Bo for plain member Dan is invalidated if Dan later receives a
+        // server power, joins a workspace Bo does not head, or if Bo loses head status (checked on start AND finish).
+        let link = make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(dan.id)).await.unwrap().0;
+        let started =
+            recover_start(State(two.first.clone()), HeaderMap::new(), Json(Recover { token: link.token.clone(), answer: None }))
+                .await
+                .unwrap()
+                .0;
+        crate::access::set_grant(&two.first, dan.id, crate::access::UPDATE, true, Some(ada.id)).await.unwrap();
+        assert!(!recovery_info(State(two.first.clone()), Path(link.token.clone())).await.unwrap().0.valid);
+        let cred = Device::new(19).create(&started.options, &two.first.public_origin);
+        let finish_after_grant = recover_finish(
+            State(two.first.clone()),
+            CookieJar::new(),
+            Json(Recover {
+                token: link.token.clone(),
+                answer: Some(PasskeyAnswer { ceremony: started.ceremony, credential: cred, name: "Stolen".into() }),
+            }),
+        )
+        .await;
+        assert!(matches!(finish_after_grant, Err(ApiError::Forbidden(_))));
+        crate::access::set_grant(&two.first, dan.id, crate::access::UPDATE, false, Some(ada.id)).await.unwrap();
+
+        // Pre-issued link is also invalidated when Dan joins `second` (which Bo does not head).
+        let link = make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(dan.id)).await.unwrap().0;
+        crate::workspaces::join(&two.second, dan.id, polybius_protocol::Role::Member).await.unwrap();
+        assert!(!recovery_info(State(two.first.clone()), Path(link.token.clone())).await.unwrap().0.valid);
+        assert!(matches!(
+            recover_start(State(two.first.clone()), HeaderMap::new(), Json(Recover { token: link.token, answer: None })).await,
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // Pre-issued link is also rejected atomically on finish if Bo is demoted from head after `recover_start`.
+        let frank = signed_up(&two.first, "frank", &Device::new(13)).await;
+        let link = make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(frank.id)).await.unwrap().0;
+        let started =
+            recover_start(State(two.first.clone()), HeaderMap::new(), Json(Recover { token: link.token.clone(), answer: None }))
+                .await
+                .unwrap()
+                .0;
+        crate::access::set_head(&two.first, &bo, false).await.unwrap();
+        let cred = Device::new(20).create(&started.options, &two.first.public_origin);
+        let finish_after_demote = recover_finish(
+            State(two.first.clone()),
+            CookieJar::new(),
+            Json(Recover {
+                token: link.token,
+                answer: Some(PasskeyAnswer { ceremony: started.ceremony, credential: cred, name: "Stale".into() }),
+            }),
+        )
+        .await;
+        assert!(matches!(finish_after_demote, Err(ApiError::Forbidden(_))));
 
         // An installation admin may recover anyone in the workspace (admin, updater, multi-workspace, or plain).
         for target in [&ada, &bo, &cy, &dan, &eve] {

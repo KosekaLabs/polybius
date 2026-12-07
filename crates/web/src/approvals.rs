@@ -115,6 +115,9 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
             trf("{file} changed since this was proposed, and the two clash, so nothing was written.", &[("file", file)])
         }
         "outdated" => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
+        "replaced" if request.replaced_clashed => {
+            trf("Replaced by a newer proposal for {file}; where the two clashed, the newer one stands.", &[("file", file)])
+        }
         "replaced" => trf("Replaced by a newer proposal for {file}, which carries its changes.", &[("file", file)]),
         "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),

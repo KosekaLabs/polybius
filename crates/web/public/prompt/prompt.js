@@ -3615,7 +3615,7 @@ function mount(host, options) {
 
 	listen(editor, "pointerdown", (event) => {
 		steppedPast = null
-		suppressClick = false
+		allowClick()
 		lastPointer = event.pointerType || "mouse"
 		if (event.isPrimary) pointerHeld = true
 		preferUpper = false
@@ -3653,6 +3653,20 @@ function mount(host, options) {
 	let move = null
 	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
 	let suppressClick = false // a drag, scroll pan, or handled touch ended: any trailing click it brings does nothing
+	let suppressTimer = 0
+	const blockClick = () => {
+		suppressClick = true
+		clearTimeout(suppressTimer)
+		suppressTimer = setTimeout(() => {
+			suppressClick = false
+			suppressTimer = 0
+		}, 0)
+	}
+	const allowClick = () => {
+		suppressClick = false
+		clearTimeout(suppressTimer)
+		suppressTimer = 0
+	}
 
 	function movable(chip) {
 		if (disabled || !chip || !editor.contains(chip)) return false
@@ -3780,7 +3794,7 @@ function mount(host, options) {
 		}
 		move = null
 		if (!ended.lifted) return
-		suppressClick = true
+		blockClick()
 		ended.chip.removeAttribute("data-moving")
 		editor.removeAttribute("data-moving")
 		const {start} = ended
@@ -3852,7 +3866,7 @@ function mount(host, options) {
 		const panned = !!pan && !event.touches.length
 		if (!event.touches.length) pan = null
 		if (panned) {
-			suppressClick = true
+			blockClick()
 			if (event.cancelable !== false) event.preventDefault()
 		}
 		if (!move || !move.touch) return
@@ -3978,7 +3992,7 @@ function mount(host, options) {
 		touch = null
 		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
 		if (event.cancelable !== false) event.preventDefault()
-		suppressClick = true
+		blockClick()
 		activateChip(tapped.chip, tapped.part, tapped.x, tapped.shown, true)
 	})
 	listen(editor, "touchcancel", () => {
@@ -3988,20 +4002,33 @@ function mount(host, options) {
 	listen(editor, "click", (event) => {
 		const link = event.target.closest?.(".pbx-link")
 		if (link && editor.contains(link) && (event.ctrlKey || event.metaKey)) {
+			allowClick()
 			event.preventDefault()
 			const target = linkTarget(link.getAttribute("data-href"))
 			if (target) window.open(target, "_blank", "noopener")
 			return
 		}
 		const chip = event.target.closest?.(".pbx-chip")
-		if (!chip || !editor.contains(chip)) return
-		// (A trailing click after a drag, a scroll pan, or a tap already handled on touchend: do nothing.)
-		if (suppressClick) {
-			suppressClick = false
+		if (!chip || !editor.contains(chip)) {
+			allowClick()
+			return
+		}
+		// (A trailing pointer click after a drag, a scroll pan, or a tap already handled on touchend: do nothing.
+		// Keyboard-synthesized clicks carry `detail === 0` and are never suppressed.)
+		if (suppressClick && event.detail !== 0) {
+			allowClick()
 			event.preventDefault()
 			return
 		}
-		activateChip(chip, partAt(event.target, chip), event.clientX, previewed === chip, lastPointer !== "mouse", event)
+		allowClick()
+		activateChip(
+			chip,
+			partAt(event.target, chip),
+			event.clientX,
+			previewed === chip,
+			event.detail !== 0 && lastPointer !== "mouse",
+			event
+		)
 	})
 
 	listen(
@@ -4813,6 +4840,7 @@ function mount(host, options) {
 		destroyed = true
 		if (move) clearTimeout(move.timer)
 		move = null
+		allowClick()
 		hideMentions()
 		hidePreview()
 		endLift()

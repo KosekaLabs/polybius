@@ -675,3 +675,43 @@ fn antigravity_is_asked_to_compact_past_the_mark() {
     assert!(sent().is_empty());
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[tokio::test]
+async fn bridge_launch_masks_sibling_harness_dirs_with_a_host_dir_outside_writable_state() {
+    use crate::harness::{Harness, Kind, SessionSpec};
+    let (state, data, users) = crate::agent_tools::tests::workspace("bridge-mask").await;
+    let layout = state.layout.clone();
+    let folder = layout.agent_session();
+    std::fs::create_dir_all(&folder).unwrap();
+    let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
+    let view = crate::work::tests::bare_view(&layout);
+    let bridge = super::Bridge { kind: Kind::Codex, program: "/opt/codex/bin/codex".into() };
+    let launch = bridge
+        .launch(&SessionSpec {
+            view: &view,
+            folder: &folder,
+            session: "s-1",
+            resuming: false,
+            system: "sys",
+            model: None,
+            effort: None,
+            tools: Some(&tools),
+            compact_at: None,
+        })
+        .unwrap();
+    let state_host = launch.mounts.iter().find(|b| b.container == std::path::Path::new(super::STATE_SHOWN)).unwrap().host.clone();
+    for sibling in view.sibling_harness_dirs(Kind::Codex) {
+        let mount = launch.mounts.iter().find(|b| b.container == sibling).unwrap();
+        assert!(!mount.rw, "{} mask must be read-only", sibling.display());
+        assert!(
+            !mount.host.starts_with(&state_host),
+            "{} mask host {} must stay outside writable state {}",
+            sibling.display(),
+            mount.host.display(),
+            state_host.display()
+        );
+    }
+    drop(tools);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+}

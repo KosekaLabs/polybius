@@ -197,6 +197,10 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
                 (user_id, power, by, now()),
             )
             .await?;
+            if server {
+                // Any unused recovery link made before this person gained server powers must be invalidated.
+                conn.execute("DELETE FROM recoveries WHERE user_id = ?1 AND used_at IS NULL", [user_id]).await?;
+            }
         } else {
             conn.execute("DELETE FROM grants WHERE user_id = ?1 AND power = ?2", (user_id, power)).await?;
         }
@@ -207,9 +211,9 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
     Ok(())
 }
 
-/// Tells `person`, whose powers changed, what they hold now (`Event::PowersChanged`, to them alone) and whether their
-/// Server pill shows an update's mark (`Event::UpdateAvailable`), in every workspace they are in: the powers over the
-/// server reach every workspace. (No one else's page is told: theirs did not change.)
+/// Tells everyone in every workspace `person` is in that their record changed (`Event::UserUpdated`), and tells
+/// `person` what powers they hold now (`Event::PowersChanged`, to them alone) and whether their Server pill shows an
+/// update's mark (`Event::UpdateAvailable`): powers over the server reach every workspace.
 pub async fn tell_powers(state: &AppState, person: Id) {
     for workspace in state.install().all() {
         tell_powers_in(&workspace, person).await;
@@ -225,6 +229,7 @@ async fn tell_powers_in(state: &AppState, person: Id) {
     let (Ok(grants), Ok(users)) = (grants(&state.db).await, all_users(&state.db).await) else { return };
     let Some(user) = users.iter().find(|u| u.id == person) else { return };
     let parties = Parties::of(&users);
+    state.live.send_all(Event::UserUpdated(user.clone()));
     state.live.send(Some(vec![person]), Event::PowersChanged(powers_from(&grants, &parties, person)));
     // (Their Server pill's mark follows, on or off, in this workspace as in every other: one taken back never comes
     // back stale with the power.)
@@ -278,8 +283,8 @@ pub async fn set_admin(state: &AppState, user: &User, on: bool, by: Option<Id>) 
         crate::access::admins(&state.db).await?
     };
     tracing::info!("@{} {} an admin", user.username, if on { "is now" } else { "is no longer" });
-    tell_admins(state, user.id, on).await;
     tell_powers(state, user.id).await;
+    tell_admins(state, user.id, on).await;
     Ok(admins)
 }
 
@@ -728,29 +733,43 @@ pub(crate) mod tests {
         assert_eq!(bo_second.id, two.bo.id);
         let mut first_live = two.first.live.listen();
         let mut second_live = two.second.live.listen();
-        // Grant admin via `first`; BOTH workspaces receive `Event::AdminsChanged([ada, bo])`.
+        // Grant admin via `first`; BOTH workspaces receive UserUpdated + PowersChanged BEFORE AdminsChanged.
         set_admin(&two.first, &two.bo, true, Some(two.ada.id)).await.unwrap();
         let expected = vec![two.ada.id, two.bo.id];
-        assert!(
-            first_live.drain().iter().any(|(to, e)| *to == Some(expected.clone()) && *e == Event::AdminsChanged(expected.clone())),
-            "first workspace did not hear AdminsChanged"
-        );
-        assert!(
-            second_live.drain().iter().any(|(to, e)| *to == Some(expected.clone()) && *e == Event::AdminsChanged(expected.clone())),
-            "second workspace did not hear AdminsChanged"
-        );
-        // Revoke admin via `first`; BOTH workspaces tell Ada and Bo the new list `[ada]`.
+        for (label, events) in [("first", first_live.drain()), ("second", second_live.drain())] {
+            assert!(
+                events.iter().any(|(to, e)| to.is_none() && matches!(e, Event::UserUpdated(u) if u.id == two.bo.id && u.may_update)),
+                "{label} workspace did not hear UserUpdated(may_update: true)"
+            );
+            let powers_at = events
+                .iter()
+                .position(|(to, e)| *to == Some(vec![two.bo.id]) && matches!(e, Event::PowersChanged(p) if p.admin))
+                .expect("PowersChanged(admin: true) missing");
+            let admins_at = events
+                .iter()
+                .position(|(to, e)| *to == Some(expected.clone()) && *e == Event::AdminsChanged(expected.clone()))
+                .expect("AdminsChanged missing");
+            assert!(powers_at < admins_at, "{label} workspace sent AdminsChanged before PowersChanged");
+        }
+        // Revoke admin via `first`; BOTH workspaces tell everyone UserUpdated and tell Ada and Bo the new list `[ada]`.
         set_admin(&two.first, &two.bo, false, Some(two.ada.id)).await.unwrap();
         let told = vec![two.ada.id, two.bo.id];
         let left = vec![two.ada.id];
-        assert!(
-            first_live.drain().iter().any(|(to, e)| *to == Some(told.clone()) && *e == Event::AdminsChanged(left.clone())),
-            "first workspace did not hear admin revocation"
-        );
-        assert!(
-            second_live.drain().iter().any(|(to, e)| *to == Some(told.clone()) && *e == Event::AdminsChanged(left.clone())),
-            "second workspace did not hear admin revocation"
-        );
+        for (label, events) in [("first", first_live.drain()), ("second", second_live.drain())] {
+            assert!(
+                events.iter().any(|(to, e)| to.is_none() && matches!(e, Event::UserUpdated(u) if u.id == two.bo.id && !u.may_update)),
+                "{label} workspace did not hear UserUpdated(may_update: false)"
+            );
+            let powers_at = events
+                .iter()
+                .position(|(to, e)| *to == Some(vec![two.bo.id]) && matches!(e, Event::PowersChanged(p) if !p.admin))
+                .expect("PowersChanged(admin: false) missing");
+            let admins_at = events
+                .iter()
+                .position(|(to, e)| *to == Some(told.clone()) && *e == Event::AdminsChanged(left.clone()))
+                .expect("AdminsChanged revocation missing");
+            assert!(powers_at < admins_at, "{label} workspace sent AdminsChanged before PowersChanged on revoke");
+        }
     }
 
     /// A party as the server reads them for a request that checks what they may do.
