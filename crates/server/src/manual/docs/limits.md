@@ -28,7 +28,7 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 - Subagents at once: at least one, with no upper limit, as the heads set (4 until set).
 - Session limit: 1, 2, 3, 6, 12 or 24 hours, or unlimited; told to round up near it, closed 10 minutes after it.
 - Foreground commands: 10 seconds to 10 minutes, as the heads set; longer ones go to the background.
-- Context: compacted by the agent's harness as it fills, and past 100K to 1M tokens (250K until set); never rolled over: a request that does not fit even compacted fails alone, and the session goes on.
+- Context: compacted by the agent's harness as it fills, and past 100K to 1M tokens (until set, 128K on Antigravity, 256K on Claude Code, 250K on the others); never rolled over: a request that does not fit even compacted fails alone, and the session goes on.
 - Wake-ups: every 5 minutes to a week.
 - A job: 24 hours by default, 7 days at most. A watch: 24 hours by default, 7 days at most; it looks every few seconds.
 - `read`: 50 messages by default, 200 at most. `search`: 8 words, 20 results by default, 50 at most. `logs`: 100 entries by default, 500 at most. `commits`: 50 ids at most.

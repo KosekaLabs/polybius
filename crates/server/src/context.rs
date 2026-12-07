@@ -7,14 +7,17 @@
 //!   harness said for its model at a turn's end (`reported`), else what the model's name says (`by_model`).
 //! - **The compaction mark** (`mark`): each turn reads the whole context again, so a long one costs on every message. A
 //!   head sets for each agent the context past which its session is compacted (100,000 to 1,000,000 tokens by
-//!   thousands, 250,000 until set). Polybius's own harness compacts at it by itself (`SessionSpec::compact_at`), and
+//!   thousands; until set, its harness's default, `default_mark`: 128,000 for Antigravity, 256,000 for Claude Code,
+//!   250,000 for the others). Polybius's own harness compacts at it by itself (`SessionSpec::compact_at`), and
 //!   Claude Code's automatic compaction is set to it (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, see `harness::claude_code`),
-//!   as Codex's is (`model_auto_compact_token_limit`, see `harness::bridge`); Antigravity compacts as it sees fit.
+//!   as Codex's is (`model_auto_compact_token_limit`, see `harness::bridge`); the bridge asks Antigravity to compact
+//!   once a turn of its ends past it with nothing waiting (`/compact`, see `harness::bridge::acp`).
 //!   When the session of a harness Polybius asks to compact (`harness::compact_command`: Claude Code) ends a turn
 //!   with nothing left running and its context measured past the mark (`measured`), Polybius asks it to compact now
 //!   (`idle_compaction`), while nobody waits on it, with what its summary must keep (`FOCUS`).
 //! - **A compaction** (`HarnessEvent::Compacted`, Claude Code's `compact_boundary`, which Polybius's own harness writes
-//!   too) is read alike from every harness (`compacted`; the bridge writes it for Codex, Antigravity telling none): the log of the place it worked for keeps it, it is counted
+//!   too) is read alike from every harness (`compacted`; the bridge writes it for Codex, and for Antigravity when it
+//!   asked for it, Antigravity telling none of its own): the log of the place it worked for keeps it, it is counted
 //!   for the session (its `session` tool says how many, and when the last: `status`), and its agent shows
 //!   "Compacting…" while it runs (see `harness::UnderWay`).
 //! - **The requests open** for the agent, whatever place (its one session works on them all), as Polybius keeps them
@@ -22,8 +25,8 @@
 //!   workspace tools' socket, answered by `requests`): Polybius's own harness adds them to its summary, Claude
 //!   Code's `SessionStart` hook for a compaction (`polybius session-context SOCKET`, `session_context`) gives them back
 //!   as context of the conversation that goes on, and the bridge gives them to Codex as a compaction ends
-//!   (`requests_after_compaction`), so no compaction loses which requests are open, where, and for whom (Antigravity,
-//!   which says nothing of its compactions, is not given them back).
+//!   (`requests_after_compaction`), as it gives them to Antigravity after a compaction it asked for, so no compaction
+//!   loses which requests are open, where, and for whom (but Antigravity's own, of which it says nothing).
 //! - **A new session** is only ever a head's doing (`new_session`): Polybius never starts one by itself.
 
 use std::{
@@ -41,6 +44,7 @@ use polybius_protocol::{
     ContextWindow, DEFAULT_IDLE_COMPACT, Id, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,
     MIN_IDLE_COMPACT, User, words::words,
 };
+use crate::harness::Kind;
 use serde_json::{Value, json};
 
 use crate::{
@@ -195,13 +199,67 @@ fn mark_key(agent: Id) -> String {
     format!("agent_idle_rollover_{agent}")
 }
 
-/// Past how many tokens of context the agent `agent`'s session is compacted: the heads' setting, else
-/// `DEFAULT_IDLE_COMPACT`.
+/// The mark of an Antigravity session until a head sets one.
+pub const ANTIGRAVITY_IDLE_COMPACT: u64 = 128_000;
+/// The mark of a Claude Code session until a head sets one.
+pub const CLAUDE_CODE_IDLE_COMPACT: u64 = 256_000;
+
+/// Past how many tokens of context a session of the harness `kind` is compacted until a head sets it: 128,000 for
+/// Antigravity, 256,000 for Claude Code, `DEFAULT_IDLE_COMPACT` for the others.
+pub fn default_mark(kind: Kind) -> u64 {
+    match kind {
+        Kind::Antigravity => ANTIGRAVITY_IDLE_COMPACT,
+        Kind::ClaudeCode => CLAUDE_CODE_IDLE_COMPACT,
+        _ => DEFAULT_IDLE_COMPACT,
+    }
+}
+
+/// Past how many tokens of context the agent `agent`'s session is compacted: the heads' setting, else its harness's
+/// default (`default_mark`).
 pub async fn mark(state: &AppState, agent: Id) -> u64 {
     let kept = crate::db::setting(&state.db, &mark_key(agent)).await.ok().flatten();
-    kept.and_then(|k| k.trim().parse::<u64>().ok())
-        .filter(|t| (MIN_IDLE_COMPACT..=MAX_IDLE_COMPACT).contains(t))
-        .unwrap_or(DEFAULT_IDLE_COMPACT)
+    let set = kept.and_then(|k| k.trim().parse::<u64>().ok()).filter(|t| (MIN_IDLE_COMPACT..=MAX_IDLE_COMPACT).contains(t));
+    match set {
+        Some(tokens) => tokens,
+        None => default_mark(crate::harness::setting::of(&state.db, Some(agent)).await.kind()),
+    }
+}
+
+/// Lets go of the mark a head set for the agent `agent`: its harness's default applies (its harness changed, say).
+pub async fn forget_mark(db: &crate::db::Db, agent: Id) {
+    if let Err(e) = crate::db::set_setting(db, &mark_key(agent), None).await {
+        tracing::warn!("The compaction mark of the agent {agent} could not be let go: {e:?}");
+    }
+}
+
+/// Whether the marks set before the defaults went by harness were let go (`marks_by_harness`).
+const MARKS_BY_HARNESS: &str = "idle_compact_by_harness_v1";
+
+/// As the server starts, once: every mark the heads had set is let go, so each agent's session is compacted at its
+/// harness's default (`default_mark`); a head may set another since. Answers how many were let go.
+pub async fn marks_by_harness(db: &crate::db::Db) -> u64 {
+    if crate::db::setting(db, MARKS_BY_HARNESS).await.ok().flatten().is_some() {
+        return 0;
+    }
+    let let_go = {
+        let conn = db.conn().await;
+        conn.execute("DELETE FROM settings WHERE key LIKE 'agent_idle_rollover_%'", ()).await
+    };
+    match let_go {
+        Ok(let_go) => {
+            if let Err(e) = crate::db::set_setting(db, MARKS_BY_HARNESS, Some("1")).await {
+                tracing::warn!("Whether the compaction marks were let go could not be kept: {e:?}");
+            }
+            if let_go > 0 {
+                tracing::info!("{let_go} compaction marks were let go: each agent's harness's default applies");
+            }
+            let_go
+        }
+        Err(e) => {
+            tracing::warn!("The compaction marks could not be let go: {e:?}");
+            0
+        }
+    }
 }
 
 /// `GET /api/agents/{id}/idle-compact`: past how many tokens an agent's session is compacted (a head only).
@@ -531,7 +589,6 @@ fn ask_requests(socket: Option<&std::path::Path>) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::ids::{c, m, u};
-    use crate::harness::Kind;
 
     #[test]
     fn a_models_name_says_its_window() {
@@ -607,7 +664,8 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("context-mark").await;
         let (head, member, agent) = (&users[0], &users[1], &users[3]);
         let get = |who: &User| view_mark(State(state.clone()), CurrentUser(who.clone()), Path(agent.id));
-        assert_eq!(get(head).await.unwrap().0.tokens, DEFAULT_IDLE_COMPACT);
+        let default = default_mark(crate::harness::setting::of(&state.db, Some(agent.id)).await.kind());
+        assert_eq!(get(head).await.unwrap().0.tokens, default);
         assert!(matches!(get(member).await, Err(ApiError::Forbidden(_))));
         let set = |who: &User, tokens: u64| {
             edit_mark(State(state.clone()), CurrentUser(who.clone()), Path(agent.id), Json(IdleCompact { tokens }))
@@ -624,7 +682,55 @@ mod tests {
         assert_eq!(mark(&state, agent.id).await, 400_000);
         // A value out of bounds kept somehow reads as the default.
         crate::db::set_setting(&state.db, &mark_key(agent.id), Some("5")).await.unwrap();
-        assert_eq!(mark(&state, agent.id).await, DEFAULT_IDLE_COMPACT);
+        assert_eq!(mark(&state, agent.id).await, default);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Until a head sets it, an agent's mark is its harness's: 128,000 tokens for Antigravity, 256,000 for Claude
+    /// Code, 250,000 for the others; another harness chosen lets go of the one set.
+    #[tokio::test]
+    async fn an_agents_mark_is_its_harnesss_until_set() {
+        assert_eq!(default_mark(Kind::Antigravity), 128_000);
+        assert_eq!(default_mark(Kind::ClaudeCode), 256_000);
+        assert_eq!(default_mark(Kind::Codex), DEFAULT_IDLE_COMPACT);
+        assert_eq!(default_mark(Kind::Polybius), DEFAULT_IDLE_COMPACT);
+        let (state, data, users) = crate::agent_tools::tests::workspace("context-mark-harness").await;
+        let agent = &users[3];
+        let choose = |kind: Kind| {
+            crate::harness::setting::change(&state.db, &agent.username, move |c| c.harness = Some(kind.id().to_owned()))
+        };
+        choose(Kind::Antigravity).await.unwrap();
+        assert_eq!(mark(&state, agent.id).await, 128_000);
+        choose(Kind::ClaudeCode).await.unwrap();
+        assert_eq!(mark(&state, agent.id).await, 256_000);
+        crate::db::set_setting(&state.db, &mark_key(agent.id), Some("300000")).await.unwrap();
+        assert_eq!(mark(&state, agent.id).await, 300_000, "a head's mark holds");
+        forget_mark(&state.db, agent.id).await;
+        assert_eq!(mark(&state, agent.id).await, 256_000);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The marks set before the defaults went by harness are let go once; one a head sets since holds.
+    #[tokio::test]
+    async fn the_marks_set_before_are_let_go_once() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("context-marks-let-go").await;
+        let (one, two) = (&users[2], &users[3]);
+        // (The workspace's start let go of none, there being none.)
+        crate::db::set_setting(&state.db, MARKS_BY_HARNESS, None).await.unwrap();
+        for agent in [one, two] {
+            crate::db::set_setting(&state.db, &mark_key(agent.id), Some("600000")).await.unwrap();
+        }
+        crate::db::set_setting(&state.db, "agent_context_window_x", Some("500000")).await.unwrap();
+        assert_eq!(marks_by_harness(&state.db).await, 2);
+        for agent in [one, two] {
+            assert_eq!(crate::db::setting(&state.db, &mark_key(agent.id)).await.unwrap(), None);
+        }
+        assert_eq!(crate::db::setting(&state.db, "agent_context_window_x").await.unwrap().as_deref(), Some("500000"));
+        crate::db::set_setting(&state.db, &mark_key(two.id), Some("400000")).await.unwrap();
+        assert_eq!(marks_by_harness(&state.db).await, 0, "once only");
+        assert_eq!(mark(&state, two.id).await, 400_000);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

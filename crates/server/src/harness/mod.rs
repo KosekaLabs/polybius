@@ -34,8 +34,8 @@ pub use polybius_protocol::HarnessKind as Kind;
 
 /// The message that asks one of a harness's sessions to compact its context now, its summary keeping `focus` (see
 /// `context::idle_compaction`): Claude Code's `/compact`, which it takes headless too; none for the others, which
-/// compact by themselves (Polybius's own and Codex at the head's mark, `SessionSpec::compact_at`; Antigravity as it
-/// sees fit).
+/// compact by themselves (Polybius's own and Codex at the head's mark, `SessionSpec::compact_at`; Antigravity asked
+/// by the bridge, `harness::bridge::acp`).
 pub fn compact_command(kind: Kind, focus: &str) -> Option<String> {
     match kind {
         Kind::ClaudeCode => Some(format!("/compact {focus}")),
