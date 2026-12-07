@@ -530,7 +530,7 @@ fn ready_folders(layout: &Layout) -> Result<(), String> {
         real_folders(layout.root(), &folder)?;
     }
     // (Made here, so bubblewrap never makes one through a link the agent left in its place.)
-    for shown in ["proposals", "tmp", "inbox"] {
+    for shown in ["proposals", "tmp", "inbox", ".codex", ".gemini"] {
         real_folders(layout.root(), &home.join(shown))?;
     }
     let config = layout.claude_config();
@@ -630,7 +630,7 @@ pub(crate) fn browser_test(
     }
     command.args(["--chdir", "/tmp", "--clearenv", "--setenv", "LANG", "C.UTF-8", "--setenv", "HOME", "/tmp"]);
     command.arg("--setenv").arg("PATH").arg(format!("{}:/usr/local/bin:/usr/bin:/bin", node.join("bin").display()));
-    command.args(["--setenv", "POLYBIUS_E2E_OUT", "/tmp", "--setenv", "POLYBIUS_E2E_RUN_S", "840"]);
+    command.args(["--setenv", "POLYBIUS_E2E_OUT", "/tmp", "--setenv", "POLYBIUS_E2E_RUN_S", "840", "--setenv", "POLYBIUS_E2E_QUIET_S", "60"]);
     command.arg("--setenv").arg("POLYBIUS_SERVER").arg(binary.as_os_str());
     command.arg("--setenv").arg("POLYBIUS_WEB").arg(site.as_os_str());
     command.arg("--setenv").arg("POLYBIUS_BROWSER").arg(chrome.as_os_str());
@@ -763,9 +763,9 @@ pub async fn signed_in_to(kind: crate::harness::Kind, bin: &str, layout: &Layout
         Kind::Antigravity => &["models"],
     };
     // (Antigravity asks Google: its answer is kept a while, so a turn does not wait for it each time it starts, and
-    // one that could not be had, Google out of reach, is the last known. Keyed by the agent's own home so workspaces
-    // sharing an agent handle never collide.)
-    let key = layout.agent_home();
+    // one that could not be had, Google out of reach, is the last known. Keyed by the agent's own home and harness so
+    // workspaces sharing an agent handle, or switching between Codex and Antigravity, never collide.)
+    let key = (layout.agent_home(), kind);
     let kept = SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied();
     if kind == Kind::Antigravity
         && let Some((yes, at)) = kept
@@ -777,7 +777,7 @@ pub async fn signed_in_to(kind: crate::harness::Kind, bin: &str, layout: &Layout
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     let yes = match tokio::time::timeout(Duration::from_secs(30), command.status()).await {
         Ok(Ok(status)) => status.success(),
-        _ => return kept.is_some_and(|(yes, _)| yes),
+        _ => return kind == Kind::Antigravity && kept.is_some_and(|(yes, _)| yes),
     };
     if kind == Kind::Antigravity {
         SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, (yes, std::time::Instant::now()));
@@ -785,17 +785,17 @@ pub async fn signed_in_to(kind: crate::harness::Kind, bin: &str, layout: &Layout
     yes
 }
 
-/// What Antigravity last said of each agent's sign-in (by the agent's own home on disk), and when.
+/// What Antigravity last said of each agent's sign-in (by the agent's own home on disk and harness), and when.
 static SIGNED_IN: LazyLock<std::sync::Mutex<std::collections::HashMap<SignedInKey, (bool, std::time::Instant)>>> =
     LazyLock::new(Default::default);
 
-/// An agent, for `SIGNED_IN`: its own home folder (unique per workspace and agent).
-type SignedInKey = PathBuf;
+/// An agent, for `SIGNED_IN`: its own home folder (unique per workspace and agent) and harness kind.
+type SignedInKey = (PathBuf, crate::harness::Kind);
 
 /// Forgets what was last known of the agent `agent`'s sign-in (it just signed in, or out).
 fn forget_signed_in(layout: &Layout, _agent: &str) {
-    let key = layout.agent_home();
-    SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    let home = layout.agent_home();
+    SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(h, _), _| h != &home);
 }
 
 /// What a sign-in shows the admin: the page to open, and, for Codex, the code to enter there (the others give a code
@@ -1649,8 +1649,10 @@ pub(crate) fn job_jail(
         program: PathBuf::from("/bin/sh"),
         args: crate::agent_jobs::SCRIPT_ARGS.iter().map(|a| (*a).to_owned()).collect(),
     };
-    let command = contained(bwrap, &launch, view, identity, gpu, None, tools, place, false);
-    crate::agent_jobs::Jail::of(&command, view)
+    // Background jobs never need any harness's credentials: mask ~/.claude, ~/.codex, and ~/.gemini read-only.
+    let masked = view.without_harness_dirs();
+    let command = contained(bwrap, &launch, &masked, identity, gpu, None, tools, place, false);
+    crate::agent_jobs::Jail::of(&command, &masked)
 }
 
 /// The agent's one session's own folder (`Layout::agent_session`), with Claude Code's session folders made real.

@@ -251,7 +251,11 @@ fn parse(day: &str, text: &str) -> Vec<Entry> {
     for line in text.lines() {
         if let Some((seconds, rest)) = heading_of(line) {
             let mut fields = rest.splitn(3, " · ");
-            let kind = fields.next().unwrap_or_default().to_owned();
+            // Entries written before tasks were renamed tickets keep `task` on disk: surface them as `ticket`.
+            let kind = match fields.next().unwrap_or_default() {
+                "task" => kind::TICKET.to_owned(),
+                other => other.to_owned(),
+            };
             let who = fields.next().unwrap_or_default().to_owned();
             let place = fields.next().unwrap_or_default();
             let (channel, thread, place) = where_of(place);
@@ -353,6 +357,10 @@ mod tests {
         assert_eq!(entries[2].thread, Id::parse("k3j9x0aq2m7b"));
         // Written back, a line that looks like a heading stays text.
         assert_eq!(body("a\n## 01:02:03 UTC · x · y"), "a\n\\## 01:02:03 UTC · x · y");
+        // Historical entries written before the rename from `task` to `ticket` read back as `ticket`.
+        let legacy = parse("2026-11-22", "## 15:00:00 UTC · task · Claude\nTicket added.\n");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].kind, kind::TICKET);
         assert!(valid_day("2026-11-22") && !valid_day("2026-11-2") && !valid_day("../secret.md"));
     }
 }

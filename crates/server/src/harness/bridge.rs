@@ -229,7 +229,7 @@ impl Harness for Bridge {
         let written = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let config_file = spec.folder.join("bridge.json");
         write_whole(&config_file, &written)?;
-        let empty = own.join("empty");
+        let empty = spec.folder.join("empty");
         std::fs::create_dir_all(&empty).map_err(|e| format!("{} could not be made ({e})", empty.display()))?;
         let mut mounts = vec![
             Bind { host: config_file, container: CONFIG_SHOWN.into(), rw: false },

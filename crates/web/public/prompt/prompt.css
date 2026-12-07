@@ -1081,10 +1081,6 @@
 	opacity: 0.35;
 }
 
-.pbx-voice[data-dragging] .pbx-voice-line > span {
-	transform: scaleY(1.15);
-}
-
 /* The voice message being recorded, where it goes in the text: the same element as the voice message it will be, as
  * wide, in the record colour. Where play will be, a red pill with a white dot blinking where play's glyph will be and
  * its time so far where what is left will be; then its 28 bars, moving, each at its own pace; the speed's room, empty;

@@ -1170,22 +1170,34 @@ impl PreLiveSteps {
     }
 }
 
-/// The live channel whose bare repository `source` points to, if any (local developer-mode sources only).
-async fn channel_for_source(state: &AppState, source: &str) -> Option<polybius_protocol::Channel> {
-    let source_path = Path::new(source);
+/// The workspace and live channel whose bare repository `source` points to, if any (local developer-mode sources,
+/// plain paths or `file://` addresses, across every served workspace of the installation).
+async fn channel_for_source(state: &AppState, source: &str) -> Option<(AppState, polybius_protocol::Channel)> {
+    let trimmed = source.trim();
+    let local = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let source_path = Path::new(local);
     if !source_path.is_dir() {
         return None;
     }
     let want = std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
-    let channels = crate::chat::all_channels(&state.db).await.ok()?;
-    for channel in channels {
-        if channel.kind != polybius_protocol::ChannelKind::Channel {
-            continue;
-        }
-        let repo = state.git.path_of(channel.id);
-        let have = std::fs::canonicalize(&repo).unwrap_or(repo);
-        if have == want {
-            return Some(channel);
+    let mut workspaces = state.install().all();
+    if state.install().by_id(state.workspace.id).is_none() {
+        workspaces.push(state.clone());
+    }
+    for workspace in workspaces {
+        let Ok(channels) = crate::chat::all_channels(&workspace.db).await else { continue };
+        for channel in channels {
+            if channel.kind != polybius_protocol::ChannelKind::Channel {
+                continue;
+            }
+            let repo = workspace.git.path_of(channel.id);
+            let have = std::fs::canonicalize(&repo).unwrap_or(repo);
+            if have == want {
+                return Some((workspace, channel));
+            }
         }
     }
     None
@@ -1214,13 +1226,14 @@ fn entry_cites_any(text: &str, hashes: &[String]) -> bool {
     !token.is_empty() && check(&token)
 }
 
-/// Which of the five pre-live steps `text` mentions; `"migration rehearsal"` satisfies only migration, never rehearsal.
+/// Which of the five pre-live steps `text` mentions; `"migration rehearsal"` (or `"migration-rehearsal"`) satisfies
+/// only migration, never rehearsal.
 fn steps_in_entry(text: &str) -> PreLiveSteps {
     let cleaned: String = text
         .chars()
         .map(|c| {
             let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_alphanumeric() || lower == '-' || lower == '\'' || lower == '\u{2019}' {
+            if lower.is_ascii_alphanumeric() || lower == '\'' || lower == '\u{2019}' {
                 if lower == '\u{2019}' { '\'' } else { lower }
             } else {
                 ' '
@@ -1229,19 +1242,18 @@ fn steps_in_entry(text: &str) -> PreLiveSteps {
         .collect();
     let words: Vec<&str> = cleaned.split_whitespace().collect();
     let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
-    let rehearsal_word = words
-        .iter()
-        .enumerate()
-        .any(|(i, w)| matches!(*w, "rehearsal" | "rehearsed") && (i == 0 || !matches!(words[i - 1], "migration" | "migration's")));
+    let rehearsal_word = words.iter().enumerate().any(|(i, w)| {
+        matches!(*w, "rehearsal" | "rehearsed")
+            && (i == 0 || !matches!(words[i - 1], "migration" | "migration's"))
+            && !(words.get(i + 1) == Some(&"of")
+                && words.get(i + 2).is_some_and(|n| matches!(*n, "migration" | "migrations")))
+    });
     PreLiveSteps {
         ci: words.contains(&"ci") || has_pair("step", "1") || has_pair("steps", "1"),
         speed: words.contains(&"speed") || has_pair("step", "2"),
         migration: words.contains(&"migration") || words.contains(&"migration's") || has_pair("step", "3"),
         rehearsal: has_pair("step", "4") || rehearsal_word,
-        cleanup: words.contains(&"cleanup")
-            || words.contains(&"clean-up")
-            || has_pair("clean", "up")
-            || has_pair("step", "5"),
+        cleanup: words.contains(&"cleanup") || has_pair("clean", "up") || has_pair("step", "5"),
     }
 }
 
@@ -1258,11 +1270,11 @@ fn missing_pre_live_steps(entries: &[crate::logbook::Entry], hashes: &[String]) 
 /// lacks `note` records of all five pre-live steps (CI, speed against the live version, migration rehearsal, rehearsal,
 /// cleanup) for `commit` (or the agent's pre-signing copy commit that became `commit`).
 async fn require_pre_live_log(state: &AppState, source: &str, commit: &str) -> ApiResult<()> {
-    let Some(channel) = channel_for_source(state, source).await else {
+    let Some((owner, channel)) = channel_for_source(state, source).await else {
         return Ok(());
     };
     let mut hashes = vec![commit.to_ascii_lowercase()];
-    if let Some(original) = crate::work::signed::came_from(state, channel.id, commit).await {
+    if let Some(original) = crate::work::signed::came_from(&owner, channel.id, commit).await {
         let lower = original.to_ascii_lowercase();
         if !hashes.contains(&lower) {
             hashes.push(lower);
@@ -1276,7 +1288,7 @@ async fn require_pre_live_log(state: &AppState, source: &str, commit: &str) -> A
         kinds: &kinds,
         last: 500,
     };
-    let entries = crate::logbook::read(state, &crate::logbook::Book::Channel(channel.clone()), &span, |_| true).await;
+    let entries = crate::logbook::read(&owner, &crate::logbook::Book::Channel(channel.clone()), &span, |_| true).await;
     let missing = missing_pre_live_steps(&entries, &hashes);
     if !missing.is_empty() {
         return Err(ApiError::BadRequest(
@@ -1520,8 +1532,7 @@ pub async fn grant(state: &AppState, user_id: Id, on: bool, by: Option<Id>) -> A
     crate::access::set_grant(state, user_id, crate::access::UPDATE, on, by).await?;
     let user = crate::auth::user_by_id(&state.db, user_id).await?.ok_or(ApiError::Internal)?;
     tracing::info!("@{} {} update Polybius", user.username, if on { "may now" } else { "may no longer" });
-    state.live.send_all(Event::UserUpdated(user.clone()));
-    // (Their powers and their Server pill's mark follow, in every workspace.)
+    // (Their updated record, powers, and Server pill's mark follow in every workspace.)
     crate::access::tell_powers(state, user.id).await;
     Ok(user)
 }
@@ -2323,14 +2334,14 @@ mod tests {
         let target = "a1b2c3d4e5f6789012345678901234567890abcd".to_owned();
         let copy = "deadbeef12345678901234567890123456789012".to_owned();
         let hashes = vec![target.clone(), copy.clone()];
-        let note = |text: &str| crate::logbook::Entry::new(crate::logbook::kind::NOTE, "Monday", text);
+        let note = |text: &str| crate::logbook::Entry::new(crate::logbook::kind::NOTE, "Claude", text);
 
         // Wrong commit is ignored even if it names every step.
         let other = note("On 9999999: CI, speed, migration rehearsal, rehearsal, cleanup all passed.");
         assert_eq!(missing_pre_live_steps(&[other], &hashes).len(), 5);
 
-        // "migration rehearsal" satisfies migration ONLY, never step 4 rehearsal.
-        let partial = note("**Step 1 CI & Step 3 migration rehearsal on `a1b2c3d`:** passed.");
+        // "migration rehearsal" (and hyphenated/rephrased variants) satisfy migration ONLY, never step 4 rehearsal.
+        let partial = note("**Step 1 CI & Step 3 migration-rehearsal (rehearsal of migration) on `a1b2c3d`:** passed.");
         assert_eq!(
             missing_pre_live_steps(std::slice::from_ref(&partial), &hashes),
             ["speed against the live version", "rehearsal", "cleanup"]
@@ -2389,7 +2400,7 @@ mod tests {
             &book,
             crate::logbook::Entry::new(
                 crate::logbook::kind::NOTE,
-                "Monday for Ada",
+                "Claude for Ada",
                 format!("CI and migration rehearsal passed on {}.", &commit1[..9]),
             ),
         )
@@ -2409,16 +2420,19 @@ mod tests {
             &book,
             crate::logbook::Entry::new(
                 crate::logbook::kind::NOTE,
-                "Monday for Ada",
+                "Claude for Ada",
                 format!("Speed against live, fresh-eye rehearsal, and cleanup passed on {}.", &pre_signed[..9]),
             ),
         )
         .await;
         require_pre_live_log(&state, &repo.to_string_lossy(), &commit1).await.unwrap();
 
-        // A newer commit without its own records is refused again.
+        // A newer commit without its own records is refused again, whether the source is a bare path or a file:// URL.
         let commit2 = push_commit("feat: second");
         assert!(require_pre_live_log(&state, &repo.to_string_lossy(), &commit2).await.is_err());
+        assert!(require_pre_live_log(&state, &format!("file://{}", repo.display()), &commit2).await.is_err());
+        assert!(require_pre_live_log(&state, &format!("file://localhost{}", repo.display()), &commit2).await.is_err());
+        require_pre_live_log(&state, &format!("file://{}", repo.display()), &commit1).await.unwrap();
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

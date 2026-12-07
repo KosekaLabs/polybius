@@ -789,6 +789,8 @@ pub async fn join(accounts: &Db, workspace: Id, user: Id, role: Role) -> ApiResu
             (workspace, user, role.id(), now()),
         )
         .await?;
+        // A pending recovery link made before this person joined another workspace must not survive the join.
+        conn.execute("DELETE FROM recoveries WHERE user_id = ?1 AND used_at IS NULL", [user]).await?;
     }
     Ok(())
 }

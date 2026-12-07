@@ -429,15 +429,23 @@ fn listed(store: Store, memories: Vec<Memory>, changed: Signal<u32>, empty: &'st
 }
 
 /// Memories grouped into folded sections by kind (Facts, Episodes, Skills), each showing its count and building its
-/// rows only once unfolded. Starts unfolded when `unfold` is true (e.g. while searching).
-fn folded_by_kind(store: Store, memories: Vec<Memory>, changed: Signal<u32>, unfold: bool, empty: &'static str) -> View {
+/// rows only once unfolded. Starts unfolded when `unfold` is true (e.g. while searching) or when its kind is in
+/// `open_kinds` (kept across refreshes after pinning, editing, or forgetting a row).
+fn folded_by_kind(
+    store: Store,
+    memories: Vec<Memory>,
+    changed: Signal<u32>,
+    open_kinds: Signal<std::collections::HashSet<MemoryKind>>,
+    unfold: bool,
+    empty: &'static str,
+) -> View {
     if memories.is_empty() {
         return view! { p(class="hint mt-0") { (empty) } };
     }
     let groups = group_by_kind(memories)
         .into_iter()
         .map(|(kind, items)| {
-            let open = create_signal(unfold);
+            let open = create_signal(unfold || open_kinds.with_untracked(|s| s.contains(&kind)));
             let count = items.len().to_string();
             let heading = kind_plural(kind);
             let kind_id = kind.id();
@@ -448,13 +456,26 @@ fn folded_by_kind(store: Store, memories: Vec<Memory>, changed: Signal<u32>, unf
                 let list = untrack(|| listed(store, items.clone(), changed, empty));
                 view! { div(class="memory-group-body") { (list) } }
             };
+            let toggle = move |_| {
+                let next = !open.get_untracked();
+                open.set(next);
+                if !unfold && open_kinds.is_alive() {
+                    open_kinds.update(|s| {
+                        if next {
+                            s.insert(kind);
+                        } else {
+                            s.remove(&kind);
+                        }
+                    });
+                }
+            };
             view! {
                 section(class="memory-group", data-memory-kind=kind_id) {
                     button(
                         r#type="button",
                         class="memory-group-toggle",
                         aria-expanded=move || open.get().to_string(),
-                        on:click=move |_| open.set(!open.get_untracked()),
+                        on:click=toggle,
                     ) {
                         span(class=move || if open.get() { "chevron open" } else { "chevron" }, aria-hidden="true") {
                             (icon("alt-arrow-down", "h-4 w-4"))
@@ -472,10 +493,12 @@ fn folded_by_kind(store: Store, memories: Vec<Memory>, changed: Signal<u32>, unf
 
 /// A searchable, folded-by-kind list of memories (used in an agent's profile and a channel's settings): `query` stays
 /// outside the reactive body so typing never moves focus, and matching groups unfold live while searching.
+#[allow(clippy::too_many_arguments)]
 fn searchable_list(
     store: Store,
     memories: Vec<Memory>,
     query: Signal<String>,
+    open_kinds: Signal<std::collections::HashSet<MemoryKind>>,
     changed: Signal<u32>,
     placeholder: &'static str,
     label: &'static str,
@@ -497,7 +520,7 @@ fn searchable_list(
             let said = trf("Nothing found for “{words}”.", &[("words", &trimmed)]);
             return view! { p(class="hint mt-0") { (said) } };
         }
-        untrack(move || folded_by_kind(store, shown, changed, searching, empty))
+        untrack(move || folded_by_kind(store, shown, changed, open_kinds, searching, empty))
     };
     view! {
         div(class="space-y-1") {
@@ -687,6 +710,7 @@ fn browse(store: Store, agent: Id) -> View {
     let changed = create_signal(0_u32);
     let list = create_signal(None::<MemoryList>);
     let asked = create_signal(0_u32);
+    let open_kinds = create_signal(std::collections::HashSet::<MemoryKind>::new());
     create_effect(move || {
         let path = browse_path(agent, kind.get(), showing.get(), &searched.get_clone());
         changed.track();
@@ -790,7 +814,7 @@ fn browse(store: Store, agent: Id) -> View {
             let unfold = searched.with_untracked(|s| !s.trim().is_empty()) || showing.get_untracked() == Showing::Proposed;
             untrack(|| {
                 if grouped {
-                    folded_by_kind(store, found.memories, changed, unfold, tr("Nothing here."))
+                    folded_by_kind(store, found.memories, changed, open_kinds, unfold, tr("Nothing here."))
                 } else {
                     listed(store, found.memories, changed, tr("Nothing here."))
                 }
@@ -930,6 +954,7 @@ pub fn about_you(store: Store, agent: Id) -> View {
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
     let query = create_signal(String::new());
+    let open_kinds = create_signal(std::collections::HashSet::<MemoryKind>::new());
     create_effect(move || {
         changed.track();
         spawn_local(async move {
@@ -983,7 +1008,7 @@ pub fn about_you(store: Store, agent: Id) -> View {
                 }
             };
             let rows = untrack(|| {
-                searchable_list(store, found.memories, query, changed, tr("Search memories…"), tr("Search memories"), tr("Nothing yet."))
+                searchable_list(store, found.memories, query, open_kinds, changed, tr("Search memories…"), tr("Search memories"), tr("Nothing yet."))
             });
             view! {
                 (bulk)
@@ -1017,6 +1042,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
     let query = create_signal(String::new());
+    let open_kinds = create_signal(std::collections::HashSet::<MemoryKind>::new());
     create_effect(move || {
         changed.track();
         if !open.get() {
@@ -1060,7 +1086,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
                     None => view! {},
                 };
                 let rows = untrack(|| {
-                    searchable_list(store, found.memories, query, changed, tr("Search memories…"), tr("Search memories"), tr("Nothing yet."))
+                    searchable_list(store, found.memories, query, open_kinds, changed, tr("Search memories…"), tr("Search memories"), tr("Nothing yet."))
                 });
                 view! { (bulk) (rows) }
             }

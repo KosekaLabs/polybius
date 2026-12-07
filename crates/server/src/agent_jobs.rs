@@ -91,7 +91,7 @@ impl Jail {
             binds: view.binds().iter().map(|b| (b.container.clone(), b.host.clone())).collect(),
             masks: view.masks().to_vec(),
             home: view.home().to_owned(),
-            hidden: vec![view.config().to_owned()],
+            hidden: view.harness_dirs(),
         })
     }
 

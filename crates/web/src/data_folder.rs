@@ -108,7 +108,10 @@ fn list(
                 let gone = opened.with_untracked(|o| gone_under(o, &path, &listing));
                 // (Forgotten on this device alone: each finds it gone itself.)
                 if !gone.is_empty() {
-                    crate::open_folders::quietly(|| opened.update(|o| o.retain(|p| !gone.contains(p))));
+                    let retained: HashSet<String> =
+                        opened.with_untracked(|o| o.iter().filter(|p| !gone.contains(*p)).cloned().collect());
+                    crate::open_folders::quietly(|| crate::open_folders::keep_data_folders(channel_id, &retained));
+                    opened.set(retained);
                 }
                 let next = opened.with_untracked(|o| listings.with_untracked(|all| open_unlisted(o, &path, &listing, all)));
                 listings.update(|all| {

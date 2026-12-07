@@ -13,7 +13,7 @@
 //! workspace were in the item's name is taken in once (`ITEM_BEFORE`).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
 };
 
@@ -135,15 +135,18 @@ fn item() -> Option<String> {
 }
 
 /// The book kept on this device for the person and the workspace signed in (what was kept before they were in the
-/// item's name, the first time, taken from the item of before, which goes).
+/// item's name, the first time, migrated into the new item before removing the old one).
 fn read_from(storage: &web_sys::Storage) -> Book {
     let Some(item) = item() else { return Book::new() };
     if let Some(text) = storage.get_item(&item).ok().flatten() {
         return parse(Some(&text));
     }
     let before = storage.get_item(ITEM_BEFORE).ok().flatten();
-    let _ = storage.remove_item(ITEM_BEFORE);
-    parse(before.as_deref())
+    let book = parse(before.as_deref());
+    if before.is_some() && write(storage, &book) {
+        let _ = storage.remove_item(ITEM_BEFORE);
+    }
+    book
 }
 
 fn read() -> Book {
@@ -154,13 +157,15 @@ fn read_one(conversation: Id) -> Opened {
     read().remove(&key_of(conversation)).unwrap_or_default()
 }
 
-fn write(storage: &web_sys::Storage, book: &Book) {
-    let Some(item) = item() else { return };
+fn write(storage: &web_sys::Storage, book: &Book) -> bool {
+    let Some(item) = item() else { return false };
     if book.is_empty() {
-        let _ = storage.remove_item(&item);
+        storage.remove_item(&item).is_ok()
     } else if let Ok(text) = serde_json::to_string(book) {
         // (Storage full: what was kept before stays.)
-        let _ = storage.set_item(&item, &text);
+        storage.set_item(&item, &text).is_ok()
+    } else {
+        false
     }
 }
 
@@ -178,6 +183,8 @@ fn changing<T>(edit: impl FnOnce(&mut Book) -> T) -> Option<T> {
 thread_local! {
     /// Whether the change under way is the page's own doing (a folder found gone), not the person's.
     static QUIET: Cell<bool> = const { Cell::new(false) };
+    /// Conversations that currently have an in-flight PUT loop, so concurrent toggles serialize cleanly.
+    static SENDING: RefCell<HashSet<Id>> = RefCell::new(HashSet::new());
 }
 
 /// Does `f`, whose changes of what is open are kept on this device alone: the page's own doing (a folder found gone,
@@ -193,42 +200,60 @@ pub fn quietly<T>(f: impl FnOnce() -> T) -> T {
 /// server, for their other devices.
 fn change(conversation: Id, edit: impl FnOnce(&mut Opened)) {
     let now = js_sys::Date::now();
-    let told = changing(|book| {
+    let should_tell = changing(|book| {
         let opened = book.entry(key_of(conversation)).or_default();
         let before = opened.shared();
         edit(opened);
         opened.seen = now;
         let moved = !opened.shared().same_as(&before);
-        (moved && !QUIET.with(Cell::get)).then(|| {
+        if moved && !QUIET.with(Cell::get) {
             opened.pending = true;
-            opened.shared()
-        })
+            true
+        } else {
+            false
+        }
     });
-    if let Some(Some(opened)) = told {
-        tell(conversation, opened);
+    if should_tell == Some(true) {
+        tell(conversation);
     }
 }
 
-/// Tells the server what is open in a conversation's Files now, and takes its answer: the revision it was given, no
-/// longer pending unless it changed here meanwhile. (Unheard, it is told again as the live connection opens next,
-/// `sync`; refused, the conversation being one the person is no longer in, it is forgotten.)
-fn tell(conversation: Id, opened: OpenFolders) {
+/// Tells the server what is open in a conversation's Files now, serialized per conversation (at most one PUT in flight
+/// at a time per conversation, looping if the person toggled again while the request was in flight), and takes its
+/// answer: the revision it was given, no longer pending unless it changed here meanwhile. (Unheard, it is told again as
+/// the live connection opens next, `sync`; refused, the conversation being one the person is no longer in, it is
+/// forgotten.)
+fn tell(conversation: Id) {
+    let newly = SENDING.with(|set| set.borrow_mut().insert(conversation));
+    if !newly {
+        return;
+    }
     spawn_local(async move {
-        let answer = api::put::<OpenFolders>(&format!("/api/me/open-folders/{conversation}"), &opened).await;
-        changing(|book| {
-            let key = key_of(conversation);
-            match answer {
-                Ok(kept) => {
-                    if let Some(here) = book.get_mut(&key) {
-                        answered(here, &opened, &kept);
+        loop {
+            let next = read().get(&key_of(conversation)).filter(|o| o.pending).map(Opened::shared);
+            let Some(opened) = next else { break };
+            let answer = api::put::<OpenFolders>(&format!("/api/me/open-folders/{conversation}"), &opened).await;
+            let mut keep_going = false;
+            changing(|book| {
+                let key = key_of(conversation);
+                match answer {
+                    Ok(kept) => {
+                        if let Some(here) = book.get_mut(&key) {
+                            answered(here, &opened, &kept);
+                            keep_going = here.pending;
+                        }
                     }
+                    Err(e) if (400..500).contains(&e.status) && e.status != 401 && e.status != 429 => {
+                        book.remove(&key);
+                    }
+                    Err(_) => {}
                 }
-                Err(e) if (400..500).contains(&e.status) && e.status != 401 && e.status != 429 => {
-                    book.remove(&key);
-                }
-                Err(_) => {}
+            });
+            if !keep_going {
+                break;
             }
-        });
+        }
+        SENDING.with(|set| set.borrow_mut().remove(&conversation));
     });
 }
 
@@ -276,8 +301,8 @@ pub fn sync(store: Store) {
             pending_in(book)
         });
         store.open_folders_taken.update(|n| *n = n.wrapping_add(1));
-        for (conversation, opened) in pending.unwrap_or_default() {
-            tell(conversation, opened);
+        for (conversation, _) in pending.unwrap_or_default() {
+            tell(conversation);
         }
     });
 }
@@ -308,6 +333,13 @@ pub fn data(conversation: Id) -> (bool, HashSet<String>) {
 pub fn keep_data(conversation: Id, open: bool, folders: &HashSet<String>) {
     change(conversation, |opened| {
         opened.data_open = open;
+        opened.data = OpenFolders::tidy(folders.iter().cloned());
+    });
+}
+
+/// Remembers only the folders open in a conversation's Data section, leaving whether the section is open unchanged.
+pub fn keep_data_folders(conversation: Id, folders: &HashSet<String>) {
+    change(conversation, |opened| {
         opened.data = OpenFolders::tidy(folders.iter().cloned());
     });
 }
