@@ -122,7 +122,11 @@ fn make_voice() -> Option<Voice> {
 }
 
 /// Decodes a voice message's file ahead (`window.polybiusVoice.prepare`), so that it plays at once.
+/// Skipped while the microphone is open so iOS Safari's AudioContext is never touched during recording.
 fn prepare(url: &str) {
+    if MICROPHONE.get() {
+        return;
+    }
     let Some(window) = web_sys::window() else { return };
     if let Some(prepare) = js_sys::Reflect::get(&window, &JsValue::from_str("polybiusVoice"))
         .ok()
@@ -131,6 +135,20 @@ fn prepare(url: &str) {
         .and_then(|prepare| prepare.dyn_into::<js_sys::Function>().ok())
     {
         let _ = prepare.call1(&JsValue::NULL, &JsValue::from_str(url));
+    }
+}
+
+/// Tells `voice.js` whether a voice recording holds the microphone, so it neither suspends its AudioContext nor
+/// decodes files while iOS Safari is capturing audio.
+fn voice_recording(open: bool) {
+    let Some(window) = web_sys::window() else { return };
+    if let Some(set) = js_sys::Reflect::get(&window, &JsValue::from_str("polybiusVoice"))
+        .ok()
+        .filter(JsValue::is_object)
+        .and_then(|api| js_sys::Reflect::get(&api, &JsValue::from_str("setRecording")).ok())
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    {
+        let _ = set.call1(&JsValue::NULL, &JsValue::from_bool(open));
     }
 }
 
@@ -274,16 +292,23 @@ fn audio_session(kind: &str) {
     }
 }
 
-/// The microphone opens (before it is asked for) or closes (the recording ended, or never started). Opening it pauses
-/// what plays (it would be recorded too) and makes the audio session one that records.
+/// The microphone opens (before it is asked for) or closes (the recording ended, or never started). Opening it tells
+/// `voice.js` first (cancelling its 15 s AudioContext sleep timer and deferring decodes), pauses what plays (it would
+/// be recorded too), and makes the audio session one that records.
 pub(crate) fn microphone(open: bool) {
     if MICROPHONE.replace(open) == open {
         return;
     }
-    if open && let Some(audio) = audio() {
-        audio.pause();
+    if open {
+        voice_recording(true);
+        if let Some(audio) = audio() {
+            audio.pause();
+        }
+        audio_session("play-and-record");
+    } else {
+        audio_session("auto");
+        voice_recording(false);
     }
-    audio_session(if open { "play-and-record" } else { "auto" });
 }
 
 /// The speed the voice player plays at: it takes effect at once, from where the sound is.

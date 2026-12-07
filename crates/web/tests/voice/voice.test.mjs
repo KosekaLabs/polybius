@@ -438,4 +438,32 @@ await test("paused a while, the audio sleeps, and the next press wakes it; playi
 	assert.ok(voice.currentTime > kept)
 })
 
+await test("setRecording(true) prevents delayed AudioContext.suspend() and defers prepare() decoding until recording ends", async () => {
+	const {env, world} = browser({sounds: {a: voiceSound(5), b: voiceSound(4)}})
+	const api = loadVoice(env)
+	const voice = api.create()
+	voice.src = "a"
+	await settle()
+	voice.play()
+	world.nodes[0].render(0.2)
+	// Pausing schedules the 15s sleep suspend timer — starting a recording must cancel it so iOS AVAudioSession isn't disrupted.
+	voice.pause()
+	assert.ok(world.timers.some((t) => typeof t.run === "function"), "pause scheduled sleep timer")
+	api.setRecording(true)
+	for (const timer of world.timers.splice(0)) timer.run?.()
+	assert.equal(world.context.state, "running", "AudioContext never suspended while recording")
+	assert.equal(world.suspended || 0, 0, "suspend() was never called during recording")
+	// prepare() while recording is deferred (neither fetches nor decodes until setRecording(false)).
+	const fetchedBefore = world.fetched.length
+	api.prepare("b")
+	await settle()
+	assert.equal(world.fetched.length, fetchedBefore, "prepare() deferred while recording")
+	// Ending the recording flushes deferred prepare() and lets rest() sleep again normally.
+	api.setRecording(false)
+	await settle()
+	assert.ok(world.fetched.includes("b"), "deferred prepare() flushed after recording ended")
+	for (const timer of world.timers.splice(0)) timer.run?.()
+	assert.equal(world.context.state, "suspended", "AudioContext sleeps normally once recording has ended")
+})
+
 done("voice.test.mjs")

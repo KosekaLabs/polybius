@@ -713,11 +713,17 @@ fn message_view(
         let closing = closing.clone();
         move |e: web_sys::PointerEvent| {
             closing.set(false);
-            // Its tools, its edit box and who read it (a long press there names them) are not the message held.
+            // Its tools, its edit box, interactive voice controls, and who read it are not the message held.
             let on_tool = e
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                .and_then(|el| el.closest(".msg-actions, textarea, .receipts").ok().flatten())
+                .and_then(|el| {
+                    el.closest(
+                        ".msg-actions, textarea, .receipts, .voice-chip [data-part=\"text\"], .voice-chip [data-part=\"play\"], .voice-chip [data-part=\"speed\"], .voice-chip [data-part=\"bars\"]",
+                    )
+                    .ok()
+                    .flatten()
+                })
                 .is_some();
             if e.pointer_type() != "touch" || !e.is_primary() || on_tool || editing.get_untracked() == Some(id) {
                 return;

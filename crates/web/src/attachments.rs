@@ -472,6 +472,14 @@ pub fn chips_view(files: &[Attachment]) -> View {
 thread_local! {
     /// The preview of a file's chip: its element (made once, on the page's body), and the chip it shows.
     static PREVIEW: RefCell<(Option<web_sys::HtmlElement>, Option<web_sys::Element>)> = const { RefCell::new((None, None)) };
+    /// The voice attachment id (`data-voice`) whose transcript menu is currently open, so DOM redraws (live chunks ->
+    /// final timestamped transcript, or `sending.rs` -> real message) rebind and update in place without closing.
+    static SHOWN_VOICE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Pending touch tap on a voice chip's transcript button: `(voice_id, pointer_id, x, y)`. Handled on `pointerup`
+    /// so tapping on phone never fails if the chip redraws mid-tap or the thumb rolls slightly.
+    static TEXT_TAP: RefCell<Option<(String, i32, i32, i32)>> = const { RefCell::new(None) };
+    /// Timestamp (ms) when `TEXT_TAP` last toggled a transcript menu, to ignore the browser's trailing synthetic click.
+    static TEXT_TOGGLED_AT: Cell<f64> = const { Cell::new(0.0) };
     /// Which wait for a preview is the current one (a mouse resting on a chip): an older one shows nothing.
     static PREVIEW_WAIT: Cell<u32> = const { Cell::new(0) };
     /// What the last press was made with (`mouse`, `touch`, `pen`).
@@ -500,8 +508,84 @@ fn shown_chip() -> Option<web_sys::Element> {
     PREVIEW.with_borrow(|(_, chip)| chip.clone())
 }
 
+fn voice_id_of(chip: &web_sys::Element) -> Option<String> {
+    chip.get_attribute("data-voice").filter(|id| !id.is_empty())
+}
+
 fn is_shown(chip: &web_sys::Element) -> bool {
-    shown_chip().is_some_and(|shown| js_sys::Object::is(&shown, chip))
+    if shown_chip().is_some_and(|shown| js_sys::Object::is(&shown, chip)) {
+        return true;
+    }
+    voice_id_of(chip).is_some_and(|id| SHOWN_VOICE.with_borrow(|open| open.as_deref() == Some(id.as_str())))
+}
+
+/// Finds the live `.voice-chip` element in the document for `voice_id` (preferring the currently bound chip if still
+/// connected).
+fn live_voice_chip(voice_id: &str) -> Option<web_sys::Element> {
+    if let Some(chip) = shown_chip()
+        && chip.is_connected()
+        && voice_id_of(&chip).as_deref() == Some(voice_id)
+    {
+        return Some(chip);
+    }
+    let document = web_sys::window()?.document()?;
+    let chips = document.query_selector_all(".voice-chip[data-voice]").ok()?;
+    for i in 0..chips.length() {
+        if let Some(el) = chips.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            && voice_id_of(&el).as_deref() == Some(voice_id)
+        {
+            return Some(el);
+        }
+    }
+    None
+}
+
+/// Updates an open voice transcript preview in place whenever its chip redraws or its `data-transcript` updates
+/// (e.g. live chunks arriving or final timestamped transcript replacing live text). Preserves scroll position or keeps
+/// pinned to the bottom when the reader was already at the bottom.
+fn sync_voice_preview() {
+    use crate::markdown::escape;
+    let Some(voice_id) = SHOWN_VOICE.with_borrow(Clone::clone) else { return };
+    let Some(element) = PREVIEW.with_borrow(|(e, _)| e.clone()).filter(|e| !e.hidden()) else {
+        SHOWN_VOICE.with_borrow_mut(|v| *v = None);
+        return;
+    };
+    let Some(chip) = live_voice_chip(&voice_id) else {
+        hide_preview();
+        return;
+    };
+    PREVIEW.with_borrow_mut(|(_, shown)| *shown = Some(chip.clone()));
+    let _ = chip.set_attribute("data-previewed", "");
+    if let Ok(Some(button)) = chip.query_selector("[data-part=\"text\"]") {
+        let _ = button.set_attribute("aria-expanded", "true");
+    }
+    let (html, faint) = if chip.has_attribute("data-transcript") {
+        (said_html(&chip.get_attribute("data-transcript").unwrap_or_default()), false)
+    } else {
+        (escape(tr("No transcript yet.")), true)
+    };
+    if let Ok(Some(scroll)) = element.query_selector(".voice-said-scroll")
+        && let Ok(Some(said_el)) = element.query_selector(".voice-said-text")
+    {
+        let at_bottom = scroll.scroll_top() + scroll.client_height() >= scroll.scroll_height() - 10;
+        let saved_top = scroll.scroll_top();
+        if said_el.inner_html() != html {
+            said_el.set_inner_html(&html);
+        }
+        let _ = said_el.class_list().toggle_with_force("faint", faint);
+        if let Ok(Some(len_el)) = element.query_selector(".voice-said-length") {
+            let length = chip.get_attribute("data-length").unwrap_or_default();
+            if len_el.text_content().as_deref() != Some(length.as_str()) {
+                len_el.set_text_content(Some(&length));
+            }
+        }
+        if at_bottom {
+            scroll.set_scroll_top(scroll.scroll_height());
+        } else {
+            scroll.set_scroll_top(saved_top);
+        }
+    }
+    place_preview();
 }
 
 /// A voice message's transcript in its menu (`said`, its paragraph, escaped), under its header: "Voice message" and its
@@ -595,6 +679,7 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
             let _ = button.set_attribute("aria-expanded", "true");
         }
         PREVIEW.with_borrow_mut(|(_, shown)| *shown = Some(chip.clone()));
+        SHOWN_VOICE.with_borrow_mut(|v| *v = voice_id_of(chip));
         place_preview();
         return;
     }
@@ -701,6 +786,7 @@ fn place_preview() {
 
 fn hide_preview() {
     PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
+    SHOWN_VOICE.with_borrow_mut(|v| *v = None);
     let (element, chip) = PREVIEW.with_borrow_mut(|(element, chip)| (element.clone(), chip.take()));
     if let Some(chip) = chip {
         let _ = chip.remove_attribute("data-previewed");
@@ -810,22 +896,51 @@ fn download_from(address: &str) {
 pub fn listen_for_chips() {
     let Some(window) = web_sys::window() else { return };
     let Some(document) = window.document() else { return };
-    // A document's miniature put on the page is filled with its beginning (`page_of`).
+    // A document's miniature put on the page is filled with its beginning (`page_of`), and an open voice transcript
+    // menu follows any DOM redraw or `data-transcript` update in place instead of going stale or closing.
     let added = Closure::<dyn FnMut(js_sys::Array)>::new(|records: js_sys::Array| {
+        let mut sync_voice = false;
         for record in records.iter() {
-            let Ok(nodes) = js_sys::Reflect::get(&record, &JsValue::from_str("addedNodes")) else { continue };
-            let Ok(nodes) = nodes.dyn_into::<web_sys::NodeList>() else { continue };
-            for i in 0..nodes.length() {
-                if let Some(element) = nodes.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
-                    fill_pages(&element);
+            let kind = js_sys::Reflect::get(&record, &JsValue::from_str("type")).ok().and_then(|v| v.as_string());
+            if kind.as_deref() == Some("attributes") {
+                if let Ok(target) = js_sys::Reflect::get(&record, &JsValue::from_str("target"))
+                    && let Ok(element) = target.dyn_into::<web_sys::Element>()
+                    && element.has_attribute("data-voice")
+                {
+                    sync_voice = true;
+                }
+                continue;
+            }
+            if let Ok(nodes) = js_sys::Reflect::get(&record, &JsValue::from_str("addedNodes"))
+                && let Ok(nodes) = nodes.dyn_into::<web_sys::NodeList>()
+            {
+                if nodes.length() > 0 {
+                    sync_voice = true;
+                }
+                for i in 0..nodes.length() {
+                    if let Some(element) = nodes.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+                        fill_pages(&element);
+                    }
                 }
             }
+            if let Ok(nodes) = js_sys::Reflect::get(&record, &JsValue::from_str("removedNodes"))
+                && let Ok(nodes) = nodes.dyn_into::<web_sys::NodeList>()
+                && nodes.length() > 0
+            {
+                sync_voice = true;
+            }
+        }
+        if sync_voice && SHOWN_VOICE.with_borrow(Option::is_some) {
+            sync_voice_preview();
         }
     });
     if let (Ok(observer), Some(body)) = (web_sys::MutationObserver::new(added.as_ref().unchecked_ref()), document.body()) {
         let options = web_sys::MutationObserverInit::new();
         options.set_child_list(true);
         options.set_subtree(true);
+        options.set_attributes(true);
+        let filter = js_sys::Array::of2(&JsValue::from_str("data-transcript"), &JsValue::from_str("data-length"));
+        options.set_attribute_filter(&filter);
         let _ = observer.observe_with_options(&body, &options);
         std::mem::forget(observer); // watches as long as the page
     }
@@ -834,7 +949,20 @@ pub fn listen_for_chips() {
         fill_pages(&body);
     }
     let on_press = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
-        LAST_POINTER.with_borrow_mut(|p| *p = e.pointer_type());
+        let kind = e.pointer_type();
+        LAST_POINTER.with_borrow_mut(|p| *p = kind.clone());
+        // Track touch/pen taps on a voice chip's transcript button by voice id so a tap still toggles cleanly on
+        // `pointerup` even if the chip redraws mid-tap or the thumb rolls slightly.
+        if kind != "mouse"
+            && let Some(target) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            && target.closest("[data-part=\"text\"]").ok().flatten().is_some()
+            && let Some(chip) = chip_at(e.target())
+            && let Some(voice_id) = voice_id_of(&chip)
+        {
+            TEXT_TAP.with_borrow_mut(|tap| *tap = Some((voice_id, e.pointer_id(), e.client_x(), e.client_y())));
+        } else {
+            TEXT_TAP.with_borrow_mut(|tap| *tap = None);
+        }
         let on_shown = chip_at(e.target()).is_some_and(|chip| is_shown(&chip));
         if !on_shown && !in_preview(e.target()) {
             hide_preview();
@@ -842,6 +970,25 @@ pub fn listen_for_chips() {
     });
     let _ = document.add_event_listener_with_callback_and_bool("pointerdown", on_press.as_ref().unchecked_ref(), true);
     on_press.forget(); // lives as long as the page
+    let on_release = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+        let Some((voice_id, pointer_id, start_x, start_y)) = TEXT_TAP.with_borrow_mut(Option::take) else { return };
+        if e.type_() != "pointerup" || e.pointer_id() != pointer_id {
+            return;
+        }
+        if (e.client_x() - start_x).abs() > 14 || (e.client_y() - start_y).abs() > 14 {
+            return;
+        }
+        let Some(chip) = live_voice_chip(&voice_id) else { return };
+        TEXT_TOGGLED_AT.set(js_sys::Date::now());
+        if is_shown(&chip) {
+            hide_preview();
+        } else {
+            show_preview(&chip, false);
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool("pointerup", on_release.as_ref().unchecked_ref(), true);
+    let _ = document.add_event_listener_with_callback_and_bool("pointercancel", on_release.as_ref().unchecked_ref(), true);
+    on_release.forget(); // lives as long as the page
     // A PDF whose first page could not be drawn shows its icon instead (under it, `chip_html`).
     let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
         let Some(img) = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
@@ -888,6 +1035,10 @@ pub fn listen_for_chips() {
                 .is_some();
             if on_text {
                 e.prevent_default();
+                // Already toggled on touch `pointerup`: ignore the trailing synthetic click so it never closes right back.
+                if e.detail() != 0 && js_sys::Date::now() - TEXT_TOGGLED_AT.get() < 500.0 {
+                    return;
+                }
                 if is_shown(&chip) {
                     hide_preview();
                 } else {
@@ -981,14 +1132,42 @@ pub fn listen_for_chips() {
     });
     let _ = document.add_event_listener_with_callback("pointerout", on_out.as_ref().unchecked_ref());
     on_out.forget(); // lives as long as the page
-    // What moves the chip away hides its preview: a scroll anywhere, the window resized, Escape.
+    // What moves a file chip away hides its preview: a scroll anywhere, the window resized, Escape. An open voice
+    // transcript menu stays open through timeline auto-scrolls and resizes while its chip remains visible on screen.
     let on_away = Closure::<dyn FnMut(web_sys::Event)>::new(|e: web_sys::Event| {
-        // (A long transcript scrolls in its menu.)
-        if e.type_() == "scroll" && in_preview(e.target()) {
+        let kind = e.type_();
+        if kind == "scroll" && in_preview(e.target()) {
             return;
         }
+        if SHOWN_VOICE.with_borrow(Option::is_some) {
+            if kind == "scroll" {
+                sync_voice_preview();
+                let visible = shown_chip().is_some_and(|chip| {
+                    if !chip.is_connected() {
+                        return false;
+                    }
+                    let rect = chip.get_bounding_client_rect();
+                    let vh = web_sys::window()
+                        .map(|w| {
+                            w.visual_viewport()
+                                .map(|v| v.height())
+                                .unwrap_or_else(|| w.inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(0.0))
+                        })
+                        .unwrap_or(0.0);
+                    rect.bottom() > 0.0 && rect.top() < vh
+                });
+                if !visible {
+                    hide_preview();
+                }
+                return;
+            }
+            if kind == "resize" {
+                sync_voice_preview();
+                return;
+            }
+        }
         let escape = e.dyn_ref::<web_sys::KeyboardEvent>().is_some_and(|k| k.key() == "Escape");
-        if e.type_() != "keydown" || escape {
+        if kind != "keydown" || escape {
             hide_preview();
         }
     });
@@ -1134,6 +1313,10 @@ thread_local! {
     static OPENED: RefCell<Vec<(web_sys::MediaStream, f64)>> = const { RefCell::new(Vec::new()) };
     /// The streams recordings under way record from, by their id.
     static RECORDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Screen wake lock held while a voice recording is under way so phones do not auto-lock and cut the microphone.
+    static WAKE_LOCK: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+    /// Whether a wake lock is still wanted when `navigator.wakeLock.request("screen")` resolves.
+    static WAKE_LOCK_WANTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How long a stream just opened is left alone by `sweep_microphone`, in milliseconds: the recording it is for may not
@@ -1142,7 +1325,87 @@ const OPENING_MS: f64 = 5_000.0;
 
 /// Keeps a stream the page opened, for `sweep_microphone`.
 fn opened(stream: &web_sys::MediaStream) {
-    OPENED.with_borrow_mut(|opened| opened.push((stream.clone(), js_sys::Date::now())));
+    let id = stream.id();
+    let now = js_sys::Date::now();
+    OPENED.with_borrow_mut(|opened| {
+        if let Some((_, at)) = opened.iter_mut().find(|(s, _)| s.id() == id) {
+            *at = now;
+        } else {
+            opened.push((stream.clone(), now));
+        }
+    });
+}
+
+fn release_sentinel(sentinel: JsValue) {
+    if let Ok(release) = js_sys::Reflect::get(&sentinel, &JsValue::from_str("release"))
+        && let Ok(func) = release.dyn_into::<js_sys::Function>()
+        && let Ok(promise) = func.call0(&sentinel)
+        && let Ok(promise) = promise.dyn_into::<js_sys::Promise>()
+    {
+        spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
+    }
+}
+
+/// Requests a screen wake lock while a voice recording runs so iOS/Android phones do not auto-lock mid-recording.
+fn acquire_wake_lock() {
+    WAKE_LOCK_WANTED.set(true);
+    let Some(window) = web_sys::window() else { return };
+    let Ok(wake_lock) = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("wakeLock")) else { return };
+    let Ok(request) = js_sys::Reflect::get(&wake_lock, &JsValue::from_str("request")) else { return };
+    let Ok(request) = request.dyn_into::<js_sys::Function>() else { return };
+    let Ok(promise) = request.call1(&wake_lock, &JsValue::from_str("screen")) else { return };
+    let Ok(promise) = promise.dyn_into::<js_sys::Promise>() else { return };
+    spawn_local(async move {
+        let Ok(sentinel) = JsFuture::from(promise).await else { return };
+        if WAKE_LOCK_WANTED.get() {
+            let previous = WAKE_LOCK.with_borrow_mut(|lock| lock.replace(sentinel));
+            if let Some(previous) = previous {
+                release_sentinel(previous);
+            }
+        } else {
+            release_sentinel(sentinel);
+        }
+    });
+}
+
+/// Releases any screen wake lock held by the voice recorder.
+fn release_wake_lock() {
+    WAKE_LOCK_WANTED.set(false);
+    if let Some(sentinel) = WAKE_LOCK.with_borrow_mut(Option::take) {
+        release_sentinel(sentinel);
+    }
+}
+
+/// Builds a `MediaRecorder` with an explicit supported `mimeType` so mobile WebKit does not renegotiate its container
+/// mid-recording across timeslice chunks, falling back to the browser default when none matches.
+fn make_media_recorder(stream: &web_sys::MediaStream) -> Result<web_sys::MediaRecorder, JsValue> {
+    if let Some(window) = web_sys::window()
+        && let Ok(ctor_val) = js_sys::Reflect::get(&window, &JsValue::from_str("MediaRecorder"))
+        && let Ok(ctor) = ctor_val.dyn_into::<js_sys::Function>()
+        && let Ok(check_val) = js_sys::Reflect::get(&ctor, &JsValue::from_str("isTypeSupported"))
+        && let Ok(check) = check_val.dyn_into::<js_sys::Function>()
+    {
+        for candidate in ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4", "audio/webm"] {
+            let ok = check
+                .call1(&ctor, &JsValue::from_str(candidate))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if ok {
+                let options = js_sys::Object::new();
+                let _ = js_sys::Reflect::set(&options, &JsValue::from_str("mimeType"), &JsValue::from_str(candidate));
+                let args = js_sys::Array::of2(stream.as_ref(), options.as_ref());
+                if let Ok(instance) = js_sys::Reflect::construct(&ctor, &args)
+                    && let Ok(recorder) = instance.dyn_into::<web_sys::MediaRecorder>()
+                {
+                    return Ok(recorder);
+                }
+            }
+        }
+    }
+    web_sys::MediaRecorder::new_with_media_stream(stream)
 }
 
 /// Closes every microphone stream the page opened to record that no recording takes any more: whatever path left one
@@ -1330,6 +1593,7 @@ impl Recording {
         ENDING.with(|ending| ending.borrow_mut().push(Rc::clone(self)));
         let _ = self.recorder.stop();
         close_stream(&self.stream);
+        release_wake_lock();
         crate::player::microphone(false);
     }
 }
@@ -1458,6 +1722,14 @@ impl Recorder {
         };
         let stream: web_sys::MediaStream = match asked.await {
             Ok((stream, by_key)) => {
+                // Claim the stream before `KEY_SETTLE_MS` and `opened(&stream)` so `sweep_microphone()` can never close
+                // a warm or freshly opened stream while the recorder is starting up.
+                let id = stream.id();
+                RECORDING.with_borrow_mut(|recording| {
+                    if !recording.contains(&id) {
+                        recording.push(id);
+                    }
+                });
                 // (Started by the record key, the microphone open since its first tap: the second tap's click, a
                 // moment ago, and the microphone's gain still high from just opening, made a knock at the recording's
                 // start. It starts once they have passed, before anyone speaks.)
@@ -1474,14 +1746,11 @@ impl Recorder {
             }
         };
         let release = |stream: &web_sys::MediaStream| {
-            for track in stream.get_tracks().iter() {
-                if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
-                    track.stop();
-                }
-            }
+            close_stream(stream);
+            release_wake_lock();
             crate::player::microphone(false);
         };
-        let recorder = match web_sys::MediaRecorder::new_with_media_stream(&stream) {
+        let recorder = match make_media_recorder(&stream) {
             Ok(recorder) => recorder,
             Err(e) => {
                 release(&stream);
@@ -1518,6 +1787,7 @@ impl Recorder {
                 chunks.borrow_mut().push(data);
             })
         };
+        let stopped = Rc::new(Cell::new(false));
         let on_stop = {
             let chunks = Rc::clone(&chunks);
             let failed = Rc::clone(&failed);
@@ -1527,7 +1797,12 @@ impl Recorder {
             let stream = stream.clone();
             let session = self.session;
             let place_now = self.place;
+            let stopped = Rc::clone(&stopped);
             Closure::<dyn FnMut()>::new(move || {
+                // Guard against WebKit occasionally firing `stop` twice after an abrupt audio-session cut.
+                if stopped.replace(true) {
+                    return;
+                }
                 // This closure belongs to the recording being cleared: it is dropped after it returns, not now.
                 let finished = ENDING.with(|ending| {
                     let mut ending = ending.borrow_mut();
@@ -1544,8 +1819,34 @@ impl Recorder {
                 spawn_local(async move { drop((finished, current)) });
                 let pieces = Pieces { place, id };
                 if end.get() == End::Cut {
-                    // (`Recording::stop` did not run: the microphone is still to close.)
+                    // Log diagnostic track state before closing so OS/WebKit audio interruptions can be diagnosed.
+                    let tracks: Vec<String> = stream
+                        .get_audio_tracks()
+                        .iter()
+                        .map(|t| {
+                            let ready = js_sys::Reflect::get(&t, &JsValue::from_str("readyState"))
+                                .ok()
+                                .and_then(|v| v.as_string())
+                                .unwrap_or_else(|| "?".to_owned());
+                            let muted = js_sys::Reflect::get(&t, &JsValue::from_str("muted"))
+                                .ok()
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            format!("{ready}(muted={muted})")
+                        })
+                        .collect();
+                    let rec_state = js_sys::Reflect::get(&recorder, &JsValue::from_str("state"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_else(|| "?".to_owned());
+                    web_sys::console::warn_1(&JsValue::from_str(&format!(
+                        "Voice recording interrupted: state={rec_state}, chunks={}, tracks=[{}]",
+                        chunks.borrow().len(),
+                        tracks.join(", "),
+                    )));
+                    // (`Recording::stop` did not run: the microphone and wake lock are still to close.)
                     close_stream(&stream);
+                    release_wake_lock();
                     crate::player::microphone(false);
                     // (A recorder that failed says why: record.js unable to go on in this browser, say.)
                     let said = match failed.borrow_mut().take() {
@@ -1641,7 +1942,7 @@ impl Recorder {
                 elapsed.set(ticking.borrow().total_ms() / 1000.0);
             }
         });
-        RECORDING.with_borrow_mut(|recording| recording.push(stream.id()));
+        acquire_wake_lock();
         Ok(Recording { id, recorder, stream, end, clock, _ticker: ticker, _closures: (on_data, on_stop, on_start, on_error) })
     }
 
