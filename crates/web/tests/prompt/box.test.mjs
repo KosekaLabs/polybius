@@ -1837,8 +1837,15 @@ await test("Polybius's keyboard's Tab takes the likeliest suggested word, as Tab
 	}
 })
 
-await test("an empty box, or one holding only spaces or a file, is never asked for suggested words", async () => {
-	for (const initial of [{text: "", files: []}, {text: " ", files: []}, {text: `${linux.OBJECT} `, files: [voiceOf(0)]}]) {
+await test("an empty box, or one holding only spaces, zero-width anchors or a file, is never asked for suggested words", async () => {
+	for (const initial of [
+		{text: "", files: []},
+		{text: " ", files: []},
+		{text: "   \t\n\u00a0", files: []},
+		{text: "\u200b", files: []},
+		{text: "\u200b   ", files: []},
+		{text: `${linux.OBJECT} `, files: [voiceOf(0)]},
+	]) {
 		const host = new FakeElement("div")
 		const asked = []
 		const box = linux.window.polybiusPrompt.mount(host, {initial, onSuggest: (text) => asked.push(text)})
@@ -1855,6 +1862,120 @@ await test("an empty box, or one holding only spaces or a file, is never asked f
 		} finally {
 			box.destroy()
 		}
+	}
+	// Sending / clearing hides pills immediately (even while lifting), never leaving them over an empty box.
+	const host = new FakeElement("div")
+	const pills = []
+	const box = linux.window.polybiusPrompt.mount(host, {
+		initial: {text: "Shall ", files: []},
+		onPills: (shown) => pills.push(shown),
+	})
+	const row = host.querySelector(".pbx-suggest")
+	try {
+		box.setSuggesting(true)
+		box.focus({end: true})
+		host.querySelector(".pbx-editor").dispatch("focus")
+		box.offerSuggestion("Shall ", [{word: "we", rest: "we"}])
+		assert.equal(row.hidden, false, "pills shown for real words")
+		box.clear()
+		assert.equal(row.hidden, true, "clear() hides pills immediately")
+		assert.equal(pills.at(-1), false, "onPills(false) notified immediately")
+	} finally {
+		box.destroy()
+	}
+})
+
+await test("pasting images and files works from files or items, keeps copied web images, skips spreadsheets, and inserts at the live caret", () => {
+	const host = new FakeElement("div")
+	const pasted = []
+	const box = linux.window.polybiusPrompt.mount(host, {
+		initial: {text: "hello world", files: []},
+		onFiles: (files) => {
+			pasted.push(files)
+			for (const file of files) {
+				box.insertFile({key: `p-${file.name}`, name: file.name, mime: file.type || "image/png", size: 42, kind: "image"})
+			}
+		},
+	})
+	const editor = host.querySelector(".pbx-editor")
+	try {
+		box.focus()
+		// 1. Pasting a screenshot exposed only via clipboardData.items (Safari/Chrome behavior) at mid-text caret (offset 5).
+		const node = editor.firstChild
+		selection.collapse(node, 5)
+		const shot = {name: "shot.png", type: "image/png"}
+		editor.dispatch("paste", {
+			clipboardData: {
+				files: [],
+				items: [{kind: "file", getAsFile: () => shot}],
+				types: ["Files"],
+				getData: () => "",
+			},
+		})
+		assert.equal(pasted.length, 1, "items-only screenshot pasted")
+		assert.equal(box.getContent().text, `hello${linux.OBJECT} world`, "inserted at live caret offset 5")
+		assert.equal(box.getContent().files[0].name, "shot.png")
+
+		// 2. Copied web image carrying <img>-only HTML plus URL text attaches the image (not the URL string).
+		const webImg = {name: "cat.png", type: "image/png"}
+		editor.dispatch("paste", {
+			clipboardData: {
+				files: [webImg],
+				types: ["text/plain", "text/html", "Files"],
+				getData: (type) => (type === "text/plain" ? "https://example.com/cat.png" : '<meta charset="utf-8"><img src="https://example.com/cat.png" alt="cat">'),
+			},
+		})
+		assert.equal(pasted.length, 2, "copied web image with <img> HTML + URL attached as file")
+		assert.equal(box.getContent().files.map((f) => f.name).join(","), "shot.png,cat.png")
+
+		// 3. Spreadsheet cells (<table> HTML + plain text + preview bitmap) paste as plain text, not an image.
+		const sheetImg = {name: "cells.png", type: "image/png"}
+		editor.dispatch("paste", {
+			clipboardData: {
+				files: [sheetImg],
+				types: ["text/plain", "text/html", "Files"],
+				getData: (type) => (type === "text/plain" ? "1\t2" : "<table><tr><td>1</td><td>2</td></tr></table>"),
+			},
+		})
+		assert.equal(pasted.length, 2, "spreadsheet cells pasted as text, not image")
+		assert.ok(box.getContent().text.includes("1\t2"), "spreadsheet text inserted")
+
+		// 4. Pasting a file over selected text replaces the selection cleanly at its start.
+		box.setContent({text: "before BAD after", files: []})
+		box.focus()
+		const textNode = editor.firstChild
+		selection.setBaseAndExtent(textNode, 7, textNode, 10)
+		const doc = {name: "spec.pdf", type: "application/pdf"}
+		editor.dispatch("paste", {
+			clipboardData: {
+				files: [doc],
+				types: ["text/plain", "text/html", "Files"],
+				getData: (type) => (type === "text/plain" ? "spec.pdf" : "<p>spec.pdf</p>"),
+			},
+		})
+		assert.equal(pasted.length, 3, "non-image PDF attached even with HTML wrapper")
+		assert.equal(box.getContent().text, `before ${linux.OBJECT} after`, "pasted file replaced selected text at caret")
+
+		// 5. Pasting a file while a voice message is picked never overwrites the voice message (inserts after it).
+		box.setContent({text: `${linux.OBJECT}`, files: [voiceOf(7, 3000)]})
+		box.focus()
+		const s = linux.scanEditor(editor)
+		const a = linux.pointIn(editor, s, 0)
+		const b = linux.pointIn(editor, s, 1)
+		selection.setBaseAndExtent(a.node, a.offset, b.node, b.offset)
+		const pic = {name: "note.png", type: "image/png"}
+		editor.dispatch("paste", {
+			clipboardData: {
+				files: [pic],
+				types: ["Files"],
+				getData: () => "",
+			},
+		})
+		assert.equal(box.getContent().files.length, 2, "voice message preserved alongside pasted image")
+		assert.equal(box.getContent().files[0].voice_ms, 3000, "voice message stays first")
+		assert.equal(box.getContent().files[1].name, "note.png", "pasted image goes after picked voice message")
+	} finally {
+		box.destroy()
 	}
 })
 

@@ -2197,12 +2197,53 @@ async function steps(page) {
 		// (The box may still hold the space a voice message left: the words follow it, and are typed after it.)
 		await page.click(".pbx-editor")
 		await page.key("End", "End", 35)
-		// Holding no words, focused, it asks for none and shows none, past the pause.
+		// Holding no words — empty or only spaces — focused, it asks for none and shows none, past the pause.
 		const suggestAsked = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/suggest")).length`
 		const askedBefore = await page.eval(suggestAsked)
 		await sleep(900)
-		assert.equal(await page.eval(suggestAsked), askedBefore, "suggested words asked for a box holding no words")
-		assert.ok(await page.eval(`!${row}`), "suggested words shown in a box holding no words")
+		assert.equal(await page.eval(suggestAsked), askedBefore, "suggested words asked for an empty box")
+		assert.ok(await page.eval(`!${row}`), "suggested words shown in an empty box")
+		await page.send("Input.insertText", {text: "   "})
+		await sleep(600)
+		assert.equal(await page.eval(suggestAsked), askedBefore, "suggested words asked for spaces-only box")
+		assert.ok(await page.eval(`!${row}`), "suggested words shown for spaces-only box")
+		await empty()
+		// Pasting an image file inserts it directly at the caret inside the message box (like the + attach button).
+		await page.click(".pbx-editor")
+		await page.send("Input.insertText", {text: "before after"})
+		await page.eval(`(() => {
+			const ed = ${editor}
+			const text = ed.firstChild
+			const r = document.createRange()
+			r.setStart(text, 7)
+			r.setEnd(text, 7)
+			getSelection().removeAllRanges()
+			getSelection().addRange(r)
+			const png = new Uint8Array([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,8,215,99,248,207,192,0,0,3,1,1,0,24,221,141,176,0,0,0,0,73,69,78,68,174,66,96,130])
+			const dt = new DataTransfer()
+			dt.items.add(new File([png], "pasted.png", {type: "image/png"}))
+			let ev = typeof ClipboardEvent === "function" ? new ClipboardEvent("paste", {clipboardData: dt, bubbles: true, cancelable: true}) : null
+			if (!ev || !ev.clipboardData || (!ev.clipboardData.files?.length && !ev.clipboardData.items?.length)) {
+				ev = new Event("paste", {bubbles: true, cancelable: true})
+				Object.defineProperty(ev, "clipboardData", {value: dt})
+			}
+			ed.dispatchEvent(ev)
+		})()`)
+		await page.until(`!!${editor}.querySelector(".pbx-chip")`, "pasted image chip appeared in the message box")
+		const pastedOrder = await page.eval(`(() => {
+			const ed = ${editor}
+			const chip = ed.querySelector(".pbx-chip")
+			const before = document.createRange()
+			before.selectNodeContents(ed)
+			before.setEndBefore(chip)
+			const after = document.createRange()
+			after.selectNodeContents(ed)
+			after.setStartAfter(chip)
+			return {before: before.toString().replace(/\\u200b/g, ""), after: after.toString().replace(/\\u200b/g, "")}
+		})()`)
+		assert.deepEqual(pastedOrder, {before: "before ", after: "after"}, "pasted image landed right at the caret")
+		await empty()
+		await page.click(".pbx-editor")
 		await page.send("Input.insertText", {text: "Shall we me"})
 		await page.until(`${likeliest} === "meet"`, "the word under way, finished, as the likeliest pill")
 		// Above the box, outside its text (the text never laid out again for them), once they have come in; the one glass.
@@ -3086,15 +3127,23 @@ async function steps(page) {
 			"the latest message was in the page as well, for a link far back"
 		)
 		await page.until(`!![...document.querySelectorAll(".to-latest.shown button")].length`, "the way back to the latest")
-		// Pressed while the box shows its suggested words (one was typing, then reaches for the way back): the words go
-		// once the press is released, never under it, so the way back, which stands above them while they show, never
-		// comes down from under the pointer between its press and its release, losing the click.
+		// Wait for Back-to-latest to finish its entrance transition, then verify showing suggestion pills never
+		// moves or jumps it vertically and never collides with it horizontally.
+		await page.until(`document.querySelector(".to-latest.shown").getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the way back settled")
+		const toLatestBefore = await page.eval(`(() => { const r = document.querySelector(".to-latest.shown button").getBoundingClientRect(); return {top: r.top, right: r.right, bottom: r.bottom} })()`)
 		const editor = `document.querySelector(".pbx-editor")`
 		const suggested = `document.querySelector(".composer-zone .pbx-suggest:not([hidden])")`
 		await page.click(".pbx-editor")
 		await page.key("End", "End", 35)
 		await page.send("Input.insertText", {text: "Shall we me"})
 		await page.until(`${suggested}?.getAnimations({subtree: true}).every((a) => a.playState === "finished")`, "the suggested words")
+		const toLatestDuring = await page.eval(`(() => {
+			const b = document.querySelector(".to-latest.shown button").getBoundingClientRect()
+			const p = ${suggested}.getBoundingClientRect()
+			return {top: b.top, right: b.right, pillsLeft: p.left}
+		})()`)
+		assert.ok(Math.abs(toLatestDuring.top - toLatestBefore.top) < 1, `Back-to-latest jumped vertically: ${toLatestBefore.top} -> ${toLatestDuring.top}`)
+		assert.ok(toLatestDuring.pillsLeft >= toLatestDuring.right + 4, `suggestion pills collided with Back-to-latest: pillsLeft=${toLatestDuring.pillsLeft}, btnRight=${toLatestDuring.right}`)
 		await page.click(".to-latest.shown button")
 		await page.until(
 			`[...document.querySelectorAll(".msg")].some((m) => m.textContent.includes("See the message far back"))`,
@@ -3845,9 +3894,35 @@ async function steps(page) {
 		)
 		await page.tap('.pkb-cat-strip .pkb-key[aria-label="Flags"]')
 		await page.until(`document.querySelector('.pkb-cat-strip .pkb-key[aria-label="Flags"]')?.hasAttribute("data-on")`, "Flags lit after tap")
+		// Active emoji category icon shows in full colour with no surrounding button pill; inactive icons stay grey.
+		const emojiCatLook = await page.eval(`(() => {
+			const on = document.querySelector('.pkb-cat-strip .pkb-key[data-on] .pkb-face')
+			const off = document.querySelector('.pkb-cat-strip .pkb-key:not([data-on]) .pkb-face')
+			const onStyle = getComputedStyle(on)
+			const offStyle = getComputedStyle(off)
+			return {onBg: onStyle.backgroundColor, onFilter: onStyle.filter, offFilter: offStyle.filter}
+		})()`)
+		assert.equal(emojiCatLook.onBg, "rgba(0, 0, 0, 0)", "active emoji category has no surrounding button pill")
+		assert.equal(emojiCatLook.onFilter, "none", "active emoji category shows in full colour")
+		assert.ok(emojiCatLook.offFilter.includes("grayscale"), `inactive emoji category stays grey (${emojiCatLook.offFilter})`)
 		await page.tap('.pkb-key[aria-label="Emoji"]')
 		await page.tap('.pkb-key[aria-label="Symbols"]')
 		await page.until(`document.querySelector(".pkb-keys")?.dataset.layer === "letters"`, "back to the letters")
+		// Bottom row keeps Shift/Symbols and Delete/Emoji aligned while widening Space to 5× Return/Tab.
+		const bottomGeom = await page.eval(`(() => {
+			const r = (sel) => document.querySelector(sel).getBoundingClientRect()
+			return {
+				shift: r('.pkb-key[data-kind="shift"]'),
+				del: r('.pkb-key[data-kind="backspace"]'),
+				sym: r('.pkb-key[data-to="symbols"]'),
+				space: r('.pkb-key[data-kind="space"]'),
+				ret: r('.pkb-key[data-kind="return"]'),
+				emoji: r('.pkb-key[data-to="emoji"]'),
+			}
+		})()`)
+		assert.ok(bottomGeom.space.width > bottomGeom.ret.width * 4.2, `Space wider than Return: ${bottomGeom.space.width} vs ${bottomGeom.ret.width}`)
+		assert.ok(Math.abs(bottomGeom.sym.right - bottomGeom.shift.right) < 2, "Symbols aligned under Shift")
+		assert.ok(Math.abs(bottomGeom.emoji.left - bottomGeom.del.left) < 2, "Emoji aligned under Delete")
 	})
 
 	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the

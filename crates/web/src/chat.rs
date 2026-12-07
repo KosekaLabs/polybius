@@ -2009,7 +2009,7 @@ fn conversation_body(
                 (drafts_view)
             }
         }
-        (back_to_latest(store, (channel_id, None), away, to_latest))
+        (back_to_latest(away, to_latest))
         (composer_view)
     }
 }
@@ -2026,14 +2026,10 @@ fn far_from_end(node: NodeRef) -> bool {
 
 /// The way back to a conversation's latest messages: a button of glass at the stage's left, in the column of the
 /// messages' pictures, just above the message box, while the person reads more than a screen up (or a link led to a
-/// message further back); a press brings the latest back, gliding there.
-/// (Above the box's suggested words while they show, never under them: `key`, the box's.)
-fn back_to_latest(store: Store, key: crate::store::DraftKey, away: Signal<bool>, to_latest: impl Fn(web_sys::MouseEvent) + 'static) -> View {
-    let class = move || {
-        let shown = if away.get() { " shown" } else { "" };
-        let pills = if store.pills_in.get() == Some(key) { " over-pills" } else { "" };
-        format!("to-latest{shown}{pills}")
-    };
+/// message further back); a press brings the latest back, gliding there. It stays in place even when suggestion pills
+/// appear beside it (`.pbx-suggest` keeps symmetrical horizontal clearance from it).
+fn back_to_latest(away: Signal<bool>, to_latest: impl Fn(web_sys::MouseEvent) + 'static) -> View {
+    let class = move || if away.get() { "to-latest shown" } else { "to-latest" };
     view! {
         div(class=class, aria-hidden=move || (!away.get()).to_string()) {
             div(class="mx-auto w-full max-w-[60rem]") {

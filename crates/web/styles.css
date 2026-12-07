@@ -3005,15 +3005,9 @@
 			bottom var(--keyboard-slide) var(--keyboard-curve);
 	}
 
-	/* Above the suggested words while they show (prompt.css's `.pbx-suggest`, thin pills in the same band above the box,
-	   which on a narrow phone reach its left), never under them. */
-	.to-latest.over-pills {
-		bottom: calc(var(--composer-height, 90px) + var(--keyboard-lift, 0px) + var(--space) + var(--pill-thin) + var(--space-1-2));
-	}
-
-	/* So do the lines above the box (`.over-box`: the one saying who is writing, a failure's bar), moved on the
-	   compositor alone: the pills cover none of them, and nothing is laid out again. (Classes the app sets as the pills
-	   come and go, never a `:has()` to match again at every change of the page.) */
+	/* The lines above the box (`.over-box`: the one saying who is writing, a failure's bar), moved on the
+	   compositor alone while suggestion pills show: the pills cover none of them, and nothing is laid out again.
+	   (`.to-latest` stays in place beside the pills and never jumps.) */
 	.over-box {
 		transition: transform var(--fast) var(--ease);
 	}
