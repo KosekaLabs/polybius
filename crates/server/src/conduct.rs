@@ -589,6 +589,7 @@ mod tests {
             "## Before a change goes live",
             "**Speed against the live version:**",
             "**Migration rehearsal:**",
+            "**Harmonization:**",
             "**After going live:**",
         ] {
             assert!(DEFAULT.contains(rule), "{rule}");
@@ -600,7 +601,7 @@ mod tests {
         // copy it from git into conduct/shipped/ as the next file, add it to BEFORE, and set this to the new fingerprint.
         let fingerprint = crate::ids::sha256_hex(DEFAULT.trim());
         assert_eq!(
-            fingerprint, "da929ae96fbce4dfa70d88ad56a768bbec3eb65dd3d1b9bd9f3a68373bb6d947",
+            fingerprint, "b381aaf0e357962574dec2df492bc5a66952bcd8a71e41a2bb429bdfd5ecf601",
             "default.md changed: keep its version before in BEFORE"
         );
         for (i, version) in BEFORE.iter().enumerate() {

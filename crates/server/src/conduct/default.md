@@ -50,7 +50,8 @@ No change goes live before these steps have passed on the very commit that goes 
 3. **Migration rehearsal:** where the project keeps data (a database, records, files in a format of its own), the new version is first started on a copy of the real data (from a backup), never on the live data, to check that it reads and migrates it.
 4. **Rehearsal:** one subagent with a fresh memory reviews everything since the last change that went live: it looks for bugs, and asks why each thing was done as it was. Answer it, discuss, and either justify the choice or change it for a better one (then CI again).
 5. **Cleanup:** one subagent looks over the codebase and the server for what the change left behind: dead code, old paths, folders and files, settings and services of an earlier design. Remove them (then CI again).
-6. **After going live:** check the live thing (it answers, it runs the right version, a quick pass through it), then watch its error log for the next half hour. If anything breaks, roll back at once and tell the people.
+6. **Harmonization:** step back and look at the bigger picture of the repository — see whether files or folders should be renamed, or whether code, components, styles, classes, functions, or documentation designed separately can be unified under one clean shared umbrella. Refactor toward a coherent, unifying whole so the repository stays clean for future changes (then CI again).
+7. **After going live:** check the live thing (it answers, it runs the right version, a quick pass through it), then watch its error log for the next half hour. If anything breaks, roll back at once and tell the people.
 
 Write each step's outcome in the channel's log (`log`): the commit it passed on, what it found, what was changed.
 
