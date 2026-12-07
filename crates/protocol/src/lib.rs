@@ -787,7 +787,7 @@ pub const DEFAULT_WAKE_MINUTES: i64 = 60;
 pub const MAX_WAKE_MINUTES: i64 = 7 * 24 * 60;
 
 /// How many subagents an agent may run at once, for all its work together (`GET` and `PUT /api/agents/{id}/subagents`,
-/// the heads only): from `MIN_SUBAGENTS` (1: every agent runs the subagent that reviews a task before it is closed),
+/// the heads only): from `MIN_SUBAGENTS` (1: every agent runs the subagent that reviews a ticket before it is closed),
 /// with no upper limit, `DEFAULT_SUBAGENTS` until a head sets it. The agent is told
 /// it at each turn, and Polybius refuses a subagent beyond it; a limit lowered stops none already running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2355,10 +2355,10 @@ pub enum Event {
     /// "Waiting for you" holds cards of conversations they are not in, whose own events never reach them): each reads
     /// the cards waiting for them again.
     WaitingChanged,
-    /// A list of tasks changed: a task added, edited, moved, started, waiting, patched (a temporary solution landed),
+    /// A list of tickets changed: a ticket added, edited, moved, started, waiting, patched (a temporary solution landed),
     /// done or dropped (sent to every person; the event says only which list, and those who show it read it again, as
     /// they may see it).
-    TasksChanged {
+    TicketsChanged {
         /// The channel whose list it is; none for the workspace's.
         channel_id: Option<Id>,
     },
@@ -3586,43 +3586,43 @@ pub struct AgentCode {
     pub code: String,
 }
 
-/// Where a task is: waiting its turn in the list, being worked on, or held up (by a person, a card, another agent:
-/// `Task::waiting_on` says what).
+/// Where a ticket is: waiting its turn in the list, being worked on, or held up (by a person, a card, another agent:
+/// `Ticket::waiting_on` says what).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskState {
+pub enum TicketState {
     #[default]
     Open,
     UnderWay,
     Waiting,
 }
 
-impl TaskState {
+impl TicketState {
     /// As it is kept, and as the agents' tools say it.
     pub fn as_str(self) -> &'static str {
         match self {
-            TaskState::Open => "open",
-            TaskState::UnderWay => "under way",
-            TaskState::Waiting => "waiting",
+            TicketState::Open => "open",
+            TicketState::UnderWay => "under way",
+            TicketState::Waiting => "waiting",
         }
     }
 }
 
-/// How a task left its list: its work done (landed), or dropped (no longer wanted, or not to be done).
+/// How a ticket left its list: its work done (landed), or dropped (no longer wanted, or not to be done).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskOutcome {
+pub enum TicketOutcome {
     Done,
     Dropped,
 }
 
-/// A task: something a person asked to be done, in a ranked list, a channel's or the workspace's (`GET /api/tasks`,
-/// one by its identifier with `GET /api/tasks/{id}`, and `Event::TasksChanged` as lists change). The open ones are
+/// A ticket: something a person asked to be done, in a ranked list, a channel's or the workspace's (`GET /api/tickets`,
+/// one by its identifier with `GET /api/tickets/{id}`, and `Event::TicketsChanged` as lists change). The open ones are
 /// ranked from 1 (done first) to the list's length, with no gap; a new one goes last, unless a head (or, in a channel's
-/// list, one of its leads) places it. A task done or dropped leaves the list (its rank is then 0) and is kept, with
+/// list, one of its leads) places it. A ticket done or dropped leaves the list (its rank is then 0) and is kept, with
 /// how it ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Task {
+pub struct Ticket {
     /// Its identifier, made as it is added and never changed: twelve lowercase letters and digits, never a number, so
     /// that it never reads as its rank. Its link is `/?t=<id>`.
     pub id: Id,
@@ -3639,7 +3639,7 @@ pub struct Task {
     pub created_at: Timestamp,
     /// The message it was asked in, if any.
     pub message_id: Option<Id>,
-    pub state: TaskState,
+    pub state: TicketState,
     /// The agent working on it (once one started it), and when it last took it up.
     pub agent_id: Option<Id>,
     pub started_at: Option<Timestamp>,
@@ -3647,21 +3647,21 @@ pub struct Task {
     pub waiting_on: String,
     pub updated_at: Timestamp,
     /// Once it left the list: how, by whom, when, and what was said (what landed, or why it was dropped).
-    pub outcome: Option<TaskOutcome>,
+    pub outcome: Option<TicketOutcome>,
     pub closed_by: Option<Id>,
     pub closed_at: Option<Timestamp>,
     pub note: String,
-    /// A temporary solution landed while the final one is still to come, if one did: the task stays in its list until
+    /// A temporary solution landed while the final one is still to come, if one did: the ticket stays in its list until
     /// the final one is done.
     #[serde(default)]
-    pub patch: Option<TaskPatch>,
+    pub patch: Option<TicketPatch>,
 }
 
-/// A temporary solution of a task (a fix for a bug, a partial version of a feature), landed while its final, clean
+/// A temporary solution of a ticket (a fix for a bug, a partial version of a feature), landed while its final, clean
 /// solution is still to come: what landed, what the final solution is, when and by whom (an agent, for the person it
-/// worked for), and the message in which whoever asked for the task agreed to it.
+/// worked for), and the message in which whoever asked for the ticket agreed to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskPatch {
+pub struct TicketPatch {
     pub at: Timestamp,
     pub by: Id,
     pub landed: String,
@@ -3670,10 +3670,10 @@ pub struct TaskPatch {
     pub agreed_in: Option<Id>,
 }
 
-/// What `POST /api/tasks` takes: a new task, in a channel's list (or the workspace's, with none), asked by the person
+/// What `POST /api/tickets` takes: a new ticket, in a channel's list (or the workspace's, with none), asked by the person
 /// adding it. It goes last, unless `rank` is given by someone who may set the order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NewTask {
+pub struct NewTicket {
     #[serde(default)]
     pub channel_id: Option<Id>,
     pub title: String,
@@ -3683,9 +3683,9 @@ pub struct NewTask {
     pub rank: Option<u32>,
 }
 
-/// What `PATCH /api/tasks/{id}` takes (the task by its identifier): what changes (a field left out stays).
+/// What `PATCH /api/tickets/{id}` takes (the ticket by its identifier): what changes (a field left out stays).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TaskChange {
+pub struct TicketChange {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -3695,15 +3695,15 @@ pub struct TaskChange {
     pub rank: Option<u32>,
     /// It leaves the list: done or dropped, with a word on it (`note`).
     #[serde(default)]
-    pub close: Option<TaskOutcome>,
+    pub close: Option<TicketOutcome>,
     #[serde(default)]
     pub note: Option<String>,
 }
 
-/// What `PUT /api/tasks/order` takes: a list's open tasks in their new order (someone who may set it: a head, or one
+/// What `PUT /api/tickets/order` takes: a list's open tickets in their new order (someone who may set it: a head, or one
 /// of the channel's leads).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TaskOrder {
+pub struct TicketOrder {
     #[serde(default)]
     pub channel_id: Option<Id>,
     pub ids: Vec<Id>,

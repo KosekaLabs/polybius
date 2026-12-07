@@ -96,8 +96,8 @@ pub(crate) fn held_press() -> bool {
 /// The event the lists one drags to reorder send once an entry is dropped in a new place (`public/ui/reorder.js`).
 const REORDER_EVENT: &str = "polybius-reorder";
 
-/// Takes in the new order of a list an entry was dragged in (the channels, by a head; a list of tasks, by a head or the
-/// channel's lead: see `tasks`): one listener for the page. The order shows at once and goes to the server, which tells everyone.
+/// Takes in the new order of a list an entry was dragged in (the channels, by a head; a list of tickets, by a head or the
+/// channel's lead: see `tickets`): one listener for the page. The order shows at once and goes to the server, which tells everyone.
 pub fn listen_for_reorder(store: Store) {
     let Some(window) = web_sys::window() else { return };
     // (The event comes from outside the app's reactive context: what it calls runs in the app's.)
@@ -116,8 +116,8 @@ pub fn listen_for_reorder(store: Store) {
                 Some("channels") if store.may_untracked(Act::OrderChannels) => {
                     store.reorder_channels(ids.iter().filter_map(|id| Id::parse(id)).collect())
                 }
-                Some(list) if list.starts_with("tasks:") => {
-                    crate::tasks::reordered(store, list, ids.iter().filter_map(|id| Id::parse(id)).collect())
+                Some(list) if list.starts_with("tickets:") => {
+                    crate::tickets::reordered(store, list, ids.iter().filter_map(|id| Id::parse(id)).collect())
                 }
                 _ => {}
             }
@@ -340,7 +340,7 @@ pub fn Sidebar() -> View {
             // it, does.)
             (crate::search::side_pill(store))
             (crate::waiting::side_pill(store))
-            (crate::tasks::side_pill(store))
+            (crate::tickets::side_pill(store))
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {
@@ -684,7 +684,7 @@ fn message_view(
         }
     };
     // Its link, to paste anywhere: followed, it shows this message, however far back (`doc_links::follow_message`).
-    // Copied, it says so as its text does (below), as a task's link does (`code::copy_shown`).
+    // Copied, it says so as its text does (below), as a ticket's link does (`code::copy_shown`).
     let copy_link = move |_| {
         let link = crate::doc_links::absolute(&crate::doc_links::message_address(id));
         // (Held open, the actions close once the check has been seen.)
@@ -1610,7 +1610,7 @@ fn conversation_header(store: Store) -> View {
                                 if has_code {
                                     panes.push((Pane::Folder, "folder-with-files", tr("Repo").to_owned()));
                                 }
-                                panes.push((Pane::Tasks, "checklist-minimalistic", tr("Tasks").to_owned()));
+                                panes.push((Pane::Tickets, "checklist-minimalistic", tr("Tickets").to_owned()));
                                 panes.push((Pane::Details, ABOUT_ICON, tr("About").to_owned()));
                                 stage_toggle(store, panes, tr("What shows"))
                             }
@@ -1811,9 +1811,9 @@ pub fn Conversation() -> View {
                     }
                 })
             };
-            // A channel's tasks, made each time they show, in the stage as its details are.
-            let tasks = move || {
-                if pane.get() != Pane::Tasks {
+            // A channel's tickets, made each time they show, in the stage as its details are.
+            let tickets = move || {
+                if pane.get() != Pane::Tickets {
                     return view! {};
                 }
                 let Some(id) = current.filter(|id| store.channel(*id).is_some_and(|c| c.kind == ChannelKind::Channel)) else {
@@ -1822,10 +1822,10 @@ pub fn Conversation() -> View {
                 untrack(|| {
                     view! {
                         div(
-                            class="profile-stage tasks-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                            class="profile-stage tickets-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                             style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
                         ) {
-                            (crate::tasks::channel_pane(store, id))
+                            (crate::tickets::channel_pane(store, id))
                         }
                     }
                 })
@@ -1848,7 +1848,7 @@ pub fn Conversation() -> View {
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Chat), "inert"=move || crate::ui::inert(pane.get() != Pane::Chat)) { (chat) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Folder), "inert"=move || crate::ui::inert(pane.get() != Pane::Folder)) { (folder) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Profile), "inert"=move || crate::ui::inert(pane.get() != Pane::Profile)) { (profile) }
-                div(class=move || crate::ui::layer_class(pane.get() == Pane::Tasks), "inert"=move || crate::ui::inert(pane.get() != Pane::Tasks)) { (tasks) }
+                div(class=move || crate::ui::layer_class(pane.get() == Pane::Tickets), "inert"=move || crate::ui::inert(pane.get() != Pane::Tickets)) { (tickets) }
                 div(class=move || crate::ui::layer_class(pane.get() == Pane::Details), "inert"=move || crate::ui::inert(pane.get() != Pane::Details)) { (details) }
             }
         })

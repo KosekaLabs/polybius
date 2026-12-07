@@ -4031,7 +4031,7 @@ pub(crate) mod tests {
             .execute_batch(format!("ALTER TABLE messages DROP COLUMN sent_from; PRAGMA user_version = {};", versions + 1))
             .await
             .unwrap();
-        // Then people write: messages, one edited, a task, a channel with its folder, an attachment.
+        // Then people write: messages, one edited, a ticket, a channel with its folder, an attachment.
         let later = now() + 1;
         sql(&format!(
             "INSERT INTO messages (id, channel_id, author_id, body, created_at)
@@ -4052,7 +4052,7 @@ pub(crate) mod tests {
             .conn()
             .await
             .execute(
-                "INSERT INTO tasks (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at)
+                "INSERT INTO tickets (id, channel_id, rank, title, asked_by, added_by, created_at, updated_at)
                  VALUES ('k3j9x0aq2m7b', ?2, 1, 'Ship', 1, 1, ?1, ?1)",
                 (later, c(1)),
             )
@@ -4090,7 +4090,7 @@ pub(crate) mod tests {
         let plan = rollback_plan(&state, &read_record(&state.layout)).await.unwrap().unwrap();
         let plan = between_programs(plan, &data.with_extension("program-before"), None);
         let counts = crate::rollback::Counts::since(&state, plan.made_at, None).await;
-        assert_eq!((counts.messages, counts.edited, counts.tasks, counts.channels, counts.files), (2, 1, 1, 1, 1));
+        assert_eq!((counts.messages, counts.edited, counts.tickets, counts.channels, counts.files), (2, 1, 1, 1, 1));
 
         // The rollback's restart: the program swapped, and at the moment the process would become the version before,
         // the data folder as that version finds it is kept, to start it on.
@@ -4132,7 +4132,7 @@ pub(crate) mod tests {
         assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM messages").await, messages_before);
         assert_eq!(counted_in(&database, "SELECT COUNT(sent_from) + COUNT(*) FROM messages").await, messages_before);
         assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM messages WHERE body = 'Lunch?'").await, 1);
-        assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM tasks").await, 0);
+        assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM tickets").await, 0);
         assert_eq!(counted_in(&database, "SELECT COUNT(*) FROM channels WHERE name = 'later'").await, 0);
         assert!(restored.files().join(f(1).as_str()).is_file() && !restored.files().join(f(2).as_str()).exists());
         let general_there = restored.root().join("channels").join(crate::layout::channel_folder(c(1)));
@@ -4156,7 +4156,7 @@ pub(crate) mod tests {
         let copy = data.with_extension("aside-copy.db");
         std::fs::copy(&aside_db, &copy).unwrap();
         assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM messages").await, messages_now);
-        assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM tasks").await, 1);
+        assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM tickets").await, 1);
         assert_eq!(counted_in(&copy, "SELECT COUNT(*) FROM messages WHERE body = 'Lunch at noon?'").await, 1);
         let aside_files = set_aside[0].join("polybius/workspaces").join(state.layout.workspace()).join("files");
         assert_eq!(std::fs::read_to_string(aside_files.join(f(2).as_str())).unwrap(), "after");
@@ -4175,7 +4175,7 @@ pub(crate) mod tests {
         // The restart failed: the data is as it was before the rollback, the database still in use, and the backup set
         // aside gone with it.
         assert_eq!(count("SELECT COUNT(*) FROM messages").await, messages_now);
-        assert_eq!(count("SELECT COUNT(*) FROM tasks").await, 1);
+        assert_eq!(count("SELECT COUNT(*) FROM tickets").await, 1);
         assert_eq!(std::fs::read_to_string(state.layout.files().join(f(2).as_str())).unwrap(), "after");
         assert!(made_since.join("repository.git/HEAD").is_file());
         assert!(!place.join(set_aside[0].file_name().unwrap()).exists());

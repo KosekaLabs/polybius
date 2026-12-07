@@ -322,7 +322,7 @@ enum Ask {
     /// theirs is due, work of theirs cut short goes on, an update they asked for went live; following up their request
     /// of the message `request`, when it is known (a job or a watch set for it). A note as well, but the turn that takes
     /// it works for them, so what it commits may be for them (see `Shared::asked`); while it is open, what follows a
-    /// request up (`log`, `task`, the memory, `job`, `watch`) acts for them there, and nothing else does (see
+    /// request up (`log`, `ticket`, the memory, `job`, `watch`) acts for them there, and nothing else does (see
     /// `agent_tools::for_request`).
     FollowUp { place: Place, asker: Id, request: Option<Id> },
     /// A scheduled wake-up, for the head who set it (`head`), in its place: a note of Polybius's as well, whose turn
@@ -4483,7 +4483,7 @@ pub(crate) mod tests {
         let not = woken.unwrap_err();
         assert!(not.problem.contains("no longer work in #team") && !not.kept, "dropped, never kept: {not}");
         assert!(handle.shared().asks.is_empty(), "nothing went into its session");
-        // Nor do its tools act there for anyone: its log, a task.
+        // Nor do its tools act there for anyone: its log, a ticket.
         let caller = crate::agent_tools::Caller { place: Some(home), ..crate::agent_tools::tests::caller(&users, 0) };
         let calls = crate::agent_tools::Calls::default();
         let call = |tool: &'static str, arguments: serde_json::Value| {
@@ -4492,8 +4492,8 @@ pub(crate) mod tests {
         };
         let log = call("log", serde_json::json!({ "place": "#team", "text": "Done." })).await;
         assert!(log.unwrap_err().contains("no longer work in #team"));
-        let task = call("task", serde_json::json!({ "action": "add", "list": "#team", "title": "Next" })).await;
-        assert!(task.unwrap_err().contains("no longer work in #team"));
+        let ticket = call("ticket", serde_json::json!({ "action": "add", "list": "#team", "title": "Next" })).await;
+        assert!(ticket.unwrap_err().contains("no longer work in #team"));
         // Its other channels are its still.
         assert!(call("log", serde_json::json!({ "place": "#general", "text": "Done." })).await.is_ok());
         finished.send_replace(true);

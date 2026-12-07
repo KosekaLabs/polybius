@@ -69,6 +69,8 @@ const SYNONYMS: &[(&str, &[&str])] = &[
     ("goal", &["target", "flag", "cup"]),
     ("task", &["checklist", "check", "clipboard"]),
     ("tasks", &["checklist", "check", "clipboard"]),
+    ("ticket", &["checklist", "check", "clipboard"]),
+    ("tickets", &["checklist", "check", "clipboard"]),
     ("todo", &["checklist", "check", "clipboard"]),
     ("team", &["users", "group", "user"]),
     ("people", &["users", "group", "user"]),

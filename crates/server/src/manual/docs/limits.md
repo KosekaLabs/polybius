@@ -37,7 +37,7 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 - `unpack`: archives up to 2 GB; 20,000 files and 4 GB unpacked. `transcribe`: an hour of a file at a time, files up to 2 GB.
 - The browser: 12 tabs an agent; a page's text 12,000 characters at a time; a screenshot 1,280 pixels wide and up to 4,000 high.
 - Memory: a memory's text 4,000 characters (a skill's 16,000); a session's core about 1,500 tokens.
-- Tasks: a title 200 characters, a task's text 16,000, a note (what landed, a patch's final solution, why it was dropped, what the review found) 8,000; a list shows its latest 50 closed tasks. `tasks` shows each task's text up to 600 characters (`task` shows it whole).
+- Tickets: a title 200 characters, a ticket's text 16,000, a note (what landed, a patch's final solution, why it was dropped, what the review found) 8,000; a list shows its latest 50 closed tickets. `tickets` shows each ticket's text up to 600 characters (`ticket` shows it whole).
 
 ## Server
 

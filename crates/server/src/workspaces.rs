@@ -367,8 +367,8 @@ pub async fn start(state: &AppState) {
     if settled > 0 {
         tracing::info!("{settled} channels' slugs were brought in line with their names");
     }
-    // (Once, after the tasks were given identifiers: which numbers they replace, in each list's log.)
-    crate::tasks::cite_old_numbers(state).await;
+    // (Once, after the tickets were given identifiers: which numbers they replace, in each list's log.)
+    crate::tickets::cite_old_numbers(state).await;
     crate::wakeups::start(state);
     crate::due::start(state);
     crate::agent_jobs::start(state);

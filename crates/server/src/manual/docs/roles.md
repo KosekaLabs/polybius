@@ -14,7 +14,7 @@ A profile says what someone runs, as far as one shares it ("Head of the workspac
 
 ## Leads
 
-In a channel, its **leads** run it (one at least): its name, picture, icon and topic, who is in it and who leads it with them, deleting what someone wrote there, archiving it, and the order of its list of tasks (placing a new task, moving one, ordering the list), as the heads do for every list. They show as **lead** in that channel (before head). Its last lead leaves it only once someone else leads it. A head may make anyone a lead, in the channel's settings or in People (`settings-workspace`), with the crown beside a channel.
+In a channel, its **leads** run it (one at least): its name, picture, icon and topic, who is in it and who leads it with them, deleting what someone wrote there, archiving it, and the order of its list of tickets (placing a new ticket, moving one, ordering the list), as the heads do for every list. They show as **lead** in that channel (before head). Its last lead leaves it only once someone else leads it. A head may make anyone a lead, in the channel's settings or in People (`settings-workspace`), with the crown beside a channel.
 
 ## Admins and updates
 

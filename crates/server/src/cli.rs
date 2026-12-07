@@ -168,7 +168,7 @@ Commands:
   update deny USERNAME         Takes that back.
   rollback                     Puts the version before back, with the data as the last update's backup holds it,
                                and restarts into it. What was written since is set aside first, in a backup of its
-                               own, and the rollback says what goes (from when, how many messages, tasks...).
+                               own, and the rollback says what goes (from when, how many messages, tickets...).
   layout                       Says where the workspace's data and the program are kept.
   self-test                    Runs the agents' self-test: an agent's life through the code that runs it, with a
                                stand-in for its harness (no model). Every update runs it on the new version first.

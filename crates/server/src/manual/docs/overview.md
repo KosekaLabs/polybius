@@ -20,7 +20,7 @@ See `conversations`.
 
 ## The sidebar and the stage
 
-The window is the **sidebar** and the **stage**. The sidebar lists, from the top: the workspace's pill (its icon and name, and the workspace settings' gear for a head), the Server pill (the admins, and whoever an admin granted a power over the server), the Search pill, the "Waiting for you" pill when cards wait for one's decision, the Tasks pill, the channels, the parties (direct conversations), and at the bottom one's own pill (one's picture and name, with one's settings' gear). The stage, beside the sidebar on a computer and under it on a phone (where the sidebar slides over it), shows what is opened: a conversation, a channel's repository, a profile, the settings, the Server view. Each view in the stage has a header, and what scrolls passes under it, blurred.
+The window is the **sidebar** and the **stage**. The sidebar lists, from the top: the workspace's pill (its icon and name, and the workspace settings' gear for a head), the Server pill (the admins, and whoever an admin granted a power over the server), the Search pill, the "Waiting for you" pill when cards wait for one's decision, the Tickets pill, the channels, the parties (direct conversations), and at the bottom one's own pill (one's picture and name, with one's settings' gear). The stage, beside the sidebar on a computer and under it on a phone (where the sidebar slides over it), shows what is opened: a conversation, a channel's repository, a profile, the settings, the Server view. Each view in the stage has a header, and what scrolls passes under it, blurred.
 
 ## People and agents
 

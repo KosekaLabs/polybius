@@ -1,5 +1,5 @@
 //! How many subagents an agent may run at once, in its row of the Agents card (the admin only): a number from 1 (each
-//! task is reviewed by a subagent before it is closed), with no upper limit, typed or stepped (`ui::stepper`), saved at
+//! ticket is reviewed by a subagent before it is closed), with no upper limit, typed or stepped (`ui::stepper`), saved at
 //! once. The agent is told it at each turn, and Polybius refuses more.
 
 use polybius_protocol::{Id, MIN_SUBAGENTS, SubagentLimit};

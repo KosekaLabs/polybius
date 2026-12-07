@@ -107,7 +107,7 @@ mod slugs;
 mod sockets;
 mod space;
 mod suggest;
-mod tasks;
+mod tickets;
 mod speaking;
 mod static_files;
 mod subagents;
@@ -408,9 +408,9 @@ fn api() -> Router<AppState> {
         .route("/agent/stop", post(jobs::stop))
         .route("/agent/requests/{id}", post(approvals::decide))
         .route("/agent/waiting", get(approvals::waiting_cards))
-        .route("/tasks", get(tasks::view).post(tasks::create))
-        .route("/tasks/order", put(tasks::order))
-        .route("/tasks/{id}", get(tasks::one).patch(tasks::change))
+        .route("/tickets", get(tickets::view).post(tickets::create))
+        .route("/tickets/order", put(tickets::order))
+        .route("/tickets/{id}", get(tickets::one).patch(tickets::change))
         .route("/agents", post(agents::create_route))
         .route("/agents/work", get(jobs::work))
         .route("/agents/{id}", patch(agents::rename_route))
@@ -764,10 +764,14 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
             tracing::info!("{} of the agents' sessions were taken back after the restart", adopted.len());
         }
     }
-    // (Those sessions are told when the workspace's instructions changed as the server started: see `conduct::settle`.)
+    // (Those sessions are told when the workspace's instructions or Polybius's manual changed as the server started.)
     let told = conduct::tell_sessions(&install).await;
     if told > 0 {
         tracing::info!("{told} of the agents' sessions were told that the workspace's instructions changed");
+    }
+    let told = manual::tell_sessions(&install).await;
+    if told > 0 {
+        tracing::info!("{told} of the agents' sessions were told that Polybius's manual changed");
     }
     // (The keepers holding none of the sessions taken back end, with what they hold: no one would ever reach them.)
     for workspace in install.all() {

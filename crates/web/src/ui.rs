@@ -172,7 +172,7 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
     }
 }
 
-/// One of the sidebar's own pills, below the workspace's (the Server, Search, Waiting for you, Tasks): its badge's
+/// One of the sidebar's own pills, below the workspace's (the Server, Search, Tickets, Waiting for you): its badge's
 /// icon, its name (said in the language shown: `tr`), and the view it opens, lit while that view shows. `kind` names it
 /// (`server`: `.server-entry`, `.server-pill`, `.server-badge`); `label`, what a screen reader says of it, when more
 /// than its name; `mark`, a mark on its badge's corner; `end`, what follows its name (a count, a shortcut's keys);
@@ -582,7 +582,7 @@ const LOOK_MS: f64 = 3_000.0;
 /// up.
 const WAIT_MS: f64 = 15_000.0;
 
-/// Brings what a link led to (`target`: a message, a task, a comment on a line) into view in `list` (`scroll`: smoothly,
+/// Brings what a link led to (`target`: a message, a ticket, a comment on a line) into view in `list` (`scroll`: smoothly,
 /// or at once where a list loads more as it moves), and lights it up a moment (the shared `.lit`), once it shows there:
 /// the element whose `attribute` is its `key`. It is looked for every 50 ms while it is being read (until `loaded`
 /// says it is in what the list shows), for 15 s at most (`WAIT_MS`), then for 3 s at most (`LOOK_MS`). `target` is

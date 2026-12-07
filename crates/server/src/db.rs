@@ -1025,6 +1025,14 @@ Retired: agents no longer ask for this, so nothing was done.'
     Step::Sql("
     ALTER TABLE agent_session ADD COLUMN harness TEXT;
     "),
+    // 62: tasks are called tickets (see `tickets`): the table, its index and its old-numbers table renamed, every row
+    // kept as it is.
+    Step::Sql("
+    DROP INDEX IF EXISTS tasks_by_list;
+    ALTER TABLE tasks RENAME TO tickets;
+    CREATE INDEX tickets_by_list ON tickets(channel_id, outcome, rank);
+    ALTER TABLE task_numbers RENAME TO ticket_numbers;
+    "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
@@ -1394,7 +1402,7 @@ mod tests {
             "legacy_ids.number",
             "memory_revisions.revision",
             "message_edits.n",
-            "task_numbers.number",
+            "ticket_numbers.number",
             "users.github_id",
         ];
         assert_eq!(found, named_by_no_record);
@@ -1567,10 +1575,27 @@ mod tests {
         assert_eq!(record["subagents"]["finished"][0]["reviewed"], tasks[1].0.as_str());
         assert!(record["subagents"]["finished"][1]["reviewed"].is_null());
         assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session WHERE agent_id = 5 AND record = '[1, 2]'").await, 1);
-        // Opened again, through every step, every task keeps its identifier.
+        // Opened again, through every step, every ticket keeps its identifier under the renamed tables.
         drop(db);
         let db = Db::open(&path).await.unwrap();
-        assert_eq!(named(&db).await, tasks);
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT id, title FROM tickets ORDER BY created_at", ()).await.unwrap();
+        let mut tickets = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            tickets.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
+        }
+        drop(rows);
+        assert_eq!(tickets, tasks);
+        let mut rows = conn.query("SELECT number, id, logged FROM ticket_numbers ORDER BY number", ()).await.unwrap();
+        let mut kept_after = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            kept_after.push((row.get::<i64>(0).unwrap(), row.get::<String>(1).unwrap(), row.get::<i64>(2).unwrap()));
+        }
+        drop(rows);
+        assert_eq!(kept_after, kept);
+        assert!(conn.query("SELECT COUNT(*) FROM tasks", ()).await.is_err());
+        assert!(conn.query("SELECT COUNT(*) FROM task_numbers", ()).await.is_err());
+        drop(conn);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session").await, 0);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);

@@ -11,7 +11,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use polybius_protocol::{
     AgentJob, Attachment, Channel, ChannelKind, ChannelOrder, ConflictFile, Draft as SharedDraft, Entry, Event, Id, Message,
-    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Task, Timestamp, User, Workspace,
+    PartyStatus, Place, PlaceActivity, Powers, ReadMark, Resolved, Role, Side, Space, Ticket, Timestamp, User, Workspace,
     access::{self, Act, Standing},
 };
 use serde::{Deserialize, Serialize};
@@ -51,8 +51,8 @@ pub enum Screen {
     Search,
     /// The cards waiting for the person to decide (`waiting.rs`).
     Waiting,
-    /// Every list of tasks the person sees (`tasks.rs`).
-    Tasks,
+    /// Every list of tickets the person sees (`tickets.rs`).
+    Tickets,
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -86,8 +86,8 @@ pub enum Pane {
     Folder,
     Profile,
     Details,
-    /// A channel's tasks (`tasks.rs`).
-    Tasks,
+    /// A channel's tickets (`tickets.rs`).
+    Tickets,
 }
 
 /// What the repository shows.
@@ -417,16 +417,16 @@ pub struct Store {
     pub pills_in: Signal<Option<DraftKey>>,
     /// The cards still open that the person may decide, oldest first (`waiting.rs`).
     pub waiting: Signal<Vec<Message>>,
-    /// The open tasks of every list the person sees, each list's in its order (`tasks.rs`).
-    pub tasks: Signal<Vec<Task>>,
-    /// Counts each time the tasks were read again (a list's closed ones read again too, where they show).
-    pub tasks_changed: Signal<u64>,
-    /// The task a link led to (`tasks::go_to`), until the Tasks show it: its list's card shows (its closed tasks
+    /// The open tickets of every list the person sees, each list's in its order (`tickets.rs`).
+    pub tickets: Signal<Vec<Ticket>>,
+    /// Counts each time the tickets were read again (a list's closed ones read again too, where they show).
+    pub tickets_changed: Signal<u64>,
+    /// The ticket a link led to (`tickets::go_to`), until Tickets show it: its list's card shows (its closed tickets
     /// unfolded, with it among them, if it is one), and it comes into view, lit up.
-    pub task_target: Signal<Option<crate::tasks::Target>>,
-    /// The closed task the latest link led to (`tasks::go_to`): kept among its list's closed ones in the Tasks, even when
+    pub ticket_target: Signal<Option<crate::tickets::Target>>,
+    /// The closed ticket the latest link led to (`tickets::go_to`): kept among its list's closed ones in Tickets, even when
     /// it closed before the latest, until they are folded or another link is followed.
-    pub task_pin: Signal<Option<Task>>,
+    pub ticket_pin: Signal<Option<Ticket>>,
     /// How many updates or rollbacks started since the page opened (`Event::UpdateUnderWay`): the Updates card
     /// follows the one under way.
     pub updates_started: Signal<u32>,
@@ -637,10 +637,10 @@ impl Store {
             update_available: create_signal(false),
             pills_in: create_signal(None),
             waiting: create_signal(Vec::new()),
-            tasks: create_signal(Vec::new()),
-            tasks_changed: create_signal(0),
-            task_target: create_signal(None),
-            task_pin: create_signal(None),
+            tickets: create_signal(Vec::new()),
+            tickets_changed: create_signal(0),
+            ticket_target: create_signal(None),
+            ticket_pin: create_signal(None),
             faults: create_signal(Vec::new()),
             updates_started: create_signal(0),
             held: create_signal(None),
@@ -836,7 +836,7 @@ impl Store {
                         self.take(workspace, true);
                         self.load_faults();
                         crate::waiting::load(self);
-                        crate::tasks::load(self);
+                        crate::tickets::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // What met the session's end waiting for this sign-in goes now (the files it was uploading).
@@ -927,9 +927,9 @@ impl Store {
         if let Some(at) = message {
             self.go_to_message(at);
         }
-        // A link to a task: the Tasks, on it, over the conversation open last time.
-        if let Some(task) = crate::doc_links::task_in_address() {
-            crate::tasks::go_to(*self, task);
+        // A link to a ticket: Tickets, on it, over the conversation open last time.
+        if let Some(ticket) = crate::doc_links::ticket_in_address() {
+            crate::tickets::go_to(*self, ticket);
         }
         // A link to a channel's document opened the app: the document, in its channel's files (or, outside the channel,
         // a word that there is no access, over the conversation open last time).
@@ -977,9 +977,9 @@ impl Store {
             Err(e) if e.ends_session() => self.fail(e),
             Err(_) => {}
         }
-        // A card posted or decided while the connection was down is missed no more, nor a task.
+        // A card posted or decided while the connection was down is missed no more, nor a ticket.
         crate::waiting::load(self);
-        crate::tasks::load(self);
+        crate::tickets::load(self);
         // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
             self.jobs.set(jobs);
@@ -1083,8 +1083,8 @@ impl Store {
             // (A profile, or a channel's details, shows only when asked for: `parties::open_profile`,
             // `channels::open_details`.)
             Pane::Profile | Pane::Details => false,
-            // (Another channel shows its own tasks.)
-            Pane::Tasks => channel.as_ref().is_some_and(|c| c.kind == ChannelKind::Channel),
+            // (Another channel shows its own tickets.)
+            Pane::Tickets => channel.as_ref().is_some_and(|c| c.kind == ChannelKind::Channel),
         };
         if !keeps {
             self.pane.set(Pane::Chat);
@@ -1378,7 +1378,7 @@ impl Store {
             }
         }
         crate::waiting::heard(*self, &event);
-        crate::tasks::heard(*self, &event);
+        crate::tickets::heard(*self, &event);
         match event {
             Event::MessagePosted { message, root } => {
                 // Its agent answering in a place takes the place's error bar away.
@@ -1567,8 +1567,8 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
-            // (Heard above, by `waiting::heard` and `tasks::heard`.)
-            Event::WaitingChanged | Event::TasksChanged { .. } => {}
+            // (Heard above, by `waiting::heard` and `tickets::heard`.)
+            Event::WaitingChanged | Event::TicketsChanged { .. } => {}
             Event::BrowserTabsChanged { agent } => crate::browser_tabs::changed(*self, agent),
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),

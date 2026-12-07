@@ -48,8 +48,8 @@ pub fn follow_link(e: web_sys::MouseEvent) {
     if crate::doc_links::follow_message(&href, &e) {
         return;
     }
-    // A task (a link to it, `/?t=<id>`) shows in the Tasks, open or closed.
-    if crate::doc_links::follow_task(&href, &e) {
+    // A ticket (a link to it, `/?t=<id>`) shows in Tickets, open or closed.
+    if crate::doc_links::follow_ticket(&href, &e) {
         return;
     }
     if let Some(path) = href.strip_prefix("#note:") {

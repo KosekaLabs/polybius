@@ -37,7 +37,7 @@ pub const MARK: &str =
 /// Every version of the default Polybius shipped before the current one (`DEFAULT`), oldest first, as it was shipped:
 /// a file from before the default was followed that begins with one of them is split once (see `adopt`). When
 /// `default.md` changes, the version it was goes here as the next file (a test says so).
-const BEFORE: [&str; 10] = [
+const BEFORE: [&str; 11] = [
     include_str!("conduct/shipped/01.md"),
     include_str!("conduct/shipped/02.md"),
     include_str!("conduct/shipped/03.md"),
@@ -48,6 +48,7 @@ const BEFORE: [&str; 10] = [
     include_str!("conduct/shipped/08.md"),
     include_str!("conduct/shipped/09.md"),
     include_str!("conduct/shipped/10.md"),
+    include_str!("conduct/shipped/11.md"),
 ];
 
 /// A file that follows no default, split after the version of the default Polybius shipped it begins with (see
@@ -599,7 +600,7 @@ mod tests {
         // copy it from git into conduct/shipped/ as the next file, add it to BEFORE, and set this to the new fingerprint.
         let fingerprint = crate::ids::sha256_hex(DEFAULT.trim());
         assert_eq!(
-            fingerprint, "0beef336150bed72d3f2ec7c5ba44d34ac21aec3a9bff7738e6313c5f985fdd5",
+            fingerprint, "da929ae96fbce4dfa70d88ad56a768bbec3eb65dd3d1b9bd9f3a68373bb6d947",
             "default.md changed: keep its version before in BEFORE"
         );
         for (i, version) in BEFORE.iter().enumerate() {

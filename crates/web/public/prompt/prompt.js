@@ -190,7 +190,7 @@ function onEnterAnywhere(event) {
 		return typeof editor.checkVisibility !== "function" || editor.checkVisibility({visibilityProperty: true})
 	}
 	// (The focus in a view, the box is that view's: the last one used there, else the first shown there; none, and
-	// Enter is the view's own, the Tasks or Settings over the conversation.)
+	// Enter is the view's own, Tickets or Settings over the conversation.)
 	const layer = at && at !== document.body ? at.closest(".view-layer") : null
 	const here = (box) => shown(box) && (!layer || layer.contains(box.editor))
 	const box = lastBox && boxes.has(lastBox) && here(lastBox) ? lastBox : [...boxes].find(here)

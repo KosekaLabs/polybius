@@ -68,7 +68,7 @@ mod history;
 mod lookups;
 mod own;
 mod wake;
-mod tasking;
+mod ticketing;
 mod terminal_read;
 mod unpack;
 mod voice;
@@ -723,10 +723,10 @@ async fn serve(state: &AppState, caller: &Caller, calls: &Calls, stream: tokio::
 const WITH_ASKERS_RIGHTS: [&str; 8] =
     ["update", "terminal", "server_list", "server_read", "server_run", "archive", "release", "location"];
 
-/// The tools that keep something for someone or in their name (the channel's log, the memory, a task, a job or a
+/// The tools that keep something for someone or in their name (the channel's log, the memory, a ticket, a job or a
 /// watch): named (`for`), their request may be one answered in the last day too, for what follows an answer (closing
-/// its task, writing the log, forgetting what proved wrong).
-const FOLLOWING_UP: [&str; 6] = ["log", "remember", "forget", "task", "job", "watch"];
+/// its ticket, writing the log, forgetting what proved wrong).
+const FOLLOWING_UP: [&str; 6] = ["log", "remember", "forget", "ticket", "job", "watch"];
 
 /// Whether `tool` acts for someone (`WITH_ASKERS_RIGHTS` or `FOLLOWING_UP`): with several people's requests open and
 /// none named (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
@@ -902,8 +902,8 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
         "requests" => lookups::requests(state, caller, arguments).await,
-        "task" => tasking::task(state, caller, arguments).await,
-        "tasks" => tasking::tasks(state, caller, arguments).await,
+        "ticket" => ticketing::ticket(state, caller, arguments).await,
+        "tickets" => ticketing::tickets(state, caller, arguments).await,
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "local_prompt" => crate::local_prompt::tool(state, &caller.agent, &caller.asker, arguments).await,
@@ -2121,7 +2121,7 @@ fn workspace_listing() -> Value {
                     "place": { "type": "string", "description": "`workspace` (default) or `#channel`." },
                     "from": { "type": "string", "description": "Start UTC (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM`; default 24h before `to`)." },
                     "to": { "type": "string", "description": "End UTC (default now)." },
-                    "kind": { "type": "string", "description": "Filter kind (`note`, `work`, `notice`, `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `task`, `error`)." },
+                    "kind": { "type": "string", "description": "Filter kind (`note`, `work`, `notice`, `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `ticket`, `error`)." },
                     "last": { "type": "integer", "description": "Max entries (default 100, max 500)." },
                 },
             },
@@ -2371,15 +2371,15 @@ fn workspace_listing() -> Value {
             },
         },
         {
-            "name": "task",
-            "description": "Creates or updates a task in a channel or workspace list (`add`, `edit`, `move`, `start`, `wait`, `open`, `patch`, `done`, `drop`). `done` requires a completed subagent review. See `docs` for full rules.",
+            "name": "ticket",
+            "description": "Creates or updates a ticket in a channel or workspace list (`add`, `edit`, `move`, `start`, `wait`, `open`, `patch`, `done`, `drop`). `done` requires a completed subagent review. See `docs` for full rules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "edit", "move", "start", "wait", "open", "patch", "done", "drop"],
                         "description": "Action to perform." },
                     "list": { "type": "string", "description": "For `add`: `#channel` or `workspace`." },
-                    "task": { "type": "string", "description": "Task ID (all but `add`; not rank)." },
+                    "ticket": { "type": "string", "description": "Ticket ID (all but `add`; not rank)." },
                     "title": { "type": "string", "description": "Short title (<=200 chars)." },
                     "text": { "type": "string", "description": "Full Markdown spec (<=16,000 chars)." },
                     "rank": { "type": "integer", "description": "1-based rank (`add`/`move`, heads/leads only)." },
@@ -2394,14 +2394,14 @@ fn workspace_listing() -> Value {
             },
         },
         {
-            "name": "tasks",
-            "description": "Lists ranked open tasks (or `closed: true` for recent done/dropped) in `#channel`, `workspace`, or all visible lists.",
+            "name": "tickets",
+            "description": "Lists ranked open tickets (or `closed: true` for recent done/dropped) in `#channel`, `workspace`, or all visible lists.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "list": { "type": "string", "description": "`#channel`, `workspace`, or omit for all." },
-                    "task": { "type": "string", "description": "Single task ID for full text." },
-                    "closed": { "type": "boolean", "description": "true: recent done/dropped tasks." },
+                    "ticket": { "type": "string", "description": "Single ticket ID for full text." },
+                    "closed": { "type": "boolean", "description": "true: recent done/dropped tickets." },
                     "limit": { "type": "integer", "description": "Max per list when `closed` (default 50, max 200)." },
                 },
             },
@@ -2914,7 +2914,7 @@ pub(crate) mod tests {
         assert_eq!(call("read", json!({})).await.unwrap().asker.id, agent.id);
         let on_bos = Caller { asker: bo.clone(), ..working.clone() };
         assert_eq!(for_request(&state, &on_bos, &calls, "read", &json!({})).await.unwrap().asker.id, bo.id);
-        let got = call("task", json!({ "for": m(102) })).await.unwrap();
+        let got = call("ticket", json!({ "for": m(102) })).await.unwrap();
         assert_eq!((got.asker.id, got.place), (bo.id, Some((c(3), None))));
         // A message that is no request of its: refused.
         assert!(call("read", json!({ "for": 999 })).await.err().unwrap_or_default().contains("no request of yours"));
@@ -2923,7 +2923,7 @@ pub(crate) mod tests {
             let refused = call("read", json!({ "for": odd })).await.err().unwrap_or_default();
             assert!(refused.contains("its id as each notice"), "{odd}: {refused}");
         }
-        // Answered, a request may still be named, for what follows an answer (its task closed, the log written), but
+        // Answered, a request may still be named, for what follows an answer (its ticket closed, the log written), but
         // never to write in someone's name, nor for what acts with its asker's rights.
         crate::pending::answered(&state.db, agent.id, &[m(101)]).await;
         open.answered(m(101));
@@ -2947,7 +2947,7 @@ pub(crate) mod tests {
         }
         // Past the day, it is no request of the agent's any more, for any tool.
         crate::pending::backdate(&state.db, agent.id, m(101), 22 * 3_600_000).await;
-        for tool in ["read", "log", "task", "server_read"] {
+        for tool in ["read", "log", "ticket", "server_read"] {
             assert!(call(tool, json!({ "for": 101 })).await.err().unwrap_or_default().contains("no request of yours"), "{tool}");
         }
         // A follow-up of it open (a job set for it ended), even past the day: what follows it up names it, and acts for
@@ -3131,8 +3131,8 @@ pub(crate) mod tests {
                 "edit",
                 "delete",
                 "requests",
-                "task",
-                "tasks",
+                "ticket",
+                "tickets",
                 "time",
                 "location",
                 "local_prompt",

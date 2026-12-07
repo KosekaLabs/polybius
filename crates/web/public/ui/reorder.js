@@ -38,7 +38,7 @@ const pictured = new Map() // list → (id → top), from the last snapshot
 const observed = new WeakSet()
 
 const entries = (list) => [...list.querySelectorAll("[data-reorder-id]")].filter((el) => el.closest("[data-reorder]") === list)
-const idOf = (el) => el.dataset.reorderId // as the entry gives it: a channel's or a task's identifier
+const idOf = (el) => el.dataset.reorderId // as the entry gives it: a channel's or a ticket's identifier
 const px = (value) => Number.parseFloat(value) || 0
 
 // The element that scrolls the list (the sidebar's), if any.

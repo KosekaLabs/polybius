@@ -457,7 +457,7 @@ pub fn App() -> View {
             Screen::Server => Some(tr("Server").to_owned()),
             Screen::Search => Some(tr("Search").to_owned()),
             Screen::Waiting => Some(tr("Waiting for you").to_owned()),
-            Screen::Tasks => Some(tr("Tasks").to_owned()),
+            Screen::Tickets => Some(tr("Tickets").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
@@ -506,7 +506,7 @@ pub fn App() -> View {
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
     let search_made = create_signal(false);
     let waiting_made = create_signal(false);
-    let tasks_made = create_signal(false);
+    let tickets_made = create_signal(false);
     create_effect(move || {
         if screen.get() == Screen::Search && !search_made.get_untracked() {
             search_made.set(true);
@@ -514,8 +514,8 @@ pub fn App() -> View {
         if screen.get() == Screen::Waiting && !waiting_made.get_untracked() {
             waiting_made.set(true);
         }
-        if screen.get() == Screen::Tasks && !tasks_made.get_untracked() {
-            tasks_made.set(true);
+        if screen.get() == Screen::Tickets && !tickets_made.get_untracked() {
+            tickets_made.set(true);
         }
     });
     create_effect(move || {
@@ -547,7 +547,7 @@ pub fn App() -> View {
         Screen::Server => "server",
         Screen::Search => "search",
         Screen::Waiting => "waiting",
-        Screen::Tasks => "tasks",
+        Screen::Tickets => "tickets",
     };
 
     view! {
@@ -607,9 +607,9 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Waiting), "inert"=move || crate::ui::inert(screen.get() != Screen::Waiting)) {
                             (move || if waiting_made.get() { untrack(|| view! { crate::waiting::WaitingView() }) } else { view! {} })
                         }
-                        // Every list of tasks the person sees, made the first time it opens.
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Tasks), "inert"=move || crate::ui::inert(screen.get() != Screen::Tasks)) {
-                            (move || if tasks_made.get() { untrack(|| view! { crate::tasks::TasksView() }) } else { view! {} })
+                        // Every list of tickets the person sees, made the first time it opens.
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Tickets), "inert"=move || crate::ui::inert(screen.get() != Screen::Tickets)) {
+                            (move || if tickets_made.get() { untrack(|| view! { crate::tickets::TicketsView() }) } else { view! {} })
                         }
                         // (Over the views, under their headers and message boxes: they never go as one view gives
                         // way to another, only their heights follow what shows.)

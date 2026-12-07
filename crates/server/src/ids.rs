@@ -1,7 +1,7 @@
 //! The identifiers Polybius gives what must keep one name for good, whatever it is called or wherever it stands: twelve
 //! lowercase letters and digits (`k3j9x0aq2m7b`), drawn at random (`random`) or made from what names it once and for all
-//! (`made_from`). A workspace's folder and a channel's are named by one (see `layout`), and so is each task (see
-//! `tasks`): unlike a number, such an identifier never reads as a count or a place in a list.
+//! (`made_from`). A workspace's folder and a channel's are named by one (see `layout`), and so is each ticket (see
+//! `tickets`): unlike a number, such an identifier never reads as a count or a place in a list.
 //!
 //! Bytes written in hexadecimal are here too (`hex`, `sha256_hex`, `random_hex`): the one way Polybius writes a
 //! fingerprint, a checksum or a name drawn at random in hexadecimal.

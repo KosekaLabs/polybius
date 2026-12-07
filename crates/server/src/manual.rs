@@ -67,8 +67,8 @@ const TOOL_NOTES: &[(&str, &str)] = tool_notes![
     "edit",
     "delete",
     "requests",
-    "task",
-    "tasks",
+    "ticket",
+    "tickets",
     "time",
     "location",
     "local_prompt",
@@ -160,7 +160,7 @@ pub const PAGES: &[Page] = pages![
     "files",
     "repositories",
     "agents",
-    "tasks",
+    "tickets",
     "commits",
     "approvals",
     "memory",
@@ -329,6 +329,49 @@ pub fn prompt(listing: Option<&Value>, prefix: &str) -> String {
     text.trim_end().to_owned()
 }
 
+/// The fingerprint of Polybius's manual (prose and workspace tool definitions) last told to a workspace's sessions.
+const FINGERPRINT: &str = "manual_fingerprint";
+
+/// A fingerprint of the manual and workspace tool definitions shipped with this version of Polybius.
+pub fn fingerprint() -> String {
+    let listing = crate::agent_tools::every_tool();
+    let text = prompt(Some(&listing), "");
+    crate::ids::sha256_hex(&text)
+}
+
+/// What kept sessions are told when Polybius's manual or workspace tools changed across a restart.
+pub fn renewed() -> String {
+    "Polybius's manual and workspace tools changed with this update (some tools, names or rules may differ from the \
+     copy in your earlier instructions): check the live tool definitions and use `docs` whenever unsure, until your \
+     session process next starts anew."
+        .to_owned()
+}
+
+/// Once the sessions kept through a restart are taken back: for each workspace where the manual's fingerprint changed
+/// since the last start, tells every running session of its agents that the manual and workspace tools changed, then
+/// records the fingerprint of now. Answers how many sessions it reached.
+pub async fn tell_sessions(install: &crate::workspaces::Installation) -> usize {
+    let now = fingerprint();
+    let mut reached = 0;
+    for state in install.all() {
+        let prev = match crate::db::setting(&state.db, FINGERPRINT).await {
+            Ok(prev) => prev,
+            Err(e) => {
+                tracing::warn!("Workspace {}'s manual fingerprint could not be read: {e:?}", state.workspace.id);
+                continue;
+            }
+        };
+        if prev.as_deref() == Some(now.as_str()) {
+            continue;
+        }
+        reached += crate::work::tell_workspace_sessions(state.workspace.id, &renewed()).await;
+        if let Err(e) = crate::db::set_setting(&state.db, FINGERPRINT, Some(&now)).await {
+            tracing::warn!("Workspace {}'s manual fingerprint could not be kept: {e:?}", state.workspace.id);
+        }
+    }
+    reached
+}
+
 /// The `docs` tool, as the tool server lists it.
 pub fn listing() -> Value {
     json!({
@@ -491,5 +534,21 @@ mod tests {
         for card in cards {
             assert!(headings.contains(&card.as_str()), "no section of the settings' pages is called {card}");
         }
+    }
+
+    #[tokio::test]
+    async fn kept_sessions_are_told_once_when_the_manual_changes() {
+        let (state, data, _) = crate::agent_tools::tests::workspace("manual-fingerprint").await;
+        // First start with this build records the fingerprint (0 running sessions here).
+        assert_eq!(tell_sessions(&state.install()).await, 0);
+        assert_eq!(crate::db::setting(&state.db, FINGERPRINT).await.unwrap(), Some(fingerprint()));
+        // Same fingerprint on the next start: nothing changes.
+        assert_eq!(tell_sessions(&state.install()).await, 0);
+        // An older fingerprint from before an update is replaced by the current one.
+        crate::db::set_setting(&state.db, FINGERPRINT, Some("old")).await.unwrap();
+        assert_eq!(tell_sessions(&state.install()).await, 0);
+        assert_eq!(crate::db::setting(&state.db, FINGERPRINT).await.unwrap(), Some(fingerprint()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
