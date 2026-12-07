@@ -90,24 +90,37 @@ fi
 ONLY='^(the first account|a channel is made|the app stays quick|the app reacts quickly)'
 
 # One round of the speed steps on a build, in their comparing mode: each measure it said, as words `name=ms` on one
-# line, in the order the steps said them; none if the run failed or stopped answering (it says why, in this step's
-# log, as tools/e2e-run.sh said it). Its whole output goes to its own file in $RUNS (`NAME`), as it comes. (The lock's
-# descriptor is not passed down: a server left behind never holds it.)
-measure() { # measure NAME SERVER WEB
+# line in MEASURED, in the order the steps said them; empty if the run failed or stopped answering (it says why, in this
+# step's log, as tools/e2e-run.sh said it). Its whole output goes to its own file in $RUNS (`NAME`), as it comes. (The
+# lock's descriptor is not passed down: a server left behind never holds it. Stopped itself, this script forwards TERM
+# to the running e2e-run.sh so its run and children end cleanly.)
+MEASURED=""
+child=""
+stopped=""
+trap 'stopped=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null' INT TERM HUP
+measure() { # measure NAME SERVER WEB -> MEASURED
 	local log="$RUNS/$1.log" code attempt
+	MEASURED=""
 	for attempt in 1 2; do
+		[ -n "$stopped" ] && return
 		POLYBIUS_E2E_COMPARE=1 POLYBIUS_E2E_ONLY="$ONLY" POLYBIUS_SERVER="$2" POLYBIUS_WEB="$3" \
-			"$REPO/tools/e2e-run.sh" "$SPEED_RUN_TIMEOUT" >"$log" 2>&1 9>&-
+			"$REPO/tools/e2e-run.sh" "$SPEED_RUN_TIMEOUT" >"$log" 2>&1 9>&- &
+		child=$!
+		wait "$child"
 		code=$?
+		while kill -0 "$child" 2>/dev/null; do
+			wait "$child"
+			code=$?
+		done
+		child=""
+		[ -n "$stopped" ] && return
 		if [ "$code" -eq 0 ]; then
-			grep -oE 'speed: .*' "$log" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//'
-			echo
+			MEASURED=$(grep -oE 'speed: .*' "$log" | sed 's/^speed: //' | tr ' ' '\n' | grep -E '^[a-z-]+=[0-9]+$' | tr '\n' ' ' | sed 's/ $//')
 			return
 		fi
 		echo "the run $1 (attempt $attempt) in $ENGINE on $2 failed ($code); it ended so ($log):" >&2
 		grep -vE '^\s*$' "$log" | tail -n 15 | sed 's/^/    /' >&2
 	done
-	echo
 }
 
 # Each build's measures over the rounds (`THIS`, `THEN`: name → the times, one a round), and the order this commit
@@ -129,19 +142,35 @@ count() { set -- $1; echo $#; }
 
 # (Each build once, untimed: neither takes the machine's cold start, its files read for the first time. One that fails
 # there would fail its rounds too: not compared.)
-if [ -z "$(measure warm-live "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")" ] ||
-	[ -z "$(measure warm-this "$THIS_SERVER" "$REPO/crates/web/dist")" ]; then
+measure warm-live "$CI/live/target/debug/polybius" "$TREE/crates/web/dist"
+[ -n "$stopped" ] && exit 130
+warm_live=$MEASURED
+warm_this=""
+if [ -n "$warm_live" ]; then
+	measure warm-this "$THIS_SERVER" "$REPO/crates/web/dist"
+	[ -n "$stopped" ] && exit 130
+	warm_this=$MEASURED
+fi
+if [ -z "$warm_live" ] || [ -z "$warm_this" ]; then
 	echo "Not compared: an untimed run failed (above)."
 	exit 1
 fi
 # (Each round's order the other way round from the last's: neither build always runs first.)
 for round in $(seq 1 "$ROUNDS"); do
 	if [ $((round % 2)) -eq 1 ]; then
-		live=$(measure "$round-live" "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
-		this=$(measure "$round-this" "$THIS_SERVER" "$REPO/crates/web/dist")
+		measure "$round-live" "$CI/live/target/debug/polybius" "$TREE/crates/web/dist"
+		[ -n "$stopped" ] && exit 130
+		live=$MEASURED
+		measure "$round-this" "$THIS_SERVER" "$REPO/crates/web/dist"
+		[ -n "$stopped" ] && exit 130
+		this=$MEASURED
 	else
-		this=$(measure "$round-this" "$THIS_SERVER" "$REPO/crates/web/dist")
-		live=$(measure "$round-live" "$CI/live/target/debug/polybius" "$TREE/crates/web/dist")
+		measure "$round-this" "$THIS_SERVER" "$REPO/crates/web/dist"
+		[ -n "$stopped" ] && exit 130
+		this=$MEASURED
+		measure "$round-live" "$CI/live/target/debug/polybius" "$TREE/crates/web/dist"
+		[ -n "$stopped" ] && exit 130
+		live=$MEASURED
 	fi
 	echo "round $round: live ${live:-none}; this ${this:-none} (ms)"
 	keep THEN "$live"
@@ -152,6 +181,7 @@ for round in $(seq 1 "$ROUNDS"); do
 		break
 	fi
 done
+trap - INT TERM HUP
 
 slow=()
 broke=()

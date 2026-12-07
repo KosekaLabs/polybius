@@ -25,7 +25,7 @@ started=$SECONDS
 timeout -k 30 "$OUTSIDE" node crates/web/tests/e2e/app.test.mjs &
 run=$!
 stopped=""
-trap 'stopped=1; kill -TERM -- "-$run" 2>/dev/null' INT TERM HUP
+trap 'stopped=1; kill -TERM -- "-$run" "$run" 2>/dev/null' INT TERM HUP
 wait "$run"
 code=$?
 # (A signal ends `wait` early: wait on until the run has ended.)
@@ -45,6 +45,7 @@ fi
 unset POLYBIUS_E2E_RUN
 left=0
 for environ in /proc/[0-9]*/environ; do
+	[ -r "$environ" ] || continue
 	if tr '\0' '\n' 2>/dev/null <"$environ" | grep -qxF "POLYBIUS_E2E_RUN=$MARK"; then
 		pid=${environ#/proc/}
 		kill -KILL "${pid%/environ}" 2>/dev/null && left=$((left + 1))

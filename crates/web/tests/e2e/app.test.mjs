@@ -19,7 +19,7 @@ import assert from "node:assert/strict"
 import {spawn, execFileSync} from "node:child_process"
 import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, mkdirSync, writeFileSync, chmodSync} from "node:fs"
 import {cpus, tmpdir, networkInterfaces} from "node:os"
-import {join, resolve} from "node:path"
+import {dirname, join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import net from "node:net"
 
@@ -453,7 +453,7 @@ async function test(page, name, body) {
 	try {
 		let callOff
 		const lapsed = new Promise((_, fail) => {
-			callOff = deadline(STEP_AT_MOST_MS, () => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min (its waits for a quiet machine left out): the page or its engine stopped answering`)))
+			callOff = deadline(STEP_AT_MOST_MS, () => fail(new Error(`the step ran past ${STEP_AT_MOST_MS / 60000} min in ${ENGINE} (its waits for a quiet machine left out): the page or its engine stopped answering`)))
 		})
 		await Promise.race([body(), lapsed]).finally(() => callOff())
 		await sleep(100)
@@ -487,6 +487,7 @@ async function test(page, name, body) {
 		const shot = await within(page.send("Page.captureScreenshot", {format: "png"}), 10_000, "the page's picture").catch(() => null)
 		if (shot) {
 			const file = join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure.png")
+			mkdirSync(dirname(file), {recursive: true})
 			writeFileSync(file, Buffer.from(shot.data, "base64"))
 			console.error(`  its picture: ${file}`)
 		}
