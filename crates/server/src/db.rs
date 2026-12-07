@@ -1042,6 +1042,25 @@ Retired: agents no longer ask for this, so nothing was done.'
     ALTER TABLE agent_requests ADD COLUMN replaced_clashed INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE agent_requests ADD COLUMN replaced_by_clashed INTEGER NOT NULL DEFAULT 0;
     "),
+    // 64: each person's pinned and recently visited repository files across all channels (`user_files`).
+    Step::Sql("
+    CREATE TABLE pinned_files (
+        user_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        pinned_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, channel_id, path)
+    );
+    CREATE INDEX pinned_files_by_user ON pinned_files(user_id, pinned_at DESC);
+    CREATE TABLE recent_files (
+        user_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, channel_id, path)
+    );
+    CREATE INDEX recent_files_by_user ON recent_files(user_id, opened_at DESC);
+    "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,

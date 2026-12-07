@@ -49,8 +49,8 @@ pub enum Screen {
     Server,
     /// Searching the workspace (`search.rs`).
     Search,
-    /// The cards waiting for the person to decide (`waiting.rs`).
-    Waiting,
+    /// Pinned and recently visited repository files across all channels (`pinned_files.rs`).
+    Files,
     /// Every list of tickets the person sees (`tickets.rs`).
     Tickets,
 }
@@ -415,10 +415,12 @@ pub struct Store {
     /// The message box whose suggested words show above it, if one's do (one at a time: only a box with the focus
     /// shows them), so that what stands above it makes room (`composer.rs`, `chat.rs`).
     pub pills_in: Signal<Option<DraftKey>>,
-    /// The cards still open that the person may decide, oldest first (`waiting.rs`).
-    pub waiting: Signal<Vec<Message>>,
     /// The open tickets of every list the person sees, each list's in its order (`tickets.rs`).
     pub tickets: Signal<Vec<Ticket>>,
+    /// The signed-in person's pinned and recently visited repository files across all channels (`pinned_files.rs`).
+    pub user_files: Signal<polybius_protocol::UserFiles>,
+    /// Whether the Repo file viewer is currently widened to fill the full stage (`notes.rs`).
+    pub repo_widened: Signal<bool>,
     /// Counts each time the tickets were read again (a list's closed ones read again too, where they show).
     pub tickets_changed: Signal<u64>,
     /// The ticket a link led to (`tickets::go_to`), until Tickets show it: its list's card shows (its closed tickets
@@ -636,8 +638,9 @@ impl Store {
             server_version: create_signal(None),
             update_available: create_signal(false),
             pills_in: create_signal(None),
-            waiting: create_signal(Vec::new()),
             tickets: create_signal(Vec::new()),
+            user_files: create_signal(polybius_protocol::UserFiles::default()),
+            repo_widened: create_signal(false),
             tickets_changed: create_signal(0),
             ticket_target: create_signal(None),
             ticket_pin: create_signal(None),
@@ -835,8 +838,8 @@ impl Store {
                         self.notice.set(None);
                         self.take(workspace, true);
                         self.load_faults();
-                        crate::waiting::load(self);
                         crate::tickets::load(self);
+                        crate::pinned_files::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // What met the session's end waiting for this sign-in goes now (the files it was uploading).
@@ -977,9 +980,9 @@ impl Store {
             Err(e) if e.ends_session() => self.fail(e),
             Err(_) => {}
         }
-        // A card posted or decided while the connection was down is missed no more, nor a ticket.
-        crate::waiting::load(self);
+        // A ticket changed while the connection was down is missed no more.
         crate::tickets::load(self);
+        crate::pinned_files::load(self);
         // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
             self.jobs.set(jobs);
@@ -1072,6 +1075,7 @@ impl Store {
             self.tree.set(Vec::new());
             self.open_path.set(None);
             self.files_repo.set(false);
+            self.repo_widened.set(false);
             self.code.set(CodeView::Files { path: String::new() });
             self.code_rev.set(None);
         }
@@ -1377,7 +1381,6 @@ impl Store {
                 crate::reads::ask_standing(*self);
             }
         }
-        crate::waiting::heard(*self, &event);
         crate::tickets::heard(*self, &event);
         match event {
             Event::MessagePosted { message, root } => {
@@ -1585,6 +1588,7 @@ impl Store {
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::SuggestionsChanged(suggestions) => self.suggestions_off.set(suggestions.off_for_me),
             Event::SearchHistory(past) => self.set_search_history(past),
+            Event::UserFilesChanged(files) => crate::pinned_files::take(*self, files),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();

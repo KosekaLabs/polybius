@@ -69,6 +69,7 @@ const TOOL_NOTES: &[(&str, &str)] = tool_notes![
     "requests",
     "ticket",
     "tickets",
+    "files",
     "time",
     "location",
     "local_prompt",

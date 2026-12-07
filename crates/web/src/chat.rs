@@ -332,18 +332,17 @@ pub fn Sidebar() -> View {
                 // workspaces' menu), as one's own gear ends one's own pill at the bottom.
                 (crate::settings::workspace_button(store))
             }
-            // The server, in a pill of its own under the workspace's, for whoever has its view (an admin, or someone
-            // granted a power over the server).
-            (crate::server::side_pill(store))
-            // Search, a pill of its own: the whole workspace, in a view of the main area (`search.rs`). (Nothing puts
-            // the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the conversation beside
-            // it, does.)
-            (crate::search::side_pill(store))
-            (crate::tickets::side_pill(store))
-            (crate::waiting::side_pill(store))
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
-            div(class="side-heading") {
+            // The workspace's navigation pills scroll alongside Channels and Parties so they glide cleanly behind the
+            // workspace pill at the top and one's own pill at the bottom.
+            div(class="side-nav-pills space-y-1/5") {
+                (crate::server::side_pill(store))
+                (crate::search::side_pill(store))
+                (crate::pinned_files::side_pill(store))
+                (crate::tickets::side_pill(store))
+            }
+            div(class="side-heading pt-2") {
                 span(class="section-label") { (tr("Channels")) (section_count(move || channels.with(Vec::len))) }
                 // Making a channel is a head's.
                 (if may_create.get() {
@@ -1847,7 +1846,7 @@ pub fn Conversation() -> View {
                     return view! {};
                 }
                 untrack(|| {
-                    view! { div(class="absolute inset-x-0 bottom-0 top-[var(--header-height,64px)] flex") { crate::notes::Folder() } }
+                    view! { div(class="relative h-full w-full") { crate::notes::Folder() } }
                 })
             };
             view! {

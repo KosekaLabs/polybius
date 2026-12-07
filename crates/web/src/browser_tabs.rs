@@ -247,8 +247,10 @@ pub fn stage_window(store: Store, agent: Id) -> View {
                 crate::ui::segmented(segments, move || shown.get(), move |id| picked.set(Some(id)), "glass-chip max-w-full", tr("Tabs"))
             };
             let tab = move || shown.get().map_or_else(|| view! {}, |id| untrack(|| tab_view(store, id)));
-            view! {
-                div(class="browser-window glass layered pane", role="region", aria-label=tr("Browser")) {
+            crate::ui::stage_window(
+                "browser-window",
+                tr("Browser"),
+                view! {
                     div(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-2", data-scroll-edges="fade") {
                         div(class="space-y-1") {
                             (choice)
@@ -257,8 +259,8 @@ pub fn stage_window(store: Store, agent: Id) -> View {
                     }
                     div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
                     div(class="pane-blur lower", data-blur="to bottom", aria-hidden="true")
-                }
-            }
+                },
+            )
         } else {
             view! {}
         })
