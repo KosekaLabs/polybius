@@ -110,13 +110,36 @@ function trim(keep) {
 
 // The file the player holds (never let go of while it does).
 let playing = null
+// While the microphone is open (recording a voice message), never suspend or wake the shared AudioContext: on iOS
+// Safari, suspending AudioContext 15 s after pausing playback (SLEEP_AFTER_MS) or decoding audio mid-recording
+// disrupts AVAudioSession and causes MediaRecorder to fire `onstop` spontaneously.
+let recordingActive = false
+const deferredPrepare = new Set()
 
-// Decodes a file ahead (a voice message shown), so that it plays at once.
+// Decodes a file ahead (a voice message shown), so that it plays at once. Deferred while recording.
 function prepare(url) {
 	if (typeof url !== "string" || !url) return
+	if (recordingActive) {
+		if (deferredPrepare.size < 8) deferredPrepare.add(url)
+		return
+	}
 	processor().then((ok) => {
-		if (ok) decode(url)
+		if (ok && !recordingActive) decode(url)
 	})
+}
+
+function setRecording(active) {
+	recordingActive = Boolean(active)
+	if (recordingActive) {
+		if (made) clearTimeout(made._sleep)
+		return
+	}
+	if (made && made._paused) made.rest()
+	if (deferredPrepare.size) {
+		const queued = [...deferredPrepare]
+		deferredPrepare.clear()
+		for (const url of queued) prepare(url)
+	}
 }
 
 class Voice extends EventTarget {
@@ -177,11 +200,12 @@ class Voice extends EventTarget {
 		this.dispatchEvent(new Event(type))
 	}
 
-	// Nothing plays: the audio sleeps a while later, unless something plays again meanwhile.
+	// Nothing plays: the audio sleeps a while later, unless something plays again meanwhile or the microphone is active.
 	rest() {
 		clearTimeout(this._sleep)
+		if (recordingActive) return
 		this._sleep = setTimeout(() => {
-			if (this._paused && context && context.state === "running") context.suspend().catch(() => {})
+			if (!recordingActive && this._paused && context && context.state === "running") context.suspend().catch(() => {})
 		}, SLEEP_AFTER_MS)
 	}
 
@@ -380,7 +404,7 @@ function create() {
 	return made
 }
 
-window.polybiusVoice = {create, prepare}
+window.polybiusVoice = {create, prepare, setRecording}
 
 // Pauses the voice message playing, if one is (an audio file starting: one sound at a time).
 window.polybiusVoicePause = () => {
