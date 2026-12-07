@@ -782,11 +782,11 @@ pub fn SearchView() -> View {
                 }
             }
             div(
-                class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--keyboard-lift, 0px));",
             ) {
                 p(class="sr-only", aria-live="polite") { (said) }
-                div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") { (body) }
+                div(class="mx-auto w-full max-w-[60rem] space-y-2 py-1") { (body) }
             }
             div(
                 class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",

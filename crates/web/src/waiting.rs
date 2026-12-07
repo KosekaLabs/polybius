@@ -96,11 +96,11 @@ pub fn WaitingView() -> View {
                 }
             }
             div(
-                class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
                 aria-live="polite",
             ) {
-                div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") { (body) }
+                div(class="mx-auto w-full max-w-[60rem] space-y-2 py-1") { (body) }
             }
         }
     }

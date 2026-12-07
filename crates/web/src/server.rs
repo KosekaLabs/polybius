@@ -424,10 +424,10 @@ pub fn ServerView() -> View {
             let cards = crate::settings::server_section(store, &powers);
             view! {
                 div(
-                    class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
+                    class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                     style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
                 ) {
-                    div(class="mx-auto w-full max-w-2xl space-y-[var(--space)]") { (cards) }
+                    div(class="mx-auto w-full max-w-2xl space-y-2") { (cards) }
                 }
             }
         })
