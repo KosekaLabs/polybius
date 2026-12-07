@@ -232,7 +232,7 @@ pub fn TicketsView() -> View {
             div(
                 r#ref=page,
                 class="absolute inset-0 overflow-y-auto overflow-x-hidden pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--composer-ramp));",
+                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
             ) {
                 div(class="mx-auto w-full max-w-[60rem] space-y-[var(--space)] py-1") {
                     section(class="glass pane tickets-pane p-2") {

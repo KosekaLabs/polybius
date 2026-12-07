@@ -59,11 +59,9 @@
 	   inset there (styles.css, `.msg-follow`). */
 	--msg-join: var(--space-1-5);
 
-	/* How far a header's blur reaches below it, the message box's above it, and a pane's bar's past it (into what
-	   scrolls under the bar). What scrolls rests just past each. */
-	--header-ramp: calc(var(--space) * 6.4);
-	--composer-ramp: calc(var(--space) * 6.4);
-	--bar-ramp: var(--space-3);
+	/* How far a bar's blur reaches past it into what scrolls under it (the stage's header and footer, the sidebar's
+	   header and footer, a pane's bars, the server's details): one distance everywhere. What scrolls rests just past it. */
+	--blur-distance: calc(var(--space) * 7);
 
 	/* Blur: the backdrop of glass, and the gradients that grow from nothing to it (blur.js reads these). */
 	/* What stands between a file in a text (a pill, a picture, a voice message) and the words beside it: about a space,
@@ -75,9 +73,10 @@
 	--blur-radius: 4px;
 	--blur-saturate: 1.25;
 	--blur: blur(var(--blur-radius)) saturate(var(--blur-saturate));
-	/* How far a blur gradient's fade reaches, in ramps (blur.js): from sharp at the ramp's start to the full blur and
-	   tint at twice its length, so the ramp's own length is where it is half in. */
-	--blur-fade: 2;
+	/* How far a blur gradient's fade reaches, in ramps (blur.js): from sharp at the ramp's start (`--blur-distance`
+	   before the bar) to the full blur and tint at the bar's edge (1 ramp), so what passes behind a bar is fully
+	   blurred from the moment it enters under it. */
+	--blur-fade: 1;
 	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
 	--echo-ramp: 64px;
 	--scroll-edge: 10px;

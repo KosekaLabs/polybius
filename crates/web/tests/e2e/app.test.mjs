@@ -1799,6 +1799,29 @@ async function steps(page) {
 		await page.until(`document.querySelectorAll(".menu-blur.fog-field").length >= 2`, "the conversation's blurs set up")
 		await blursFollowTheMethod(page)
 		await glassIsOneMaterial(page)
+		const shared = await page.eval(`(() => {
+			const probe = document.createElement("div")
+			probe.style.cssText = "position:fixed;left:-99px;top:0;height:var(--blur-distance)"
+			document.body.append(probe)
+			const distance = probe.getBoundingClientRect().height
+			probe.remove()
+			const selectors = [
+				".main-area > .stage-blur.upper",
+				".main-area > .stage-blur.lower",
+				".sidebar-pane .pane-blur.upper",
+				".sidebar-pane .pane-blur.lower",
+			]
+			const ramps = selectors.map((s) => {
+				const el = document.querySelector(s)
+				return el ? parseFloat(getComputedStyle(el).getPropertyValue("--blur-ramp")) : null
+			})
+			return {distance, ramps}
+		})()`)
+		assert.ok(shared.distance >= 64, `expected shared --blur-distance >= 64px, got ${shared.distance}`)
+		assert.ok(
+			shared.ramps.every((r) => r !== null && Math.abs(r - shared.distance) <= 0.5),
+			`expected stage & sidebar upper/lower blurs to share --blur-distance (${shared.distance}px), got ${JSON.stringify(shared.ramps)}`
+		)
 		await page.click('[data-e2e="voice"] .voice-chip-text')
 		await page.until(`!!document.querySelector(".file-preview:not([hidden]) .voice-said-head")`, "the transcript menu")
 		await page.still(".file-preview:not([hidden]) .voice-said")

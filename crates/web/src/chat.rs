@@ -1782,7 +1782,7 @@ pub fn Conversation() -> View {
                     view! {
                         div(
                             class="profile-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance));",
                         ) {
                             div(class="mx-auto w-full max-w-2xl") { (crate::profile::party_profile(store, user)) }
                         }
@@ -1802,7 +1802,7 @@ pub fn Conversation() -> View {
                     view! {
                         div(
                             class="profile-stage details-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance));",
                         ) {
                             div(class="mx-auto w-full max-w-2xl") {
                                 section(class="glass pane p-2") { (crate::channels::channel_settings(store, id)) }
@@ -1823,7 +1823,7 @@ pub fn Conversation() -> View {
                     view! {
                         div(
                             class="profile-stage tickets-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp));",
+                            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance));",
                         ) {
                             (crate::tickets::channel_pane(store, id))
                         }
@@ -1979,7 +1979,7 @@ fn conversation_body(
         div(
             r#ref=list,
             class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-            style="padding-top: calc(var(--header-height, 64px) + var(--header-ramp)); padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
+            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--keyboard-lift, 0px));",
             on:scroll=move |_| {
                 older_ahead();
                 newer_ahead();
@@ -2161,7 +2161,7 @@ pub fn ThreadPanel() -> View {
                             r#ref=list,
                             class="under-bars from-top absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1/2",
                             data-scroll-edges="fade",
-                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--composer-ramp) + var(--keyboard-lift, 0px));",
+                            style="padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--keyboard-lift, 0px));",
                         ) {
                             (root_view)
                             div(class="day-pill glass-chip") {
