@@ -77,8 +77,6 @@
 	   before the bar) to the full blur and tint at the bar's edge (1 ramp), so what passes behind a bar is fully
 	   blurred from the moment it enters under it. */
 	--blur-fade: 1;
-	/* How far past the message box's edge its text's blurred echo takes to reach the full blur (prompt.js). */
-	--echo-ramp: 64px;
 	--scroll-edge: 10px;
 	--scroll-edge-clear: 2px;
 	--scroll-blur: 12px;

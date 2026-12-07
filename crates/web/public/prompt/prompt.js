@@ -99,7 +99,7 @@ const PREVIEW_GAP = 5
 // How long a mouse rests on a chip before its preview shows (milliseconds).
 const HOVER_DELAY = 300
 // How far a finger may move on a chip for its lift to still be a tap (pixels).
-const TAP_SLOP = 10
+const TAP_SLOP = 14
 // How soon a second tap follows the first to make a double tap (milliseconds).
 const DOUBLE_TAP = 350
 
@@ -1130,11 +1130,16 @@ function drawVoice(chip, face, type, file) {
 	bars.setAttribute("aria-valuemax", String(Math.round(seconds)))
 	bars.setAttribute("aria-valuenow", "0")
 	bars.append(line("faint"), line("full"))
-	const speed = part("pbx-voice-speed", "speed", tr("Playback speed"))
-	speed.textContent = "1×"
-	const text = part("pbx-voice-text", "text", tr("Transcript"))
-	text.setAttribute("aria-haspopup", "dialog")
-	text.append(icon("subtitles"))
+	const existingSpeed = type.querySelector('[data-part="speed"]')
+	const speed = existingSpeed || part("pbx-voice-speed", "speed", tr("Playback speed"))
+	if (!existingSpeed) speed.textContent = "1×"
+	const existingText = type.querySelector('[data-part="text"]')
+	const text = existingText || part("pbx-voice-text", "text", tr("Transcript"))
+	if (!existingText) {
+		text.setAttribute("aria-haspopup", "dialog")
+		text.append(icon("subtitles"))
+	}
+	if (chip.hasAttribute("data-previewed")) text.setAttribute("aria-expanded", "true")
 	type.replaceChildren(bars, speed, text)
 }
 
@@ -1193,17 +1198,63 @@ function drawRecording(chip, face, type, file) {
 // or on ⌘/Ctrl+Enter, put back on Escape.
 function drawPreview(preview, file, placed, correct) {
 	if (isVoice(file) || isRecording(file)) {
-		const box = element("div", "voice-said")
-		const scroll = element("div", "voice-said-scroll")
-		const said = element("p", "voice-said-text")
 		const transcript = typeof file.transcript === "string" ? file.transcript.trim() : ""
 		// (Until its transcript is made, what was heard as it was recorded, if anything: never corrected, it is not
 		// the transcript yet.)
 		const heard = typeof file.heard === "string" ? file.heard.trim() : ""
-		said.textContent = transcript || heard || tr("No transcript yet.")
+		const text = transcript || heard || tr("No transcript yet.")
+		const empty = !transcript && !heard
+		const labelText = isRecording(file) ? tr("Recording") : tr("Voice message")
+		const lengthText = isRecording(file) ? file.voice_label || "0:00" : clockText(file.voice_ms / 1000)
+
+		// Update the open voice transcript menu in place whenever it is already mounted so live chunks and the final
+		// timestamped transcript never rebuild the scroll container or jump the reader's scroll position.
+		const existingScroll = preview.querySelector(".voice-said-scroll")
+		const existingSaid = preview.querySelector(".voice-said-text")
+		const existingHead = preview.querySelector(".voice-said-head")
+		if (existingScroll && existingSaid && existingHead) {
+			const atBottom = existingScroll.scrollTop + existingScroll.clientHeight >= existingScroll.scrollHeight - 10
+			const savedScroll = existingScroll.scrollTop
+			const editing = document.activeElement === existingSaid && existingSaid.hasAttribute("data-editable")
+			if (!editing) {
+				if (existingSaid.textContent !== text) existingSaid.textContent = text
+				existingSaid.dataset.shown = transcript
+				existingSaid.toggleAttribute("data-none", empty)
+				existingSaid.classList.toggle("faint", empty)
+				if (correct && transcript) {
+					if (!existingSaid.hasAttribute("data-editable")) {
+						existingSaid.contentEditable = "plaintext-only"
+						if (existingSaid.contentEditable !== "plaintext-only") existingSaid.contentEditable = "true"
+						existingSaid.spellcheck = true
+						existingSaid.setAttribute("data-editable", "")
+						existingSaid.setAttribute("role", "textbox")
+						existingSaid.setAttribute("aria-multiline", "true")
+						existingSaid.setAttribute("aria-label", tr("Transcript"))
+					}
+				} else if (existingSaid.hasAttribute("data-editable")) {
+					existingSaid.removeAttribute("contenteditable")
+					existingSaid.removeAttribute("data-editable")
+					existingSaid.removeAttribute("role")
+					existingSaid.removeAttribute("aria-multiline")
+					existingSaid.removeAttribute("aria-label")
+				}
+			}
+			const headLabel = existingHead.firstElementChild
+			const headLength = existingHead.querySelector(".voice-said-length")
+			if (headLabel && headLabel.textContent !== labelText) headLabel.textContent = labelText
+			if (headLength && headLength.textContent !== lengthText) headLength.textContent = lengthText
+			if (atBottom) existingScroll.scrollTop = existingScroll.scrollHeight
+			else existingScroll.scrollTop = savedScroll
+			return
+		}
+
+		const box = element("div", "voice-said")
+		const scroll = element("div", "voice-said-scroll")
+		const said = element("p", "voice-said-text")
+		said.textContent = text
 		said.dataset.shown = transcript
-		said.toggleAttribute("data-none", !transcript && !heard)
-		if (!transcript && !heard) said.classList.add("faint")
+		said.toggleAttribute("data-none", empty)
+		if (empty) said.classList.add("faint")
 		if (correct && transcript) {
 			said.contentEditable = "plaintext-only"
 			if (said.contentEditable !== "plaintext-only") said.contentEditable = "true"
@@ -1216,9 +1267,9 @@ function drawPreview(preview, file, placed, correct) {
 		scroll.append(said)
 		const head = element("div", "voice-said-head")
 		const label = element("span")
-		label.textContent = isRecording(file) ? tr("Recording") : tr("Voice message")
+		label.textContent = labelText
 		const length = element("span", "voice-said-length")
-		length.textContent = isRecording(file) ? file.voice_label || "0:00" : clockText(file.voice_ms / 1000)
+		length.textContent = lengthText
 		head.append(label, length)
 		box.append(scroll, head)
 		preview.replaceChildren(box)
@@ -1554,67 +1605,6 @@ function cssNumber(style, name, fallback) {
 	return Number.isFinite(value) ? value : fallback
 }
 
-function setPrefixed(node, property, value) {
-	node.style.setProperty(`-webkit-${property}`, value)
-	node.style.setProperty(property, value)
-}
-
-// The steps of blur of a band, as shares of the glass's full blur: the first sharp, as the text is at the edge, and
-// finer ones near it, where the eye sees a step most. Fewer in Firefox and the browsers made from it, which draw a
-// blurred copy slowly: each step is a copy of the whole text, laid out and blurred again at every key typed.
-const GECKO = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("-moz-appearance", "none")
-const ECHO_STEPS = GECKO ? [0, 0.07, 0.3, 1] : [0, 0.02, 0.07, 0.16, 0.3, 0.5, 0.75, 1]
-// The blur grows slowly from the edge, then faster (its share of the full blur is the distance's share to this power),
-// over its ramp (`--echo-ramp`), so it starts all but unseen.
-const ECHO_EASE = 2.4
-
-// How far from the edge the blur reaches its full strength, in px.
-function echoRamp(style) {
-	return Math.max(cssNumber(style, "--echo-ramp", 80), 1)
-}
-
-// Where each step of a band shows, in px from the box's edge (`direction`: away from the box), the text going on
-// `reach` px past it: the blur grows along the eased ramp up to `cap`, each step shown whole where the blur is its own,
-// and crossing into the next on the way to the next's. The last stays on to the band's end, past the text's.
-function echoPlan(reach, cap, ramp) {
-	const at = ECHO_STEPS.map((share) => Math.min(ramp * share ** (1 / ECHO_EASE), reach))
-	const px = (value) => `${value.toFixed(2)}px`
-	return ECHO_STEPS.map((share, index) => {
-		const before = at[index - 1]
-		const after = at[index + 1]
-		let stops
-		if (index === 0) stops = `#000 0px, transparent ${px(after)}`
-		else if (after === undefined) stops = `transparent ${px(before)}, #000 ${px(at[index])}`
-		else stops = `transparent ${px(before)}, #000 ${px(at[index])}, transparent ${px(after)}`
-		return {radius: share * cap, stops}
-	})
-}
-
-// A band's steps, each a copy of the text in its window, blurred and masked to its stretch (prompt.css, `.pbx-echo`).
-function buildEcho(band) {
-	return ECHO_STEPS.map(() => {
-		const step = element("div", "pbx-echo-step")
-		const pane = element("div", "pbx-echo-window")
-		const copy = element("div", "pbx-echo")
-		pane.append(copy)
-		step.append(pane)
-		band.append(step)
-		return {step, pane, copy}
-	})
-}
-
-// Paints a band for text going on `reach` px past the edge: each step's blur and its stretch.
-function paintEcho(state, reach, style) {
-	if (reach === state.reach) return
-	state.reach = reach
-	const cap = cssNumber(style, "--blur-radius", 8)
-	echoPlan(reach, cap, echoRamp(style)).forEach((part, index) => {
-		const {step, pane} = state.steps[index]
-		pane.style.filter = part.radius > 0 ? `blur(${part.radius.toFixed(2)}px)` : ""
-		setPrefixed(step, "mask-image", `linear-gradient(${state.direction}, ${part.stops})`)
-	})
-}
-
 // ====================================================================================================================
 // A box.
 // ====================================================================================================================
@@ -1652,8 +1642,12 @@ function mount(host, options) {
 	const glass = element("div", "pbx-glass")
 	const editor = element("div", "pbx-editor")
 	const placeholder = element("div", "pbx-placeholder")
-	const bandTop = element("div", "pbx-band pbx-band-top")
-	const bandBottom = element("div", "pbx-band pbx-band-bottom")
+	// Single-pass `blur.js` edge bands (same method as the stage): siblings of `.pbx-layer`, shown only on an edge with
+	// hidden scrolled text (`data-more-above` / `data-more-below`).
+	const blurTop = element("div", "pbx-blur pbx-blur-top fog-band")
+	blurTop.setAttribute("data-blur", "to top")
+	const blurBottom = element("div", "pbx-blur pbx-blur-bottom fog-band")
+	blurBottom.setAttribute("data-blur", "to bottom")
 	const caret = element("div", "pbx-caret")
 	// Attach and record, side by side (in the bubble look, record at the end, in the send button's place while there is
 	// nothing to send); while a voice message is recorded, its pill (pause, resume) takes the record button's place,
@@ -1679,8 +1673,8 @@ function mount(host, options) {
 	sendBar.append(element("span", "pbx-sendbar-line"))
 
 	placeholder.textContent = placeholderText
-	for (const decoration of [placeholder, bandTop, bandBottom, caret]) decoration.setAttribute("aria-hidden", "true")
-	for (const band of [bandTop, bandBottom]) band.inert = true
+	for (const decoration of [placeholder, blurTop, blurBottom, caret]) decoration.setAttribute("aria-hidden", "true")
+	for (const band of [blurTop, blurBottom]) band.inert = true
 	recording.type = "button"
 	recording.hidden = true
 	recording.append(recordingGlyph, recordingTime)
@@ -1718,15 +1712,18 @@ function mount(host, options) {
 	// pills themselves are left out of the keyboard's order: Tab takes the likeliest).
 	const suggestSaid = element("div", "pbx-said")
 	suggestSaid.setAttribute("aria-live", "polite")
+	const sendBarPull = element("div", "pbx-sendbar-pull")
+	sendBarPull.setAttribute("aria-hidden", "true")
+	sendBarPull.hidden = true
 	root.append(
 		glass,
 		layer,
-		bandTop,
-		bandBottom,
+		blurTop,
+		blurBottom,
 		tools,
 		...(bubble ? [recordButton] : []),
 		send,
-		...(bubble && takesFiles ? [sendBar] : [])
+		...(bubble && takesFiles ? [sendBar, sendBarPull] : [])
 	)
 	root.toggleAttribute("data-touch", touchTyping())
 	root.append(suggestRow, suggestSaid, mentions, preview)
@@ -1777,19 +1774,8 @@ function mount(host, options) {
 	let breath = "a"
 	let drawsCaret = false // Polybius's own keyboard types here: the box draws its caret on a touch screen too
 	let scrollEdge = null // how far inside the editor's edges the caret is kept (its padding, read once)
-	let depthPx = 0 // how far the text goes on past the box's edges while it scrolls (--pbx-fade-depth)
-	// How far the text reaches past the box's edges now: past it, it is under the bands' blur.
-	const reach = () => (root.hasAttribute("data-overflows") ? depthPx : 0)
-
-	// The bands' echo of the text: where each band's window starts, from the editor's top (`offset`, measured at each
-	// layout), whether the copies want the text again (`echoStale`), and the frame that brings it.
-	const bandStates = [
-		{band: bandTop, direction: "to top", steps: buildEcho(bandTop), reach: -1, offset: 0},
-		{band: bandBottom, direction: "to bottom", steps: buildEcho(bandBottom), reach: -1, offset: 0},
-	]
-	let echoStale = true
-	let echoFrame = 0
-
+	let barPullFadeTimer = 0
+	let barPullHideTimer = 0
 	const cleanups = []
 	const listen = (target, type, handler, capture = false) => {
 		target.addEventListener(type, handler, capture)
@@ -2486,10 +2472,30 @@ function mount(host, options) {
 
 	// ---- Chips: the preview of a file, on hover (a mouse resting on it) or a tap -----------------------------------
 
+	function findMatchingChip(file) {
+		if (!file) return null
+		const id = file.id != null ? String(file.id) : null
+		const key = file.key != null ? String(file.key) : null
+		for (const chip of editor.querySelectorAll(".pbx-chip")) {
+			const candidate = chip[FILE]
+			if (!candidate) continue
+			if (candidate === file) return chip
+			if (id && candidate.id != null && String(candidate.id) === id) return chip
+			if (key && candidate.key != null && String(candidate.key) === key) return chip
+		}
+		if (isRecording(file)) {
+			return editor.querySelector(".pbx-rec-chip") || null
+		}
+		return null
+	}
+
 	function showPreview(chip) {
 		clearTimeout(previewTimer)
 		if (destroyed || !editor.contains(chip) || !chip[FILE]) return
-		if (previewed && previewed !== chip) previewed.removeAttribute("data-previewed")
+		if (previewed && previewed !== chip) {
+			previewed.removeAttribute("data-previewed")
+			previewed.querySelector('[data-part="text"]')?.removeAttribute("aria-expanded")
+		}
 		previewed = chip
 		previewedFile = chip[FILE]
 		chip.setAttribute("data-previewed", "")
@@ -2571,11 +2577,20 @@ function mount(host, options) {
 		preview.replaceChildren()
 	}
 
-	// After a change: a chip gone takes its preview with it, a chip drawn again (its upload done) redraws it.
+	// After a change: if a chip was rebuilt (e.g. setContent/upload/transcript update), rebind to the replacement chip
+	// for the same file so an open voice transcript window stays open in place; only close if the file is truly gone.
 	function refreshPreview() {
 		if (!previewed) return
-		if (!editor.contains(previewed)) hidePreview()
-		else if (previewed[FILE] !== previewedFile) showPreview(previewed)
+		if (!editor.contains(previewed)) {
+			const match = findMatchingChip(previewedFile)
+			if (match) {
+				showPreview(match)
+				return
+			}
+			hidePreview()
+		} else if (previewed[FILE] !== previewedFile) {
+			showPreview(previewed)
+		}
 	}
 
 	// The preview stands right over its chip's line (over the box's top when the chip is scrolled above it), centred
@@ -2821,25 +2836,28 @@ function mount(host, options) {
 		return start
 	}
 
-	// Whether the text is longer than the box shows, so that it scrolls: it then goes on past the box's edges, under
-	// the bands' blur (prompt.css).
+	// Whether the text is longer than the box shows, and which edges have hidden scrolled text beyond them: each active
+	// edge shows its single-pass `blur.js` band and soft edge fade (prompt.css).
 	function markOverflow() {
 		const overflows = editor.scrollHeight > editor.clientHeight + 1
-		if (overflows !== root.hasAttribute("data-overflows")) {
-			scrollEdge = null
-			scheduleEcho()
-		}
+		const moreAbove = overflows && editor.scrollTop > 1
+		const moreBelow = overflows && editor.scrollTop + editor.clientHeight < editor.scrollHeight - 1
+		if (overflows !== root.hasAttribute("data-overflows")) scrollEdge = null
 		root.toggleAttribute("data-overflows", overflows)
+		root.toggleAttribute("data-more-above", moreAbove)
+		root.toggleAttribute("data-more-below", moreBelow)
 	}
 
-	// Scrolls the text just enough that the caret is in full view, inside the box, clear of the blur past its edges by
-	// the text's own inset (the editor's padding, which reaches past the box by as much as the blur). Whether it
-	// scrolled.
+	// Scrolls the text just enough that the caret is in full view, inside the box, clear of the blurred edges when
+	// scrolling. Whether it scrolled.
 	function keepInView(spot) {
 		if (editor.scrollHeight <= editor.clientHeight) return false
 		const view = editor.getBoundingClientRect()
 		// (Read once: a style read at every frame of typing made the browser work out the page's styles again.)
-		if (scrollEdge === null) scrollEdge = parseFloat(getComputedStyle(editor).paddingTop) || 10
+		if (scrollEdge === null) {
+			const pad = parseFloat(getComputedStyle(editor).paddingTop) || 10
+			scrollEdge = root.hasAttribute("data-overflows") ? Math.max(pad, 28) : pad
+		}
 		const edge = scrollEdge
 		let delta = 0
 		if (spot.top < view.top + edge) delta = spot.top - (view.top + edge)
@@ -2847,7 +2865,11 @@ function mount(host, options) {
 		if (Math.abs(delta) < 0.5) return false
 		const before = editor.scrollTop
 		editor.scrollTop += delta
-		return editor.scrollTop !== before
+		if (editor.scrollTop !== before) {
+			markOverflow()
+			return true
+		}
+		return false
 	}
 
 	// Places the drawn caret where the selection is (scrolling the text to it first with `follow`), or hides it where the
@@ -2871,9 +2893,7 @@ function mount(host, options) {
 		}
 		if ((follow || reveal) && keepInView(spot)) spot = caretSpot(state, offset)
 		const view = editor.getBoundingClientRect()
-		// (Within the box's own edges, not the text's: past them, the text is under the bands' blur.)
-		const past = reach()
-		if (spot.top < view.top + past - 1 || spot.top + spot.height > view.bottom - past + 1) return hideCaret()
+		if (spot.top < view.top - 1 || spot.top + spot.height > view.bottom + 1) return hideCaret()
 		const box = root.getBoundingClientRect()
 		caretSeen = {root: [box.width, box.height], editor: [view.width, view.height]}
 		// Never past the text's own sides: a space where a line wraps hangs past the right one (and a browser may
@@ -3030,102 +3050,23 @@ function mount(host, options) {
 
 	listen(window, "polybius-keyboard", applyInputMode)
 
-	// ---- The bands' echo: the text again in each step, set as the editor sets it, following its scroll ------------
-
-	// Where each band's window stands from the editor's top, and the editor's padding and width on every copy: read at
-	// each layout, and whenever the text changed (its height may have).
-	function measureEcho() {
-		const box = root.getBoundingClientRect()
-		const text = editor.getBoundingClientRect()
-		const top = text.top - box.top - root.clientTop
-		// The top band's window ends at the box's top edge, as deep as the band; the bottom one's starts at its bottom
-		// edge.
-		bandStates[0].offset = top + (bandStates[0].steps[0]?.pane.offsetHeight || 2 * depthPx)
-		bandStates[1].offset = top - root.clientHeight
-		const style = getComputedStyle(editor)
-		const padding = `${style.paddingTop} ${style.paddingRight} ${style.paddingBottom} ${style.paddingLeft}`
-		const width = `${editor.offsetWidth}px`
-		for (const state of bandStates) {
-			for (const {copy} of state.steps) {
-				if (copy.style.padding !== padding) copy.style.padding = padding
-				if (copy.style.width !== width) copy.style.width = width
-			}
-		}
-	}
-
-	// Each copy where the text is now, as it scrolls (in the scroll's own event, so that it keeps up with it).
-	function placeEcho() {
-		const scrolled = editor.scrollTop
-		for (const state of bandStates) {
-			const shift = `translateY(${(state.offset - scrolled).toFixed(2)}px)`
-			for (const {copy} of state.steps) copy.style.transform = shift
-		}
-	}
-
-	// The echo brought up to date: only while the text scrolls past the edges (the bands show nothing otherwise).
-	function refreshEcho() {
-		if (destroyed || !root.hasAttribute("data-overflows")) return
-		if (echoStale) {
-			echoStale = false
-			const html = editor.innerHTML
-			for (const state of bandStates) for (const {copy} of state.steps) copy.innerHTML = html
-		}
-		measureEcho()
-		placeEcho()
-	}
-
-	function scheduleEcho() {
-		if (echoFrame || destroyed) return
-		echoFrame = requestAnimationFrame(() => {
-			echoFrame = 0
-			refreshEcho()
-		})
-	}
-
-	if (typeof MutationObserver === "function") {
-		const changes = new MutationObserver(() => {
-			echoStale = true
-			scheduleEcho()
-		})
-		changes.observe(editor, {childList: true, subtree: true, characterData: true, attributes: true})
-		cleanups.push(() => changes.disconnect())
-	}
-
-	// ---- Layout: the text's insets, the bands and the caret follow every change of size, in the same frame ---------
+	// ---- Layout: the text's insets, overflow blur edges and the caret follow every change of size, in the same frame
 
 	// (`entries`: the sizes the observer saw change, when it calls; none when called for a change it cannot see.)
 	function layout(entries) {
 		if (destroyed) return
 		const left = takesFiles ? tools.offsetWidth || 64 : 0
 		const value = `${left}px`
-		// (Whether the text moved inside the box: its insets, or where its blurred edges begin.)
+		// (Whether the text moved inside the box: its insets, or whether it scrolls.)
 		let moved = false
 		if (root.style.getPropertyValue("--pbx-left") !== value) {
 			root.style.setProperty("--pbx-left", value)
 			moved = true
 		}
-		const flat = editor.clientHeight === 0
 		// (Its size changed: whether its text scrolls may have too, its stylesheet just in, say.)
 		const overflowed = root.hasAttribute("data-overflows")
 		markOverflow()
 		if (root.hasAttribute("data-overflows") !== overflowed) moved = true
-		const style = getComputedStyle(root)
-		// How far the text goes on past the box's edges: two lines, and never less than the blur needs to grow to its
-		// full strength. Its echo in the bands goes on twice as far, melting into the conversation (prompt.css).
-		const full = echoRamp(style)
-		const line = parseFloat(getComputedStyle(editor).lineHeight) || 24
-		depthPx = Math.max(Math.round(line * 2), Math.ceil(full) + 4)
-		const depth = `${depthPx}px`
-		if (root.style.getPropertyValue("--pbx-fade-depth") !== depth) {
-			root.style.setProperty("--pbx-fade-depth", depth)
-			scrollEdge = null
-			moved = true
-		}
-		for (const state of bandStates) {
-			state.band.hidden = flat
-			if (!flat) paintEcho(state, depthPx, style)
-		}
-		refreshEcho()
 		// The caret, placed again only if it was not placed against these sizes already, in this frame's caret work (a
 		// key that adds a line places it, then the box grows to that line): its reads are done once a frame.
 		if (moved || !placedAgainst(entries)) placeCaret(false)
@@ -3696,8 +3637,8 @@ function mount(host, options) {
 		if (!chip || !editor.contains(chip)) return
 		// A tap on a chip leaves the caret (and a phone's keyboard) where they are.
 		if (lastPointer !== "mouse") event.preventDefault()
-		// Press alone does nothing yet: moving past the threshold lifts and drags the chip, and only a press and release
-		// without moving triggers the chip's own action (play, seek, speed, transcript, preview).
+		// Press alone does nothing yet: moving past the threshold (or holding on touch) lifts and drags the chip, and
+		// only a press and release without moving triggers the chip's own action (play, seek, speed, transcript, preview).
 		if (event.button === 0 && event.isPrimary !== false && movable(chip)) {
 			// (A mouse pressed on a chip selects no text and drags nothing of the browser's: it may move it.)
 			if (lastPointer === "mouse") event.preventDefault()
@@ -4062,10 +4003,12 @@ function mount(host, options) {
 	listen(editor, "touchend", (event) => {
 		const tapped = touch
 		touch = null
-		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
+		if (!tapped || event.touches.length) return
+		const targetChip = editor.contains(tapped.chip) ? tapped.chip : findMatchingChip(tapped.chip)
+		if (!targetChip) return
 		if (event.cancelable !== false) event.preventDefault()
 		blockClick()
-		activateChip(tapped.chip, tapped.part, tapped.x, tapped.shown, true)
+		activateChip(targetChip, tapped.part, tapped.x, tapped.shown, true)
 	})
 	listen(editor, "touchcancel", () => {
 		touch = null
@@ -4229,7 +4172,7 @@ function mount(host, options) {
 			else hidePreview()
 		}
 		scheduleCaret(false)
-		if (root.hasAttribute("data-overflows")) placeEcho()
+		markOverflow()
 	})
 	listen(window, "resize", () => {
 		scrollEdge = null
@@ -4282,50 +4225,182 @@ function mount(host, options) {
 
 	// ---- Events: the buttons, which never take the focus from the text ---------------------------------------------
 
-	// The send bar: a swipe up past `BAR_SEND` pixels sends, as two taps within `BAR_TAPS` ms do (a tap moves less
-	// than `BAR_SLOP`); a screen reader's activation (a click with no finger) sends at once.
+	// The send bar (when the keyboard is retracted): a swipe up past `BAR_SEND` pixels, a quick flick up, or two taps
+	// within `BAR_TAPS` ms sends (with the same smooth compositor-only accent pull glow as the keyboard's bar); a screen
+	// reader's activation (a click with no finger) sends at once.
 	const BAR_SEND = 24
-	const BAR_SLOP = 8
+	const BAR_PULL = 80
+	const BAR_SLOP = 12
 	const BAR_TAPS = 400
-	let barHold = null // {pointer, y, armed}
+	const BAR_FLICK_MIN = 14
+	const BAR_FLICK_SPEED = 0.35
+	const BAR_FLICK_MS = 120
+	let barHold = null // {pointer, y, armed, pulled, trail}
 	let barTapped = 0
+	const clearBarPullTimers = () => {
+		clearTimeout(barPullFadeTimer)
+		clearTimeout(barPullHideTimer)
+		barPullFadeTimer = 0
+		barPullHideTimer = 0
+	}
+	const settleBarPull = (sent) => {
+		clearBarPullTimers()
+		if (sent) {
+			sendBarPull.removeAttribute("data-settling")
+			sendBarPull.hidden = false
+			sendBarPull.style.opacity = "1"
+			sendBarPull.style.transform = "translateY(0px)"
+			sendBarPull.setAttribute("data-sent", "")
+		}
+		if (sendBarPull.hidden) return
+		sendBarPull.setAttribute("data-settling", "")
+		barPullFadeTimer = setTimeout(
+			() => {
+				barPullFadeTimer = 0
+				sendBarPull.style.opacity = "0"
+				sendBarPull.style.transform = "translateY(16px)"
+				barPullHideTimer = setTimeout(() => {
+					barPullHideTimer = 0
+					if (barHold?.pulled) return
+					sendBarPull.hidden = true
+					sendBarPull.removeAttribute("data-settling")
+					sendBarPull.removeAttribute("data-sent")
+					sendBarPull.style.removeProperty("transform")
+				}, 300)
+			},
+			sent ? 110 : 0
+		)
+	}
 	const barSend = () => {
 		barTapped = 0
-		if (canSend()) submit()
+		if (!canSend()) {
+			settleBarPull(false)
+			return
+		}
+		settleBarPull(true)
+		submit()
 	}
+	const barFlicked = (hold, y, now) => {
+		if (!Number.isFinite(y) || !hold.trail?.length) return false
+		const from = hold.trail.find((point) => now - point.time <= BAR_FLICK_MS)
+		if (!from) return false
+		const way = from.y - y
+		const took = now - from.time
+		return took >= 8 && way >= BAR_FLICK_MIN && way / took >= BAR_FLICK_SPEED
+	}
+	const barMove = (y) => {
+		if (!barHold || !Number.isFinite(y)) return
+		const now = Date.now()
+		barHold.trail.push({y, time: now})
+		if (barHold.trail.length > 12) barHold.trail.shift()
+		const up = barHold.y - y
+		const amount = clamp(up / BAR_PULL, 0, 1)
+		sendBar.style.setProperty("--pbx-pull", amount.toFixed(3))
+		if (up >= 6) {
+			if (!barHold.pulled) {
+				barHold.pulled = true
+				clearBarPullTimers()
+				sendBarPull.removeAttribute("data-settling")
+				sendBarPull.removeAttribute("data-sent")
+				sendBarPull.hidden = false
+			}
+			sendBarPull.style.opacity = String(canSend() ? amount : amount * 0.3)
+			sendBarPull.style.transform = `translateY(${((1 - amount) * 16).toFixed(1)}px)`
+		}
+		const armed = up >= BAR_SEND
+		if (armed !== barHold.armed) {
+			barHold.armed = armed
+			sendBar.toggleAttribute("data-armed", armed)
+		}
+	}
+	listen(
+		sendBar,
+		"touchstart",
+		(event) => {
+			if (event.cancelable) event.preventDefault()
+		},
+		{passive: false}
+	)
 	listen(sendBar, "pointerdown", (event) => {
 		event.preventDefault()
-		barHold = {pointer: event.pointerId, y: event.clientY, armed: false}
+		clearBarPullTimers()
+		const at = Date.now()
+		barHold = {pointer: event.pointerId, y: event.clientY, armed: false, pulled: false, trail: [{y: event.clientY, time: at}]}
+		sendBar.setAttribute("data-active", "")
 		try {
 			sendBar.setPointerCapture(event.pointerId)
 		} catch {}
 	})
 	listen(sendBar, "pointermove", (event) => {
 		if (!barHold || event.pointerId !== barHold.pointer) return
-		const armed = barHold.y - event.clientY >= BAR_SEND
-		if (armed !== barHold.armed) {
-			barHold.armed = armed
-			sendBar.toggleAttribute("data-armed", armed)
-		}
+		barMove(event.clientY)
 	})
 	const barLift = (event, cancelled) => {
-		if (!barHold || event.pointerId !== barHold.pointer) return
+		if (!barHold || (event.pointerId != null && event.pointerId !== barHold.pointer)) return
 		const hold = barHold
 		barHold = null
+		sendBar.removeAttribute("data-active")
 		sendBar.removeAttribute("data-armed")
-		if (cancelled) return
-		const up = hold.y - (Number.isFinite(event.clientY) ? event.clientY : hold.y)
-		if (up >= BAR_SEND) {
+		sendBar.style.removeProperty("--pbx-pull")
+		if (cancelled) {
+			settleBarPull(false)
+			return
+		}
+		const y = Number.isFinite(event.clientY) ? event.clientY : hold.y
+		const up = hold.y - y
+		const now = Date.now()
+		if (up >= BAR_SEND || barFlicked(hold, y, now)) {
 			barSend()
 			return
 		}
-		if (Math.abs(up) > BAR_SLOP) return
-		const now = Date.now()
-		if (barTapped && now - barTapped <= BAR_TAPS) barSend()
-		else barTapped = now
+		if (Math.abs(up) > BAR_SLOP) {
+			settleBarPull(false)
+			return
+		}
+		if (barTapped && now - barTapped <= BAR_TAPS) {
+			barSend()
+			return
+		}
+		barTapped = now
+		settleBarPull(false)
 	}
 	listen(sendBar, "pointerup", (event) => barLift(event, false))
 	listen(sendBar, "pointercancel", (event) => barLift(event, true))
+	// Page-level lift recovery in case iOS Safari delivers pointerup/touchend outside `sendBar`.
+	listen(
+		document,
+		"pointerup",
+		(event) => {
+			if (barHold && event.pointerId === barHold.pointer && !sendBar.contains(event.target)) barLift(event, false)
+		},
+		true
+	)
+	listen(
+		document,
+		"pointercancel",
+		(event) => {
+			if (barHold && event.pointerId === barHold.pointer && !sendBar.contains(event.target)) barLift(event, true)
+		},
+		true
+	)
+	listen(
+		document,
+		"touchend",
+		(event) => {
+			if (!barHold || event.touches?.length) return
+			const lifted = event.changedTouches?.[0]
+			barLift({clientY: lifted?.clientY}, false)
+		},
+		true
+	)
+	listen(
+		document,
+		"touchcancel",
+		() => {
+			if (barHold) barLift({}, true)
+		},
+		true
+	)
 	listen(sendBar, "click", (event) => {
 		event.preventDefault()
 		if (event.detail === 0) barSend()
@@ -4668,7 +4743,7 @@ function mount(host, options) {
 			if (destroyed || recordingFile !== file) return
 			recordingFile = null
 			removeFile(file.key)
-		}, 8000)
+		}, 30000)
 	}
 
 	function updateFile(key, patch) {
@@ -4929,11 +5004,11 @@ function mount(host, options) {
 		hidePreview()
 		endLift()
 		cancelAnimationFrame(caretFrame)
-		cancelAnimationFrame(echoFrame)
 		clearTimeout(typingTimer)
 		clearTimeout(swallowTimer)
 		clearTimeout(finishTimer)
 		clearTimeout(suggestTimer)
+		clearBarPullTimers()
 		stopWaiting()
 		sizes.disconnect()
 		for (const cleanup of cleanups.splice(0)) cleanup()

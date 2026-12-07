@@ -589,10 +589,9 @@ const BLUR_PROBLEMS = `((within) => {
 		else if ((stops[1] || "to bottom") !== direction) problems.push(what + ": its layer fades in " + (stops[1] || "to bottom") + ", not " + direction)
 		else if (Math.abs(px(stops[2]) - ramp) > 1) problems.push(what + ": its layer is opaque at " + stops[2] + " px, not at its ramp's end")
 	}
-	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The keyboard's pull is
-	// a glow, made see-through at each move: a field's layers under it would blur nothing. The whiteboard's own styles,
-	// Excalidraw's, loaded once a canvas opened, are its library's, not Polybius's.)
-	const allowed = /fog-|\\.pkb-pull|^\\.excalidraw\\b/
+	// No blur gradient made by hand: a backdrop filter under a mask, outside blur.js's classes. (The whiteboard's own
+	// styles, Excalidraw's, loaded once a canvas opened, are its library's, not Polybius's.)
+	const allowed = /fog-|^\\.excalidraw\\b/
 	const walk = (rules) => {
 		for (const rule of rules) {
 			if (rule.cssRules) walk(rule.cssRules)
@@ -1259,39 +1258,31 @@ async function steps(page) {
 		}
 	})
 
-	// Past the box's edges, a text that scrolls goes on only as its blurred echo: the sharp text is cut at the edges, and
-	// nothing there is a backdrop blur of the text alone, whose layers each laid a blurred copy over the sharp text and
-	// piled up into a white glow on a dark theme. The echo holds the text and follows it as it scrolls.
-	await test(page, "a long text in the box goes on past its edges as a blurred echo, never a glow", async () => {
+	// Past the box's top and bottom edges, scrolling text fades cleanly inside `.pbx-layer` under two sibling `blur.js`
+	// bands (`.pbx-blur.fog-band`) — the exact same single-pass method as the stage, with zero DOM echo copies and no
+	// nested masks (eliminating iOS WebKit's magenta edge artifact).
+	await test(page, "a long text in the box uses blur.js bands at overflowing edges with no echo copies", async () => {
 		await page.click(".pbx-editor")
 		const long = Array.from({length: 24}, (_, i) => `Line ${i + 1} of a long message that scrolls in the box.`).join(" ")
 		await page.send("Input.insertText", {text: long})
-		await page.until(`!!document.querySelector(".pbx[data-overflows]")`, "the text scrolling in the box")
+		await page.until(`!!document.querySelector(".pbx[data-overflows][data-more-above]")`, "the text scrolling in the box")
 		const check = `(() => {
 			const box = document.querySelector(".pbx[data-overflows]")
-			const editor = box.querySelector(".pbx-editor")
 			const layer = box.querySelector(".pbx-layer")
-			const bands = [...box.querySelectorAll(".pbx-band")]
-			const copies = [...box.querySelectorAll(".pbx-echo")]
+			const bands = [...box.querySelectorAll(".pbx-blur")]
 			const problems = []
 			if (getComputedStyle(layer).overflowY !== "clip") problems.push("the sharp text is not cut at the box's edges")
-			if (bands.length !== 2 || bands.some((b) => layer.contains(b))) problems.push("the bands are not beside the text's layer")
-			for (const node of box.querySelectorAll(".pbx-band, .pbx-band *")) {
-				const filter = getComputedStyle(node).backdropFilter || getComputedStyle(node).webkitBackdropFilter
-				if (filter && filter !== "none") problems.push("a backdrop blur in a band: " + node.className)
-			}
-			if (!copies.length || copies.some((c) => c.textContent !== editor.textContent)) problems.push("the echo is not the text")
-			const top = editor.getBoundingClientRect().top - editor.scrollTop
-			for (const copy of copies) {
-				const off = Math.abs(copy.getBoundingClientRect().top - top)
-				if (off > 1) problems.push("a copy stands " + off.toFixed(1) + " px off the text")
-			}
+			if (bands.length !== 2 || bands.some((b) => layer.contains(b))) problems.push("the two blur bands are not siblings beside .pbx-layer")
+			if (bands.some((b) => !b.classList.contains("fog-field") || !b.classList.contains("fog-band"))) problems.push("the box blur bands are not wired by blur.js")
+			if (box.querySelector(".pbx-echo, .pbx-band")) problems.push("legacy .pbx-echo/.pbx-band nodes still exist")
 			return problems.join("; ") || "ok"
 		})()`
-		await page.until(`${check} === "ok"`, "the echo, at the end of the text")
+		await page.until(`${check} === "ok"`, "the blur.js bands, at the end of the text")
+		await blursFollowTheMethod(page, ".pbx")
 		await page.eval(`(() => { const e = document.querySelector(".pbx-editor"); e.scrollTop = Math.floor(e.scrollHeight / 3); e.dispatchEvent(new Event("scroll")) })()`)
-		const scrolled = await page.eval(check)
-		assert.equal(scrolled, "ok", "scrolled to a third")
+		await page.until(`!!document.querySelector(".pbx[data-more-above][data-more-below]")`, "both overflow edges active mid-scroll")
+		assert.equal(await page.eval(check), "ok", "scrolled to a third")
+		await blursFollowTheMethod(page, ".pbx")
 		// (The box emptied again for the steps after this one.)
 		await page.eval(`(() => { const e = document.querySelector(".pbx-editor"); e.focus(); getSelection().selectAllChildren(e); document.dispatchEvent(new Event("selectionchange")) })()`)
 		await page.key("Backspace", "Backspace", 8)
@@ -1914,6 +1905,31 @@ async function steps(page) {
 		// (The pointer away from one's own pill, over a word of the sidebar that shows nothing under it: left there, the
 		// pill and its gear stay lit by it, which the steps after measure.)
 		await page.hover(".side-heading .section-label")
+	})
+
+	await test(page, "an open voice transcript window stays open and updates in place when final timestamps arrive", async () => {
+		await page.click('[data-e2e="voice"] [data-part="text"]')
+		await page.until(`(() => { const p = document.querySelector(".file-preview"); return p && !p.hidden && !!p.querySelector(".voice-said-text") })()`, "the voice transcript window open")
+		// Simulate live transcript updating to final timestamped transcript AND chip DOM replacement (as Sycamore redraws on arrival).
+		await page.eval(`(() => {
+			const chip = document.querySelector('[data-e2e="voice"]')
+			const clone = chip.cloneNode(true)
+			clone.setAttribute("data-transcript", "[0:00–0:04] Final timestamped line one.\\n[0:04–0:08] Final timestamped line two.")
+			chip.replaceWith(clone)
+			const scroller = clone.closest(".messages")
+			if (scroller) scroller.dispatchEvent(new Event("scroll"))
+		})()`)
+		await page.until(
+			`(() => {
+				const p = document.querySelector(".file-preview")
+				if (!p || p.hidden) return false
+				const text = p.querySelector(".voice-said-text")?.textContent || ""
+				return text.includes("Final timestamped line one.") && p.querySelectorAll(".voice-said-time").length === 2
+			})()`,
+			"the transcript updated in place with final timestamps without closing"
+		)
+		await page.key("Escape", "Escape", 27)
+		await page.until(`document.querySelector(".file-preview")?.hidden !== false`, "Escape closes the transcript window")
 	})
 
 	// A pane's bar blurs only while content passes under it (blur.js, `restOver`): at rest, its tint alone, and its
@@ -4089,6 +4105,59 @@ async function steps(page) {
 		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
 		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "Polybius's keyboard up")
 		await typedBesidePicked(page, "tap")
+	})
+
+	await test(page, "on a phone, the unified sending bar works both up and retracted, and keyboard drag + voice tap work reliably", async () => {
+		if (!(await page.eval(`matchMedia("(pointer: coarse) and (hover: none)").matches`))) throw new Unsupported("no phone's screen here")
+		// Put text in the box while the keyboard is up: only the keyboard's bar shows (never both at once).
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "keyboard up")
+		for (const letter of ["o", "k"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
+		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Ok")`, "typed Ok")
+		const upBars = await page.eval(`(() => {
+			const gripLine = document.querySelector(".pkb-grip-line")
+			const sendBar = document.querySelector(".pbx-sendbar")
+			const g = gripLine?.getBoundingClientRect()
+			const s = sendBar ? getComputedStyle(sendBar).display : "none"
+			return {gripW: g ? Math.round(g.width) : 0, gripH: g ? Math.round(g.height) : 0, retractedDisplay: s}
+		})()`)
+		assert.deepEqual(upBars, {gripW: 56, gripH: 4, retractedDisplay: "none"}, "keyboard up shows one 56x4 sending bar and hides retracted bar")
+		// Drag the keyboard down cleanly via its grip to retract it; then the single unified retracted sending bar appears.
+		const grip = await page.still(".pkb-grip")
+		await page.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: grip.x, y: grip.y}]})
+		for (const dy of [22, 60, 120, 180]) {
+			await page.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x: grip.x, y: grip.y + dy}]})
+			await sleep(20)
+		}
+		await page.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
+		await page.until(`!document.documentElement.classList.contains("own-keyboard")`, "keyboard retracted cleanly after drag")
+		await page.until(`getComputedStyle(document.querySelector(".pbx-sendbar")).display !== "none"`, "retracted unified sending bar shown")
+		const retractedBars = await page.eval(`(() => {
+			const bar = document.querySelector(".pbx-sendbar")
+			const line = document.querySelector(".pbx-sendbar-line")
+			const br = bar.getBoundingClientRect()
+			const lr = line.getBoundingClientRect()
+			return {hitH: Math.round(br.height), lineW: Math.round(lr.width), lineH: Math.round(lr.height)}
+		})()`)
+		assert.deepEqual(retractedBars, {hitH: 28, lineW: 56, lineH: 4}, "retracted bar matches 56x4 pill with 28px touch zone")
+		// Double-tap the retracted sending bar: sends the message cleanly.
+		const sbar = await page.still(".pbx-sendbar")
+		await Promise.all(
+			["touchStart", "touchEnd", "touchStart", "touchEnd"].map((type) =>
+				page.send("Input.dispatchTouchEvent", {type, touchPoints: type === "touchStart" ? [sbar] : []})
+			)
+		)
+		await page.until(
+			`!document.querySelector(".pbx-editor").textContent.trim() && [...document.querySelectorAll(".msg .message-body")].some((e) => e.textContent.trim() === "Ok")`,
+			"message sent from retracted sending bar"
+		)
+		// Tapping a sent voice chip's transcript icon on phone opens its transcript menu on the first tap and closes on the second.
+		if (await page.eval(`!!document.querySelector('.voice-chip[data-voice] [data-part="text"]')`)) {
+			await page.tap('.voice-chip[data-voice] [data-part="text"]')
+			await page.until(`(() => { const p = document.querySelector(".file-preview"); return p && !p.hidden && !!p.querySelector(".voice-said-text") })()`, "phone tap opened sent voice transcript")
+			await page.tap('.voice-chip[data-voice] [data-part="text"]')
+			await page.until(`document.querySelector(".file-preview")?.hidden !== false`, "second phone tap closed sent voice transcript")
+		}
 	})
 }
 

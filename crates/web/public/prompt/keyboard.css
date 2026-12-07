@@ -54,7 +54,8 @@
 	/* Out of sight below the window until it is shown, and sliding in and out on the compositor alone, with the message
 	   box rising onto it (styles.css: the same time and curve). A finger taking it down moves it itself (keyboard.js). */
 	transform: translateY(calc(100% + var(--space, 10px) + var(--pkb-safe) + 16px));
-	transition: transform var(--keyboard-slide, 0.28s) var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
+	transition: transform var(--keyboard-drag-ms, var(--keyboard-slide, 0.28s))
+		var(--keyboard-drag-curve, var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1)));
 	will-change: transform;
 }
 
@@ -81,8 +82,9 @@
 }
 
 /* The bar right above the keys, across the pane's width, in the gap between the message box and the keyboard: a thin
-   line, as a phone's home indicator. Swiped down, the keyboard goes; swiped up, the message (keyboard.js). It widens
-   and darkens as a finger pulls it up. */
+   line, consistent with the retracted box's send bar (prompt.css, `.pbx-sendbar-line`). Swiped down, the keyboard
+   goes; swiped up or double-tapped, the message sends (keyboard.js). A subtle GPU-composited shimmer flows through it
+   so people immediately recognize it as interactive; it widens and brightens as a finger pulls it up. */
 .pkb-grip {
 	position: absolute;
 	left: 0;
@@ -90,47 +92,77 @@
 	bottom: 100%;
 	display: grid;
 	place-items: center;
-	height: 26px;
+	height: 28px;
 	touch-action: none;
 	cursor: grab;
+	-webkit-tap-highlight-color: transparent;
 }
 
 .pkb-grip-line {
-	width: 40px;
+	position: relative;
+	width: 56px;
 	height: 4px;
 	border-radius: 2px;
-	background: color-mix(in srgb, rgb(var(--text)) 30%, transparent);
-	transform: scaleX(calc(1 + var(--pkb-pull, 0) * 0.6));
+	overflow: hidden;
+	background: color-mix(in srgb, rgb(var(--text)) 28%, transparent);
+	transform: scaleX(calc(1 + var(--pkb-pull, 0) * 0.45));
 	transition:
-		transform 0.32s var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1)),
+		transform 0.28s var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1)),
 		background-color 0.2s ease;
+	will-change: transform;
+}
+
+.pkb-grip-line::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	width: 140%;
+	background: linear-gradient(
+		90deg,
+		rgb(var(--accent) / 0) 0%,
+		rgb(var(--accent) / 0.52) 50%,
+		rgb(var(--accent) / 0) 100%
+	);
+	transform: translateX(-100%);
+	animation: pkb-bar-shimmer 3.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+	will-change: transform;
+	pointer-events: none;
 }
 
 .pkb-grip[data-active] .pkb-grip-line {
-	background: color-mix(in srgb, rgb(var(--text)) 55%, transparent);
-	transition: background-color 0.2s ease;
+	background: color-mix(in srgb, rgb(var(--accent)) 45%, rgb(var(--text)) 35%);
+	transition: background-color 0.16s ease;
 }
 
-/* What a finger pulling the bar up raises over everything behind the keyboard: a tint of the accent rising from the
-   keyboard, under a blur, stronger as the finger goes (its opacity alone, set at each move, on the compositor). Let go,
-   it flares as the message goes, then fades. */
+@keyframes pkb-bar-shimmer {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(100%);
+	}
+}
+
+/* What a finger pulling the bar up raises over the lower conversation: a clean compositor-only accent glow (no
+   full-screen backdrop-filter or nested mask, which stalled iOS Safari and caused banding). Every stop uses the same
+   accent RGB with fading alpha so the hue stays pure at every pixel. */
 .pkb-pull {
 	position: fixed;
-	inset: 0;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	height: 46vh;
 	z-index: 49;
 	pointer-events: none;
 	opacity: 0;
+	transform: translateY(16px);
 	background: linear-gradient(
 		to top,
-		color-mix(in srgb, rgb(var(--accent)) 34%, transparent) 0%,
-		color-mix(in srgb, rgb(var(--accent)) 14%, transparent) 45%,
-		transparent 100%
+		rgb(var(--accent) / 0.3) 0%,
+		rgb(var(--accent) / 0.12) 45%,
+		rgb(var(--accent) / 0) 100%
 	);
-	-webkit-backdrop-filter: blur(6px);
-	backdrop-filter: blur(6px);
-	-webkit-mask-image: linear-gradient(to top, black 35%, transparent 100%);
-	mask-image: linear-gradient(to top, black 35%, transparent 100%);
-	will-change: opacity;
+	will-change: opacity, transform;
 }
 
 .pkb-pull[hidden] {
@@ -138,17 +170,24 @@
 }
 
 .pkb-pull[data-settling] {
-	transition: opacity 0.34s var(--keyboard-curve, cubic-bezier(0.16, 1, 0.3, 1));
+	transition:
+		opacity 0.28s cubic-bezier(0.22, 0.85, 0.36, 1),
+		transform 0.28s cubic-bezier(0.22, 0.85, 0.36, 1);
 }
 
 .pkb-pull[data-sent] {
-	transition-duration: 0.12s;
+	transition-duration: 0.14s;
 }
 
 @media (prefers-reduced-motion: reduce) {
 	.pkb-pull[data-settling],
 	.pkb-grip-line {
 		transition: none;
+	}
+
+	.pkb-grip-line::after {
+		animation: none;
+		opacity: 0;
 	}
 }
 

@@ -1979,5 +1979,46 @@ await test("pasting images and files works from files or items, keeps copied web
 	}
 })
 
+await test("retracted send bar tracks live --pbx-pull, recovers on document touchend, and voice preview updates in place without closing", () => {
+	const b = mountVoice(linux, "hello", [voiceOf(8, 5000)])
+	const bar = b.host.querySelector(".pbx-sendbar")
+	const preview = b.host.querySelector(".pbx-preview")
+	const boxEl = b.host.querySelector(".pbx")
+	try {
+		// 1. Retracted send bar uses unified 56x4 line markup + blur.js pbx-blur bands (no legacy .pbx-echo/.pbx-band).
+		assert.ok(bar.querySelector(".pbx-sendbar-line"), "sendbar has unified line child")
+		assert.equal(boxEl.querySelectorAll(".pbx-blur.fog-band").length, 2, "two sibling blur.js bands")
+		assert.equal(boxEl.querySelectorAll(".pbx-echo, .pbx-band").length, 0, "no legacy echo copies")
+		// 2. Pulling up updates --pbx-pull live and recovers cleanly via document-level pointerup/touchend.
+		bar.dispatch("pointerdown", {pointerId: 301, clientY: 500, pointerType: "touch"})
+		bar.dispatch("pointermove", {pointerId: 301, clientY: 486, pointerType: "touch"})
+		assert.ok(Number(bar.style.getPropertyValue("--pbx-pull")) > 0, "live --pbx-pull updates as finger pulls up")
+		document.dispatch("pointerup", {pointerId: 301, clientY: 486, pointerType: "touch"})
+		assert.equal(bar.hasAttribute("data-active"), false, "document pointerup clears bar active state")
+		assert.equal(bar.style.getPropertyValue("--pbx-pull"), "", "document pointerup clears --pbx-pull")
+		// 3. Open voice transcript preview updates in place across updateFile() (live -> final timestamps) preserving scroll.
+		const chip = b.editor.querySelector(".pbx-chip")
+		b.click(b.part(chip, "text"))
+		assert.equal(preview.hidden, false, "transcript preview opened")
+		const scrollEl = preview.querySelector(".voice-said-scroll")
+		const textEl = preview.querySelector(".voice-said-text")
+		scrollEl.scrollTop = 42
+		scrollEl.clientHeight = 100
+		scrollEl.scrollHeight = 400
+		b.box.updateFile("v8", {transcript: "[0:00–0:05] final timestamped transcript"})
+		assert.equal(preview.hidden, false, "transcript preview stayed open across final update")
+		assert.equal(preview.querySelector(".voice-said-text"), textEl, "transcript node updated in place")
+		assert.ok(textEl.textContent.includes("final timestamped transcript"), "final transcript rendered")
+		assert.equal(scrollEl.scrollTop, 42, "scroll position preserved during in-place update")
+		// 4. Touch tap on a chip that redraws between touchstart and touchend still opens/closes cleanly.
+		b.editor.dispatch("touchstart", {target: b.part(chip, "text"), touches: [{clientX: 10, clientY: 10}]})
+		b.box.updateFile("v8", {ms: 5200})
+		b.editor.dispatch("touchend", {target: b.editor, touches: []})
+		assert.equal(preview.hidden, true, "touchend rebound to live chip and toggled preview closed")
+	} finally {
+		b.box.destroy()
+	}
+})
+
 console.log(`${checks} passed, ${failures} failed`)
 process.exit(failures ? 1 : 0)
