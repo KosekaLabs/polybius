@@ -330,8 +330,8 @@ const modulo = (value, count) => ((value % count) + count) % count
 
 // The rows of a section ("letters", "symbols" or "emoji") of a layout, as keys: {kind, w, lead, trail} and, for a
 // character, `char`; for a section's key, `to`. The digits on top, the keys at the third row's ends (Shift right above
-// the symbols' key, delete right above the emoji's) and the bottom row are the same in every section: Shift and
-// delete, the sections' keys, tab and new line all a key and a half, around a space bar of four in the middle. In the
+// the symbols' key, delete right above the emoji's) and the bottom row are the same in every section: Shift, delete
+// and the sections' keys a key and a half, tab and new line one, around a space bar of five in the middle. In the
 // symbols and the emoji, the two rows under the digits are the strip (as it stands at its start; `strip` on each), and
 // the room between Shift and delete (seven keys') holds its categories, shared out evenly.
 function rowsOf(layout, layer) {
@@ -375,9 +375,9 @@ function rowsOf(layout, layer) {
 		[{kind: "shift", w: 1.5}, ...third, {kind: "backspace", w: 1.5}],
 		[
 			{kind: "layer", to: "symbols", w: 1.5},
-			{kind: "tab", w: 1.5},
-			{kind: "space", w: 4},
-			{kind: "return", w: 1.5},
+			{kind: "tab", w: 1},
+			{kind: "space", w: 5},
+			{kind: "return", w: 1},
 			{kind: "layer", to: "emoji", w: 1.5},
 		],
 	]
@@ -454,6 +454,237 @@ function endsSentence(before) {
 function inInlineCode(before) {
 	const line = before.slice(before.lastIndexOf("\n") + 1)
 	return (line.match(/`/g) || []).length % 2 === 1
+}
+
+// ---- Invisible touch accuracy: dynamic hitboxes for letters and symbols --------------------------------------------
+//
+// Visually every key keeps its own pill and grid, while ambiguous seam taps subtly favour the keys the text before the
+// caret makes likeliest (both letters in English and French, and symbols/punctuation/digits) and keep Space and
+// characters from losing edge taps to adjacent action keys (Shift, Delete, Tab, Return). Direct taps inside any key's
+// core always hit that key.
+
+// Thumbs naturally touch a few pixels below their visual target on glass.
+const THUMB_BIAS_Y = 3.5
+// Each key's inner core inset (pixels, clamped to 35% of the key's width/height): seam bonuses shift only the outer
+// boundary by half the bonus difference and never steal a key's center.
+const CORE_INSET = 10
+// Only keys within this raw distance of the touch point receive a positive dynamic boost, so an expected key far across
+// the board never steals a margin/edge tap from the actual nearest key.
+const BOOST_REACH_PX = 14
+// Quick-tap lock and slide-to-neighbor hysteresis: small thumb-lift drift never flips a tap to a neighboring key, while
+// an intentional slide still switches cleanly once past the distance threshold and well inside the target key.
+const SLIDE_SWITCH_MS = 140
+const SLIDE_QUICK_PX = 24
+const SLIDE_SWITCH_PX = 14
+const SLIDE_HYSTERESIS_PX = 6
+// How far outside the glass pane edge taps still forward to the nearest outer key (covers phone screen margins and
+// safe area without catching unrelated taps on wide tablets).
+const EDGE_REACH_PX = 28
+// A primary touch arriving within this window after another finger's uncommitted character/space press commits that
+// first press as a rollover instead of dropping it (handles WebKit's primary-pointer handoff timing).
+const ROLLOVER_MAX_MS = 800
+
+// Bilingual (English + French) next-letter frequencies: [primary (+7 px), secondary (+3.5 px)] per preceding letter.
+const LETTER_NEXT = {
+	a: ["nrstlicu", "vmdpb"],
+	b: ["eoaulr", "iys"],
+	c: ["ehoaulr", "itk"],
+	d: ["eioaur", "sly"],
+	e: ["rnstldcm", "aspuiv"],
+	f: ["eoaulir", "ft"],
+	g: ["eoaurlh", "in"],
+	h: ["eaio", "tur"],
+	i: ["nstlerc", "omadg"],
+	j: ["eoau", "i"],
+	k: ["eioan", "sy"],
+	l: ["eiaolsu", "ytd"],
+	m: ["eaoiu", "pby"],
+	n: ["tegdsoia", "cufl"],
+	o: ["unrsmtl", "icpvd"],
+	p: ["eoaurl", "ihst"],
+	q: ["u", ""],
+	r: ["eioastn", "udcm"],
+	s: ["teioauh", "pcrnl"],
+	t: ["heioar", "sulyn"],
+	u: ["rnstlce", "ipmg"],
+	v: ["eoaieui", "r"],
+	w: ["haeio", "nr"],
+	x: ["petic", "oa"],
+	y: ["eoai", "st"],
+	z: ["eoai", ""],
+}
+
+// High-signal English + French two-letter pairs adding an extra nudge (+2.5 px) to the expected third letter.
+const TRIGRAM_NEXT = {
+	th: "eaio",
+	ch: "eaiou",
+	qu: "eiao",
+	ou: "rstvi",
+	in: "gtse",
+	en: "tdcs",
+	an: "dtsg",
+	es: "tsp",
+	er: "esnt",
+	on: "tsen",
+	le: "str",
+	de: "svp",
+	re: "stnm",
+	co: "mnur",
+	pr: "oei",
+	st: "aeior",
+	nt: "esio",
+	ai: "srnt",
+	au: "xtr",
+	eu: "rxst",
+	wh: "aeio",
+	sh: "eaoiu",
+	tr: "aeoiu",
+	pl: "aeoiu",
+}
+
+const WORD_START_PRIMARY = "tasiocdpmln"
+const WORD_START_SECONDARY = "ewbfhrjquvg"
+
+// Common symbol-to-symbol transitions (URLs, code operators, Markdown, punctuation, paired quotes/brackets).
+const SYMBOL_NEXT = {
+	":": "/-=:)",
+	"/": "/*",
+	"-": ">-=",
+	"=": ">=",
+	"!": "=!?",
+	"?": "?!",
+	"<": "=-<>",
+	">": "=>",
+	".": "./",
+	"#": "#",
+	"&": "&",
+	"|": "|",
+	"+": "+=",
+	"*": "*=",
+	_: "_",
+	"`": "`",
+	"(": ")\"'",
+	"[": "]\"",
+	"{": "}\"",
+	"\\": "\"'\\",
+}
+
+const MATCHING_CLOSE = [
+	["(", ")"],
+	["[", "]"],
+	["{", "}"],
+	["«", "»"],
+]
+
+// Folds an accented Latin letter (é, à, ç…) to its ASCII base letter for bigram lookup.
+function foldLetter(char) {
+	if (!char) return ""
+	const base = char.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+	return base.length === 1 && base >= "a" && base <= "z" ? base : ""
+}
+
+// Contextual per-character and per-space hit bonuses (in pixels) for the text `before` the caret in `layer`.
+function expectedBoosts(before, layer) {
+	const chars = new Map()
+	const bump = (value, weight) => {
+		if (!value) return
+		const prev = chars.get(value) || 0
+		if (weight > prev) chars.set(value, weight)
+	}
+	const text = typeof before === "string" ? before : ""
+	const tail = [...text.slice(-48)]
+	const last = tail.at(-1) || ""
+	const prev = tail.at(-2) || ""
+	const lastBase = foldLetter(last)
+	const prevBase = foldLetter(prev)
+
+	if (layer === "letters") {
+		if (lastBase) {
+			const entry = LETTER_NEXT[lastBase]
+			if (entry) {
+				for (const c of entry[0]) bump(c, 7)
+				for (const c of entry[1]) bump(c, 3.5)
+			}
+			if (prevBase) {
+				const tri = TRIGRAM_NEXT[prevBase + lastBase]
+				if (tri) for (const c of tri) bump(c, (chars.get(c) || 0) + 2.5)
+			}
+			// (q is almost universally followed by u in English and French.)
+			if (lastBase === "q") bump("u", 10)
+		} else if (!last || /[\s([{'"«‘“\n-]/.test(last)) {
+			for (const c of WORD_START_PRIMARY) bump(c, 5.5)
+			for (const c of WORD_START_SECONDARY) bump(c, 2.5)
+		}
+	}
+
+	// Digits and symbols benefit in every layer that shows them (digits row is always on top; symbols strip in symbols).
+	if (/[0-9]/.test(last)) {
+		for (const c of "0123456789.,:/-%+*=€$£¥)") bump(c, 7)
+	} else if (layer === "symbols") {
+		if (lastBase) {
+			for (const c of ".,?!:;'’\"-)]}") bump(c, 6.5)
+		} else if (!last || /\s/.test(last)) {
+			for (const c of "([{\"'«-#@$€*`/!?:;") bump(c, 5.5)
+		}
+		const follow = SYMBOL_NEXT[last]
+		if (follow) for (const c of follow) bump(c, 8)
+		// Unclosed paired delimiter in the recent text boosts its closing partner.
+		for (const [open, close] of MATCHING_CLOSE) {
+			let depth = 0
+			for (const c of tail) {
+				if (c === open) depth++
+				else if (c === close && depth > 0) depth--
+			}
+			if (depth > 0) bump(close, 7)
+		}
+		for (const quote of ['"', "`"]) {
+			let count = 0
+			for (const c of tail) if (c === quote) count++
+			if (count % 2 === 1) bump(quote, 7)
+		}
+	}
+
+	// After a word (at least two letters/digits or a closing mark), Space gets an extra nudge on its seams.
+	const afterWord = Boolean(
+		(lastBase && prevBase) ||
+		(/[0-9]/.test(last) && /[0-9]/.test(prev)) ||
+		/[.,?!:;)\]}"'’»]/.test(last)
+	)
+	return {chars, spaceBonus: afterWord ? 9 : 5}
+}
+
+// Per-key invisible hitbox bias (pixels): positive expands seam ownership slightly, negative yields seam edges to
+// neighboring characters or Space. Emoji and category keys stay purely geometric.
+function keyBonus(key, isEmoji, boosts) {
+	if (!key || isEmoji) return 0
+	switch (key.kind) {
+		case "space":
+			return boosts.spaceBonus
+		case "char":
+			return boosts.chars.get(key.char.toLowerCase()) || boosts.chars.get(key.char) || 0
+		case "return":
+		case "tab":
+			return -4
+		case "shift":
+		case "backspace":
+			return -3
+		case "layer":
+			return -2
+		default:
+			return 0
+	}
+}
+
+// Scores a candidate key box against touch point (x, y) using distance to its shrunken core minus its bounded bonus.
+function hitScore(box, x, y, bonus) {
+	const ix = Math.min(CORE_INSET, box.width * 0.35)
+	const iy = Math.min(CORE_INSET, box.height * 0.35)
+	const dx = Math.max(box.left + ix - x, 0, x - (box.right - ix))
+	const dy = Math.max(box.top + iy - y, 0, y - (box.bottom - iy))
+	const rawDx = Math.max(box.left - x, 0, x - box.right)
+	const rawDy = Math.max(box.top - y, 0, y - box.bottom)
+	const effectiveBonus = Math.hypot(rawDx, rawDy) <= BOOST_REACH_PX ? bonus : 0
+	return Math.hypot(dx, dy) - effectiveBonus
 }
 
 // ====================================================================================================================
@@ -1096,85 +1327,161 @@ const remeasure = () => {
 	geometry = null
 }
 
-// The key under a finger at (x, y), by the measured places (a finger on the gap between two faces is on its key).
-function keyAt(x, y) {
+// Every non-blank key currently visible on the keyboard with its bounding box (regular keys plus the moving columns of
+// the symbols/emoji and category strips), computed from the cached `measured()` rects without triggering layout.
+// Returns an empty list when the keyboard's keys have no laid-out geometry (e.g. headless DOM tests with 0×0 buttons).
+function keyCandidates() {
 	const {keys, strip: room, catStrip: catRoom} = measured()
-	if (room && x >= room.left && x < room.right && y >= room.top && y < room.bottom) return stripKeyAt(strip, x, y)
-	if (catRoom && x >= catRoom.left && x < catRoom.right && y >= catRoom.top && y < catRoom.bottom) return stripKeyAt(catStrip, x, y)
-	for (const {button, box} of keys) if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) return button
+	const list = []
+	for (const {button, box} of keys) {
+		if (!box.width || !box.height || button.key?.kind === "blank") continue
+		list.push({button, box})
+	}
+	if (!list.length) return list
+	const addStrip = (target, area) => {
+		if (!target || !area || !area.width || !area.height) return
+		const colW = area.width / target.visible
+		const rowH = area.height / target.rows
+		const from = Math.floor(target.pos) - 1
+		const to = Math.ceil(target.pos + target.visible)
+		for (let k = from; k <= to; k++) {
+			const column = target.pool.find((each) => each.k === k)
+			if (!column) continue
+			const rawLeft = area.left + (k - target.pos) * colW
+			const left = Math.max(area.left, rawLeft)
+			const right = Math.min(area.right, rawLeft + colW)
+			if (right - left < 2) continue
+			for (let row = 0; row < target.rows; row++) {
+				const button = column.keys[row]
+				if (!button || button.key?.kind === "blank") continue
+				const top = area.top + row * rowH
+				list.push({button, box: {left, top, right, bottom: top + rowH, width: right - left, height: rowH}})
+			}
+		}
+	}
+	addStrip(strip, room)
+	addStrip(catStrip, catRoom)
+	return list
+}
+
+// The key under a finger at (x, y), by the measured places (a finger on the gap between two faces is on its key).
+// With `margin > 0`, the point must lie at least that many pixels inside the key's box (for slide-to-neighbor hysteresis).
+function keyAt(x, y, margin = 0) {
+	if (margin <= 0) {
+		const {keys, strip: room, catStrip: catRoom} = measured()
+		if (room && x >= room.left && x < room.right && y >= room.top && y < room.bottom) return stripKeyAt(strip, x, y)
+		if (catRoom && x >= catRoom.left && x < catRoom.right && y >= catRoom.top && y < catRoom.bottom) return stripKeyAt(catStrip, x, y)
+		for (const {button, box} of keys) if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) return button
+		return null
+	}
+	for (const {button, box} of keyCandidates()) {
+		const mx = Math.min(margin, box.width * 0.25)
+		const my = Math.min(margin, box.height * 0.25)
+		if (x >= box.left + mx && x < box.right - mx && y >= box.top + my && y < box.bottom - my) return button
+	}
 	return null
 }
 
-// The key nearest to (x, y): a finger in the pane's margin, around the keys, presses the key beside it.
-function keyNear(x, y) {
-	let nearest = null
-	let distance = Infinity
-	const {keys, strip: room, catStrip: catRoom} = measured()
-	const away = (box) => {
-		const dx = Math.max(box.left - x, 0, x - box.right)
-		const dy = Math.max(box.top - y, 0, y - box.bottom)
-		return dx * dx + dy * dy
-	}
-	for (const {button, box} of keys) {
-		if (!box.width || !box.height) continue
-		if (away(box) < distance) {
-			distance = away(box)
-			nearest = button
+// The best key for a pointer landing at (x, y), combining upward thumb-parallax bias (on touch), screen-edge/margin
+// nearest-key resolution, Space/character priority over adjacent action edges, and invisible dynamic hitboxes for both
+// letters and symbols. Returns `null` when keys have no measured geometry (e.g. headless DOM tests).
+function hitKey(x, y, {touch = false, before = ""} = {}) {
+	const candidates = keyCandidates()
+	if (!candidates.length) return null
+	const ty = touch ? y - THUMB_BIAS_Y : y
+	const boosts = expectedBoosts(before, state.layer)
+	let best = null
+	let bestScore = Infinity
+	for (const {button, box} of candidates) {
+		const bonus = keyBonus(button.key, button.dataset.emoji !== undefined, boosts)
+		const score = hitScore(box, x, ty, bonus)
+		if (score < bestScore) {
+			bestScore = score
+			best = button
 		}
 	}
-	// (Beside either strip: its key at that end of its row.)
-	if (room && room.width && room.height && away(room) < distance) {
-		distance = away(room)
-		nearest = stripKeyAt(strip, clampTo(x, room.left, room.right - 1), clampTo(y, room.top, room.bottom - 1))
-	}
-	if (catRoom && catRoom.width && catRoom.height && away(catRoom) < distance) {
-		nearest = stripKeyAt(catStrip, clampTo(x, catRoom.left, catRoom.right - 1), clampTo(y, catRoom.top, catRoom.bottom - 1))
-	}
-	return nearest
+	return best
 }
 
-function keyFor(event) {
+// Text before the caret including any uncommitted rolled character/space presses still held on screen, so fast
+// two-thumb rollover gets accurate dynamic hitbox predictions for the incoming second thumb.
+function contextBefore(excludePointerId) {
+	let before = shown?.text?.()?.before || ""
+	const now = Date.now()
+	for (const [id, press] of presses) {
+		if (id === excludePointerId || press.done || press.alternatives || press.sliding || press.swipe) continue
+		if (now - press.time >= ROLLOVER_MAX_MS) continue
+		if (press.key.kind === "char") before += press.key.char
+		else if (press.key.kind === "space") before += " "
+	}
+	return before
+}
+
+function keyFor(event, before = "") {
+	const smart = hitKey(event.clientX, event.clientY, {touch: event.pointerType === "touch", before})
+	if (smart) return smart
 	const button = event.target?.closest?.(".pkb-key")
 	if (button && parts.keys.contains(button)) return button
-	return keyNear(event.clientX, event.clientY)
+	return null
+}
+
+// Commits a still-uncommitted character or space press when a second finger lands (two-thumb rollover).
+function rollPress(press) {
+	if (press.done || press.alternatives || press.sliding || press.swipe) return
+	if (press.key.kind !== "char" && press.key.kind !== "space") return
+	press.done = true
+	press.rolled = true
+	clearTimeout(press.timer)
+	if (press.key.kind === "char") commit(press, press.key.char)
+	else pressSpace()
 }
 
 function onKeyDown(event) {
-	if (event.target?.closest?.(".pkb-grip")) gripTouched = Date.now()
+	const onGrip = Boolean(event.target?.closest?.(".pkb-grip"))
+	if (onGrip) gripTouched = Date.now()
 	if (!shown) return
-	// A first finger down (none other on the screen) while a gesture is still held: that gesture's lift never came (it
-	// went elsewhere, or the browser dropped it). It is let go of, so the keyboard never stays stuck on it, even when
-	// the browser gives the new finger the lost one's number (iOS does): a finger cannot come down twice.
-	if (event.isPrimary && (drag || grip || presses.size)) unstick(null)
-	if (drag || grip) return
-	if (event.target?.closest?.(".pkb-grip")) {
+	if (onGrip) {
+		if (event.isPrimary && (drag || grip || presses.size)) unstick(null)
+		if (drag || grip) return
 		startGrip(event)
 		return
 	}
-	const button = keyFor(event)
+	// A first finger down while drag/grip was stuck (lost lift): clear them so typing never gets blocked.
+	if (event.isPrimary) {
+		if (grip) endGrip(false)
+		if (drag) {
+			drag = null
+			settleBack()
+		}
+	}
+	if (drag || grip) return
+	const before = contextBefore(event.pointerId)
+	const button = keyFor(event, before)
 	if (!button) return
 	try {
 		panel.setPointerCapture(event.pointerId)
 	} catch {}
-	// A second finger down commits what the first was typing (a character, a space), as a fast typist's fingers roll.
-	for (const [id, press] of presses) {
-		if (!press.done && !press.alternatives && !press.sliding && (press.key.kind === "char" || press.key.kind === "space")) {
-			press.done = true
-			press.rolled = true
-			clearTimeout(press.timer)
-			if (press.key.kind === "char") commit(press, press.key.char)
-			else pressSpace()
+	// A second finger down commits what the first was typing (a character or space), as fast thumbs roll — even when
+	// WebKit hands `isPrimary` to the incoming thumb before the first thumb's lift arrives.
+	const now = Date.now()
+	for (const [id, press] of [...presses]) {
+		if (id !== event.pointerId && now - press.time < ROLLOVER_MAX_MS) rollPress(press)
+		if (event.isPrimary || id === event.pointerId) {
+			presses.delete(id)
+			release(press)
 		}
-		if (id === event.pointerId) presses.delete(id)
 	}
+	const stillInDom = parts.keys.contains(button)
 	const press = {
 		id: event.pointerId,
 		button,
 		key: button.key,
 		x: event.clientX,
 		y: event.clientY,
-		time: Date.now(),
-		strip: button.inStrip ?? null,
+		keyX: event.clientX,
+		keyY: event.clientY,
+		time: now,
+		strip: stillInDom ? button.inStrip ?? null : null,
 	}
 	presses.set(event.pointerId, press)
 	// A finger on a strip while it coasts stops it there, and types nothing (as a scroller caught); it may slide it on.
@@ -1184,12 +1491,12 @@ function onKeyDown(event) {
 		press.done = true
 		return
 	}
-	button.setAttribute("data-pressed", "")
+	if (stillInDom) button.setAttribute("data-pressed", "")
 	buzz()
 	switch (press.key.kind) {
 		case "char":
-			showPreview(button)
-			if (alternativesFor(state.layout, press.key.char, isUpper()).length) {
+			if (stillInDom) showPreview(button)
+			if (stillInDom && alternativesFor(state.layout, press.key.char, isUpper()).length) {
 				press.timer = setTimeout(() => showAlternatives(press), HOLD_MS)
 			}
 			break
@@ -1249,36 +1556,33 @@ function onKeyMove(event) {
 		}
 		return
 	}
-	// A finger slid to another character types that one.
+	// A deliberate slide onto another character switches to it; quick thumb-lift drift across a seam never flips keys.
 	if (press.key.kind === "char") {
-		const under = keyAt(event.clientX, event.clientY)
-		if (under && under !== press.button && under.key?.kind === "char" && parts.keys.contains(under)) {
-			clearTimeout(press.timer)
-			press.button.removeAttribute("data-pressed")
-			press.button = under
-			press.key = under.key
-			under.setAttribute("data-pressed", "")
-			showPreview(under)
-			if (alternativesFor(state.layout, press.key.char, isUpper()).length) {
-				press.timer = setTimeout(() => showAlternatives(press), HOLD_MS)
+		const elapsed = Date.now() - press.time
+		const moved = Math.hypot(event.clientX - press.keyX, event.clientY - press.keyY)
+		const need = elapsed < SLIDE_SWITCH_MS ? SLIDE_QUICK_PX : SLIDE_SWITCH_PX
+		if (moved >= need) {
+			const ty = event.pointerType === "touch" ? event.clientY - THUMB_BIAS_Y : event.clientY
+			const under = keyAt(event.clientX, ty, SLIDE_HYSTERESIS_PX)
+			if (under && under !== press.button && under.key?.kind === "char" && parts.keys.contains(under)) {
+				clearTimeout(press.timer)
+				press.button.removeAttribute("data-pressed")
+				press.button = under
+				press.key = under.key
+				press.keyX = event.clientX
+				press.keyY = event.clientY
+				under.setAttribute("data-pressed", "")
+				showPreview(under)
+				if (alternativesFor(state.layout, press.key.char, isUpper()).length) {
+					press.timer = setTimeout(() => showAlternatives(press), HOLD_MS)
+				}
 			}
 		}
 	}
 }
 
-function onKeyUp(event) {
-	if (grip && grip.id === event.pointerId) {
-		endGrip(true, event.clientY)
-		return
-	}
-	if (drag && drag.id === event.pointerId) {
-		presses.delete(event.pointerId)
-		endDrag(event)
-		return
-	}
-	const press = presses.get(event.pointerId)
-	if (!press) return
-	presses.delete(event.pointerId)
+// Finishes a lifted key press (shared by `onKeyUp` and `onTouchEnd` so a lost `pointerup` on iOS still commits).
+function finishPress(press, event = null) {
 	// A strip let go of: it coasts on, or settles; a finger that caught it lets it settle.
 	if (press.swipe) endSwipe(press, event)
 	else if (press.caught && press.strip) glideTo(press.strip, Math.round(press.strip.pos))
@@ -1314,6 +1618,22 @@ function onKeyUp(event) {
 	}
 }
 
+function onKeyUp(event) {
+	if (grip && grip.id === event.pointerId) {
+		endGrip(true, event.clientY)
+		return
+	}
+	if (drag && drag.id === event.pointerId) {
+		presses.delete(event.pointerId)
+		endDrag(event)
+		return
+	}
+	const press = presses.get(event.pointerId)
+	if (!press) return
+	presses.delete(event.pointerId)
+	finishPress(press, event)
+}
+
 // Lets go of every gesture held but the finger `except`'s: a bar pulled (its tint fades), a keyboard dragged (it
 // settles back), keys pressed (they type nothing more).
 function unstick(except) {
@@ -1339,26 +1659,32 @@ function onPageUp(event) {
 	else onKeyCancel(event)
 }
 
-// The last finger left the screen: nothing of the keyboard's is held any more.
+// The last finger left the screen: on `touchend`, finish any press whose `pointerup` was lost or arrives after; on
+// `touchcancel`, release without typing.
 function onTouchEnd(event) {
 	if (event.touches && event.touches.length === 0 && (drag || grip || presses.size)) {
 		const lifted = event.changedTouches?.[0]
+		if (event.type === "touchcancel") {
+			unstick(null)
+			return
+		}
 		if (grip && lifted) {
 			// (The bar's own lift, should its pointer's have been lost: it ends as a lift, so a pull far enough sends.)
 			endGrip(true, lifted.clientY)
 		}
 		// (So does the keyboard taken down: far enough, it goes.)
 		if (drag && lifted) endDrag(lifted)
+		for (const [id, press] of [...presses]) {
+			presses.delete(id)
+			finishPress(press, lifted)
+		}
 		unstick(null)
 	}
 }
 
-// The panel no longer holds a finger. On the bar, or with the keyboard taken down, the gesture is not over for that: an
-// iPhone can say so before the finger's lift, which then ends it as a lift (`onKeyUp`, or `onTouchEnd` if it goes elsewhere).
-function onCaptureLost(event) {
-	if (grip?.id === event.pointerId || drag?.id === event.pointerId) return
-	onKeyCancel(event)
-}
+// The panel no longer holds a finger. An iPhone can fire `lostpointercapture` before `pointerup` (or when a second
+// thumb lands), so it never cancels active gestures or key presses: `pointerup`/`pointercancel`/`touchend` end them.
+function onCaptureLost() {}
 
 function onKeyCancel(event) {
 	if (grip && grip.id === event.pointerId) {
@@ -1931,12 +2257,27 @@ function covered(x, y, rect = panel.getBoundingClientRect()) {
 	return Boolean(top) && !panel.contains(top) && !parts.pull?.contains(top)
 }
 
-// A finger down in the keyboard's band, outside it: it takes no focus from the box (the keyboard stays), and does
-// nothing else.
+// A finger down in the keyboard's band, outside its glass pane: takes no focus from the box, and when it lands in the
+// close outer margin around the keys (a thumb near the phone's left, right or bottom edge) forwards straight to the
+// nearest outer key so edge taps never die silently.
 function onBandDown(event) {
 	if (!event.cancelable || panel?.contains(event.target)) return
 	const point = event.touches?.[0] ?? event
-	if (inBand(point.clientX, point.clientY)) event.preventDefault()
+	if (!inBand(point.clientX, point.clientY)) return
+	event.preventDefault()
+	if (event.type === "pointerdown" && typeof event.pointerId === "number") {
+		const rect = panel.getBoundingClientRect()
+		if (
+			rect.width > 0 &&
+			rect.height > 0 &&
+			event.clientX >= rect.left - EDGE_REACH_PX &&
+			event.clientX <= rect.right + EDGE_REACH_PX &&
+			event.clientY >= rect.top &&
+			event.clientY <= rect.bottom + EDGE_REACH_PX
+		) {
+			onKeyDown(event)
+		}
+	}
 }
 
 // The keyboard goes only when its person puts it away (its bar), never for a tap elsewhere: a control tapped outside it
