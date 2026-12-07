@@ -2891,16 +2891,19 @@ function mount(host, options) {
 			if (!afterTakenWord(text)) insertPlain(text, "type")
 			typed()
 		},
-		// Deletes the selection, else the character (or, `byWord`, the word) before the caret, a file being one.
+		// Deletes the selection, else the character (or, `byWord`, the word) before the caret, stopping at any file
+		// beside it (a file goes only once picked, or within a selection, as on a computer: `deleteWithChips`).
 		backspace(byWord) {
 			if (disabled) return
+			steppedPast = null
 			markTyping()
 			const text = current().text
 			const range = selectionOrRemembered()
 			if (range.start !== range.end) edit(range.start, range.end, "", [], "delete", collapsed(range.start))
-			else if (range.start > 0) {
-				const from = byWord ? wordBefore(text, range.start) : previousStop(text, range.start)
-				edit(from, range.start, "", [], "delete", collapsed(from))
+			else if (range.start > 0 && text[range.start - 1] !== OBJECT) {
+				const raw = byWord ? wordBefore(text, range.start) : previousStop(text, range.start)
+				const from = Math.max(raw, text.lastIndexOf(OBJECT, range.start - 1) + 1)
+				if (from < range.start) edit(from, range.start, "", [], "delete", collapsed(from))
 			}
 			typed()
 		},
@@ -2929,16 +2932,22 @@ function mount(host, options) {
 			insertPlain("\t", "type")
 			typed()
 		},
-		// Writes `text` in place of `before` characters before the selection, the selection, and `after` after it.
+		// Writes `text` in place of `before` characters before the selection, the selection, and `after` after it,
+		// stopping at any file beside the range so a word correction never reaches into a chip.
 		replace(before, after, text) {
 			if (disabled) return
-			const length = current().text.length
+			steppedPast = null
+			const textNow = current().text
 			const range = typingRange()
-			edit(Math.max(0, range.start - before), Math.min(length, range.end + after), text, [], "type")
+			const floor = range.start > 0 ? textNow.lastIndexOf(OBJECT, range.start - 1) + 1 : 0
+			const from = Math.max(floor, range.start - before)
+			const to = Math.min(chipFrom(textNow, range.end), range.end + after)
+			edit(from, to, text, [], "type")
 			typed()
 		},
 		// Moves the caret by `steps` characters (back if negative). Whether it moved.
 		move(steps) {
+			steppedPast = null
 			const text = current().text
 			const range = selectionOrRemembered()
 			// (A selection, a voice message picked say, first collapses to the side moved to, as the arrows do.)
@@ -3333,20 +3342,20 @@ function mount(host, options) {
 		// first (229), and the composition it starts replaces whatever is selected, past any stopping.
 		const typed = event.key.length === 1 && !event.ctrlKey && !event.metaKey
 		const pasted = (event.ctrlKey || event.metaKey) && (event.key === "v" || event.key === "V")
-		const composes = event.isComposing || event.keyCode === 229
+		const composes = event.isComposing || event.keyCode === 229 || event.key === "Dead" || event.key === "Process"
 		const picked = (typed || pasted || composes) && voicePicked()
 		steppedPast = null
 		if (picked) {
 			stepTo(afterVoice(picked))
-			// (A phone's keyboard sends that key for its Backspace too: a deletion that follows is the voice message's.)
-			if (composes) steppedPast = picked
+			// (A phone's keyboard sends keyCode 229 / Process for its Backspace too: a deletion that follows is the voice message's.)
+			if (composes && event.key !== "Dead") steppedPast = picked
 		}
 		// (Where the caret showed: at the end of a wrapped line's upper part after End.)
 		const wasUpper = preferUpper
 		preferUpper = false
 		clickY = null
 		if (!disabled) markTyping()
-		if (event.isComposing || event.keyCode === 229) {
+		if (composes) {
 			// The Enter that ends a composition neither sends nor breaks the line.
 			if (event.key === "Enter") {
 				swallowEnter = true
@@ -3435,13 +3444,17 @@ function mount(host, options) {
 			return
 		}
 		// (Backspace on a phone's keyboard, whose key stepped past the voice message picked: it takes the voice message,
-		// as Backspace does anywhere.)
+		// as Backspace does anywhere, provided the caret has not moved away since.)
 		const stepped = steppedPast
 		steppedPast = null
 		if (stepped && type.startsWith("delete")) {
-			event.preventDefault()
-			if (model.text[stepped.start] === OBJECT) edit(stepped.start, stepped.end, "", [], "delete", collapsed(stepped.start))
-			return
+			const at = readSelection() || remembered
+			const expected = afterVoice(stepped)
+			if (at && at.start === expected.start && at.end === expected.end && model.text[stepped.start] === OBJECT) {
+				event.preventDefault()
+				edit(stepped.start, stepped.end, "", [], "delete", collapsed(stepped.start))
+				return
+			}
 		}
 		if (type === "historyUndo" || type === "historyRedo") {
 			event.preventDefault()
@@ -3526,7 +3539,8 @@ function mount(host, options) {
 	})
 
 	listen(editor, "compositionstart", () => {
-		// (A composition begun with no key first: never over a voice message picked.)
+		// (A composition begun with no key first: never over a voice message picked; one begun after a key means it was no Backspace.)
+		steppedPast = null
 		const picked = voicePicked()
 		if (picked) stepTo(afterVoice(picked))
 		composing = true
@@ -3601,6 +3615,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "pointerdown", (event) => {
+		steppedPast = null
 		lastPointer = event.pointerType || "mouse"
 		if (event.isPrimary) pointerHeld = true
 		preferUpper = false
@@ -4047,6 +4062,7 @@ function mount(host, options) {
 	})
 
 	listen(editor, "blur", (event) => {
+		steppedPast = null
 		pointerHeld = false
 		root.removeAttribute("data-focus")
 		hideCaret()
