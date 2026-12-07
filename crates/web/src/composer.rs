@@ -1092,6 +1092,43 @@ async fn deliver(store: Store, key: DraftKey, written: Content, leaving: String)
     crate::sending::end(store, &leaving);
 }
 
+/// Whether text holds at least one real visible character (never empty, only spaces, zero-width anchors, or file
+/// placeholders) before asking the server for suggested words.
+fn has_suggestible_text(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && !matches!(c, '\u{fffc}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
+}
+
+/// A filename for an attached or pasted file: keeps a non-empty name as given, or synthesizes a clean fallback from its
+/// MIME type when a browser clipboard image carries no filename.
+fn pasted_or_file_name(name: &str, mime: &str) -> String {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let ext = match mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/wav" => "wav",
+        "audio/webm" => "webm",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        _ => "bin",
+    };
+    let kind = if mime.starts_with("image/") { "image" } else { "file" };
+    format!("{kind}.{ext}")
+}
+
 /// The composer of a conversation (or of a thread in it, with `thread_root`).
 pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placeholder: String) -> View {
     let key: DraftKey = (channel_id, thread_root);
@@ -1111,6 +1148,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
     let upload = move |file: web_sys::File| {
         #[allow(clippy::cast_possible_truncation)]
         let attach = move |blob: web_sys::Blob, name: String, mime: String| {
+            let name = pasted_or_file_name(&name, &mime);
             let upload = Upload { key: new_key(), name, mime, size: blob.size() as i64, voice_ms: None, live: None };
             upload_into(store, key, upload, blob, true);
         };
@@ -1359,6 +1397,9 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             // The box asks how the message goes on (suggestions on): the server's words, given back for that text.
             let on_suggest = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
                 let Some(text) = value.as_string() else { return };
+                if !has_suggestible_text(&text) {
+                    return;
+                }
                 let form = polybius_protocol::SuggestFor { thread_root, text: text.clone() };
                 spawn_local(async move {
                     let path = format!("/api/channels/{channel_id}/suggest");
@@ -1704,5 +1745,24 @@ mod tests {
         assert_eq!(content.files.iter().map(|f| f.id).collect::<Vec<_>>(), vec![Some(f(6)), Some(f(5)), Some(f(4))]);
         // Saved as it was, its marks come back.
         assert_eq!(content.marked(), format!("{} first, {} then {} and", mark(f(6)), mark(f(5)), mark(f(4))));
+    }
+
+    #[test]
+    fn empty_whitespace_and_zero_width_text_never_asks_for_suggestions() {
+        for blank in ["", " ", "   \t\n\u{00a0}", "\u{200b}", "\u{200b}  ", "\u{fffc}", "\u{fffc} \u{feff}"] {
+            assert!(!has_suggestible_text(blank), "unexpectedly suggestible: {blank:?}");
+        }
+        for real in ["a", " hi", "\u{fffc} look", "@"] {
+            assert!(has_suggestible_text(real), "should be suggestible: {real:?}");
+        }
+    }
+
+    #[test]
+    fn pasted_files_without_a_name_get_a_clean_fallback() {
+        assert_eq!(pasted_or_file_name("screenshot.png", "image/png"), "screenshot.png");
+        assert_eq!(pasted_or_file_name("", "image/png"), "image.png");
+        assert_eq!(pasted_or_file_name("   ", "image/jpeg; charset=binary"), "image.jpg");
+        assert_eq!(pasted_or_file_name("", "application/pdf"), "file.pdf");
+        assert_eq!(pasted_or_file_name("", ""), "file.bin");
     }
 }

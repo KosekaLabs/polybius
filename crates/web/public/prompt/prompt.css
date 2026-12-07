@@ -235,7 +235,8 @@
 
 /* The suggested words (`drawPills`): up to three thin pills of the one glass, side by side above the box and centred
    on it (of three, the likeliest in the middle), the likeliest in the text's colour, the others muted. Outside the
-   text's layer: they never move the text. They give way to the list of parties an @ opens. */
+   text's layer: they never move the text. Symmetrical horizontal clearance leaves the Back-to-latest button on the left
+   completely untouched so it never jumps when pills appear. They give way to the list of parties an @ opens. */
 .pbx-suggest {
 	position: absolute;
 	z-index: 4;
@@ -247,7 +248,7 @@
 	justify-content: center;
 	gap: calc(var(--pbx-s) / 2);
 	width: max-content;
-	max-width: 100%;
+	max-width: calc(100% - 2 * (36px + 1.5 * var(--pbx-s)));
 	margin: 0 auto;
 }
 

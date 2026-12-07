@@ -174,6 +174,60 @@ const onModifierKey = (event) => setLinksLive(event.ctrlKey || event.metaKey)
 let lastBox = null
 const OWN_ENTER =
 	'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role=dialog], [role=menu], [role=listbox], [role=option], [role=menuitem], [role=combobox]'
+// Extracts files from a ClipboardEvent's DataTransfer, checking both `.files` and `.items` (Safari/Chrome often put
+// screenshots and copied images in `.items` with `kind === "file"` even when `.files` is empty).
+function clipboardFiles(data) {
+	if (!data) return []
+	const fromFiles = Array.from(data.files || []).filter(Boolean)
+	const fromItems = []
+	for (const item of Array.from(data.items || [])) {
+		if (item?.kind !== "file" || typeof item.getAsFile !== "function") continue
+		const file = item.getAsFile()
+		if (file) fromItems.push(file)
+	}
+	return fromItems.length > fromFiles.length ? fromItems : fromFiles
+}
+
+// Whether a paste holding files should attach those files rather than paste text: screenshots, file-manager copies,
+// non-image files, and copied web/app images (whose HTML is an `<img>` wrapper with no visible prose or table) attach
+// as files; spreadsheet cells (`<table>`) and rich-text paragraphs that merely include a bitmap snapshot paste as text.
+function prefersPastedFiles(files, data) {
+	if (!files.length) return false
+	const plain = typeof data.getData === "function" ? data.getData("text/plain") || "" : ""
+	const html = typeof data.getData === "function" ? data.getData("text/html") || "" : ""
+	const hasHtml = Boolean(html) || Array.from(data.types || []).includes("text/html")
+	if (!plain.trim() || !hasHtml) return true
+	if (files.some((file) => file.type && !file.type.startsWith("image/"))) return true
+	if (!html) return false
+	if (/<table\b/i.test(html)) return false
+	const visibleText = html
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "")
+		.replace(/<[^>]+>/g, "")
+		.replace(/&nbsp;|&#160;/gi, " ")
+		.trim()
+	return visibleText === ""
+}
+
+// Returns the files a paste event should attach, or `null` when it should paste as text.
+function pastedFiles(data) {
+	const files = clipboardFiles(data)
+	return prefersPastedFiles(files, data) ? files : null
+}
+
+// The active, visible message box in the current view (used last there, else the first shown there).
+function activeBox(at, requireFiles = false) {
+	const shown = (box) => {
+		if (requireFiles && !box.takesFiles) return false
+		const editor = box.editor
+		if (!editor.isConnected || editor.getClientRects().length === 0 || editor.closest("[inert], .view-layer.away")) return false
+		return typeof editor.checkVisibility !== "function" || editor.checkVisibility({visibilityProperty: true})
+	}
+	const layer = at && at !== document.body ? at.closest(".view-layer") : null
+	const here = (box) => shown(box) && (!layer || layer.contains(box.editor))
+	return lastBox && boxes.has(lastBox) && here(lastBox) ? lastBox : [...boxes].find(here)
+}
+
 function onEnterAnywhere(event) {
 	if (event.key !== "Enter" || event.defaultPrevented || event.isComposing) return
 	if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return
@@ -183,20 +237,25 @@ function onEnterAnywhere(event) {
 		if (at.closest("button, a[href], [role=button], [role=tab], [role=radio], summary") && at.matches(":focus-visible")) return
 	}
 	if (document.querySelector("[role=dialog]:not([hidden])")) return
-	// (A box behind a view that is away, hidden but laid out, or made inert, is not shown: Enter there never sends it.)
-	const shown = (box) => {
-		const editor = box.editor
-		if (!editor.isConnected || editor.getClientRects().length === 0 || editor.closest("[inert], .view-layer.away")) return false
-		return typeof editor.checkVisibility !== "function" || editor.checkVisibility({visibilityProperty: true})
-	}
-	// (The focus in a view, the box is that view's: the last one used there, else the first shown there; none, and
-	// Enter is the view's own, Tickets or Settings over the conversation.)
-	const layer = at && at !== document.body ? at.closest(".view-layer") : null
-	const here = (box) => shown(box) && (!layer || layer.contains(box.editor))
-	const box = lastBox && boxes.has(lastBox) && here(lastBox) ? lastBox : [...boxes].find(here)
+	const box = activeBox(at)
 	if (!box) return
 	event.preventDefault()
 	box.sendFromAway()
+}
+
+// Pasting an image or file anywhere in an open conversation (even before clicking back into the message box) attaches
+// it directly into the active message box, unless focus is in another field, menu or dialog.
+function onPasteAnywhere(event) {
+	if (event.defaultPrevented) return
+	const at = document.activeElement
+	if (at && at !== document.body && at.closest(OWN_ENTER)) return
+	if (document.querySelector("[role=dialog]:not([hidden])")) return
+	const files = pastedFiles(event.clipboardData)
+	if (!files) return
+	const box = activeBox(at, true)
+	if (!box) return
+	event.preventDefault()
+	box.pasteFilesFromAway(files)
 }
 const onWindowBlur = () => setLinksLive(false)
 
@@ -204,6 +263,7 @@ function watchModifiers(on) {
 	const method = on ? "addEventListener" : "removeEventListener"
 	window[method]("keydown", onModifierKey, true)
 	window[method]("keydown", onEnterAnywhere)
+	window[method]("paste", onPasteAnywhere)
 	window[method]("keyup", onModifierKey, true)
 	window[method]("blur", onWindowBlur)
 	if (!on) {
@@ -3110,10 +3170,12 @@ function mount(host, options) {
 	// a space before ; : ! and ?, which stay as typed).
 	const AFTER_WORD = /^[.,…]$/
 
-	// Whether the box holds words to go on from: never only spaces or files (the space a voice message leaves, say).
-	// An empty box suggests nothing.
-	function holdsWords() {
-		return model.text.split(OBJECT).join("").trim() !== ""
+	// Characters that carry no words of their own: file placeholders, zero-width anchors/joiners/BOM, and whitespace.
+	const NO_WORD_CHARS = /[\uFFFC\u200B-\u200D\u2060\uFEFF\s]/g
+
+	// Whether the box holds words to go on from: never empty, only spaces, stray zero-width anchors, or files alone.
+	function holdsWords(text = model.text) {
+		return text.replace(NO_WORD_CHARS, "") !== ""
 	}
 
 	// The box focused, its caret collapsed at the text's end.
@@ -3147,6 +3209,13 @@ function mount(host, options) {
 	// and are asked again.
 	function suggestionFollows() {
 		if (!suggesting) return
+		if (!holdsWords()) {
+			suggestion = null
+			takenSpace = null
+			clearTimeout(suggestTimer)
+			hidePills(true)
+			return
+		}
 		if (takenSpace && takenSpace.text !== model.text) {
 			// The mark typed in by the browser itself, past `beforeinput` (as Gecko may): put in the space's place now.
 			const mark = model.text.startsWith(takenSpace.text) ? model.text.slice(takenSpace.text.length) : ""
@@ -3185,6 +3254,7 @@ function mount(host, options) {
 	function offerSuggestion(text, words) {
 		if (destroyed || !suggesting || typeof text !== "string" || !Array.isArray(words)) return
 		if (askedFor === text) askedFor = null
+		if (!holdsWords(text) || !holdsWords()) return
 		const clean = (value) => (typeof value === "string" ? value.split(OBJECT).join("").replace(/\r\n?/g, "\n") : "")
 		let offered = words
 			.map((w) => ({word: clean(w?.word).trim(), rest: clean(w?.rest)}))
@@ -3205,11 +3275,11 @@ function mount(host, options) {
 	// (Gone with the box's focus, they wait for a press elsewhere to land first: see `afterPress`.)
 	function hidePills(now = false) {
 		if (suggestRow.hidden) return
-		if (!now && !destroyed && !focused()) {
+		if (!now && !destroyed && !focused() && holdsWords()) {
 			afterPress(() => {
 				if (focused()) drawPills()
 				// (A pill focused by assistive technology keeps them, while there is still a suggestion to take.)
-				else if (!suggestion || !suggestRow.contains(document.activeElement)) hidePills(true)
+				else if (!suggestion || !holdsWords() || !suggestRow.contains(document.activeElement)) hidePills(true)
 			})
 			return
 		}
@@ -3224,7 +3294,7 @@ function mount(host, options) {
 	// likeliest first. Drawn again only when the words change.
 	function drawPills() {
 		if (!suggestion || suggestion.text !== model.text || !suggestionWanted()) {
-			hidePills()
+			hidePills(!holdsWords())
 			return
 		}
 		const words = suggestion.words
@@ -3561,15 +3631,17 @@ function mount(host, options) {
 		if (disabled) return
 		const data = event.clipboardData
 		if (!data) return
-		const files = Array.from(data.files || [])
-		const plain = data.getData("text/plain") || ""
-		const html = Array.from(data.types || []).includes("text/html")
-		// Files copied in a file manager come with their names as text but no HTML; a spreadsheet's cells come with text,
-		// HTML and a picture of themselves, and are pasted as text.
-		if (files.length && (!plain.trim() || !html)) {
-			if (takesFiles) notify("onFiles", files)
+		const files = pastedFiles(data)
+		if (files) {
+			if (takesFiles) {
+				const range = typingRange()
+				if (range.start !== range.end) edit(range.start, range.end, "", [], "paste", collapsed(range.start))
+				else remembered = collapsed(range.start)
+				notify("onFiles", files)
+			}
 			return
 		}
+		const plain = data.getData("text/plain") || ""
 		if (clipboard && plain === clipboard.plain) {
 			const range = typingRange()
 			edit(range.start, range.end, clipboard.text, clipboard.files.map(copyFile), "paste")
@@ -4380,22 +4452,30 @@ function mount(host, options) {
 	function setContent(content) {
 		if (destroyed) return
 		hideMentions()
+		suggestion = null
+		takenSpace = null
+		askedFor = null
+		clearTimeout(suggestTimer)
 		const recordingNow = recordingFile && !recordingFile.finishing && model.files.includes(recordingFile)
 		model = normalise(content)
 		// (A voice message recording stays, after what is put in.)
 		if (recordingNow) model = {text: model.text + OBJECT, files: [...model.files, recordingFile]}
 		remembered = null
 		resetHistory()
+		if (!holdsWords()) hidePills(true)
 		render(true, focused() ? atEnd() : null)
 	}
 
-	// Where a chip goes in the text: at the caret, else at the end. Never with a space character of its own: the room
-	// between a file and the words beside it is its own margin (prompt.css, `--chip-gap`), nothing to delete or leave
-	// behind once the file is gone.
+	// Where a chip goes in the text: at the live caret (never over a picked voice message), else at the remembered caret
+	// or the end. Never with a space character of its own: the room between a file and the words beside it is its own
+	// margin (prompt.css, `--chip-gap`), nothing to delete or leave behind once the file is gone.
 	function chipPlace() {
 		const text = model.text
-		if (!remembered) return {offset: text.length, insert: OBJECT}
-		return {offset: clamp(remembered.end, 0, text.length), insert: OBJECT}
+		const picked = voicePicked()
+		if (picked) return {offset: afterVoice(picked).start, insert: OBJECT}
+		const range = (!lifting && focused() && readSelection()) || remembered
+		if (!range) return {offset: text.length, insert: OBJECT}
+		return {offset: clamp(range.end, 0, text.length), insert: OBJECT}
 	}
 
 	function insertFile(description) {
@@ -4680,7 +4760,11 @@ function mount(host, options) {
 		model = {text: "", files: []}
 		remembered = null
 		// (What is suggested for the same words may differ now: the message just sent is among the latest.)
+		suggestion = null
+		takenSpace = null
 		askedFor = null
+		clearTimeout(suggestTimer)
+		hidePills(true)
 		resetHistory()
 		if (showing) {
 			lifting = true
@@ -4863,9 +4947,19 @@ function mount(host, options) {
 	const instance = {
 		showLinks: (live) => root.toggleAttribute("data-linky", live),
 		editor,
+		takesFiles,
 		// (Enter pressed with the focus elsewhere in the conversation: see `onEnterAnywhere`.)
 		sendFromAway: () => {
 			if (!disabled && !lifting) submit()
+		},
+		// (Files pasted with the focus elsewhere in the conversation: see `onPasteAnywhere`.)
+		pasteFilesFromAway: (files) => {
+			if (disabled || lifting || !takesFiles || !files?.length) return
+			if (!isTouch() && !focused()) editor.focus({preventScroll: true})
+			const range = typingRange()
+			if (range.start !== range.end) edit(range.start, range.end, "", [], "paste", collapsed(range.start))
+			else remembered = collapsed(range.start)
+			notify("onFiles", files)
 		},
 	}
 	if (!boxes.size) watchModifiers(true)

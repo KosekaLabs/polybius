@@ -671,6 +671,10 @@ async fn suggestions_come_from_ones_own_words_place_first() {
     assert!(seen.off_for_me);
     assert!(!turn(&state, bo, false).await.unwrap().off_for_me);
     assert_eq!(ask_api(&state, bo, direct, "Shall we ").await.unwrap(), "go");
+    // Empty, whitespace-only, stray zero-width anchor, and file-only prompts never return suggestions from the API.
+    for blank in ["", " ", "   \t\n\u{00a0}", "\u{200b}", "\u{200b}  ", "\u{fffc}", "\u{fffc} "] {
+        assert_eq!(ask_api(&state, bo, team, blank).await.unwrap(), "", "api suggested for {blank:?}");
+    }
     // Cy has words of their own; never in a place one is not in; an agent has none.
     assert_eq!(ask_api(&state, cy, team, "Shall we ").await.unwrap(), "");
     assert!(ask_api(&state, cy, general, "Shall we ").await.is_err());

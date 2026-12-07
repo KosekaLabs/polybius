@@ -121,6 +121,9 @@ pub async fn suggest(
         return nothing();
     }
     let channel = crate::chat::accessible_channel(&state.db, id, &me).await?;
+    if !has_suggestible_text(&form.text) {
+        return nothing();
+    }
     if off_for(&state.db, me.id).await {
         return nothing();
     }
@@ -185,6 +188,12 @@ impl Drop for Learning {
             self.live.words(|w| w.given_up(self.user));
         }
     }
+}
+
+/// Whether a message box holds at least one real visible character (never empty, whitespace-only, stray zero-width
+/// anchors, or file placeholders alone) so suggestions never appear in an empty or space-only box.
+fn has_suggestible_text(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && !matches!(c, '\u{fffc}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'))
 }
 
 /// The end of `text`, `max` characters at most.
