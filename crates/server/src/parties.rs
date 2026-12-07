@@ -23,6 +23,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     crate::access::require_role(&me, Act::SeeParties)?;
     let users = crate::auth::all_users(&state.db).await?;
     let channels = crate::chat::all_channels(&state.db).await?;
+    let recoverable = crate::passkeys::recoverable(&state, &me, &users).await?;
     let listed = users
         .iter()
         .map(|user| PartyChannels {
@@ -38,6 +39,7 @@ pub async fn list(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
                     leads: access::leads(c, user.id),
                 })
                 .collect(),
+            may_recover: recoverable.contains(&user.id),
         })
         .collect();
     Ok(Json(listed))

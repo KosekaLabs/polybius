@@ -633,6 +633,75 @@ pub async fn remove(
 
 // ---- Recovery ----------------------------------------------------------------------------------------------------------
 
+/// Whether `me` (already known to hold `Act::Invite`, i.e. a head of this workspace) may make a recovery link for
+/// `them` (a non-agent, non-removed member of this workspace).
+///
+/// Accounts, passkeys and server grants are installation-wide, so a non-admin head may never make a recovery link for
+/// an installation admin, anyone holding a server power, or anyone who also belongs to another live workspace `me` does
+/// not head.
+pub(crate) async fn check_recovery(state: &AppState, me: &User, them: &User) -> ApiResult<()> {
+    let grants = crate::access::grants(&state.accounts).await?;
+    let is_admin = !me.is_agent && grants.iter().any(|g| g.user_id == me.id && g.power == crate::access::ADMIN);
+    if is_admin {
+        return Ok(());
+    }
+    if grants.iter().any(|g| g.user_id == them.id) {
+        return Err(ApiError::Forbidden(
+            "Only an admin may make a recovery link for someone with server powers.".into(),
+        ));
+    }
+    let my_heads: std::collections::HashSet<Id> = crate::accounts::memberships(&state.accounts, me.id)
+        .await?
+        .into_iter()
+        .filter(|(_, role)| *role == polybius_protocol::Role::Head)
+        .map(|(w, _)| w.id)
+        .collect();
+    let theirs = crate::accounts::memberships(&state.accounts, them.id).await?;
+    if theirs.into_iter().any(|(w, _)| !my_heads.contains(&w.id)) {
+        return Err(ApiError::Forbidden(
+            "Only an admin may make a recovery link for someone who belongs to another workspace you do not head.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Which parties in `users` `me` (a head of this workspace) may make a recovery link for, matching `check_recovery`.
+pub(crate) async fn recoverable(state: &AppState, me: &User, users: &[User]) -> ApiResult<std::collections::HashSet<Id>> {
+    let grants = crate::access::grants(&state.accounts).await?;
+    let is_admin = !me.is_agent && grants.iter().any(|g| g.user_id == me.id && g.power == crate::access::ADMIN);
+    if is_admin {
+        return Ok(users.iter().filter(|u| !u.is_agent && !u.removed).map(|u| u.id).collect());
+    }
+    let granted: std::collections::HashSet<Id> = grants.into_iter().map(|g| g.user_id).collect();
+    let mut rows = state
+        .accounts
+        .conn()
+        .await
+        .query(
+            "SELECT m.user_id, m.workspace_id, m.role
+             FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+             WHERE w.archived_at IS NULL",
+            (),
+        )
+        .await?;
+    let mut memberships: Vec<(Id, Id, polybius_protocol::Role)> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        memberships.push((row.id(0)?, row.id(1)?, crate::accounts::role_of(&row.get::<String>(2)?)));
+    }
+    let my_heads: std::collections::HashSet<Id> = memberships
+        .iter()
+        .filter(|(uid, _, role)| *uid == me.id && *role == polybius_protocol::Role::Head)
+        .map(|(_, wid, _)| *wid)
+        .collect();
+    let outside: std::collections::HashSet<Id> =
+        memberships.iter().filter(|(_, wid, _)| !my_heads.contains(wid)).map(|(uid, _, _)| *uid).collect();
+    Ok(users
+        .iter()
+        .filter(|u| !u.is_agent && !u.removed && !granted.contains(&u.id) && !outside.contains(&u.id))
+        .map(|u| u.id)
+        .collect())
+}
+
 /// `POST /api/users/{id}/recovery`: a head makes a recovery link for someone of the workspace who lost their passkeys.
 /// The link made before for them, if not used, goes.
 pub async fn make_recovery(
@@ -645,6 +714,7 @@ pub async fn make_recovery(
         .await?
         .filter(|u| !u.is_agent && !u.removed)
         .ok_or_else(|| ApiError::NotFound("This person is not in the workspace.".into()))?;
+    check_recovery(&state, &me, &them).await?;
     let token = new_token()?;
     let created = now();
     let conn = state.accounts.conn().await;
@@ -1047,5 +1117,53 @@ mod tests {
         assert!(again.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_recovers_someone_with_server_powers_or_in_another_workspace() {
+        let two = crate::workspaces::tests::two("recover-guard").await;
+        // Ada: admin + head of `first` & `second`.
+        // Bo: made non-admin head of `first` only.
+        // Cy: member of `second`, joined into `first` as a plain member.
+        // Dan: plain member of `first` only.
+        // Eve: plain member of `first` only, granted `may_update`.
+        let ada = crate::auth::user_by_id(&two.first.db, two.ada.id).await.unwrap().unwrap();
+        let bo = crate::access::set_head(&two.first, &two.bo, true).await.unwrap();
+        let cy = crate::workspaces::join(&two.first, two.cy.id, polybius_protocol::Role::Member).await.unwrap();
+        let dan = signed_up(&two.first, "dan", &Device::new(11)).await;
+        let eve = signed_up(&two.first, "eve", &Device::new(12)).await;
+        crate::access::set_grant(&two.first, eve.id, crate::access::UPDATE, true, Some(ada.id)).await.unwrap();
+        let eve = crate::auth::user_by_id(&two.first.db, eve.id).await.unwrap().unwrap();
+
+        // A non-admin head cannot recover an installation admin, an updater, or someone in a workspace they don't head.
+        for (who, target) in [("admin", &ada), ("updater", &eve), ("other-workspace", &cy)] {
+            let made = make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(target.id)).await;
+            assert!(matches!(made, Err(ApiError::Forbidden(_))), "{who} should be refused: {made:?}");
+        }
+        // A non-admin head CAN recover a plain member who belongs only to workspaces they head.
+        assert!(make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(dan.id)).await.is_ok());
+
+        // `GET /api/parties` exposes the exact same `may_recover` rule for the UI.
+        let listed_for_bo = crate::parties::list(State(two.first.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        let bo_can = |id| listed_for_bo.iter().find(|p| p.party == id).unwrap().may_recover;
+        assert!(!bo_can(ada.id), "non-admin head must not see Recovery link for admin");
+        assert!(!bo_can(eve.id), "non-admin head must not see Recovery link for updater");
+        assert!(!bo_can(cy.id), "non-admin head must not see Recovery link for member of unheaded workspace");
+        assert!(bo_can(dan.id), "non-admin head should see Recovery link for plain single-workspace member");
+
+        // Once Bo also heads `second`, Bo may recover Cy (who holds no server grants).
+        crate::workspaces::join(&two.second, bo.id, polybius_protocol::Role::Head).await.unwrap();
+        assert!(make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(cy.id)).await.is_ok());
+        let listed_for_bo = crate::parties::list(State(two.first.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        assert!(listed_for_bo.iter().find(|p| p.party == cy.id).unwrap().may_recover);
+
+        // An installation admin may recover anyone in the workspace (admin, updater, multi-workspace, or plain).
+        for target in [&ada, &bo, &cy, &dan, &eve] {
+            assert!(make_recovery(State(two.first.clone()), CurrentUser(ada.clone()), Path(target.id)).await.is_ok());
+        }
+        let listed_for_ada = crate::parties::list(State(two.first.clone()), CurrentUser(ada.clone())).await.unwrap().0;
+        for target in [&ada, &bo, &cy, &dan, &eve] {
+            assert!(listed_for_ada.iter().find(|p| p.party == target.id).unwrap().may_recover);
+        }
     }
 }

@@ -516,10 +516,15 @@ pub fn updates_card(store: Store) -> View {
             UpdateMode::Releases => tr("An update downloads the release and checks its signature, a rollback takes the version before; each backs up the data, then restarts Polybius: everyone is disconnected for a few seconds."),
             UpdateMode::Developer => tr("Each builds the version, backs up the database, then restarts Polybius into it: everyone is disconnected for a few seconds."),
         };
+        let where_to = if store.may(Act::UseTerminal) {
+            tr("To update now or go back, from a terminal on the server, in the Server view:")
+        } else {
+            tr("To update now or go back, from a terminal on the server:")
+        };
         view! {
             (problem)
             div(class="hint space-y-1/3") {
-                p { (tr("To update now or go back, from a terminal on the server, in the Server view:")) }
+                p { (where_to) }
                 p { code(class="font-mono") { "polybius update apply" } " · " (tr("updates it now")) }
                 p { code(class="font-mono") { "polybius rollback" } " · " (tr("puts the version before back")) }
                 p { (how) }

@@ -1422,8 +1422,9 @@ async function steps(page) {
 	// (its Updates), never the server's watch.
 	await test(page, "a head who is no admin sees the workspace's settings, never the Server pill", async () => {
 		const {said} = await api(page, "GET", "/api/workspace")
+		const adaId = said?.users?.find((u) => u.username === "ada")?.id
 		const id = said?.users?.find((u) => u.username === "bo")?.id
-		assert.ok(id, "Bo is not in the workspace")
+		assert.ok(adaId && id, "Ada or Bo is not in the workspace")
 		const server = `!document.querySelector(".server-pill")`
 		assert.ok(await bo.eval(`${server} && !document.querySelector(".workspace-gear")`), "a member sees the Server pill or the workspace's gear")
 		const made = await api(page, "PUT", `/api/parties/${id}/head`, {head: true})
@@ -1465,24 +1466,100 @@ async function steps(page) {
 			assert.ok(await bo.eval(server), "a head who is no admin sees the Server pill")
 			const refused = await api(bo, "GET", "/api/agents/at-once")
 			assert.equal(refused.status, 403, "a head who is no admin reads the server's settings")
+			// A non-admin head may never make a recovery link for an installation admin (API + UI button hidden on their
+			// profile's Settings section), while an installation admin still sees the Recovery link button on another member.
+			const recoverAdmin = await api(bo, "POST", `/api/users/${adaId}/recovery`, {})
+			assert.equal(recoverAdmin.status, 403, "a non-admin head made a recovery link for an installation admin")
+			await bo.click(".workspace-gear")
+			await bo.until(heading("Workspace settings"), "workspace settings opened on Bo's page")
+			await bo.until(
+				`(() => { const b = [...document.querySelectorAll(".party-list button")].find((b) => b.textContent.includes("Ada Lovelace")); if (!b) return null; b.setAttribute("data-e2e", "bo-open-ada"); return true })()`,
+				"Ada's row in Bo's workspace settings"
+			)
+			await bo.click('[data-e2e="bo-open-ada"]')
+			await bo.until(
+				`(() => { const s = document.getElementById("settings-of-${adaId}"); return s && s.textContent.includes("Remove head") && !s.textContent.includes("Looking…") })()`,
+				"Ada's settings loaded on Bo's page"
+			)
+			assert.equal(
+				await bo.eval(`[...document.getElementById("settings-of-${adaId}").querySelectorAll("button")].some((b) => b.textContent.trim() === "Recovery link")`),
+				false,
+				"a non-admin head sees a Recovery link button on an installation admin"
+			)
+			await bo.until(
+				`(() => { const b = [...document.querySelectorAll("button.side-row")].find((b) => b.textContent.includes("Testing room")); if (!b) return null; b.setAttribute("data-e2e", "bo-channel"); return true })()`,
+				"Testing room in Bo's sidebar"
+			)
+			await bo.click('[data-e2e="bo-channel"]')
+			await bo.until(`!!document.querySelector(".pbx-editor")`, "Bo back in channel after profile")
+			// Meanwhile Ada (an installation admin) opens Bo's settings and DOES see Recovery link.
+			await page.click(".workspace-gear")
+			await page.until(heading("Workspace settings"), "workspace settings opened on Ada's page")
+			await page.until(
+				`(() => { const b = [...document.querySelectorAll(".party-list button")].find((b) => b.textContent.includes("Bo Builder")); if (!b) return null; b.setAttribute("data-e2e", "ada-open-bo"); return true })()`,
+				"Bo's row in Ada's workspace settings"
+			)
+			await page.click('[data-e2e="ada-open-bo"]')
+			await page.until(
+				`(() => { const s = document.getElementById("settings-of-${id}"); return s && s.textContent.includes("Remove head") && !s.textContent.includes("Looking…") })()`,
+				"Bo's settings loaded on Ada's page"
+			)
+			assert.equal(
+				await page.eval(`[...document.getElementById("settings-of-${id}").querySelectorAll("button")].some((b) => b.textContent.trim() === "Recovery link")`),
+				true,
+				"an installation admin sees no Recovery link button on a member"
+			)
+			await page.until(
+				`(() => { const b = [...document.querySelectorAll("button.side-row")].find((b) => b.textContent.includes("Testing room")); if (!b) return null; b.setAttribute("data-e2e", "ada-channel"); return true })()`,
+				"Testing room in Ada's sidebar"
+			)
+			await page.click('[data-e2e="ada-channel"]')
+			await page.until(`!!document.querySelector(".pbx-editor")`, "Ada back in channel after profile")
 		} finally {
 			const back = await api(page, "PUT", `/api/parties/${id}/head`, {head: false})
 			assert.ok(back.status < 300, `Bo was not made a member again (${back.status})`)
 		}
 		await bo.until(`!document.querySelector(".workspace-gear")`, "the gear gone once Bo is a member again")
-		// A member an admin lets update: the Server pill shows on their page at once, the server's watch still refused
-		// them; taken back, it goes at once.
+		// A member an admin lets update: the Server pill shows on their page at once, opens only Updates (with the
+		// non-terminal server copy, and no monitor/terminals/admin-only cards), the server's watch still refused them;
+		// taken back, the pill and Server view go at once.
 		const allowed = await api(page, "PUT", `/api/updates/grants/${id}`, {may_update: true})
 		assert.ok(allowed.status < 300, `Bo was not let update (${allowed.status})`)
 		try {
 			await bo.until(`!!document.querySelector(".server-pill")`, "the Server pill, on Bo's page once let update")
 			assert.equal((await api(bo, "GET", "/api/monitor")).status, 403, "one let update watches the server")
 			assert.equal((await api(bo, "GET", "/api/agents/at-once")).status, 403, "one let update reads the agents at work")
+			await bo.click(".server-pill")
+			await bo.until(heading("Server"), "Server view opened for Bo (may_update only)")
+			await bo.until(
+				`document.body.innerText.includes("polybius update apply")`,
+				"Updates card shown to a non-admin updater"
+			)
+			const boServerText = await bo.eval(`document.querySelector(".server-view")?.innerText || ""`)
+			assert.ok(
+				boServerText.includes("To update now or go back, from a terminal on the server:"),
+				`non-admin updater missing non-terminal copy: ${boServerText.slice(0, 400)}`
+			)
+			assert.ok(
+				!boServerText.includes("in the Server view:"),
+				"non-admin updater without terminal told to use a terminal in the Server view"
+			)
+			assert.ok(
+				!(await bo.eval(`!!document.querySelector(".server-stats, .terminal-wrap, [data-tool]")`)),
+				"non-admin updater sees monitor, terminals, or tools"
+			)
+			assert.ok(
+				!boServerText.includes("Where updates come from") && !boServerText.includes("Backups"),
+				"non-admin updater sees admin-only Server cards"
+			)
 		} finally {
 			const back = await api(page, "PUT", `/api/updates/grants/${id}`, {may_update: false})
 			assert.ok(back.status < 300, `Bo was not let update no more (${back.status})`)
 		}
-		await bo.until(`!document.querySelector(".server-pill")`, "the Server pill gone once Bo may no longer update")
+		await bo.until(
+			`!document.querySelector(".server-pill") && !document.querySelector(".server-view")`,
+			"the Server pill and Server view gone once Bo may no longer update"
+		)
 	})
 
 	// (The sidebar's row of the party named `name` on `on`, tagged `tag`.)
