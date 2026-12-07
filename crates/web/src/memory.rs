@@ -32,6 +32,53 @@ pub fn kind_word(kind: MemoryKind) -> &'static str {
     }
 }
 
+/// A kind of memory's section heading, in the plural.
+fn kind_plural(kind: MemoryKind) -> &'static str {
+    match kind {
+        MemoryKind::Fact => tr("Facts"),
+        MemoryKind::Episode => tr("Episodes"),
+        MemoryKind::Skill => tr("Skills"),
+    }
+}
+
+/// The lowercase words a search query looks for (all must match, in any order).
+fn search_words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Whether `memory` holds every word in `words` (case-insensitively, across its key, summary and text).
+fn memory_matches(memory: &Memory, words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let text = memory.text.to_lowercase();
+    let key = memory.key.as_deref().map(str::to_lowercase);
+    let summary = memory.summary.as_deref().map(str::to_lowercase);
+    words.iter().all(|w| {
+        text.contains(w.as_str())
+            || key.as_deref().is_some_and(|k| k.contains(w.as_str()))
+            || summary.as_deref().is_some_and(|s| s.contains(w.as_str()))
+    })
+}
+
+/// Memories grouped by kind (Facts, Episodes, Skills), keeping only kinds that have at least one memory.
+fn group_by_kind(memories: Vec<Memory>) -> Vec<(MemoryKind, Vec<Memory>)> {
+    let mut facts = Vec::new();
+    let mut episodes = Vec::new();
+    let mut skills = Vec::new();
+    for m in memories {
+        match m.kind {
+            MemoryKind::Fact => facts.push(m),
+            MemoryKind::Episode => episodes.push(m),
+            MemoryKind::Skill => skills.push(m),
+        }
+    }
+    [(MemoryKind::Fact, facts), (MemoryKind::Episode, episodes), (MemoryKind::Skill, skills)]
+        .into_iter()
+        .filter(|(_, items)| !items.is_empty())
+        .collect()
+}
+
 /// Whose a memory is, in words: the workspace's, a channel's, someone's alone, or the agent's own.
 fn audience_words(store: Store, memory: &Memory) -> String {
     match memory.audience {
@@ -381,6 +428,91 @@ fn listed(store: Store, memories: Vec<Memory>, changed: Signal<u32>, empty: &'st
     view! { ul(class="divide-y divide-border") { (rows) } }
 }
 
+/// Memories grouped into folded sections by kind (Facts, Episodes, Skills), each showing its count and building its
+/// rows only once unfolded. Starts unfolded when `unfold` is true (e.g. while searching).
+fn folded_by_kind(store: Store, memories: Vec<Memory>, changed: Signal<u32>, unfold: bool, empty: &'static str) -> View {
+    if memories.is_empty() {
+        return view! { p(class="hint mt-0") { (empty) } };
+    }
+    let groups = group_by_kind(memories)
+        .into_iter()
+        .map(|(kind, items)| {
+            let open = create_signal(unfold);
+            let count = items.len().to_string();
+            let heading = kind_plural(kind);
+            let kind_id = kind.id();
+            let body = move || {
+                if !open.get() {
+                    return view! {};
+                }
+                let list = untrack(|| listed(store, items.clone(), changed, empty));
+                view! { div(class="memory-group-body") { (list) } }
+            };
+            view! {
+                section(class="memory-group", data-memory-kind=kind_id) {
+                    button(
+                        r#type="button",
+                        class="memory-group-toggle",
+                        aria-expanded=move || open.get().to_string(),
+                        on:click=move |_| open.set(!open.get_untracked()),
+                    ) {
+                        span(class=move || if open.get() { "chevron open" } else { "chevron" }, aria-hidden="true") {
+                            (icon("alt-arrow-down", "h-4 w-4"))
+                        }
+                        span(class="min-w-0 flex-1 truncate") { (heading) }
+                        span(class="role-tag") { (count) }
+                    }
+                    (body)
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    view! { div(class="memory-groups") { (groups) } }
+}
+
+/// A searchable, folded-by-kind list of memories (used in an agent's profile and a channel's settings): `query` stays
+/// outside the reactive body so typing never moves focus, and matching groups unfold live while searching.
+fn searchable_list(
+    store: Store,
+    memories: Vec<Memory>,
+    query: Signal<String>,
+    changed: Signal<u32>,
+    placeholder: &'static str,
+    label: &'static str,
+    empty: &'static str,
+) -> View {
+    if memories.is_empty() {
+        return view! { p(class="hint mt-0") { (empty) } };
+    }
+    let body = move || {
+        let trimmed = query.with(|q| q.trim().to_owned());
+        let words = search_words(&trimmed);
+        let searching = !words.is_empty();
+        let shown: Vec<Memory> = if searching {
+            memories.iter().filter(|m| memory_matches(m, &words)).cloned().collect()
+        } else {
+            memories.clone()
+        };
+        if shown.is_empty() && searching {
+            let said = trf("Nothing found for “{words}”.", &[("words", &trimmed)]);
+            return view! { p(class="hint mt-0") { (said) } };
+        }
+        untrack(move || folded_by_kind(store, shown, changed, searching, empty))
+    };
+    view! {
+        div(class="space-y-1") {
+            input(
+                class="field w-full",
+                r#type="search",
+                placeholder=placeholder,
+                aria-label=label,
+                bind:value=query,
+            )
+            (body)
+        }
+    }
+}
+
 /// The agent `agent`'s memory, in its row of the Agents card (the heads only): where it comes from, its old file's
 /// import, and, opened, its memories to browse, the core it would be given, and erasing it whole.
 pub fn agent_section(store: Store, agent: Id) -> View {
@@ -653,7 +785,17 @@ fn browse(store: Store, agent: Id) -> View {
     };
     let rows = move || match list.get_clone() {
         None => view! { p(class="hint mt-0") { (tr("Loading…")) } },
-        Some(found) => untrack(|| listed(store, found.memories, changed, tr("Nothing here."))),
+        Some(found) => {
+            let grouped = kind.get_untracked().is_none();
+            let unfold = searched.with_untracked(|s| !s.trim().is_empty()) || showing.get_untracked() == Showing::Proposed;
+            untrack(|| {
+                if grouped {
+                    folded_by_kind(store, found.memories, changed, unfold, tr("Nothing here."))
+                } else {
+                    listed(store, found.memories, changed, tr("Nothing here."))
+                }
+            })
+        }
     };
     let erase_all = move |_| {
         let name = store.user(agent).map(|u| u.display_name).unwrap_or_default();
@@ -787,6 +929,7 @@ fn core_preview(store: Store, agent: Id) -> View {
 pub fn about_you(store: Store, agent: Id) -> View {
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
+    let query = create_signal(String::new());
     create_effect(move || {
         changed.track();
         spawn_local(async move {
@@ -839,7 +982,9 @@ pub fn about_you(store: Store, agent: Id) -> View {
                     }
                 }
             };
-            let rows = untrack(|| listed(store, found.memories, changed, tr("Nothing yet.")));
+            let rows = untrack(|| {
+                searchable_list(store, found.memories, query, changed, tr("Search memories…"), tr("Search memories"), tr("Nothing yet."))
+            });
             view! {
                 (bulk)
                 (rows)
@@ -871,6 +1016,7 @@ pub fn channel_section(store: Store, channel: Id) -> View {
     let open = create_signal(false);
     let list = create_signal(None::<MemoryList>);
     let changed = create_signal(0_u32);
+    let query = create_signal(String::new());
     create_effect(move || {
         changed.track();
         if !open.get() {
@@ -913,7 +1059,9 @@ pub fn channel_section(store: Store, channel: Id) -> View {
                     }
                     None => view! {},
                 };
-                let rows = untrack(|| listed(store, found.memories, changed, tr("Nothing yet.")));
+                let rows = untrack(|| {
+                    searchable_list(store, found.memories, query, changed, tr("Search memories…"), tr("Search memories"), tr("Nothing yet."))
+                });
                 view! { (bulk) (rows) }
             }
         }
@@ -954,9 +1102,66 @@ mod tests {
     #[test]
     fn kinds_and_choices_have_their_words() {
         assert_eq!(kind_word(MemoryKind::Fact), "Fact");
+        assert_eq!((kind_plural(MemoryKind::Fact), kind_plural(MemoryKind::Episode), kind_plural(MemoryKind::Skill)), ("Facts", "Episodes", "Skills"));
         let words: Vec<&str> = Showing::ALL.iter().map(|s| s.words()).collect();
         assert_eq!(words, ["Everything kept", "For the workspace", "For channels", "Its own notes", "Proposals", "Forgotten"]);
         assert_eq!(memories_words(1), "1 memory");
         assert_eq!(memories_words(3), "3 memories");
+    }
+
+    fn sample(id: i64, kind: MemoryKind, key: Option<&str>, summary: Option<&str>, text: &str) -> Memory {
+        Memory {
+            id: polybius_protocol::testing::u(id),
+            agent_id: polybius_protocol::testing::u(2),
+            kind,
+            key: key.map(str::to_owned),
+            summary: summary.map(str::to_owned),
+            text: text.to_owned(),
+            audience: Audience::Member,
+            audience_id: Some(polybius_protocol::testing::u(1)),
+            subject_id: Some(polybius_protocol::testing::u(1)),
+            due_at: None,
+            source_channel: None,
+            source_thread: None,
+            source_message: None,
+            asked_by: None,
+            written_by: None,
+            pinned: false,
+            status: MemoryStatus::Active,
+            imported: false,
+            revision: 1,
+            reason: None,
+            created_at: 1000,
+            updated_at: 1000,
+            may_edit: true,
+            may_erase: true,
+            may_decide: false,
+        }
+    }
+
+    #[test]
+    fn memories_group_by_kind_and_omit_empty_kinds() {
+        let grouped = group_by_kind(vec![
+            sample(1, MemoryKind::Episode, None, None, "Shipped round 6"),
+            sample(2, MemoryKind::Fact, Some("pref.lang"), None, "Prefers concise replies"),
+            sample(3, MemoryKind::Episode, None, None, "Reviewed browser glass"),
+        ]);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, MemoryKind::Fact);
+        assert_eq!(grouped[0].1.len(), 1);
+        assert_eq!(grouped[1].0, MemoryKind::Episode);
+        assert_eq!(grouped[1].1.len(), 2);
+    }
+
+    #[test]
+    fn memory_search_matches_all_words_across_key_summary_and_text() {
+        let fact = sample(1, MemoryKind::Fact, Some("release.day"), None, "Releases ship on Fridays.");
+        let skill = sample(2, MemoryKind::Skill, Some("ci-run"), Some("Run the full CI suite"), "Use nice -n 19.");
+        assert!(memory_matches(&fact, &search_words("")));
+        assert!(memory_matches(&fact, &search_words("RELEASE friday")));
+        assert!(!memory_matches(&fact, &search_words("release monday")));
+        assert!(memory_matches(&skill, &search_words("ci-run nice")));
+        assert!(memory_matches(&skill, &search_words("FULL suite")));
+        assert!(!memory_matches(&skill, &search_words("friday")));
     }
 }

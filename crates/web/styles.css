@@ -5556,6 +5556,40 @@
 		background-color: var(--hover);
 	}
 
+	/* Folded-by-kind sections of an agent's or a channel's memory list (`memory.rs`). */
+	.memory-groups {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1-2);
+	}
+
+	.memory-group {
+		border-radius: calc(var(--radius) / 2);
+		background-color: var(--hover);
+		overflow: hidden;
+	}
+
+	.memory-group-toggle {
+		display: flex;
+		width: 100%;
+		align-items: center;
+		gap: var(--space);
+		padding: var(--space-1-2) var(--space);
+		color: rgb(var(--text));
+		font-size: 0.875rem;
+		font-weight: 500;
+		text-align: left;
+		transition: background-color var(--fast) var(--ease);
+	}
+
+	.memory-group-toggle:hover {
+		background-color: var(--hover);
+	}
+
+	.memory-group-body {
+		padding: 0 var(--space) var(--space-1-2);
+	}
+
 	/* Lines quoted in a message. */
 	.quote {
 		max-width: 36rem;
