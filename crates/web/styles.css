@@ -18,13 +18,6 @@
 	initial-value: 15px;
 }
 
-/* How far the sidebar's veil is in, from 0 to 1 (its blur and its tint: .sidebar-veil), registered so that it glides. */
-@property --veil {
-	syntax: "<number>";
-	inherits: false;
-	initial-value: 0;
-}
-
 /* A blur gradient's ramp (blur.js): how far its blur grows from nothing to the full blur, past which what a bar floats
    over is fully blurred. Registered, so that blur.js reads it in px whatever it is written in; not inherited, so that
    a field inside another has only its own. */
@@ -667,6 +660,7 @@
 		.sidebar-pane {
 			z-index: 51;
 			bottom: calc(var(--space) + var(--safe-bottom));
+			will-change: transform;
 		}
 
 		.sidebar-pane.closed {
@@ -697,37 +691,32 @@
 			pointer-events: none;
 		}
 
-		/* The veil behind it: blurred and tinted, it comes in as the sidebar does, fading in with how far the sidebar is
-		   in, following its edge as a finger drags it (its opacity set at each move, no transition then), and gliding
-		   with it as it settles or as a tap opens or closes it (the same time and curve as the sidebar's). Only its
-		   opacity moves, which the compositor draws alone: a blur whose radius changed at each frame was drawn anew
-		   each time, and the sidebar let go by a finger stalled before it moved. Unseen and untouchable at rest,
-		   closed. */
-		/* (Its blur and its tint grow together with how far in it is, `--veil` from 0 to 1, never its opacity: iOS draws
-		   no backdrop blur on an element less than opaque, and the blur came in all at once at the end, with a jolt,
-		   over a white veil that had grown without it.) */
+		/* The veil behind it: fixed glass blur + tint whose opacity alone moves on the GPU compositor (following the
+		   finger while dragged, then gliding with the same settle time and curve as the sidebar). Never animate blur
+		   radius per frame via a registered property: recomputing a full-screen blur kernel every frame stalled iOS
+		   Safari when releasing the sidebar mid-way. */
 		.sidebar-veil {
-			--veil: 0;
 			position: fixed;
 			inset: 0;
 			z-index: 50;
 			visibility: hidden;
 			pointer-events: none;
-			background-color: color-mix(in srgb, var(--tint) calc(var(--veil) * 100%), transparent);
-			-webkit-backdrop-filter: blur(calc(var(--blur-radius) * var(--veil)))
-				saturate(calc(1 + (var(--blur-saturate) - 1) * var(--veil)));
-			backdrop-filter: blur(calc(var(--blur-radius) * var(--veil))) saturate(calc(1 + (var(--blur-saturate) - 1) * var(--veil)));
+			opacity: 0;
+			background-color: var(--tint);
+			-webkit-backdrop-filter: var(--blur);
+			backdrop-filter: var(--blur);
+			will-change: opacity;
 			transition:
-				--veil var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
-				visibility 0s linear var(--settle-time, 0.42s);
+				opacity var(--settle-time, 0.34s) var(--settle-curve, var(--ease-out)),
+				visibility 0s linear var(--settle-time, 0.34s);
 		}
 
 		.sidebar-veil.open {
-			--veil: 1;
+			opacity: 1;
 			visibility: visible;
 			pointer-events: auto;
 			transition:
-				--veil var(--settle-time, 0.42s) var(--settle-curve, var(--ease-out)),
+				opacity var(--settle-time, 0.34s) var(--settle-curve, var(--ease-out)),
 				visibility 0s;
 		}
 
@@ -3492,9 +3481,12 @@
 
 	/* Round, as wide as tall. (It leans into the speed's own room, so the gap between them stays.) */
 	.voice-chip-text {
+		position: relative;
 		width: 2.15em;
 		margin-left: -0.125em;
 		color: rgb(var(--muted));
+		touch-action: manipulation;
+		-webkit-tap-highlight-color: transparent;
 	}
 
 	.voice-chip-text::before {
@@ -3504,11 +3496,26 @@
 		background-color: currentColor;
 		-webkit-mask: url("/icons/solar/linear/subtitles.svg") center / contain no-repeat;
 		mask: url("/icons/solar/linear/subtitles.svg") center / contain no-repeat;
+		pointer-events: none;
+	}
+
+	.voice-chip-text:active {
+		background-color: var(--hover);
+		color: rgb(var(--text));
+		transform: scale(0.88);
 	}
 
 	.voice-chip-text[aria-expanded="true"] {
 		background-color: var(--hover);
 		color: rgb(var(--text));
+	}
+
+	@media (pointer: coarse) {
+		.voice-chip-text::after {
+			content: "";
+			position: absolute;
+			inset: -8px -10px -8px -4px;
+		}
 	}
 
 	@media (hover: hover) {

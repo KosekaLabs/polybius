@@ -73,18 +73,19 @@ struct Settle {
 }
 
 /// The settle for `left` pixels still to go (of a `travel` in all), the finger leaving at `toward` px/ms toward where it
-/// goes (negative: the other way). The time grows with the way left (200ms to 420ms over the whole way), and is shorter
-/// when the finger was fast, so the sidebar goes on at its speed; the curve starts at that speed (from rest when the
-/// finger was still or going back) and comes to rest softly, as a spring with no bounce.
+/// goes (negative: the other way). The time scales crisply with the remaining distance (140ms to 340ms over the whole
+/// way), shorter when flicked; the curve always starts with an immediate ease-out slope (`lift >= 0.72`) so releasing
+/// slowly past halfway never stalls or shivers before moving, and rises smoothly toward `1.0` with faster flicks.
 fn settle(left: f64, toward: f64, travel: f64) -> Settle {
+    const MIN_LIFT: f64 = 0.72;
     let share = (left / travel.max(1.0)).clamp(0.0, 1.0);
-    let mut ms = 200.0 + 220.0 * share;
+    let mut ms = 140.0 + 200.0 * share;
     if toward > 0.05 && left > 0.0 {
-        ms = ms.min((3.0 * left / toward).max(160.0));
+        ms = ms.min((2.4 * left / toward).max(110.0));
     }
-    // The start's slope, as the share of the way per share of the time: the finger's speed, scaled to the motion.
     let start = if left > 0.5 { toward.max(0.0) * ms / left } else { 0.0 };
-    Settle { ms, lift: (start * 0.22).clamp(0.0, 1.0) }
+    let lift = if left <= 0.5 { MIN_LIFT } else { (MIN_LIFT + start * 0.14).clamp(MIN_LIFT, 1.0) };
+    Settle { ms, lift }
 }
 
 /// Whether `element` or what holds it scrolls sideways (a tab strip, a list of chips, a wide table): a finger swiped
@@ -115,7 +116,10 @@ fn scrolls_sideways(element: &web_sys::Element) -> bool {
 }
 
 fn swipe_for_sidebar(store: Store) {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     /// How far a finger moves before the gesture is read (sideways: the sidebar's; else a scroll), and how much more
     /// sideways than up or down it must go.
@@ -151,36 +155,46 @@ fn swipe_for_sidebar(store: Store) {
     fn veil() -> Option<web_sys::HtmlElement> {
         web_sys::window()?.document()?.query_selector(".sidebar-veil").ok()??.dyn_into().ok()
     }
-    /// Lets go of the sidebar: its own place (open or closed) and its transition take over again, the veil with it.
+    /// Lets go of the sidebar immediately (cancel/recovery): its own place and transition take over again.
     fn release() {
         if let Some(pane) = pane() {
-            let _ = pane.style().remove_property("transform");
             let _ = pane.remove_attribute("data-dragging");
+            let _ = pane.style().remove_property("transform");
         }
         if let Some(veil) = veil() {
-            let _ = veil.style().remove_property("--veil");
             let _ = veil.remove_attribute("data-dragging");
+            let _ = veil.style().remove_property("opacity");
         }
     }
-    /// How the sidebar and its veil settle once the finger lifts (`--settle-time`, `--settle-curve` on each of them,
-    /// read by their transitions), then forgets it, so a tap on the menu button glides as usual. (On them alone: set
-    /// on the page's root, they made the whole page style itself anew as the finger lifted, and the sidebar stalled.)
-    fn settle_with(motion: Settle) {
-        let (time, curve) = (format!("{:.0}ms", motion.ms), format!("cubic-bezier(0.22, {:.3}, 0.36, 1)", motion.lift));
-        let both: Vec<web_sys::HtmlElement> = [pane(), veil()].into_iter().flatten().collect();
-        for element in &both {
-            let _ = element.style().set_property("--settle-time", &time);
-            let _ = element.style().set_property("--settle-curve", &curve);
-        }
-        let ms = motion.ms.ceil() as u32 + 50;
-        gloo_timers::callback::Timeout::new(ms, move || {
+    let settle_seq: Rc<Cell<u32>> = Rc::default();
+    // How the sidebar and its veil settle once the finger lifts (`--settle-time`, `--settle-curve` on each of them,
+    // read by their transitions), then forgets it, so a tap on the menu button glides as usual. (On them alone: set
+    // on the page's root, they made the whole page style itself anew as the finger lifted, and the sidebar stalled.)
+    let settle_with = {
+        let settle_seq = settle_seq.clone();
+        move |motion: Settle| {
+            let (time, curve) = (format!("{:.0}ms", motion.ms), format!("cubic-bezier(0.22, {:.3}, 0.36, 1)", motion.lift));
+            let both: Vec<web_sys::HtmlElement> = [pane(), veil()].into_iter().flatten().collect();
             for element in &both {
-                let _ = element.style().remove_property("--settle-time");
-                let _ = element.style().remove_property("--settle-curve");
+                let _ = element.style().set_property("--settle-time", &time);
+                let _ = element.style().set_property("--settle-curve", &curve);
             }
-        })
-        .forget();
-    }
+            let seq = settle_seq.get().wrapping_add(1);
+            settle_seq.set(seq);
+            let settle_seq = settle_seq.clone();
+            let ms = motion.ms.ceil() as u32 + 50;
+            gloo_timers::callback::Timeout::new(ms, move || {
+                if settle_seq.get() != seq {
+                    return;
+                }
+                for element in &both {
+                    let _ = element.style().remove_property("--settle-time");
+                    let _ = element.style().remove_property("--settle-curve");
+                }
+            })
+            .forget();
+        }
+    };
     let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
     let swipe: Rc<RefCell<Option<Swipe>>> = Rc::default();
     let on_start = {
@@ -265,14 +279,15 @@ fn swipe_for_sidebar(store: Store) {
             if let Some(pane) = pane() {
                 let _ = pane.style().set_property("transform", &format!("translateX({shift:.1}px)"));
             }
-            // (How far in it is: the veil fades in with it.)
+            // (How far in it is: the veil fades in with it on the compositor.)
             if let Some(veil) = veil() {
-                let _ = veil.style().set_property("--veil", &format!("{:.3}", 1.0 + shift / s.travel));
+                let _ = veil.style().set_property("opacity", &format!("{:.3}", (1.0 + shift / s.travel).clamp(0.0, 1.0)));
             }
         })
     };
     let on_end = {
         let swipe = swipe.clone();
+        let settle_with = settle_with.clone();
         Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
             let Some(s) = swipe.borrow_mut().take() else { return };
             if s.sideways.is_none() {
@@ -283,13 +298,35 @@ fn swipe_for_sidebar(store: Store) {
             let elapsed = (js_sys::Date::now() - s.before.1).max(1.0);
             let speed = if s.open { s.before.0 - x } else { x - s.before.0 } / elapsed;
             let done = way / s.travel > DECIDE_SHARE || (speed > FLICK_SPEED && way > READ_PX * 2.0);
-            // The rest of the way (to the other end, or back), at the speed the finger left it.
+            // The rest of the way (to the other end, or back), gliding immediately from the finger's exact offset.
             let moved = way.clamp(0.0, s.travel);
             let (left, toward) = if done { (s.travel - moved, speed) } else { (moved, -speed) };
+            let next_open = if done { !s.open } else { s.open };
             settle_with(settle(left, toward, s.travel));
-            release();
+            // Turn transitions back on while keeping the finger's current transform/opacity, commit that start state,
+            // then switch to the target open/closed state and clear inline overrides so WebKit glides from frame 1
+            // with zero pause or reversal.
+            let pane_el = pane();
+            let veil_el = veil();
+            if let Some(p) = &pane_el {
+                let _ = p.remove_attribute("data-dragging");
+            }
+            if let Some(v) = &veil_el {
+                let _ = v.remove_attribute("data-dragging");
+            }
+            if let Some(p) = &pane_el {
+                let _ = p.offset_width();
+            }
             if done {
-                store.sidebar_open.set(!s.open);
+                store.sidebar_open.set(next_open);
+            }
+            if let Some(p) = &pane_el {
+                let _ = p.class_list().toggle_with_force("closed", !next_open);
+                let _ = p.style().remove_property("transform");
+            }
+            if let Some(v) = &veil_el {
+                let _ = v.class_list().toggle_with_force("open", next_open);
+                let _ = v.style().remove_property("opacity");
             }
         })
     };
@@ -694,20 +731,25 @@ mod tests {
 
     #[test]
     fn the_sidebar_settles_by_the_way_left_and_the_finger_s_speed() {
-        // Let go still, halfway: 310ms from rest.
-        assert_eq!(settle(150.0, 0.0, 300.0), Settle { ms: 310.0, lift: 0.0 });
+        // Let go still, halfway: crisp proportional duration with immediate non-zero ease-out slope (never flat 0).
+        let still = settle(150.0, 0.0, 300.0);
+        assert_eq!(still.ms, 240.0);
+        assert!((still.lift - 0.72).abs() < 1e-9);
         // The whole way, still: the longest.
-        assert_eq!(settle(300.0, 0.0, 300.0).ms, 420.0);
-        // A flick (2 px/ms) with 150px left: sooner (225ms), and starting at the finger's speed.
+        assert_eq!(settle(300.0, 0.0, 300.0).ms, 340.0);
+        // A flick (2 px/ms) with 150px left: sooner (180ms), and steeper initial slope.
         let flick = settle(150.0, 2.0, 300.0);
-        assert_eq!(flick.ms, 225.0);
-        assert!((flick.lift - 0.66).abs() < 1e-9);
-        // A slow one (1 px/ms) would take longer than the usual settle: the usual settle.
-        assert_eq!(settle(150.0, 1.0, 300.0).ms, 310.0);
-        // Going back the other way: from rest, never faster than the curve allows.
-        assert_eq!(settle(100.0, -0.8, 300.0).lift, 0.0);
+        assert_eq!(flick.ms, 180.0);
+        assert!(flick.lift > still.lift && flick.lift <= 1.0);
+        // A gentle push (1 px/ms) uses the proportional duration and rises smoothly above the still floor.
+        let gentle = settle(150.0, 1.0, 300.0);
+        assert_eq!(gentle.ms, 240.0);
+        assert!(gentle.lift > still.lift);
+        // Going back the other way: still starts with immediate ease-out (never stalls flat).
+        assert!((settle(100.0, -0.8, 300.0).lift - 0.72).abs() < 1e-9);
         assert!(settle(10.0, 5.0, 300.0).lift <= 1.0);
-        // Nothing left: no start speed.
-        assert_eq!(settle(0.0, 2.0, 300.0).lift, 0.0);
+        // Nothing left: immediate ease-out floor, minimum duration.
+        assert_eq!(settle(0.0, 2.0, 300.0).ms, 140.0);
+        assert!((settle(0.0, 2.0, 300.0).lift - 0.72).abs() < 1e-9);
     }
 }

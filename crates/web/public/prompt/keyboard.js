@@ -653,15 +653,38 @@ function expectedBoosts(before, layer) {
 	return {chars, spaceBonus: afterWord ? 9 : 5}
 }
 
+// Common emojis that get a gentle invisible seam tie-breaker on exact borders, plus a bounded session recency map so
+// recently tapped emojis are easier to hit cleanly without altering the visible layout.
+const POPULAR_EMOJI = new Set(["😂", "❤️", "👍", "🔥", "✨", "🙏", "😊", "🎉", "😭", "😍", "🤔", "👀", "💯", "🙌", "😅", "👌", "😁", "🤣", "💪", "👏"])
+const recentEmoji = new Map()
+const RECENT_EMOJI_MAX = 24
+
+function rememberEmoji(char) {
+	if (!char) return
+	recentEmoji.delete(char)
+	recentEmoji.set(char, Date.now())
+	while (recentEmoji.size > RECENT_EMOJI_MAX) {
+		const oldest = recentEmoji.keys().next().value
+		if (oldest === undefined) break
+		recentEmoji.delete(oldest)
+	}
+}
+
 // Per-key invisible hitbox bias (pixels): positive expands seam ownership slightly, negative yields seam edges to
-// neighboring characters or Space. Emoji and category keys stay purely geometric.
+// neighboring characters, emojis, or Space so accuracy works uniformly across every layer.
 function keyBonus(key, isEmoji, boosts) {
-	if (!key || isEmoji) return 0
+	if (!key) return 0
+	if (isEmoji) {
+		if (recentEmoji.has(key.char)) return 4
+		return POPULAR_EMOJI.has(key.char) ? 2.5 : 1.5
+	}
 	switch (key.kind) {
 		case "space":
 			return boosts.spaceBonus
 		case "char":
 			return boosts.chars.get(key.char.toLowerCase()) || boosts.chars.get(key.char) || 0
+		case "category":
+			return 1.5
 		case "return":
 		case "tab":
 			return -4
@@ -753,6 +776,9 @@ let grip = null // a finger on the bar above it: {id, y, way ("up", or none yet)
 let gripLifted = 0 // when a finger last left the bar (its click sends nothing more)
 let gripTapped = 0 // when a finger last tapped the bar (a second tap soon after sends)
 let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
+let pullFadeTimer = 0
+let pullHideTimer = 0
+let dragSlide = null // {hooks, ms}: set by endDrag when dismissing smoothly from a dragged offset
 let slide = {up: false, timer: 0, room: 0}
 let refreshFrame = 0
 let strip = null // the strip shown: {layer, columns, items, visible, rows, measureKey, el, room, track, pool, pos, glide, save, fill, onPlace}
@@ -827,7 +853,22 @@ function build() {
 
 	// Nothing here ever takes the focus from the message box.
 	for (const type of ["pointerdown", "mousedown", "touchstart"]) {
-		panel.addEventListener(type, (event) => event.cancelable && event.preventDefault(), {passive: false})
+		panel.addEventListener(
+			type,
+			(event) => {
+				// A fresh single-finger touch while a previous drag/grip lost its lift clears stale state immediately so
+				// neither the bar nor the keys can ever freeze on iOS.
+				if (type === "touchstart" && event.touches?.length === 1 && (grip || drag)) {
+					if (grip) endGrip(false)
+					if (drag) {
+						drag = null
+						settleBack()
+					}
+				}
+				if (event.cancelable) event.preventDefault()
+			},
+			{passive: false}
+		)
 	}
 	// (On the whole pane: a finger in its margin presses the key nearest to it.)
 	panel.addEventListener("pointerdown", onKeyDown)
@@ -1441,8 +1482,7 @@ function onKeyDown(event) {
 	if (onGrip) gripTouched = Date.now()
 	if (!shown) return
 	if (onGrip) {
-		if (event.isPrimary && (drag || grip || presses.size)) unstick(null)
-		if (drag || grip) return
+		if (drag || grip || presses.size) unstick(null)
 		startGrip(event)
 		return
 	}
@@ -1766,6 +1806,7 @@ const isUpper = () => state.layer === "letters" && state.shift !== "off"
 // Types a character (in capitals while Shift is on), Shift then off unless locked.
 function commit(press, value) {
 	if (!shown) return
+	if (press?.button?.dataset?.emoji !== undefined) rememberEmoji(value)
 	const upper = isUpper() && value === value.toLowerCase()
 	shown.insert(upper ? value.toUpperCase() : value)
 	if (state.shift === "once") {
@@ -1934,8 +1975,24 @@ function follow(event) {
 	panel.style.transform = `translateY(${drag.offset.toFixed(1)}px)`
 }
 
-// Let go: far enough, or flicked down, it goes on from where it is (the box loses the focus: `hide`); else it slides
-// back up.
+// Proportional settle duration for releasing a dragged keyboard (immediate ease-out, zero flat start).
+function dragSettleMs(left, speed, total) {
+	if (reducedMotion.matches) return 0
+	const share = Math.min(Math.max(left / Math.max(total, 1), 0), 1)
+	let ms = 120 + 170 * share
+	if (speed > 0.05 && left > 0) ms = Math.min(ms, Math.max(100, (2.2 * left) / speed))
+	return Math.round(ms)
+}
+
+function clearPullTimers() {
+	clearTimeout(pullFadeTimer)
+	clearTimeout(pullHideTimer)
+	pullFadeTimer = 0
+	pullHideTimer = 0
+}
+
+// Let go: far enough, or flicked down, it glides straight out from where the finger left it (no rAF pause, no snap
+// back to 0); else it glides smoothly back up from that exact offset.
 function endDrag(event) {
 	follow(event)
 	const {offset, trail} = drag
@@ -1943,15 +2000,34 @@ function endDrag(event) {
 	const first = trail[0]
 	const last = trail[trail.length - 1]
 	const speed = last.time > first.time ? (last.y - first.y) / (last.time - first.time) : 0
+	const total = Math.max((panel.offsetHeight || 240) + 26, 200)
 	const away = offset >= Math.max(SWIPE_AWAY, panel.offsetHeight / 4) || (offset >= SWIPE_FLICK_MIN && speed >= SWIPE_FLICK)
 	const hooks = shown
+	const ms = dragSettleMs(away ? Math.max(0, total - offset) : offset, away ? speed : -speed, total)
+	panel.style.setProperty("--keyboard-drag-ms", `${ms}ms`)
+	panel.style.setProperty("--keyboard-drag-curve", "cubic-bezier(0.22, 0.85, 0.36, 1)")
 	if (!away || !hooks) {
-		settleBack()
+		// Re-enable transitions while keeping the dragged transform, flush so WebKit starts from `offset`, then glide to 0.
+		panel.removeAttribute("data-dragging")
+		void panel.offsetHeight
+		panel.style.transform = ""
+		setTimeout(() => {
+			if (!drag) {
+				panel?.style.removeProperty("--keyboard-drag-ms")
+				panel?.style.removeProperty("--keyboard-drag-curve")
+			}
+			remeasure()
+		}, ms + 40)
 		return
 	}
+	// Dismissing: lock `offset` as the transition's start frame BEFORE clearing inline transform or toggling `data-shown`.
+	panel.removeAttribute("data-dragging")
+	void panel.offsetHeight
+	dragSlide = {hooks, ms}
 	hooks.blur()
-	// (Should the box keep the focus all the same, the keyboard comes back up.)
+	// (If `hooks.blur()` didn't immediately trigger `hide(hooks)` — e.g. a synthetic stub or kept focus — clean up.)
 	requestAnimationFrame(() => {
+		if (dragSlide && dragSlide.hooks === hooks) dragSlide = null
 		if (shown === hooks) settleBack()
 	})
 }
@@ -1985,8 +2061,8 @@ function flickedUp(y, now) {
 	return took >= 8 && way >= SEND_FLICK_MIN && way / took >= SEND_FLICK
 }
 
-// The finger on the bar at `y`: down past `GRIP_START`, the keyboard follows it (`event`, a move; at a lift, never);
-// up past it, the tint follows.
+// The finger on the bar at `y`: down past `GRIP_TAP_SLOP`, the keyboard follows it (`event`, a move; at a lift, never);
+// up past `GRIP_START`, the smooth glow follows.
 function pullTo(y, event = null) {
 	const dy = y - grip.y
 	if (!grip.way) {
@@ -2006,16 +2082,19 @@ function pullTo(y, event = null) {
 		// (From the start's threshold, wherever the browser first reported the finger past it: a flick reported in one
 		// long move, or only at its lift, counts all the way.)
 		grip.y = grip.start - GRIP_START
+		clearPullTimers()
 		const pull = parts.pull
 		pull.removeAttribute("data-settling")
+		pull.removeAttribute("data-sent")
 		pull.hidden = false
 		document.documentElement.classList.add("own-keyboard-pulling")
 	}
-	// Up: the tint follows the finger, full at `SEND_PULL` (faint with nothing to send), and a tap says when it is far
-	// enough to send.
+	// Up: the glow rises smoothly on the compositor, full at `SEND_PULL` (faint with nothing to send), and a tap says
+	// when it is far enough to send.
 	const amount = Math.min(Math.max(-(y - grip.y) / SEND_PULL, 0), 1)
 	const ready = Boolean(shown?.ready?.())
 	parts.pull.style.opacity = String(ready ? amount : amount * EMPTY_PULL)
+	parts.pull.style.transform = `translateY(${((1 - amount) * 16).toFixed(1)}px)`
 	parts.bar.style.setProperty("--pkb-pull", amount.toFixed(3))
 	const armed = ready && amount >= 1
 	if (armed !== grip.armed) {
@@ -2025,7 +2104,7 @@ function pullTo(y, event = null) {
 }
 
 // The finger left the bar (`lifted`, at `y` if known; else the browser took it): far enough up, the message goes, the
-// tint flaring then fading; else the tint fades back. A tap after another one soon before sends too.
+// glow flaring then fading smoothly; else it fades back. A tap after another one soon before sends too.
 function endGrip(lifted, y = null) {
 	if (lifted && typeof y === "number" && Number.isFinite(y)) pullTo(y)
 	const {way, armed, at, start} = grip
@@ -2048,38 +2127,47 @@ function endGrip(lifted, y = null) {
 		}
 	}
 	if (way !== "up" && !sends) return
+	clearPullTimers()
 	if (sends) {
 		buzz()
 		pull.removeAttribute("data-settling")
 		pull.hidden = false
+		pull.style.transform = "translateY(0px)"
 		document.documentElement.classList.add("own-keyboard-pulling")
 	}
 	pull.setAttribute("data-settling", "")
 	sends ||= lifted && (armed || flicked) && shown?.ready?.()
 	if (sends) {
 		pull.style.opacity = "1"
+		pull.style.transform = "translateY(0px)"
 		pull.setAttribute("data-sent", "")
 		shown.send()
 	}
-	setTimeout(
+	pullFadeTimer = setTimeout(
 		() => {
+			pullFadeTimer = 0
 			pull.style.opacity = "0"
-			setTimeout(() => {
+			pull.style.transform = "translateY(16px)"
+			pullHideTimer = setTimeout(() => {
+				pullHideTimer = 0
 				// (Unless a finger is pulling it up again; one only tapping leaves it to go.)
 				if (grip?.way === "up") return
 				pull.hidden = true
 				pull.removeAttribute("data-settling")
 				pull.removeAttribute("data-sent")
+				pull.style.removeProperty("transform")
 				document.documentElement.classList.remove("own-keyboard-pulling")
-			}, 360)
+			}, 300)
 		},
-		sends ? 120 : 0
+		sends ? 110 : 0
 	)
 }
 
 function settleBack() {
 	if (!panel) return
 	panel.removeAttribute("data-dragging")
+	panel.style.removeProperty("--keyboard-drag-ms")
+	panel.style.removeProperty("--keyboard-drag-curve")
 	panel.style.transform = ""
 	remeasure()
 }
@@ -2138,13 +2226,17 @@ function setInset(px) {
 }
 
 // Slides the keyboard in (`up`) or out: one change of the page's root at its start, then the compositor's transitions
-// (keyboard.css, styles.css), and one more once it is out.
-function slideTo(up) {
+// (keyboard.css, styles.css), and one more once it is out. `durationMs` overrides the slide timer when continuing a
+// manual drag smoothly from its release offset.
+function slideTo(up, durationMs = null) {
 	const root = document.documentElement
 	clearTimeout(slide.timer)
 	slide.up = up
+	const ms = typeof durationMs === "number" ? durationMs : slideMs()
 	root.classList.add("own-keyboard-moving")
 	if (up) {
+		panel.style.removeProperty("--keyboard-drag-ms")
+		panel.style.removeProperty("--keyboard-drag-curve")
 		slide.room = measure()
 		root.style.setProperty("--own-keyboard", `${slide.room}px`)
 		root.classList.add("own-keyboard")
@@ -2156,23 +2248,29 @@ function slideTo(up) {
 			root.classList.add("own-keyboard-up")
 			panel.setAttribute("data-shown", "")
 		}
-		if (slideMs()) requestAnimationFrame(start)
+		if (ms) requestAnimationFrame(start)
 		else start()
 	} else {
 		root.classList.remove("own-keyboard-up")
 		panel.removeAttribute("data-shown")
+		// Clear inline dragged transform right as `data-shown` is removed (after `endDrag` committed the start frame),
+		// so the compositor transitions directly from `translateY(offset)` to off-screen without snapping back to 0.
+		panel.style.transform = ""
 		setInset(0)
 	}
+	const waitMs = up ? ms : Math.max(ms, slideMs())
 	slide.timer = setTimeout(() => {
 		slide.timer = 0
 		root.classList.remove("own-keyboard-moving")
+		panel.style.removeProperty("--keyboard-drag-ms")
+		panel.style.removeProperty("--keyboard-drag-curve")
 		remeasure()
 		if (up) return
 		panel.hidden = true
 		makeRoom(null)
 		root.classList.remove("own-keyboard")
 		root.style.removeProperty("--own-keyboard")
-	}, slideMs() + 40)
+	}, waitMs + 40)
 }
 
 // The keyboard types into this box, from now on.
@@ -2211,8 +2309,10 @@ function show(hooks) {
 // The box lost the focus: the keyboard goes, unless the focus came back to a box meanwhile.
 function hide(hooks, now = false) {
 	if (shown !== hooks) return
+	const dragged = dragSlide && dragSlide.hooks === hooks ? dragSlide : null
+	if (dragged) dragSlide = null
 	const go = () => {
-		if (shown !== hooks || (!now && document.activeElement === hooks.editor)) return
+		if (shown !== hooks || (!now && !dragged && document.activeElement === hooks.editor)) return
 		shown = null
 		for (const press of presses.values()) release(press)
 		presses.clear()
@@ -2227,12 +2327,11 @@ function hide(hooks, now = false) {
 		watchOutside(false)
 		drag = null
 		if (panel && !panel.hidden) {
-			// (From where a finger left it, if it took it down.)
-			settleBack()
-			slideTo(false)
+			if (!dragged) settleBack()
+			slideTo(false, dragged ? dragged.ms : null)
 		} else setInset(0)
 	}
-	if (now) go()
+	if (now || dragged) go()
 	else requestAnimationFrame(go)
 }
 

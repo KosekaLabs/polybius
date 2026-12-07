@@ -355,7 +355,7 @@ Object.defineProperty(FakeElement.prototype, "offsetHeight", {
 function phone() {
 	let source = fs.readFileSync(file, "utf8")
 	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/keyboard.js"))
-	source += `\n;globalThis.__pkbPhone = {emojiCame: (set) => { emojiSet = set; emojiCame() }}\n`
+	source += `\n;globalThis.__pkbPhone = {emojiCame: (set) => { emojiSet = set; emojiCame() }, keyBonus, expectedBoosts}\n`
 	const frames = []
 	const timers = []
 	const buzzes = []
@@ -421,7 +421,7 @@ function phone() {
 	const realNow = ContextDate.now
 	const clock = {at: (ms) => (ContextDate.now = ms === null ? realNow : () => ms)}
 	const observed = () => observers.forEach((callback) => callback([]))
-	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, observed, emojiCame: context.__pkbPhone.emojiCame}
+	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, observed, emojiCame: context.__pkbPhone.emojiCame, phoneK: context.__pkbPhone}
 }
 
 // A message box as the keyboard sees it: its text and caret.
@@ -461,7 +461,7 @@ function box() {
 	return {hooks, state, editor}
 }
 
-const {keyboard, window: page, flush, timers, buzzes, clock, observed, emojiCame} = phone()
+const {keyboard, window: page, flush, timers, buzzes, clock, observed, emojiCame, phoneK} = phone()
 const {hooks, state, editor} = box()
 fakeDocument.activeElement = editor
 keyboard.show(hooks)
@@ -1583,6 +1583,89 @@ test("laid-out touch accuracy: edge forwarding, thumb parallax, hysteresis, dyna
 			}
 		}
 		page.dispatchEvent({type: "resize"})
+		state.text = ""
+		state.caret = 0
+		flush()
+	}
+})
+
+test("emoji & category accuracy, stale grip/drag recovery, rapid pull cancellation, and smooth drag dismiss", () => {
+	// 1. Emoji and category keys participate in invisible seam bias (popular + recent emoji > regular > Delete/Shift).
+	const neutral = phoneK.expectedBoosts("", "emoji")
+	assert.ok(phoneK.keyBonus({kind: "char", char: "😂"}, true, neutral) > phoneK.keyBonus({kind: "char", char: "🦭"}, true, neutral), "popular emoji outranks rare emoji on exact seam")
+	assert.ok(phoneK.keyBonus({kind: "char", char: "🦭"}, true, neutral) > 0, "regular emoji still beats Delete/Shift on seams")
+	assert.ok(phoneK.keyBonus({kind: "category", label: "Flags"}, false, neutral) > 0, "category icons get positive seam bias")
+	// Tapping an emoji remembers it in recentEmoji so it jumps ahead of non-recent emojis on seams.
+	tap("Emoji")
+	tap("😀")
+	assert.equal(phoneK.keyBonus({kind: "char", char: "😀"}, true, neutral), 4, "recently tapped emoji receives +4 seam boost")
+	tap("Emoji")
+
+	// 2. Stale grip/drag recovery: a fresh touchstart or non-primary grip press unsticks stale state instead of freezing.
+	const bar = panel.childNodes.find((node) => node.className === "pkb-grip")
+	const pull = fakeDocument.body.childNodes.find((node) => node.className === "pkb-pull")
+	state.text = "hello"
+	state.caret = 5
+	panel.dispatch("pointerdown", {target: bar, pointerId: 1200, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointermove", {target: panel, pointerId: 1200, clientX: 100, clientY: 460})
+	assert.equal(bar.hasAttribute("data-active"), true)
+	// Suppose iOS lost pointerup 1200 — a fresh single-finger touchstart clears stale grip immediately.
+	panel.dispatch("touchstart", {target: panel, touches: [{clientX: 100, clientY: 500}], cancelable: true})
+	assert.equal(bar.hasAttribute("data-active"), false, "fresh touchstart cleared stale grip")
+	// Even a non-primary pointerdown on the bar recovers stale state and starts a working pull.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 1201, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointerdown", {target: bar, pointerId: 1202, isPrimary: false, clientX: 100, clientY: 500})
+	panel.dispatch("pointermove", {target: panel, pointerId: 1202, clientX: 100, clientY: 440})
+	assert.equal(pull.hidden, false, "non-primary press on bar still drives the send pull cleanly")
+	panel.dispatch("pointerup", {target: panel, pointerId: 1202, clientX: 100, clientY: 440})
+
+	// 3. Rapid second pull-up cancels the previous pull's hide timer so the active glow is never hidden mid-drag.
+	const pendingAfterFirst = timers.splice(0)
+	// Start a second pull BEFORE the previous fade/hide timers run.
+	panel.dispatch("pointerdown", {target: bar, pointerId: 1203, isPrimary: true, clientX: 100, clientY: 500})
+	panel.dispatch("pointermove", {target: panel, pointerId: 1203, clientX: 100, clientY: 430})
+	assert.equal(pull.hidden, false)
+	for (const t of pendingAfterFirst) t()
+	assert.equal(pull.hidden, false, "old timers never hide a newly started pull")
+	panel.dispatch("pointerup", {target: panel, pointerId: 1203, clientX: 100, clientY: 430})
+	for (const t of timers.splice(0)) t()
+	for (const t of timers.splice(0)) t()
+	assert.equal(pull.hidden, true)
+
+	// 4. Smooth half-retraction of keyboard sets proportional --keyboard-drag-ms and settles cleanly both ways.
+	const savedBlur = hooks.blur
+	try {
+		// Partial drag down then release (bounce back up): sets --keyboard-drag-ms and keeps panel visible.
+		panel.dispatch("pointerdown", {target: bar, pointerId: 1204, isPrimary: true, clientX: 100, clientY: 500})
+		panel.dispatch("pointermove", {target: panel, pointerId: 1204, clientX: 100, clientY: 520})
+		panel.dispatch("pointermove", {target: panel, pointerId: 1204, clientX: 100, clientY: 550})
+		assert.equal(panel.hasAttribute("data-dragging"), true)
+		panel.dispatch("pointerup", {target: panel, pointerId: 1204, clientX: 100, clientY: 550})
+		assert.equal(panel.hasAttribute("data-dragging"), false, "data-dragging removed on release")
+		assert.ok(/^\d+ms$/.test(panel.style.getPropertyValue("--keyboard-drag-ms")), "bounce-back sets --keyboard-drag-ms")
+		assert.equal(panel.hidden, false, "bounce-back keeps keyboard shown")
+		for (const t of timers.splice(0)) t()
+
+		// Full drag down past dismiss threshold: calls blur -> hide synchronously with drag duration (no rAF pause).
+		hooks.blur = () => {
+			fakeDocument.activeElement = null
+			keyboard.hide(hooks)
+		}
+		panel.dispatch("pointerdown", {target: bar, pointerId: 1205, isPrimary: true, clientX: 100, clientY: 500})
+		panel.dispatch("pointermove", {target: panel, pointerId: 1205, clientX: 100, clientY: 520})
+		panel.dispatch("pointermove", {target: panel, pointerId: 1205, clientX: 100, clientY: 640})
+		panel.dispatch("pointerup", {target: panel, pointerId: 1205, clientX: 100, clientY: 640})
+		assert.equal(panel.hasAttribute("data-shown"), false, "dismiss started synchronously without waiting for rAF")
+		assert.equal(panel.hidden, false, "panel stays visible until slide-out finishes")
+		assert.ok(/^\d+ms$/.test(panel.style.getPropertyValue("--keyboard-drag-ms")), "dismiss uses drag settle duration")
+		for (const t of timers.splice(0)) t()
+		assert.equal(panel.hidden, true, "panel hidden once slide-out timer ends")
+		// Show again for the final test.
+		fakeDocument.activeElement = editor
+		keyboard.show(hooks)
+		flush()
+	} finally {
+		hooks.blur = savedBlur
 		state.text = ""
 		state.caret = 0
 		flush()
