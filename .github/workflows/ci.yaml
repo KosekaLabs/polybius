@@ -247,6 +247,27 @@ jobs:
             exit 1
           fi
 
+      - name: "Run browser E2E — agent's answer (${{ matrix.engine }})"
+        env:
+          POLYBIUS_E2E_ENGINE: ${{ matrix.engine }}
+          POLYBIUS_E2E_AGENT: "1"
+          POLYBIUS_E2E_ONLY: "^(the first account|an agent answers)"
+          POLYBIUS_PLAYWRIGHT: /tmp/pw
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/pw-browsers
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          POLYBIUS_SERVER: ${{ github.workspace }}/target/debug/polybius
+          POLYBIUS_WEB: ${{ github.workspace }}/crates/web/dist
+        run: |
+          if [ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+            export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+          fi
+          set -o pipefail
+          if ! tools/e2e-run.sh 600 2>&1 | tee /tmp/e2e-agent.log; then
+            python3 -c 'lines=open("/tmp/e2e-agent.log").read().splitlines(); fi=next((i for i,l in enumerate(lines) if l.startswith("FAIL ")),max(0,len(lines)-25)); stop=next((i for i in range(fi,len(lines)) if "the page said:" in lines[i]),len(lines)); blk=[l.strip() for l in lines[max(0,fi-2):stop] if l.strip()]; print("::error::"+" | ".join(blk)[:1800])'
+            exit 1
+          fi
+
       - name: Upload failure screenshot
         if: failure()
         uses: actions/upload-artifact@v4

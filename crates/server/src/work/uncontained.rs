@@ -134,8 +134,7 @@ pub(crate) fn interpret(command: &tokio::process::Command) -> Result<tokio::proc
     let mut map = Map::default();
     let mut folder = None;
     let mut at = 1;
-    loop {
-        let Some(option) = words.get(at).and_then(|w| w.to_str()).filter(|w| w.starts_with("--")) else { break };
+    while let Some(option) = words.get(at).and_then(|w| w.to_str()).filter(|w| w.starts_with("--")) {
         let count = arity(option).ok_or_else(|| format!("bubblewrap's option {option} is not read uncontained"))?;
         let given = words.get(at + 1..at + 1 + count).ok_or_else(|| format!("bubblewrap's {option} lacks its arguments"))?;
         match option {
