@@ -322,8 +322,8 @@ fn swipe_for_sidebar(store: Store) {
     on_cancel.forget();
 }
 
-/// Escape closes what lies on top: a dialog, the sidebar on a phone, else the thread. Not while writing (a message
-/// being edited takes Escape to cancel).
+/// Escape closes what lies on top: a dialog, the sidebar on a phone, the floating agent browser window (also from the
+/// message box), else the thread. Not while writing elsewhere (a message being edited takes Escape to cancel).
 fn close_on_escape(store: Store) {
     use wasm_bindgen::{JsCast, closure::Closure};
     let on_key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {

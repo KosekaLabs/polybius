@@ -269,7 +269,7 @@ pub(crate) async fn propose_locked(
         }
     }
     let id = first.ok_or(ApiError::Internal)?;
-    replaced.settle(state, id, &posted).await;
+    replaced.settle(state, &posted).await;
     Ok(id)
 }
 
@@ -328,7 +328,7 @@ pub(crate) async fn propose_for_channel_locked(
         card.shown
     );
     let id = record(state, channel, None, place, &body, None, &card).await?;
-    replaced.settle(state, id, &[(channel.id, id)]).await;
+    replaced.settle(state, &[(channel.id, id)]).await;
     Ok(id)
 }
 
@@ -347,7 +347,7 @@ impl Replacing {
     /// links to the newer copy in that same conversation (never into another person's DM), everyone who sees it is
     /// told, and it waits no more. (So no two proposals of one agent for one file ever wait at once, which approved one
     /// after the other would clash.)
-    async fn settle(&self, state: &AppState, _first_id: Id, posted: &[(Id, Id)]) {
+    async fn settle(&self, state: &AppState, posted: &[(Id, Id)]) {
         for &old in &self.replaced {
             match settle_replaced(&state.db, old, posted, self.clashed).await {
                 Ok(true) => retell(state, old).await,
@@ -611,7 +611,7 @@ async fn settle_replaced(db: &Db, old_request: Id, posted: &[(Id, Id)], clashed:
         let target: Option<Id> = posted.iter().find(|&&(c, _)| c == channel_id).map(|&(_, m)| m);
         let changed = conn
             .execute(
-                "UPDATE agent_requests SET state = ?1, decided_by = NULL, decided_at = ?2, replaced_by = ?3, replaced_clashed = ?4
+                "UPDATE agent_requests SET state = ?1, decided_by = NULL, decided_at = ?2, replaced_by = ?3, replaced_by_clashed = ?4
                  WHERE message_id = ?5 AND state = 'pending'",
                 (REPLACED, decided, target, i64::from(clashed), old_message),
             )
@@ -714,7 +714,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         .query(
             format!(
                 "SELECT r.message_id, r.request_id, r.tool, r.action, r.summary, r.deciders, r.state, u.display_name,
-                        r.decided_at, r.kind, r.replaced_by, r.replaces_waiting, r.replaced_clashed
+                        r.decided_at, r.kind, r.replaced_by, r.replaced_by_clashed, r.replaces_waiting, r.replaced_clashed
                  FROM agent_requests r LEFT JOIN users u ON u.id = r.decided_by WHERE r.message_id IN ({placeholders})"
             ),
             turso::params_from_iter(ids),
@@ -752,8 +752,9 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
             terminal,
             authorship,
             replaced_by: row.id_if_any(10)?,
-            replaces_waiting: row.get::<i64>(11)? != 0,
-            replaced_clashed: row.get::<i64>(12)? != 0,
+            replaced_by_clashed: row.get::<i64>(11)? != 0,
+            replaces_waiting: row.get::<i64>(12)? != 0,
+            replaced_clashed: row.get::<i64>(13)? != 0,
         };
         if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
             message.permission = Some(request);
@@ -1511,13 +1512,13 @@ mod tests {
         );
         let old_card = old.permission.unwrap();
         assert_eq!((old_card.state.as_str(), old_card.replaced_by), (REPLACED, Some(second)));
-        assert!(!old_card.replaces_waiting && !old_card.replaced_clashed);
+        assert!(!old_card.replaces_waiting && !old_card.replaced_clashed && !old_card.replaced_by_clashed);
         assert!(matches!(decide_with(&state, &ada, first, true).await, Err(ApiError::Conflict(_))));
         let new = crate::chat::message_by_id(&state.db, second).await.unwrap().unwrap();
         assert!(new.body.contains("It replaces my proposal still waiting for this file, and carries its changes too."), "{}", new.body);
         let new_card = new.permission.unwrap();
         assert_eq!(new_card.summary, "@@ -1 +1,3 @@\n+Hello.\n Be kind.\n+Be brief.\n");
-        assert!(new_card.replaces_waiting && !new_card.replaced_clashed && new_card.replaced_by.is_none());
+        assert!(new_card.replaces_waiting && !new_card.replaced_clashed && !new_card.replaced_by_clashed && new_card.replaced_by.is_none());
         // Approved, it writes both.
         assert_eq!(decide_with(&state, &ada, second, true).await.unwrap().0.state, "allowed");
         assert_eq!(read(), "Hello.\nBe kind.\nBe brief.\n");
@@ -1530,12 +1531,13 @@ mod tests {
         assert_eq!((state_of(loud).await.as_str(), waiting().await), (REPLACED, vec![calm]));
         let loud_msg = crate::chat::message_by_id(&state.db, loud).await.unwrap().unwrap();
         assert!(loud_msg.body.contains("where the two clashed, the newer one stands."), "{}", loud_msg.body);
-        assert!(loud_msg.permission.unwrap().replaced_clashed);
+        let loud_card = loud_msg.permission.unwrap();
+        assert!(!loud_card.replaced_clashed && loud_card.replaced_by_clashed);
         let new = crate::chat::message_by_id(&state.db, calm).await.unwrap().unwrap();
         assert!(new.body.contains("Where the two clashed, this one stands."), "{}", new.body);
         let new_card = new.permission.unwrap();
         assert_eq!(new_card.summary, "@@ -1,3 +1,4 @@\n Hello.\n-Be kind.\n+Be calm.\n Be brief.\n+See you.\n");
-        assert!(new_card.replaces_waiting && new_card.replaced_clashed);
+        assert!(new_card.replaces_waiting && new_card.replaced_clashed && !new_card.replaced_by_clashed);
         // Another agent's proposal for the same file is its own card: neither replaces the other.
         let dees = propose(&state, &place(&dee), Some(base), "Hi.\nHello.\nBe kind.\nBe brief.\n").await.unwrap();
         assert_eq!(state_of(calm).await, "pending");
@@ -1614,17 +1616,33 @@ mod tests {
             );
             let old_card = old.permission.unwrap();
             assert_eq!(old_card.replaced_by, Some(expected_new));
-            assert!(old_card.replaced_clashed);
+            assert!(!old_card.replaced_clashed && old_card.replaced_by_clashed);
         }
         let p2_msg = crate::chat::message_by_id(&state.db, p2).await.unwrap().unwrap();
         let p2_card = p2_msg.permission.unwrap();
-        assert!(p2_card.replaces_waiting && p2_card.replaced_clashed);
+        assert!(p2_card.replaces_waiting && p2_card.replaced_clashed && !p2_card.replaced_by_clashed);
         // Approving p2 writes Line 1 (head) + Line 2 (p2) + Line 3 + Line 4 (p1).
         assert_eq!(decide_with(&state, &cy, p2, true).await.unwrap().0.state, "allowed");
         assert_eq!(
             std::fs::read_to_string(state.layout.instructions()).unwrap(),
             "Line 1 (head).\nLine 2 (p2).\nLine 3.\nLine 4 (p1).\n"
         );
+
+        // 3-proposal chain (chain1 -> chain2 clean merge, then chain2 -> chain3 clash): chain2 must preserve its own
+        // `replaces_waiting = true, replaced_clashed = false` alongside `replaced_by_clashed = true` after chain3
+        // replaces it.
+        let chain_base = "Line 1 (head).\nLine 2 (p2).\nLine 3.\nLine 4 (p1).\n";
+        let chain1 = propose(&state, &place, Some(chain_base), "Line 1 (c1).\nLine 2 (p2).\nLine 3.\nLine 4 (p1).\n").await.unwrap();
+        let chain2 = propose(&state, &place, Some(chain_base), "Line 1 (head).\nLine 2 (p2).\nLine 3.\nLine 4 (c2).\n").await.unwrap();
+        let chain3 = propose(&state, &place, Some(chain_base), "Line 1 (head).\nLine 2 (p2).\nLine 3.\nLine 4 (c3).\n").await.unwrap();
+        let c1_card = crate::chat::message_by_id(&state.db, chain1).await.unwrap().unwrap().permission.unwrap();
+        let c2_card = crate::chat::message_by_id(&state.db, chain2).await.unwrap().unwrap().permission.unwrap();
+        let c3_card = crate::chat::message_by_id(&state.db, chain3).await.unwrap().unwrap().permission.unwrap();
+        assert!(!c1_card.replaces_waiting && !c1_card.replaced_clashed && !c1_card.replaced_by_clashed);
+        assert!(c2_card.replaces_waiting && !c2_card.replaced_clashed && c2_card.replaced_by_clashed);
+        assert!(c3_card.replaces_waiting && c3_card.replaced_clashed && !c3_card.replaced_by_clashed);
+        assert_eq!(decide_with(&state, &ada, chain3, true).await.unwrap().0.state, "allowed");
+        std::fs::write(state.layout.instructions(), chain_base).unwrap();
 
         // If a head (`cy`) is demoted between proposals, the newer proposal goes only to remaining heads (`ada`):
         // `cy`'s old card is still marked replaced, but never leaks a link into `ada`'s DM (`replaced_by` is None).
@@ -1638,7 +1656,7 @@ mod tests {
         let cy_msg = crate::chat::message_by_id(&state.db, cy_old).await.unwrap().unwrap();
         assert_eq!(cy_msg.permission.as_ref().unwrap().state, REPLACED);
         assert_eq!(cy_msg.permission.as_ref().unwrap().replaced_by, None);
-        assert!(cy_msg.permission.as_ref().unwrap().replaced_clashed);
+        assert!(cy_msg.permission.as_ref().unwrap().replaced_by_clashed);
         assert!(!cy_msg.body.contains("/?m="), "never link across DMs: {}", cy_msg.body);
         assert!(cy_msg.body.contains("where the two clashed, the newer one stands."), "{}", cy_msg.body);
         assert_eq!(decide_with(&state, &ada, ada_only, true).await.unwrap().0.state, "allowed");

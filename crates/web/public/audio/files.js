@@ -10,9 +10,11 @@
 // speed, download). The one player here plays with the browser's audio element, streamed (byte ranges), so a long file
 // starts at once; its pitch is kept at every speed. Each file is taken up again where it was left, on this page.
 //
-// One set of listeners for the page, in the capture phase, so that a press on a part acts on it alone: in the message
-// box it neither picks nor moves the file, in a message it opens nothing. A voice message starting pauses it; it
-// starting pauses the voice message (`window.polybiusVoicePlaying`, set by the app's player, if any).
+// One set of listeners for the page, in the capture phase, for audio chips in messages so a press on a part acts on it
+// alone without opening the message. Inside the message box (`.pbx-editor`), `partOf` leaves pointer/click/touch events
+// to `prompt.js` so pressing and dragging moves the chip uniformly and only a release without moving calls back here.
+// A voice message starting pauses it; it starting pauses the voice message (`window.polybiusVoicePlaying`, set by the
+// app's player, if any).
 
 const SPEEDS = [1, 1.25, 1.5, 2, 0.5, 0.75]
 
@@ -243,8 +245,8 @@ function onKey(event) {
 	stepBy(found[0], step)
 }
 
-// A press on a part stays its own: the message box hears none of it (it would pick the file, move it or show its
-// preview), and nor does a message (it would open it).
+// In a message, a press on a part stays its own so the message opens nothing; inside `.pbx-editor`, `partOf` returns
+// null so `prompt.js` handles drag vs click uniformly.
 function swallow(event) {
 	if (partOf(event.target)) event.stopPropagation()
 }

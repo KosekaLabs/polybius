@@ -12,7 +12,7 @@
 //! ```text
 //! # #polybius, 2026-11-22 (UTC)
 //!
-//! ## 12:04:31 UTC · work · Monday · thread k3j9x0aq2m7b
+//! ## 12:04:31 UTC · work · Claude · thread k3j9x0aq2m7b
 //! Claude began work for Ada.
 //! ```
 //!
@@ -145,7 +145,7 @@ impl Entry {
         self
     }
 
-    /// Its heading in its day file, after the `## `: `12:04:31 UTC · work · Monday · #polybius (channel 12), thread k3j9x0aq2m7b`.
+    /// Its heading in its day file, after the `## `: `12:04:31 UTC · work · Claude · #polybius (channel 12), thread k3j9x0aq2m7b`.
     fn heading(&self, book: &Book) -> String {
         let clock = crate::db::utc(self.at).split_once(' ').map(|(_, c)| c.to_owned()).unwrap_or_default();
         let who = self.who.replace(['\n', '·'], " ");
@@ -342,14 +342,14 @@ mod tests {
 
     #[test]
     fn a_day_file_reads_back_its_entries() {
-        let text = "# #polybius, 2026-11-22 (UTC)\n\n## 12:04:31 UTC · work · Monday · thread 9\nIt began.\n\\## 01:02:03 UTC · \
+        let text = "# #polybius, 2026-11-22 (UTC)\n\n## 12:04:31 UTC · work · Claude · thread 9\nIt began.\n\\## 01:02:03 UTC · \
                     not · a heading\n\n## 13:00:00 UTC · error · Claude · a direct conversation (channel 7), thread 3\nIt \
-                    failed.\n\n## 14:00:00 UTC · work · Monday · thread k3j9x0aq2m7b\nIt ended.\n";
+                    failed.\n\n## 14:00:00 UTC · work · Claude · thread k3j9x0aq2m7b\nIt ended.\n";
         let entries = parse("2026-11-22", text);
         assert_eq!(entries.len(), 3);
         let midnight = crate::db::parse_utc("2026-11-22").unwrap();
         assert_eq!(entries[0].at, midnight + (12 * 3600 + 4 * 60 + 31) * 1000);
-        assert_eq!((entries[0].kind.as_str(), entries[0].who.as_str()), ("work", "Monday"));
+        assert_eq!((entries[0].kind.as_str(), entries[0].who.as_str()), ("work", "Claude"));
         // (Written before identifiers, a thread by its old number: the identifier made from it.)
         assert_eq!((entries[0].channel, entries[0].thread), (None, Some(crate::ids::m(9))));
         assert_eq!(entries[0].text, "It began.\n## 01:02:03 UTC · not · a heading");

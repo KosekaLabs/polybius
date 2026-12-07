@@ -26,7 +26,7 @@ pub fn harness_words() -> String {
          - **The web:** `web_fetch` reads a page as text.\n\
          - **Your list:** for work of several steps, keep it with `todo_write`, one step in progress at a time.\n\
          - **Reviews:** `Agent` starts a reviewer, the same model with a fresh context and tools that only read: run one \
-           before you close a task as done (Polybius counts it as your subagent's review), and fix what it finds.\n\
+           before you close a ticket as done (Polybius counts it as your subagent's review), and fix what it finds.\n\
          - **The workspace:** your workspace tools are how you see and reach the people: what you write outside a tool \
            call reaches no one.\n\
          - **Unrestricted:** your container is your limit: nothing you do in it is asked of anyone first, so weigh \

@@ -1844,6 +1844,10 @@ pub struct PermissionRequest {
     /// card's place, so the card can link straight to it.
     #[serde(default)]
     pub replaced_by: Option<Id>,
+    /// When `state` is `replaced`, whether the newer proposal that took this card's place clashed with it (so the newer
+    /// one stood where the two clashed).
+    #[serde(default)]
+    pub replaced_by_clashed: bool,
     /// Whether this proposal replaced an earlier waiting proposal of the same agent for the same file.
     #[serde(default)]
     pub replaces_waiting: bool,

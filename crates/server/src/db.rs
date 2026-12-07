@@ -1033,22 +1033,24 @@ Retired: agents no longer ask for this, so nothing was done.'
     CREATE INDEX tickets_by_list ON tickets(channel_id, outcome, rank);
     ALTER TABLE task_numbers RENAME TO ticket_numbers;
     "),
-    // 63: a replaced instructions proposal links to the newer card in the same conversation (`replaced_by`), and the
-    // newer card keeps whether it replaced a waiting proposal and whether the two clashed (`replaces_waiting`,
-    // `replaced_clashed`).
+    // 63: a replaced instructions proposal links to the newer card in the same conversation (`replaced_by`) and keeps
+    // whether that newer proposal clashed with it (`replaced_by_clashed`), while the newer card keeps whether it
+    // replaced a waiting proposal and whether the two clashed (`replaces_waiting`, `replaced_clashed`).
     Step::Sql("
     ALTER TABLE agent_requests ADD COLUMN replaced_by TEXT;
     ALTER TABLE agent_requests ADD COLUMN replaces_waiting INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE agent_requests ADD COLUMN replaced_clashed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE agent_requests ADD COLUMN replaced_by_clashed INTEGER NOT NULL DEFAULT 0;
     "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
 /// in Rust (`task_ids`, kept by the task's old number in `task_numbers`), and the table made again keyed by it, the
-/// number and its counter gone. The reviews the agents' kept sessions counted for a task (see `subagents::snapshot`)
-/// name it by its identifier from then on too. `task_numbers` stays, for the numbers past messages, logs and memories
-/// cite: the starts after it write in each list's log, once, which number each task's identifier replaces (its `logged`,
-/// see `tasks::cite_old_numbers`), and the agents' `task` tool, given an old number, says the task's identifier.
+/// number and its counter gone. The reviews the agents' kept sessions counted for a ticket (see `subagents::snapshot`)
+/// name it by its identifier from then on too. `ticket_numbers` (formerly `task_numbers`) stays, for the numbers past
+/// messages, logs and memories cite: the starts after it write in each list's log, once, which number each ticket's
+/// identifier replaces (its `logged`, see `tickets::cite_old_numbers`), and the agents' `ticket` tool, given an old
+/// number, says the ticket's identifier.
 pub(crate) const TASK_IDS: &str = "
     CREATE TABLE tasks_next (
         id TEXT PRIMARY KEY NOT NULL,

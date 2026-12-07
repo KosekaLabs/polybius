@@ -3233,6 +3233,7 @@ async function steps(page) {
 								state: "pending",
 								decided_by: null,
 								replaced_by: null,
+								replaced_by_clashed: false,
 								replaces_waiting: true,
 								replaced_clashed: true,
 							},
@@ -3256,6 +3257,7 @@ async function steps(page) {
 								state: "replaced",
 								decided_by: null,
 								replaced_by: "propcard0002",
+								replaced_by_clashed: true,
 								replaces_waiting: false,
 								replaced_clashed: false,
 							},
@@ -3435,6 +3437,7 @@ async function steps(page) {
 				const newCard = document.querySelector('[data-message="propcard0002"] .pull-card')
 				return {
 					oldState: oldCard.querySelector(".pull-state")?.textContent?.trim(),
+					oldText: oldCard.textContent,
 					oldButtons: [...oldCard.querySelectorAll("button.btn")].map((b) => b.textContent.trim()),
 					newState: newCard.querySelector(".pull-state")?.textContent?.trim(),
 					newText: newCard.textContent,
@@ -3442,6 +3445,7 @@ async function steps(page) {
 				}
 			})()`)
 			assert.equal(cardsInfo.oldState, "Replaced", "replaced card shows Replaced badge")
+			assert.ok(cardsInfo.oldText.includes("Replaced by a newer proposal for AGENTS.md; where the two clashed, the newer one stands."), "replaced card notes clash")
 			assert.deepEqual(cardsInfo.oldButtons, ["Open the newer proposal"], "replaced card has only the jump button")
 			assert.equal(cardsInfo.newState, "Waiting", "newer card waits")
 			assert.ok(cardsInfo.newText.includes("Replaces an earlier waiting proposal for this file; where the two clashed, this one stands."), "newer card notes clash")
