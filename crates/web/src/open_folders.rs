@@ -395,6 +395,7 @@ mod tests {
             tree: (0..OpenFolders::MAX_FOLDERS).map(|i| format!("{i:03}{}", "t".repeat(OpenFolders::MAX_PATH - 3))).collect(),
             data_open: true,
             data: (0..OpenFolders::MAX_FOLDERS).map(|i| format!("{i:03}{}", "d".repeat(OpenFolders::MAX_PATH - 3))).collect(),
+            ..Opened::default()
         };
         let mut book: Book = (0..5).map(|i| (i.to_string(), full(now - f64::from(i)))).collect();
         prune(&mut book, now);
