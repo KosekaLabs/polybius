@@ -118,10 +118,15 @@ impl Out {
         self.emit(json!({ "type": "system", "subtype": "status", "status": "compacting" }));
     }
 
-    /// It compacted its context, which held about `before` tokens.
-    pub fn compacted(&mut self, before: u64) {
-        let metadata = json!({ "trigger": "auto", "pre_tokens": before });
+    /// It compacted its context, which held about `before` tokens: by itself (`auto`), or asked (`manual`).
+    pub fn compacted(&mut self, trigger: &str, before: u64) {
+        let metadata = json!({ "trigger": trigger, "pre_tokens": before });
         self.emit(json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": metadata }));
+    }
+
+    /// Its compaction ended without compacting, for why (`error`).
+    pub fn compact_failed(&mut self, error: &str) {
+        self.emit(json!({ "type": "system", "subtype": "status", "status": null, "compact_error": error }));
     }
 
     /// A turn ended: its answer, whether it failed (and why), and its model's window.

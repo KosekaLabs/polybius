@@ -561,3 +561,97 @@ fn antigravity_subagents_are_counted_and_recorded_as_reviews() {
 
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// Past the mark once a turn ends with nothing waiting, Antigravity is asked to compact (`/compact`): no turn of
+/// Polybius's, its compaction told as Claude Code tells one, the messages that come meanwhile given after it, with the
+/// requests open.
+#[test]
+fn antigravity_is_asked_to_compact_past_the_mark() {
+    let (config, folder) = config("acp-compact", "antigravity", false);
+    let written = Written::default();
+    let mut out = Out::new(Box::new(written.clone()), "s-1");
+    let mut peer = Peer::detached(true);
+    let mut acp = Acp::new(config);
+    acp.start(&mut peer, &mut out);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1 } }), &mut peer, &mut out);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "g-1" } }), &mut peer, &mut out);
+    sent();
+    written.events();
+    let update = |u: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "g-1", "update": u } });
+    let used = |tokens: u64| update(json!({ "sessionUpdate": "usage_update", "used": tokens, "size": 1_000_000 }));
+    let said = |text: &str| update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }));
+    let ended = |id: u64| json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } });
+    let told = |written: &Written| -> Vec<HarnessEvent> {
+        written.events().into_iter().filter(|e| *e != HarnessEvent::Other).collect()
+    };
+    // A turn that ends under the mark (400,000 here): nothing more.
+    acp.message("Hello".into(), &mut peer, &mut out);
+    let id = sent()[0]["id"].as_u64().unwrap();
+    acp.line(&used(399_000), &mut peer, &mut out);
+    acp.line(&ended(id), &mut peer, &mut out);
+    assert!(sent().is_empty());
+    assert!(!told(&written).contains(&HarnessEvent::Compacting));
+    // A turn that ends past it: its answer told, then it is asked to compact.
+    acp.message("Read it all".into(), &mut peer, &mut out);
+    let id = sent()[0]["id"].as_u64().unwrap();
+    acp.line(&used(420_000), &mut peer, &mut out);
+    acp.line(&said("Read."), &mut peer, &mut out);
+    acp.line(&ended(id), &mut peer, &mut out);
+    let compact = sent();
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact[0]["method"], "session/prompt");
+    assert_eq!(compact[0]["params"]["prompt"], json!([{ "type": "text", "text": "/compact" }]));
+    let compact = compact[0]["id"].as_u64().unwrap();
+    let events = told(&written);
+    assert!(
+        events.ends_with(&[HarnessEvent::Result { text: "Read.".into(), is_error: false }, HarnessEvent::Compacting]),
+        "{events:?}"
+    );
+    assert!(!acp.in_turn(), "no turn of Polybius's");
+    // What it says as it compacts is no answer, nor what it measures then; a message meanwhile waits for its end.
+    acp.line(&said("A summary of the conversation."), &mut peer, &mut out);
+    acp.line(&used(421_000), &mut peer, &mut out);
+    acp.message("Next".into(), &mut peer, &mut out);
+    assert!(sent().is_empty());
+    assert!(told(&written).is_empty());
+    let usage = json!({ "inputTokens": 1_000, "cachedReadTokens": 400_000, "outputTokens": 500 });
+    acp.line(&json!({ "jsonrpc": "2.0", "id": compact, "result": { "stopReason": "end_turn", "usage": usage } }), &mut peer, &mut out);
+    assert_eq!(
+        told(&written),
+        [
+            HarnessEvent::Spent(Spent {
+                message: Some(format!("agy-g-1-{compact}")),
+                input: 1_000,
+                cache_read: 400_000,
+                cache_write: 0,
+                output: 500,
+                subagent: false
+            }),
+            HarnessEvent::Compacted { trigger: "manual".into(), before_tokens: 420_000 },
+            HarnessEvent::Began,
+            HarnessEvent::Taken,
+        ]
+    );
+    // The message that waited goes next, after the requests open (which the bridge says, not Polybius's message).
+    let next = sent();
+    assert_eq!(next.len(), 1);
+    let blocks = next[0]["params"]["prompt"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks[0]["text"].as_str().unwrap().starts_with("Your context was just compacted"), "{blocks:?}");
+    assert_eq!(blocks[1]["text"], "Next");
+    // Measured anew: its turn's end asks for nothing more.
+    acp.line(&ended(next[0]["id"].as_u64().unwrap()), &mut peer, &mut out);
+    assert!(sent().is_empty());
+    assert!(!told(&written).contains(&HarnessEvent::Compacting));
+    // A compaction that fails is told so, and not asked again before another turn ends past the mark.
+    acp.message("More".into(), &mut peer, &mut out);
+    let id = sent()[0]["id"].as_u64().unwrap();
+    acp.line(&used(450_000), &mut peer, &mut out);
+    acp.line(&ended(id), &mut peer, &mut out);
+    let compact = sent()[0]["id"].as_u64().unwrap();
+    written.events();
+    acp.line(&json!({ "jsonrpc": "2.0", "id": compact, "error": { "code": -32603, "message": "quota" } }), &mut peer, &mut out);
+    assert_eq!(told(&written), [HarnessEvent::CompactingEnded { error: Some("quota".into()) }]);
+    assert!(sent().is_empty());
+    let _ = std::fs::remove_dir_all(folder);
+}

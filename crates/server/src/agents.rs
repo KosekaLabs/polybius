@@ -771,6 +771,8 @@ async fn choose_harness_with(state: &AppState, agent: &User, backend: &Backend, 
     .await?;
     if changed {
         crate::context::reset_session(state, agent.id).await;
+        // (Its compaction mark, its new harness's default.)
+        crate::context::forget_mark(&state.db, agent.id).await;
         tracing::info!("{} switched harness to {}: its session starts anew", agent.username, kind.name());
     }
     Ok(kind)

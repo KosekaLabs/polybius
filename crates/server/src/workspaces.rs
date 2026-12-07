@@ -357,6 +357,8 @@ pub async fn start(state: &AppState) {
     #[cfg(test)]
     tests::starting(state).await;
     crate::harness::setting::migrate(&state.db).await;
+    // (Once: the compaction marks set before they went by harness, let go.)
+    crate::context::marks_by_harness(&state.db).await;
     crate::agents::ensure(state).await;
     // (Before any session starts anew, so that it has the channels' copies and data folders under their repositories'
     // names as they follow the slugs. A session its keeper held through the restart keeps its container, and them under

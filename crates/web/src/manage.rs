@@ -726,7 +726,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
     let idle = right(
         tr("Compaction"),
         tr(
-            "Past this context, its session is compacted: its harness compacts as it reaches it (Antigravity as it sees fit), and a Claude Code session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; 250K until set.",
+            "Past this context, its session is compacted: its harness compacts as it reaches it, and a Claude Code or Antigravity session whose turn ends past it with nothing left running is compacted then. Each turn reads the whole context again, so a smaller one costs less. From 100K to 1M; until set, 128K for Antigravity, 256K for Claude Code, 250K for the others.",
         ),
         crate::context_window::idle_stepper(store, id),
     );

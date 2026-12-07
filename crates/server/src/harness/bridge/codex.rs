@@ -375,7 +375,7 @@ impl Codex {
             }
             "contextCompaction" => {
                 if done {
-                    out.compacted(self.context);
+                    out.compacted("auto", self.context);
                     // (As Claude Code's hook does: the requests open, given back to the compacted session.)
                     let note = requests_after_compaction(&self.config);
                     if matches!(self.turn, Turn::Active(_)) {

@@ -5,7 +5,7 @@
 //! compacts its sessions before the window is full, and the server applies a change at once.
 //!
 //! Beside it, past how much context its sessions are compacted (`idle_stepper`): any number of thousands of tokens from
-//! 100K to 1M (250K until a head sets it), typed, or 50K less or more a press away.
+//! 100K to 1M (until a head sets it, its harness's: 128K for Antigravity, 256K for Claude Code, 250K for the others), typed, or 50K less or more a press away.
 
 use polybius_protocol::{
     CONTEXT_WINDOW_STEP, ContextWindow, Id, IdleCompact, MAX_CONTEXT_WINDOW, MAX_IDLE_COMPACT, MIN_CONTEXT_WINDOW,

@@ -6,7 +6,10 @@
 //! injects the new prompt between steps and resolves the earlier prompt early; the turn ends once all prompts finish). What it says as it works (`session/update`: its words, its tool
 //! calls, its context) and what each prompt took (its answer's `usage`, when it gives one) is written as Claude Code's
 //! stream-json; the permissions it still asks for are granted (it runs unrestricted, its permissions skipped). It
-//! compacts its context by itself, saying nothing of it over ACP.
+//! compacts its context by itself near its window, saying nothing of it over ACP; so once a turn ends with nothing
+//! waiting and its context past the heads' mark (`Config::compact_at`), the bridge asks it to compact (`/compact`, a
+//! prompt of the bridge's own: no turn of Polybius's, its compaction told as Claude Code tells one), the messages that
+//! come meanwhile given after it, with the requests open (`requests_after_compaction`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,8 +17,11 @@ use serde_json::{Value, json};
 
 use super::{
     Config,
-    run::{Flow, Open, Out, Peer, Side, error_of, response_id},
+    run::{Flow, Open, Out, Peer, Side, error_of, requests_after_compaction, response_id},
 };
+
+/// What asks it to compact its context now (one of the commands it offers, taken as a prompt).
+const COMPACT: &str = "/compact";
 
 /// What a request of the bridge's was.
 enum Asked {
@@ -25,6 +31,8 @@ enum Asked {
     Load,
     /// A prompt, with the messages it gave.
     Prompt,
+    /// Its compaction, asked by the bridge past the mark (`COMPACT`).
+    Compact,
     Other,
 }
 
@@ -36,8 +44,12 @@ pub struct Acp {
     loading: bool,
     /// Its prompts under way: a turn ends once all have their answer.
     prompts: HashSet<u64>,
-    /// Messages waiting for the session.
+    /// Messages waiting for the session (or for its compaction's end).
     queued: Vec<String>,
+    /// Whether the compaction the bridge asked for runs.
+    compacting: bool,
+    /// What the bridge has to tell it, not a message of Polybius's: the requests open, after a compaction.
+    note: Option<String>,
     asked: HashMap<u64, Asked>,
     open: Open,
     /// The tool calls told, by id.
@@ -61,6 +73,8 @@ impl Acp {
             loading: false,
             prompts: HashSet::new(),
             queued: Vec::new(),
+            compacting: false,
+            note: None,
             asked: HashMap::new(),
             open: Open::default(),
             told: HashSet::new(),
@@ -94,7 +108,9 @@ impl Acp {
             self.error = None;
             self.after_tool = false;
         }
-        let blocks: Vec<Value> = texts.iter().map(|text| json!({ "type": "text", "text": text })).collect();
+        // (The bridge's note first, which is no message: nothing is said taken of it.)
+        let given = self.note.take().into_iter().chain(texts.iter().cloned());
+        let blocks: Vec<Value> = given.map(|text| json!({ "type": "text", "text": text })).collect();
         let id = peer.request("session/prompt", json!({ "sessionId": session, "prompt": blocks }));
         self.asked.insert(id, Asked::Prompt);
         self.prompts.insert(id);
@@ -142,11 +158,36 @@ impl Acp {
         self.next(peer, out);
     }
 
-    /// The messages that waited, given as the next prompt, if none runs.
+    /// The messages that waited, given as the next prompt, if none runs (nor the compaction).
     fn next(&mut self, peer: &mut Peer, out: &mut Out) {
-        if self.prompts.is_empty() && !self.queued.is_empty() {
+        if self.prompts.is_empty() && !self.compacting && !self.queued.is_empty() {
             let texts = std::mem::take(&mut self.queued);
             self.prompt(texts, peer, out);
+        }
+    }
+
+    /// A turn ended with nothing waiting: past the heads' mark, it is asked to compact now, while nobody waits on it.
+    /// Not a turn of Polybius's: its compaction is told as Claude Code tells one, and the messages that come meanwhile
+    /// wait for its end.
+    fn compact_past_mark(&mut self, peer: &mut Peer, out: &mut Out) {
+        let (Some(mark), Some(session)) = (self.config.compact_at, self.session.clone()) else { return };
+        if self.compacting || !self.prompts.is_empty() || !self.queued.is_empty() || self.context < mark {
+            return;
+        }
+        let prompt = json!([{ "type": "text", "text": COMPACT }]);
+        let id = peer.request("session/prompt", json!({ "sessionId": session, "prompt": prompt }));
+        self.asked.insert(id, Asked::Compact);
+        self.compacting = true;
+        out.compacting();
+    }
+
+    /// What a prompt of `id` took (`usage`, its answer's), when it says it.
+    fn spend(&self, id: u64, usage: &Value, out: &mut Out) {
+        if usage.is_object() {
+            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+            let message = format!("agy-{}-{id}", self.session.as_deref().unwrap_or_default());
+            let output = count("outputTokens") + count("thoughtTokens");
+            out.spent(&message, count("inputTokens"), count("cachedReadTokens"), count("cachedWriteTokens"), output);
         }
     }
 
@@ -213,14 +254,7 @@ impl Acp {
                 } else if result["stopReason"] == "refusal" {
                     self.error.get_or_insert_with(|| "the model refused".into());
                 }
-                // (What the prompt took, when it says it.)
-                let usage = &result["usage"];
-                if usage.is_object() {
-                    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-                    let message = format!("agy-{}-{id}", self.session.as_deref().unwrap_or_default());
-                    let output = count("outputTokens") + count("thoughtTokens");
-                    out.spent(&message, count("inputTokens"), count("cachedReadTokens"), count("cachedWriteTokens"), output);
-                }
+                self.spend(id, &result["usage"], out);
                 if self.prompts.is_empty() {
                     self.open.end_all(out);
                     for subagent in self.subagents.drain() {
@@ -230,7 +264,23 @@ impl Acp {
                     self.text.clear();
                     self.error = None;
                     self.next(peer, out);
+                    self.compact_past_mark(peer, out);
                 }
+            }
+            Asked::Compact => {
+                self.compacting = false;
+                self.spend(id, &line["result"]["usage"], out);
+                match error {
+                    Some(error) => out.compact_failed(&error),
+                    None => {
+                        out.compacted("manual", self.context);
+                        // (Measured anew by its next turn: what it says as it compacts is what it held before.)
+                        self.context = 0;
+                        // (As Claude Code's hook does: the requests open, given back to the compacted session.)
+                        self.note = Some(requests_after_compaction(&self.config));
+                    }
+                }
+                self.next(peer, out);
             }
             Asked::Other => {
                 if let Some(error) = error {
@@ -244,6 +294,11 @@ impl Acp {
     /// One of its updates.
     fn update(&mut self, update: &Value, out: &mut Out) {
         if self.loading {
+            return;
+        }
+        // (What it says as it compacts is no answer, and what it measures then is what it held before.)
+        if self.compacting {
+            out.alive();
             return;
         }
         match update["sessionUpdate"].as_str().unwrap_or_default() {
@@ -406,7 +461,7 @@ impl Side for Acp {
 
     fn message(&mut self, text: String, peer: &mut Peer, out: &mut Out) -> Flow {
         let open = self.session.is_some() && !self.asked.values().any(|a| matches!(a, Asked::Initialize | Asked::New | Asked::Resume | Asked::Load));
-        if open {
+        if open && !self.compacting {
             self.prompt(vec![text], peer, out);
         } else {
             self.queued.push(text);
