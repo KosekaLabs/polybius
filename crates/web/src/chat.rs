@@ -339,8 +339,8 @@ pub fn Sidebar() -> View {
             // the sidebar away: on a computer it always stays; on a phone a swipe, or a tap on the conversation beside
             // it, does.)
             (crate::search::side_pill(store))
-            (crate::waiting::side_pill(store))
             (crate::tickets::side_pill(store))
+            (crate::waiting::side_pill(store))
         }
         nav(class="under-bars from-top to-bottom absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain px-1", data-scroll-edges="fade") {
             div(class="side-heading") {

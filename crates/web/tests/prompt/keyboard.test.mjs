@@ -21,6 +21,7 @@ const NAMES = [
 	"stripRows",
 	"categoryAt",
 	"columnToward",
+	"categoryWindowTarget",
 	"tonesOf",
 	"DEFAULTS",
 ]
@@ -235,6 +236,15 @@ test("the emoji's categories, once the whole set has come: each where its group 
 	}
 	assert.equal(categories[0].icon, "😀")
 	assert.equal(categories.at(-1).icon, "🏁")
+	// With more than seven categories, the category row itself loops in a 7-slot window, taking the nearest way round.
+	assert.equal(full.categoryWindowTarget(9, 7, 0, 0), null, "first category already in view")
+	assert.equal(full.categoryWindowTarget(9, 7, 0, 6), null, "seventh category already in view")
+	assert.equal(full.categoryWindowTarget(9, 7, 0, 7), 1, "eighth slides forward by one")
+	assert.equal(full.categoryWindowTarget(9, 7, 0, 8), -1, "ninth wraps backward by one, the shorter way")
+	assert.equal(full.categoryWindowTarget(9, 7, 1, 8), 2, "from slot 1, ninth slides forward by one")
+	assert.equal(full.categoryWindowTarget(9, 7, 2, 0), 3, "from slot 2, first wraps forward across the seam")
+	assert.equal(full.categoryWindowTarget(9, 7, 0.5, 0), 0, "half-clipped slot snaps wholly into view")
+	assert.equal(full.categoryWindowTarget(6, 7, 0, 5), null, "six categories fit with no sliding")
 })
 
 test("an emoji's skin tones, and the whole set of emoji", () => {
@@ -341,6 +351,7 @@ Object.defineProperty(FakeElement.prototype, "offsetHeight", {
 function phone() {
 	let source = fs.readFileSync(file, "utf8")
 	source = source.replaceAll("import.meta.url", JSON.stringify("http://test/prompt/keyboard.js"))
+	source += `\n;globalThis.__pkbPhone = {emojiCame: (set) => { emojiSet = set; emojiCame() }}\n`
 	const frames = []
 	const timers = []
 	const buzzes = []
@@ -406,7 +417,7 @@ function phone() {
 	const realNow = ContextDate.now
 	const clock = {at: (ms) => (ContextDate.now = ms === null ? realNow : () => ms)}
 	const observed = () => observers.forEach((callback) => callback([]))
-	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, observed}
+	return {keyboard: window.polybiusKeyboard, window, flush, timers, buzzes, clock, observed, emojiCame: context.__pkbPhone.emojiCame}
 }
 
 // A message box as the keyboard sees it: its text and caret.
@@ -446,7 +457,7 @@ function box() {
 	return {hooks, state, editor}
 }
 
-const {keyboard, window: page, flush, timers, buzzes, clock, observed} = phone()
+const {keyboard, window: page, flush, timers, buzzes, clock, observed, emojiCame} = phone()
 const {hooks, state, editor} = box()
 fakeDocument.activeElement = editor
 keyboard.show(hooks)
@@ -661,6 +672,45 @@ test("the emoji: a strip of them, Unicode's groups between Shift and delete", ()
 	assert.deepEqual(shownAt(0), ["😀", "😂"], "column by column")
 	tap("😎")
 	assert.ok(state.text.endsWith("😎"))
+	// Once all nine Unicode emoji groups arrive (> 7), the categories row itself becomes a looping circular strip.
+	const data = fs.readFileSync(new URL("../../public/prompt/emoji.js", `file://${file}`), "utf8")
+	const list = JSON.parse(/export const EMOJI = (".*")/.exec(data)[1]).split(" ")
+	const groups = JSON.parse(/export const GROUPS = (.*)/.exec(data)[1])
+	emojiCame({list, tonable: new Set(), groups})
+	flush()
+	const catEl = keys.childNodes[2].childNodes.find((node) => node.className === "pkb-cat-strip")
+	assert.ok(catEl, "more than seven categories sit in a looping strip")
+	const catRoom = catEl.childNodes[0]
+	// Seven slots across 252 px -> 36 px per category slot.
+	catRoom.getBoundingClientRect = () => ({left: 64, top: 192, right: 316, bottom: 238, width: 252, height: 46})
+	const catTrack = catRoom.childNodes[0]
+	const catAt = (k) => catTrack.childNodes.find((node) => node.style.transform === `translateX(${k * 100}%)`)?.childNodes[0]
+	assert.equal(catAt(0)?.getAttribute("aria-label"), "Smileys & Emotion")
+	assert.equal(catAt(0)?.hasAttribute("data-on"), true, "first category lit")
+	assert.equal(catAt(6)?.getAttribute("aria-label"), "Objects")
+	assert.equal(catAt(-1)?.getAttribute("aria-label"), "Flags", "last category wraps right before the first")
+	// Swiping the categories' row right by one slot brings Flags into slot 0 without moving the emoji strip.
+	const {track: emojiTrack} = stripShown()
+	const emojiBefore = emojiTrack.style.transform
+	slide(catAt(1), 120, [130, 145, 156])
+	assert.equal(emojiTrack.style.transform, emojiBefore, "swiping the categories' row alone does not jump the emoji strip")
+	const catPos = () => Math.round(-parseFloat(/translateX\((-?[\d.]+)%\)/.exec(catTrack.style.transform)[1]) / (100 / 7)) || 0
+	assert.equal(catPos(), -1, "category strip wrapped backward by one slot")
+	// Tapping Flags inside the category strip jumps the emoji strip to Flags and lights Flags.
+	tap("Flags")
+	assert.equal(catAt(-1)?.hasAttribute("data-on"), true, "Flags lit after tap")
+	assert.equal(catAt(-1)?.getAttribute("aria-pressed"), "true")
+	assert.notEqual(emojiTrack.style.transform, emojiBefore, "tapping Flags jumped the emoji strip")
+	// Tapping Smileys & Emotion brings both strips back cleanly.
+	tap("Smileys & Emotion")
+	assert.equal(catAt(0)?.hasAttribute("data-on"), true)
+	// Scrolling the main emoji strip backward past column 0 into Flags brings Flags into view on the category strip too.
+	slide(catAt(0), 120, [110, 95, 84])
+	assert.equal(catPos(), 0, "category strip back at slot 0")
+	const emojiCol0 = stripShown().column(0).childNodes[0]
+	slide(emojiCol0, 100, [115, 136])
+	assert.equal(catAt(-1)?.hasAttribute("data-on"), true, "Flags lit as the main strip wrapped backward into it")
+	assert.equal(catPos(), -1, "category strip glided backward so Flags is in view")
 	tap("Emoji")
 })
 

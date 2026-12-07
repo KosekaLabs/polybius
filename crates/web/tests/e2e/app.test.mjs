@@ -1423,6 +1423,20 @@ async function steps(page) {
 		assert.ok(made.status < 300, `Bo was not made a head (${made.status})`)
 		try {
 			await bo.until(`!!document.querySelector(".workspace-gear")`, "the workspace's gear, on Bo's page once a head")
+			assert.equal(
+				await bo.eval(`getComputedStyle(document.querySelector(".workspace-gear")).opacity`),
+				"1",
+				"the workspace's gear is always visible, never hover-only"
+			)
+			assert.ok(await bo.eval(`!document.querySelector("button.workspace-switch")`), "a non-admin head sees no New workspace menu")
+			assert.ok(await page.eval(`!!document.querySelector("button.workspace-switch")`), "an admin has the workspaces menu")
+			await page.click("button.workspace-switch")
+			await page.until(
+				`[...document.querySelectorAll('[role="menuitem"], .menu-item, .menu-row')].some((e) => e.textContent.includes("New workspace"))`,
+				"New workspace in the admin's workspaces menu"
+			)
+			await page.key("Escape", "Escape", 27)
+			await page.until(`!document.querySelector('[role="menu"]')`, "the workspaces menu closed")
 			assert.ok(await bo.eval(server), "a head who is no admin sees the Server pill")
 			const refused = await api(bo, "GET", "/api/agents/at-once")
 			assert.equal(refused.status, 403, "a head who is no admin reads the server's settings")
@@ -2963,7 +2977,37 @@ async function steps(page) {
 					}
 					if (/\\/api\\/(w\\/[^/]+\\/)?browser\\/tabs$/.test(path.pathname) && path.searchParams.get("agent") === id) {
 						const tabs = sessionStorage.getItem("e2e-agent-tabs")
+						if (tabs === "2") {
+							return json([
+								{id: 7, agent: id, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []},
+								{id: 8, agent: id, name: "Status", title: "Status", url: "https://status.example.com/", used: Date.now() - 1000, shared_with: []},
+							])
+						}
 						return json(tabs ? [{id: 7, agent: id, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []}] : [])
+					}
+					if (/\\/api\\/(w\\/[^/]+\\/)?agent\\/waiting$/.test(path.pathname) && sessionStorage.getItem("e2e-waiting")) {
+						return json([
+							{
+								id: "waiting00001",
+								channel_id: ${JSON.stringify(channelId)},
+								author_id: id,
+								thread_root: null,
+								body: "Waiting card",
+								created_at: Date.now(),
+								edited_at: null,
+								reply_count: 0,
+								attachments: [],
+								permission: {
+									id: "waiting00001",
+									tool: "AGENTS.md",
+									action: "Change the workspace's AGENTS.md",
+									summary: "",
+									deciders: "heads",
+									state: "pending",
+									decided_by: null,
+								},
+							},
+						])
 					}
 					return real.call(window, input, init)
 				}
@@ -2984,7 +3028,13 @@ async function steps(page) {
 			await sleep(500)
 			assert.ok(await page.eval(`!(${button})`), "the browser's button shows while the agent has no tab")
 			await toChannel()
-			await page.eval(`sessionStorage.setItem("e2e-agent-tabs", "1")`)
+			await page.eval(`sessionStorage.setItem("e2e-agent-tabs", "2"); sessionStorage.setItem("e2e-waiting", "1")`)
+			await reload()
+			await page.until(`!!document.querySelector(".waiting-entry")`, "the temporary Waiting for you pill")
+			const pillOrder = await page.eval(
+				`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tickets-entry") ? "tickets" : e.classList.contains("waiting-entry") ? "waiting" : null).filter(Boolean)`
+			)
+			assert.deepEqual(pillOrder, ["server", "search", "tickets", "waiting"], "Waiting for you sits below every permanent pill, under Tickets")
 			await partyRow(page, "Bo Builder", "bo-agent")
 			await page.click('[data-e2e="bo-agent"]')
 			await page.until(`!!(${button})`, "the browser's button in the header")
@@ -2992,16 +3042,51 @@ async function steps(page) {
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
+			// Layered glass, blur gradients follow the shared method, and side margins match the sidebar's.
+			await blursFollowTheMethod(page, ".browser-window")
 			// Below the header, whole, down to just above the message box (one writes to the agent while watching it), over
-			// the conversation, which stays (never replaced).
+			// the conversation, which stays (never replaced), and its tabs switcher chooses between open tabs.
 			const placed = await page.eval(`(() => {
 				const head = document.querySelector(".main-head").getBoundingClientRect()
-				const win = document.querySelector(".browser-window").getBoundingClientRect()
+				const winEl = document.querySelector(".browser-window")
+				const win = winEl.getBoundingClientRect()
+				const stage = document.querySelector(".main-area").getBoundingClientRect()
+				const side = document.querySelector(".sidebar-pane").getBoundingClientRect()
 				const box = document.querySelector(".composer-zone .pbx-editor").getBoundingClientRect()
+				const scroller = winEl.querySelector(".under-bars")
+				const scrollerStyle = getComputedStyle(scroller)
 				const gap = box.top - win.bottom
-				return {below: win.top >= head.bottom - 1, tall: win.height > 100, above: gap >= 0 && gap <= 48, chat: !!document.querySelector(".pbx-editor")}
+				const tabs = [...winEl.querySelectorAll('[aria-label="Tabs"] button')].map((b) => b.textContent.trim())
+				return {
+					layered: winEl.classList.contains("layered"),
+					below: win.top >= head.bottom - 1,
+					tall: win.height > 100,
+					above: gap >= 0 && gap <= 48,
+					margins: Math.abs((stage.right - win.right) - side.left) <= 2,
+					padTop: parseFloat(scrollerStyle.paddingTop) >= 29,
+					chat: !!document.querySelector(".pbx-editor"),
+					tabs,
+				}
 			})()`)
-			assert.deepEqual(placed, {below: true, tall: true, above: true, chat: true}, "the window's place")
+			assert.deepEqual(
+				placed,
+				{layered: true, below: true, tall: true, above: true, margins: true, padTop: true, chat: true, tabs: ["Docs", "Status"]},
+				"the window's place, layered glass, margins, padding, and tabs"
+			)
+			// Switching tabs inside the window keeps it open and highlights the chosen tab.
+			await page.eval(`[...document.querySelectorAll('.browser-window [aria-label="Tabs"] button')].find((b) => b.textContent.trim() === "Status").setAttribute("data-e2e", "tab-status")`)
+			await page.click('[data-e2e="tab-status"]')
+			await page.until(
+				`[...document.querySelectorAll('.browser-window [aria-label="Tabs"] button')].find((b) => b.textContent.trim() === "Status")?.getAttribute("aria-pressed") === "true" && !!document.querySelector(".browser-window")`,
+				"the second tab selected"
+			)
+			// Switching to the agent's profile keeps the floating browser window over the profile too.
+			await mark(".main-head button, .main-head [role=radio], .main-head [role=tab]", "Bo Builder's profile", "agent-profile")
+			await page.click('[data-e2e="agent-profile"]')
+			await page.until(`!!document.querySelector(".profile-stage") && !!document.querySelector(".browser-window")`, "the browser's window floats over the agent's profile too")
+			await mark(".main-head button, .main-head [role=radio], .main-head [role=tab]", "Chat", "agent-chat")
+			await page.click('[data-e2e="agent-chat"]')
+			await page.until(`!!document.querySelector(".pbx-editor") && !!document.querySelector(".browser-window")`, "back on the conversation with the window still there")
 			// The message box stays in reach under it: a click there writes, and the window stays.
 			await page.click(".composer-zone .pbx-editor")
 			await page.until(`document.activeElement?.closest(".pbx-editor") && !!document.querySelector(".browser-window")`, "the message box focused, the window still there")
@@ -3037,7 +3122,7 @@ async function steps(page) {
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window put away")
 		} finally {
-			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs")`)
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-waiting")`)
 			await reload()
 		}
 		await toChannel()
@@ -3396,6 +3481,40 @@ async function steps(page) {
 		assert.deepEqual(after, {focused: true, end: 6, keyboard: true}, "the box keeps its focus, its caret after the word, and the keyboard")
 		for (let i = 0; i < 6; i++) await page.tap('.pkb-key[aria-label="Delete"]')
 		await page.until(`document.querySelector(".pbx-editor").textContent.trim() === ""`, "the box emptied")
+	})
+
+	// On the symbols and emoji sections, the categories sit between Shift and delete; when more than seven exist (emoji's
+	// nine Unicode groups), the categories row itself swipes in a circle and tapping one jumps the main strip there.
+	await test(page, "on a phone, the keyboard's categories jump the strip and swipe in a circle when wider than the row", async () => {
+		await page.tap(".pbx-editor")
+		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "the keyboard up")
+		await page.tap('.pkb-key[aria-label="Symbols"]')
+		await page.until(`document.querySelector(".pkb-keys")?.dataset.layer === "symbols"`, "the symbols section")
+		const symCats = await page.eval(`[...document.querySelectorAll('.pkb-key[data-kind="category"]')].map((b) => b.getAttribute("aria-label"))`)
+		assert.deepEqual(symCats, ["Punctuation", "Maths", "Arrows", "Currencies", "Accented letters", "Signs"], "the symbols' categories")
+		await page.tap('.pkb-key[aria-label="Arrows"]')
+		await page.until(`document.querySelector('.pkb-key[aria-label="Arrows"]')?.hasAttribute("data-on")`, "Arrows lit")
+		await page.tap('.pkb-key[aria-label="Emoji"]')
+		await page.until(`document.querySelector(".pkb-keys")?.dataset.layer === "emoji" && !!document.querySelector(".pkb-cat-strip")`, "the emoji categories' looping strip")
+		// Swipe the categories' strip right so Flags wraps into view from the end, then tap Flags.
+		const catBox = await page.eval(`(() => { const r = document.querySelector(".pkb-cat-strip .pkb-strip-room").getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2, step: r.width / 7} })()`)
+		const catPosBefore = await page.eval(`document.querySelector(".pkb-cat-strip .pkb-strip-track").style.transform`)
+		await page.send("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [{x: catBox.x, y: catBox.y}]})
+		for (const dx of [12, 26, Math.round(catBox.step * 1.4)]) {
+			await page.send("Input.dispatchTouchEvent", {type: "touchMove", touchPoints: [{x: catBox.x + dx, y: catBox.y}]})
+			await sleep(25)
+		}
+		await sleep(120)
+		await page.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []})
+		await page.until(
+			`(() => { const el = document.querySelector(".pkb-cat-strip"); return el && !el.hasAttribute("data-moving") && el.querySelector(".pkb-strip-track").style.transform !== ${JSON.stringify(catPosBefore)} })()`,
+			"the categories' strip swiped and settled"
+		)
+		await page.tap('.pkb-cat-strip .pkb-key[aria-label="Flags"]')
+		await page.until(`document.querySelector('.pkb-cat-strip .pkb-key[aria-label="Flags"]')?.hasAttribute("data-on")`, "Flags lit after tap")
+		await page.tap('.pkb-key[aria-label="Emoji"]')
+		await page.tap('.pkb-key[aria-label="Symbols"]')
+		await page.until(`document.querySelector(".pkb-keys")?.dataset.layer === "letters"`, "back to the letters")
 	})
 
 	// On a touch screen a playing mark is a stop square beating softly, its bars never drawn; its beat rests while the
