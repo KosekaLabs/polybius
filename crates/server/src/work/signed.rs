@@ -197,7 +197,7 @@ async fn remembered(state: &AppState, channel: Id) -> Vec<(String, String)> {
 }
 
 /// Remembers what more of the agent's commits became in `channel`.
-pub(super) async fn remember(state: &AppState, channel: Id, more: &[(String, String)]) {
+pub(crate) async fn remember(state: &AppState, channel: Id, more: &[(String, String)]) {
     if more.is_empty() {
         return;
     }
@@ -224,6 +224,16 @@ pub(crate) async fn became(state: &AppState, channel: Id, id: &str) -> Option<St
         return None;
     }
     remembered(state, channel).await.into_iter().rev().find(|(old, _)| old.starts_with(&id)).map(|(_, new)| new)
+}
+
+/// Which commit of an agent's copy became `id` in `channel` as it came in, made again (signed): `id` whole or its first
+/// characters (7 at least). None if no such commit was made again.
+pub(crate) async fn came_from(state: &AppState, channel: Id, id: &str) -> Option<String> {
+    let id = id.trim().to_ascii_lowercase();
+    if id.len() < 7 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    remembered(state, channel).await.into_iter().rev().find(|(_, new)| new.starts_with(&id)).map(|(old, _)| old)
 }
 
 /// What the agent's commit `id` became as it came into `channel`, if it was made again (else itself).

@@ -1565,6 +1565,7 @@
 	"Up for": "En marche depuis",
 	"Up to date": "À jour",
 	"Update available: {version}": "Mise à jour disponible : {version}",
+	"Update to {commit} refused: #{channel}'s log is missing pre-live steps for this commit: {missing}. Run them on this commit and record each in #{channel}'s log with `log`.": "Mise à jour vers {commit} refusée : le journal de #{channel} ne comporte pas toutes les étapes avant mise en ligne pour ce commit : {missing}. Exécutez-les sur ce commit et consignez chacune dans le journal de #{channel} avec `log`.",
 	"Updates": "Mises à jour",
 	"Upload": "Envoyer",
 	"Upload a picture": "Envoyer une photo",
