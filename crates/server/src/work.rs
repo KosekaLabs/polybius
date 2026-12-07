@@ -630,7 +630,7 @@ pub(crate) fn browser_test(
     }
     command.args(["--chdir", "/tmp", "--clearenv", "--setenv", "LANG", "C.UTF-8", "--setenv", "HOME", "/tmp"]);
     command.arg("--setenv").arg("PATH").arg(format!("{}:/usr/local/bin:/usr/bin:/bin", node.join("bin").display()));
-    command.args(["--setenv", "POLYBIUS_E2E_OUT", "/tmp"]);
+    command.args(["--setenv", "POLYBIUS_E2E_OUT", "/tmp", "--setenv", "POLYBIUS_E2E_RUN_S", "840"]);
     command.arg("--setenv").arg("POLYBIUS_SERVER").arg(binary.as_os_str());
     command.arg("--setenv").arg("POLYBIUS_WEB").arg(site.as_os_str());
     command.arg("--setenv").arg("POLYBIUS_BROWSER").arg(chrome.as_os_str());
