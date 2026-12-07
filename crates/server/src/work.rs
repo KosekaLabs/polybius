@@ -792,8 +792,8 @@ static SIGNED_IN: LazyLock<std::sync::Mutex<std::collections::HashMap<SignedInKe
 /// An agent, for `SIGNED_IN`: its own home folder (unique per workspace and agent) and harness kind.
 type SignedInKey = (PathBuf, crate::harness::Kind);
 
-/// Forgets what was last known of the agent `agent`'s sign-in (it just signed in, or out).
-fn forget_signed_in(layout: &Layout, _agent: &str) {
+/// Forgets what was last known of the agent's sign-in (it just signed in, or out).
+fn forget_signed_in(layout: &Layout) {
     let home = layout.agent_home();
     SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(h, _), _| h != &home);
 }
@@ -941,7 +941,7 @@ pub async fn finish_sign_in(bin: &str, layout: &Layout, agent: &User, code: &str
             return Err(format!("{account} did not take the code ({}): start again.", last_said(&signing.said)));
         }
     }
-    forget_signed_in(layout, &agent.username);
+    forget_signed_in(layout);
     if signed_in_to(kind, bin, layout, &agent.username).await {
         Ok(())
     } else {
@@ -972,7 +972,7 @@ pub async fn sign_out(kind: crate::harness::Kind, bin: &str, layout: &Layout, ag
         Kind::Antigravity => return Err("Antigravity cannot be signed out from here".into()),
     };
     let done = tokio::time::timeout(Duration::from_secs(30), command.output()).await;
-    forget_signed_in(layout, agent);
+    forget_signed_in(layout);
     match done {
         Ok(Ok(_)) if !signed_in_to(kind, bin, layout, agent).await => Ok(()),
         _ => Err(format!("{} could not sign the agent out", kind.name())),

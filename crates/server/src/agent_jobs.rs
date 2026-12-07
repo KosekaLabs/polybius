@@ -74,7 +74,7 @@ pub struct Jail {
     masks: Vec<PathBuf>,
     /// The agent's home there.
     home: PathBuf,
-    /// What is never watched there: Claude Code's own folder.
+    /// What is never watched there: the harnesses' own credential/config folders.
     hidden: Vec<PathBuf>,
 }
 
@@ -145,7 +145,7 @@ impl Jail {
     }
 
     /// Where a path its container shows is on the server, with the folder (or file) bound it lies in there: none outside
-    /// what it shows, in what is hidden, or in Claude Code's own folder.
+    /// what it shows, in what is hidden, or in any harness's credential/config folder.
     fn host_of(&self, shown: &Path) -> Option<(PathBuf, PathBuf)> {
         if self.masks.iter().chain(&self.hidden).any(|hidden| shown.starts_with(hidden)) {
             return None;

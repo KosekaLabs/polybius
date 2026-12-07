@@ -12,7 +12,7 @@
 //!
 //! What was written since the update is never lost: at the restart, the agents done and the databases held (nothing is
 //! written from then on), the rollback first sets the records as they are aside in a backup of their own, kept out of
-//! the rotation, and counts what goes (messages, tasks, channels, files, accounts made since); then it copies what
+//! the rotation, and counts what goes (messages, tickets, channels, files, accounts made since); then it copies what
 //! differs from the update's backup beside the data (`.rolling-back-{moment}/` in the data folder) and swaps it in by
 //! renames, what it replaces going to `.rolled-back-{moment}/` there (all of it first, then the copies in place),
 //! every rename journaled on the disk before the first is made, between two known programs. A failure (or a restart

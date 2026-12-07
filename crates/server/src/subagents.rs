@@ -1,6 +1,6 @@
 //! How many subagents an agent may run at once, for all its work together: the admin sets it in the settings, for each agent
-//! (`agent_subagents_{agent}`, `DEFAULT_SUBAGENTS` until set, at least `MIN_SUBAGENTS`: each task is reviewed by one
-//! before it is closed, see `tasks`). It binds: the agent is told it as each turn begins, and Polybius refuses
+//! (`agent_subagents_{agent}`, `DEFAULT_SUBAGENTS` until set, at least `MIN_SUBAGENTS`: each ticket is reviewed by one
+//! before it is closed, see `tickets`). It binds: the agent is told it as each turn begins, and Polybius refuses
 //! a subagent beyond it. The harness asks first: Claude Code through a hook Polybius sets in its settings (a `PreToolUse` hook
 //! on the subagent tool, see `harness::claude_code::settings`): the hook is this very program (`polybius subagent-gate SOCKET`,
 //! read only in the container), which asks the server over the socket of the piece of work (`agent_tools`) and refuses the call
@@ -9,8 +9,8 @@
 //! background, until it ends. A limit lowered stops none of those already running; it only refuses new ones.
 //!
 //! It keeps too, for each agent, its latest subagents that ran to their end (their tool's result, or their task's end,
-//! no error's: one that failed or was stopped is none), where and when each began: the review a task needs before it is
-//! closed (`review_for`, see `tasks`), kept through a restart with the subagents of the sessions carried on (`snapshot`,
+//! no error's: one that failed or was stopped is none), where and when each began: the review a ticket needs before it is
+//! closed (`review_for`, see `tickets`), kept through a restart with the subagents of the sessions carried on (`snapshot`,
 //! `restore`). Polybius's own harness, which has no subagents yet, runs its reviewer through the same gate and tells it
 //! as a subagent (see `harness::native`), so it counts the same.
 
@@ -41,8 +41,8 @@ fn key(agent: Id) -> String {
 }
 
 /// How many subagents `agent` may run at once.
-/// (At least `MIN_SUBAGENTS`, whatever was kept before there was a least: every agent runs the review a task needs
-/// before it is closed, see `tasks`.)
+/// (At least `MIN_SUBAGENTS`, whatever was kept before there was a least: every agent runs the review a ticket needs
+/// before it is closed, see `tickets`.)
 pub async fn limit(state: &AppState, agent: Id) -> u32 {
     let kept = crate::db::setting(&state.db, &key(agent)).await.ok().flatten();
     kept.and_then(|n| n.parse::<u32>().ok()).unwrap_or(DEFAULT_SUBAGENTS).max(MIN_SUBAGENTS)
@@ -68,12 +68,12 @@ struct Ledger {
     /// When each was first seen (ms).
     seen_at: HashMap<String, i64>,
     /// Each agent's subagents that ran to their end, by when each began, the latest last (at most `FINISHED_KEPT`):
-    /// when each began, what it was started for, and the task it was counted for as its review, if it was. A task is
+    /// when each began, what it was started for, and the ticket it was counted for as its review, if it was. A ticket is
     /// closed only once one ran since it began, counted for no other (see `review_for`).
     finished: HashMap<Id, std::collections::VecDeque<Finished>>,
 }
 
-/// A subagent that ran to its end: its agent, when it began (ms), what it was started for, and the task it reviewed,
+/// A subagent that ran to its end: its agent, when it began (ms), what it was started for, and the ticket it reviewed,
 /// once counted for one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
@@ -82,7 +82,7 @@ pub struct Finished {
     pub id: String,
     pub began: i64,
     pub description: String,
-    /// The task it reviewed (its identifier).
+    /// The ticket it reviewed (its identifier).
     pub reviewed: Option<Id>,
 }
 
@@ -215,7 +215,7 @@ pub fn tasks_of(agent: Id) -> Vec<(BackgroundTask, i64)> {
     tasks().get(&agent).cloned().unwrap_or_default()
 }
 
-/// The agent `agent`'s subagents at work, and those that ran to their end (the reviews a task may still need, see
+/// The agent `agent`'s subagents at work, and those that ran to their end (the reviews a ticket may still need, see
 /// `review_for`), as the ledger has them, for a session its keeper holds through a restart (see `restore`).
 pub fn snapshot(agent: Id) -> Value {
     let ledger = ledger();
@@ -295,27 +295,27 @@ pub fn ended(agent: Id) {
     }
 }
 
-/// The review the task `task` needs before the agent `agent` closes it (see `tasks`): the latest begun of its
-/// subagents that ran to its end, began at `since` or later (when the task began), and was counted for no other task;
-/// counted for this one from now on (see `unreview` should the task not close after all), which the caller writes into
+/// The review the ticket `ticket` needs before the agent `agent` closes it (see `tickets`): the latest begun of its
+/// subagents that ran to its end, began at `since` or later (when the ticket began), and was counted for no other ticket;
+/// counted for this one from now on (see `unreview` should the ticket not close after all), which the caller writes into
 /// the session's kept record at once (`work::reviews_kept`), so a crash never makes it count again. None if there is
 /// none.
-pub fn review_for(agent: Id, since: i64, task: Id) -> Option<Finished> {
+pub fn review_for(agent: Id, since: i64, ticket: Id) -> Option<Finished> {
     let mut ledger = ledger();
     let found = ledger
         .finished
         .get_mut(&agent)?
         .iter_mut()
         .rev()
-        .find(|f| f.began >= since && f.reviewed.is_none_or(|t| t == task))?;
-    found.reviewed = Some(task);
+        .find(|f| f.began >= since && f.reviewed.is_none_or(|t| t == ticket))?;
+    found.reviewed = Some(ticket);
     Some(found.clone())
 }
 
-/// The task `task` did not close after all: the review counted for it may count for it, or another, again.
-pub fn unreview(agent: Id, task: Id) {
+/// The ticket `ticket` did not close after all: the review counted for it may count for it, or another, again.
+pub fn unreview(agent: Id, ticket: Id) {
     let mut ledger = ledger();
-    for finished in ledger.finished.get_mut(&agent).into_iter().flatten().filter(|f| f.reviewed == Some(task)) {
+    for finished in ledger.finished.get_mut(&agent).into_iter().flatten().filter(|f| f.reviewed == Some(ticket)) {
         finished.reviewed = None;
     }
 }
@@ -718,23 +718,23 @@ mod tests {
         saw(seat, &result("g1"));
         assert_eq!(decide(&state, claude.id, &json!({ "tool_use_id": "g2" })).await["ok"], true);
         ended(seat);
-        // The one that ran to its end counts as a review since it began (a task's, see `tasks`), for one task; the one
+        // The one that ran to its end counts as a review since it began (a ticket's, see `tickets`), for one ticket; the one
         // cut with its session does not.
-        let [task1, task2, task3, task4] =
-            ["task00000001", "task00000002", "task00000003", "task00000004"].map(Id::constant);
-        assert!(review_for(seat, crate::db::now() + 60_000, task1).is_none());
-        assert!(review_for(seat, 0, task1).is_some());
-        assert!(review_for(seat, 0, task1).is_some(), "the same task may ask again");
-        assert!(review_for(seat, 0, task2).is_none(), "counted for one task only");
-        unreview(claude.id, task1);
-        assert!(review_for(seat, 0, task2).is_some(), "free again once its task did not close");
+        let [ticket1, ticket2, ticket3, ticket4] =
+            ["tick00000001", "tick00000002", "tick00000003", "tick00000004"].map(Id::constant);
+        assert!(review_for(seat, crate::db::now() + 60_000, ticket1).is_none());
+        assert!(review_for(seat, 0, ticket1).is_some());
+        assert!(review_for(seat, 0, ticket1).is_some(), "the same ticket may ask again");
+        assert!(review_for(seat, 0, ticket2).is_none(), "counted for one ticket only");
+        unreview(claude.id, ticket1);
+        assert!(review_for(seat, 0, ticket2).is_some(), "free again once its ticket did not close");
         // Kept through a restart with its session's subagents.
         let kept = snapshot(seat);
         ledger().finished.remove(&claude.id);
-        assert!(review_for(seat, 0, task2).is_none());
+        assert!(review_for(seat, 0, ticket2).is_none());
         restore(seat, &kept);
-        assert_eq!(review_for(seat, 0, task2).map(|f| f.reviewed), Some(Some(task2)));
-        assert!(review_for(seat, 0, task3).is_none());
+        assert_eq!(review_for(seat, 0, ticket2).map(|f| f.reviewed), Some(Some(ticket2)));
+        assert!(review_for(seat, 0, ticket3).is_none());
         // Several sessions' come back one after the other: they are kept by when each began, the latest begun counted
         // first, the earliest dropped first.
         let other = claude.id;
@@ -745,7 +745,7 @@ mod tests {
         restore(seat, &earlier);
         let began: Vec<i64> = ledger().finished[&claude.id].iter().map(|f| f.began).collect();
         assert_eq!(began, [10, 20, 30]);
-        assert_eq!(review_for(other, 0, task4).map(|f| f.description), Some("later".into()));
+        assert_eq!(review_for(other, 0, ticket4).map(|f| f.description), Some("later".into()));
         for n in 0..FINISHED_KEPT {
             finished(other, 100 + i64::try_from(n).unwrap(), "more");
         }

@@ -7,7 +7,7 @@
 //! - `draft` sets the agent's draft in a place, or adds to it (`append`), its files kept; empty, it is gone. It may be
 //!   discarded whole, its files too (`discard`).
 //! - `attach` adds a file from the agent's own folders: its copies of the repositories, its inbox, its home (its
-//!   Claude Code settings and sign-in aside). The file is named as the container shows it, found where it is on the
+//!   harness settings and sign-in aside). The file is named as the container shows it, found where it is on the
 //!   server, and opened one folder at a time without following any link, so nothing else of the server is reachable.
 //!   It is stored as an upload would be: 100 MB at most, 20 files a message at most.
 //! - `send` posts the draft, as `post` would, counted and recorded with who asked.
@@ -52,7 +52,7 @@ pub struct Folders {
     home: PathBuf,
     /// Each folder as the container shows it, and on the server, the deepest first.
     places: Vec<(PathBuf, PathBuf)>,
-    /// What is never attached, as the container shows it: its Claude Code settings and sign-in.
+    /// What is never attached, as the container shows it: its harness settings and sign-in folders.
     hidden: Vec<PathBuf>,
     /// Folders it may read files from but never attach from (the channels' data folders, read only ones too), as the
     /// container shows them and where they are on the server.
