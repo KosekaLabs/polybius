@@ -104,6 +104,7 @@ mod server_read;
 mod session_limit;
 mod signing;
 mod slugs;
+mod sockets;
 mod space;
 mod suggest;
 mod tasks;

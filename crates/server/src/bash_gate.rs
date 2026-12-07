@@ -584,7 +584,7 @@ pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
     let hook: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
     let asked = socket.and_then(|socket| {
         (|| -> std::io::Result<Value> {
-            let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+            let mut stream = crate::sockets::connect_sync(std::path::Path::new(socket))?;
             stream.set_read_timeout(Some(Duration::from_secs(3)))?;
             writeln!(stream, "{}", json!({ "gate": "bash" }))?;
             let mut line = String::new();

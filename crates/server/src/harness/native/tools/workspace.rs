@@ -37,7 +37,7 @@ impl Workspace {
     /// on the server (see `agent_tools::serve`).
     pub async fn ask(&self, request: Value, wait: Option<Duration>) -> Result<Value, String> {
         let asked = async {
-            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            let mut stream = crate::sockets::connect(&self.socket).await?;
             stream.write_all(format!("{request}\n").as_bytes()).await?;
             let mut line = String::new();
             tokio::io::BufReader::new(stream).read_line(&mut line).await?;

@@ -573,7 +573,7 @@ pub fn requests_after_compaction(socket: Option<&std::path::Path>) -> String {
 fn ask_requests(socket: Option<&std::path::Path>) -> Option<Value> {
     socket.and_then(|socket| {
         (|| -> std::io::Result<Value> {
-            let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+            let mut stream = crate::sockets::connect_sync(socket)?;
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
             writeln!(stream, "{}", json!({ "gate": "requests" }))?;
             let mut line = String::new();

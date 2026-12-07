@@ -2727,7 +2727,7 @@ fn call_through(
 ) -> (bool, String) {
     let request = json!({ "tool": params["name"], "arguments": params["arguments"] });
     let answered = (|| -> std::io::Result<Value> {
-        let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+        let mut stream = crate::sockets::connect_sync(Path::new(socket))?;
         connected(&stream);
         writeln!(stream, "{request}")?;
         let mut line = String::new();

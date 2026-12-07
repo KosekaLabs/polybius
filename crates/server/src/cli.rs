@@ -360,7 +360,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
                         tokio::net::UnixStream::from_std(stream).ok()
                     }
                     Some(crate::launcher::Proof::File) => None,
-                    None => tokio::net::UnixStream::connect(layout.command_socket()).await.ok(),
+                    None => crate::sockets::connect(&layout.command_socket()).await.ok(),
                 };
                 if euid_root {
                     become_owner(&layout)?;
@@ -401,7 +401,7 @@ fn confirmed_delete(named: &str) -> Result<bool> {
 
 /// Asks the running server to do the command; none if no server is running on the workspace.
 async fn ask_server(layout: &Layout, words: &[String]) -> Result<Option<Answer>> {
-    let Ok(stream) = tokio::net::UnixStream::connect(layout.command_socket()).await else { return Ok(None) };
+    let Ok(stream) = crate::sockets::connect(&layout.command_socket()).await else { return Ok(None) };
     ask_on(stream, words).await.map(Some)
 }
 
@@ -463,7 +463,7 @@ pub fn listen(state: AppState) {
     use std::os::unix::fs::PermissionsExt;
     let path = state.layout.command_socket();
     let _ = std::fs::remove_file(&path);
-    let listener = match tokio::net::UnixListener::bind(&path) {
+    let listener = match crate::sockets::bind(&path) {
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!("The command line cannot reach the server (no socket at {}): {e}", path.display());
