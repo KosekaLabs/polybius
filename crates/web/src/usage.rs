@@ -21,8 +21,9 @@ const DAYS: i64 = 7;
 /// A day, in milliseconds.
 const DAY_MS: i64 = 86_400_000;
 
-/// The agent `agent`'s usage: loading, nothing yet, or its figures, days and places.
-pub fn section(store: Store, agent: Id) -> View {
+/// The agent `agent`'s usage: loading, nothing yet, or its figures, days and places. `harness` is the agent's current
+/// harness id (`"claude-code"`, `"codex"`, …): Claude account limits are fetched and shown only for `"claude-code"`.
+pub fn section(store: Store, agent: Id, harness: Signal<Option<String>>) -> View {
     let usage = create_signal(None::<AgentUsage>);
     spawn_local(async move {
         match api::get::<AgentUsage>(&format!("/api/agents/{agent}/usage")).await {
@@ -38,49 +39,65 @@ pub fn section(store: Store, agent: Id) -> View {
         }
         Some(usage) => usage_view(&usage, today()),
     };
-    view! { div(class="agent-usage space-y-2") { (limits_section(agent)) (shown) } }
+    view! { div(class="agent-usage space-y-2") { (limits_section(agent, harness)) (shown) } }
 }
 
-/// The usage limits of the agent's Claude account, as Claude Code reports them: nothing for an agent that does not
-/// work through Claude Code (the server refuses), what Claude Code said instead when it reports none.
-fn limits_section(agent: Id) -> View {
+/// The usage limits of the agent's Claude account, as Claude Code reports them: fetched and shown only when the agent
+/// works through Claude Code (`harness == Some("claude-code")`), avoiding flicker and 400s for Codex/Antigravity/Polybius.
+fn limits_section(agent: Id, harness: Signal<Option<String>>) -> View {
     let limits = create_signal(None::<Result<AgentLimits, ()>>);
-    spawn_local(async move {
-        let got = api::get::<AgentLimits>(&format!("/api/agents/{agent}/limits")).await;
-        if limits.is_alive() {
-            limits.set(Some(got.map_err(|_| ())));
+    let asked = create_signal(false);
+    create_effect(move || {
+        let is_claude = harness.with(|h| h.as_deref() == Some("claude-code"));
+        if is_claude && !asked.get_untracked() {
+            asked.set(true);
+            limits.set(None);
+            spawn_local(async move {
+                let got = api::get::<AgentLimits>(&format!("/api/agents/{agent}/limits")).await;
+                if limits.is_alive() {
+                    limits.set(Some(got.map_err(|_| ())));
+                }
+            });
+        } else if !is_claude && asked.get_untracked() {
+            asked.set(false);
+            limits.set(None);
         }
     });
-    let shown = move || match limits.get_clone() {
-        None => view! { p(class="hint mt-0") { (tr("Asking Claude Code for its account's limits…")) } },
-        Some(Err(())) => view! {},
-        Some(Ok(found)) => {
-            // (The account it is signed in to, for the heads, beside its usage.)
-            let account = match found.account.as_deref() {
-                Some(address) => {
-                    let said = trf("Signed in to Claude as {address}.", &[("address", &address)]);
-                    view! { p(class="hint mt-0") { (said) } }
-                }
-                None => view! {},
-            };
-            let limits = if found.limits.is_empty() {
-                let said = found.problem.unwrap_or_default();
-                view! {
-                    p(class="hint mt-0") {
-                        (tr("Claude Code reports no usage limits for its account."))
-                        (if said.is_empty() { String::new() } else { format!(" ({said})") })
+    let shown = move || {
+        if !harness.with(|h| h.as_deref() == Some("claude-code")) {
+            return view! {};
+        }
+        match limits.get_clone() {
+            None => view! { p(class="hint mt-0") { (tr("Asking Claude Code for its account's limits…")) } },
+            Some(Err(())) => view! {},
+            Some(Ok(found)) => {
+                // (The account it is signed in to, for the heads, beside its usage.)
+                let account = match found.account.as_deref() {
+                    Some(address) => {
+                        let said = trf("Signed in to Claude as {address}.", &[("address", &address)]);
+                        view! { p(class="hint mt-0") { (said) } }
                     }
-                }
-            } else {
-                let rows: Vec<View> = found.limits.iter().map(limit_row).collect();
-                view! {
-                    div(class="space-y-1/2") {
-                        div(class="usage-legend") { span { (tr("Limits of its Claude account")) } }
-                        div(class="usage-days") { (rows) }
+                    None => view! {},
+                };
+                let limits = if found.limits.is_empty() {
+                    let said = found.problem.unwrap_or_default();
+                    view! {
+                        p(class="hint mt-0") {
+                            (tr("Claude Code reports no usage limits for its account."))
+                            (if said.is_empty() { String::new() } else { format!(" ({said})") })
+                        }
                     }
-                }
-            };
-            view! { div(class="space-y-1/2") { (account) (limits) } }
+                } else {
+                    let rows: Vec<View> = found.limits.iter().map(limit_row).collect();
+                    view! {
+                        div(class="space-y-1/2") {
+                            div(class="usage-legend") { span { (tr("Limits of its Claude account")) } }
+                            div(class="usage-days") { (rows) }
+                        }
+                    }
+                };
+                view! { div(class="space-y-1/2") { (account) (limits) } }
+            }
         }
     };
     view! { div { (shown) } }

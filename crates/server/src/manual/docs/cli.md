@@ -251,9 +251,9 @@ Says how the agent is set up (its harness, model, intelligence, sign-in), and wh
 
 Lists the workspace's agents.
 
-### `polybius agent create HANDLE NAME`
+### `polybius agent create HANDLE NAME [--harness ID]`
 
-Makes another agent in the workspace, with its own folders, memory, session and rights. Sign it in to its own Claude account in the settings (Agents) or with `polybius agent sign-in --agent HANDLE`.
+Makes another agent in the workspace, with its own folders, memory, session and rights. `--harness` chooses its harness (`claude-code`, `codex`, `antigravity`, or `polybius`, defaulting to `claude-code`). Sign it in to its harness's account (or set up its API provider for `polybius`) in the settings (Agents), or for Claude Code with `polybius agent sign-in --agent HANDLE`.
 
 ### `polybius agent remove HANDLE --yes [--erase-memory]`
 
@@ -265,7 +265,7 @@ Sets the agent's model, or the default. On Claude Code, one of the models its ac
 
 ### `polybius agent effort LEVEL|default`
 
-Sets how hard it thinks: `low`, `medium`, `high`, `xhigh` (extra) or `max`.
+Sets how hard it thinks: `low`, `medium`, `high`, `xhigh` (extra) or `max` (Codex takes `low`, `medium`, `high` or `xhigh`).
 
 ### `polybius agent sign-in`
 

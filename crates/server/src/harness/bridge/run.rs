@@ -154,7 +154,8 @@ impl Out {
         self.emit(json!({ "type": "system", "subtype": "harness_error", "error": error }));
     }
 
-    /// The harness's session Polybius asked to carry on is gone: as Claude Code says it, so Polybius starts it anew.
+    /// The harness's session Polybius asked to carry on is gone: reported as Claude Code says it so the error is clear
+    /// (a head starts the session anew when it cannot be resumed).
     pub fn lost(&mut self, session: &str) {
         let why = format!("No conversation found with session ID: {session}");
         self.emit(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "errors": [why] }));

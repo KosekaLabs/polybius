@@ -327,10 +327,9 @@ pub async fn driver(
             native::target(state, me, &choice).await?;
             Ok(Box::new(native::Native))
         }
-        (Kind::Codex | Kind::Antigravity, crate::agents::Backend::ClaudeCode { .. }) => {
+        (Kind::Codex | Kind::Antigravity, _) => {
             Ok(Box::new(bridge::Bridge::installed(&state.layout, choice.kind())?))
         }
-        (Kind::Codex | Kind::Antigravity, _) => Err(format!("not {}", choice.kind().name())),
     }
 }
 

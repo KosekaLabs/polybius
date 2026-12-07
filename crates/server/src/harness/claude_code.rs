@@ -121,6 +121,11 @@ impl Harness for ClaudeCode {
             .and_then(|()| std::fs::rename(&partial, &told))
             .map_err(|e| format!("{} could not be written ({e})", told.display()))?;
         launch.mounts.push(crate::work::view::Bind { host: told, container: SYSTEM_SHOWN.into(), rw: false });
+        let empty = spec.folder.join("empty");
+        std::fs::create_dir_all(&empty).map_err(|e| format!("{} could not be made ({e})", empty.display()))?;
+        for dir in spec.view.sibling_harness_dirs(Kind::ClaudeCode) {
+            launch.mounts.push(crate::work::view::Bind { host: empty.clone(), container: dir, rw: false });
+        }
         launch.args = arguments(spec);
         Ok(launch)
     }

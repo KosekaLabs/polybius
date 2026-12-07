@@ -1443,6 +1443,24 @@ async function steps(page) {
 			)
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector('[role="menu"]')`, "the workspaces menu closed")
+			// Workspace settings → Parties → New agent: all four harnesses show and switching updates the account hint.
+			await page.click(".workspace-gear")
+			await page.until(heading("Workspace settings"), "workspace settings opened")
+			await mark("button", "New agent", "new-agent-btn")
+			await page.click('[data-e2e="new-agent-btn"]')
+			await page.until(
+				`(() => { const t = document.body.innerText; return t.includes("Polybius (an API)") && t.includes("Claude Code (a subscription)") && t.includes("Codex (a ChatGPT account)") && t.includes("Antigravity (a Google account)") })()`,
+				"all four harnesses in New agent"
+			)
+			await mark("button, [role=radio]", "Codex (a ChatGPT account)", "harness-codex")
+			await page.click('[data-e2e="harness-codex"]')
+			await page.until(`document.body.innerText.includes("ChatGPT")`, "Codex account hint")
+			await mark("button, [role=radio]", "Antigravity (a Google account)", "harness-agy")
+			await page.click('[data-e2e="harness-agy"]')
+			await page.until(`document.body.innerText.includes("Google")`, "Antigravity account hint")
+			await mark("button", "Close", "close-workspace-settings")
+			await page.click('[data-e2e="close-workspace-settings"]')
+			await page.until(`!!document.querySelector(".pbx-editor")`, "back in conversation after workspace settings")
 			assert.ok(await bo.eval(server), "a head who is no admin sees the Server pill")
 			const refused = await api(bo, "GET", "/api/agents/at-once")
 			assert.equal(refused.status, 403, "a head who is no admin reads the server's settings")

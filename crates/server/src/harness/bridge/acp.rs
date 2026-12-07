@@ -87,15 +87,20 @@ impl Acp {
         }
     }
 
-    /// What opens or carries on its session: the folder, the workspace tools, Polybius's words.
-    fn session_params(&self) -> Value {
+    /// What opens or carries on its session: the folder, the workspace tools, and (when starting anew, `with_prompt`)
+    /// Polybius's words appended to the system prompt. Resuming or loading a session keeps the system prompt Antigravity
+    /// persisted when the session opened; passing `systemPrompt.append` again on resume would duplicate it on every restart.
+    fn session_params(&self, with_prompt: bool) -> Value {
         let folder = std::env::current_dir().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
         let mcp = &self.config.mcp;
-        json!({
+        let mut params = json!({
             "cwd": folder,
             "mcpServers": [{ "name": mcp.name, "command": mcp.command, "args": mcp.args, "env": [] }],
-            "_meta": { "antigravity": { "systemPrompt": { "append": self.config.instructions() } } },
-        })
+        });
+        if with_prompt {
+            params["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": self.config.instructions() } } });
+        }
+        params
     }
 
     /// Sends a prompt of `texts` (each a message of Polybius's, taken as it is sent): begins a turn if none runs,
@@ -205,13 +210,13 @@ impl Acp {
                         out.lost(&self.config.session);
                         return Flow::End(1);
                     };
-                    let mut params = self.session_params();
+                    let mut params = self.session_params(false);
                     params["sessionId"] = json!(kept);
                     self.session = Some(kept);
                     let id = peer.request("session/resume", params);
                     self.asked.insert(id, Asked::Resume);
                 } else {
-                    let id = peer.request("session/new", self.session_params());
+                    let id = peer.request("session/new", self.session_params(true));
                     self.asked.insert(id, Asked::New);
                 }
             }
@@ -229,7 +234,7 @@ impl Acp {
             Asked::Resume => {
                 if error.is_some() {
                     // (Not carried on as it was: loaded again from its history, which it replays.)
-                    let mut params = self.session_params();
+                    let mut params = self.session_params(false);
                     params["sessionId"] = json!(self.session);
                     self.loading = true;
                     let id = peer.request("session/load", params);

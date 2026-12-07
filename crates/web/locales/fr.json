@@ -1301,7 +1301,7 @@
 	"The address is a web address, starting with http:// or https://.": "L’adresse est une adresse web, qui commence par http:// ou https://.",
 	"The agent": "L’agent",
 	"The agent works through an API: it has nothing to sign in to.": "L’agent travaille par une API : il n’a rien à quoi se connecter.",
-	"The agent answers through an API: it works through no harness.": "L’agent répond par une API : il ne travaille dans aucun harnais.",
+	"The agent answers through an API: it works through no Claude Code harness.": "L’agent répond par une API : il ne travaille dans aucun harnais Claude Code.",
 	"The agent has not joined the workspace yet.": "L’agent n’a pas encore rejoint l’espace de travail.",
 	"The agent's work": "Travail de l’agent",
 	"The agents had nothing under way any more.": "Les agents n’avaient plus rien en cours.",

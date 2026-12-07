@@ -137,12 +137,13 @@ Commands:
                                command is for the workspace's first agent (the configured one), or the agent
                                --agent HANDLE names.
   agent list                   Lists the workspace's agents.
-  agent create HANDLE NAME     Makes another agent in the workspace, with its own folders, memory, sessions and
-                               rights (sign it in to its own Claude account in the settings, Agents).
+  agent create HANDLE NAME [--harness ID]
+                               Makes another agent in the workspace, with its own folders, memory, sessions and
+                               rights (harnesses: claude-code, codex, antigravity, polybius).
   agent remove HANDLE --yes [--erase-memory]
                                Removes an agent made so (its messages stay; its memory is kept unless erased).
   agent model ID|default       Sets the agent's model: on Claude Code, one its account is offered (`agent` lists them).
-  agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max.
+  agent effort LEVEL|default   Sets how hard it thinks: low, medium, high, xhigh (extra) or max (Codex takes up to xhigh).
   agent sign-in                Signs an agent on Claude Code in to its own Claude account (once, in a terminal), so
                                it can work in the workspace's repositories, contained on the server (--agent HANDLE:
                                that agent; the settings do it too, Agents; an agent on Codex or Antigravity signs in
@@ -1162,16 +1163,43 @@ async fn agent_command(state: &AppState, words: &[String]) -> std::result::Resul
             let folder = crate::agents::folder_of(&state.db, agent.id).await.unwrap_or_default();
             Ok(format!("{}\t{folder}\t{}", agent.username, agent.display_name))
         }
-        ["create", handle, name @ ..] if !name.is_empty() => {
+        ["create", rest @ ..] => {
+            let mut harness: Option<String> = None;
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--harness" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("Name a harness after --harness (claude-code, codex, antigravity, polybius).".into());
+                    };
+                    harness = Some((*val).to_owned());
+                    i += 2;
+                } else if let Some(val) = rest[i].strip_prefix("--harness=") {
+                    harness = Some(val.to_owned());
+                    i += 1;
+                } else {
+                    positional.push(rest[i]);
+                    i += 1;
+                }
+            }
+            if positional.len() < 2 {
+                return Err("Say its handle and its name: `polybius agent create HANDLE NAME [--harness ID]`.".into());
+            }
+            let handle = positional[0];
+            let name = positional[1..].join(" ");
             let who = head().await?;
-            let form = polybius_protocol::NewAgent { name: name.join(" "), username: (*handle).to_owned(), harness: None };
+            let form = polybius_protocol::NewAgent { name, username: handle.to_owned(), harness: harness.clone() };
             let agent = crate::agents::create(state, &who, &form).await.map_err(said)?;
+            let kind = harness.as_deref().and_then(crate::harness::Kind::of).unwrap_or(crate::harness::Kind::ClaudeCode);
+            let next = match kind.account() {
+                Some(account) => format!("sign it in to its own {account} account in the settings (Agents)"),
+                None => "set up its provider and model in the settings (Agents)".to_owned(),
+            };
             Ok(format!(
-                "Made {} (@{}): sign it in to its own Claude account in the settings (Agents), and it answers when mentioned and in its direct conversations.",
+                "Made {} (@{}): {next}, and it answers when mentioned and in its direct conversations.",
                 agent.display_name, agent.username
             ))
         }
-        ["create", ..] => Err("Say its handle and its name: `polybius agent create HANDLE NAME`.".into()),
         ["remove", handle, flags @ ..] => {
             if !flags.contains(&"--yes") {
                 return Err("Removing an agent is for good: add --yes (and --erase-memory to erase its memory too).".into());

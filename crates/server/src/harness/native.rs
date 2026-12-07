@@ -136,16 +136,19 @@ impl Harness for Native {
         let written = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let config_file = own.join("config.json");
         write_whole(&config_file, &written)?;
-        // Claude Code's folder in its home (its sign-in, its settings, its own sessions) is hidden: an empty folder over
-        // it. (Its memory, which Polybius binds there for Claude Code, is shown at a place of its own instead.)
+        // Every other harness's folder in its home (Claude Code, Codex, Antigravity: their sign-ins, settings and
+        // sessions) is hidden: an empty folder over each. (Its memory, which Polybius binds for Claude Code, is shown
+        // at a place of its own instead.)
         let empty = own.join("empty");
         std::fs::create_dir_all(&empty).map_err(|e| format!("{} could not be made ({e})", empty.display()))?;
         let mut mounts = vec![
             Bind { host: config_file, container: CONFIG_SHOWN.into(), rw: false },
             Bind { host: system, container: super::claude_code::SYSTEM_SHOWN.into(), rw: false },
             Bind { host: conversations, container: CONVERSATIONS_SHOWN.into(), rw: true },
-            Bind { host: empty, container: spec.view.config().to_path_buf(), rw: false },
         ];
+        for dir in spec.view.sibling_harness_dirs(Kind::Polybius) {
+            mounts.push(Bind { host: empty.clone(), container: dir, rw: false });
+        }
         mounts.extend(memory.map(|host| Bind { host, container: MEMORY_SHOWN.into(), rw: false }));
         Ok(Launch {
             // (This program is bound read only where the container runs it, beside the workspace tools' relay.)

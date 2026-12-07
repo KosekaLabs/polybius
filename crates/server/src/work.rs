@@ -763,8 +763,9 @@ pub async fn signed_in_to(kind: crate::harness::Kind, bin: &str, layout: &Layout
         Kind::Antigravity => &["models"],
     };
     // (Antigravity asks Google: its answer is kept a while, so a turn does not wait for it each time it starts, and
-    // one that could not be had, Google out of reach, is the last known.)
-    let key = (layout.home().to_path_buf(), agent.to_owned());
+    // one that could not be had, Google out of reach, is the last known. Keyed by the agent's own home so workspaces
+    // sharing an agent handle never collide.)
+    let key = layout.agent_home();
     let kept = SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied();
     if kind == Kind::Antigravity
         && let Some((yes, at)) = kept
@@ -784,16 +785,16 @@ pub async fn signed_in_to(kind: crate::harness::Kind, bin: &str, layout: &Layout
     yes
 }
 
-/// What Antigravity last said of each agent's sign-in (by its folder's installation and its username), and when.
+/// What Antigravity last said of each agent's sign-in (by the agent's own home on disk), and when.
 static SIGNED_IN: LazyLock<std::sync::Mutex<std::collections::HashMap<SignedInKey, (bool, std::time::Instant)>>> =
     LazyLock::new(Default::default);
 
-/// An agent, for `SIGNED_IN`: its folder's installation, and its username.
-type SignedInKey = (PathBuf, String);
+/// An agent, for `SIGNED_IN`: its own home folder (unique per workspace and agent).
+type SignedInKey = PathBuf;
 
 /// Forgets what was last known of the agent `agent`'s sign-in (it just signed in, or out).
-fn forget_signed_in(layout: &Layout, agent: &str) {
-    let key = (layout.home().to_path_buf(), agent.to_owned());
+fn forget_signed_in(layout: &Layout, _agent: &str) {
+    let key = layout.agent_home();
     SIGNED_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
 }
 
@@ -978,19 +979,23 @@ pub async fn sign_out(kind: crate::harness::Kind, bin: &str, layout: &Layout, ag
     }
 }
 
-/// Why the agent cannot work in the workspace, if it cannot: its backend, bubblewrap, or its sign-in (`state` is the
+/// Why the agent cannot work in the workspace, if it cannot: its harness, bubblewrap, or its sign-in (`state` is the
 /// workspace as the agent works in it, see `agents::state_for`).
 pub async fn unable(state: &AppState, agent: &Agent) -> Option<String> {
-    let Backend::ClaudeCode { bin, .. } = &agent.backend else {
-        return Some("I only work in the repositories through Claude Code on the server, which is not how I am set up".into());
+    let me = crate::harness::setting::agent_id(&state.db, &agent.username).await;
+    let choice = crate::harness::setting::of(&state.db, me).await;
+    let kind = choice.kind();
+    let bin = match &agent.backend {
+        Backend::ClaudeCode { bin, .. } => bin.as_str(),
+        _ if kind == crate::harness::Kind::ClaudeCode => {
+            return Some("I only work in the repositories through Claude Code on the server, which is not how I am set up".into());
+        }
+        _ => "",
     };
     if bubblewrap().is_none() {
         return Some("the server has no bubblewrap to contain me, so I may not run anything on it".into());
     }
     // Through Polybius's own harness, its provider and model, not an account's sign-in.
-    let me = crate::harness::setting::agent_id(&state.db, &agent.username).await;
-    let choice = crate::harness::setting::of(&state.db, me).await;
-    let kind = choice.kind();
     if kind == crate::harness::Kind::Polybius {
         return crate::harness::native::unable(state, me, &choice).await;
     }
@@ -2233,6 +2238,17 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
+    // The workspace's AGENTS.md, whole, so every harness (Claude Code, Codex, Antigravity, Polybius's own) gets the
+    // exact same global rules without harness-side truncation.
+    if let Ok(rules) = std::fs::read_to_string(state.layout.instructions()) {
+        let rules = rules.trim();
+        if !rules.is_empty() {
+            system.push_str(&format!(
+                "\n\n# The workspace's instructions ({}/{INSTRUCTIONS})\n\n{rules}",
+                view::WORKSPACE
+            ));
+        }
+    }
     // Its local system prompt, its own ways, last (see `local_prompt`).
     if let Some(own) = crate::local_prompt::text(state, me.id).await {
         system.push_str(&crate::local_prompt::told(&own));

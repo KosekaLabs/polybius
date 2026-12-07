@@ -745,9 +745,10 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
         on_picture,
         remove_picture,
     );
+    let harness = create_signal(None::<String>);
     let wake_ups = crate::wakeups::section(store, id);
     let local_prompt = crate::local_prompt::section(store, id);
-    let usage = crate::usage::section(store, id);
+    let usage = crate::usage::section(store, id, harness);
     let archived = crate::archived_reading::section(store, id);
     let memory = crate::memory::agent_section(store, id);
     view! {
@@ -814,7 +815,7 @@ fn agent_row(store: Store, id: Id, work: Work) -> View {
             }
             div {
                 span(class="label mb-0") { (tr("Setup")) }
-                (crate::settings::agent_setup(store, id))
+                (crate::settings::agent_setup(store, id, harness))
             }
             (if first.get() == Some(false) { remove_agent(store, id) } else { view! {} })
         }

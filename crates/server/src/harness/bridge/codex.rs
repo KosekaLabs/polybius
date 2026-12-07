@@ -471,6 +471,8 @@ impl Side for Codex {
         // (TOML takes JSON's strings and arrays of strings as they are.)
         let quoted = |text: &str| Value::String(text.to_owned()).to_string();
         set("check_for_update_on_startup".into(), "false".into());
+        // (Keep large workspace and channel AGENTS.md files whole rather than truncating at Codex's 32 KiB default.)
+        set("project_doc_max_bytes".into(), "262144".into());
         // (Its commands see the container's whole environment, the key broker's placeholders among it.)
         set("shell_environment_policy.inherit".into(), quoted("all"));
         set("shell_environment_policy.ignore_default_excludes".into(), "true".into());

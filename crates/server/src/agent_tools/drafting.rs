@@ -105,7 +105,7 @@ impl Folders {
             }
         }
         if self.hidden.iter().any(|hidden| path.starts_with(hidden)) {
-            return Err("Your Claude Code settings and sign-in are never attached.".into());
+            return Err("Your harness settings and sign-in are never attached.".into());
         }
         let read_from = if reading { &self.readable[..] } else { &[] };
         for (shown, real) in self.places.iter().chain(read_from) {
@@ -498,7 +498,15 @@ mod tests {
         let (agent, site) = (data.join("agents/claude"), data.join("channels/site/copies/claude"));
         let (own, target) = (data.join("channels/notes/copies/claude@3-1"), data.join("channels/notes/copies/claude@cache"));
         let inbox = agent.join("inbox/session");
-        for made in [agent.join("home/.claude"), site.clone(), inbox.join("5"), own.clone(), target.clone()] {
+        for made in [
+            agent.join("home/.claude"),
+            agent.join("home/.codex"),
+            agent.join("home/.gemini"),
+            site.clone(),
+            inbox.join("5"),
+            own.clone(),
+            target.clone(),
+        ] {
             std::fs::create_dir_all(made).unwrap();
         }
         let places = vec![
@@ -509,7 +517,13 @@ mod tests {
             ("/home/claude/inbox".into(), inbox),
         ];
         let (cwd, home) = (Path::new("/workspace"), Path::new("/home/claude"));
-        Folders::new(cwd, data, home, places, vec!["/home/claude/.claude".into()])
+        Folders::new(
+            cwd,
+            data,
+            home,
+            places,
+            vec!["/home/claude/.claude".into(), "/home/claude/.codex".into(), "/home/claude/.gemini".into()],
+        )
     }
 
     /// What the agent began (`true`) or stopped doing, as its places hear it.
@@ -547,6 +561,8 @@ mod tests {
         std::fs::write(data.join("channels/notes/copies/claude@cache/out.bin"), "built").unwrap();
         std::fs::write(inbox.join("5/pic.jpg"), [0xFF, 0xD8, 0xFF]).unwrap();
         std::fs::write(home.join(".claude/.credentials.json"), "{}").unwrap();
+        std::fs::write(home.join(".codex/auth.json"), "{}").unwrap();
+        std::fs::write(home.join(".gemini/oauth_creds.json"), "{}").unwrap();
         std::fs::write(data.join("workspace.db.secret"), "secret").unwrap();
         std::fs::write(home.join("empty.txt"), "").unwrap();
         std::fs::create_dir(home.join("folder")).unwrap();
@@ -576,7 +592,9 @@ mod tests {
         refused("/etc/hostname", "not in your own folders");
         refused(&at(data.join("workspace.db.secret")), "not in your own folders");
         refused("~/../../workspace.db.secret", "without `..`");
-        refused("~/.claude/.credentials.json", "never attached");
+        refused("~/.claude/.credentials.json", "Your harness settings and sign-in are never attached.");
+        refused("~/.codex/auth.json", "Your harness settings and sign-in are never attached.");
+        refused("~/.gemini/oauth_creds.json", "Your harness settings and sign-in are never attached.");
         // Never through a link, to a file or a folder.
         refused("~/link.txt", "links are never followed");
         refused("~/linked/workspace.db.secret", "links are never followed");

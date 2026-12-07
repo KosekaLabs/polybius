@@ -72,7 +72,9 @@ pub fn system(told: &str, memory: Option<&Path>, instructions: &Path) -> String 
     {
         read_first.push(format!("Contents of {} (your memory, the same in every conversation):\n\n{text}", memory.display()));
     }
-    if let Some(text) = read(instructions) {
+    if !told.contains("# The workspace's instructions")
+        && let Some(text) = read(instructions)
+    {
         read_first.push(format!(
             "Contents of {} (the workspace's instructions for agents, read before anything else):\n\n{text}",
             instructions.display()

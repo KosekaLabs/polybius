@@ -470,12 +470,14 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_sessions_folder()
     assert_eq!(launch.args, ["agent", "run", super::CONFIG_SHOWN]);
     assert!(launch.env.is_empty(), "no token, no key in its environment");
     let own = folder.join(super::FOLDER);
-    assert_eq!(launch.mounts.len(), 5);
+    assert_eq!(launch.mounts.len(), 7);
     assert!(launch.mounts.iter().any(|m| m.host == own.join("conversations") && m.rw));
     assert!(launch.mounts.iter().all(|m| m.rw == (m.container == Path::new(super::CONVERSATIONS_SHOWN))));
-    // Claude Code's folder hidden under an empty one, the memory shown apart.
-    let hidden = launch.mounts.iter().find(|m| m.container == view.config()).unwrap();
-    assert!(hidden.host.is_dir() && std::fs::read_dir(&hidden.host).unwrap().next().is_none());
+    // Every sibling harness's credential folder (Claude Code, Codex, Antigravity) hidden under an empty one, the memory shown apart.
+    for path in view.sibling_harness_dirs(crate::harness::Kind::Polybius) {
+        let hidden = launch.mounts.iter().find(|m| m.container == path).unwrap();
+        assert!(hidden.host.is_dir() && std::fs::read_dir(&hidden.host).unwrap().next().is_none());
+    }
     assert!(launch.mounts.iter().any(|m| m.host == core && m.container == Path::new(super::MEMORY_SHOWN)));
     let written: Config = serde_json::from_str(&std::fs::read_to_string(own.join("config.json")).unwrap()).unwrap();
     assert_eq!((written.session.as_str(), written.resuming), ("polybius-session-1", true));

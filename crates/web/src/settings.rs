@@ -998,7 +998,7 @@ fn archive_card(store: Store) -> View {
 /// harness it works through (Polybius's own, with a model of an API: its provider, its key and its model, set up here;
 /// or Claude Code, Codex or Antigravity, with its maker's account), the model it answers with and how hard it thinks,
 /// and whether it can work in the workspace.
-pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
+pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id, harness: Signal<Option<String>>) -> View {
     let path = move |rest: &str| format!("/api/agents/{id}/{rest}");
     let info = create_signal(None::<AgentSetup>);
     let model_text = create_signal(String::new());
@@ -1122,6 +1122,9 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
             Ok(setup) if info.is_alive() => {
                 model_text.set(setup.model.clone().unwrap_or_default());
                 url_text.set(setup.provider_url.clone().unwrap_or_default());
+                if harness.is_alive() {
+                    harness.set(Some(setup.harness.clone()));
+                }
                 info.set(Some(setup));
             }
             // No agent in this workspace: the card says so.
@@ -1129,12 +1132,24 @@ pub(crate) fn agent_setup(store: Store, id: polybius_protocol::Id) -> View {
         }
     });
     let choose = move |form: EditAgent| {
+        let switched_harness = form.harness.is_some();
+        if switched_harness {
+            page.set(None);
+            code.set(String::new());
+        }
         spawn_local(async move {
             match api::put::<AgentSetup>(&path("setup"), &form).await {
                 Ok(setup) if info.is_alive() => {
                     model_text.set(setup.model.clone().unwrap_or_default());
                     url_text.set(setup.provider_url.clone().unwrap_or_default());
                     key_text.set(String::new());
+                    if switched_harness {
+                        page.set(None);
+                        code.set(String::new());
+                    }
+                    if harness.is_alive() {
+                        harness.set(Some(setup.harness.clone()));
+                    }
                     info.set(Some(setup));
                 }
                 Ok(_) => {}
