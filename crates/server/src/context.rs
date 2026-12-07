@@ -134,17 +134,22 @@ pub async fn setting(state: &AppState, agent: Id) -> Option<u64> {
 }
 
 /// What automatic means for the agent `agent` now: what its harness said last, else what the model it is configured
-/// with says.
+/// with says (never leaking `POLYBIUS_AGENT_MODEL` into non-Claude harnesses).
 async fn automatic(state: &AppState, agent: &User) -> u64 {
     if let Some(reported) = sessions().get(&agent.id).and_then(|s| s.reported) {
         return reported;
     }
-    let model = match crate::agents::config_of(&state.db, agent).await {
-        Some(config) => match config.backend {
-            crate::agents::Backend::ClaudeCode { model, .. } => model,
-            crate::agents::Backend::Anthropic { model, .. } | crate::agents::Backend::OpenAi { model, .. } => Some(model),
-        },
-        _ => None,
+    let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
+    let model = if choice.kind() == crate::harness::Kind::ClaudeCode {
+        choice.model.filter(|m| !m.trim().is_empty()).or(match crate::agents::config_of(&state.db, agent).await {
+            Some(config) => match config.backend {
+                crate::agents::Backend::ClaudeCode { model, .. } => model,
+                crate::agents::Backend::Anthropic { model, .. } | crate::agents::Backend::OpenAi { model, .. } => Some(model),
+            },
+            _ => None,
+        })
+    } else {
+        choice.model.filter(|m| !m.trim().is_empty())
     };
     by_model(model.as_deref())
 }

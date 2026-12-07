@@ -339,13 +339,28 @@ impl View {
     }
 
     /// The agent's own folders, where it may attach files from (see `agent_tools`), each as the container shows it and
-    /// where it is on the server, its Claude Code settings and sign-in aside; and the channels' data folders, where it
-    /// may read files from.
+    /// where it is on the server, every harness's settings and sign-in folder aside; and the channels' data folders,
+    /// where it may read files from.
     pub fn folders(&self, layout: &Layout) -> Folders {
         let on_server =
             |shown: &[PathBuf]| shown.iter().filter_map(|shown| Some((shown.clone(), self.host_of(shown)?))).collect();
-        Folders::new(Path::new(WORKSPACE), layout.root(), &self.home, on_server(&self.own), vec![self.config.clone()])
+        let hidden = vec![self.config.clone(), self.home.join(".codex"), self.home.join(".gemini")];
+        Folders::new(Path::new(WORKSPACE), layout.root(), &self.home, on_server(&self.own), hidden)
             .reading(on_server(&self.readable))
+    }
+
+    /// Credential and settings folders of the harnesses *other* than `active`, to mask read-only with an empty folder
+    /// inside the container so one harness never reads another harness's sign-in tokens.
+    pub fn sibling_harness_dirs(&self, active: crate::harness::Kind) -> Vec<PathBuf> {
+        use crate::harness::Kind;
+        let codex = self.home.join(".codex");
+        let gemini = self.home.join(".gemini");
+        match active {
+            Kind::Polybius => vec![self.config.clone(), codex, gemini],
+            Kind::ClaudeCode => vec![codex, gemini],
+            Kind::Codex => vec![self.config.clone(), gemini],
+            Kind::Antigravity => vec![self.config.clone(), codex],
+        }
     }
 }
 
@@ -526,6 +541,23 @@ mod tests {
         assert_eq!(bound[bound.len() - rest.len()..], rest[..]);
         assert_eq!((view.home(), view.config()), (Path::new("/home/claude"), Path::new("/home/claude/.claude")));
         assert_eq!(view.proposal(), PathBuf::from("/home/claude/proposals/AGENTS.md"));
+        // Sibling harness credential directories are masked cleanly for every harness kind.
+        assert_eq!(
+            view.sibling_harness_dirs(crate::harness::Kind::Polybius),
+            [PathBuf::from("/home/claude/.claude"), PathBuf::from("/home/claude/.codex"), PathBuf::from("/home/claude/.gemini")]
+        );
+        assert_eq!(
+            view.sibling_harness_dirs(crate::harness::Kind::ClaudeCode),
+            [PathBuf::from("/home/claude/.codex"), PathBuf::from("/home/claude/.gemini")]
+        );
+        assert_eq!(
+            view.sibling_harness_dirs(crate::harness::Kind::Codex),
+            [PathBuf::from("/home/claude/.claude"), PathBuf::from("/home/claude/.gemini")]
+        );
+        assert_eq!(
+            view.sibling_harness_dirs(crate::harness::Kind::Antigravity),
+            [PathBuf::from("/home/claude/.claude"), PathBuf::from("/home/claude/.codex")]
+        );
 
         // Both ways: a path of the container is found on the server, and back.
         for (shown, host) in [

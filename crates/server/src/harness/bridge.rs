@@ -23,9 +23,9 @@
 //! - **It compacts its own context**: Codex at the head's mark at the latest (`model_auto_compact_token_limit`), and as a
 //!   compaction of Codex's ends, the bridge gives it back the requests open for its session (as Claude Code's hook does,
 //!   see `context::requests_after_compaction`); Antigravity by itself, saying nothing of it over ACP.
-//! - **A message sent while it works** steers Codex's turn under way (`turn/steer`), so it reaches the agent between two
-//!   of its steps, as with Claude Code; for Antigravity it waits for the prompt under way to end, then is the next
-//!   (ACP says nothing of a prompt during a prompt).
+//! - **A message sent while it works** steers Codex's turn under way (`turn/steer`), and Antigravity's by sending a
+//!   second `session/prompt` mid-turn (Antigravity injects it between steps and resolves the earlier prompt early; the
+//!   turn ends once all prompts finish), so messages reach both between two of their steps, as with Claude Code.
 //! - **What Claude Code's hooks do** (a command that would block sent to the background, the heads' cap on subagents
 //!   asked before each, the server's time stamped on each tool's result) the bridged harnesses do not have: their own
 //!   programs run their commands and subagents as they do. Their subagents are counted (Codex's and Antigravity's), not capped.
@@ -229,11 +229,16 @@ impl Harness for Bridge {
         let written = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         let config_file = spec.folder.join("bridge.json");
         write_whole(&config_file, &written)?;
+        let empty = own.join("empty");
+        std::fs::create_dir_all(&empty).map_err(|e| format!("{} could not be made ({e})", empty.display()))?;
         let mut mounts = vec![
             Bind { host: config_file, container: CONFIG_SHOWN.into(), rw: false },
             Bind { host: system, container: super::claude_code::SYSTEM_SHOWN.into(), rw: false },
             Bind { host: own, container: STATE_SHOWN.into(), rw: true },
         ];
+        for dir in spec.view.sibling_harness_dirs(self.kind) {
+            mounts.push(Bind { host: empty.clone(), container: dir, rw: false });
+        }
         mounts.extend(memory.map(|host| Bind { host, container: super::native::MEMORY_SHOWN.into(), rw: false }));
         Ok(Launch {
             binds: self.program.parent().map(Path::to_path_buf).into_iter().collect(),

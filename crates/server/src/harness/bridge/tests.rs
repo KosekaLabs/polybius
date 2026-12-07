@@ -83,6 +83,7 @@ fn codex_is_started_given_messages_and_read() {
     assert!(args.contains(r#"mcp_servers."polybius-workspace".command="/run/polybius/polybius""#), "{args}");
     assert!(args.contains(r#"mcp_servers."polybius-workspace".args=["mcp-workspace"]"#), "{args}");
     assert!(args.contains("model_auto_compact_token_limit=400000"), "{args}");
+    assert!(args.contains("project_doc_max_bytes=262144"), "{args}");
     // It says who it is, then starts the thread once answered.
     assert_eq!(codex.start(&mut peer, &mut out), Flow::Go);
     let first = sent();
@@ -230,6 +231,25 @@ fn a_session_carried_on_goes_on_from_its_own_thread_or_is_said_lost() {
     acp.start(&mut peer, &mut out);
     assert_eq!(acp.line(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }), &mut peer, &mut out), Flow::End(1));
     assert!(matches!(written.events().as_slice(), [HarnessEvent::Result { is_error: true, .. }]));
+    let _ = std::fs::remove_dir_all(folder);
+    // Kept: Antigravity resumes without re-appending systemPrompt (which would duplicate it on every restart).
+    let (kept, folder) = config("acp-resume-kept", "antigravity", true);
+    kept.keep_id("g-kept");
+    let mut acp = Acp::new(kept);
+    let mut peer = Peer::detached(true);
+    sent();
+    acp.start(&mut peer, &mut out);
+    acp.line(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }), &mut peer, &mut out);
+    let resumed = sent();
+    assert_eq!(resumed[1]["method"], "session/resume");
+    assert_eq!(resumed[1]["params"]["sessionId"], "g-kept");
+    assert!(resumed[1]["params"].get("_meta").is_none(), "session/resume must not re-append systemPrompt");
+    // Falling back to session/load also omits systemPrompt.
+    let resume_id = resumed[1]["id"].as_u64().unwrap();
+    acp.line(&json!({ "jsonrpc": "2.0", "id": resume_id, "error": { "code": -32000, "message": "not active" } }), &mut peer, &mut out);
+    let loaded = sent();
+    assert_eq!(loaded[0]["method"], "session/load");
+    assert!(loaded[0]["params"].get("_meta").is_none(), "session/load must not re-append systemPrompt");
     let _ = std::fs::remove_dir_all(folder);
 }
 

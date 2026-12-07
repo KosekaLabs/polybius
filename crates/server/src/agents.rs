@@ -385,13 +385,13 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
     let choices =
         |list: &[(&str, &str)]| list.iter().map(|(id, label)| Choice { id: (*id).into(), label: (*label).into() }).collect();
     let problem = crate::work::unable(&own, &config).await;
-    // (Only an agent that works in the workspace has a harness.)
-    let works_with_tools = matches!(config.backend, Backend::ClaudeCode { .. });
+    // (Claude Code is offered when configured; Polybius's own harness, Codex and Antigravity are always available.)
+    let claude_configured = matches!(config.backend, Backend::ClaudeCode { .. });
     let choice = crate::harness::setting::of(&state.db, Some(agent.id)).await;
     let harness = choice.kind();
     let harnesses = Kind::ALL
         .into_iter()
-        .filter(|_| works_with_tools)
+        .filter(|kind| claude_configured || *kind != Kind::ClaudeCode)
         .map(|kind| HarnessChoice { id: kind.id().to_owned(), label: kind.name().to_owned() })
         .collect();
     // Through Polybius's harness: its own provider, the model chosen of those it lists, the efforts that model offers.
@@ -399,17 +399,18 @@ pub async fn setup(state: &AppState, agent: &User) -> ApiResult<Option<AgentSetu
     // (Codex and Antigravity: their own programs, signed in to their makers' accounts, see `harness::bridge`.)
     let bridged = crate::harness::bridge::tool_of(harness).is_some();
     let provider = if api { crate::providers::own(state, agent.id).await? } else { None };
-    let (signed_in, can_sign_in) = match &config.backend {
-        Backend::ClaudeCode { bin, .. } if !api => {
-            let signed = crate::work::signed_in_to(harness, bin, &own.layout, &agent.username).await;
-            let can = if bridged {
-                crate::work::harness_with_home(&own.layout, &agent.username, harness, &[]).is_ok()
-            } else {
-                crate::work::claude_with_folder(bin, &own.layout, &agent.username, &[]).is_ok()
-            };
-            (signed, !signed && can)
-        }
-        _ => (true, false),
+    let (signed_in, can_sign_in) = if api {
+        (true, false)
+    } else if bridged {
+        let signed = crate::work::signed_in_to(harness, "", &own.layout, &agent.username).await;
+        let can = crate::work::harness_with_home(&own.layout, &agent.username, harness, &[]).is_ok();
+        (signed, !signed && can)
+    } else if let Backend::ClaudeCode { bin, .. } = &config.backend {
+        let signed = crate::work::signed_in_to(harness, bin, &own.layout, &agent.username).await;
+        let can = crate::work::claude_with_folder(bin, &own.layout, &agent.username, &[]).is_ok();
+        (signed, !signed && can)
+    } else {
+        (true, false)
     };
     // Through Claude Code: the models its account is offered, as Claude Code lists them (see `claude_models`), the
     // chosen one (none: the default) and the efforts it takes.
@@ -519,6 +520,14 @@ pub async fn models(
             Err(problem) => polybius_protocol::ProviderModels { problem: Some(problem), ..Default::default() },
         }));
     }
+    if harness == Kind::Codex {
+        let problem = Some("Codex does not list its models here: type a model's name, or leave it blank for its default.".to_owned());
+        return Ok(Json(polybius_protocol::ProviderModels { problem, ..Default::default() }));
+    }
+    if harness == Kind::ClaudeCode {
+        let problem = Some("Claude Code's models are returned in the agent's setup.".to_owned());
+        return Ok(Json(polybius_protocol::ProviderModels { problem, ..Default::default() }));
+    }
     let Some(provider) = crate::providers::own(&state, agent.id).await? else {
         let problem = Some("Set its provider up first.".to_owned());
         return Ok(Json(polybius_protocol::ProviderModels { problem, ..Default::default() }));
@@ -598,9 +607,11 @@ async fn signing(state: &AppState, me: &User, agent: &User) -> ApiResult<(Kind, 
         return Err(ApiError::NotFound("There is no agent in this workspace.".into()));
     };
     let kind = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
-    match config.backend {
-        Backend::ClaudeCode { bin, .. } if kind != Kind::Polybius => Ok((kind, bin, state_for(state, agent.id).await)),
-        _ => Err(ApiError::BadRequest("The agent works through an API: it has nothing to sign in to.".into())),
+    match (kind, &config.backend) {
+        (Kind::Polybius, _) => Err(ApiError::BadRequest("The agent works through an API: it has nothing to sign in to.".into())),
+        (Kind::Codex | Kind::Antigravity, _) => Ok((kind, String::new(), state_for(state, agent.id).await)),
+        (Kind::ClaudeCode, Backend::ClaudeCode { bin, .. }) => Ok((kind, bin.clone(), state_for(state, agent.id).await)),
+        (Kind::ClaudeCode, _) => Err(ApiError::BadRequest("The agent works through an API: it has nothing to sign in to.".into())),
     }
 }
 
@@ -819,6 +830,7 @@ async fn choose_harness_with(state: &AppState, agent: &User, backend: &Backend, 
     })
     .await?;
     if changed {
+        crate::work::cancel_sign_in(agent.id).await;
         crate::context::reset_session(state, agent.id).await;
         // (Its compaction mark, its new harness's default.)
         crate::context::forget_mark(&state.db, agent.id).await;
@@ -858,12 +870,12 @@ pub async fn set_provider(
 
 /// The harness `harness` names, if an agent answering through `backend` can work through it.
 fn harness_for(backend: &Backend, harness: &str) -> ApiResult<Kind> {
-    if !matches!(backend, Backend::ClaudeCode { .. }) {
-        return Err(ApiError::BadRequest("The agent answers through an API: it works through no harness.".into()));
-    }
     let Some(kind) = Kind::of(harness) else {
         return Err(ApiError::BadRequest(words("{harness} is not a harness Polybius knows.").with("harness", harness.trim())));
     };
+    if kind == Kind::ClaudeCode && !matches!(backend, Backend::ClaudeCode { .. }) {
+        return Err(ApiError::BadRequest("The agent answers through an API: it works through no Claude Code harness.".into()));
+    }
     Ok(kind)
 }
 
@@ -1015,6 +1027,10 @@ pub(crate) async fn make(
     crate::drafts::know_agents(state).await;
     for person in crate::auth::all_users(&state.db).await?.into_iter().filter(|u| !u.is_agent) {
         open_direct_between(state, &user, person.id).await;
+    }
+    // (Codex's and Antigravity's own programs come with Polybius's tools: installed once an agent is made for them.)
+    if let Some(tool) = harness.and_then(crate::harness::bridge::tool_of) {
+        crate::tools::install_soon(&state.layout, tool);
     }
     // Its wake-ups, off until a head turns them on, followed from now on.
     crate::wakeups::start_agent(state, &user);
@@ -1391,6 +1407,7 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
     state.live.send(crate::chat::audience(&channel), thinking(true));
     // It works in the workspace if it can (from a channel or a direct conversation alike); otherwise it talks.
     let unable = crate::work::unable(state, config).await;
+    let harness = crate::harness::setting::of(&state.db, Some(agent.id)).await.kind();
     let worked = match &unable {
         None => {
             // Its members see how the work goes, and the admin may stop it.
@@ -1403,6 +1420,9 @@ async fn carry(state: &AppState, config: &Agent, agent: &User, channel: Channel,
                 Err(problem) => Some(Err(problem)),
             }
         }
+        // Only a legacy talk-only backend or Claude Code falls back to uncontained talk-only answering; Codex,
+        // Antigravity and Polybius's own harness never fall back to host `claude -p`.
+        Some(reason) if harness != Kind::ClaudeCode => Some(Err(reason.clone())),
         Some(_) => None,
     };
     let resumes = matches!(&worked, Some(Ok(done)) if done.resumes);
@@ -2437,6 +2457,9 @@ mod tests {
         assert!(matches!(harness_for(&code, "gemini"), Err(ApiError::BadRequest(_))));
         let api = Backend::Anthropic { key: "k".into(), model: "claude-opus-5-5".into(), effort: None };
         assert!(matches!(harness_for(&api, "claude-code"), Err(ApiError::BadRequest(_))));
+        assert_eq!(harness_for(&api, "polybius").unwrap(), Kind::Polybius);
+        assert_eq!(harness_for(&api, "codex").unwrap(), Kind::Codex);
+        assert_eq!(harness_for(&api, "antigravity").unwrap(), Kind::Antigravity);
     }
 
     #[tokio::test]
