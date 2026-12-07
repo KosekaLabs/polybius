@@ -416,6 +416,11 @@ pub(super) async fn profile(state: &AppState, arguments: &Value) -> Result<Value
     let now = now();
     let mut shown = named(&user);
     shown["agent"] = json!(user.is_agent);
+    shown["may_update"] = json!(user.may_update);
+    shown["avatar"] = json!(user.avatar.is_some());
+    if let Some(at) = user.avatar {
+        shown["avatar_updated"] = json!(time(at, false));
+    }
     if !user.bio.trim().is_empty() {
         shown["bio"] = json!(user.bio);
     }
@@ -439,13 +444,40 @@ pub(super) async fn profile(state: &AppState, arguments: &Value) -> Result<Value
             .map(|c| json!({ "channel": format!("#{}", c.name), "role": access::role_in(&user, Some(c)).id() }))
             .collect::<Vec<_>>()
     );
-    if !user.is_agent {
+    if user.is_agent {
+        let harness = crate::harness::setting::of(&state.db, Some(user.id)).await.kind();
+        shown["harness"] = json!(harness.id());
+        if let Some(config) = crate::agents::config_of(&state.db, &user).await {
+            let (model, effort) = config.backend.chosen();
+            if let Some(model) = model {
+                shown["model"] = json!(model);
+            }
+            if let Some(effort) = effort {
+                shown["effort"] = json!(effort);
+            }
+        }
+    } else {
         let devices = crate::devices::of_party(state, user.id).await.map_err(failed)?;
         shown["devices"] = json!(devices.iter().map(device_shown).collect::<Vec<_>>());
         shown["time"] = crate::whereabouts::time_of(state, user.id, now).await;
     }
     shown["commits"] = commits_shown(state, &user, &theirs, now).await;
     shown["time_connected"] = time_shown(state, &user, now).await?;
+    // Include the party's profile picture as an image block unless the caller opted out (`picture: false`).
+    if user.avatar.is_some()
+        && arguments["picture"].as_bool() != Some(false)
+        && let Ok(bytes) = tokio::fs::read(crate::profile::avatar_path(state, user.id)).await
+        && let Some(mime) = crate::profile::sniff_image(&bytes)
+    {
+        use base64::Engine;
+        let raw = crate::harness::native::conversation::Image {
+            media_type: mime.to_owned(),
+            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        };
+        if let Ok(fitted) = crate::harness::native::tools::images::fit(raw) {
+            shown["image"] = json!({ "data": fitted.data, "mimeType": fitted.media_type });
+        }
+    }
     Ok(shown)
 }
 
@@ -1298,11 +1330,30 @@ mod tests {
         assert_eq!(week["computer"], "less than a minute");
         assert_eq!(got["time_connected"]["by_day_last_7_days"].as_array().unwrap().len(), 1);
 
-        // An agent: no devices, no joining, its time from its turns; a channel or nothing is no party.
+        // An agent: no devices, no joining, its time from its turns, plus its harness; a channel or nothing is no party.
         let got = call(&state, &caller(&users, 1), &calls, "profile", &json!({ "party": "@claude" })).await.unwrap();
         assert_eq!(got["agent"], true);
+        assert!(got["harness"].as_str().is_some(), "agent profile includes harness");
+        assert_eq!(got["avatar"], false);
         assert!(got.get("devices").is_none() && got.get("joined").is_none());
         assert!(got["time_connected"]["last_7_days"].get("phone").is_none());
+        // Profile pictures are returned as an image block by default, and omitted when `picture: false`.
+        let png = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        std::fs::create_dir_all(state.layout.people_avatars()).unwrap();
+        std::fs::write(crate::profile::avatar_path(&state, bo.id), &png).unwrap();
+        state.db.conn().await.execute("UPDATE users SET avatar = ?1 WHERE id = ?2", (now, bo.id)).await.unwrap();
+        let with_pic = call(&state, &caller(&users, 2), &calls, "profile", &json!({ "party": "@bo" })).await.unwrap();
+        assert_eq!(with_pic["avatar"], true);
+        assert_eq!(with_pic["image"]["mimeType"], "image/png");
+        assert!(with_pic["image"]["data"].as_str().is_some_and(|d| !d.is_empty()));
+        let text_only =
+            call(&state, &caller(&users, 2), &calls, "profile", &json!({ "party": "@bo", "picture": false })).await.unwrap();
+        assert_eq!(text_only["avatar"], true);
+        assert!(text_only.get("image").is_none());
         assert!(call(&state, &caller(&users, 1), &calls, "profile", &json!({ "party": "#general" })).await.is_err());
         assert!(call(&state, &caller(&users, 1), &calls, "profile", &json!({})).await.is_err());
         drop(state);

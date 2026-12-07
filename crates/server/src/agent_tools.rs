@@ -2214,10 +2214,13 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "profile",
-            "description": "Returns a party's profile: name, role, bio, GitHub, channels, devices, commit stats, and screen time.", 
+            "description": "Returns a party's profile (person or agent): name, role, bio, profile picture, GitHub, channels, devices/harness, commit stats, and screen time.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "party": { "type": "string", "description": "A party, as @username." } },
+                "properties": {
+                    "party": { "type": "string", "description": "A party, as @username." },
+                    "picture": { "type": "boolean", "description": "Include the party's profile picture as an image (true by default; set false for text only)." },
+                },
                 "required": ["party"],
             },
         },

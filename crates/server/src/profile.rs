@@ -260,7 +260,7 @@ pub async fn unlink_github(State(state): State<AppState>, CurrentUser(me): Curre
 }
 
 /// Where someone's profile picture lives: in the installation's pictures.
-fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
+pub(crate) fn avatar_path(state: &AppState, id: Id) -> std::path::PathBuf {
     state.layout.people_avatars().join(id.to_string())
 }
 
