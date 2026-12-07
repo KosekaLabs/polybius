@@ -42,6 +42,8 @@ pub struct Acp {
     open: Open,
     /// The tool calls told, by id.
     told: HashSet<String>,
+    /// The `invoke_subagent` calls under way, by tool call id.
+    subagents: HashSet<String>,
     /// The turn's latest words, and the error it met.
     text: String,
     error: Option<String>,
@@ -62,6 +64,7 @@ impl Acp {
             asked: HashMap::new(),
             open: Open::default(),
             told: HashSet::new(),
+            subagents: HashSet::new(),
             text: String::new(),
             error: None,
             after_tool: false,
@@ -220,6 +223,9 @@ impl Acp {
                 }
                 if self.prompts.is_empty() {
                     self.open.end_all(out);
+                    for subagent in self.subagents.drain() {
+                        out.subagent_ended(&subagent, &subagent, false);
+                    }
                     out.result(&self.text, self.error.as_deref(), self.window, self.context);
                     self.text.clear();
                     self.error = None;
@@ -258,12 +264,19 @@ impl Acp {
                     let (name, input) = tool(update, &self.config.mcp.name);
                     self.open.began(id);
                     out.tool(id, &name, input);
+                    if update["name"].as_str() == Some("invoke_subagent") {
+                        self.subagents.insert(id.to_owned());
+                        out.subagent_started(id, id);
+                    }
                     self.after_tool = true;
                 }
                 if let Some(status @ ("completed" | "failed")) = update["status"].as_str()
                     && self.open.ended(id)
                 {
                     out.tool_done(id, status == "failed");
+                    if self.subagents.remove(id) {
+                        out.subagent_ended(id, id, status == "completed");
+                    }
                 }
             }
             "usage_update" => {
@@ -308,7 +321,10 @@ pub fn tool(call: &Value, server: &str) -> (String, Value) {
     let title = call["title"].as_str().unwrap_or_default();
     let call_name = call["name"].as_str().unwrap_or_default();
     let text = |keys: &[&str]| {
-        keys.iter().find_map(|k| raw[*k].as_str()).map(str::to_owned).unwrap_or_else(|| title.to_owned())
+        keys.iter()
+            .find_map(|k| raw[*k].as_str().filter(|s| !s.trim().is_empty()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| title.to_owned())
     };
     let path = || {
         call["locations"]
@@ -350,7 +366,10 @@ pub fn tool(call: &Value, server: &str) -> (String, Value) {
             ("Grep".to_owned(), json!({ "pattern": text(&["query", "pattern", "Query", "Pattern"]) }))
         }
         "search_web" | "read_url_content" => ("WebFetch".to_owned(), json!({ "url": text(&["url", "Url", "query"]) })),
-        "invoke_subagent" | "define_subagent" => ("Agent".to_owned(), raw.clone()),
+        "invoke_subagent" => {
+            let description = text(&["Role", "role", "TypeName", "type_name", "description"]);
+            ("Agent".to_owned(), json!({ "description": description }))
+        }
         _ => (
             if !title.is_empty() {
                 title.to_owned()
