@@ -1809,8 +1809,9 @@ pub struct MessageVersion {
 /// Cards of kinds no longer made (what it asked to do as it works under a permission mode, a read of a terminal) stay
 /// as they were decided. `deciders` says who may answer: `heads` (the workspace's heads: the workspace's `AGENTS.md`,
 /// held commits), `leads` (the channel's leads and the workspace's heads: a channel's `AGENTS.md`), or, on cards from
-/// before, `members` or `admin`; `state` is `pending`, `allowed`, `denied`, `expired` or, for a proposal whose file
-/// changed since (or held commits whose branch changed since, or a card of a kind no longer made), `outdated`.
+/// before, `members` or `admin`; `state` is `pending`, `allowed`, `denied`, `expired`, `replaced` (a newer proposal of
+/// the same agent for the same file took its place), or, for a proposal whose file changed since (or held commits whose
+/// branch changed since, or a card of a kind no longer made), `outdated`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: Id,
@@ -1834,6 +1835,16 @@ pub struct PermissionRequest {
     /// branch of their own until a head approves them (they come in then) or denies them.
     #[serde(default)]
     pub authorship: Option<HeldCommits>,
+    /// When `state` is `replaced`, the newer proposal card (its message id, in the same conversation) that took this
+    /// card's place, so the card can link straight to it.
+    #[serde(default)]
+    pub replaced_by: Option<Id>,
+    /// Whether this proposal replaced an earlier waiting proposal of the same agent for the same file.
+    #[serde(default)]
+    pub replaces_waiting: bool,
+    /// When `replaces_waiting` is true, whether the two proposals clashed (and this newer one stood where they did).
+    #[serde(default)]
+    pub replaced_clashed: bool,
 }
 
 /// The agent's commits held for a card (for their authorship, or for the `AGENTS.md` files they change): where (the
@@ -2351,9 +2362,9 @@ pub enum Event {
     },
     /// A terminal on the server opened, or closed or ended (sent to the admins, whose devices read the list again).
     TerminalsChanged,
-    /// A card was posted, or decided (approved, denied, outdated), wherever it is (sent to every person: a head's
-    /// "Waiting for you" holds cards of conversations they are not in, whose own events never reach them): each reads
-    /// the cards waiting for them again.
+    /// A card was posted, or settled (approved, denied, outdated, replaced), wherever it is (sent to every person: a
+    /// head's "Waiting for you" holds cards of conversations they are not in, whose own events never reach them): each
+    /// reads the cards waiting for them again.
     WaitingChanged,
     /// A list of tickets changed: a ticket added, edited, moved, started, waiting, patched (a temporary solution landed),
     /// done or dropped (sent to every person; the event says only which list, and those who show it read it again, as

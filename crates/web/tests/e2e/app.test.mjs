@@ -3009,6 +3009,63 @@ async function steps(page) {
 							},
 						])
 					}
+					if (sessionStorage.getItem("e2e-replaced-cards")) {
+						const newerCard = {
+							id: "propcard0002",
+							channel_id: ${JSON.stringify(channelId)},
+							author_id: id,
+							thread_root: null,
+							body: "Newer proposal",
+							created_at: Date.now(),
+							edited_at: null,
+							reply_count: 0,
+							attachments: [],
+							permission: {
+								id: "propcard0002",
+								tool: "AGENTS.md",
+								action: "Change this channel's AGENTS.md",
+								summary: "@@ -1 +1,2 @@\\n Be kind.\\n+Be calm.\\n",
+								deciders: "leads",
+								state: "pending",
+								decided_by: null,
+								replaced_by: null,
+								replaces_waiting: true,
+								replaced_clashed: true,
+							},
+						}
+						const replacedCard = {
+							id: "propcard0001",
+							channel_id: ${JSON.stringify(channelId)},
+							author_id: id,
+							thread_root: null,
+							body: "Older proposal",
+							created_at: Date.now() - 2000,
+							edited_at: null,
+							reply_count: 0,
+							attachments: [],
+							permission: {
+								id: "propcard0001",
+								tool: "AGENTS.md",
+								action: "Change this channel's AGENTS.md",
+								summary: "@@ -1 +1,2 @@\\n Be kind.\\n+Be loud.\\n",
+								deciders: "leads",
+								state: "replaced",
+								decided_by: null,
+								replaced_by: "propcard0002",
+								replaces_waiting: false,
+								replaced_clashed: false,
+							},
+						}
+						if (/\\/api\\/(w\\/[^/]+\\/)?messages\\/propcard0002$/.test(path.pathname)) return json(newerCard)
+						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/messages$/.test(path.pathname) && path.pathname.includes(${JSON.stringify(channelId)})) {
+							const answer = await real.call(window, input, init)
+							if (!answer.ok) return answer
+							const payload = await answer.json()
+							const list = Array.isArray(payload) ? payload : payload.messages || []
+							const merged = [...list, replacedCard, newerCard]
+							return json(Array.isArray(payload) ? merged : {...payload, messages: merged})
+						}
+					}
 					return real.call(window, input, init)
 				}
 			})()`,
@@ -3121,8 +3178,33 @@ async function steps(page) {
 			await page.until(`!!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "true"`, "the browser's window kept through Escape elsewhere")
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window put away")
+			// A replaced proposal card shows Replaced + a jump button to the newer card, and the newer card shows its clash note.
+			await page.eval(`sessionStorage.setItem("e2e-replaced-cards", "1")`)
+			await reload()
+			await toChannel()
+			await page.until(`!!document.querySelector('[data-message="propcard0001"] .pull-card') && !!document.querySelector('[data-message="propcard0002"] .pull-card')`, "both proposal cards")
+			const cardsInfo = await page.eval(`(() => {
+				const oldCard = document.querySelector('[data-message="propcard0001"] .pull-card')
+				const newCard = document.querySelector('[data-message="propcard0002"] .pull-card')
+				return {
+					oldState: oldCard.querySelector(".pull-state")?.textContent?.trim(),
+					oldButtons: [...oldCard.querySelectorAll("button.btn")].map((b) => b.textContent.trim()),
+					newState: newCard.querySelector(".pull-state")?.textContent?.trim(),
+					newText: newCard.textContent,
+					newButtons: [...newCard.querySelectorAll("button.btn")].map((b) => b.textContent.trim()),
+				}
+			})()`)
+			assert.equal(cardsInfo.oldState, "Replaced", "replaced card shows Replaced badge")
+			assert.deepEqual(cardsInfo.oldButtons, ["Open the newer proposal"], "replaced card has only the jump button")
+			assert.equal(cardsInfo.newState, "Waiting", "newer card waits")
+			assert.ok(cardsInfo.newText.includes("Replaces an earlier waiting proposal for this file; where the two clashed, this one stands."), "newer card notes clash")
+			assert.deepEqual(cardsInfo.newButtons, ["Approve", "Deny"], "newer card has Approve and Deny")
+			// (The conversation settles its initial scroll 160 ms after mount before a real click.)
+			await sleep(250)
+			await page.click('[data-message="propcard0001"] .pull-card button.btn')
+			await page.until(`document.querySelector('[data-message="propcard0002"]')?.classList.contains("lit")`, "clicking Open the newer proposal lights up the newer card")
 		} finally {
-			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-waiting")`)
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-waiting"); sessionStorage.removeItem("e2e-replaced-cards")`)
 			await reload()
 		}
 		await toChannel()

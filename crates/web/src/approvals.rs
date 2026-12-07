@@ -74,6 +74,20 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
                 }
             }
         }
+    } else if request.state == "replaced"
+        && let Some(newer) = request.replaced_by
+    {
+        view! {
+            div(class="flex flex-wrap gap-1/2") {
+                button(
+                    r#type="button",
+                    class="btn btn-small btn-glass",
+                    on:click=move |_| store.go_to_message(newer),
+                ) {
+                    (icon("arrow-right-up", "h-4 w-4")) (tr("Open the newer proposal"))
+                }
+            }
+        }
     } else {
         view! {}
     };
@@ -120,6 +134,20 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
         let summary = request.summary.clone();
         view! { div(class="message-body") { pre(class="max-h-60") { code { (summary) } } } }
     };
+    let replaced_note = if proposal && request.replaces_waiting {
+        let note = if request.replaced_clashed {
+            tr("Replaces an earlier waiting proposal for this file; where the two clashed, this one stands.")
+        } else {
+            tr("Replaces an earlier waiting proposal for this file and carries its changes.")
+        };
+        view! {
+            p(class="flex items-start gap-1/2 text-xs text-muted") {
+                (icon("refresh-circle", "mt-px h-3.5 w-3.5 flex-none")) span { (note) }
+            }
+        }
+    } else {
+        view! {}
+    };
     let title = request.action.clone();
     let tool = request.tool.clone();
     view! {
@@ -128,6 +156,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
                 span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
                 (state_tag)
             }
+            (replaced_note)
             (what)
             p(class="text-sm text-muted") { (said) " " span(class="text-xs text-faint") { "(" (tool) ")" } }
             (buttons)
