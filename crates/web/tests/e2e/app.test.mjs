@@ -2348,6 +2348,17 @@ async function steps(page) {
 			`[...document.querySelectorAll(".tickets-page .tickets-pane")].some((p) => p.querySelector(".tickets-heading")?.textContent.trim() === ${JSON.stringify(channel)} && p.textContent.includes("Write the release notes"))`,
 			"the channel's ticket in the workspace's Tickets"
 		)
+		const cardLayout = await page.eval(`(() => {
+			const panes = [...document.querySelectorAll(".tickets-page .tickets-pane")]
+			if (panes.length < 2) return null
+			const a = panes[0].getBoundingClientRect(), b = panes[1].getBoundingClientRect()
+			const bf = panes.map((p) => { const s = getComputedStyle(p); return s.backdropFilter || s.webkitBackdropFilter || "none" })
+			return {gap: b.top - a.bottom, bf, glassPage: !!panes[0].closest(".glass-page")}
+		})()`)
+		assert.ok(cardLayout, "expected at least two cards in workspace Tickets view")
+		assert.ok(cardLayout.glassPage, "Tickets view scroller should use .glass-page")
+		assert.ok(cardLayout.bf.every((v) => !v || v === "none"), `Tickets cards should not apply per-card backdrop-filter (got ${JSON.stringify(cardLayout.bf)})`)
+		assert.ok(cardLayout.gap >= 18, `expected clean gap (>= 18px) between Tickets cards, got ${cardLayout.gap}px`)
 		await blursFollowTheMethod(page)
 		await mark("aside button, nav button, aside li, nav li", channel, "back")
 		await page.click('[data-e2e="back"]')
