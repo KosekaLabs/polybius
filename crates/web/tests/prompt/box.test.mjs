@@ -465,8 +465,56 @@ await test("a voice message picked is never typed over: every keyboard types aft
 		b.flush()
 		assert.equal(b.content(), "ab cd")
 		b.box.destroy()
+		// From beside a chip (not picked), Polybius's keyboard's Backspace (char or word) stops at the chip, as on a computer.
+		hooks = null
+		const beside = mount(linux, "ab@Fword", voice())
+		if (!hooks) beside.editor.dispatch("focus", {})
+		beside.place(7)
+		hooks.backspace(true)
+		beside.flush()
+		assert.equal(beside.content(), "ab@F", "word backspace stops at chip")
+		hooks.backspace(false)
+		beside.flush()
+		assert.equal(beside.content(), "ab@F", "char backspace beside chip leaves it")
+		hooks.backspace(true)
+		beside.flush()
+		assert.equal(beside.content(), "ab@F", "word backspace beside chip leaves it")
+		beside.box.destroy()
+		// Polybius's keyboard's replace() never eats a chip before or after the caret (including at offset 0).
+		hooks = null
+		const rep = mount(linux, "@F cd", voice())
+		if (!hooks) rep.editor.dispatch("focus", {})
+		rep.place(0)
+		hooks.replace(2, 2, "hi")
+		rep.flush()
+		assert.equal(rep.content(), "hi@F cd", "replace at offset 0 clamps both sides at chip")
+		tapped(rep)
+		hooks.replace(5, 0, "ok")
+		rep.flush()
+		assert.equal(rep.content(), "hi@Fokcd", "replace while voice picked never reaches back into chip")
+		rep.box.destroy()
 	} finally {
 		delete linux.window.polybiusKeyboard
+	}
+	// Dead and Process keys (Firefox/macOS accents & IME) step past a picked voice message; a Dead key never deletes it,
+	// and a stale steppedPast cleared by pointerdown/blur/compositionstart/caret move never deletes it later.
+	{
+		const dead = mount(linux, "ab@F cd", voice())
+		tapped(dead)
+		dead.editor.dispatch("keydown", {key: "Dead", keyCode: 0, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false})
+		assert.equal(dead.at(), 4, "Dead key stepped past picked voice message")
+		dead.remove("deleteContentBackward")
+		assert.equal(dead.content(), "ab@Fcd", "Dead key does not arm steppedPast deletion of voice")
+		dead.box.destroy()
+
+		const proc = mount(linux, "ab@F cd", voice())
+		tapped(proc)
+		proc.editor.dispatch("keydown", {key: "Process", keyCode: 0, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false})
+		assert.equal(proc.at(), 4, "Process key stepped past picked voice message")
+		proc.editor.dispatch("pointerdown", {target: proc.editor, pointerType: "mouse", isPrimary: true, button: 0, clientX: 0, clientY: 0})
+		proc.remove("deleteContentBackward")
+		assert.equal(proc.content(), "ab@Fcd", "pointerdown clears stale steppedPast before delete")
+		proc.box.destroy()
 	}
 	const b = mount(linux, "ab@F cd", voice())
 	tapped(b)

@@ -918,6 +918,12 @@ async function typedBesidePicked(page, how, picked = false) {
 	if (how === "tap") await page.tap('.pkb-key[aria-label="Delete"]')
 	else await page.key("Backspace", "Backspace", 8)
 	await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1 && ${BOX_WORDS} === ${JSON.stringify(before)}`, `the letter erased, the voice message still there (${how})`)
+	// A further Backspace right beside the unpicked voice message leaves it untouched.
+	if (how === "tap") {
+		await page.tap('.pkb-key[aria-label="Delete"]')
+		await page.tap('.pkb-key[aria-label="Delete"]')
+		await page.until(`document.querySelectorAll(${JSON.stringify(chip)}).length === 1`, "Polybius's keyboard Backspace beside unpicked voice message keeps it")
+	}
 }
 
 async function caretBesideVoice(page, tap) {
