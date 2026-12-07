@@ -3009,6 +3009,41 @@ async function steps(page) {
 						}
 						return json(tabs ? [{id: 7, agent: id, name: "Docs", title: "Docs", url: "https://example.com/", used: Date.now(), shared_with: []}] : [])
 					}
+					if (path.pathname.endsWith(\`/agents/\${id}/memory/mine\`)) {
+						const now = Date.now()
+						const base = {
+							agent_id: id,
+							audience: "member",
+							audience_id: null,
+							subject_id: null,
+							due_at: null,
+							source_channel: null,
+							source_thread: null,
+							source_message: null,
+							asked_by: null,
+							written_by: null,
+							pinned: false,
+							status: "active",
+							imported: false,
+							revision: 1,
+							reason: null,
+							created_at: now,
+							updated_at: now,
+							may_edit: true,
+							may_erase: true,
+							may_decide: false,
+						}
+						return json({
+							memories: [
+								{...base, id: "memfact00001", kind: "fact", key: "pref.coffee", summary: null, text: "Likes black espresso in the morning."},
+								{...base, id: "memfact00002", kind: "fact", key: "pref.theme", summary: null, text: "Uses dark mode at night."},
+								{...base, id: "memepis00001", kind: "episode", key: null, summary: null, text: "Reviewed the deployment checklist together."},
+								{...base, id: "memskil00001", kind: "skill", key: "release-notes", summary: "Draft concise release notes", text: "List user-visible fixes first."},
+							],
+							private: [],
+							proposed: 0,
+						})
+					}
 					if (/\\/api\\/(w\\/[^/]+\\/)?agent\\/waiting$/.test(path.pathname) && sessionStorage.getItem("e2e-waiting")) {
 						return json([
 							{
@@ -3202,6 +3237,49 @@ async function steps(page) {
 			await page.until(`!!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "true"`, "the browser's window kept through Escape elsewhere")
 			await page.click('[data-e2e="browser-button"]')
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window put away")
+			// In the agent's profile, its memories show as folded sections by kind with counts and a live search.
+			await mark(".main-head button, .main-head [role=radio], .main-head [role=tab]", "Bo Builder's profile", "agent-profile-mem")
+			await page.click('[data-e2e="agent-profile-mem"]')
+			await page.until(`document.querySelectorAll(".profile-stage .memory-group").length === 3`, "three folded memory groups in the agent's profile")
+			const folded = await page.eval(`(() => {
+				const stage = document.querySelector(".profile-stage")
+				const groups = [...stage.querySelectorAll(".memory-group")].map((g) => ({
+					kind: g.dataset.memoryKind,
+					expanded: g.querySelector(".memory-group-toggle")?.getAttribute("aria-expanded"),
+					count: g.querySelector(".role-tag")?.textContent?.trim(),
+				}))
+				return {groups, hasEspresso: stage.textContent.includes("espresso")}
+			})()`)
+			assert.deepEqual(
+				folded.groups,
+				[
+					{kind: "fact", expanded: "false", count: "2"},
+					{kind: "episode", expanded: "false", count: "1"},
+					{kind: "skill", expanded: "false", count: "1"},
+				],
+				"memories start folded by kind with counts"
+			)
+			assert.equal(folded.hasEspresso, false, "folded memories are not rendered until opened")
+			await page.click('.profile-stage [data-memory-kind="fact"] .memory-group-toggle')
+			await page.until(
+				`document.querySelector('.profile-stage [data-memory-kind="fact"] .memory-group-toggle')?.getAttribute("aria-expanded") === "true" && document.querySelector('.profile-stage')?.textContent.includes("Likes black espresso")`,
+				"unfolding Facts shows the facts"
+			)
+			// Live search filters across kinds and unfolds matching groups.
+			await page.click('.profile-stage input[type="search"][aria-label="Search memories"]')
+			await page.send("Input.insertText", {text: "deployment"})
+			await page.until(
+				`(() => {
+					const gs = [...document.querySelectorAll(".profile-stage .memory-group")]
+					return gs.length === 1 && gs[0].dataset.memoryKind === "episode" && gs[0].querySelector(".memory-group-toggle")?.getAttribute("aria-expanded") === "true" && gs[0].textContent.includes("deployment checklist")
+				})()`,
+				"searching memories filters to matching kind and unfolds it"
+			)
+			await page.eval(`(() => { const i = document.querySelector('.profile-stage input[type="search"][aria-label="Search memories"]'); i.value = ""; i.dispatchEvent(new Event("input", {bubbles: true})) })()`)
+			await page.until(
+				`document.querySelectorAll(".profile-stage .memory-group").length === 3 && [...document.querySelectorAll(".profile-stage .memory-group-toggle")].every((b) => b.getAttribute("aria-expanded") === "false")`,
+				"clearing the search restores folded groups"
+			)
 			// A replaced proposal card shows Replaced + a jump button to the newer card, and the newer card shows its clash note.
 			await page.eval(`sessionStorage.setItem("e2e-replaced-cards", "1")`)
 			await reload()
