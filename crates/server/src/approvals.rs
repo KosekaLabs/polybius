@@ -91,7 +91,7 @@ pub fn listen(state: &AppState, kind: &str) -> Result<(tokio::net::UnixListener,
     let n = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let socket = dir.join(format!("{kind}-{}-{n}.sock", now()));
     let _ = std::fs::remove_file(&socket);
-    let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
+    let listener = crate::sockets::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("could not make {} private: {e}", socket.display()))?;
     Ok((listener, socket))
@@ -110,7 +110,7 @@ pub fn listen_in(folder: &std::path::Path, name: &str) -> Result<(tokio::net::Un
         .map_err(|e| format!("could not make {} private: {e}", folder.display()))?;
     let socket = folder.join(name);
     let _ = std::fs::remove_file(&socket);
-    let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
+    let listener = crate::sockets::bind(&socket).map_err(|e| format!("could not open {}: {e}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("could not make {} private: {e}", socket.display()))?;
     Ok((listener, socket))

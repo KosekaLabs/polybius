@@ -410,7 +410,7 @@ pub fn gate(socket: Option<&String>) -> mabe::Result<()> {
     let hook: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
     let request = json!({ "gate": "subagent", "tool_use_id": hook["tool_use_id"] });
     let answered = (|| -> std::io::Result<Value> {
-        let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+        let mut stream = crate::sockets::connect_sync(std::path::Path::new(socket))?;
         stream.set_read_timeout(Some(Duration::from_secs(20)))?;
         writeln!(stream, "{request}")?;
         let mut line = String::new();

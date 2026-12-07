@@ -473,7 +473,11 @@ async function test(page, name, body) {
 		failures++
 		console.error(`FAIL ${name}\n  ${(error.stack || error.message).split("\n").slice(0, 8).join("\n  ")}`)
 		if (page.console.length) console.error(`  console:\n    ${page.console.slice(-10).join("\n    ")}`)
-		const warned = serverSaid().slice(heard).split("\n").filter((l) => / (WARN|ERROR) | panicked at /.test(l))
+		const warned = serverSaid()
+			.slice(heard)
+			.split("\n")
+			.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""))
+			.filter((l) => / (WARN|ERROR) | panicked at /.test(l))
 		if (warned.length) console.error(`  the server said:\n    ${warned.slice(-10).join("\n    ")}`)
 		stopped = true
 		// What the page showed: its words here, its picture beside the browser.

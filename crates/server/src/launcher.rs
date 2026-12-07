@@ -109,7 +109,7 @@ impl System for Real {
     }
 
     fn connect(&self, socket: &Path) -> Option<OwnedFd> {
-        std::os::unix::net::UnixStream::connect(socket).ok().map(OwnedFd::from)
+        crate::sockets::connect_sync(socket).ok().map(OwnedFd::from)
     }
 
     fn open_proof(&self, file: &Path) -> Option<OwnedFd> {

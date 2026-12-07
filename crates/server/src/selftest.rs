@@ -324,7 +324,7 @@ impl Test {
         let sockets = self.folder.join("sockets");
         std::fs::create_dir_all(&sockets).map_err(|e| e.to_string())?;
         let socket = sockets.join(crate::keeper::SOCKET);
-        let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| format!("its keeper could not listen ({e})"))?;
+        let listener = crate::sockets::bind(&socket).map_err(|e| format!("its keeper could not listen ({e})"))?;
         let mut command = self.command();
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = command.spawn().map_err(|e| format!("the stand-in did not start ({e})"))?;

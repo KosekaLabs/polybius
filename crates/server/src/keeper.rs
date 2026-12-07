@@ -223,7 +223,7 @@ fn socket_id(socket: &Path) -> Option<(u64, u64)> {
 /// Listens on `socket`, which only the server's own user may reach.
 fn bind(socket: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
-    let listener = UnixListener::bind(socket)?;
+    let listener = crate::sockets::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
@@ -523,7 +523,7 @@ impl Link {
     /// Connects to the keeper listening on `socket`: answers the link once it said hello, with the version of its
     /// protocol it speaks (the caller takes only `VERSION`).
     pub async fn connect(socket: &Path) -> std::io::Result<(Link, u64)> {
-        let stream = UnixStream::connect(socket).await?;
+        let stream = crate::sockets::connect(socket).await?;
         let process = peer(&stream);
         let (reader, writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
