@@ -1061,6 +1061,9 @@ pub async fn apply(
                         .with("version", named(Some(&follow.name()), &commit)),
                 ));
             }
+            if asker.is_some() {
+                require_pre_live_log(state, &source, &commit).await?;
+            }
             let origin = Origin::Source { source, reference: follow.reference() };
             Target { origin, followed: follow.name(), commit }
         }
@@ -1123,6 +1126,170 @@ async fn release_target(state: &AppState, repository: &str, follow: &Follow, run
     }
     let commit = release.commit.clone().unwrap_or_else(|| release.tag.clone());
     Ok(Target { followed: release.tag.clone(), commit, origin: Origin::Release(release) })
+}
+
+/// Which of the five pre-live steps (`AGENTS.md`, "Before a change goes live") a channel's log records for a commit.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct PreLiveSteps {
+    ci: bool,
+    speed: bool,
+    migration: bool,
+    rehearsal: bool,
+    cleanup: bool,
+}
+
+impl PreLiveSteps {
+    fn or(self, other: Self) -> Self {
+        Self {
+            ci: self.ci || other.ci,
+            speed: self.speed || other.speed,
+            migration: self.migration || other.migration,
+            rehearsal: self.rehearsal || other.rehearsal,
+            cleanup: self.cleanup || other.cleanup,
+        }
+    }
+
+    fn missing(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.ci {
+            out.push("CI");
+        }
+        if !self.speed {
+            out.push("speed against the live version");
+        }
+        if !self.migration {
+            out.push("migration rehearsal");
+        }
+        if !self.rehearsal {
+            out.push("rehearsal");
+        }
+        if !self.cleanup {
+            out.push("cleanup");
+        }
+        out
+    }
+}
+
+/// The live channel whose bare repository `source` points to, if any (local developer-mode sources only).
+async fn channel_for_source(state: &AppState, source: &str) -> Option<polybius_protocol::Channel> {
+    let source_path = Path::new(source);
+    if !source_path.is_dir() {
+        return None;
+    }
+    let want = std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    let channels = crate::chat::all_channels(&state.db).await.ok()?;
+    for channel in channels {
+        if channel.kind != polybius_protocol::ChannelKind::Channel {
+            continue;
+        }
+        let repo = state.git.path_of(channel.id);
+        let have = std::fs::canonicalize(&repo).unwrap_or(repo);
+        if have == want {
+            return Some(channel);
+        }
+    }
+    None
+}
+
+/// Whether `text` cites any full lowercase commit hash in `hashes` by a hex token of at least 7 characters.
+fn entry_cites_any(text: &str, hashes: &[String]) -> bool {
+    let mut token = String::new();
+    let check = |tok: &str| -> bool {
+        if !(7..=40).contains(&tok.len()) || !tok.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        let lower = tok.to_ascii_lowercase();
+        hashes.iter().any(|h| h.starts_with(&lower))
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            token.push(ch);
+        } else if !token.is_empty() {
+            if check(&token) {
+                return true;
+            }
+            token.clear();
+        }
+    }
+    !token.is_empty() && check(&token)
+}
+
+/// Which of the five pre-live steps `text` mentions; `"migration rehearsal"` satisfies only migration, never rehearsal.
+fn steps_in_entry(text: &str) -> PreLiveSteps {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || lower == '-' || lower == '\'' || lower == '\u{2019}' {
+                if lower == '\u{2019}' { '\'' } else { lower }
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let rehearsal_word = words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| matches!(*w, "rehearsal" | "rehearsed") && (i == 0 || !matches!(words[i - 1], "migration" | "migration's")));
+    PreLiveSteps {
+        ci: words.contains(&"ci") || has_pair("step", "1") || has_pair("steps", "1"),
+        speed: words.contains(&"speed") || has_pair("step", "2"),
+        migration: words.contains(&"migration") || words.contains(&"migration's") || has_pair("step", "3"),
+        rehearsal: has_pair("step", "4") || rehearsal_word,
+        cleanup: words.contains(&"cleanup")
+            || words.contains(&"clean-up")
+            || has_pair("clean", "up")
+            || has_pair("step", "5"),
+    }
+}
+
+/// Which pre-live steps are still missing from `entries` for any of the commit hashes in `hashes`.
+fn missing_pre_live_steps(entries: &[crate::logbook::Entry], hashes: &[String]) -> Vec<&'static str> {
+    let seen = entries
+        .iter()
+        .filter(|e| entry_cites_any(&e.text, hashes))
+        .fold(PreLiveSteps::default(), |acc, e| acc.or(steps_in_entry(&e.text)));
+    seen.missing()
+}
+
+/// Refuses an agent's update in developer mode when `source` is a live channel's repository and that channel's log
+/// lacks `note` records of all five pre-live steps (CI, speed against the live version, migration rehearsal, rehearsal,
+/// cleanup) for `commit` (or the agent's pre-signing copy commit that became `commit`).
+async fn require_pre_live_log(state: &AppState, source: &str, commit: &str) -> ApiResult<()> {
+    let Some(channel) = channel_for_source(state, source).await else {
+        return Ok(());
+    };
+    let mut hashes = vec![commit.to_ascii_lowercase()];
+    if let Some(original) = crate::work::signed::came_from(state, channel.id, commit).await {
+        let lower = original.to_ascii_lowercase();
+        if !hashes.contains(&lower) {
+            hashes.push(lower);
+        }
+    }
+    let now = crate::db::now();
+    let kinds = [crate::logbook::kind::NOTE.to_owned()];
+    let span = crate::logbook::Span {
+        from: now.saturating_sub(30 * 24 * 60 * 60 * 1000),
+        to: now.saturating_add(60 * 1000),
+        kinds: &kinds,
+        last: 500,
+    };
+    let entries = crate::logbook::read(state, &crate::logbook::Book::Channel(channel.clone()), &span, |_| true).await;
+    let missing = missing_pre_live_steps(&entries, &hashes);
+    if !missing.is_empty() {
+        return Err(ApiError::BadRequest(
+            words(
+                "Update to {commit} refused: #{channel}'s log is missing pre-live steps for this commit: {missing}. \
+                 Run them on this commit and record each in #{channel}'s log with `log`.",
+            )
+            .with("commit", short(commit))
+            .with("channel", &channel.name)
+            .with("missing", missing.join(", ")),
+        ));
+    }
+    Ok(())
 }
 
 /// The updates asked for once a turn ends (`update` with `after_turn`), by the agent's seat: the agent, and whom it
@@ -2147,6 +2314,112 @@ mod tests {
         assert!(described(&state).await.unwrap().contains("The admins update, and so may @bo."));
         grant(&state, bo.id, false, None).await.unwrap();
         assert!(described(&state).await.unwrap().contains("Only the admins update"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn pre_live_step_detection_checks_commit_and_distinguishes_migration_rehearsal_from_rehearsal() {
+        let target = "a1b2c3d4e5f6789012345678901234567890abcd".to_owned();
+        let copy = "deadbeef12345678901234567890123456789012".to_owned();
+        let hashes = vec![target.clone(), copy.clone()];
+        let note = |text: &str| crate::logbook::Entry::new(crate::logbook::kind::NOTE, "Monday", text);
+
+        // Wrong commit is ignored even if it names every step.
+        let other = note("On 9999999: CI, speed, migration rehearsal, rehearsal, cleanup all passed.");
+        assert_eq!(missing_pre_live_steps(&[other], &hashes).len(), 5);
+
+        // "migration rehearsal" satisfies migration ONLY, never step 4 rehearsal.
+        let partial = note("**Step 1 CI & Step 3 migration rehearsal on `a1b2c3d`:** passed.");
+        assert_eq!(
+            missing_pre_live_steps(std::slice::from_ref(&partial), &hashes),
+            ["speed against the live version", "rehearsal", "cleanup"]
+        );
+
+        // Pre-signing copy commit hash (`deadbeef1`) satisfies the remaining steps when split across entries.
+        let rest = note("On deadbeef1: **Step 2** speed vs live OK; fresh-eye **rehearsal** and **clean-up** done.");
+        assert!(missing_pre_live_steps(&[partial, rest], &hashes).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agents_update_from_a_channels_repository_requires_pre_live_steps_in_its_log() {
+        let _one = one_update_at_a_time().await;
+        let (state, data, users) = people("updates-prelive-gate").await;
+        let (ada, claude) = (&users[0], &users[3]);
+        // Create a channel with a real bare git repository and make it the developer-mode update source.
+        let form = Json(polybius_protocol::NewChannel {
+            display_name: "Polybius".into(),
+            topic: String::new(),
+            icon: None,
+            members: Vec::new(),
+            versioning: Default::default(),
+        });
+        let (_, Json(channel)) =
+            crate::chat::create_channel(State(state.clone()), crate::auth::CurrentUser(ada.clone()), form).await.unwrap();
+        let repo = state.git.path_of(channel.id);
+        let work = data.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "--quiet", "--initial-branch=dev"]);
+        let push_commit = |msg: &str| {
+            git(&work, &["commit", "--quiet", "--allow-empty", "-m", msg]);
+            let id = git(&work, &["rev-parse", "HEAD"]);
+            git(&work, &["push", "--quiet", "--force", &repo.to_string_lossy(), "dev"]);
+            id
+        };
+        let commit1 = push_commit("feat: first");
+        set(&state, Some(&repo.to_string_lossy()), Some("dev")).await;
+
+        // Without log entries, an agent update is refused naming all five steps.
+        let refused = apply(&state, claude, Some(ada), None).await.unwrap_err();
+        let ApiError::BadRequest(said) = refused else { panic!("expected BadRequest, got {refused:?}") };
+        let msg = said.english();
+        assert!(
+            msg.contains("CI")
+                && msg.contains("speed against the live version")
+                && msg.contains("migration rehearsal")
+                && msg.contains("rehearsal")
+                && msg.contains("cleanup"),
+            "{msg}"
+        );
+
+        // Record only CI + migration rehearsal citing commit1: still refused for the other three.
+        let book = crate::logbook::Book::Channel(channel.clone());
+        crate::logbook::write(
+            &state,
+            &book,
+            crate::logbook::Entry::new(
+                crate::logbook::kind::NOTE,
+                "Monday for Ada",
+                format!("CI and migration rehearsal passed on {}.", &commit1[..9]),
+            ),
+        )
+        .await;
+        let refused = require_pre_live_log(&state, &repo.to_string_lossy(), &commit1).await.unwrap_err();
+        let ApiError::BadRequest(said) = refused else { panic!("expected BadRequest, got {refused:?}") };
+        let msg = said.english();
+        assert!(msg.contains("speed against the live version") && msg.contains("rehearsal") && msg.contains("cleanup"), "{msg}");
+        assert!(!msg.contains("CI") && !msg.contains("migration rehearsal"), "{msg}");
+
+        // Map commit1 back to a pre-signing copy hash and log the remaining steps citing that pre-signing hash.
+        let pre_signed = "cafebabe0123456789abcdef0123456789abcdef".to_owned();
+        crate::work::signed::remember(&state, channel.id, &[(pre_signed.clone(), commit1.clone())]).await;
+        assert_eq!(crate::work::signed::came_from(&state, channel.id, &commit1[..9]).await.as_deref(), Some(pre_signed.as_str()));
+        crate::logbook::write(
+            &state,
+            &book,
+            crate::logbook::Entry::new(
+                crate::logbook::kind::NOTE,
+                "Monday for Ada",
+                format!("Speed against live, fresh-eye rehearsal, and cleanup passed on {}.", &pre_signed[..9]),
+            ),
+        )
+        .await;
+        require_pre_live_log(&state, &repo.to_string_lossy(), &commit1).await.unwrap();
+
+        // A newer commit without its own records is refused again.
+        let commit2 = push_commit("feat: second");
+        assert!(require_pre_live_log(&state, &repo.to_string_lossy(), &commit2).await.is_err());
+
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

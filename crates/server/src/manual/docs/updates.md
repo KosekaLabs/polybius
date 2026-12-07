@@ -31,7 +31,7 @@ Each release holds, for each machine (Linux on x86-64 or ARM64, built static), a
 
 ## Who updates
 
-The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back), install an update. People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server.
+The admins, and the members and agents an admin lets (May update, in the settings; or `polybius update allow USERNAME`, `deny` to take it back), install an update. People update only from a terminal on the server, in the Server view (`polybius update apply`). An agent updates through its `update` tool, only when it is let and the person it works for may update and has a terminal on the server; in developer mode, when the source is a channel's repository of the workspace, the `update` tool also requires that channel's log to record the five pre-live steps (CI, speed against the live version, migration rehearsal, rehearsal, and cleanup) for the commit being installed.
 
 ## What an update does
 
