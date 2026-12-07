@@ -1700,7 +1700,6 @@ function mount(host, options) {
 	let previewedFile = null // the file it was drawn for
 	let previewTimer = 0 // a mouse resting on a chip: the preview shows when it runs
 	let touch = null // a finger on a chip: {chip, x, y, shown, part} (shown: its preview showed as the finger came down)
-	let scrub = null // a voice message's bars being dragged: {chip, bars, pointer}
 	let recordingFile = null // the voice message being recorded, in the text: while it records, and until it is in
 	let finishTimer = 0 // a recording stopped: how long its chip waits for its voice message
 	let pointerHeld = false // a mouse button or a finger is down on the text: the browser is placing the caret
@@ -3616,6 +3615,7 @@ function mount(host, options) {
 
 	listen(editor, "pointerdown", (event) => {
 		steppedPast = null
+		suppressClick = false
 		lastPointer = event.pointerType || "mouse"
 		if (event.isPrimary) pointerHeld = true
 		preferUpper = false
@@ -3624,18 +3624,9 @@ function mount(host, options) {
 		if (!chip || !editor.contains(chip)) return
 		// A tap on a chip leaves the caret (and a phone's keyboard) where they are.
 		if (lastPointer !== "mouse") event.preventDefault()
-		// A voice message's bars, pressed: it goes to that point, and follows the pointer while they are dragged.
-		const file = chip[FILE]
-		if (event.button === 0 && partAt(event.target, chip) === "bars" && isVoice(file) && file.id != null) {
-			event.preventDefault()
-			const bars = chip.querySelector('[data-part="bars"]')
-			scrub = {chip, bars, pointer: event.pointerId}
-			try {
-				bars.setPointerCapture(event.pointerId)
-			} catch {}
-			chip.setAttribute("data-dragging", "")
-			scrubTo(event.clientX)
-		} else if (event.button === 0 && event.isPrimary !== false && movable(chip, event.target)) {
+		// Press alone does nothing yet: moving past the threshold lifts and drags the chip, and only a press and release
+		// without moving triggers the chip's own action (play, seek, speed, transcript, preview).
+		if (event.button === 0 && event.isPrimary !== false && movable(chip)) {
 			// (A mouse pressed on a chip selects no text and drags nothing of the browser's: it may move it.)
 			if (lastPointer === "mouse") event.preventDefault()
 			beginMove(chip, event.pointerId, event.clientX, event.clientY, lastPointer !== "mouse")
@@ -3644,15 +3635,16 @@ function mount(host, options) {
 
 	// ---- Events: a file moved in the text --------------------------------------------------------------------------
 
-	// A file in the text (a picture, a voice message, any other) moves as a picture in a document does: with a mouse,
-	// pressed and dragged past `MOVE_SLOP` pixels; with a finger, held still for `MOVE_HOLD` ms, then dragged (a finger
-	// that moves first scrolls, and a short tap stays a tap). Lifted, the file itself goes live to where it would land,
-	// lifted from the page: the text flows around it there as the pointer moves, once a frame at most, as it will stand
-	// once let go (the same node, so a picture is not drawn again and a voice message keeps playing). No copy of it
-	// follows the pointer, and nothing stays where it was (2026-11-22: no afterimage). Once it moved, it moves again only once
-	// the pointer has gone `MOVE_SLOP` pixels further, so the text laid out anew under a still pointer never sends it back
-	// and forth. Let go, it stays there, as one step to undo, and only then is the change said. Escape (or a pointer the
-	// browser takes back) puts it back where it was. A voice message's bars are pressed to seek, never to move it; a
+	// A file in the text (a picture, a voice message, a sound file, any other) moves as a picture in a document does:
+	// with a mouse, pressed anywhere on it and dragged past `MOVE_SLOP` pixels; with a finger, held still for
+	// `MOVE_HOLD` ms, then dragged (a finger that moves first scrolls, and a short tap stays a tap). Press alone never
+	// starts the file's action (play, seek, speed, transcript, preview): only a release without moving does. Lifted, the
+	// file itself goes live to where it would land, lifted from the page: the text flows around it there as the pointer
+	// moves, once a frame at most, as it will stand once let go (the same node, so a picture is not drawn again and a
+	// voice message keeps playing). No copy of it follows the pointer, and nothing stays where it was (2026-11-22: no
+	// afterimage). Once it moved, it moves again only once the pointer has gone `MOVE_SLOP` pixels further, so the text
+	// laid out anew under a still pointer never sends it back and forth. Let go, it stays there, as one step to undo,
+	// and only then is the change said. Escape (or a pointer the browser takes back) puts it back where it was. A
 	// recording stays where it records. Near the text's top or bottom edge (`MOVE_EDGE`), the text scrolls.
 	const MOVE_SLOP = 6
 	const MOVE_HOLD = 350
@@ -3660,13 +3652,12 @@ function mount(host, options) {
 	// {chip, pointer, touch, x, y, lifted, timer, start: {text, files}, before, last: {x, y}, placedAt: {x, y}, frame}
 	let move = null
 	let pan = null // a finger that moved off a file before its hold: it scrolls the text, {y, top}
-	let movedAt = -Infinity // when a move ended: the click its lift brings does nothing
+	let suppressClick = false // a drag, scroll pan, or handled touch ended: any trailing click it brings does nothing
 
-	function movable(chip, target) {
+	function movable(chip) {
 		if (disabled || !chip || !editor.contains(chip)) return false
 		const file = chip[FILE]
-		if (!file || isRecording(file)) return false
-		return partAt(target, chip) !== "bars"
+		return !!file && !isRecording(file)
 	}
 
 	function beginMove(chip, pointer, x, y, byTouch) {
@@ -3789,7 +3780,7 @@ function mount(host, options) {
 		}
 		move = null
 		if (!ended.lifted) return
-		movedAt = Date.now()
+		suppressClick = true
 		ended.chip.removeAttribute("data-moving")
 		editor.removeAttribute("data-moving")
 		const {start} = ended
@@ -3826,8 +3817,7 @@ function mount(host, options) {
 			pan = null
 			if (event.touches.length !== 1 || !event.cancelable) return
 			const chip = event.target.closest?.(".pbx-chip")
-			// (A voice message's bars under the finger seek, `scrub`: the page does not scroll under them either.)
-			if (chip && ((move?.touch && chip === move.chip) || chip === scrub?.chip)) event.preventDefault()
+			if (chip && move?.touch && chip === move.chip) event.preventDefault()
 		},
 		{passive: false}
 	)
@@ -3859,12 +3849,17 @@ function mount(host, options) {
 		{passive: false}
 	)
 	listen(editor, "touchend", (event) => {
+		const panned = !!pan && !event.touches.length
 		if (!event.touches.length) pan = null
+		if (panned) {
+			suppressClick = true
+			if (event.cancelable !== false) event.preventDefault()
+		}
 		if (!move || !move.touch) return
 		const lifted = move.lifted
 		endMove(lifted)
 		// (Its lift brings no click.)
-		if (lifted) event.preventDefault()
+		if (lifted && event.cancelable !== false) event.preventDefault()
 	})
 	listen(editor, "touchcancel", () => {
 		pan = null
@@ -3874,30 +3869,21 @@ function mount(host, options) {
 		if (move?.lifted) event.preventDefault()
 	})
 
-	function scrubTo(x) {
-		if (!scrub) return
-		const rect = scrub.bars.getBoundingClientRect()
-		const fraction = rect.width > 0 ? clamp((x - rect.left) / rect.width, 0, 1) : 0
-		notify("onSeek", copyFile(scrub.chip[FILE]), fraction)
+	// Seeks a voice message's bars to where it was clicked or tapped without moving.
+	function seekVoice(chip, clientX) {
+		const file = chip[FILE]
+		if (!isVoice(file) || file.id == null || !Number.isFinite(clientX)) return
+		const bars = chip.querySelector('[data-part="bars"]')
+		if (!bars) return
+		const rect = bars.getBoundingClientRect()
+		const fraction = rect.width > 0 ? clamp((clientX - rect.left) / rect.width, 0, 1) : 0
+		notify("onSeek", copyFile(file), fraction)
 	}
 
-	listen(document, "pointermove", (event) => {
-		if (!scrub || event.pointerId !== scrub.pointer) return
-		event.preventDefault()
-		scrubTo(event.clientX)
-	})
-
-	const endScrub = (event) => {
-		if (!scrub || event.pointerId !== scrub.pointer) return
-		scrub.chip.removeAttribute("data-dragging")
-		scrub = null
-	}
-	listen(document, "pointerup", endScrub)
-	listen(document, "pointercancel", endScrub)
-
-	// A part of a voice message's chip pressed (a tap, or a click): play (or anywhere on it but its other parts), its
-	// speed, its transcript (its preview, as a menu); while it records, its transcript only (the record button stops it).
-	function pressVoice(chip, name) {
+	// A part of a voice message's chip activated on release without moving (a tap, or a click): play (or anywhere on it
+	// but its other parts), its bars (seek), its speed, its transcript (its preview, as a menu); while it records, its
+	// transcript only (the record button stops it).
+	function pressVoice(chip, name, clientX) {
 		const file = chip[FILE]
 		if (isRecording(file)) {
 			// (Its transcript's menu, what is heard so far; nothing else of it is pressed.)
@@ -3906,7 +3892,10 @@ function mount(host, options) {
 			else showPreview(chip)
 			return
 		}
-		if (name === "bars") return
+		if (name === "bars") {
+			seekVoice(chip, clientX)
+			return
+		}
 		if (name === "text") {
 			if (previewed === chip) hidePreview()
 			else showPreview(chip)
@@ -3919,8 +3908,48 @@ function mount(host, options) {
 		play(file)
 	}
 
-	// A tap on a chip shows its preview, or hides it if it shows; its lift does nothing else, so the caret stays where it
-	// was and a phone's keyboard does not come up. A finger that moves is a scroll.
+	// A part of a sound file's chip activated on release without moving (delegated to public/audio/files.js).
+	function pressAudio(chip, name, clientX) {
+		const files = window.polybiusAudioFiles
+		if (name === "play") {
+			files?.toggle?.(chip)
+			return true
+		}
+		if (name === "speed") {
+			files?.nextSpeed?.(chip)
+			return true
+		}
+		if (name === "track") {
+			const track = chip.querySelector('[data-part="track"]')
+			if (track && Number.isFinite(clientX)) files?.seekTo?.(chip, track, clientX)
+			return true
+		}
+		return false
+	}
+
+	// Activates a chip on a press-and-release without moving (click or tap): uniform across every inline element.
+	function activateChip(chip, part, clientX, wasShown, byTouch, event) {
+		const file = chip[FILE]
+		pickChip(chip)
+		if (isVoice(file) || isRecording(file)) {
+			event?.preventDefault()
+			pressVoice(chip, part, clientX)
+			return
+		}
+		if (isAudioFile(file) && pressAudio(chip, part, clientX)) {
+			event?.preventDefault()
+			return
+		}
+		if (byTouch) {
+			event?.preventDefault()
+			if (wasShown) hidePreview()
+			else showPreview(chip)
+		}
+	}
+
+	// A tap on a chip activates it on release (play, seek, speed, transcript, or preview); its lift does nothing else,
+	// so the caret stays where it was and a phone's keyboard does not come up. A finger that moves is a scroll, and a
+	// finger held lifts to move the chip.
 	listen(
 		editor,
 		"touchstart",
@@ -3931,9 +3960,7 @@ function mount(host, options) {
 				return
 			}
 			const point = event.touches[0]
-			const name = partAt(event.target, chip)
-			// (Bars pressed are dragged: `scrub`.)
-			touch = name === "bars" ? null : {chip, x: point.clientX, y: point.clientY, shown: previewed === chip, part: name}
+			touch = {chip, x: point.clientX, y: point.clientY, shown: previewed === chip, part: partAt(event.target, chip)}
 		},
 		{passive: true}
 	)
@@ -3950,15 +3977,9 @@ function mount(host, options) {
 		const tapped = touch
 		touch = null
 		if (!tapped || !editor.contains(tapped.chip) || event.touches.length) return
-		event.preventDefault()
-		const file = tapped.chip[FILE]
-		pickChip(tapped.chip)
-		if (isVoice(file) || isRecording(file)) {
-			pressVoice(tapped.chip, tapped.part)
-			return
-		}
-		if (tapped.shown) hidePreview()
-		else showPreview(tapped.chip)
+		if (event.cancelable !== false) event.preventDefault()
+		suppressClick = true
+		activateChip(tapped.chip, tapped.part, tapped.x, tapped.shown, true)
 	})
 	listen(editor, "touchcancel", () => {
 		touch = null
@@ -3974,25 +3995,13 @@ function mount(host, options) {
 		}
 		const chip = event.target.closest?.(".pbx-chip")
 		if (!chip || !editor.contains(chip)) return
-		// (The click a move's lift brings: it was moved, not pressed.)
-		if (Date.now() - movedAt < 400) {
+		// (A trailing click after a drag, a scroll pan, or a tap already handled on touchend: do nothing.)
+		if (suppressClick) {
+			suppressClick = false
 			event.preventDefault()
 			return
 		}
-		// Clicked, it is picked (Delete takes it away).
-		pickChip(chip)
-		// A voice message's parts act on a click (or a tap the browser turned into one), as on a tap.
-		if (isVoice(chip[FILE]) || isRecording(chip[FILE])) {
-			event.preventDefault()
-			pressVoice(chip, partAt(event.target, chip))
-			return
-		}
-		// A tap whose lift the browser still turned into a click (a pen, say): the preview, as for a finger.
-		if (lastPointer !== "mouse") {
-			event.preventDefault()
-			if (previewed === chip) hidePreview()
-			else showPreview(chip)
-		}
+		activateChip(chip, partAt(event.target, chip), event.clientX, previewed === chip, lastPointer !== "mouse", event)
 	})
 
 	listen(

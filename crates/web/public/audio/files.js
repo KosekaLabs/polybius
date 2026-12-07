@@ -183,11 +183,15 @@ function nextSpeed(element) {
 	show(address)
 }
 
-// The part of an audio file's element an event happened on: [element, part name], or null.
-function partOf(target) {
+// The part of an audio file's element an event happened on: [element, part name, part], or null. Inside the message
+// box, prompt.js decides drag vs click uniformly across every inline element and calls back into polybiusAudioFiles on
+// a press-and-release without moving; keyboard seeking (`allowEditor`) still goes straight here.
+function partOf(target, allowEditor = false) {
 	const part = target?.closest?.("[data-part]")
 	const element = part?.closest?.("[data-audio]")
-	return element ? [element, part.dataset.part, part] : null
+	if (!element) return null
+	if (!allowEditor && element.closest?.(".pbx-editor")) return null
+	return [element, part.dataset.part, part]
 }
 
 function onPointerDown(event) {
@@ -230,7 +234,7 @@ function onClick(event) {
 }
 
 function onKey(event) {
-	const found = partOf(event.target)
+	const found = partOf(event.target, true)
 	if (!found || found[1] !== "track") return
 	const step = {ArrowLeft: -5, ArrowRight: 5, ArrowDown: -5, ArrowUp: 5, PageDown: -30, PageUp: 30}[event.key]
 	if (step === undefined) return
@@ -259,6 +263,18 @@ window.polybiusAudioFiles = {
 	// Pauses what plays (a voice message starting).
 	pause() {
 		if (audio && !audio.paused) audio.pause()
+	},
+	// Plays or pauses a sound file element (called by prompt.js on a click or tap without moving).
+	toggle(element) {
+		if (element?.dataset?.audio) toggle(element)
+	},
+	// Steps a sound file's playback speed (called by prompt.js on a click or tap without moving).
+	nextSpeed(element) {
+		if (element?.dataset?.audio) nextSpeed(element)
+	},
+	// Seeks a sound file along its track (called by prompt.js on a click or tap without moving).
+	seekTo(element, track, clientX) {
+		if (element?.dataset?.audio && track) seekTo(element, track, clientX)
 	},
 	// Shows an element drawn anew where its file is (the message box draws its own).
 	show(element) {
