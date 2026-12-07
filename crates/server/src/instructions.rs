@@ -95,23 +95,23 @@ pub async fn put(
     let base = form.base.clone();
     let content = form.content.clone();
     let follows = form.follows_default;
-    let written = tokio::task::spawn_blocking(move || {
-        let _one = PROPOSALS_WRITE.lock().map_err(|_| Unwritten::Failed("locked".into()))?;
-        apply(&layout, base.as_deref(), &content, follows, crate::db::now())
-    })
-    .await
-    .map_err(|_| ApiError::Internal)?;
-    let applied = match written {
-        Ok(applied) => applied,
-        Err(Unwritten::Changed) => {
-            return Err(ApiError::Conflict(
-                polybius_protocol::words::words("{file} changed meanwhile, in the same lines: open it again to see it as it is.")
-                    .with("file", INSTRUCTIONS),
-            ));
-        }
-        Err(Unwritten::Failed(problem)) => {
-            tracing::error!("The workspace's {INSTRUCTIONS} could not be written: {problem}");
-            return Err(ApiError::Internal);
+    let applied = {
+        let _one = crate::approvals::PROPOSALS.lock().await;
+        let written = tokio::task::spawn_blocking(move || apply(&layout, base.as_deref(), &content, follows, crate::db::now()))
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        match written {
+            Ok(applied) => applied,
+            Err(Unwritten::Changed) => {
+                return Err(ApiError::Conflict(
+                    polybius_protocol::words::words("{file} changed meanwhile, in the same lines: open it again to see it as it is.")
+                        .with("file", INSTRUCTIONS),
+                ));
+            }
+            Err(Unwritten::Failed(problem)) => {
+                tracing::error!("The workspace's {INSTRUCTIONS} could not be written: {problem}");
+                return Err(ApiError::Internal);
+            }
         }
     };
     tracing::info!("{} wrote the workspace's {INSTRUCTIONS} from its settings", me.username);
@@ -122,9 +122,6 @@ pub async fn put(
     let now = tokio::task::spawn_blocking(move || current(&layout)).await.map_err(|_| ApiError::Internal)?;
     Ok(axum::Json(shown(now.ok().flatten().as_deref())))
 }
-
-/// One write of the instructions from the settings at a time (a proposal's own are under the approvals' lock).
-static PROPOSALS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Why an approved proposal was not written.
 #[derive(Debug, PartialEq, Eq)]
@@ -522,6 +519,7 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
             crate::ended::notice(state, channel, agent, thread_root, &body.into()).await;
             continue;
         };
+        let one = crate::approvals::PROPOSALS.lock().await;
         let base = match crate::folders::committed_text(state, target.id, INSTRUCTIONS).await {
             Ok(base) => base,
             Err(e) => {
@@ -532,7 +530,7 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
         if base.as_deref() == Some(content.as_str()) {
             continue;
         }
-        match crate::approvals::propose_for_channel(state, &place, &target, base.as_deref(), &content).await {
+        match crate::approvals::propose_for_channel_locked(state, &place, &target, base.as_deref(), &content, &one).await {
             Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} for #{} (request {id})", target.name),
             Err(e) => tracing::error!("The agent's proposal for #{}'s {INSTRUCTIONS} could not be posted: {e}", target.name),
         }
@@ -544,23 +542,27 @@ pub async fn offer(state: &AppState, channel: &Channel, thread_root: Option<Id>,
 /// which is Polybius's and never taken, the agent is told so (see `default_edits_told`), whether anything was put to the
 /// heads or not: else its edits there would only disappear.
 async fn offer_workspaces(state: &AppState, place: &crate::approvals::Place, content: &str) {
-    let now = match current(&state.layout) {
-        Ok(now) => now,
-        Err(e) => {
-            tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
-            return;
+    let told = {
+        let one = crate::approvals::PROPOSALS.lock().await;
+        let now = match current(&state.layout) {
+            Ok(now) => now,
+            Err(e) => {
+                tracing::error!("The workspace's {INSTRUCTIONS} could not be read: {e}");
+                return;
+            }
+        };
+        let (default, base) = parts_of(now.as_deref());
+        let own = crate::conduct::own_of(content, default);
+        let put = base != Some(own);
+        if put {
+            match crate::approvals::propose_locked(state, place, base, own, &one).await {
+                Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
+                Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
+            }
         }
+        default_edits_told(content, default, put)
     };
-    let (default, base) = parts_of(now.as_deref());
-    let own = crate::conduct::own_of(content, default);
-    let put = base != Some(own);
-    if put {
-        match crate::approvals::propose(state, place, base, own).await {
-            Ok(id) => tracing::info!("The agent proposed a new {INSTRUCTIONS} (request {id})"),
-            Err(e) => tracing::error!("The agent's proposal for {INSTRUCTIONS} could not be posted: {e}"),
-        }
-    }
-    if let Some(told) = default_edits_told(content, default, put) {
+    if let Some(told) = told {
         let at = (place.channel.id, place.thread_root);
         crate::work::note_for(state, at, place.agent.id, place.asker.id, &told).await;
     }

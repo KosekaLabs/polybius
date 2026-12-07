@@ -1033,6 +1033,14 @@ Retired: agents no longer ask for this, so nothing was done.'
     CREATE INDEX tickets_by_list ON tickets(channel_id, outcome, rank);
     ALTER TABLE task_numbers RENAME TO ticket_numbers;
     "),
+    // 63: a replaced instructions proposal links to the newer card in the same conversation (`replaced_by`), and the
+    // newer card keeps whether it replaced a waiting proposal and whether the two clashed (`replaces_waiting`,
+    // `replaced_clashed`).
+    Step::Sql("
+    ALTER TABLE agent_requests ADD COLUMN replaced_by TEXT;
+    ALTER TABLE agent_requests ADD COLUMN replaces_waiting INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE agent_requests ADD COLUMN replaced_clashed INTEGER NOT NULL DEFAULT 0;
+    "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
