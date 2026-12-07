@@ -23,6 +23,9 @@ const NAMES = [
 	"columnToward",
 	"categoryWindowTarget",
 	"tonesOf",
+	"expectedBoosts",
+	"keyBonus",
+	"hitScore",
 	"DEFAULTS",
 ]
 
@@ -145,6 +148,7 @@ test("Shift and delete sit above the sections' keys, in the corners of a bottom 
 			assert.equal(third[0].kind, "shift", `${layout} ${layer}`)
 			assert.equal(third.at(-1).kind, "backspace", `${layout} ${layer}`)
 			assert.equal(kinds(rows[4]), "layer tab space return layer", `${layout} ${layer}`)
+			assert.deepEqual(plain(rows[4].map((k) => k.w)), [1.5, 1, 5, 1, 1.5], `${layout} ${layer}: bottom row widths`)
 			assert.equal(rows[4][0].to, "symbols")
 			assert.equal(rows[4][4].to, "emoji")
 			// Every character's key is the same size.
@@ -613,16 +617,16 @@ test("the symbols' two rows under the digits slide sideways together, in a loop,
 	slide(keyOf("/"), 100, [110, 150, 172])
 	assert.equal(track.style.transform, "translateX(10.0000%)")
 	assert.deepEqual(shownAt(-1), ["♣", "◊"], "the strip's last column")
-	// Not far enough sideways (a tap that rolls a little) types its key and slides nothing.
+	// Not far enough sideways (a tap that rolls a little) types the key tapped and slides nothing.
 	slide(keyOf("/"), 100, [104])
-	assert.equal(state.text, `${before}[,`)
+	assert.equal(state.text, `${before}[/`)
 	assert.equal(track.style.transform, "translateX(10.0000%)")
 	// A flick coasts on many columns, and stops on a whole one.
 	slide(keyOf("/"), 300, [290, 260, 200], {step: 10})
 	const moved = -Number(/translateX\((-?[\d.]+)%\)/.exec(track.style.transform)[1]) / 10
 	assert.ok(moved > 10, `coasted to column ${moved}`)
 	assert.equal(moved, Math.round(moved), "on a whole column")
-	assert.equal(state.text, `${before}[,`, "nothing typed")
+	assert.equal(state.text, `${before}[/`, "nothing typed")
 	// Down, it neither slides nor takes the keyboard with it.
 	const id = pointer++
 	const stood = track.style.transform
@@ -1366,6 +1370,223 @@ test("a keyboard plugged in types as on a computer, until the system's keyboard 
 	keyboard.show(hooks)
 	flush()
 	assert.equal(panel.hidden, false)
+})
+
+test("two-thumb rollover, early lostpointercapture, and touchend never drop letters", () => {
+	state.text = ""
+	state.caret = 0
+	const charKey = (c) => keyOf(c) || keyOf(c.toUpperCase())
+	// Standard two-thumb rollover (second finger non-primary) commits the first before lifting it.
+	clock.at(300_000)
+	panel.dispatch("pointerdown", {target: charKey("t"), pointerId: 1100, isPrimary: true, pointerType: "touch", clientX: 0, clientY: 0})
+	clock.at(300_035)
+	panel.dispatch("pointerdown", {target: charKey("h"), pointerId: 1101, isPrimary: false, pointerType: "touch", clientX: 0, clientY: 0})
+	assert.equal(state.text, "T", "first thumb committed on rollover")
+	panel.dispatch("pointerup", {target: panel, pointerId: 1100, clientX: 0, clientY: 0})
+	panel.dispatch("pointerup", {target: panel, pointerId: 1101, clientX: 0, clientY: 0})
+	assert.equal(state.text, "Th", "both thumbs typed once")
+	// WebKit early-primary rollover: second finger arrives with isPrimary=true before first finger's pointerup.
+	clock.at(300_100)
+	panel.dispatch("pointerdown", {target: charKey("e"), pointerId: 1102, isPrimary: true, pointerType: "touch", clientX: 0, clientY: 0})
+	clock.at(300_140)
+	panel.dispatch("pointerdown", {target: keyOf("Space"), pointerId: 1103, isPrimary: true, pointerType: "touch", clientX: 0, clientY: 0})
+	assert.equal(state.text, "The", "isPrimary rollover still commits the first thumb")
+	panel.dispatch("pointerup", {target: panel, pointerId: 1102, clientX: 0, clientY: 0})
+	panel.dispatch("pointerup", {target: panel, pointerId: 1103, clientX: 0, clientY: 0})
+	assert.equal(state.text, "The ", "no double-type from late first lift, space typed cleanly")
+	// Early lostpointercapture (iOS Safari quirk) before pointerup never cancels a key press.
+	clock.at(300_200)
+	panel.dispatch("pointerdown", {target: charKey("o"), pointerId: 1104, isPrimary: true, pointerType: "touch", clientX: 0, clientY: 0})
+	panel.dispatch("lostpointercapture", {target: panel, pointerId: 1104})
+	panel.dispatch("pointerup", {target: panel, pointerId: 1104, clientX: 0, clientY: 0})
+	assert.equal(state.text, "The o", "lostpointercapture never dropped the key")
+	// Lost pointerup recovered on touchend, while touchcancel drops without typing.
+	clock.at(300_260)
+	panel.dispatch("pointerdown", {target: charKey("k"), pointerId: 1105, isPrimary: true, pointerType: "touch", clientX: 0, clientY: 0})
+	fakeDocument.dispatch("touchend", {target: new FakeElement("div"), touches: [], changedTouches: [{clientX: 0, clientY: 0}]})
+	assert.equal(state.text, "The ok", "touchend committed press whose pointerup was lost")
+	clock.at(300_320)
+	panel.dispatch("pointerdown", {target: charKey("x"), pointerId: 1106, isPrimary: true, pointerType: "touch", clientX: 0, clientY: 0})
+	fakeDocument.dispatch("touchcancel", {target: new FakeElement("div"), touches: [], changedTouches: [{clientX: 0, clientY: 0}]})
+	assert.equal(state.text, "The ok", "touchcancel never typed")
+	clock.at(null)
+	state.text = ""
+	state.caret = 0
+	flush()
+})
+
+test("laid-out touch accuracy: edge forwarding, thumb parallax, hysteresis, dynamic hitboxes (letters + symbols), and Space/letter priority", () => {
+	// Give every row of the keyboard real phone geometry (370x230 inside panel at left=10, top=560, right=380, bottom=790).
+	const left0 = 10
+	const top0 = 560
+	const unit = 37
+	const rowH = 46
+	const layoutCurrentKeys = () => {
+		panel.getBoundingClientRect = () => ({left: left0, top: top0, right: left0 + 10 * unit, bottom: top0 + 5 * rowH, width: 10 * unit, height: 5 * rowH})
+		let y = top0
+		for (const row of keys.childNodes) {
+			const rowY = y
+			if (row.className === "pkb-strip") {
+				const room = row.childNodes[0]
+				room.getBoundingClientRect = () => ({left: left0, top: rowY, right: left0 + 10 * unit, bottom: rowY + 2 * rowH, width: 10 * unit, height: 2 * rowH})
+				y += 2 * rowH
+				continue
+			}
+			let x = left0
+			for (const child of row.childNodes) {
+				const colX = x
+				if (child.className === "pkb-cat-strip") {
+					const room = child.childNodes[0]
+					room.getBoundingClientRect = () => ({left: colX, top: rowY, right: colX + 7 * unit, bottom: rowY + rowH, width: 7 * unit, height: rowH})
+					x += 7 * unit
+					continue
+				}
+				const w = (child.key?.w || 1) * unit
+				const rect = {left: colX, top: rowY, right: colX + w, bottom: rowY + rowH, width: w, height: rowH}
+				child.getBoundingClientRect = () => rect
+				if (child.firstChild) child.firstChild.getBoundingClientRect = () => rect
+				x += w
+			}
+			y += rowH
+		}
+		page.dispatchEvent({type: "resize"})
+	}
+	const touchAt = (x, y, {target = panel, holdMs = 40, move = []} = {}) => {
+		const id = pointer++
+		let t = (slidAt += 10_000)
+		clock.at(t)
+		const ev = {target, pointerId: id, isPrimary: true, pointerType: "touch", cancelable: true, clientX: x, clientY: y}
+		if (panel.contains(target)) panel.dispatch("pointerdown", ev)
+		else fakeDocument.dispatch("pointerdown", ev)
+		for (const step of move) {
+			t += step.dt ?? 20
+			clock.at(t)
+			panel.dispatch("pointermove", {target: panel, pointerId: id, pointerType: "touch", clientX: step.x, clientY: step.y})
+		}
+		clock.at(t + holdMs)
+		const end = move.at(-1) ?? {x, y}
+		if (panel.contains(target)) panel.dispatch("pointerup", {target: panel, pointerId: id, pointerType: "touch", clientX: end.x, clientY: end.y})
+		else fakeDocument.dispatch("pointerup", {target, pointerId: id, pointerType: "touch", clientX: end.x, clientY: end.y})
+		clock.at(null)
+		flush()
+	}
+
+	const savedRect = panel.getBoundingClientRect
+	const savedElemAt = fakeDocument.elementFromPoint
+	const outside = new FakeElement("div")
+	fakeDocument.body.append(outside)
+	try {
+		state.text = ""
+		state.caret = 0
+		layoutCurrentKeys()
+		fakeDocument.elementFromPoint = () => keyOf("q") || keyOf("Q")
+
+		// 1. Outer 10 px screen-edge tap beside 'q' (left margin x=4) and under Space (y=796) forward to outer keys.
+		touchAt(4, top0 + rowH + 23, {target: outside})
+		assert.equal(state.text, "Q", "left screen-edge tap forwarded to q")
+		touchAt(left0 + 5 * unit, top0 + 5 * rowH + 8, {target: outside})
+		assert.equal(state.text, "Q ", "bottom screen-edge tap forwarded to Space")
+		// Far away on a tablet (100 px left of panel): does NOT type.
+		touchAt(left0 - 100, top0 + rowH + 23, {target: outside})
+		assert.equal(state.text, "Q ", "far outside tap ignored")
+
+		// 2. Dynamic bigram hitbox: after "q", a tap 3 px into 'y' on the y/u seam resolves to 'u'!
+		state.text = "q"
+		state.caret = 1
+		// Row 1 (qwertyuiop): y is col 5 [left0 + 5*37 .. 6*37], u is col 6 [left0 + 6*37 .. 7*37].
+		const yuSeam = left0 + 6 * unit
+		touchAt(yuSeam - 3, top0 + rowH + 23)
+		assert.equal(state.text, "qu", "q -> u dynamic hitbox saved seam tap")
+		// Direct center tap on 'y' still types 'y'.
+		state.text = "q"
+		state.caret = 1
+		touchAt(left0 + 5.5 * unit, top0 + rowH + 23)
+		assert.equal(state.text, "qy", "center tap on y always hits y")
+
+		// 3. Space vs Return seam priority: grazing 4 px into Return's left edge after a word types Space,
+		// while tapping Return's center still inserts a newline.
+		state.text = "hello"
+		state.caret = 5
+		const enteredBefore = state.entered
+		// Bottom row: symbols(1.5) tab(1) space(5) return(1) emoji(1.5) -> Space/Return seam at 7.5 * unit.
+		const spaceReturnSeam = left0 + 7.5 * unit
+		touchAt(spaceReturnSeam + 4, top0 + 4 * rowH + 23)
+		assert.equal(state.text, "hello ", "Space seam priority prevented accidental Return")
+		assert.equal(state.entered, enteredBefore)
+		// Tapping Return's center (col 8.0 * unit) hits Return cleanly.
+		touchAt(left0 + 8.0 * unit, top0 + 4 * rowH + 23)
+		assert.equal(state.entered, enteredBefore + 1, "center tap on Return always hits Return")
+
+		// 4. Upward thumb-parallax offset: with neutral context (after 'q', none of w/a/s is boosted), touching 2 px
+		// below top of row 2 ('a'/'s' seam) hits row 1 ('w') thanks to upward thumb bias.
+		state.text = "q"
+		state.caret = 1
+		// 'w' is col 1 [left0 + 1*37 .. 2*37], row 1 bottom = top0 + 2*rowH. Touch 2 px into row 2:
+		touchAt(left0 + 1.5 * unit, top0 + 2 * rowH + 2)
+		assert.equal(state.text, "qw", "upward thumb parallax shifted 2 px low touch back to w")
+
+		// 4b. Letter priority over Delete: grazing 2 px into Delete's left edge next to 'm' types 'm', while tapping
+		// Delete's center deletes 'm'.
+		state.text = "co"
+		state.caret = 2
+		// Row 3: shift(1.5) z x c v b n m (7) backspace(1.5) -> m/backspace seam at 8.5 * unit.
+		touchAt(left0 + 8.5 * unit + 2, top0 + 3 * rowH + 23)
+		assert.equal(state.text, "com", "m seam priority over Delete saved grazing tap")
+		touchAt(left0 + 9.25 * unit, top0 + 3 * rowH + 23)
+		assert.equal(state.text, "co", "center tap on Delete deletes")
+
+		// 5. Quick-tap slide lock vs deliberate slide-to-neighbor:
+		// Quick 50 ms tap starting on 'e' (col 2) rolling 8 px across seam into 'r' (col 3) stays 'e'.
+		state.text = "a"
+		state.caret = 1
+		const erSeam = left0 + 3 * unit
+		touchAt(erSeam - 4, top0 + rowH + 23, {holdMs: 25, move: [{x: erSeam + 4, y: top0 + rowH + 23, dt: 25}]})
+		assert.equal(state.text, "ae", "quick-tap roll never flipped to neighbor r")
+		// Deliberate slow slide (>140 ms, >14 px, well inside 'r') switches to 'r'.
+		state.text = "a"
+		state.caret = 1
+		touchAt(left0 + 2.5 * unit, top0 + rowH + 23, {holdMs: 40, move: [{x: left0 + 3.5 * unit, y: top0 + rowH + 23, dt: 180}]})
+		assert.equal(state.text, "ar", "deliberate slide switched cleanly to r")
+
+		// 6. Dynamic hitboxes on Symbols layer too: after "(", unclosed "(" boosts ")"; after ":", boosts "/".
+		const symBoostsParen = K.expectedBoosts("func(x", "symbols")
+		assert.ok((symBoostsParen.chars.get(")") || 0) >= 7, "unclosed ( boosts )")
+		const symBoostsColon = K.expectedBoosts("https:", "symbols")
+		assert.ok((symBoostsColon.chars.get("/") || 0) >= 8, "after : boosts /")
+		const symBoostsDigits = K.expectedBoosts("12", "symbols")
+		assert.ok((symBoostsDigits.chars.get(".") || 0) >= 7 && (symBoostsDigits.chars.get("%") || 0) >= 7, "digits boost . and %")
+		// Verify on the actual laid-out symbols layer that tapping on the seam next to ')' after "func(" picks ')'.
+		touchAt(left0 + 0.75 * unit, top0 + 4 * rowH + 23)
+		assert.equal(keys.dataset.layer, "symbols", "switched to symbols via laid-out Symbols key")
+		layoutCurrentKeys()
+		// Bring the symbols strip back to Punctuation (column 0, where '(' and ')' live on row 1 cols 0-1).
+		clock.at((slidAt += 10_000))
+		touchAt(left0 + 2 * unit, top0 + 3 * rowH + 23)
+		clock.at(slidAt + 2_000)
+		flush()
+		clock.at(null)
+		state.text = "func("
+		state.caret = 5
+		// First page of symbols: row 0 = ". , ? ! ' \" - / : ;", row 1 = "( ) @ & $ # % * _ `"
+		// '(' is col 0 row 1, ')' is col 1 row 1 -> seam at left0 + 1 * unit. Touch 2 px left of seam:
+		touchAt(left0 + unit - 2, top0 + 2 * rowH + 23)
+		assert.equal(state.text, "func()", "symbols dynamic hitbox favored matching ) across seam")
+		touchAt(left0 + 0.75 * unit, top0 + 4 * rowH + 23)
+		assert.equal(keys.dataset.layer, "letters")
+	} finally {
+		panel.getBoundingClientRect = savedRect
+		fakeDocument.elementFromPoint = savedElemAt
+		for (const row of keys.childNodes) {
+			for (const child of row.childNodes || []) {
+				delete child.getBoundingClientRect
+				if (child.firstChild) delete child.firstChild.getBoundingClientRect
+			}
+		}
+		page.dispatchEvent({type: "resize"})
+		state.text = ""
+		state.caret = 0
+		flush()
+	}
 })
 
 test("it goes when the box loses the focus, and gives the app its room back", () => {

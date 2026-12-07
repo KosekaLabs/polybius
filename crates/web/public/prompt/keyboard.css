@@ -8,7 +8,7 @@
 .pkb {
 	/* A row's height (a key's face and the gaps above and below it), and the gaps around a face. */
 	--pkb-row: 46px;
-	--pkb-gap-x: 3px;
+	--pkb-gap-x: 2.5px;
 	--pkb-gap-y: 5px;
 	/* The margin between the keys' faces and the pane's edges, the same on every side: a space, so the pills in its
 	   corners are concentric with its own. */
@@ -285,8 +285,9 @@
 	background-color: var(--hover);
 }
 
-/* The categories between Shift and delete: icons with no key under them, faint, the one the strip stands in lit on a
-   key of its own. */
+/* The categories between Shift and delete: icons with no key under them, faint; among the symbols the one the strip
+   stands in lights on a key of its own, while among the emoji the active icon simply shows in full colour with no pill
+   behind it. */
 .pkb-key[data-kind="category"]:not([data-on]) .pkb-face {
 	background-color: transparent;
 	box-shadow: none;
@@ -303,13 +304,22 @@
 }
 
 .pkb-key[data-kind="category"][data-emoji]:not([data-on]) .pkb-face {
-	filter: grayscale(1) opacity(0.6);
+	filter: grayscale(1) opacity(0.55);
 }
 
-.pkb-key[data-kind="category"][data-on] .pkb-face {
+.pkb-key[data-kind="category"][data-on]:not([data-emoji]) .pkb-face {
 	background-color: var(--pkb-key-other);
 	color: rgb(var(--text));
+}
+
+.pkb-key[data-kind="category"][data-emoji][data-on] .pkb-face {
+	background-color: transparent;
+	box-shadow: none;
 	filter: none;
+}
+
+.pkb-key[data-kind="category"][data-emoji][data-pressed] .pkb-face {
+	background-color: var(--hover);
 }
 
 /* A scroller holding the field the keyboard types into (`data-keyboard-room`: the sign-up and sign-in pages for good,
