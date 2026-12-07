@@ -146,17 +146,18 @@
 	position: relative;
 	z-index: 1;
 	display: flow-root;
+	margin-bottom: var(--pbx-bar, 0px);
 	overflow: clip;
 	--pbx-fade-top: 0px;
 	--pbx-fade-bottom: 0px;
 }
 
 .pbx[data-more-above] .pbx-layer {
-	--pbx-fade-top: var(--pbx-blur-edge, 32px);
+	--pbx-fade-top: var(--pbx-fade-edge, 18px);
 }
 
 .pbx[data-more-below] .pbx-layer {
-	--pbx-fade-bottom: calc(var(--pbx-blur-edge, 32px) + var(--pbx-bar, 0px));
+	--pbx-fade-bottom: var(--pbx-fade-edge, 18px);
 }
 
 .pbx[data-more-above] .pbx-layer,
@@ -185,7 +186,7 @@
 	min-height: var(--pbx-line);
 	max-height: var(--pbx-max);
 	margin: 0;
-	padding: var(--pbx-s) calc(var(--pbx-inset) + 32px + var(--pbx-s)) calc(var(--pbx-s) + var(--pbx-bar, 0px))
+	padding: var(--pbx-s) calc(var(--pbx-inset) + 32px + var(--pbx-s)) var(--pbx-s)
 		calc(var(--pbx-inset) + var(--pbx-left, var(--pbx-tools)) + var(--pbx-s));
 	overflow-x: hidden;
 	overflow-y: auto;
@@ -1339,7 +1340,7 @@
 	z-index: 2;
 	left: 0;
 	right: 0;
-	height: var(--pbx-blur-edge, 32px);
+	height: var(--pbx-blur-edge, 40px);
 	pointer-events: none;
 	display: none;
 }
@@ -1349,8 +1350,7 @@
 }
 
 .pbx-blur-bottom {
-	bottom: 0;
-	height: calc(var(--pbx-blur-edge, 32px) + var(--pbx-bar, 0px));
+	bottom: var(--pbx-bar, 0px);
 }
 
 .pbx:not([data-look="bubble"]) .pbx-blur {
@@ -1364,7 +1364,7 @@
 }
 
 .pbx:not([data-look="bubble"]) .pbx-blur-bottom {
-	bottom: 1px;
+	bottom: calc(1px + var(--pbx-bar, 0px));
 	border-radius: 0 0 calc(var(--pbx-r) - 1px) calc(var(--pbx-r) - 1px);
 }
 
@@ -1783,7 +1783,7 @@ html[data-caret-rests] .pbx-caret[data-shown] {
 }
 
 .pbx[data-look="bubble"] .pbx-editor {
-	padding: var(--pbx-pad) var(--pbx-end) calc(var(--pbx-pad) + var(--pbx-bar, 0px)) var(--pbx-start);
+	padding: var(--pbx-pad) var(--pbx-end) var(--pbx-pad) var(--pbx-start);
 }
 
 .pbx[data-look="bubble"] .pbx-placeholder {

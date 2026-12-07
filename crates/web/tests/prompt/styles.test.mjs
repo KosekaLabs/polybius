@@ -65,9 +65,10 @@ test("the send bar matches the keyboard grip pill with a generous touch zone and
 	assert.match(line, /width:\s*56px/)
 	assert.match(line, /height:\s*4px/)
 	assert.match(rule(".pbx-sendbar-line::after"), /animation:\s*pbx-bar-shimmer/)
-	// The box keeps no band under the text: the text's own room below accommodates the bar.
+	// The text layer reserves --pbx-bar below itself so overflowing text never scrolls behind the retracted send bar.
 	assert.ok(!/padding-bottom/.test(rule(shown)), "no band under the text")
-	assert.match(rule('.pbx[data-look="bubble"] .pbx-editor'), /calc\(var\(--pbx-pad\) \+ var\(--pbx-bar, 0px\)\)/)
+	assert.match(rule(".pbx-layer"), /margin-bottom:\s*var\(--pbx-bar, 0px\)/)
+	assert.match(rule(".pbx-blur-bottom"), /bottom:\s*var\(--pbx-bar, 0px\)/)
 })
 
 // Message box overflow uses single-pass blur.js bands + clean pbx-layer fade (no 16-copy pbx-echo or nested masks).
