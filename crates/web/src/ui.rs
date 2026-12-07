@@ -399,6 +399,20 @@ pub fn layer_class(shown: bool) -> &'static str {
     if shown { "view-layer" } else { "view-layer away" }
 }
 
+/// A full-stage window floating beneath the stage header and extending down over the composer space: shared by the
+/// agent browser (`browser_tabs::stage_window`), the widened repo file viewer (`notes::Folder`), and the Files pill's
+/// open file (`pinned_files::FilesView`), so every full-stage element looks and behaves identically.
+pub fn stage_window(extra_class: &str, label: &'static str, content: View) -> View {
+    let class = if extra_class.is_empty() {
+        "stage-window glass layered pane".to_owned()
+    } else {
+        format!("stage-window {extra_class} glass layered pane")
+    };
+    view! {
+        div(class=class, role="region", aria-label=label) { (content) }
+    }
+}
+
 /// A picture that may be changed (one's own, an agent's, a channel's, the workspace's icon), the app's only way to
 /// change one: the picture itself is the button (under the pointer, a camera comes over it as the picture blurs behind
 /// it), and the way to remove it lies just below it, kept in its place, unseen, while there is none (nothing moves

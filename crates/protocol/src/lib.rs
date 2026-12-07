@@ -2359,6 +2359,9 @@ pub enum Event {
     /// The one told kept a search in their history, or forgot one or all: their latest searches now, the latest first
     /// (sent to them alone, so that every device of theirs follows at once).
     SearchHistory(RecentSearches),
+    /// The one told pinned, unpinned, or opened a repository file: their pinned and recent files now (sent to them
+    /// alone, so that every device of theirs follows at once).
+    UserFilesChanged(UserFiles),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
@@ -4049,4 +4052,32 @@ pub struct FoundFile {
 pub struct FoundCommit {
     pub channel_id: Id,
     pub commit: CommitSummary,
+}
+
+/// A repository file pinned or recently visited by a user (`GET /api/me/files`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFile {
+    pub channel_id: Id,
+    pub channel_name: String,
+    pub channel_display_name: String,
+    pub path: String,
+    pub at: Timestamp,
+}
+
+/// One's pinned and recently visited repository files across all channels (`GET /api/me/files`,
+/// `Event::UserFilesChanged`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFiles {
+    #[serde(default)]
+    pub pinned: Vec<UserFile>,
+    #[serde(default)]
+    pub recent: Vec<UserFile>,
+}
+
+/// A repository file to pin, unpin, or record as recently visited (`PUT /api/me/pinned-files`,
+/// `POST /api/me/recent-files`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFileInput {
+    pub channel_id: Id,
+    pub path: String,
 }

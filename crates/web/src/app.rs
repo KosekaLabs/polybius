@@ -493,7 +493,7 @@ pub fn App() -> View {
             Screen::WorkspaceSettings => Some(tr("Workspace settings").to_owned()),
             Screen::Server => Some(tr("Server").to_owned()),
             Screen::Search => Some(tr("Search").to_owned()),
-            Screen::Waiting => Some(tr("Waiting for you").to_owned()),
+            Screen::Files => Some(tr("Files").to_owned()),
             Screen::Tickets => Some(tr("Tickets").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
         };
@@ -542,14 +542,14 @@ pub fn App() -> View {
     // while another view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
     let search_made = create_signal(false);
-    let waiting_made = create_signal(false);
+    let files_made = create_signal(false);
     let tickets_made = create_signal(false);
     create_effect(move || {
         if screen.get() == Screen::Search && !search_made.get_untracked() {
             search_made.set(true);
         }
-        if screen.get() == Screen::Waiting && !waiting_made.get_untracked() {
-            waiting_made.set(true);
+        if screen.get() == Screen::Files && !files_made.get_untracked() {
+            files_made.set(true);
         }
         if screen.get() == Screen::Tickets && !tickets_made.get_untracked() {
             tickets_made.set(true);
@@ -574,7 +574,7 @@ pub fn App() -> View {
         _ => "header",
     };
     let stage_foot = move || match (screen.get(), store.pane.get()) {
-        (Screen::Chat, Pane::Folder) => "none",
+        (Screen::Chat, Pane::Folder) | (Screen::Files, _) => "none",
         _ => "composer",
     };
     let stage_screen = move || match screen.get() {
@@ -583,7 +583,7 @@ pub fn App() -> View {
         Screen::WorkspaceSettings => "workspace-settings",
         Screen::Server => "server",
         Screen::Search => "search",
-        Screen::Waiting => "waiting",
+        Screen::Files => "files",
         Screen::Tickets => "tickets",
     };
 
@@ -640,9 +640,9 @@ pub fn App() -> View {
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Search), "inert"=move || crate::ui::inert(screen.get() != Screen::Search)) {
                             (move || if search_made.get() { untrack(|| view! { crate::search::SearchView() }) } else { view! {} })
                         }
-                        // The cards waiting for the person, made the first time it opens.
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Waiting), "inert"=move || crate::ui::inert(screen.get() != Screen::Waiting)) {
-                            (move || if waiting_made.get() { untrack(|| view! { crate::waiting::WaitingView() }) } else { view! {} })
+                        // Pinned and recent repository files across all channels, made the first time it opens.
+                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Files), "inert"=move || crate::ui::inert(screen.get() != Screen::Files)) {
+                            (move || if files_made.get() { untrack(|| view! { crate::pinned_files::FilesView() }) } else { view! {} })
                         }
                         // Every list of tickets the person sees, made the first time it opens.
                         div(class=move || crate::ui::layer_class(screen.get() == Screen::Tickets), "inert"=move || crate::ui::inert(screen.get() != Screen::Tickets)) {

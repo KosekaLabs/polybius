@@ -46,12 +46,8 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
             }
             // (Everyone else's cards change when they are told; this page's at once.)
             match decided {
-                Ok(request) => crate::waiting::decided(store, &request),
-                Err(e) => {
-                    // (Decided already, or outdated: the cards waiting say what is true now.)
-                    crate::waiting::load(store);
-                    store.fail(e);
-                }
+                Ok(request) => store.card_decided(&request),
+                Err(e) => store.fail(e),
             }
         });
     };

@@ -726,7 +726,7 @@ const WITH_ASKERS_RIGHTS: [&str; 8] =
 /// The tools that keep something for someone or in their name (the channel's log, the memory, a ticket, a job or a
 /// watch): named (`for`), their request may be one answered in the last day too, for what follows an answer (closing
 /// its ticket, writing the log, forgetting what proved wrong).
-const FOLLOWING_UP: [&str; 6] = ["log", "remember", "forget", "ticket", "job", "watch"];
+const FOLLOWING_UP: [&str; 7] = ["log", "remember", "forget", "ticket", "files", "job", "watch"];
 
 /// Whether `tool` acts for someone (`WITH_ASKERS_RIGHTS` or `FOLLOWING_UP`): with several people's requests open and
 /// none named (`for`), Polybius cannot tell whose a call is, and refuses it (a post or a message in someone's name too).
@@ -904,6 +904,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "requests" => lookups::requests(state, caller, arguments).await,
         "ticket" => ticketing::ticket(state, caller, arguments).await,
         "tickets" => ticketing::tickets(state, caller, arguments).await,
+        "files" => files_tool(state, caller, arguments).await,
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "local_prompt" => crate::local_prompt::tool(state, &caller.agent, &caller.asker, arguments).await,
@@ -922,6 +923,73 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
     }
+}
+
+/// `files`: lists, pins, or unpins repository files in the person's sidebar Files view (pinned & recent files).
+async fn files_tool(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
+    let asker = &caller.asker;
+    let action = arguments["action"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("list");
+    let listed = match action {
+        "list" => crate::user_files::list_for(state, asker).await.map_err(failed)?,
+        "pin" | "unpin" => {
+            let channel_arg = arguments["channel"].as_str().unwrap_or_default().trim();
+            if channel_arg.is_empty() {
+                return Err("`channel` is required (as `#name`).".into());
+            }
+            let raw_path = arguments["path"].as_str().unwrap_or_default().trim();
+            if raw_path.is_empty() {
+                return Err("`path` is required (a path in the channel's repository).".into());
+            }
+            let place = target(state, channel_arg).await?;
+            let Target::Channel(channel) = place else {
+                return Err("`channel` must be a channel with a repository, as `#name`.".into());
+            };
+            let path = crate::user_files::clean_path(raw_path).map_err(failed)?;
+            if action == "pin" {
+                let repo = state.git.path_of(channel.id);
+                if repo.is_dir() {
+                    let has_head = state
+                        .git
+                        .run(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"], None, 256)
+                        .await
+                        .is_ok_and(|ran| ran.ok);
+                    if has_head {
+                        let spec = format!("HEAD:{path}");
+                        let exists = state
+                            .git
+                            .run(&repo, &["cat-file", "-e", &spec], None, 256)
+                            .await
+                            .is_ok_and(|ran| ran.ok);
+                        if !exists {
+                            return Err(format!("`{path}` was not found on #{}'s main branch.", channel.name));
+                        }
+                    }
+                }
+                crate::user_files::pin_for(state, asker, channel.id, &path).await.map_err(failed)?
+            } else {
+                crate::user_files::unpin_for(state, asker, channel.id, &path).await.map_err(failed)?
+            }
+        }
+        other => return Err(format!("Unknown `action` `{other}`: use `list`, `pin`, or `unpin`.")),
+    };
+    let show = |files: &[polybius_protocol::UserFile]| -> Vec<Value> {
+        files
+            .iter()
+            .map(|f| {
+                json!({
+                    "channel": format!("#{}", f.channel_name),
+                    "path": f.path,
+                    "at": time(f.at, false),
+                })
+            })
+            .collect()
+    };
+    Ok(json!({
+        "action": action,
+        "for": format!("@{}", asker.username),
+        "pinned": show(&listed.pinned),
+        "recent": show(&listed.recent),
+    }))
 }
 
 /// A database problem, as a tool says it.
@@ -2410,6 +2478,18 @@ fn workspace_listing() -> Value {
             },
         },
         {
+            "name": "files",
+            "description": "Lists, pins, or unpins repository files in the requester's sidebar Files view (`list`, `pin`, `unpin`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "pin", "unpin"], "description": "Action to perform (default `list`)." },
+                    "channel": { "type": "string", "description": "For `pin`/`unpin`: `#channel`." },
+                    "path": { "type": "string", "description": "For `pin`/`unpin`: file path in the channel's repository." },
+                },
+            },
+        },
+        {
             "name": "time",
             "description": "What time it is now for a person, where they are: their time zone (as their device is set), \
                 its offset from UTC today (summer time included), and the date, day and time there; the time in UTC \
@@ -3136,6 +3216,7 @@ pub(crate) mod tests {
                 "requests",
                 "ticket",
                 "tickets",
+                "files",
                 "time",
                 "location",
                 "local_prompt",
@@ -3165,12 +3246,12 @@ pub(crate) mod tests {
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[62..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[63..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[65..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[66..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],

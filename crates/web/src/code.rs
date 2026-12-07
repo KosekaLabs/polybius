@@ -657,6 +657,8 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
             }
             (picker())
             (sections())
+            span(class="flex-1")
+            (crate::notes::widen_button(store))
         }
         div(class="pane-blur upper", data-blur="to top", aria-hidden="true")
         div(r#ref=scroller, class="under-bars from-top absolute inset-0 overflow-y-auto overscroll-contain", data-scroll-edges="fade") {
@@ -940,6 +942,7 @@ enum Content {
 }
 
 fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
+    crate::pinned_files::record_recent(store, channel, path.clone());
     let Place { rev, tip, branch } = place;
     let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let crumbs = breadcrumb(store, &name, &path);
@@ -975,6 +978,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
         None => view! {},
     };
     let download = download_url(channel, &rev, &path);
+    let pin_btn = crate::pinned_files::pin_button(store, channel, path.clone());
     let header = {
         let file_name = file_name.clone();
         view! {
@@ -982,6 +986,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
                 (icon("file-text", "h-5 w-5 opacity-70"))
                 h2(class="min-w-0 flex-1 truncate text-base font-semibold tracking-tight") { (file_name) }
                 (actions)
+                (pin_btn)
                 a(class="btn btn-small btn-icon btn-glass", href=download, download="", aria-label=tr("Download"), title=tr("Download")) {
                     (icon("download-minimalistic", "h-4 w-4"))
                 }
@@ -1079,6 +1084,52 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
             (deleting())
             (toggle)
             (body())
+        }
+    }
+}
+
+/// Renders a repository code/text file standalone on its main branch (`HEAD`), for the Files pill's full-stage window.
+pub(crate) fn standalone_file(store: Store, channel: Id, path: String) -> View {
+    let rev = "HEAD".to_owned();
+    let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    let download = download_url(channel, &rev, &path);
+    let content = create_signal(Load::<Content>::Loading);
+    {
+        let url = blob_url(channel, &rev, &path);
+        spawn_local(async move {
+            let loaded = api::get_bytes(&url).await;
+            if !content.is_alive() {
+                return;
+            }
+            let text = loaded.as_ref().is_ok_and(|bytes| !bytes[..bytes.len().min(8000)].contains(&0));
+            content.set(match loaded {
+                Ok(_) if !text => Load::Ready(Content::Binary),
+                Ok(bytes) => Load::Ready(Content::Text(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e) => Load::Failed(e.message),
+            });
+        });
+    }
+    let lang = Lang::from_path(&file_name);
+    let body = move || match content.get_clone() {
+        Load::Loading => view! { p(class="px-2 py-2 text-sm text-faint") { (tr("Loading…")) } },
+        Load::Failed(message) => view! { p(class="px-2 py-2 text-sm text-muted") { (message) } },
+        Load::Ready(Content::Binary) => {
+            let href = download.clone();
+            view! {
+                div(class="space-y-2 px-2 py-2") {
+                    p(class="text-sm text-muted") { (tr("A binary file: download it to open it.")) }
+                    a(class="btn btn-glass w-fit", href=href, download="") {
+                        (icon("download-minimalistic", "h-[18px] w-[18px]")) (tr("Download"))
+                    }
+                }
+            }
+        }
+        Load::Ready(Content::Text(text)) => source(&text, lang),
+    };
+    let _ = store;
+    view! {
+        div(class="absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain p-2") {
+            (body)
         }
     }
 }
