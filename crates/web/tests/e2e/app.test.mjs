@@ -3372,8 +3372,8 @@ async function steps(page) {
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
 			// Layered glass, blur gradients follow the shared method, and side margins match the sidebar's.
 			await blursFollowTheMethod(page, ".browser-window")
-			// Below the header, whole, down to just above the message box (one writes to the agent while watching it), over
-			// the conversation, which stays (never replaced), and its tabs switcher chooses between open tabs.
+			// Below the header, whole, down to the stage's foot as the sidebar goes, over the message box's place too (Amon,
+			// 2026-12-07), over the conversation, which stays (never replaced), and its tabs switcher chooses between open tabs.
 			const placed = await page.eval(`(() => {
 				const head = document.querySelector(".main-head").getBoundingClientRect()
 				const winEl = document.querySelector(".browser-window")
@@ -3383,13 +3383,12 @@ async function steps(page) {
 				const box = document.querySelector(".composer-zone .pbx-editor").getBoundingClientRect()
 				const scroller = winEl.querySelector(".under-bars")
 				const scrollerStyle = getComputedStyle(scroller)
-				const gap = box.top - win.bottom
 				const tabs = [...winEl.querySelectorAll('[aria-label="Tabs"] button')].map((b) => b.textContent.trim())
 				return {
 					layered: winEl.classList.contains("layered"),
 					below: win.top >= head.bottom - 1,
 					tall: win.height > 100,
-					above: gap >= 0 && gap <= 48,
+					foot: Math.abs(win.bottom - side.bottom) <= 2 && win.bottom >= box.bottom,
 					margins: Math.abs((stage.right - win.right) - side.left) <= 2,
 					padTop: parseFloat(scrollerStyle.paddingTop) >= 29,
 					chat: !!document.querySelector(".pbx-editor"),
@@ -3398,7 +3397,7 @@ async function steps(page) {
 			})()`)
 			assert.deepEqual(
 				placed,
-				{layered: true, below: true, tall: true, above: true, margins: true, padTop: true, chat: true, tabs: ["Docs", "Status"]},
+				{layered: true, below: true, tall: true, foot: true, margins: true, padTop: true, chat: true, tabs: ["Docs", "Status"]},
 				"the window's place, layered glass, margins, padding, and tabs"
 			)
 			// Switching tabs inside the window keeps it open and highlights the chosen tab.
@@ -3415,10 +3414,6 @@ async function steps(page) {
 			await mark(".main-head button, .main-head [role=radio], .main-head [role=tab]", "Chat", "agent-chat")
 			await page.click('[data-e2e="agent-chat"]')
 			await page.until(`!!document.querySelector(".pbx-editor") && !!document.querySelector(".browser-window")`, "back on the conversation with the window still there")
-			// The message box stays in reach under it: a click there writes, and the window stays.
-			await page.click(".composer-zone .pbx-editor")
-			await page.until(`document.activeElement?.closest(".pbx-editor") && !!document.querySelector(".browser-window")`, "the message box focused, the window still there")
-			await page.eval(`document.activeElement?.blur()`)
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "true", "the button says the browser shows")
 			// The same button hides it; no cross.
 			await page.click(browserButton)
@@ -3429,13 +3424,6 @@ async function steps(page) {
 			await page.eval(`document.activeElement?.blur()`)
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
-			// From the message box too, when it has nothing of its own to put away (one writes to the agent while watching).
-			await page.click(browserButton)
-			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window once more")
-			await page.click(".composer-zone .pbx-editor")
-			await page.until(`!!document.activeElement?.closest(".pbx-editor")`, "the message box focused")
-			await page.key("Escape", "Escape", 27)
-			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone on Escape from the message box")
 			// Escape on another screen leaves it alone: it is there again on coming back.
 			await page.click(browserButton)
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window before Search")
