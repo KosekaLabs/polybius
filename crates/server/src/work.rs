@@ -1333,6 +1333,10 @@ async fn prepare_in(
     if let Some(asker) = earlier
         && let Err(problem) = bring_in(state, &copy, me, asker.as_ref(), Landing::Branch("kept")).await
     {
+        // Its lanes (its local branches but the main one, its worktrees' records) are kept first, as for a copy made
+        // anew below, so that they come back into the new one (see `lanes`); the copy itself, its main branch with it,
+        // is then set aside as it is.
+        lanes::keep(state, me, &copy).await;
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
         let at = crate::db::now();
         let aside = state.layout.copy_aside(&copy.channel, own, at);
