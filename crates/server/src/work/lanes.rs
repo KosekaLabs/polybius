@@ -508,23 +508,27 @@ async fn try_keep(state: &AppState, copy: &Copy, home: &FsPath) -> Result<(), St
 /// not (never the main one), each worktree's records it has not, and another commit of a lane it has, moved on to or
 /// kept beside it. What came back is kept for its session to be told (see `told`).
 pub(super) async fn restore(state: &AppState, me: &User, copy: &Copy) {
+    // (The lanes of a copy set aside in its place are said with it, once: see `said_aside`.)
+    let aside = SET_ASIDE.lock().unwrap_or_else(PoisonError::into_inner).remove(&copy.path);
     if !copy.writable {
         return;
     }
     let home = super::view::home(&state.layout, &me.username);
-    // (The lanes of a copy set aside in its place are said with it, once: see `said_aside`.)
-    let aside = SET_ASIDE.lock().unwrap_or_else(PoisonError::into_inner).remove(&copy.path);
     let said_with = aside.as_ref().map(Aside::lanes).unwrap_or_default();
-    match try_restore(state, copy, &home, &said_with).await {
+    let restored = match try_restore(state, copy, &home, &said_with).await {
         Ok(Some(said)) => {
             CAME_BACK.lock().unwrap_or_else(PoisonError::into_inner).insert(copy.path.clone(), said);
+            true
         }
-        Ok(None) => {}
-        Err(problem) => tracing::warn!("The agent's lanes in channel {} could not come back: {problem}", copy.channel.id),
-    }
+        Ok(None) => true,
+        Err(problem) => {
+            tracing::warn!("The agent's lanes in channel {} could not come back: {problem}", copy.channel.id);
+            false
+        }
+    };
     // (Said only now, of the lanes it has: what did not come back is said so.)
     if let Some(aside) = aside {
-        let said = said_aside(state, copy, aside).await;
+        let said = said_aside(state, copy, aside, restored).await;
         ASIDE_SAID.lock().unwrap_or_else(PoisonError::into_inner).insert(copy.path.clone(), said);
     }
 }
@@ -709,20 +713,37 @@ async fn try_keep_aside(
     }
     // (What a lane of this kind holds already is not kept again: the same commit, or the same files on the same commit,
     // what was left uncommitted committed again.)
-    let format = "--format=%(objectname) %(tree) %(parent) %(refname)";
+    // (Each as its name, its commit, then its files and parents: none for a root commit, two or more for a merge.)
+    let format = "--format=%(refname) %(objectname) %(tree) %(parent)";
     let listed = copy_git(state, &copy.path, None, &["for-each-ref", format, "refs/heads"], &[]).await?;
     let ours = |name: &str| name.starts_with("refs/heads/set-aside-") || name.starts_with(&format!("{main}-set-aside-"));
-    let kept: Vec<Vec<&str>> =
-        listed.lines().map(|line| line.split(' ').collect::<Vec<_>>()).filter(|f| f.len() == 4 && ours(f[3])).collect();
+    let kept: Vec<(&str, &str, &str)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            let (name, commit, shape) = (fields.next()?, fields.next()?, fields.next()?.trim());
+            ours(name).then_some((name, commit, shape))
+        })
+        .collect();
     let mut made = Vec::new();
     for (lane, tip, what) in wanted {
-        let shape = copy_git(state, &copy.path, None, &["log", "-1", "--format=%T %P", &tip], &[]).await.unwrap_or_default();
-        let same = |f: &&Vec<&str>| f[0] == tip || format!("{} {}", f[1], f[2]) == shape;
-        if let Some(there) = kept.iter().find(same) {
-            made.push((there[3].to_owned(), what));
+        let shape = copy_git(state, &copy.path, None, &["log", "-1", "--format=%T %P", &tip], &[]).await;
+        let shape = shape.map(|shape| shape.trim().to_owned()).unwrap_or_default();
+        let same = |(_, commit, kept): &&(&str, &str, &str)| *commit == tip || (!shape.is_empty() && *kept == shape);
+        if let Some((there, _, _)) = kept.iter().find(same) {
+            made.push(((*there).to_owned(), what));
             continue;
         }
-        // (Made only if no such branch is there: never one moved.)
+        // (A name of its own, should a copy set aside in the same minute have taken it; made only if no such branch is
+        // there: never one moved.)
+        let mut name = lane.clone();
+        for n in 2..100 {
+            if commit_of(state, copy, &name).await.is_none() {
+                break;
+            }
+            name = format!("{lane}-{n}");
+        }
+        let lane = name;
         let message = "polybius: what a copy set aside held";
         match copy_git(state, &copy.path, None, &["update-ref", "-m", message, &lane, &tip, ""], &[]).await {
             Ok(_) => made.push((lane, what)),
@@ -779,14 +800,17 @@ g commit-tree "$tree" -p "$tip" -m "$message""#;
 
 /// What the session of the copy made in place of one set aside is told of it: where its work went, the lanes the copy
 /// has (see `restore`), and what could not be kept.
-async fn said_aside(state: &AppState, copy: &Copy, aside: Aside) -> String {
+async fn said_aside(state: &AppState, copy: &Copy, aside: Aside, restored: bool) -> String {
     let Aside { channel, main, problem, lanes, mut lost } = aside;
-    let mut held = Vec::new();
+    let (mut held, mut later) = (Vec::new(), Vec::new());
     for (lane, what) in lanes {
         if commit_of(state, copy, &lane).await.is_some() {
             held.push(format!("the branch {} holds {what}", lane.trim_start_matches("refs/heads/")));
-        } else {
+        } else if restored {
             lost.push(what);
+        } else {
+            // (Kept with its lanes, it comes back with them, the next time this copy is made ready.)
+            later.push(format!("the branch {} with {what}", lane.trim_start_matches("refs/heads/")));
         }
     }
     let mut said = format!(
@@ -797,6 +821,15 @@ async fn said_aside(state: &AppState, copy: &Copy, aside: Aside) -> String {
         let them = if held.len() > 1 { "them" } else { "it" };
         said.push_str(&format!(" In your new copy, {}: merge {them} into {main} or carry on from {them}.", held.join("; ")));
     }
+    if !later.is_empty() {
+        let (it, them) = if later.len() > 1 { ("they", "them") } else { ("it", "it") };
+        said.push_str(&format!(
+            " {} could not be given back to your new copy yet: kept with your lanes, {it} come{} back with {them} the next \
+             time your copy is made ready.",
+            capitalized(&later.join(" and ")),
+            if later.len() > 1 { "" } else { "s" }
+        ));
+    }
     if !lost.is_empty() {
         let (are, them) = if lost.len() > 1 { ("they are", "them") } else { ("it is", "it") };
         said.push_str(&format!(
@@ -805,7 +838,7 @@ async fn said_aside(state: &AppState, copy: &Copy, aside: Aside) -> String {
             capitalized(&lost.join(" and "))
         ));
     }
-    if held.is_empty() && lost.is_empty() {
+    if held.is_empty() && later.is_empty() && lost.is_empty() {
         said.push_str(" Its main branch held nothing that had not come in already, and nothing was left uncommitted.");
     }
     said

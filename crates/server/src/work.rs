@@ -4374,9 +4374,21 @@ pub(crate) mod tests {
         );
         assert!(told.contains(&holds), "{told}");
         assert!(!told.contains("could not be kept"), "{told}");
+        assert!(told.contains("came back from your earlier sessions: the branches ws-a"), "{told}");
+        assert!(!told.contains(&format!("ws-a, {short}")) && !told.contains(&format!("{short}, ws-a")), "said once: {told}");
         assert!(lanes::told(std::slice::from_ref(&second)).is_none(), "told once");
         // A copy that holds nothing new makes no lane.
         assert!(lanes::keep_aside(&state, &claude, &second, &repo, at + 1, "again").await.lanes().is_empty());
+        // A main branch whose tip is a merge makes one lane, however many times it is set aside.
+        let merge = ["merge", "--quiet", "--no-ff", "-m", "merged", short];
+        copy_git(&state, &second.path, None, &merge, &by.making(&by)).await.unwrap();
+        let once = lanes::keep_aside(&state, &claude, &second, &repo, at + 120_000, "again").await.lanes();
+        assert_eq!(once.len(), 1, "{once:?}");
+        assert_eq!(lanes::keep_aside(&state, &claude, &second, &repo, at + 180_000, "again").await.lanes(), once);
+        // What another copy set aside in the same minute held gets a name of its own.
+        std::fs::write(second.path.join("a.rs"), "fn a() { other() }\n").unwrap();
+        let other = lanes::keep_aside(&state, &claude, &second, &repo, at + 120_000, "again").await.lanes();
+        assert_eq!(other, [format!("{}-2", once[0])]);
         let _ = std::fs::remove_dir_all(&data);
     }
 
