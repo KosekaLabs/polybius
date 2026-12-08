@@ -3724,9 +3724,8 @@ function mount(host, options) {
 		}
 		const box = editor.getBoundingClientRect()
 		if (box.height > 0) {
-			const past = reach()
-			if (y < box.top + past + MOVE_EDGE) editor.scrollTop -= 8
-			else if (y > box.bottom - past - MOVE_EDGE) editor.scrollTop += 8
+			if (y < box.top + MOVE_EDGE) editor.scrollTop -= 8
+			else if (y > box.bottom - MOVE_EDGE) editor.scrollTop += 8
 		}
 		// Where it would go, once a frame: what the pointer passes over between two is not looked at.
 		if (!move.frame) {
