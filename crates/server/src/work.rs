@@ -1338,7 +1338,7 @@ async fn prepare_in(
         // anew below, so that they come back into the new one, its session told (see `lanes`); the copy itself is then
         // set aside as it is.
         let at = crate::db::now();
-        lanes::keep_aside(state, me, &copy, &repo, at, &problem).await;
+        let kept = lanes::keep_aside(state, me, &copy, &repo, at, &problem).await;
         lanes::keep(state, me, &copy).await;
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
         let aside = state.layout.copy_aside(&copy.channel, own, at);
@@ -1346,6 +1346,8 @@ async fn prepare_in(
             real_folders(state.layout.root(), folder)?;
         }
         std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
+        // (Noted only once set aside: its session is told of it with the copy made in its place.)
+        lanes::set_aside(&copy, kept);
         tracing::warn!(
             "What the agent left in its copy of channel {} could not be kept ({problem}): it is set aside, in {}",
             copy.channel.id,
@@ -4341,7 +4343,8 @@ pub(crate) mod tests {
         std::fs::write(first.path.join("a.rs"), "fn a() { left() }\n").unwrap();
         // Set aside: what never came in becomes a lane, and the copy itself is left as it was.
         let at = crate::db::now();
-        let lanes = lanes::keep_aside(&state, &claude, &first, &repo, at, "it could not be brought in").await;
+        let kept = lanes::keep_aside(&state, &claude, &first, &repo, at, "it could not be brought in").await;
+        let lanes = kept.lanes();
         assert_eq!(lanes.len(), 1, "{lanes:?}");
         let lane = lanes[0].clone();
         assert!(lane.starts_with("refs/heads/dev-set-aside-"), "{lane}");
@@ -4350,6 +4353,7 @@ pub(crate) mod tests {
         lanes::keep(&state, &claude, &first).await;
         let aside = state.layout.copy_aside(&channel, Some(place), at);
         std::fs::rename(&first.path, &aside).unwrap();
+        lanes::set_aside(&first, kept);
         // The copy made in its place gets the lanes back, the set-aside work on its own, and its session is told.
         let second = made().await;
         let short = lane.trim_start_matches("refs/heads/");
@@ -4372,7 +4376,7 @@ pub(crate) mod tests {
         assert!(!told.contains("could not be kept"), "{told}");
         assert!(lanes::told(std::slice::from_ref(&second)).is_none(), "told once");
         // A copy that holds nothing new makes no lane.
-        assert!(lanes::keep_aside(&state, &claude, &second, &repo, at + 1, "again").await.is_empty());
+        assert!(lanes::keep_aside(&state, &claude, &second, &repo, at + 1, "again").await.lanes().is_empty());
         let _ = std::fs::remove_dir_all(&data);
     }
 
