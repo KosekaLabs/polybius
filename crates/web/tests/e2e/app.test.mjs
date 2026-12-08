@@ -3184,8 +3184,9 @@ async function steps(page) {
 		const {said} = await api(page, "GET", "/api/workspace")
 		const agent = said?.users?.find((u) => u.username === "bo")?.id
 		assert.ok(agent, "Bo is not in the workspace")
-		// (A toggle: one name, pressed or not.)
-		const button = `[...document.querySelectorAll(".main-head button[aria-pressed]")].find((b) => b.getAttribute("aria-label") === "Browser")`
+		// (A toggle: one name, pressed or not. Found by a selector, never by a mark put on it: the header may draw it anew.)
+		const browserButton = `.main-head button[aria-pressed][aria-label="Browser"]`
+		const button = `document.querySelector(${JSON.stringify(browserButton)})`
 		const toChannel = async () => {
 			await mark("a, button, [role=button], li", channel, "back-to-channel")
 			await page.click('[data-e2e="back-to-channel"]')
@@ -3366,9 +3367,8 @@ async function steps(page) {
 			await partyRow(page, "Bo Builder", "bo-agent")
 			await page.click('[data-e2e="bo-agent"]')
 			await page.until(`!!(${button})`, "the browser's button in the header")
-			await page.eval(`(${button}).setAttribute("data-e2e", "browser-button")`)
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "false")
-			await page.click('[data-e2e="browser-button"]')
+			await page.click(browserButton)
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
 			// Layered glass, blur gradients follow the shared method, and side margins match the sidebar's.
 			await blursFollowTheMethod(page, ".browser-window")
@@ -3421,23 +3421,23 @@ async function steps(page) {
 			await page.eval(`document.activeElement?.blur()`)
 			assert.equal(await page.eval(`(${button}).getAttribute("aria-pressed")`), "true", "the button says the browser shows")
 			// The same button hides it; no cross.
-			await page.click('[data-e2e="browser-button"]')
+			await page.click(browserButton)
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone")
 			// Escape hides it too.
-			await page.click('[data-e2e="browser-button"]')
+			await page.click(browserButton)
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window again")
 			await page.eval(`document.activeElement?.blur()`)
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "false"`, "the browser's window gone on Escape")
 			// From the message box too, when it has nothing of its own to put away (one writes to the agent while watching).
-			await page.click('[data-e2e="browser-button"]')
+			await page.click(browserButton)
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window once more")
 			await page.click(".composer-zone .pbx-editor")
 			await page.until(`!!document.activeElement?.closest(".pbx-editor")`, "the message box focused")
 			await page.key("Escape", "Escape", 27)
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window gone on Escape from the message box")
 			// Escape on another screen leaves it alone: it is there again on coming back.
-			await page.click('[data-e2e="browser-button"]')
+			await page.click(browserButton)
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window before Search")
 			await page.click(".search-pill")
 			await page.until(`document.activeElement === document.querySelector(".search-field")`, "Search open")
@@ -3447,7 +3447,7 @@ async function steps(page) {
 			await partyRow(page, "Bo Builder", "bo-agent")
 			await page.click('[data-e2e="bo-agent"]')
 			await page.until(`!!document.querySelector(".browser-window") && (${button})?.getAttribute("aria-pressed") === "true"`, "the browser's window kept through Escape elsewhere")
-			await page.click('[data-e2e="browser-button"]')
+			await page.click(browserButton)
 			await page.until(`!document.querySelector(".browser-window")`, "the browser's window put away")
 			// In the agent's profile, its memories show as folded sections by kind with counts and a live search.
 			await mark(".main-head button, .main-head [role=radio], .main-head [role=tab]", "Bo Builder's profile", "agent-profile-mem")
@@ -3488,9 +3488,10 @@ async function steps(page) {
 				"searching memories filters to matching kind and unfolds it"
 			)
 			await page.eval(`(() => { const i = document.querySelector('.profile-stage input[type="search"][aria-label="Search memories"]'); i.value = ""; i.dispatchEvent(new Event("input", {bubbles: true})) })()`)
+			// Clearing it folds back what the search unfolded, and keeps open what one unfolded oneself (Facts, above).
 			await page.until(
-				`document.querySelectorAll(".profile-stage .memory-group").length === 3 && [...document.querySelectorAll(".profile-stage .memory-group-toggle")].every((b) => b.getAttribute("aria-expanded") === "false")`,
-				"clearing the search restores folded groups"
+				`document.querySelectorAll(".profile-stage .memory-group").length === 3 && [...document.querySelectorAll(".profile-stage .memory-group")].every((g) => g.querySelector(".memory-group-toggle")?.getAttribute("aria-expanded") === String(g.dataset.memoryKind === "fact"))`,
+				"clearing the search folds back what it unfolded, Facts kept open"
 			)
 			// A replaced proposal card shows Replaced + a jump button to the newer card, and the newer card shows its clash note.
 			await page.eval(`sessionStorage.setItem("e2e-replaced-cards", "1")`)
@@ -3910,7 +3911,9 @@ async function steps(page) {
 		)
 		await page.tap('.pkb-cat-strip .pkb-key[aria-label="Flags"]')
 		await page.until(`document.querySelector('.pkb-cat-strip .pkb-key[aria-label="Flags"]')?.hasAttribute("data-on")`, "Flags lit after tap")
-		// Active emoji category icon shows in full colour with no surrounding button pill; inactive icons stay grey.
+		// Active emoji category icon shows in full colour with no surrounding button pill; inactive icons stay grey. (Once
+		// the tap's own tint has faded: a key pressed lights, then fades back.)
+		await page.until(`!document.querySelector(".pkb-cat-strip .pkb-key[data-pressed]") && document.querySelector('.pkb-cat-strip .pkb-key[data-on] .pkb-face')?.getAnimations().length === 0`, "the tap's tint faded")
 		const emojiCatLook = await page.eval(`(() => {
 			const on = document.querySelector('.pkb-cat-strip .pkb-key[data-on] .pkb-face')
 			const off = document.querySelector('.pkb-cat-strip .pkb-key:not([data-on]) .pkb-face')
@@ -3926,7 +3929,11 @@ async function steps(page) {
 		await page.until(`document.querySelector(".pkb-keys")?.dataset.layer === "letters"`, "back to the letters")
 		// Bottom row keeps Shift/Symbols and Delete/Emoji aligned while widening Space to 5× Return/Tab.
 		const bottomGeom = await page.eval(`(() => {
-			const r = (sel) => document.querySelector(sel).getBoundingClientRect()
+			// (Plain numbers: a DOMRect comes back from the page empty.)
+			const r = (sel) => {
+				const {left, right, width} = document.querySelector(sel).getBoundingClientRect()
+				return {left, right, width}
+			}
 			return {
 				shift: r('.pkb-key[data-kind="shift"]'),
 				del: r('.pkb-key[data-kind="backspace"]'),
@@ -4112,6 +4119,14 @@ async function steps(page) {
 		// Put text in the box while the keyboard is up: only the keyboard's bar shows (never both at once).
 		await page.tap(".pbx-editor")
 		await page.until(`document.documentElement.classList.contains("own-keyboard-up")`, "keyboard up")
+		// (The steps before left a voice message in the box: all of it chosen, then erased with the keyboard's Delete, as
+		// a person would, so that what is typed starts a sentence.)
+		const editor = `document.querySelector(".pbx-editor")`
+		for (let i = 0; i < 5 && (await page.eval(`${editor}.textContent.length || ${editor}.querySelectorAll(".pbx-chip").length`)) > 0; i++) {
+			await page.eval(`(() => { const range = document.createRange(); range.selectNodeContents(${editor}); getSelection().removeAllRanges(); getSelection().addRange(range) })()`)
+			await page.tap('.pkb-key[aria-label="Delete"]')
+		}
+		await page.until(`${editor}.textContent === "" && !${editor}.querySelector(".pbx-chip") && document.documentElement.classList.contains("own-keyboard-up")`, "the box emptied, the keyboard still up")
 		for (const letter of ["o", "k"]) await page.tap(`.pkb-key[aria-label="${letter}"], .pkb-key[aria-label="${letter.toUpperCase()}"]`)
 		await page.until(`document.querySelector(".pbx-editor").textContent.includes("Ok")`, "typed Ok")
 		const upBars = await page.eval(`(() => {
