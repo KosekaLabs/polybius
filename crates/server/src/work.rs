@@ -1333,12 +1333,14 @@ async fn prepare_in(
     if let Some(asker) = earlier
         && let Err(problem) = bring_in(state, &copy, me, asker.as_ref(), Landing::Branch("kept")).await
     {
-        // Its lanes (its local branches but the main one, its worktrees' records) are kept first, as for a copy made
-        // anew below, so that they come back into the new one (see `lanes`); the copy itself, its main branch with it,
-        // is then set aside as it is.
+        // What it holds that never came in (its main branch's commits, what it left uncommitted) becomes lanes of its
+        // own, and its lanes (its local branches but the main one, its worktrees' records) are kept, as for a copy made
+        // anew below, so that they come back into the new one, its session told (see `lanes`); the copy itself is then
+        // set aside as it is.
+        let at = crate::db::now();
+        lanes::keep_aside(state, me, &copy, at, &problem).await;
         lanes::keep(state, me, &copy).await;
         // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
-        let at = crate::db::now();
         let aside = state.layout.copy_aside(&copy.channel, own, at);
         if let Some(folder) = aside.parent() {
             real_folders(state.layout.root(), folder)?;
@@ -4305,6 +4307,62 @@ pub(crate) mod tests {
         let refused = std::process::Command::new("git").current_dir(&copy).args(&update).output().unwrap();
         assert!(!refused.status.success());
         assert_eq!(git_in(&copy, &["rev-parse", "HEAD"]), later);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_copy_set_aside_keeps_what_never_came_in_as_lanes() {
+        let (state, data) = landing_workspace("aside").await;
+        ready_folders(&state.layout).unwrap();
+        let (channel, _, _, _) = channel_with(&state, "aside", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let place = (channel.id, Some(m(7)));
+        let made = async || prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
+        let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // A copy with a commit on its main branch that never came in, a lane, and a file changed but not committed.
+        let first = made().await;
+        std::fs::write(first.path.join("b.rs"), "fn b() {}\n").unwrap();
+        let by = Identity::of(&claude, &state.public_origin);
+        git(&first, &["add", "b.rs"]).await.unwrap();
+        copy_git(&state, &first.path, None, &["commit", "--quiet", "-m", "the agent's own"], &by.making(&by)).await.unwrap();
+        let own = git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim().to_owned();
+        assert_ne!(own, first.base);
+        git(&first, &["branch", "ws-a"]).await.unwrap();
+        std::fs::write(first.path.join("a.rs"), "fn a() { left() }\n").unwrap();
+        // Set aside: what never came in becomes a lane, and the copy itself is left as it was.
+        let at = crate::db::now();
+        let lanes = lanes::keep_aside(&state, &claude, &first, at, "it could not be brought in").await;
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        let lane = lanes[0].clone();
+        assert!(lane.starts_with("refs/heads/dev-set-aside-"), "{lane}");
+        assert_eq!(git(&first, &["status", "--porcelain"]).await.unwrap().trim(), "M a.rs", "its files and index untouched");
+        assert_eq!(git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim(), own, "its main branch untouched");
+        lanes::keep(&state, &claude, &first).await;
+        let aside = state.layout.copy_aside(&channel, Some(place), at);
+        std::fs::rename(&first.path, &aside).unwrap();
+        // The copy made in its place gets the lanes back, the set-aside work on its own, and its session is told.
+        let second = made().await;
+        let short = lane.trim_start_matches("refs/heads/");
+        let listed = git(&second, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]).await.unwrap();
+        let mut listed: Vec<&str> = listed.lines().collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["dev", short, "ws-a"]);
+        assert_eq!(git(&second, &["rev-parse", "HEAD"]).await.unwrap().trim(), second.base, "the new copy is on the main branch");
+        let kept = git(&second, &["rev-parse", short]).await.unwrap().trim().to_owned();
+        assert_eq!(git(&second, &["rev-parse", &format!("{kept}^")]).await.unwrap().trim(), own, "on top of its own commits");
+        assert_eq!(git(&second, &["show", &format!("{kept}:a.rs")]).await.unwrap(), "fn a() { left() }\n", "with what was left");
+        assert_eq!(git(&second, &["show", &format!("{kept}:b.rs")]).await.unwrap(), "fn b() {}\n");
+        let told = lanes::told(std::slice::from_ref(&second)).unwrap();
+        assert!(told.starts_with("Your copy of #aside held work that could not be brought in (it could not be brought in)"), "{told}");
+        assert!(told.contains(&format!("and what you had left uncommitted are on the branch {short} in your new copy")), "{told}");
+        assert!(lanes::told(std::slice::from_ref(&second)).is_none(), "told once");
+        // A copy that holds nothing new makes no lane.
+        assert!(lanes::keep_aside(&state, &claude, &second, at + 1, "again").await.is_empty());
         let _ = std::fs::remove_dir_all(&data);
     }
 

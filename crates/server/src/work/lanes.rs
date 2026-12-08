@@ -47,6 +47,10 @@ use crate::AppState;
 /// What each copy made anew got back, by its path, until its session is told (see `told`).
 static CAME_BACK: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
 
+/// What each copy made anew in place of one set aside is told of it, by its path, until its session is told (see
+/// `keep_aside`, `told`).
+static SET_ASIDE: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
 /// Each folder of kept lanes, held while they are kept or given back: two of the agent's sessions ending at once (a
 /// session closing, a piece of work ending) never write over each other's.
 static HELD: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
@@ -568,9 +572,114 @@ async fn try_restore(state: &AppState, copy: &Copy, home: &FsPath) -> Result<Opt
     Ok(Some(said))
 }
 
-/// What the session working in `copies` is told of the lanes that came back into them, if any (taken: told once).
+/// Keeps what a copy about to be set aside holds that its channel has not, as lanes of its own, so that it comes back
+/// into the copy made in its place (see `keep`, `restore`): its main branch, when it has commits that never came in,
+/// under `<main>-set-aside-<when>`, with what it left uncommitted committed on top when the main branch is checked out
+/// (else on the commit it has out, under `set-aside-<when>`). What it left uncommitted is committed through an index of
+/// Polybius's own, so the copy set aside keeps its own index and files as they were. Its new copy's session is told
+/// where its work went (see `told`); what fails is logged, and never stops the copy from being set aside. Answers the
+/// lanes made.
+pub(super) async fn keep_aside(state: &AppState, me: &User, copy: &Copy, at: i64, problem: &str) -> Vec<String> {
+    if !copy.writable {
+        return Vec::new();
+    }
+    let (made, left) = match try_keep_aside(state, me, copy, at).await {
+        Ok(made) => made,
+        Err(trouble) => {
+            tracing::warn!("What the agent's copy of channel {} held could not be kept as a lane: {trouble}", copy.channel.id);
+            return Vec::new();
+        }
+    };
+    let held = if made.is_empty() {
+        "it held nothing that had not come in already".to_owned()
+    } else {
+        let names: Vec<&str> = made.iter().map(|m| m.trim_start_matches("refs/heads/")).collect();
+        let what = if left {
+            format!("its commits on {} that had not come in, and what you had left uncommitted", copy.main)
+        } else {
+            format!("its commits on {} that had not come in", copy.main)
+        };
+        format!(
+            "nothing of it is lost: {what} are on the branch{} {} in your new copy; merge it into {} or carry on from it",
+            if names.len() > 1 { "es" } else { "" },
+            names.join(" and "),
+            copy.main,
+        )
+    };
+    let said = format!(
+        "Your copy of #{} held work that could not be brought in ({problem}), so it was set aside, as it was, and a new \
+         copy made in its place: {held}.",
+        copy.channel.name
+    );
+    SET_ASIDE.lock().unwrap_or_else(PoisonError::into_inner).insert(copy.path.clone(), said);
+    made
+}
+
+async fn try_keep_aside(state: &AppState, me: &User, copy: &Copy, at: i64) -> Result<(Vec<String>, bool), String> {
+    let main = format!("refs/heads/{}", copy.main);
+    let when = crate::db::utc(at).replace(':', "").replace(' ', "-");
+    let at_commit = |head: &str| format!("{head}^{{commit}}");
+    let head = copy_git(state, &copy.path, None, &["rev-parse", "--verify", "--quiet", &at_commit("HEAD")], &[]).await?;
+    let head = head.trim().to_owned();
+    let on_main = copy_git(state, &copy.path, None, &["symbolic-ref", "--quiet", "HEAD"], &[]).await.is_ok_and(|r| r.trim() == main);
+    let main_at = commit_of(state, copy, &main).await;
+    // What was left uncommitted, committed on the commit the copy has out (an index of Polybius's own, its own untouched).
+    let left = !copy_git(state, &copy.path, None, &["status", "--porcelain"], &[]).await?.is_empty();
+    let out = if left {
+        let identity = super::Identity::of(me, &state.public_origin);
+        let message = format!("chore: what {} left uncommitted in a copy set aside", me.display_name);
+        let script = r#"git="$1"; tip="$2"; message="$3"
+g() { "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+GIT_INDEX_FILE="$PWD/.git/polybius-aside-index.$$"; export GIT_INDEX_FILE
+trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+cp .git/index "$GIT_INDEX_FILE" 2>/dev/null || g read-tree "$tip" || exit 1
+g add --all >/dev/null || exit 1
+tree=$(g write-tree) || exit 1
+g commit-tree "$tree" -p "$tip" -m "$message""#;
+        let (sh, git) = (system_program("sh"), system_program("git"));
+        let args = [sh.as_str(), "-c", script, "sh", git.as_str(), head.as_str(), message.as_str()];
+        let made = in_folder(state, &copy.path, None, &args, &identity.making(&identity)).await?;
+        let made = made.trim().to_owned();
+        if !super::is_object_id(&made) {
+            return Err(format!("what was left uncommitted could not be committed: {made}"));
+        }
+        made
+    } else {
+        head.clone()
+    };
+    // Its main branch, when it holds commits that never came in (as they came in, signed, if they did).
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    let main_tip = if on_main { Some(out.clone()) } else { main_at };
+    if let Some(tip) = main_tip
+        && super::signed::translate(state, copy.channel.id, &tip).await != copy.base
+    {
+        wanted.push((format!("{main}-set-aside-{when}"), tip));
+    }
+    // The commit it had out, if not its main branch nor another of its branches (those are lanes already), or with what
+    // it left uncommitted on top.
+    let on_a_branch = copy_git(state, &copy.path, None, &["symbolic-ref", "--quiet", "HEAD"], &[]).await.is_ok();
+    if !on_main && (left || !on_a_branch) && out != copy.base {
+        wanted.push((format!("refs/heads/set-aside-{when}"), out));
+    }
+    let mut made = Vec::new();
+    for (lane, tip) in wanted {
+        // (Made only if no such branch is there: never one moved.)
+        let message = "polybius: what a copy set aside held";
+        copy_git(state, &copy.path, None, &["update-ref", "-m", message, &lane, &tip, ""], &[]).await?;
+        made.push(lane);
+    }
+    Ok((made, left))
+}
+
+/// What the session working in `copies` is told of them, if anything: a copy set aside in their place (see
+/// `keep_aside`), and the lanes that came back into them (taken: told once).
 pub(super) fn told(copies: &[Copy]) -> Option<String> {
+    let mut aside = SET_ASIDE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut came = CAME_BACK.lock().unwrap_or_else(PoisonError::into_inner);
-    let said: Vec<String> = copies.iter().filter_map(|c| came.remove(&c.path)).collect();
+    let said: Vec<String> = copies
+        .iter()
+        .flat_map(|c| [aside.remove(&c.path), came.remove(&c.path)])
+        .flatten()
+        .collect();
     (!said.is_empty()).then(|| said.join("\n"))
 }
