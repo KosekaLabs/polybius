@@ -776,6 +776,7 @@ let grip = null // a finger on the bar above it: {id, y, way ("up", or none yet)
 let gripLifted = 0 // when a finger last left the bar (its click sends nothing more)
 let gripTapped = 0 // when a finger last tapped the bar (a second tap soon after sends)
 let gripTouched = 0 // when a finger last came down on the bar, whatever it then did (a tap on it never sends)
+let lastDown = null // the pointer that last came down on the keyboard (its finger's `touchstart` follows its `pointerdown`)
 let pullFadeTimer = 0
 let pullHideTimer = 0
 let dragSlide = null // {hooks, ms}: set by endDrag when dismissing smoothly from a dragged offset
@@ -857,10 +858,11 @@ function build() {
 			type,
 			(event) => {
 				// A fresh single-finger touch while a previous drag/grip lost its lift clears stale state immediately so
-				// neither the bar nor the keys can ever freeze on iOS.
+				// neither the bar nor the keys can ever freeze on iOS. (Only another finger's: the one just down has
+				// started its own already, its `pointerdown` coming before its `touchstart`.)
 				if (type === "touchstart" && event.touches?.length === 1 && (grip || drag)) {
-					if (grip) endGrip(false)
-					if (drag) {
+					if (grip && grip.id !== lastDown) endGrip(false)
+					if (drag && drag.id !== lastDown) {
 						drag = null
 						settleBack()
 					}
@@ -1478,6 +1480,7 @@ function rollPress(press) {
 }
 
 function onKeyDown(event) {
+	lastDown = event.pointerId
 	const onGrip = Boolean(event.target?.closest?.(".pkb-grip"))
 	if (onGrip) gripTouched = Date.now()
 	if (!shown) return

@@ -810,13 +810,16 @@ test("the bar: two quick taps send, one alone or two slow ones do not, nor taps 
 		for (const timer of timers.splice(0)) timer()
 	}
 	let id = 400
-	// A finger down on the bar at `at` ms, up `long` ms later, `moved` px lower (with the click the browser adds).
+	// A finger down on the bar at `at` ms, up `long` ms later, `moved` px lower, with the events a browser gives in their
+	// order: its pointer's, then its touch's (the only one on the screen), and the click it adds.
 	const tapBar = (at, {long = 80, moved = 0} = {}) => {
 		const finger = id++
 		clock.at(at)
 		panel.dispatch("pointerdown", {target: bar, pointerId: finger, isPrimary: true, clientX: 100, clientY: 500})
+		panel.dispatch("touchstart", {target: bar, touches: [{clientX: 100, clientY: 500}], cancelable: true})
 		clock.at(at + long)
 		panel.dispatch("pointerup", {target: panel, pointerId: finger, clientX: 100, clientY: 500 + moved})
+		fakeDocument.dispatch("touchend", {target: bar, touches: [], changedTouches: [{clientX: 100, clientY: 500 + moved}]})
 		panel.dispatch("click", {target: bar})
 	}
 	const write = () => {
@@ -1609,9 +1612,14 @@ test("emoji & category accuracy, stale grip/drag recovery, rapid pull cancellati
 	panel.dispatch("pointerdown", {target: bar, pointerId: 1200, isPrimary: true, clientX: 100, clientY: 500})
 	panel.dispatch("pointermove", {target: panel, pointerId: 1200, clientX: 100, clientY: 460})
 	assert.equal(bar.hasAttribute("data-active"), true)
-	// Suppose iOS lost pointerup 1200 — a fresh single-finger touchstart clears stale grip immediately.
-	panel.dispatch("touchstart", {target: panel, touches: [{clientX: 100, clientY: 500}], cancelable: true})
+	// Suppose iOS lost pointerup 1200: the next finger (one WebKit may not call primary) comes down, and its touch, the only
+	// one on the screen, clears the stale grip at once.
+	panel.dispatch("pointerdown", {target: keyOf("q"), pointerId: 1199, isPrimary: false, clientX: 0, clientY: 0})
+	panel.dispatch("touchstart", {target: panel, touches: [{clientX: 0, clientY: 0}], cancelable: true})
 	assert.equal(bar.hasAttribute("data-active"), false, "fresh touchstart cleared stale grip")
+	panel.dispatch("pointerup", {target: panel, pointerId: 1199, clientX: 0, clientY: 0})
+	state.text = "hello"
+	state.caret = 5
 	// Even a non-primary pointerdown on the bar recovers stale state and starts a working pull.
 	panel.dispatch("pointerdown", {target: bar, pointerId: 1201, isPrimary: true, clientX: 100, clientY: 500})
 	panel.dispatch("pointerdown", {target: bar, pointerId: 1202, isPrimary: false, clientX: 100, clientY: 500})
