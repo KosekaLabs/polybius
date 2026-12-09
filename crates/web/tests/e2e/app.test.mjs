@@ -1529,13 +1529,20 @@ async function steps(page) {
 			assert.equal((await api(bo, "GET", "/api/agents/at-once")).status, 403, "one let update reads the agents at work")
 			await bo.click(".server-pill")
 			await bo.until(heading("Server"), "Server view opened for Bo (may_update only)")
-			await bo.until(
-				`document.body.innerText.includes("polybius update apply")`,
-				"Updates card shown to a non-admin updater"
-			)
+			// (Where Polybius cannot replace its own files, as in an update's own try of the new version, whose binary and
+			// web client are read only, the card says how updates are had instead of the commands.)
+			const updates = await api(bo, "GET", "/api/updates")
+			assert.equal(updates.status, 200, "one let update reads the updates")
+			const managed = updates.said?.managed
+			if (managed) {
+				await bo.until(`document.body.innerText.includes(${JSON.stringify(managed)})`, "Updates card shown to a non-admin updater, managed outside Polybius")
+				assert.ok(!(await bo.eval(`document.body.innerText.includes("polybius update apply")`)), "the update commands shown where Polybius cannot update itself")
+			} else {
+				await bo.until(`document.body.innerText.includes("polybius update apply")`, "Updates card shown to a non-admin updater")
+			}
 			const boServerText = await bo.eval(`document.querySelector(".server-view")?.innerText || ""`)
 			assert.ok(
-				boServerText.includes("To update now or go back, from a terminal on the server:"),
+				managed || boServerText.includes("To update now or go back, from a terminal on the server:"),
 				`non-admin updater missing non-terminal copy: ${boServerText.slice(0, 400)}`
 			)
 			assert.ok(
