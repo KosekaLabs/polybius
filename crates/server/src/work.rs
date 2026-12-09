@@ -1308,6 +1308,9 @@ async fn copy_git(
     let git = system_program("git");
     let mut program = vec![git.as_str(), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
     program.extend_from_slice(&["-c", "protocol.file.allow=always"]);
+    // (No maintenance of git's own after a command: it would go on detached, after the chore, in a copy about to be
+    // kept, archived or removed, and its pruning drops the records of a worktree whose folder this container lacks.)
+    program.extend_from_slice(&["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
     program.extend_from_slice(args);
     in_folder(state, dir, repo, &program, env).await
 }
