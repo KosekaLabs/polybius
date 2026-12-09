@@ -1104,14 +1104,17 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     }
     tracing::info!("{} {outcome} the agent's held commits {id} (branch {branch})", me.username);
     retell(state, id).await;
-    if outcome == "outdated" {
-        return Err(outdated());
-    }
-    // The agent is told, where the work was asked, woken for it if idle (see `late::note`).
-    let leave = if outcome == "denied" {
-        " Leave that branch (never merge it yourself): if its changes are still wanted, ask whoever asked for them."
-    } else {
-        ""
+    // The agent is told, where the work was asked, woken for it if idle (see `late::note`): approved, denied, or
+    // approved too late, its branch changed since.
+    let leave = match outcome {
+        "denied" => {
+            " Leave that branch (never merge it yourself): if its changes are still wanted, ask whoever asked for them."
+        }
+        "outdated" => {
+            " If that work is still wanted, look at what the branch holds now (`unmerged`) and bring it in again from \
+             your copy."
+        }
+        _ => "",
     };
     let told = if held.for_instructions_only() {
         format!(
@@ -1126,6 +1129,9 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
         )
     };
     late::note(state, id, me, &told).await;
+    if outcome == "outdated" {
+        return Err(outdated());
+    }
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
