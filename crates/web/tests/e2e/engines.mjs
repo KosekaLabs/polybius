@@ -14,6 +14,19 @@ import {join} from "node:path"
 
 export class Unsupported extends Error {}
 
+// `promise`, or a failure once `ms` have passed without its answer (`what` gave none): for what a stuck page or engine
+// would never answer.
+export function within(promise, ms, what) {
+	let timer
+	const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`${what} gave no answer in ${ms / 1000} s`)), ms)))
+	return Promise.race([promise, lapsed]).finally(() => clearTimeout(timer))
+}
+
+// The longest one command to a page waits for its answer, in any engine (an evaluation awaited included): past it, it
+// fails, naming the command, rather than holding its step until the step's limit, what went wrong before it lost
+// (POLYBIUS_E2E_SEND_S, in seconds).
+export const SEND_AT_MOST_MS = Number(process.env.POLYBIUS_E2E_SEND_S || 300) * 1000
+
 // Playwright's module for `engine` ("firefox", "webkit").
 export function engineOf(engine) {
 	const folder = process.env.POLYBIUS_PLAYWRIGHT
@@ -208,8 +221,12 @@ export class EnginePage {
 		this.left(await this.tab.evaluate("(window.e2eTold = [...(window.e2eUnderWay || [])])").catch(() => []))
 	}
 
-	// The DevTools methods the steps use, done in this engine.
-	async send(method, params = {}) {
+	// The DevTools methods the steps use, done in this engine (each given `SEND_AT_MOST_MS`).
+	send(method, params = {}) {
+		return within(this.done(method, params), SEND_AT_MOST_MS, `${this.engine}'s ${method}`)
+	}
+
+	async done(method, params) {
 		const tab = this.tab
 		switch (method) {
 			case "Runtime.enable":

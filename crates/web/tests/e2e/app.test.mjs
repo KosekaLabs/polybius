@@ -23,7 +23,7 @@ import {dirname, join, resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import net from "node:net"
 
-import {EnginePage, Unsupported, engineOf} from "./engines.mjs"
+import {EnginePage, SEND_AT_MOST_MS, Unsupported, engineOf, within} from "./engines.mjs"
 
 const repo = resolve(fileURLToPath(new URL("../../../../", import.meta.url)))
 // The engine the person's page runs in: Chromium (the default), or Gecko (`firefox`) or WebKit (`webkit`), through
@@ -177,10 +177,15 @@ class Page {
 		}
 	}
 
+	// (Each command given `SEND_AT_MOST_MS`, as in the other engines.)
 	send(method, params = {}, session = method.startsWith("Target.") ? undefined : this.session) {
 		const id = this.next++
 		this.socket.send(JSON.stringify({id, method, params, sessionId: session}))
-		return new Promise((done, fail) => this.waiting.set(id, {done, fail}))
+		const answer = new Promise((done, fail) => this.waiting.set(id, {done, fail}))
+		return within(answer, SEND_AT_MOST_MS, `${ENGINE}'s ${method}`).catch((problem) => {
+			this.waiting.delete(id)
+			throw problem
+		})
 	}
 
 	async eval(expression) {
@@ -403,13 +408,18 @@ function deadline(ms, late) {
 	return () => clearTimeout(timer)
 }
 
-// `promise`, or a failure once `ms` have passed without its answer (`what` gave none): for what a stuck page or engine
-// would never answer.
-function within(promise, ms, what) {
-	let timer
-	const lapsed = new Promise((_, fail) => (timer = setTimeout(() => fail(new Error(`${what} gave no answer in ${ms / 1000} s`)), ms)))
-	return Promise.race([promise, lapsed]).finally(() => clearTimeout(timer))
+// A page's picture, kept beside the browser as `name` (given a few seconds: a page stuck answers none); answers where,
+// or none (none too for a page not opened yet: what failed before it is what is said).
+async function keepPicture(page, name) {
+	if (!page) return null
+	const shot = await within(page.send("Page.captureScreenshot", {format: "png"}), 10_000, "the page's picture").catch(() => null)
+	if (!shot) return null
+	const file = join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), name)
+	mkdirSync(dirname(file), {recursive: true})
+	writeFileSync(file, Buffer.from(shot.data, "base64"))
+	return file
 }
+
 
 // Waits until the machine is quiet: other work (a build, a training's checks) busy with less than one processor and a
 // half, twice running over three seconds, so a training that holds one processor for hours (as a card's does) never
@@ -484,11 +494,8 @@ async function test(page, name, body) {
 		// (Each look given a few seconds: a page stuck answers none.)
 		const words = await within(page.eval(`document.body.innerText`), 10_000, "the page").catch(() => "")
 		console.error(`  the page said:\n    ${String(words).trim().split("\n").filter(Boolean).slice(0, 30).join("\n    ")}`)
-		const shot = await within(page.send("Page.captureScreenshot", {format: "png"}), 10_000, "the page's picture").catch(() => null)
-		if (shot) {
-			const file = join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure.png")
-			mkdirSync(dirname(file), {recursive: true})
-			writeFileSync(file, Buffer.from(shot.data, "base64"))
+		const file = await keepPicture(page, "e2e-failure.png")
+		if (file) {
 			console.error(`  its picture: ${file}`)
 		}
 	} finally {
@@ -1628,8 +1635,7 @@ async function steps(page) {
 			assert.equal(await page.eval(`document.querySelector('[data-e2e="bo"]').classList.contains("unread")`), false, "Bo's conversation unread after a reload")
 		} catch (e) {
 			// (Bo's page too, to see what Bo saw.)
-			const shot = await bo.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
-			if (shot) writeFileSync(join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure-bo.png"), Buffer.from(shot.data, "base64"))
+			await keepPicture(bo, "e2e-failure-bo.png")
 			throw e
 		}
 	})
@@ -1699,8 +1705,7 @@ async function steps(page) {
 			const gone = await page.eval(`fetch("/api/calls/ice").then((r) => r.status)`)
 			assert.equal(gone, 200, "the call's servers are asked for")
 		} catch (e) {
-			const shot = await bo.send("Page.captureScreenshot", {format: "png"}).catch(() => null)
-			if (shot) writeFileSync(join(process.env.POLYBIUS_E2E_OUT || join(repo, "target"), "e2e-failure-bo.png"), Buffer.from(shot.data, "base64"))
+			await keepPicture(bo, "e2e-failure-bo.png")
 			throw e
 		} finally {
 			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
