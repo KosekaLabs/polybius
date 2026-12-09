@@ -5714,6 +5714,31 @@
 		border-radius: calc(var(--radius) - var(--space));
 	}
 
+	/* An agent's question on its card: its words, then its prepared answers, each a toggle button as anywhere else
+	   (on, it shows as every pressed toggle does), wrapping onto as many lines as they need. Its words keep the
+	   card's inset for text; the answers, being shapes, stay at the padding. */
+	.request-question {
+		display: grid;
+		gap: var(--space-1-3);
+	}
+
+	.request-question > p {
+		padding-inline: var(--space);
+	}
+
+	.answer-choices {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-1-3);
+	}
+
+	.answer-choice {
+		height: auto;
+		min-height: 1.875rem;
+		padding-block: var(--space-1-3);
+		white-space: normal;
+	}
+
 	.pull-state {
 		display: inline-flex;
 		flex-shrink: 0;

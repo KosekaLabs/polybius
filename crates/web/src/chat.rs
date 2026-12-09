@@ -446,7 +446,9 @@ type Receipts = ReadSignal<HashMap<Id, Vec<ReadMark>>>;
 /// open, or the conversation.
 fn find_message(store: Store, id: Id, in_thread: bool) -> Option<Message> {
     let pane = if in_thread { store.thread } else { store.conversation };
-    pane.messages.with(|list| list.iter().find(|m| m.id == id).cloned())
+    pane.messages
+        .with(|list| list.iter().find(|m| m.id == id).cloned())
+        .or_else(|| pane.docked.with(|docked| docked.iter().find(|m| m.id == id).cloned()))
 }
 
 /// One message, as a conversation or a thread shows it. `with_header` shows its author's picture, name and time (the
@@ -825,7 +827,7 @@ fn message_view(
         },
         None if initial.permission.is_some() => view! {
             (match permission.get_clone() {
-                Some(request) => crate::approvals::card(store, request, author, channel_id),
+                Some(request) => crate::approvals::card(store, request, author),
                 None => view! {},
             })
         },
@@ -1123,10 +1125,16 @@ struct Row {
     day: Option<String>,
 }
 
+/// Whether a message is a request that still waits: docked at the conversation's end (`Shown::docked`), not in its
+/// history, until it is decided or answered.
+fn waiting_request(message: &Message) -> bool {
+    message.permission.as_ref().is_some_and(|request| request.state == "pending")
+}
+
 fn rows(messages: &[Message]) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut previous: Option<&Message> = None;
-    for message in messages {
+    for message in messages.iter().filter(|m| !waiting_request(m)) {
         let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
         // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs), as does a
         // notice of Polybius's own, apart from what its agent says, and an update's, apart from what its starter says.
@@ -2003,10 +2011,31 @@ fn conversation_body(
                 )
                 (sending_view)
                 (drafts_view)
+                (requests_dock(store, editing, receipts))
             }
         }
         (back_to_latest(away, to_latest))
         (composer_view)
+    }
+}
+
+/// The requests still waiting in the conversation (`Shown::docked`), at its very end, after its latest messages and
+/// above the message box, however far back they were posted: each as its agent's message, with its card.
+fn requests_dock(store: Store, editing: Editing, receipts: Receipts) -> View {
+    let docked = store.conversation.docked;
+    let rows = create_memo(move || {
+        docked.with(|list| {
+            list.iter().map(|m| Row { message: m.clone(), with_header: true, day: None }).collect::<Vec<_>>()
+        })
+    });
+    view! {
+        div(class="requests-dock") {
+            Keyed(
+                list=rows,
+                view=move |row| row_view(store, row, false, editing, receipts),
+                key=|row| row.message.id,
+            )
+        }
     }
 }
 

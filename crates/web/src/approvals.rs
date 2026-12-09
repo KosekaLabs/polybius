@@ -6,7 +6,7 @@
 //! decides it, however far back in the conversation it is, and every page showing it changes as soon as one does.
 //! (Cards from before that rule may say they expired: they stay so.)
 
-use polybius_protocol::{Decide, HeldCommits, Id, PermissionRequest, TerminalRead, access::Act};
+use polybius_protocol::{AnswerQuestions, Decide, HeldCommits, Id, PermissionRequest, PickAnswers, TerminalRead};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -20,22 +20,24 @@ use crate::{
 /// A request's card (it looks like a pull request's): what the agent wants to do, Approve and Deny for whoever may
 /// decide (the workspace's `AGENTS.md` or held commits: the heads; a channel's `AGENTS.md`: its leads and the heads) for
 /// as long as it waits, and whom it waits for; then who decided, and when. `author`: the agent who asks (the card's
-/// message's author); `channel`: the conversation the card is in.
-pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -> View {
+/// message's author).
+pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     let id = request.id;
     let me = store.me.with_untracked(Clone::clone);
-    // (A proposal for the workspace's instructions, shown as its diff: its cards from before heads say `admin`.)
-    let proposal = request.terminal.is_none()
-        && request.authorship.is_none()
-        && (request.deciders == "admin" || request.tool == "AGENTS.md");
+    // (A proposal for an `AGENTS.md`, shown as its diff: its cards from before kinds were said tell it by their tool,
+    // and those from before heads say `admin`.)
+    let proposal = matches!(request.kind.as_str(), "instructions" | "channel-instructions")
+        || (request.terminal.is_none()
+            && request.authorship.is_none()
+            && (request.deciders == "admin" || request.tool == "AGENTS.md"));
     let leads = request.deciders == "leads";
     let pending = request.state == "pending";
-    let may = if leads {
-        untrack(|| store.may_in(Act::DecideChannelInstructions, channel))
-    } else {
-        store.may_untracked(Act::DecideForHeads)
-    };
-    let may_decide = pending && may && me.as_ref().is_some_and(|u| !u.is_agent);
+    // (The server says whether the person it is shown to may decide it: the people it waits on, and the heads for
+    // what is theirs. An agent never decides.)
+    let may_decide = pending && request.may_decide && me.as_ref().is_some_and(|u| !u.is_agent);
+    if request.kind == "questions" {
+        return questions_card(store, request, may_decide);
+    }
     let busy = create_signal(false);
     let decide = move |allow: bool| {
         busy.set(true);
@@ -57,7 +59,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
         "expired" => ("pull-state closed", "clock-circle", tr("Expired")),
         "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
         "replaced" => ("pull-state closed", "refresh-circle", tr("Replaced")),
-        _ => ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting")),
+        _ => waiting_state(),
     };
     let buttons = if may_decide {
         view! {
@@ -112,8 +114,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
         "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
-        _ if leads => tr("Waiting for one of the channel's leads, or a head. It stays open until one decides.").to_owned(),
-        _ => tr("Waiting for a head. It stays open until one decides.").to_owned(),
+        _ => waiting_for(store, &request, leads),
     };
     // A proposal reads as its diff; anything else, exactly as it would have run.
     let what = if request.summary.is_empty() {
@@ -153,6 +154,165 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
             (what)
             p(class="text-sm text-muted") { (said) " " span(class="text-xs text-faint") { "(" (tool) ")" } }
             (buttons)
+        }
+    }
+}
+
+/// A waiting request's state, as every kind of card shows it.
+fn waiting_state() -> (&'static str, &'static str, &'static str) {
+    ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting"))
+}
+
+/// Whom a waiting request waits for, as every kind of card says it: the people it is shown to (each in their direct
+/// conversation with the agent: "you" to the one reading, when it waits on them alone), or, on cards from before those
+/// were said, who may decide.
+fn waiting_for(store: Store, request: &PermissionRequest, leads: bool) -> String {
+    let me = store.me.with_untracked(|me| me.as_ref().map(|u| u.display_name.clone()));
+    match request.targets.as_slice() {
+        [] if leads => tr("Waiting for one of the channel's leads, or a head. It stays open until one decides.").to_owned(),
+        [] => tr("Waiting for a head. It stays open until one decides.").to_owned(),
+        [one] if me.as_deref() == Some(one.as_str()) => {
+            tr("Waiting for you. It stays here, at the end of the conversation, until it is decided.").to_owned()
+        }
+        [one] => trf(
+            "Waiting for {name}. It stays here, at the end of the conversation, until it is decided.",
+            &[("name", one)],
+        ),
+        targets => trf(
+            "Waiting for {names}. It stays here, at the end of the conversation, until one of them decides, for all.",
+            &[("names", &names_in_words(targets))],
+        ),
+    }
+}
+
+/// An agent's questions (or suggestions), each with its prepared answers: whoever it waits on picks theirs (kept as
+/// they go, on every device, until they send them), then sends them all at once; the first to send answers for
+/// everyone it was asked of, and every copy then shows who answered, and what.
+fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) -> View {
+    let id = request.id;
+    let picked = create_signal(request.questions.iter().map(|q| q.picked.clone()).collect::<Vec<Vec<u32>>>());
+    let busy = create_signal(false);
+    let pick = move |question: usize, choice: u32, multiple: bool| {
+        let mut now = picked.get_clone_untracked();
+        let Some(chosen) = now.get_mut(question) else { return };
+        if multiple {
+            if let Some(at) = chosen.iter().position(|c| *c == choice) {
+                chosen.remove(at);
+            } else {
+                chosen.push(choice);
+                chosen.sort_unstable();
+            }
+        } else {
+            *chosen = vec![choice];
+        }
+        let body = PickAnswers { question: question as u32, picked: chosen.clone() };
+        picked.set(now);
+        spawn_local(async move {
+            if let Err(e) = api::put::<PermissionRequest>(&format!("/api/agent/requests/{id}/picked"), &body).await {
+                store.fail(e);
+            }
+        });
+    };
+    let complete = move || picked.with(|p| p.iter().all(|chosen| !chosen.is_empty()));
+    let send = move |_| {
+        busy.set(true);
+        let body = AnswerQuestions { answers: picked.get_clone_untracked() };
+        spawn_local(async move {
+            let answered = api::post::<PermissionRequest>(&format!("/api/agent/requests/{id}/answer"), &body).await;
+            if busy.is_alive() {
+                busy.set(false);
+            }
+            match answered {
+                Ok(request) => store.card_decided(&request),
+                Err(e) => store.fail(e),
+            }
+        });
+    };
+    let (class, state_icon, state) = match request.state.as_str() {
+        "answered" => ("pull-state merged", "check-circle", tr("Answered")),
+        "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
+        _ => waiting_state(),
+    };
+    let questions = request
+        .questions
+        .iter()
+        .enumerate()
+        .map(|(at, question)| {
+            let multiple = question.multiple;
+            let hint = if multiple { tr("Pick any that apply.") } else { tr("Pick one.") };
+            let choices = question
+                .choices
+                .iter()
+                .enumerate()
+                .map(|(n, words)| {
+                    let n = n as u32;
+                    let on = move || picked.with(|p| p.get(at).is_some_and(|chosen| chosen.contains(&n)));
+                    let glyph = move || match (multiple, on()) {
+                        (true, true) => "check-square",
+                        (true, false) => "stop",
+                        (false, true) => "record-circle",
+                        (false, false) => "record",
+                    };
+                    let words = words.clone();
+                    view! {
+                        button(
+                            r#type="button",
+                            class="btn btn-small btn-glass btn-toggle answer-choice",
+                            aria-pressed=move || on().to_string(),
+                            disabled=move || !may_answer || busy.get(),
+                            on:click=move |_| pick(at, n, multiple),
+                        ) {
+                            (move || icon(glyph(), "h-4 w-4 flex-none"))
+                            span(class="min-w-0 text-left") { (words.clone()) }
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let choices = View::from(choices);
+            let text = question.text.clone();
+            view! {
+                div(class="request-question") {
+                    p(class="text-sm font-medium text-text") { (text) }
+                    (if may_answer { view! { p(class="text-xs text-muted") { (hint) } } } else { view! {} })
+                    div(class="answer-choices") { (choices) }
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    let questions = View::from(questions);
+    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
+    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
+    let said = match request.state.as_str() {
+        "answered" => trf("Answered by {name}{when}.", &[("name", &by), ("when", &when)]),
+        "outdated" => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
+        _ => waiting_for(store, &request, false),
+    };
+    let foot = if may_answer {
+        view! {
+            div(class="flex flex-wrap items-center gap-1/2") {
+                button(
+                    r#type="button",
+                    class="btn btn-small btn-primary",
+                    disabled=move || busy.get() || !complete(),
+                    on:click=send,
+                ) {
+                    (icon("check-circle", "h-4 w-4")) (tr("Send the answers"))
+                }
+            }
+        }
+    } else {
+        view! {}
+    };
+    let title = request.action.clone();
+    view! {
+        div(class="pull-card") {
+            div(class="flex flex-wrap items-center gap-1") {
+                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+                span(class=class) { (icon(state_icon, "h-3.5 w-3.5")) (state) }
+            }
+            (questions)
+            p(class="text-sm text-muted") { (said) }
+            (foot)
         }
     }
 }
@@ -292,8 +452,7 @@ fn held_card(
             }
         }
         "outdated" => trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)]),
-        _ if leads => tr("Waiting for one of the channel's leads, or a head. It stays open until one decides.").to_owned(),
-        _ => tr("Waiting for a head. It stays open until one decides.").to_owned(),
+        _ => waiting_for(store, request, leads),
     };
     // (Held for their authorship, and changing an `AGENTS.md` too: said beside.)
     let also = if !leads && !held.instructions.is_empty() {
