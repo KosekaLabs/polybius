@@ -2135,6 +2135,16 @@ async function steps(page) {
 			// It plays, and the page is loaded again while it does: the place it had reached is kept all the same (sent
 			// as the page hides and goes, in requests that outlive it; one cut off is no error of the app's).
 			await page.eval(`${sent(id)}[0].setAttribute("data-e2e", "ogg")`)
+			// (The press's events, as the page saw them, before anything else and after everything else: said with a
+			// failure, they tell a press lost from one the app did not act on.)
+			await page.eval(`(() => {
+				window.e2ePress = []
+				const note = (phase) => (e) => window.e2ePress.push([phase, e.type, e.target?.className || e.target?.tagName, e.defaultPrevented ? "prevented" : ""].filter(Boolean).join(" "))
+				for (const type of ["pointerdown", "pointerup", "click"]) {
+					document.addEventListener(type, note("in"), true)
+					document.addEventListener(type, note("out"))
+				}
+			})()`)
 			await page.click('[data-e2e="ogg"] .voice-chip-play')
 			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play").catch(async (error) => {
 				// (What the engine makes of the file, said with the failure: what to fix is then known.)
@@ -2149,6 +2159,11 @@ async function steps(page) {
 						const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
 						seen.hit = hit ? (play.contains(hit) ? "the play button" : hit.tagName + "." + String(hit.className)) : "nothing"
 					}
+					const chip = document.querySelector('[data-e2e="ogg"]')
+					if (chip) {
+						Object.assign(seen, {from: [chip.dataset.channel ?? "none", chip.dataset.author ?? "none"].join("/"), live: !!chip.closest(".pbx, .draft-live"),
+							gliding: !!document.querySelector("[data-gliding]"), press: window.e2ePress})
+					}
 					const voice = window.polybiusVoice?.create()
 					if (voice) {
 						seen.player = {src: voice._src.slice(-12), paused: voice._paused, starting: voice._starting, loaded: voice._loaded,
@@ -2162,6 +2177,12 @@ async function steps(page) {
 							await new Promise((done) => setTimeout(done, 500))
 							voice._node.port.removeEventListener("message", listen)
 							Object.assign(seen.player, {advances: voice._node.context.currentTime > from, reports: heard.length, last: heard.at(-1) ?? null})
+						}
+						// (Pressed again, by the page itself: whether the app acts on a press that surely reaches it.)
+						if (play && !voice._src) {
+							play.click()
+							await new Promise((done) => setTimeout(done, 300))
+							seen.again = {src: voice._src.slice(-12), playing: !!chip?.hasAttribute("data-playing")}
 						}
 					}
 					const context = new AudioContext()
