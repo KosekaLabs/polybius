@@ -57,9 +57,12 @@ pub mod kind {
     pub const ERROR: &str = "error";
     /// A ticket added, moved, edited, started, waiting, done or dropped (see `tickets`).
     pub const TICKET: &str = "ticket";
+    /// A channel's code published or refused, its publication turned on or off or sent elsewhere, and commits found in
+    /// a repository it publishes to that Polybius did not push (see `mirror`).
+    pub const PUBLISHING: &str = "publishing";
     /// Every kind, as the tools list them.
-    pub const ALL: [&str; 13] =
-        [NOTE, WORK, NOTICE, COMMITS, CARD, SERVER, SESSION, WAKE, VOICE, PEOPLE, SETTINGS, ERROR, TICKET];
+    pub const ALL: [&str; 14] =
+        [NOTE, WORK, NOTICE, COMMITS, CARD, SERVER, SESSION, WAKE, VOICE, PEOPLE, SETTINGS, ERROR, TICKET, PUBLISHING];
 }
 
 /// A log: the workspace's, or a channel's (a direct conversation's entries go into the workspace's).

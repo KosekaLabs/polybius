@@ -12,7 +12,7 @@ The Repo pane, beside the conversation (the Repo button in a channel's header), 
 
 ## Branches
 
-The main branch carries the work. People's changes from the browser go to a branch, or to a new branch proposed for review. An agent's local branch `design/<name>` comes into the channel's branch of the same name (made, then moved forward only), never onto its main branch: work kept there to try or review reaches the main branch through a merge. To try such a version of a program before it is merged, run it apart from the official one: an agent starts it as a job, on a port of its own, from its copy of that branch. Polybius never rewrites a channel's history: what comes in only moves a branch forward, or makes a new branch.
+The main branch carries the work. People's changes from the browser go to a branch, or to a new branch proposed for review. An agent's local branch `design/<name>` comes into the channel's branch of the same name (made, then moved forward only), never onto its main branch: work kept there to try or review reaches the main branch through a merge. A local branch `candidate/<name>` comes in the same way: a change on its way to going live, for the project's checks to run on first (its CI, on the published copy, when the channel publishes candidate branches), merged into the main branch once they pass. To try such a version of a program before it is merged, run it apart from the official one: an agent starts it as a job, on a port of its own, from its copy of that branch. Polybius never rewrites a channel's history: what comes in only moves a branch forward, or makes a new branch.
 
 ## Pull requests
 

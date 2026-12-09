@@ -1,11 +1,13 @@
-//! The agent's design branches: work on another version of a project (a new look, a new feature), kept beside its main
-//! branch for the team to try or review before it is merged. The agent makes one in its copy as a local branch
-//! `design/<name>` (from the main branch as it came in), commits there, and goes back to the main branch; as its work
-//! comes in, each such branch comes into the channel's repository onto the branch of the same name: made there the
-//! first time, then moved forward only (never forced: a branch that moved elsewhere meanwhile is left as it is, and the
-//! agent told so). Its commits are checked and signed as those that come onto the main branch are (see `authorship` and
-//! `signed`); commits held for a head's decision wait on a branch of their own, as any. The main branch never takes a
-//! design branch's commits but through a merge someone asks for (a pull request).
+//! The agent's shared branches, kept beside its main branch: a design branch (`design/<name>`) holds another version of
+//! a project (a new look, a new feature) for the team to try or review before it is merged; a candidate branch
+//! (`candidate/<name>`) holds a change on its way to going live, for its checks (a project's CI, on the published copy)
+//! to run on before it is merged. The agent makes one in its copy as a local branch (from the main branch as it came
+//! in), commits there, and goes back to the main branch; as its work comes in, each such branch comes into the
+//! channel's repository onto the branch of the same name: made there the first time, then moved forward only (never
+//! forced: a branch that moved elsewhere meanwhile is left as it is, and the agent told so). Its commits are checked and
+//! signed as those that come onto the main branch are (see `authorship` and `signed`); commits held for a head's
+//! decision wait on a branch of their own, as any. The main branch never takes a shared branch's commits but through a
+//! merge someone asks for (a pull request), or the agent makes once a candidate's checks passed.
 
 use std::path::Path as FsPath;
 
@@ -20,12 +22,12 @@ use crate::{
     repos::{Identity, is_object_id},
 };
 
-/// What a design branch's name starts with.
-pub(super) const PREFIX: &str = "design/";
-/// The longest name a design branch may have, after its prefix.
+/// What a shared branch's name starts with: a design branch's, a candidate branch's.
+pub(super) const PREFIXES: [&str; 2] = ["design/", "candidate/"];
+/// The longest name a shared branch may have, after its prefix.
 const LONGEST: usize = 48;
 
-/// Whether `name` (after the prefix) may name a design branch that comes in: letters, digits, `-`, `_` and `.` (never
+/// Whether `name` (after the prefix) may name a shared branch that comes in: letters, digits, `-`, `_` and `.` (never
 /// first, never two in a row), not too long. A branch whose name is not one stays in the copy.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -35,41 +37,37 @@ fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// The design branches in a copy, with the commit each is at: `design/<name>`, its name a valid one.
+/// The shared branches in a copy, with the commit each is at: `design/<name>` or `candidate/<name>`, its name a valid
+/// one.
 async fn designs_in(state: &AppState, copy: &Copy) -> Vec<(String, String)> {
-    let listed = copy_git(
-        state,
-        &copy.path,
-        None,
-        &["for-each-ref", "--format=%(refname:strip=2) %(objectname)", &format!("refs/heads/{PREFIX}")],
-        &[],
-    )
-    .await
-    .unwrap_or_default();
+    let mut args = vec!["for-each-ref".to_owned(), "--format=%(refname:strip=2) %(objectname)".to_owned()];
+    args.extend(PREFIXES.iter().map(|prefix| format!("refs/heads/{prefix}")));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let listed = copy_git(state, &copy.path, None, &args, &[]).await.unwrap_or_default();
     branches_in(&listed)
 }
 
-/// The design branches `git for-each-ref` listed (`design/<name> <commit>` a line), those with a valid name.
+/// The shared branches `git for-each-ref` listed (`design/<name> <commit>` a line), those with a valid name.
 fn branches_in(listed: &str) -> Vec<(String, String)> {
     listed
         .lines()
         .filter_map(|line| {
             let (branch, commit) = line.trim().split_once(' ')?;
-            let name = branch.strip_prefix(PREFIX)?;
+            let name = PREFIXES.iter().find_map(|prefix| branch.strip_prefix(prefix))?;
             (valid_name(name) && is_object_id(commit)).then(|| (branch.to_owned(), commit.to_owned()))
         })
         .collect()
 }
 
-/// Whether the copy has its design branch checked out (`HEAD` names a `design/` branch): then its main branch's commits
-/// are its main branch's, not `HEAD`'s.
+/// Whether the copy has a shared branch checked out (`HEAD` names a `design/` or a `candidate/` branch): then its main
+/// branch's commits are its main branch's, not `HEAD`'s.
 pub(super) async fn on_a_design(state: &AppState, copy: &Copy) -> bool {
-    copy_git(state, &copy.path, None, &["symbolic-ref", "--quiet", "HEAD"], &[])
-        .await
-        .is_ok_and(|head| head.trim().starts_with(&format!("refs/heads/{PREFIX}")))
+    copy_git(state, &copy.path, None, &["symbolic-ref", "--quiet", "HEAD"], &[]).await.is_ok_and(|head| {
+        head.trim().strip_prefix("refs/heads/").is_some_and(|branch| PREFIXES.iter().any(|p| branch.starts_with(p)))
+    })
 }
 
-/// Brings each design branch of the copy in (see the top): what it said of each that came in or could not.
+/// Brings each shared branch of the copy in (see the top): what it said of each that came in or could not.
 pub(super) async fn bring_in(state: &AppState, copy: &Copy, me: &User, asker: Option<&User>) -> Vec<Words> {
     let mut said = Vec::new();
     for (branch, tip) in designs_in(state, copy).await {
@@ -91,7 +89,7 @@ pub(super) async fn bring_in(state: &AppState, copy: &Copy, me: &User, asker: Op
     said
 }
 
-/// Brings one design branch in, at `tip` in the copy. Answers what it said, if anything came in.
+/// Brings one shared branch in, at `tip` in the copy. Answers what it said, if anything came in.
 async fn bring_in_one(
     state: &AppState,
     copy: &Copy,
@@ -132,7 +130,7 @@ async fn bring_in_one(
     let _held = lock.lock().await;
     let before = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let theirs = before.get(&full).map(|(_, commit)| commit.clone());
-    let incoming = "refs/polybius/agent-incoming-design";
+    let incoming = "refs/polybius/agent-incoming-shared";
     let fetched = state
         .git
         .run(&repo, &["fetch", "--quiet", "--no-tags", &outgoing_text, &format!("+{full}:{incoming}")], None, 4096)
@@ -226,7 +224,7 @@ async fn land(
     Ok((said, Some(signed_tip)))
 }
 
-/// Brings the copy's design branch level with what it became in the channel (`now`, the same files, signed): the
+/// Brings the copy's shared branch level with what it became in the channel (`now`, the same files, signed): the
 /// copy takes it, and its branch moves there if it is still at `was`.
 async fn level(state: &AppState, copy: &Copy, repo: &FsPath, branch: &str, was: &str, now: &str) {
     if was == now {
@@ -265,5 +263,15 @@ mod tests {
         let listed = format!("design/sidebar {a}\ndesign/a b {a}\ndesign/.x {a}\ndesign/ok nothing\n");
         assert_eq!(branches_in(&listed), [("design/sidebar".to_owned(), a.clone())]);
         assert!(branches_in("").is_empty());
+    }
+
+    #[test]
+    fn candidate_branches_come_in_as_design_branches_do() {
+        let a = "a".repeat(40);
+        let listed = format!("candidate/round-7 {a}\ncandidate/a/b {a}\nwip/x {a}\ndesign/look {a}\n");
+        assert_eq!(
+            branches_in(&listed),
+            [("candidate/round-7".to_owned(), a.clone()), ("design/look".to_owned(), a.clone())]
+        );
     }
 }

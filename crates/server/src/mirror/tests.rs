@@ -246,15 +246,15 @@ async fn the_first_publication_is_confirmed_by_an_admin_then_it_goes_on_by_itsel
     let public = remote(&data);
     aim(&state, ada, &public).await;
 
-    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains("off"));
+    assert!(publish(&state, &channel, By::CommandLine, true, None).await.unwrap_err().contains("off"));
     change(&state, c(1), &standing(&state, ada).await, &EditMirror { on: Some(true), ..EditMirror::default() }).await.unwrap();
     // Asked by no one who may confirm it, the first is refused; a head or an admin confirms it with the number of
     // commits.
-    assert!(publish(&state, &channel, false, None).await.unwrap_err().contains("admin"));
-    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains("it pushes 3 commits"));
-    assert!(publish(&state, &channel, true, Some(9)).await.unwrap_err().contains("look at the dry run again"));
+    assert!(publish(&state, &channel, By::CommandLine, false, None).await.unwrap_err().contains("admin"));
+    assert!(publish(&state, &channel, By::CommandLine, true, None).await.unwrap_err().contains("it pushes 3 commits"));
+    assert!(publish(&state, &channel, By::CommandLine, true, Some(9)).await.unwrap_err().contains("look at the dry run again"));
     assert_eq!(run(&public, &["for-each-ref"]), "", "nothing went out yet");
-    let said = publish(&state, &channel, true, Some(3)).await.unwrap();
+    let said = publish(&state, &channel, By::CommandLine, true, Some(3)).await.unwrap();
     assert_eq!(said, format!("Published 3 commits to {} (dev, v1).", public.display()));
     let plan_tip = run(&state.layout.mirror_repository(&channel).unwrap(), &["rev-parse", "dev"]);
     assert_eq!(run(&public, &["for-each-ref", "--format=%(refname)"]), "refs/heads/dev\nrefs/heads/v1");
@@ -285,10 +285,10 @@ async fn the_first_publication_is_confirmed_by_an_admin_then_it_goes_on_by_itsel
     // Notes alone: nothing new goes out.
     commit(&work, &[("Log.md", Some("Even more.\n"))], "docs: log", ("Cy", &format!("cy@{host}")), None);
     push_in(&work, &["dev"]);
-    assert!(publish(&state, &channel, false, None).await.unwrap().starts_with("Nothing new to publish"));
+    assert!(publish(&state, &channel, By::CommandLine, false, None).await.unwrap().starts_with("Nothing new to publish"));
     assert_eq!(run(&public, &["rev-parse", "dev"]), tip);
     // Once published there, a head may publish again.
-    assert!(publish(&state, &channel, false, None).await.is_ok());
+    assert!(publish(&state, &channel, By::CommandLine, false, None).await.is_ok());
 
     // Another repository, set by a head: off again, and its first publication is an admin's again.
     let elsewhere = remote(&data.join("elsewhere"));
@@ -314,7 +314,7 @@ async fn the_scan_refuses_a_leak_and_the_heads_are_told() {
     change(&state, c(1), &admin, &EditMirror { on: Some(true), words: Some(vec!["Garden".into()]), ..EditMirror::default() })
         .await
         .unwrap();
-    publish(&state, &channel, true, Some(3)).await.unwrap();
+    publish(&state, &channel, By::CommandLine, true, Some(3)).await.unwrap();
     let tip = run(&public, &["rev-parse", "dev"]);
 
     let token = format!("GITHUB_TOKEN=ghp_{}0123456789", "abcdefghij".repeat(2));
@@ -611,7 +611,7 @@ async fn pushes_trust_only_the_known_host_key() {
     assert!(remote_of(&state.layout, "https://github.com/Org/site").is_err());
     let mut settings = settings_of(&state, c(1)).await;
     assert!(ssh_command(&state.layout, c(1), "github.com", &settings).unwrap_err().contains("deploy key"));
-    make_key(&state, &channel).await.unwrap();
+    make_key(&state, &channel, "Ada").await.unwrap();
     let command = ssh_command(&state.layout, c(1), "github.com", &settings).unwrap();
     for part in ["-o IdentitiesOnly=yes", "-o StrictHostKeyChecking=yes", "-o BatchMode=yes", "-F /dev/null"] {
         assert!(command.contains(part), "{command}");
@@ -723,7 +723,7 @@ async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes(
     assert_eq!(plan.exempt, ["src/secrets_test.rs", "garden: NOTICE", "ada@*: NOTICE"]);
     assert!(plan.exempt_new);
     assert_eq!(plan.files, ["NOTICE", "src/main.rs", "src/secrets_test.rs"], "the file itself never goes out");
-    publish(&state, &channel, true, Some(1)).await.unwrap();
+    publish(&state, &channel, By::CommandLine, true, Some(1)).await.unwrap();
     assert!(!dry_run(&state, &channel).await.unwrap().exempt_new, "an admin published with it");
 
     // Elsewhere, the word and the address are still refused; and so is the token outside the files let through.
@@ -764,10 +764,10 @@ async fn what_a_branch_lets_through_the_scan_waits_for_an_admin_when_it_changes(
     assert_eq!((plan.exempt.as_slice(), plan.exempt_new), (&["src/".to_owned()][..], true));
     // (A member may not; a head who is no admin does, as an admin does.)
     let member = access::may(&standing(&state, &users[1]).await, Act::AllowMirror, None);
-    assert!(!member && publish(&state, &channel, member, None).await.is_err());
+    assert!(!member && publish(&state, &channel, By::CommandLine, member, None).await.is_err());
     let cy = crate::auth::user_by_id(&state.db, users[2].id).await.unwrap().unwrap();
     assert!(!standing(&state, &cy).await.powers.admin);
-    publish(&state, &channel, access::may(&standing(&state, &cy).await, Act::AllowMirror, None), None).await.unwrap();
+    publish(&state, &channel, By::CommandLine, access::may(&standing(&state, &cy).await, Act::AllowMirror, None), None).await.unwrap();
     assert_ne!(run(&public, &["rev-parse", "dev"]), published);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
@@ -837,9 +837,9 @@ async fn a_base_is_checked_as_a_repository_s_address_is() {
     }
     assert!(clean_base(layout, "git@example.com:acme/site.git").unwrap_err().english().contains("one repository's address"));
     // Kept only when it is good.
-    assert!(matches!(set_base(&state, "https://example.com/acme/").await, Err(ApiError::BadRequest(_))));
+    assert!(matches!(set_base(&state, "https://example.com/acme/", COMMAND_LINE).await, Err(ApiError::BadRequest(_))));
     assert_eq!(base_of(&state).await, "");
-    assert_eq!(set_base(&state, "git@example.com:acme").await.unwrap(), ("git@example.com:acme/".to_owned(), Vec::new()));
+    assert_eq!(set_base(&state, "git@example.com:acme", COMMAND_LINE).await.unwrap(), ("git@example.com:acme/".to_owned(), Vec::new()));
     assert_eq!(base_of(&state).await, "git@example.com:acme/");
     assert_eq!(crate::db::setting(&state.db, "mirror_base").await.unwrap().as_deref(), Some("git@example.com:acme/"));
     // From the command line, the same: said, set, and none.
@@ -877,7 +877,7 @@ async fn with_a_base_every_channel_goes_under_it_by_its_repository_s_name() {
 
     // With a base: the base, the name its own name offers, `.git`.
     let (there, base) = place(&data, "one", &["site", "web"]);
-    set_base(&state, &base).await.unwrap();
+    set_base(&state, &base, COMMAND_LINE).await.unwrap();
     let site = format!("{base}site.git");
     let seen = seen_by(&state, ada).await;
     assert_eq!((seen.base.as_deref(), seen.suggested.as_str()), (Some(base.as_str()), "site"));
@@ -889,9 +889,9 @@ async fn with_a_base_every_channel_goes_under_it_by_its_repository_s_name() {
     change(&state, c(1), &head, &on).await.unwrap();
     assert_eq!(settings_of(&state, c(1)).await.repository, "site");
     by_itself(&state, c(1)).await;
-    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains(&format!("first publication to {site}")));
+    assert!(publish(&state, &channel, By::CommandLine, true, None).await.unwrap_err().contains(&format!("first publication to {site}")));
     assert_eq!(run(&there.join("site.git"), &["for-each-ref"]), "", "nothing went out yet");
-    let said = publish(&state, &channel, true, Some(3)).await.unwrap();
+    let said = publish(&state, &channel, By::CommandLine, true, Some(3)).await.unwrap();
     assert_eq!(said, format!("Published 3 commits to {site} (dev, v1)."));
     assert!(listing(&state).await.unwrap().contains(&format!("site ({}): on, to {site}; published", c(1))));
 
@@ -910,7 +910,7 @@ async fn with_a_base_every_channel_goes_under_it_by_its_repository_s_name() {
     assert_eq!((plan.remote.as_str(), plan.first), (web.as_str(), true));
 
     // The base cleared: its repository under it becomes its whole address.
-    assert_eq!(set_base(&state, "").await.unwrap().1, Vec::<Id>::new());
+    assert_eq!(set_base(&state, "", COMMAND_LINE).await.unwrap().1, Vec::<Id>::new());
     let settings = settings_of(&state, c(1)).await;
     assert_eq!((settings.remote.as_str(), settings.repository.as_str()), (web.as_str(), ""));
     drop(state);
@@ -950,21 +950,21 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
     let (second, second_base) = place(&data, "two", &["site", "docs"]);
     // The first base: the channel with an address of its own goes under it too, by the name its own name offers (its
     // address elsewhere, it is turned off).
-    let (_, off) = set_base(&state, &first_base).await.unwrap();
+    let (_, off) = set_base(&state, &first_base, COMMAND_LINE).await.unwrap();
     assert_eq!(off, [c(2)]);
     let docs = settings_of(&state, c(2)).await;
     assert_eq!((docs.remote.as_str(), docs.repository.as_str(), docs.on), ("", "docs", false));
     change(&state, c(1), &head, &on).await.unwrap();
-    publish(&state, &channel, true, Some(3)).await.unwrap();
+    publish(&state, &channel, By::CommandLine, true, Some(3)).await.unwrap();
     let tip = run(&first.join("site.git"), &["rev-parse", "dev"]);
     let Json(base) = base_view(State(state.clone()), Access { me: ada.clone(), standing: head }).await.unwrap();
     assert_eq!((base.base.as_str(), base.channels.as_slice()), (first_base.as_str(), &[c(1)][..]));
     // The same base again changes nothing.
-    assert_eq!(set_base(&state, &first_base).await.unwrap().1, Vec::<Id>::new());
+    assert_eq!(set_base(&state, &first_base, COMMAND_LINE).await.unwrap().1, Vec::<Id>::new());
     assert!(settings_of(&state, c(1)).await.on);
 
     // Another base: the channel turned on under it is turned off, each keeping its repository's name.
-    let (kept, off) = set_base(&state, &second_base).await.unwrap();
+    let (kept, off) = set_base(&state, &second_base, COMMAND_LINE).await.unwrap();
     assert_eq!((kept.as_str(), off.as_slice()), (second_base.as_str(), &[c(1)][..]));
     assert!(!settings_of(&state, c(1)).await.on);
     assert_eq!(settings_of(&state, c(2)).await.repository, "docs");
@@ -977,11 +977,11 @@ async fn a_change_of_the_base_turns_off_the_channels_under_it_until_confirmed_ag
     by_itself(&state, c(1)).await;
     assert!(read::<MirrorRun>(&state, &last_key(c(1))).await.unwrap().said.contains("to confirm"));
     let there = format!("{second_base}site.git");
-    assert!(publish(&state, &channel, true, None).await.unwrap_err().contains(&format!("first publication to {there}")));
+    assert!(publish(&state, &channel, By::CommandLine, true, None).await.unwrap_err().contains(&format!("first publication to {there}")));
     assert_eq!(run(&second.join("site.git"), &["for-each-ref"]), "", "nothing went to the new place by itself");
     let plan = dry_run(&state, &channel).await.unwrap();
     assert_eq!((plan.remote.as_str(), plan.first, plan.commits), (there.as_str(), true, 4));
-    publish(&state, &channel, true, Some(4)).await.unwrap();
+    publish(&state, &channel, By::CommandLine, true, Some(4)).await.unwrap();
     assert_eq!(run(&second.join("site.git"), &["rev-list", "--count", "dev"]), "4");
     assert_eq!(run(&first.join("site.git"), &["rev-parse", "dev"]), tip, "the place before is left as it was");
 
@@ -1017,7 +1017,7 @@ async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
     let ada = &users[0];
     let head = standing(&state, ada).await;
     let on = EditMirror { on: Some(true), ..EditMirror::default() };
-    set_base(&state, "git@example.com:acme").await.unwrap();
+    set_base(&state, "git@example.com:acme", COMMAND_LINE).await.unwrap();
     // While the workspace has no key, a channel under the base pushes with its own deploy key, as ever.
     assert_eq!(going(&state, &channel).await.key, Key::Channel);
     assert!(seen_by(&state, ada).await.workspace_key.is_none());
@@ -1069,7 +1069,7 @@ async fn the_workspace_s_key_pushes_only_for_the_channels_under_the_base() {
 
     // Without a base, a channel has its own address, its own deploy key and its own host key: neither the workspace's
     // key nor the base's host key is its.
-    set_base(&state, "").await.unwrap();
+    set_base(&state, "", COMMAND_LINE).await.unwrap();
     let own = EditMirror { remote: Some("git@other.example:ada/site.git".into()), ..EditMirror::default() };
     change(&state, c(1), &head, &own).await.unwrap();
     let apart = going(&state, &channel).await;
@@ -1205,4 +1205,207 @@ async fn a_given_repository_dry_run() {
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&public);
+}
+
+/// What the channel's log says of its publication: who, and what.
+async fn publishing_log(state: &AppState, channel: &Channel) -> Vec<(String, String)> {
+    let kinds = [crate::logbook::kind::PUBLISHING.to_owned()];
+    let span = crate::logbook::Span { from: 0, to: crate::db::now() + 60_000, kinds: &kinds, last: 1000 };
+    let entries = crate::logbook::read(state, &crate::logbook::Book::of(channel), &span, |_| true).await;
+    entries.into_iter().map(|e| (e.who, e.text)).collect()
+}
+
+/// How many times the heads were told of commits Polybius did not push.
+async fn told_of_foreign(state: &AppState) -> i64 {
+    let conn = state.db.conn().await;
+    let mut rows = conn
+        .query("SELECT COUNT(*) FROM messages WHERE body LIKE 'site''s repository on its host%did not push there%'", ())
+        .await
+        .unwrap();
+    rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+}
+
+#[tokio::test]
+async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_found() {
+    let (state, data, users, channel, host) = workspace("watched").await;
+    let ada = &users[0];
+    state.db.conn().await.execute("UPDATE users SET role = 'head' WHERE id = ?1", [crate::ids::u(3)]).await.unwrap();
+    let work = clone(&state, &data);
+    project(&work, &host);
+    push_in(&work, &["dev", "v1", "feature"]);
+    let public = remote(&data);
+    let public_path = public.to_string_lossy().into_owned();
+    aim(&state, ada, &public).await;
+
+    // Off: nothing goes out, whoever asks and however, and each refusal asked for is written in the log.
+    for by in [By::Person("Ada"), By::CommandLine, By::Itself] {
+        assert!(publish(&state, &channel, by, true, Some(3)).await.unwrap_err().contains("off"));
+    }
+    assert_eq!(run(&public, &["for-each-ref"]), "", "nothing went out");
+    let log = publishing_log(&state, &channel).await;
+    assert!(log.iter().any(|(who, text)| who == "Ada" && text.starts_with("Not published (by hand, in the app)")), "{log:?}");
+    // (Polybius on its own: once for a reason, not again for the same one.)
+    publish(&state, &channel, By::Itself, true, Some(3)).await.unwrap_err();
+    let on_its_own = publishing_log(&state, &channel).await.iter().filter(|(who, _)| who == "Polybius").count();
+    assert_eq!(on_its_own, 0, "the same reason as the last run's is not written again");
+
+    // An empty repository holds nothing foreign.
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.foreign.is_empty() && watched.problem.is_none(), "{watched:?}");
+    assert_eq!(watched.remote, public_path);
+
+    // Someone pushes by hand, its publication off: found, the heads told once, the log and the view say so.
+    run(&work, &["push", "--quiet", &public_path, "dev"]);
+    look(&state, &channel).await;
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert_eq!(watched.foreign.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["refs/heads/dev"]);
+    assert_eq!(watched.foreign[0].published, None);
+    let heads = crate::access::heads(&state.db).await.unwrap().len() as i64;
+    assert!(heads >= 1);
+    assert_eq!(told_of_foreign(&state).await, heads, "each head told once, not again at the second look");
+    let log = publishing_log(&state, &channel).await;
+    assert_eq!(log.iter().filter(|(_, text)| text.contains("holds what Polybius did not push there: branch dev at")).count(), 1, "{log:?}");
+    assert!(shown(&state, c(1)).await.unwrap().contains("did not push there: branch dev at"));
+    let seen = view_of(&state, &channel, &standing(&state, ada).await).await;
+    assert_eq!(seen.watched.map(|w| w.foreign.len()), Some(1));
+
+    // Taken away again: the log says the repository holds only what Polybius published.
+    run(&public, &["update-ref", "-d", "refs/heads/dev"]);
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.foreign.is_empty());
+    assert!(publishing_log(&state, &channel).await.iter().any(|(_, text)| text.contains("holds only what Polybius published there again")));
+
+    // Turned on and published by hand: the log says who and how, and what Polybius pushed is not foreign.
+    change(&state, c(1), &standing(&state, ada).await, &EditMirror { on: Some(true), ..EditMirror::default() }).await.unwrap();
+    publish(&state, &channel, By::Person("Ada"), true, Some(3)).await.unwrap();
+    let log = publishing_log(&state, &channel).await;
+    assert!(log.iter().any(|(who, text)| *who == ada.display_name && text == &format!("Turned its publication on, to {public_path}.")), "{log:?}");
+    assert!(log.iter().any(|(who, text)| who == "Ada" && text.starts_with("Published by hand, in the app. Published 3 commits")), "{log:?}");
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.foreign.is_empty(), "{watched:?}");
+    assert_eq!(told_of_foreign(&state).await, heads);
+    assert!(read::<Published>(&state, &trying_key(c(1))).await.is_none(), "a push that went through is no longer being tried");
+
+    // A push the host took though Polybius could not tell (git failed after, or its record could not be written): the
+    // look takes it for Polybius's own, records it, and tells no one.
+    let earlier = run(&public, &["rev-parse", "dev~1"]);
+    let trying = Published {
+        remote: public_path.clone(),
+        at: crate::db::now(),
+        branches: vec![PublishedBranch { name: "late".into(), commit: earlier.clone() }],
+        earlier: Vec::new(),
+    };
+    write(&state, &trying_key(c(1)), &trying).await.unwrap();
+    run(&public, &["update-ref", "refs/heads/late", &earlier]);
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.foreign.is_empty(), "{watched:?}");
+    let record = published_of(&state, c(1)).await.unwrap();
+    assert!(record.branches.iter().any(|b| b.name == "late" && b.commit == earlier), "{record:?}");
+    assert!(publishing_log(&state, &channel).await.iter().any(|(_, text)| text.contains("took Polybius's push of late after all")));
+    assert_eq!(told_of_foreign(&state).await, heads);
+
+    // A tag pushed by hand, a ref neither a branch nor a tag, and a published branch moved by hand: all found. With no
+    // agent to say it, no head can be told: the log says it once, and the heads are told at the next look that can.
+    let tip = run(&public, &["rev-parse", "dev"]);
+    run(&public, &["tag", "by-hand", "dev"]);
+    run(&public, &["update-ref", "refs/hidden/x", "dev"]);
+    run(&public, &["update-ref", "refs/heads/dev", "dev~1"]);
+    let agents = async |on: i64| {
+        let db = state.db.conn().await;
+        db.execute("UPDATE users SET is_agent = ?1 WHERE role = 'agent'", [on]).await.unwrap();
+    };
+    agents(0).await;
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    let names: Vec<&str> = watched.foreign.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["refs/heads/dev", "refs/hidden/x", "refs/tags/by-hand"]);
+    assert_eq!(watched.foreign[0].published.as_deref(), Some(tip.as_str()));
+    assert!(watched.untold);
+    assert_eq!(told_of_foreign(&state).await, heads);
+    agents(1).await;
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(!watched.untold);
+    assert_eq!(told_of_foreign(&state).await, 2 * heads);
+    look(&state, &channel).await;
+    assert_eq!(told_of_foreign(&state).await, 2 * heads, "told once");
+    let found = publishing_log(&state, &channel).await.iter().filter(|(_, text)| text.contains("tag by-hand")).count();
+    assert_eq!(found, 1, "the log says it once");
+
+    // Turned off: the log says so, with who.
+    change(&state, c(1), &standing(&state, ada).await, &EditMirror { on: Some(false), ..EditMirror::default() }).await.unwrap();
+    assert!(publishing_log(&state, &channel).await.iter().any(|(_, text)| text == "Turned its publication off."));
+
+    // The repository gone (deleted, made private, its key refused): a problem, never taken for "it holds nothing"; what
+    // was found before is kept, and shown with it.
+    std::fs::remove_dir_all(&public).unwrap();
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.problem.as_deref().is_some_and(|p| p.contains("neither its key nor anyone can see it")), "{watched:?}");
+    assert_eq!(watched.foreign.len(), 3);
+    assert!(shown(&state, c(1)).await.unwrap().contains("when it last could, it holds what Polybius did not push there"));
+    assert_eq!(told_of_foreign(&state).await, 2 * heads);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
+}
+
+#[test]
+fn what_polybius_did_not_push_is_told_apart_from_what_it_did() {
+    let published = Published {
+        remote: "r".into(),
+        at: 0,
+        branches: vec![
+            PublishedBranch { name: "dev".into(), commit: "a".into() },
+            PublishedBranch { name: "v1".into(), commit: "b".into() },
+        ],
+        earlier: Vec::new(),
+    };
+    let refs = vec![("refs/heads/dev".to_owned(), "a".to_owned()), ("refs/heads/main".to_owned(), "c".to_owned())];
+    let found = foreign(&refs, Some(&published));
+    assert_eq!(
+        found,
+        [
+            ForeignRef { name: "refs/heads/main".into(), commit: "c".into(), published: None },
+            ForeignRef { name: "refs/heads/v1".into(), commit: String::new(), published: Some("b".into()) },
+        ]
+    );
+    assert_eq!(foreign_words(&found[1]), "branch v1 is gone (Polybius published b)");
+    // Nothing published there: everything it holds is foreign.
+    assert_eq!(foreign(&refs, None).len(), 2);
+    // A long list names the first ones and counts the rest.
+    let many: Vec<ForeignRef> =
+        (0..25).map(|i| ForeignRef { name: format!("refs/tags/t{i}"), commit: "c".into(), published: None }).collect();
+    let listed = foreign_list(&many);
+    assert!(listed.contains("tag t19 at c") && !listed.contains("tag t20") && listed.ends_with("and 5 more"), "{listed}");
+}
+
+#[test]
+fn what_was_published_to_a_repository_before_another_is_kept() {
+    let branch = |commit: &str| vec![PublishedBranch { name: "dev".into(), commit: commit.into() }];
+    let first = recorded(None, "one", branch("a"));
+    let second = recorded(Some(first), "two", branch("b"));
+    assert_eq!(second.remote, "two");
+    assert_eq!(published_to(Some(&second), "one").map(|p| p.branches.clone()), Some(branch("a")));
+    assert_eq!(published_to(Some(&second), "two").map(|p| p.branches.clone()), Some(branch("b")));
+    assert!(published_to(Some(&second), "three").is_none());
+    // Back to the first: its record is the one published to now, and the second's is kept in its place.
+    let third = recorded(Some(second), "one", branch("c"));
+    assert_eq!(third.earlier.iter().map(|p| p.remote.as_str()).collect::<Vec<_>>(), ["two"]);
+    assert!(third.earlier.iter().all(|p| p.earlier.is_empty()));
+    // Nothing seen there: said as such, not as a repository holding only what Polybius published.
+    let watched = MirrorWatch { at: 0, remote: "r".into(), foreign: Vec::new(), problem: None, unseen: true, untold: false };
+    assert!(watched_words(&watched).contains("nothing there can be seen"));
+}
+
+#[test]
+fn a_repository_on_github_is_also_read_as_anyone_reads_it() {
+    assert_eq!(github_https("git@github.com:acme/site.git").as_deref(), Some("https://github.com/acme/site.git"));
+    assert_eq!(github_https("ssh://git@github.com/acme/site.git").as_deref(), Some("https://github.com/acme/site.git"));
+    assert_eq!(github_https("git@example.com:acme/site.git"), None);
+    assert_eq!(github_https("/srv/site.git"), None);
 }
