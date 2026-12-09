@@ -1225,6 +1225,16 @@ async fn told_of_foreign(state: &AppState) -> i64 {
     rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
 }
 
+async fn all_bodies(state: &AppState) -> Vec<String> {
+    let conn = state.db.conn().await;
+    let mut rows = conn.query("SELECT body FROM messages", ()).await.unwrap();
+    let mut out = vec![];
+    while let Some(row) = rows.next().await.unwrap() {
+        out.push(row.get::<String>(0).unwrap());
+    }
+    out
+}
+
 #[tokio::test]
 async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_found() {
     let (state, data, users, channel, host) = workspace("watched").await;
@@ -1262,7 +1272,7 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     assert_eq!(watched.foreign.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["refs/heads/dev"]);
     assert_eq!(watched.foreign[0].published, None);
-    assert_eq!(told_of_foreign(&state).await, 1);
+    assert_eq!(told_of_foreign(&state).await, 1, "{:?}", all_bodies(&state).await);
     let log = publishing_log(&state, &channel).await;
     assert_eq!(log.iter().filter(|(_, text)| text.contains("holds what Polybius did not push there: branch dev at")).count(), 1, "{log:?}");
     assert!(shown(&state, c(1)).await.unwrap().contains("did not push there: branch dev at"));

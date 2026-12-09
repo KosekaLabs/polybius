@@ -306,10 +306,10 @@ pub(crate) async fn tell_people(state: &AppState, people: &[Id], said: &Notice) 
         match direct {
             Ok((channel, _)) => {
                 if let Err(e) = crate::chat::post_notice(state, channel.id, agent, None, said).await {
-                    tracing::error!("Could not tell party {id} that the admins changed: {e:?}");
+                    tracing::error!("Could not tell party {id} something of Polybius's own: {e:?}");
                 }
             }
-            Err(e) => tracing::error!("Could not tell party {id} that the admins changed: {e:?}"),
+            Err(e) => tracing::error!("Could not tell party {id} something of Polybius's own: {e:?}"),
         }
     }
 }
