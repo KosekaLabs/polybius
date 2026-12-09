@@ -17,7 +17,8 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-/// How many recently opened files are kept per person (newest first).
+/// How many recently opened files are kept per person (newest first). Recents gather by themselves as files are
+/// opened, so the oldest go; pins are each one a person's own choice, kept until they unpin it, so none has a cap.
 const MAX_RECENT: usize = 50;
 /// Maximum length of a repository file path stored here.
 const MAX_PATH: usize = 512;
@@ -103,8 +104,14 @@ async fn notify(state: &AppState, user: &User) -> ApiResult<UserFiles> {
 
 /// Pins `(channel_id, path)` for `user`, broadcasts the change to all their devices, and returns their updated lists.
 pub(crate) async fn pin_for(state: &AppState, user: &User, channel_id: Id, raw_path: &str) -> ApiResult<UserFiles> {
-    let _channel = repo_channel(state, channel_id, user).await?;
+    // (Whether the file is there is looked at only once the channel is known to be theirs to read.)
+    let channel = repo_channel(state, channel_id, user).await?;
     let path = clean_path(raw_path)?;
+    let repo = state.git.path_of(channel_id);
+    let ran = async |args: &[&str]| state.git.run(&repo, args, None, 256).await.is_ok_and(|ran| ran.ok);
+    if ran(&["rev-parse", "--verify", "--quiet", "HEAD"]).await && !ran(&["cat-file", "-e", &format!("HEAD:{path}")]).await {
+        return Err(ApiError::BadRequest(format!("`{path}` was not found on #{}'s main branch.", channel.name)));
+    }
     {
         let conn = state.db.conn().await;
         let mut rows =

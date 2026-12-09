@@ -1213,7 +1213,8 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
         }
         "outdated" => {
             " If that work is still wanted, and you still work in that channel, merge what the branch holds now into \
-             your copy (`unmerged` names it), and commit."
+             your copy (`unmerged` names it), and commit: what it holds is checked again as it comes in, and waits for \
+             a new card if it must."
         }
         _ => "",
     };

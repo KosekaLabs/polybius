@@ -317,7 +317,7 @@ pub async fn told_for(
         (Some(asker), None) => (asker, None, None),
         (Some(asker), Some(request)) if crate::pending::followed_up(&state.db, agent.id, request).await => {
             let words = format!(
-                "It was set for @{}'s request of message {request}: what follows it up (`log`, `task`, `remember`, \
+                "It was set for @{}'s request of message {request}: what follows it up (`log`, `ticket`, `remember`, \
                  `forget`, `job`, `watch`) names it with `for` ({request}).",
                 asker.username
             );

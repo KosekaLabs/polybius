@@ -402,6 +402,7 @@
 	"Otherwise": "Sinon",
 	"Polybius cannot listen on port {port}: {e}.": "Polybius ne peut pas écouter sur le port {port} : {e}.",
 	"Polybius did not publish {channel}'s code: {problem}": "Polybius n’a pas publié le code de {channel} : {problem}",
+	"Polybius published only part of {channel}'s code: {problem}": "Polybius n’a publié qu’une partie du code de {channel} : {problem}",
 	"Polybius runs {version} already: there is nothing to update.": "Polybius est déjà en {version} : il n’y a rien à mettre à jour.",
 	"Polybius runs a build newer than {release}, the newest release of {version}: installing it would go back. To go back to it all the same, follow its tag (`polybius update follow {release}`), then update.": "Polybius tourne sur une version plus récente que {release}, la dernière version publiée de {version} : l’installer reviendrait en arrière. Pour y revenir malgré tout, suivez son tag (`polybius update follow {release}`), puis mettez à jour.",
 	"Port {port} is Polybius's own: choose another.": "Le port {port} est celui de Polybius : choisissez-en un autre.",

@@ -66,8 +66,8 @@ pub fn is_own(name: &str) -> bool {
 }
 
 /// The tool that starts a reviewer (see `run`): Polybius's harness's own, by the name Claude Code gives its subagents'
-/// tool, so Polybius counts it as one of the agent's subagents (its limit, and the review a task needs before it is
-/// closed, see `tasks`).
+/// tool, so Polybius counts it as one of the agent's subagents (its limit, and the review a ticket needs before it is
+/// closed, see `tickets`).
 pub const REVIEW: &str = "Agent";
 
 /// The tools a reviewer is given: those that only read (its commands too: only those proven to read, see

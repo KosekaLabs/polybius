@@ -946,25 +946,6 @@ async fn files_tool(state: &AppState, caller: &Caller, arguments: &Value) -> Res
             };
             let path = crate::user_files::clean_path(raw_path).map_err(failed)?;
             if action == "pin" {
-                let repo = state.git.path_of(channel.id);
-                if repo.is_dir() {
-                    let has_head = state
-                        .git
-                        .run(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"], None, 256)
-                        .await
-                        .is_ok_and(|ran| ran.ok);
-                    if has_head {
-                        let spec = format!("HEAD:{path}");
-                        let exists = state
-                            .git
-                            .run(&repo, &["cat-file", "-e", &spec], None, 256)
-                            .await
-                            .is_ok_and(|ran| ran.ok);
-                        if !exists {
-                            return Err(format!("`{path}` was not found on #{}'s main branch.", channel.name));
-                        }
-                    }
-                }
                 crate::user_files::pin_for(state, asker, channel.id, &path).await.map_err(failed)?
             } else {
                 crate::user_files::unpin_for(state, asker, channel.id, &path).await.map_err(failed)?

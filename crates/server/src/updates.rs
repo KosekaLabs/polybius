@@ -1128,46 +1128,22 @@ async fn release_target(state: &AppState, repository: &str, follow: &Follow, run
     Ok(Target { followed: release.tag.clone(), commit, origin: Origin::Release(release) })
 }
 
-/// Which of the five pre-live steps (`AGENTS.md`, "Before a change goes live") a channel's log records for a commit.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-struct PreLiveSteps {
-    ci: bool,
-    speed: bool,
-    migration: bool,
-    rehearsal: bool,
-    cleanup: bool,
-}
-
-impl PreLiveSteps {
-    fn or(self, other: Self) -> Self {
-        Self {
-            ci: self.ci || other.ci,
-            speed: self.speed || other.speed,
-            migration: self.migration || other.migration,
-            rehearsal: self.rehearsal || other.rehearsal,
-            cleanup: self.cleanup || other.cleanup,
-        }
-    }
-
-    fn missing(self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if !self.ci {
-            out.push("CI");
-        }
-        if !self.speed {
-            out.push("speed against the live version");
-        }
-        if !self.migration {
-            out.push("migration rehearsal");
-        }
-        if !self.rehearsal {
-            out.push("rehearsal");
-        }
-        if !self.cleanup {
-            out.push("cleanup");
-        }
-        out
-    }
+/// The steps an update waits for, as Polybius's default rules name them ("Before a change goes live" in
+/// `conduct/default.md`): each numbered step but the last, which comes after going live. One list, so a step added to
+/// the rules is one the update waits for.
+fn pre_live_steps() -> Vec<String> {
+    let section = crate::conduct::DEFAULT.split("## Before a change goes live").nth(1).unwrap_or_default();
+    let section = section.split("\n## ").next().unwrap_or_default();
+    let mut names: Vec<String> = section
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.split_once(". **")?;
+            number.trim().parse::<u32>().ok()?;
+            Some(rest.split_once(":**")?.0.trim().to_owned())
+        })
+        .collect();
+    names.pop();
+    names
 }
 
 /// The workspace and live channel whose bare repository `source` points to, if any (local developer-mode sources,
@@ -1226,49 +1202,38 @@ fn entry_cites_any(text: &str, hashes: &[String]) -> bool {
     !token.is_empty() && check(&token)
 }
 
-/// Which of the five pre-live steps `text` mentions; `"migration rehearsal"` (or `"migration-rehearsal"`) satisfies
-/// only migration, never rehearsal.
-fn steps_in_entry(text: &str) -> PreLiveSteps {
-    let cleaned: String = text
-        .chars()
-        .map(|c| {
-            let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_alphanumeric() || lower == '\'' || lower == '\u{2019}' {
-                if lower == '\u{2019}' { '\'' } else { lower }
-            } else {
-                ' '
+/// The steps of `steps` an entry's text records as passed on one of the commits `hashes`: each on a line of its own,
+/// `<step>: passed on <commit>` (the step as the rules name it, any case; a list's dash and bold marks aside). A line
+/// saying anything else of a step (failed, pending, mentioned in passing) records nothing.
+fn passed_in_entry<'a>(text: &str, steps: &'a [String], hashes: &[String]) -> Vec<&'a str> {
+    let mut passed = Vec::new();
+    for line in text.lines() {
+        let line = line.replace(['*', '`'], "");
+        let line = line.trim().trim_start_matches(['-', '\u{2022}']).trim().to_lowercase();
+        for step in steps {
+            let Some(rest) = line.strip_prefix(&step.to_lowercase()).and_then(|rest| rest.strip_prefix(": passed on ")) else {
+                continue;
+            };
+            let cited = rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+            if entry_cites_any(cited, hashes) && !passed.contains(&step.as_str()) {
+                passed.push(step.as_str());
             }
-        })
-        .collect();
-    let words: Vec<&str> = cleaned.split_whitespace().collect();
-    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
-    let rehearsal_word = words.iter().enumerate().any(|(i, w)| {
-        matches!(*w, "rehearsal" | "rehearsed")
-            && (i == 0 || !matches!(words[i - 1], "migration" | "migration's"))
-            && !(words.get(i + 1) == Some(&"of")
-                && words.get(i + 2).is_some_and(|n| matches!(*n, "migration" | "migrations")))
-    });
-    PreLiveSteps {
-        ci: words.contains(&"ci") || has_pair("step", "1") || has_pair("steps", "1"),
-        speed: words.contains(&"speed") || has_pair("step", "2"),
-        migration: words.contains(&"migration") || words.contains(&"migration's") || has_pair("step", "3"),
-        rehearsal: has_pair("step", "4") || rehearsal_word,
-        cleanup: words.contains(&"cleanup") || has_pair("clean", "up") || has_pair("step", "5"),
+        }
     }
+    passed
 }
 
 /// Which pre-live steps are still missing from `entries` for any of the commit hashes in `hashes`.
-fn missing_pre_live_steps(entries: &[crate::logbook::Entry], hashes: &[String]) -> Vec<&'static str> {
-    let seen = entries
-        .iter()
-        .filter(|e| entry_cites_any(&e.text, hashes))
-        .fold(PreLiveSteps::default(), |acc, e| acc.or(steps_in_entry(&e.text)));
-    seen.missing()
+fn missing_pre_live_steps(entries: &[crate::logbook::Entry], hashes: &[String]) -> Vec<String> {
+    let steps = pre_live_steps();
+    let passed: Vec<&str> = entries.iter().flat_map(|e| passed_in_entry(&e.text, &steps, hashes)).collect();
+    steps.iter().filter(|step| !passed.contains(&step.as_str())).cloned().collect()
 }
 
 /// Refuses an agent's update in developer mode when `source` is a live channel's repository and that channel's log
-/// lacks `note` records of all five pre-live steps (CI, speed against the live version, migration rehearsal, rehearsal,
-/// cleanup) for `commit` (or the agent's pre-signing copy commit that became `commit`).
+/// lacks a `note` recording each pre-live step as passed (`pre_live_steps`, `passed_in_entry`) on `commit` (or the
+/// agent's pre-signing copy commit that became `commit`). People who update decide for themselves, from their
+/// terminal: the rules it checks are the agents'.
 async fn require_pre_live_log(state: &AppState, source: &str, commit: &str) -> ApiResult<()> {
     let Some((owner, channel)) = channel_for_source(state, source).await else {
         return Ok(());
@@ -1293,8 +1258,9 @@ async fn require_pre_live_log(state: &AppState, source: &str, commit: &str) -> A
     if !missing.is_empty() {
         return Err(ApiError::BadRequest(
             words(
-                "Update to {commit} refused: #{channel}'s log is missing pre-live steps for this commit: {missing}. \
-                 Run them on this commit and record each in #{channel}'s log with `log`.",
+                "Update to {commit} refused: #{channel}'s log does not record these pre-live steps as passed on this \
+                 commit: {missing}. Run them on this commit and record each in #{channel}'s log with `log`, on a line of \
+                 its own: `<step>: passed on {commit}`.",
             )
             .with("commit", short(commit))
             .with("channel", &channel.name)
@@ -2330,26 +2296,36 @@ mod tests {
     }
 
     #[test]
-    fn pre_live_step_detection_checks_commit_and_distinguishes_migration_rehearsal_from_rehearsal() {
+    fn the_pre_live_steps_are_the_rules_own_and_count_only_as_passed_on_the_commit() {
+        // The steps are read from the default rules: every numbered step before going live, the last left out.
+        assert_eq!(
+            pre_live_steps(),
+            ["CI", "Speed against the live version", "Migration rehearsal", "Rehearsal", "Cleanup", "Harmonization"]
+        );
         let target = "a1b2c3d4e5f6789012345678901234567890abcd".to_owned();
         let copy = "deadbeef12345678901234567890123456789012".to_owned();
         let hashes = vec![target.clone(), copy.clone()];
         let note = |text: &str| crate::logbook::Entry::new(crate::logbook::kind::NOTE, "Claude", text);
 
-        // Wrong commit is ignored even if it names every step.
-        let other = note("On 9999999: CI, speed, migration rehearsal, rehearsal, cleanup all passed.");
-        assert_eq!(missing_pre_live_steps(&[other], &hashes).len(), 5);
+        // Another commit counts for nothing, nor does prose naming the steps, nor a step that failed or is pending.
+        let other = note("CI: passed on 9999999\nCI, speed, migration rehearsal, rehearsal, cleanup all passed on a1b2c3d.");
+        let failed = note("Rehearsal: failed on a1b2c3d (two findings)\nCleanup: pending on a1b2c3d");
+        assert_eq!(missing_pre_live_steps(&[other, failed], &hashes).len(), 6);
 
-        // "migration rehearsal" (and hyphenated/rephrased variants) satisfy migration ONLY, never step 4 rehearsal.
-        let partial = note("**Step 1 CI & Step 3 migration-rehearsal (rehearsal of migration) on `a1b2c3d`:** passed.");
+        // "Migration rehearsal" is its own step: it never stands for the rehearsal.
+        let partial = note("Round 7, steps 1 and 3:\n- **CI: passed on `a1b2c3d`** (all green)\n- migration rehearsal: passed on a1b2c3d4.");
         assert_eq!(
             missing_pre_live_steps(std::slice::from_ref(&partial), &hashes),
-            ["speed against the live version", "rehearsal", "cleanup"]
+            ["Speed against the live version", "Rehearsal", "Cleanup", "Harmonization"]
         );
 
-        // Pre-signing copy commit hash (`deadbeef1`) satisfies the remaining steps when split across entries.
-        let rest = note("On deadbeef1: **Step 2** speed vs live OK; fresh-eye **rehearsal** and **clean-up** done.");
-        assert!(missing_pre_live_steps(&[partial, rest], &hashes).is_empty());
+        // The copy's commit from before it was signed counts as the commit, across entries.
+        let rest = note(
+            "Speed against the live version: passed on deadbeef1\nRehearsal: passed on deadbeef1\nCleanup: passed on deadbeef1",
+        );
+        assert_eq!(missing_pre_live_steps(&[partial.clone(), rest.clone()], &hashes), ["Harmonization"]);
+        let last = note("Harmonization: passed on a1b2c3d");
+        assert!(missing_pre_live_steps(&[partial, rest, last], &hashes).is_empty());
     }
 
     #[tokio::test]
@@ -2380,51 +2356,36 @@ mod tests {
         let commit1 = push_commit("feat: first");
         set(&state, Some(&repo.to_string_lossy()), Some("dev")).await;
 
-        // Without log entries, an agent update is refused naming all five steps.
+        // Without log entries, an agent update is refused naming every step, and the line that records one.
         let refused = apply(&state, claude, Some(ada), None).await.unwrap_err();
         let ApiError::BadRequest(said) = refused else { panic!("expected BadRequest, got {refused:?}") };
         let msg = said.english();
-        assert!(
-            msg.contains("CI")
-                && msg.contains("speed against the live version")
-                && msg.contains("migration rehearsal")
-                && msg.contains("rehearsal")
-                && msg.contains("cleanup"),
-            "{msg}"
-        );
+        assert!(pre_live_steps().iter().all(|step| msg.contains(step.as_str())), "{msg}");
+        assert!(msg.contains("<step>: passed on"), "{msg}");
 
-        // Record only CI + migration rehearsal citing commit1: still refused for the other three.
+        // CI and the migration rehearsal recorded on commit1: still refused for the others.
         let book = crate::logbook::Book::Channel(channel.clone());
-        crate::logbook::write(
-            &state,
-            &book,
-            crate::logbook::Entry::new(
-                crate::logbook::kind::NOTE,
-                "Claude for Ada",
-                format!("CI and migration rehearsal passed on {}.", &commit1[..9]),
-            ),
-        )
-        .await;
+        let record = async |text: String| {
+            crate::logbook::write(&state, &book, crate::logbook::Entry::new(crate::logbook::kind::NOTE, "Claude for Ada", text))
+                .await
+        };
+        record(format!("CI: passed on {}\nMigration rehearsal: passed on {}", &commit1[..9], &commit1[..9])).await;
         let refused = require_pre_live_log(&state, &repo.to_string_lossy(), &commit1).await.unwrap_err();
         let ApiError::BadRequest(said) = refused else { panic!("expected BadRequest, got {refused:?}") };
         let msg = said.english();
-        assert!(msg.contains("speed against the live version") && msg.contains("rehearsal") && msg.contains("cleanup"), "{msg}");
-        assert!(!msg.contains("CI") && !msg.contains("migration rehearsal"), "{msg}");
+        assert!(msg.contains("these pre-live steps as passed on this commit: Speed against the live version, Rehearsal, Cleanup, Harmonization."), "{msg}");
 
-        // Map commit1 back to a pre-signing copy hash and log the remaining steps citing that pre-signing hash.
+        // The rest recorded on the copy's commit from before it was signed, which became commit1.
         let pre_signed = "cafebabe0123456789abcdef0123456789abcdef".to_owned();
         crate::work::signed::remember(&state, channel.id, &[(pre_signed.clone(), commit1.clone())]).await;
         assert_eq!(crate::work::signed::came_from(&state, channel.id, &commit1[..9]).await.as_deref(), Some(pre_signed.as_str()));
-        crate::logbook::write(
-            &state,
-            &book,
-            crate::logbook::Entry::new(
-                crate::logbook::kind::NOTE,
-                "Claude for Ada",
-                format!("Speed against live, fresh-eye rehearsal, and cleanup passed on {}.", &pre_signed[..9]),
-            ),
-        )
+        let short = &pre_signed[..9];
+        record(format!(
+            "Speed against the live version: passed on {short}\nRehearsal: passed on {short}\nCleanup: passed on {short}\nHarmonization: failed on {short}"
+        ))
         .await;
+        assert!(require_pre_live_log(&state, &repo.to_string_lossy(), &commit1).await.is_err());
+        record(format!("Harmonization: passed on {short}")).await;
         require_pre_live_log(&state, &repo.to_string_lossy(), &commit1).await.unwrap();
 
         // A newer commit without its own records is refused again, whether the source is a bare path or a file:// URL.

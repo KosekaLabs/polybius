@@ -1303,17 +1303,14 @@ async fn start_with(
     // (Codex and Antigravity: only what is chosen for them, never the server's Claude model; their own defaults else.)
     let bridged = crate::harness::bridge::tool_of(harness.kind()).is_some();
     let chosen = if bridged { crate::harness::setting::of(&state.db, Some(me.id)).await } else { Default::default() };
-    // (Claude Code: as chosen, as far as the agent's account still offers it, see `claude_models`.)
-    let listed = match &agent.backend {
+    // (Claude Code: as chosen, as far as the agent's account still offers it, see `claude_models`; asked while its
+    // copies are made ready, so that a list never had yet holds nothing up.)
+    let listing = match &agent.backend {
         crate::agents::Backend::ClaudeCode { bin, .. } if harness.kind() == crate::harness::Kind::ClaudeCode => {
-            crate::claude_models::of(bin, &state.layout, &me.username).await
+            let (bin, layout, name) = (bin.clone(), state.layout.clone(), me.username.clone());
+            Some(tokio::spawn(async move { crate::claude_models::of(&bin, &layout, &name).await }))
         }
         _ => None,
-    };
-    let (model, effort) = if bridged {
-        (chosen.model.as_deref(), chosen.effort.as_deref())
-    } else {
-        crate::claude_models::offered(listed.as_deref(), agent.backend.chosen())
     };
     let bwrap = bubblewrap().ok_or("no bubblewrap")?;
     let at = job.seat();
@@ -1383,6 +1380,15 @@ async fn start_with(
             format!("A note from Polybius: {lanes}\n\n{prompt}")
         }
         None => prompt,
+    };
+    let listed = match listing {
+        Some(asked) => asked.await.ok().flatten(),
+        None => None,
+    };
+    let (model, effort) = if bridged {
+        (chosen.model.as_deref(), chosen.effort.as_deref())
+    } else {
+        crate::claude_models::offered(listed.as_deref(), agent.backend.chosen())
     };
     let spec = crate::harness::SessionSpec {
         view: &view,
@@ -1568,7 +1574,7 @@ async fn seed(state: &AppState, me: &User) -> String {
     };
     format!(
         "A note from Polybius: this is a new session of yours (your first, or a head started it anew). Your memory's \
-         core is in your instructions; `recall`, `notices`, `tasks` and `read` bring back the rest. {requests}"
+         core is in your instructions; `recall`, `notices`, `tickets` and `read` bring back the rest. {requests}"
     )
 }
 
