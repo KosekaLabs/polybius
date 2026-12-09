@@ -1308,7 +1308,7 @@ fn file_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
         div(class="space-y-2 overflow-y-auto p-2") {
             div(class="flex items-center gap-1") {
                 (if in_repo {
-                    view! { button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Repo")) } }
+                    crate::ui::back_button(tr("Repo"), "md:hidden", move || store.open_path.set(None))
                 } else {
                     view! {}
                 })
@@ -1774,7 +1774,7 @@ fn page_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
             header(class=move || if code.get() { "pane-bar top pb-1" } else { "pane-bar top over-page pb-1" }, data-size-var="--bar-top") {
                 div(class="flex items-center gap-1 px-2 pt-1") {
                     (if in_repo {
-                        view! { button(r#type="button", class=move || if code.get() { "btn btn-small md:hidden" } else { "hidden" }, on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Repo")) } }
+                        view! { (move || if code.get() { crate::ui::back_button(tr("Repo"), "md:hidden", move || store.open_path.set(None)) } else { view! {} }) }
                     } else {
                         view! {}
                     })
@@ -2065,7 +2065,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String, in_repo: bool) -> View
     view! {
         header(class="flex items-center gap-1 px-2 pt-1 pb-1") {
             (if in_repo {
-                view! { button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Repo")) } }
+                crate::ui::back_button(tr("Repo"), "md:hidden", move || store.open_path.set(None))
             } else {
                 view! {}
             })

@@ -72,7 +72,7 @@ Only the heads see them, at the end of a person's profile. People change their o
 - **Make head** / **Remove head**: a head runs the workspace (never the last one).
 - In each channel listed, a crown makes someone a lead of that channel, who runs it, or takes it back.
 - **May update**: sees Polybius's updates in the server's settings, checks for them and chooses what is followed; updating itself is done from a terminal on the server.
-- **Recovery link**: a link to make a new passkey, for someone who lost theirs. It works once, for a day. Only an admin may make one for someone with server powers or someone who belongs to another workspace the head does not also head. Send it to them only, through a way one trusts.
+- **Recovery link**: a link to make a new passkey, for someone who lost theirs. It works once, for a day. Only an admin may make one for someone with server powers, someone who belongs to no workspace, or someone who belongs to another workspace the head does not also head. Send it to them only, through a way one trusts.
 - **Handle**, with its **Save**: changes how the person is mentioned (`@handle`); every message that mentions them shows the new one, and the old one is free for anyone at once (the commits made under it stay theirs).
 
 Taking someone out of a channel is done in that channel's settings.

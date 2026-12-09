@@ -15,9 +15,9 @@
 
 use std::path::Path;
 
-use polybius_protocol::{Id, MessageAt};
+use polybius_protocol::{Id, MessageAt, OutdatedReason};
 
-use super::{AUTHORSHIP, CHANNEL_COMMITS, asked_each, deciders_now, deciding_leads, late, settle_saying, subject};
+use super::{asked_each, deciders_now, deciding_leads, settle_outdated, subject, tell_outdated};
 use crate::{
     AppState,
     db::{Db, RowIds, now},
@@ -53,9 +53,6 @@ const MOVED_TO_DECIDERS: &str = "\n\n(This card moved to the direct conversation
 const MOVED_TO_DECIDER: &str = "\n\n(This card moved to the direct conversation of the person who decided it.)";
 const MOVED_TO_ASKER: &str = "\n\n(This card moved to the direct conversation of the person who asked for it.)";
 const MOVED_TO_COPIES: &str = "\n\n(This card is kept in the direct conversations its request has copies in.)";
-
-/// What a card waiting on no one any more says as it is settled.
-const NO_ONE_LEFT: &str = "Outdated: no one is left who could decide it.";
 
 /// The sentences cards in channels ended with, saying who could decide them: a copy says none of them.
 const OLD_LINES: &[&str] = &[
@@ -115,9 +112,8 @@ pub(crate) async fn relocate_in(db: &Db, files: &Path) -> ApiResult<Relocated> {
 }
 
 /// Tells the agent of each request the move settled and its agent was not told of yet (settled as it moved, waiting on
-/// no one any more: see `relocate_in`) what became of it, as a decision is told (see `late::note`), woken for it, its
-/// held commits' branch flagged first (see `authorship::outdated`); then unmarks it, once it is told (or no one is left
-/// to tell). It runs as the workspace starts, once its sessions may (see `workspaces::start`): a start cut short before,
+/// no one any more: see `relocate_in`) what became of it (see `approvals::tell_outdated`), woken for it, its held
+/// commits' branch flagged first; then unmarks it, once it is told (or no one is left to tell). It runs as the workspace starts, once its sessions may (see `workspaces::start`): a start cut short before,
 /// or a request that could not be read, tells them at the next.
 pub(crate) async fn tell_settled(state: &AppState) {
     let untold: Vec<Id> = {
@@ -136,7 +132,7 @@ pub(crate) async fn tell_settled(state: &AppState) {
         }
     };
     for id in untold {
-        if !tell_one(state, id).await {
+        if !tell_outdated(state, id, OutdatedReason::NoOneLeft).await {
             continue;
         }
         let conn = state.db.conn().await;
@@ -144,34 +140,6 @@ pub(crate) async fn tell_settled(state: &AppState) {
             tracing::error!("The request {id} could not be marked as told: its agent may be told it again: {e}");
         }
     }
-}
-
-/// `tell_settled`, for the request `id`. Answers whether it is done with (see `late::note`).
-async fn tell_one(state: &AppState, id: Id) -> bool {
-    let request = match late::kept(&state.db, id).await {
-        Ok(Some(request)) => request,
-        Ok(None) => return true,
-        Err(e) => {
-            tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}");
-            return false;
-        }
-    };
-    let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
-        .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
-        .flatten();
-    let told = match held {
-        Some(held) => {
-            crate::work::authorship::outdated(state, &held).await;
-            format!(
-                "Your commits held on {} in #{} (request {id}) were settled. {NO_ONE_LEFT} They stay on that branch, \
-                 not brought in: leave it (never merge it yourself), and if their changes are still wanted, ask \
-                 whoever asked for them.",
-                held.branch, held.channel_name
-            )
-        }
-        None => format!("Your request {id} ({}) was settled. {NO_ONE_LEFT} Nothing came of it.", request.what()),
-    };
-    late::note(state, id, &told, late::Wake::Yes).await
 }
 
 /// Moves `card` (see `move_card`) as one change: its copies and its removal, or nothing if a step fails. It runs apart,
@@ -238,7 +206,7 @@ async fn move_card(db: &Db, card: &InChannel) -> ApiResult<Done> {
         let people = deciders_now(db, &found.kind, subject.as_ref()).await?;
         if people.is_empty() {
             tracing::warn!("The card {} waits on no one any more: it is settled as outdated", card.card);
-            settled = settle_saying(db, card.request, "outdated", None, Some(NO_ONE_LEFT.to_owned()), None).await?;
+            settled = settle_outdated(db, card.request, OutdatedReason::NoOneLeft, None).await?;
             found = as_it_is(db, card.card).await?.ok_or(ApiError::Internal)?;
         } else {
             let body = format!("{}{}", cleaned(&found.body), asked_each(deciding_leads(&found.kind, subject.as_ref())));
@@ -404,10 +372,12 @@ async fn copy_to(
     conn.execute(
         "INSERT INTO agent_requests (message_id, request_id, tool, action, summary, deciders, state, decided_by, created_at,
                                      decided_at, kind, agent_id, asked_by, asked_in, asked_thread, input_hash, result,
-                                     replaced_by, replaces_waiting, replaced_clashed, replaced_by_clashed, channel_id)
+                                     replaced_by, replaces_waiting, replaced_clashed, replaced_by_clashed, channel_id,
+                                     outdated_reason)
          SELECT ?1, request_id, tool, action, summary, deciders, state, decided_by, created_at, decided_at, kind,
                 agent_id, asked_by, COALESCE(NULLIF(asked_in, ''), ?2), asked_thread, input_hash, result,
-                replaced_by, replaces_waiting, replaced_clashed, replaced_by_clashed, COALESCE(channel_id, ?3)
+                replaced_by, replaces_waiting, replaced_clashed, replaced_by_clashed, COALESCE(channel_id, ?3),
+                outdated_reason
          FROM agent_requests WHERE message_id = ?4",
         (copy, found.channel, subject, card.card),
     )
@@ -542,7 +512,7 @@ async fn has_copies(db: &Db, card: &InChannel) -> ApiResult<bool> {
 mod tests {
     use polybius_protocol::{Id, Message, User};
 
-    use super::super::{CHANNEL_PROPOSAL, PERMISSION, PROPOSAL, REPLACED, for_viewer};
+    use super::super::{AUTHORSHIP, CHANNEL_PROPOSAL, PERMISSION, PROPOSAL, REPLACED, for_viewer, late};
     use super::*;
     use crate::ids::{c, m, u};
 
@@ -756,7 +726,9 @@ mod tests {
         assert_eq!(in_bos.len(), 1);
         let card = in_bos[0].permission.as_ref().unwrap();
         assert_eq!((card.id, card.state.as_str(), card.may_decide), (m(10), "outdated", false));
-        assert_eq!(in_bos[0].body, format!("May I change AGENTS.md?\n\n{NO_ONE_LEFT}"));
+        // (Its card says why, in the words of whoever reads it: its text gains no line.)
+        assert_eq!(in_bos[0].body, "May I change AGENTS.md?");
+        assert_eq!(card.outdated_reason, OutdatedReason::NoOneLeft);
         assert_eq!(crate::chat::position_of(&state.db, in_bos[0].id).await.unwrap(), Some(5001));
         assert_eq!(read_upto(&state.db, bo.id, bos).await, Some(5001));
         assert!(crate::chat::message_by_id(&state.db, m(10)).await.unwrap().is_none());
@@ -764,11 +736,11 @@ mod tests {
         tell_settled(&state).await;
         let told = late::told_in_tests()
             .iter()
-            .find(|t| t.said.contains(&format!("request {}", m(10))) && t.said.contains(NO_ONE_LEFT))
+            .find(|t| t.said.contains(&format!("request {}", m(10))) && t.said.contains("no one is left who could decide it"))
             .cloned()
             .expect("the agent is told its request was settled");
         assert_eq!((told.agent, told.place, told.wake), (claude.id, (c(1), None), late::Wake::Yes));
-        assert!(told.said.starts_with(&format!("Your request {} (change) was settled.", m(10))), "{}", told.said);
+        assert!(told.said.starts_with(&format!("Your request {} (change) no longer applies:", m(10))), "{}", told.said);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -835,7 +807,7 @@ mod tests {
         let told_of_it = || {
             late::told_in_tests()
                 .iter()
-                .filter(|t| t.said.contains(&format!("request {}", m(20))) && t.said.contains(NO_ONE_LEFT))
+                .filter(|t| t.said.contains(&format!("request {}", m(20))) && t.said.contains("no one is left who could decide it"))
                 .cloned()
                 .collect::<Vec<_>>()
         };

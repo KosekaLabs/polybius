@@ -254,12 +254,9 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
             attachments = crate::files::take_off_channel(&conn, id).await?;
             let in_channel = "SELECT id FROM messages WHERE channel_id = ?1";
             let pulls = "SELECT id FROM pull_requests WHERE channel_id = ?1";
-            for statement in [
-                format!(
-                    "DELETE FROM instructions_proposals
-                     WHERE request_id IN (SELECT request_id FROM agent_requests WHERE message_id IN ({in_channel}))"
-                ),
-                format!("DELETE FROM agent_requests WHERE message_id IN ({in_channel})"),
+            // (The cards of requests among its messages go as any card does: see `approvals::cards_going`.)
+            let cards = crate::approvals::cards_going(in_channel);
+            for statement in cards.into_iter().chain([
                 format!("DELETE FROM message_edits WHERE message_id IN ({in_channel})"),
                 format!("DELETE FROM line_comments WHERE pull_id IN ({pulls})"),
                 format!("DELETE FROM line_comments WHERE message_id IN ({in_channel})"),
@@ -281,7 +278,7 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                 "DELETE FROM former_members WHERE channel_id = ?1".into(),
                 "DELETE FROM repositories WHERE channel_id = ?1".into(),
                 "DELETE FROM channels WHERE id = ?1".into(),
-            ] {
+            ]) {
                 conn.execute(&statement, [id]).await?;
             }
             Ok(())
@@ -524,7 +521,7 @@ mod tests {
 
     use super::*;
 
-    use crate::ids::{c, u};
+    use crate::ids::{c, m, u};
     use crate::chat::{accessible_channel, all_channels, make_channel};
 
     fn me(who: &User) -> CurrentUser {
@@ -756,6 +753,29 @@ mod tests {
             place: Some((id, None)),
         };
         record(&state, &asked_here).await;
+        // Cards from before cards lived in direct conversations, in it: a request decided with a copy in the other
+        // channel, one decided with no other copy, and one still waiting with no other copy, each a proposal.
+        let (copied, its_copy, alone, waiting) = (m(70), m(71), m(72), m(73));
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
+                     ('{copied}', '{id}', '{bo}', 'May I?', 9001), ('{its_copy}', '{kept}', '{bo}', 'May I?', 9002),
+                     ('{alone}', '{id}', '{bo}', 'May I?', 9003), ('{waiting}', '{id}', '{bo}', 'May I?', 9004);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at)
+                 VALUES ('{copied}', '{copied}', 'instructions', 'AGENTS.md', 'Change', '', 'heads', 'denied', 1),
+                        ('{its_copy}', '{copied}', 'instructions', 'AGENTS.md', 'Change', '', 'heads', 'denied', 1),
+                        ('{alone}', '{alone}', 'instructions', 'AGENTS.md', 'Change', '', 'heads', 'denied', 2),
+                        ('{waiting}', '{waiting}', 'instructions', 'AGENTS.md', 'Change', '', 'heads', 'pending', 3);
+                 INSERT INTO instructions_proposals (request_id, base, content)
+                 VALUES ('{copied}', NULL, 'a'), ('{alone}', NULL, 'b'), ('{waiting}', NULL, 'c');",
+                kept = kept.id,
+                bo = bo.id,
+            ))
+            .await
+            .unwrap();
 
         // Its name is typed to confirm, as it is shown.
         let typed = |name: &str| Json(DeleteChannel { confirm: name.into() });
@@ -775,9 +795,9 @@ mod tests {
             assert!(!copy(folder).exists(), "{folder}");
         }
         assert!(heard.drain().iter().any(|(to, e)| *to == Some(vec![ada.id]) && *e == Event::ArchivedChanged));
-        // The other channel keeps all it had.
+        // The other channel keeps all it had (among its messages, the copy of a card).
         for table in ["messages", "members", "reads", "drafts", "agent_pending", "repositories"] {
-            let rows = if matches!(table, "members" | "reads") { 2 } else { 1 };
+            let rows = if matches!(table, "messages" | "members" | "reads") { 2 } else { 1 };
             assert_eq!(count(&state, table, kept.id).await, rows, "{table}");
         }
         assert!(state.git.path_of(kept.id).is_dir());
@@ -787,6 +807,19 @@ mod tests {
         assert_eq!(listed(&state, bo).await, [kept.id]);
         // The work asked in it is still listed where it waits, asked nowhere now.
         assert_eq!(held(&state, kept.id).await, [Unmerged { place: None, ..asked_here }]);
+        // Its cards went as any card goes (see `approvals::cards_going`): the request with a copy elsewhere keeps that
+        // copy and its proposal, the one decided keeps its record, and the one waiting went whole.
+        let rows = async |sql: String| {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query(sql, ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        for (request, cards, proposals) in [(copied, 1, 1), (alone, 1, 1), (waiting, 0, 0)] {
+            let cards_now = rows(format!("SELECT COUNT(*) FROM agent_requests WHERE request_id = '{request}'")).await;
+            let proposals_now = rows(format!("SELECT COUNT(*) FROM instructions_proposals WHERE request_id = '{request}'")).await;
+            assert_eq!((cards_now, proposals_now), (cards, proposals), "{request}");
+        }
+        assert_eq!(rows(format!("SELECT COUNT(*) FROM agent_requests WHERE message_id = '{its_copy}'")).await, 1);
         // Gone, it answers as gone; and the next channel never takes its identifier.
         assert!(matches!(delete(&state, ada, id).await, Err(ApiError::NotFound(_))));
         assert!(matches!(archive(&state, ada, id).await, Err(ApiError::NotFound(_))));

@@ -9,13 +9,14 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
-use polybius_protocol::{AnswerQuestions, Decide, HeldCommits, Id, PermissionRequest, PickAnswers, TerminalRead};
+use polybius_protocol::{AnswerQuestions, Decide, HeldCommits, Id, OutdatedReason, PermissionRequest, PickAnswers, TerminalRead};
 use sycamore::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api,
     i18n::{Language, plural, pluralf, tr, trf},
+    pulls::card_head,
     store::Store,
     ui::icon,
 };
@@ -94,9 +95,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         return held_card(store, &request, held, author, state_tag, buttons, leads);
     }
     let file = &request.tool;
-    let by = request.decided_by.as_deref().unwrap_or(tr("someone"));
-    // (`when` opens with its space: ` at 14:05`, or nothing.)
-    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
+    let (by, when) = decided_words(&request);
     let said = match request.state.as_str() {
         "allowed" if proposal => {
             trf("Approved by {name}{when}: {file} is updated.", &[("name", &by), ("when", &when), ("file", file)])
@@ -106,10 +105,10 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         }
         // (Cards from before requests waited until someone decided: they expired.)
         "expired" if proposal => trf("Nobody answered in time: {file} stays as it was.", &[("file", file)]),
-        "outdated" if proposal => {
+        "outdated" if proposal => outdated_words(&request, || {
             trf("{file} changed since this was proposed, and the two clash, so nothing was written.", &[("file", file)])
-        }
-        "outdated" => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
+        }),
+        "outdated" => outdated_words(&request, retired_words),
         "replaced" if request.replaced_by_clashed => {
             trf("Replaced by a newer proposal for {file}; where the two clashed, the newer one stands.", &[("file", file)])
         }
@@ -145,20 +144,41 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
     } else {
         view! {}
     };
-    let title = request.action.clone();
     let tool = request.tool.clone();
+    let head = card_head(request.action.clone(), state_tag);
     view! {
         div(class="pull-card") {
-            div(class="flex flex-wrap items-center gap-1") {
-                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
-                (state_tag)
-            }
+            (head)
             (replaced_note)
             (what)
             p(class="text-sm text-muted") { (said) " " span(class="text-xs text-faint") { "(" (tool) ")" } }
             (buttons)
         }
     }
+}
+
+/// Who decided or answered a request, and when, as every kind of card says it: their name (`someone` when it is not
+/// known), and ` at 14:05` (it opens with its space), or nothing.
+fn decided_words(request: &PermissionRequest) -> (String, String) {
+    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
+    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
+    (by, when)
+}
+
+/// Why a request no longer applies, as every kind of card says it: `changed`, the card's own sentence for what it is
+/// about having changed since.
+fn outdated_words(request: &PermissionRequest, changed: impl FnOnce() -> String) -> String {
+    match request.outdated_reason {
+        OutdatedReason::Changed => changed(),
+        OutdatedReason::Retired => retired_words(),
+        OutdatedReason::ChannelDeleted => tr("The channel it is about was deleted, so nothing came of it.").to_owned(),
+        OutdatedReason::NoOneLeft => tr("No one is left who could decide it, so nothing came of it.").to_owned(),
+    }
+}
+
+/// What a card of a kind agents no longer ask for says.
+fn retired_words() -> String {
+    tr("Retired: agents no longer ask for this, so nothing was done.").to_owned()
 }
 
 /// A waiting request's state, as every kind of card shows it.
@@ -348,7 +368,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
                     view! {
                         button(
                             r#type="button",
-                            class="btn btn-small btn-glass btn-toggle answer-choice",
+                            class="btn btn-small btn-glass btn-option btn-toggle",
                             aria-pressed=move || on().to_string(),
                             disabled=move || !may_answer || busy.get(),
                             on:click=move |_| pick(at, n, multiple),
@@ -371,8 +391,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
         })
         .collect::<Vec<_>>();
     let questions = View::from(questions);
-    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
-    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
+    let (by, when) = decided_words(&request);
     let said = match request.state.as_str() {
         "answered" => trf("Answered by {name}{when}.", &[("name", &by), ("when", &when)]),
         _ => waiting_for(&request, false),
@@ -393,13 +412,11 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     } else {
         view! {}
     };
-    let title = request.action.clone();
+    let state_tag = view! { span(class=class) { (icon(state_icon, "h-3.5 w-3.5")) (state) } };
+    let head = card_head(request.action.clone(), state_tag);
     view! {
         div(class="pull-card") {
-            div(class="flex flex-wrap items-center gap-1") {
-                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
-                span(class=class) { (icon(state_icon, "h-3.5 w-3.5")) (state) }
-            }
+            (head)
             (questions)
             p(class="text-sm text-muted") { (said) }
             (foot)
@@ -434,15 +451,13 @@ fn terminal_card(store: Store, request: &PermissionRequest, read: TerminalRead, 
         .unwrap_or_else(|| tr("The agent").to_owned());
     let title = trf("{name} asks to read a terminal on the server", &[("name", &agent)]);
     let lines = pluralf(read.lines, "Last line", "Last {count} lines", &[("count", &grouped(read.lines))]);
-    // (`when` opens with its space: ` at 14:05`, or nothing.)
-    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
-    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
+    let (by, when) = decided_words(request);
     let said = match request.state.as_str() {
         "allowed" => trf("Approved by {name}{when}, for one read-only snapshot.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}: nothing was read.", &[("name", &by), ("when", &when)]),
         // (Cards from before requests waited until someone decided: they expired.)
         "expired" => trf("Expired{when} without an answer: nothing was read.", &[("when", &when)]),
-        _ => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
+        _ => retired_words(),
     };
     let reason = request.summary.clone();
     let session = read.session;
@@ -452,12 +467,10 @@ fn terminal_card(store: Store, request: &PermissionRequest, read: TerminalRead, 
     } else {
         view! {}
     };
+    let head = card_head(title, state_tag);
     view! {
         div(class="pull-card") {
-            div(class="flex flex-wrap items-center gap-1") {
-                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
-                (state_tag)
-            }
+            (head)
             p(class="whitespace-pre-wrap break-words text-sm text-text") { (reason) }
             div(class="flex flex-wrap gap-1/2") {
                 span(class="request-fact") { (icon("programming", "h-3.5 w-3.5")) (session) (ended) }
@@ -520,9 +533,7 @@ fn held_card(
             &[("agent", &agent)],
         )
     };
-    // (`when` opens with its space: ` at 14:05`, or nothing.)
-    let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
-    let by = request.decided_by.clone().unwrap_or_else(|| tr("someone").to_owned());
+    let (by, when) = decided_words(request);
     let branch = held.branch.clone();
     let said = match request.state.as_str() {
         "allowed" => {
@@ -541,7 +552,9 @@ fn held_card(
                 trf("Denied by {name}{when}: they stay on the branch {branch}, not brought in.", &values)
             }
         }
-        "outdated" => trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)]),
+        "outdated" => outdated_words(request, || {
+            trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)])
+        }),
         _ => waiting_for(request, leads),
     };
     // (Held for their authorship, and changing an `AGENTS.md` too: said beside.)
@@ -611,12 +624,10 @@ fn held_card(
         }
     };
     let channel = held.channel.clone();
+    let head = card_head(title, state_tag);
     view! {
         div(class="pull-card") {
-            div(class="flex flex-wrap items-center gap-1") {
-                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
-                (state_tag)
-            }
+            (head)
             div(class="flex flex-wrap gap-1/2") {
                 span(class="request-fact") { (icon("hashtag", "h-3.5 w-3.5")) (channel.trim_start_matches('#').to_owned()) }
                 span(class="request-fact") { (icon("user-circle", "h-3.5 w-3.5")) (asked) }

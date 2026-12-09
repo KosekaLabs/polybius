@@ -3578,7 +3578,7 @@ async function steps(page) {
 					afterEverything: rows.filter((r) => !dock.contains(r)).every((r) => r.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING),
 					once: document.querySelectorAll('[data-message="qcard0000001"]').length,
 					state: card.querySelector(".pull-state")?.textContent?.trim(),
-					pressed: [...card.querySelectorAll(".answer-choice")].map((b) => b.getAttribute("aria-pressed")),
+					pressed: [...card.querySelectorAll(".answer-choices .btn-option")].map((b) => b.getAttribute("aria-pressed")),
 					send: card.querySelector("button.btn-primary")?.disabled,
 					text: card.textContent,
 				}
@@ -3591,18 +3591,18 @@ async function steps(page) {
 			assert.equal(docked.send, true, "Send waits until every question has an answer")
 			assert.ok(docked.text.includes("Waiting for Ada Lovelace and Bo Builder."), "it says whom it waits for")
 			await sleep(250)
-			await mark(`${dockCard} .answer-choice`, "Markdown", "choice")
+			await mark(`${dockCard} .answer-choices .btn-option`, "Markdown", "choice")
 			await page.click('[data-e2e="choice"]')
 			await page.until(`document.querySelector(${JSON.stringify(dockCard)}).querySelector("button.btn-primary")?.disabled === false`, "Send, once each question has an answer")
 			// (Three quick picks of one question while the server is slow: sent one at a time, the latest last.)
-			await mark(`${dockCard} .answer-choice`, "The team", "choice")
+			await mark(`${dockCard} .answer-choices .btn-option`, "The team", "choice")
 			await page.click('[data-e2e="choice"]')
-			await mark(`${dockCard} .answer-choice`, "Only me", "choice")
+			await mark(`${dockCard} .answer-choices .btn-option`, "Only me", "choice")
 			await page.click('[data-e2e="choice"]')
-			await mark(`${dockCard} .answer-choice`, "The heads", "choice")
+			await mark(`${dockCard} .answer-choices .btn-option`, "The heads", "choice")
 			await page.click('[data-e2e="choice"]')
 			assert.deepEqual(
-				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choice")})].map((b) => b.getAttribute("aria-pressed"))`),
+				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choices .btn-option")})].map((b) => b.getAttribute("aria-pressed"))`),
 				["false", "true", "true", "false", "true"],
 				"each pick shows at once, before the server takes it",
 			)
@@ -3615,7 +3615,7 @@ async function steps(page) {
 			assert.ok(picks.length <= 4, "no pick sent twice")
 			assert.equal(await page.eval(`sessionStorage.getItem("e2e-picks-overlap")`), null, "never two picks of one question on their way at once")
 			assert.deepEqual(
-				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choice")})].map((b) => b.getAttribute("aria-pressed"))`),
+				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choices .btn-option")})].map((b) => b.getAttribute("aria-pressed"))`),
 				["false", "true", "true", "false", "true"],
 				"the server's answers to earlier picks leave the latest showing",
 			)
@@ -3627,8 +3627,8 @@ async function steps(page) {
 				const card = document.querySelector('[data-message="qcard0000001"] .pull-card')
 				return {
 					text: card.textContent,
-					pressed: [...card.querySelectorAll(".answer-choice")].map((b) => b.getAttribute("aria-pressed")),
-					disabled: [...card.querySelectorAll(".answer-choice")].every((b) => b.disabled),
+					pressed: [...card.querySelectorAll(".answer-choices .btn-option")].map((b) => b.getAttribute("aria-pressed")),
+					disabled: [...card.querySelectorAll(".answer-choices .btn-option")].every((b) => b.disabled),
 					send: !!card.querySelector("button.btn-primary"),
 				}
 			})()`)

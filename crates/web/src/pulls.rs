@@ -290,9 +290,7 @@ pub fn new_pull(
     let proposal = sentence_with(tr("Propose {source} for {target}"), vec![("source", from_picker), ("target", into_picker)]);
     view! {
         form(class="space-y-2 px-1 pb-3 sm:px-2", on:submit=open) {
-            button(r#type="button", class="btn btn-small", on:click=move |_| store.code.set(CodeView::Pulls)) {
-                (icon("alt-arrow-left", "h-4 w-4")) (tr("Pull requests"))
-            }
+            (crate::ui::back_button(tr("Pull requests"), "", move || store.code.set(CodeView::Pulls)))
             h2(class="text-lg font-semibold tracking-tight") { (tr("A new pull request")) }
             div(class="flex flex-wrap items-center gap-1 text-sm text-muted") {
                 (proposal)
@@ -375,11 +373,7 @@ pub fn pull(store: Store, channel: Id, id: Id) -> View {
             }
         });
     });
-    let back = view! {
-        button(r#type="button", class="btn btn-small", on:click=move |_| store.code.set(CodeView::Pulls)) {
-            (icon("alt-arrow-left", "h-4 w-4")) (tr("Pull requests"))
-        }
-    };
+    let back = crate::ui::back_button(tr("Pull requests"), "", move || store.code.set(CodeView::Pulls));
     // Rebuilt only when the pull request or what it brings changes, not on every reload.
     let shown = create_selector(move || match view_data.get_clone() {
         Load::Ready(view) => Some(view),
@@ -866,6 +860,17 @@ fn commit_line(store: Store, commit: polybius_protocol::CommitSummary) -> View {
     }
 }
 
+/// The head of a card in the conversation (a pull request's, an agent's request's): its title, and the tag of its
+/// state beside it.
+pub fn card_head(title: String, state_tag: View) -> View {
+    view! {
+        div(class="flex flex-wrap items-center gap-1") {
+            span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+            (state_tag)
+        }
+    }
+}
+
 /// What a button of a pull request does.
 enum Action {
     Review(Verdict),
@@ -894,12 +899,10 @@ pub fn card(store: Store, pull: PullRequest) -> View {
             ("target", view! { span(class="ref-name") { (target) } }),
         ],
     );
+    let head = card_head(title, pill);
     view! {
         div(class="pull-card") {
-            div(class="flex flex-wrap items-center gap-1") {
-                span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
-                (pill)
-            }
+            (head)
             p(class="flex flex-wrap items-center gap-1/2 text-sm text-muted") {
                 (branches)
                 (if extra.is_empty() { view! {} } else { let extra = extra.clone(); view! { span(class="text-xs") { "· " (extra) } } })

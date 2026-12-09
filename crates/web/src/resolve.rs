@@ -322,9 +322,7 @@ pub fn resolver(store: Store, id: Id) -> View {
     };
     view! {
         div(class="space-y-2 px-1 pb-3 sm:px-2") {
-            button(r#type="button", class="btn btn-small", on:click=move |_| store.code.set(CodeView::Pull { id })) {
-                (icon("alt-arrow-left", "h-4 w-4")) (tr("Pull request"))
-            }
+            (crate::ui::back_button(tr("Pull request"), "", move || store.code.set(CodeView::Pull { id })))
             (body)
         }
     }
@@ -630,7 +628,7 @@ fn whole_view(choice: Signal<Option<FileChoice>>, options: Vec<(Resolved, String
             };
             let described = trf("{choice}, for {path}", &[("choice", &label), ("path", &path)]);
             view! {
-                button(r#type="button", class="btn btn-small btn-glass resolve-option", aria-pressed=pressed, aria-label=described, on:click=move |_| choice.set(Some(FileChoice::Whole(resolved.clone())))) {
+                button(r#type="button", class="btn btn-small btn-glass btn-option btn-toggle", aria-pressed=pressed, aria-label=described, on:click=move |_| choice.set(Some(FileChoice::Whole(resolved.clone())))) {
                     (label)
                 }
             }
@@ -656,7 +654,7 @@ fn pieces_view(
         .map(|(resolved, label)| {
             let described = trf("{choice}, the whole of {path}", &[("choice", &label), ("path", &path)]);
             view! {
-                button(r#type="button", class="btn btn-small resolve-shortcut", aria-label=described, on:click=move |_| {
+                button(r#type="button", class="btn btn-small btn-option", aria-label=described, on:click=move |_| {
                     if let Some(FileChoice::Pieces(choices)) = state.choice.get_clone_untracked() {
                         aside.set(Some(choices));
                     }

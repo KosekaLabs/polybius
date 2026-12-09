@@ -135,18 +135,11 @@ pub fn FilesView() -> View {
                 viewing.set(None);
                 crate::notes::open_in_channel(store, channel_id, &jump_path);
             });
+            let back = crate::ui::back_button(tr("Files"), "btn-glass", move || viewing.set(None));
+            let title = crate::ui::head_title(title, view! { p(class="truncate text-xs text-muted") { (channel_label) " · " (path) } });
             view! {
-                button(
-                    r#type="button",
-                    class="btn btn-icon btn-glass h-9 w-9 shrink-0",
-                    aria-label=tr("Back to files"),
-                    title=tr("Back to files"),
-                    on:click=move |_| viewing.set(None),
-                ) { (icon("alt-arrow-left", "h-5 w-5")) }
-                div(class="min-w-0 flex-1 px-1/3 leading-tight") {
-                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
-                    p(class="truncate text-xs text-muted") { (channel_label) " · " (path) }
-                }
+                (back)
+                (title)
                 (pin_btn)
                 (go)
             }
@@ -222,7 +215,7 @@ pub fn FilesView() -> View {
             view! {
                 section(class="files-section space-y-1/2") {
                     div(class="flex items-center justify-between px-1/3") {
-                        h2(class="section-label") { (tr("Pinned")) (crate::chat::section_count(move || pinned_count)) }
+                        h2(class="section-label") { (crate::i18n::in_context(tr("files|Pinned"))) (crate::chat::section_count(move || pinned_count)) }
                     }
                     (pinned_block)
                 }
