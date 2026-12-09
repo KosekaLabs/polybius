@@ -925,7 +925,8 @@ pub async fn oldest_after(db: &Db, channel_id: Id, thread_root: Option<Id>, afte
 }
 
 /// `GET /api/messages/{id}`: a message, for who may read its conversation (a link to it followed: where it is, its
-/// conversation and its thread, to show it there).
+/// conversation and its thread, to show it there). A link to a request's card that is no longer there (moved from its
+/// channel) or is someone else's copy opens the viewer's own copy, if they have one.
 pub async fn get_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -933,8 +934,20 @@ pub async fn get_message(
 ) -> ApiResult<Json<Message>> {
     let id = id.id(Kind::Message);
     let gone = || ApiError::NotFound("This message does not exist, or is not in a conversation of yours.".into());
-    let mut message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
-    accessible_channel(&state.db, message.channel_id, &me).await.map_err(|_| gone())?;
+    let found = match message_by_id(&state.db, id).await? {
+        Some(message) if accessible_channel(&state.db, message.channel_id, &me).await.is_ok() => Some(message),
+        _ => None,
+    };
+    // (A card moved from its channel, or someone else's copy of a request: the viewer's own copy, if they have one.)
+    let mut message = match found {
+        Some(message) => message,
+        None => {
+            let copy = crate::approvals::own_copy(&state.db, id, &me).await?.ok_or_else(gone)?;
+            let message = message_by_id(&state.db, copy).await?.ok_or_else(gone)?;
+            accessible_channel(&state.db, message.channel_id, &me).await.map_err(|_| gone())?;
+            message
+        }
+    };
     crate::approvals::for_viewer(&state.db, std::slice::from_mut(&mut message), &me).await?;
     Ok(Json(message))
 }
@@ -1473,6 +1486,7 @@ pub async fn edit_message(
         if message.author_id != me.id {
             return Err(ApiError::Forbidden("Only its author can edit a message.".into()));
         }
+        crate::approvals::kept_while_waiting(&message)?;
         if message.push.is_some() {
             return Err(ApiError::BadRequest("A push cannot be edited.".into()));
         }
@@ -1614,6 +1628,7 @@ pub async fn delete_message(
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
         }
+        crate::approvals::kept_while_waiting(&message)?;
         remove_message(&state.db, &state.layout.files(), id).await?;
         let root = match message.thread_root {
             Some(root_id) => message_by_id(&state.db, root_id).await?,
@@ -1629,6 +1644,15 @@ pub async fn delete_message(
 /// the thread it begins: their attachments, line comments, histories, and the cards of requests they were, then the
 /// messages themselves. Tells no one: the caller does (see `delete_message`). Answers the messages removed.
 pub(crate) async fn remove_message(db: &Db, files: &std::path::Path, id: Id) -> ApiResult<Vec<Id>> {
+    let (doomed, stored) = take_off_message(db, id).await?;
+    crate::files::remove_stored(files, &stored).await;
+    Ok(doomed)
+}
+
+/// `remove_message`, in the database only: answers the messages removed and the attachments whose files are left for
+/// the caller to delete once the change is in (see `files::remove_stored`), so a caller inside a transaction keeps
+/// them if it is rolled back.
+pub(crate) async fn take_off_message(db: &Db, id: Id) -> ApiResult<(Vec<Id>, Vec<Id>)> {
     let mut doomed = vec![id];
     {
         let conn = db.conn().await;
@@ -1637,23 +1661,45 @@ pub(crate) async fn remove_message(db: &Db, files: &std::path::Path, id: Id) -> 
             doomed.push(row.id(0)?);
         }
     }
-    crate::files::delete_for(db, files, &doomed).await?;
+    let stored = crate::files::take_off_of(db, &doomed).await?;
     crate::comments::forget(db, &doomed).await?;
     crate::message_edits::forget(db, &doomed).await?;
     let placeholders = vec!["?"; doomed.len()].join(", ");
     {
         let conn = db.conn().await;
+        // (The answers picked on questions go with the last of their cards: only the requests of the cards removed
+        // here are looked at.)
+        let mut rows = conn
+            .query(
+                format!("SELECT DISTINCT request_id FROM agent_requests WHERE message_id IN ({placeholders})"),
+                turso::params_from_iter(doomed.iter().copied()),
+            )
+            .await?;
+        let mut requests: Vec<Id> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            requests.push(row.id(0)?);
+        }
+        drop(rows);
         conn.execute(
             format!("DELETE FROM agent_requests WHERE message_id IN ({placeholders})"),
             turso::params_from_iter(doomed.iter().copied()),
         )
         .await?;
-        // (The answers picked on questions go with the last of their cards.)
-        conn.execute("DELETE FROM request_picks WHERE request_id NOT IN (SELECT request_id FROM agent_requests)", ()).await?;
+        if !requests.is_empty() {
+            let asked = vec!["?"; requests.len()].join(", ");
+            conn.execute(
+                format!(
+                    "DELETE FROM request_picks WHERE request_id IN ({asked})
+                     AND NOT EXISTS (SELECT 1 FROM agent_requests r WHERE r.request_id = request_picks.request_id)"
+                ),
+                turso::params_from_iter(requests),
+            )
+            .await?;
+        }
         conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;
         conn.execute("DELETE FROM messages WHERE id = ?1", [id]).await?;
     }
-    Ok(doomed)
+    Ok((doomed, stored))
 }
 
 /// The messages `ids` that are still there, oldest first.

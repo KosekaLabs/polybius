@@ -460,10 +460,11 @@ pub async fn link(db: &Db, message_id: Id, uploader: Id, attachments: &[Id]) -> 
     Ok(())
 }
 
-/// Deletes the attachments of the messages in `message_ids`, rows and files.
-pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResult<()> {
+/// Takes the attachments of the messages in `message_ids` off: their rows and what is kept of them. Answers their ids:
+/// their files are for the caller to delete once the change is in (`remove_stored`), so they stay if it is rolled back.
+pub(crate) async fn take_off_of(db: &Db, message_ids: &[Id]) -> ApiResult<Vec<Id>> {
     if message_ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let placeholders = vec!["?"; message_ids.len()].join(", ");
     let mut ids = Vec::new();
@@ -496,8 +497,7 @@ pub async fn delete_for(db: &Db, files: &FsPath, message_ids: &[Id]) -> ApiResul
         )
         .await?;
     }
-    remove_stored(files, &ids).await;
-    Ok(())
+    Ok(ids)
 }
 
 /// Takes the attachments of the channel `channel_id`'s messages off, on `conn`, which the caller holds (in its

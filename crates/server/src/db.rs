@@ -1064,7 +1064,8 @@ Retired: agents no longer ask for this, so nothing was done.'
     // 65: every card of a request sits in a direct conversation of the agent with one of its people (see `approvals`):
     // the channel a request is about, kept with it now that its cards are no longer posted there (`channel_id`: for a
     // proposal for a channel's instructions, the channel its card was in), where each was asked kept with it rather than
-    // read from where its card was, and the answers picked so far on a card of questions not answered yet
+    // read from where its card was, as is the agent asking where the oldest cards kept none (their card's author), and
+    // the answers picked so far on a card of questions not answered yet
     // (`request_picks`: per request, per question, the places of the answers picked, as a JSON array, and who picked
     // them last; every copy shows them). The cards still in a channel move into direct conversations at the next start
     // (see `approvals::relocate`).
@@ -1076,6 +1077,8 @@ Retired: agents no longer ask for this, so nothing was done.'
         WHERE kind = 'channel-instructions';
     UPDATE agent_requests SET asked_in = (SELECT m.channel_id FROM messages m WHERE m.id = agent_requests.message_id)
         WHERE asked_in IS NULL OR asked_in = '';
+    UPDATE agent_requests SET agent_id = (SELECT m.author_id FROM messages m WHERE m.id = agent_requests.message_id)
+        WHERE agent_id IS NULL OR agent_id = '';
     CREATE TABLE request_picks (
         request_id TEXT NOT NULL,
         question INTEGER NOT NULL,
@@ -1651,6 +1654,48 @@ mod tests {
         assert!(conn.query("SELECT COUNT(*) FROM task_numbers", ()).await.is_err());
         drop(conn);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM agent_kept_session").await, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn a_request_keeps_where_it_was_asked_its_agent_and_its_channel() {
+        let folder = std::env::temp_dir().join(format!("polybius-requests-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("workspace.db").to_string_lossy().into_owned();
+        // A workspace from before migration 65: the oldest kind of card, in #engine, keeping neither its agent nor
+        // where it was asked, proposing a change of #engine's instructions.
+        let version = MIGRATIONS.iter().position(|step| step.sql().contains("CREATE TABLE request_picks")).unwrap() + 1;
+        let older = Db::open_before(&path, version).await.unwrap();
+        older
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{bo}', 'bo', 'Bo', 'member', 0, 1), ('{k}', 'claude', 'Claude', 'agent', 1, 2);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'engine', '{bo}', 0);
+                 INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES ('{card}', '{c1}', '{k}', 'May I?', 5);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
+                                             agent_id, asked_by, asked_in)
+                 VALUES ('{card}', '{card}', 'channel-instructions', 'AGENTS.md', 'Change', '', 'leads', 'pending', 5,
+                         NULL, '{bo}', NULL);",
+                bo = u(1),
+                k = u(2),
+                c1 = c(1),
+                card = crate::ids::m(1),
+            ))
+            .await
+            .unwrap();
+        drop(older);
+        let db = Db::open(&path).await.unwrap();
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT agent_id, asked_in, channel_id FROM agent_requests", ()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let kept: (String, String, String) = (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap());
+        assert_eq!(kept, (u(2).to_string(), c(1).to_string(), c(1).to_string()));
+        drop(rows);
+        drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
     }

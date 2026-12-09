@@ -3334,6 +3334,7 @@ async function steps(page) {
 							replaced_clashed: false,
 							kind: "questions",
 							targets: ["Ada Lovelace", "Bo Builder"],
+							waits_on_you: !answered,
 							questions: [
 								{text: "Which format?", choices: ["PDF", "Markdown"], multiple: false, picked: answered ? [1] : []},
 								{text: "To whom?", choices: ["The team", "The heads", "Only me"], multiple: true, picked: answered ? [0, 2] : [1]},
@@ -3355,9 +3356,18 @@ async function steps(page) {
 						const inChannel = path.pathname.includes(${JSON.stringify(channelId)})
 						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/requests$/.test(path.pathname)) return json(inChannel && !answered ? [card] : [])
 						if (/\\/agent\\/requests\\/qcard0000001\\/picked$/.test(path.pathname)) {
+							// (Slow to answer, as a server far away: a pick made meanwhile must wait for this one.)
+							const body = JSON.parse(init.body)
+							const flying = JSON.parse(sessionStorage.getItem("e2e-picks-flying") || "[]")
+							if (flying.includes(body.question)) sessionStorage.setItem("e2e-picks-overlap", "1")
+							sessionStorage.setItem("e2e-picks-flying", JSON.stringify([...flying, body.question]))
+							await new Promise((done) => setTimeout(done, 300))
 							const picks = JSON.parse(sessionStorage.getItem("e2e-picks") || "[]")
-							picks.push(JSON.parse(init.body))
+							picks.push(body)
 							sessionStorage.setItem("e2e-picks", JSON.stringify(picks))
+							const left = JSON.parse(sessionStorage.getItem("e2e-picks-flying") || "[]")
+							left.splice(left.indexOf(body.question), 1)
+							sessionStorage.setItem("e2e-picks-flying", JSON.stringify(left))
 							return json(question)
 						}
 						if (/\\/agent\\/requests\\/qcard0000001\\/answer$/.test(path.pathname)) {
@@ -3584,19 +3594,31 @@ async function steps(page) {
 			await mark(`${dockCard} .answer-choice`, "Markdown", "choice")
 			await page.click('[data-e2e="choice"]')
 			await page.until(`document.querySelector(${JSON.stringify(dockCard)}).querySelector("button.btn-primary")?.disabled === false`, "Send, once each question has an answer")
+			// (Three quick picks of one question while the server is slow: sent one at a time, the latest last.)
 			await mark(`${dockCard} .answer-choice`, "The team", "choice")
 			await page.click('[data-e2e="choice"]')
 			await mark(`${dockCard} .answer-choice`, "Only me", "choice")
 			await page.click('[data-e2e="choice"]')
 			await mark(`${dockCard} .answer-choice`, "The heads", "choice")
 			await page.click('[data-e2e="choice"]')
-			await page.until(`JSON.parse(sessionStorage.getItem("e2e-picks") || "[]").length === 4`, "each pick kept as it is made")
-			assert.deepEqual(await page.eval(`JSON.parse(sessionStorage.getItem("e2e-picks"))`), [
-				{question: 0, picked: [1]},
-				{question: 1, picked: [0, 1]},
-				{question: 1, picked: [0, 1, 2]},
-				{question: 1, picked: [0, 2]},
-			], "a single answer replaces, several add and take away")
+			assert.deepEqual(
+				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choice")})].map((b) => b.getAttribute("aria-pressed"))`),
+				["false", "true", "true", "false", "true"],
+				"each pick shows at once, before the server takes it",
+			)
+			await page.until(
+				`(() => { const p = JSON.parse(sessionStorage.getItem("e2e-picks") || "[]"); const l = p[p.length - 1]; return !JSON.parse(sessionStorage.getItem("e2e-picks-flying") || "[]").length && l?.question === 1 && JSON.stringify(l.picked) === "[0,2]" })()`,
+				"each pick kept as it is made, the latest last",
+			)
+			const picks = await page.eval(`JSON.parse(sessionStorage.getItem("e2e-picks"))`)
+			assert.deepEqual(picks.slice(0, 2), [{question: 0, picked: [1]}, {question: 1, picked: [0, 1]}], "a single answer replaces, several add")
+			assert.ok(picks.length <= 4, "no pick sent twice")
+			assert.equal(await page.eval(`sessionStorage.getItem("e2e-picks-overlap")`), null, "never two picks of one question on their way at once")
+			assert.deepEqual(
+				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choice")})].map((b) => b.getAttribute("aria-pressed"))`),
+				["false", "true", "true", "false", "true"],
+				"the server's answers to earlier picks leave the latest showing",
+			)
 			await page.click(`${dockCard} button.btn-primary`)
 			await page.until(`!!sessionStorage.getItem("e2e-answers") && !document.querySelector(".requests-dock [data-message]")`, "the answers sent, and the dock empty")
 			assert.deepEqual(await page.eval(`JSON.parse(sessionStorage.getItem("e2e-answers"))`), {answers: [[1], [0, 2]]})
@@ -3614,7 +3636,7 @@ async function steps(page) {
 			assert.deepEqual(settled.pressed, ["false", "true", "true", "false", "true"], "and what was picked")
 			assert.ok(settled.disabled && !settled.send, "an answered card takes no more picks")
 		} finally {
-			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards"); for (const k of ["e2e-question-card", "e2e-question-answered", "e2e-picks", "e2e-answers"]) sessionStorage.removeItem(k)`)
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards"); for (const k of ["e2e-question-card", "e2e-question-answered", "e2e-picks", "e2e-picks-flying", "e2e-picks-overlap", "e2e-answers"]) sessionStorage.removeItem(k)`)
 			await reload()
 		}
 		await toChannel()

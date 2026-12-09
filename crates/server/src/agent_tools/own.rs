@@ -67,7 +67,19 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
     } else {
         "It already said that: nothing changed."
     };
-    Ok(json!({ "message": id, "in": said, "thread": edited.thread_root, "edited": changed, "note": note }))
+    let mut answer = json!({ "message": id, "in": said, "thread": edited.thread_root, "edited": changed, "note": note });
+    // (Written to a person: told of its requests still waiting on them, after what became of the edit.)
+    let channel = crate::chat::channel_by_id(&state.db, message.channel_id).await.ok().flatten();
+    let person = match &channel {
+        Some(channel) => super::person_in(state, &caller.agent, channel).await,
+        None => None,
+    };
+    let mut waiting = json!({});
+    super::with_waiting(state, &caller.agent, person, &mut waiting).await;
+    if let Some(waits) = waiting["note"].as_str() {
+        answer["note"] = json!(format!("{note} {waits}"));
+    }
+    Ok(answer)
 }
 
 /// `delete`: the agent's own message deleted, with its files; a thread's first message only if no one else replied

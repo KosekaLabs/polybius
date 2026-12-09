@@ -1258,9 +1258,18 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     Ok(answer)
 }
 
-/// Adds to what `post` or `send` answers, written to a person (`person`), a `note` of the agent's requests still
-/// waiting on them (see `approvals::late::waiting_on`), if any.
-async fn with_waiting(state: &AppState, agent: &User, person: Option<User>, answer: &mut Value) {
+/// The person the agent talks with in `channel`, if it is a direct conversation of theirs: its other member.
+pub(super) async fn person_in(state: &AppState, agent: &User, channel: &Channel) -> Option<User> {
+    if channel.kind != ChannelKind::Direct || channel.members.len() != 2 || !channel.members.contains(&agent.id) {
+        return None;
+    }
+    let other = *channel.members.iter().find(|&&member| member != agent.id)?;
+    crate::auth::user_by_id(&state.db, other).await.ok().flatten()
+}
+
+/// Adds to what `post`, `send` or `edit` answers, written to a person (`person`), a `note` of the agent's requests
+/// still waiting on them (see `approvals::late::waiting_on`), if any.
+pub(super) async fn with_waiting(state: &AppState, agent: &User, person: Option<User>, answer: &mut Value) {
     let Some(person) = person else { return };
     match crate::approvals::late::waiting_on(&state.db, agent.id, &person).await {
         Ok(Some(note)) => answer["note"] = json!(note),

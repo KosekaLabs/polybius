@@ -1873,6 +1873,10 @@ pub struct PermissionRequest {
     /// Whether the person it is shown to may decide or answer it now.
     #[serde(default)]
     pub may_decide: bool,
+    /// Whether it waits on the person it is shown to: it is pending, and they are one of the people it waits on
+    /// (`targets`), with a copy of it in their own direct conversation with the agent.
+    #[serde(default)]
+    pub waits_on_you: bool,
 }
 
 /// One question (or suggestion) of a `questions` card: its words, its prepared answers, whether more than one may be

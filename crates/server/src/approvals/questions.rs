@@ -262,6 +262,13 @@ async fn for_answer(db: &Db, me: &User, id: Id) -> ApiResult<(Id, Asked)> {
     Ok((id, Asked::kept(&summary).ok_or(ApiError::Internal)?))
 }
 
+/// Whether the request `id` still waits.
+async fn still_waiting(db: &Db, id: Id) -> ApiResult<bool> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT 1 FROM agent_requests WHERE request_id = ?1 AND state = 'pending' LIMIT 1", [id]).await?;
+    Ok(rows.next().await?.is_some())
+}
+
 /// `PUT /api/agent/requests/{id}/picked`: one of a questions card's people picks answers to one of its questions, not
 /// answering yet (none picked: the pick is taken back). The picks are the request's, so every copy shows them, on every
 /// device of each of its people, until the card is answered. Answers the card, as `me` sees it.
@@ -276,20 +283,30 @@ pub async fn pick(
         if let Some(refused) = asked.refused_pick(form.question, &form.picked) {
             return Err(ApiError::BadRequest(refused.into()));
         }
-        {
+        // (Only while the questions wait: an answer given between the check above and this keeps what it answered.)
+        let waiting = "EXISTS (SELECT 1 FROM agent_requests WHERE request_id = ?1 AND state = 'pending')";
+        let changed = {
             let conn = state.db.conn().await;
             if form.picked.is_empty() {
-                conn.execute("DELETE FROM request_picks WHERE request_id = ?1 AND question = ?2", (id, i64::from(form.question)))
-                    .await?;
+                conn.execute(
+                    format!("DELETE FROM request_picks WHERE request_id = ?1 AND question = ?2 AND {waiting}"),
+                    (id, i64::from(form.question)),
+                )
+                .await?
             } else {
                 let picked = serde_json::to_string(&form.picked).map_err(|_| ApiError::Internal)?;
                 conn.execute(
-                    "INSERT OR REPLACE INTO request_picks (request_id, question, picked, picked_by, at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    format!(
+                        "INSERT OR REPLACE INTO request_picks (request_id, question, picked, picked_by, at)
+                         SELECT ?1, ?2, ?3, ?4, ?5 WHERE {waiting}"
+                    ),
                     (id, i64::from(form.question), picked, me.id, now()),
                 )
-                .await?;
+                .await?
             }
+        };
+        if changed == 0 && !still_waiting(&state.db, id).await? {
+            return Err(decided_already(&state.db, id).await);
         }
         retell(&state, id).await;
         card_for(&state, id, &me).await
@@ -565,6 +582,16 @@ mod tests {
         let message = crate::chat::message_by_id(&state.db, first).await.unwrap().unwrap();
         let told = crate::work::ask_for(&state, &bo, &claude, (direct, None), &message, false, false).await;
         assert!(told.contains(&note), "{told}");
+        // So it is as it writes to Bo, and as it edits what it wrote in their conversation.
+        let writes = crate::agent_tools::tests::caller(&[ada.clone(), bo.clone(), cy.clone(), claude.clone()], 1);
+        let calls = crate::agent_tools::Calls::default();
+        let post = serde_json::json!({ "to": "@bo", "text": "About lunch." });
+        let posted = crate::agent_tools::call(&state, &writes, &calls, "post", &post).await.unwrap();
+        assert!(posted["note"].as_str().is_some_and(|said| said.starts_with(&first_said)), "{posted}");
+        let edit = serde_json::json!({ "message": posted["id"], "text": "About lunch, again." });
+        let edited = crate::agent_tools::call(&state, &writes, &calls, "edit", &edit).await.unwrap();
+        let said = edited["note"].as_str().unwrap_or_default();
+        assert!(said.starts_with("Edited:") && said.contains(&first_said), "{edited}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -556,11 +556,28 @@ impl Shown {
         self.docked.set(Vec::new());
     }
 
-    /// Keeps a request's card docked while it waits, and lets it go once it is decided or answered (it then shows in
-    /// the history, where it was posted).
+    /// Keeps a request's card docked while it waits, and lets it go once it is decided or answered: it then shows in
+    /// the history, where it was posted (taken in there if that part of the history is loaded and it was not yet), or,
+    /// when that part is not loaded, stays docked, decided, until the conversation is opened again, so that it never
+    /// vanishes under the hand that decided it.
     fn dock(self, message: &Message) {
         let Some(request) = &message.permission else { return };
         let waiting = request.state == "pending";
+        let leaving = !waiting && self.docked.with_untracked(|d| d.iter().any(|m| m.id == message.id));
+        if leaving && !self.messages.with_untracked(|list| list.iter().any(|m| m.id == message.id)) {
+            let loaded_there = !self.more_after.get_untracked()
+                && (!self.more_before.get_untracked()
+                    || self.messages.with_untracked(|list| list.first().is_some_and(|f| f.created_at <= message.created_at)));
+            if !loaded_there {
+                self.docked.update(|docked| {
+                    if let Some(shown) = docked.iter_mut().find(|m| m.id == message.id) {
+                        *shown = message.clone();
+                    }
+                });
+                return;
+            }
+            self.messages.update(|list| Store::upsert_message(list, message));
+        }
         self.docked.update(|docked| {
             docked.retain(|m| m.id != message.id);
             if waiting {
@@ -1077,6 +1094,8 @@ impl Store {
     /// connection opening as the page loads asks for one) may have shown the conversation from further back.
     fn refresh_conversation(self, id: Id) {
         self.load_reads(id);
+        // (A request posted, or decided elsewhere, while the connection was down is docked, or let go, as it now stands.)
+        self.load_docked(id);
         // (Shown from further back, it is read on to its latest page by page: `load_newer`.)
         if self.conversation.more_after.get_untracked() {
             return;
@@ -1194,7 +1213,13 @@ impl Store {
     fn load_docked(self, id: Id) {
         spawn_local(async move {
             match api::get::<Vec<Message>>(&format!("/api/channels/{id}/requests")).await {
-                Ok(waiting) if self.current.get_untracked() == Some(id) => self.conversation.docked.set(waiting),
+                Ok(waiting) if self.current.get_untracked() == Some(id) => self.conversation.docked.update(|docked| {
+                    // (A card decided here and kept docked, as its place in the history is not loaded, stays.)
+                    docked.retain(|m| m.channel_id == id && m.permission.as_ref().is_some_and(|p| p.state != "pending"));
+                    docked.retain(|m| !waiting.iter().any(|w| w.id == m.id));
+                    docked.extend(waiting);
+                    docked.sort_by_key(|m| m.created_at);
+                }),
                 Ok(_) => {}
                 Err(e) => self.fail(e),
             }
@@ -1532,6 +1557,7 @@ impl Store {
                 for pane in self.panes() {
                     pane.messages.update(|list| list.retain(|m| m.id != id));
                 }
+                self.conversation.docked.update(|docked| docked.retain(|m| m.id != id));
                 if let Some(root) = root {
                     // A reply gone from a pull request's thread may have been a comment on a line.
                     if root.pull.is_some() {

@@ -1128,9 +1128,14 @@ async fn release_target(state: &AppState, repository: &str, follow: &Follow, run
     Ok(Target { followed: release.tag.clone(), commit, origin: Origin::Release(release) })
 }
 
+/// The pre-live steps the update runs itself, so a channel's log need not record them: it starts the new version on
+/// copies of every workspace's data from the backup it has just made, and stops before anything is replaced if that
+/// fails (see `deploy`, its migration rehearsal).
+const RUN_BY_THE_UPDATE: &[&str] = &["Migration rehearsal"];
+
 /// The steps an update waits for, as Polybius's default rules name them ("Before a change goes live" in
-/// `conduct/default.md`): each numbered step but the last, which comes after going live. One list, so a step added to
-/// the rules is one the update waits for.
+/// `conduct/default.md`): each numbered step but the last, which comes after going live, and but those it runs itself
+/// (`RUN_BY_THE_UPDATE`). One list, so a step added to the rules is one the update waits for.
 fn pre_live_steps() -> Vec<String> {
     let section = crate::conduct::DEFAULT.split("## Before a change goes live").nth(1).unwrap_or_default();
     let section = section.split("\n## ").next().unwrap_or_default();
@@ -1143,6 +1148,7 @@ fn pre_live_steps() -> Vec<String> {
         })
         .collect();
     names.pop();
+    names.retain(|name| !RUN_BY_THE_UPDATE.contains(&name.as_str()));
     names
 }
 
@@ -2300,8 +2306,10 @@ mod tests {
         // The steps are read from the default rules: every numbered step before going live, the last left out.
         assert_eq!(
             pre_live_steps(),
-            ["CI", "Speed against the live version", "Migration rehearsal", "Rehearsal", "Cleanup", "Harmonization"]
+            ["CI", "Speed against the live version", "Rehearsal", "Cleanup", "Harmonization"]
         );
+        // (The migration rehearsal is left out: the update runs it itself, on the backup's copies.)
+        assert!(crate::conduct::DEFAULT.contains("**Migration rehearsal:**") && RUN_BY_THE_UPDATE == ["Migration rehearsal"]);
         let target = "a1b2c3d4e5f6789012345678901234567890abcd".to_owned();
         let copy = "deadbeef12345678901234567890123456789012".to_owned();
         let hashes = vec![target.clone(), copy.clone()];
@@ -2310,9 +2318,9 @@ mod tests {
         // Another commit counts for nothing, nor does prose naming the steps, nor a step that failed or is pending.
         let other = note("CI: passed on 9999999\nCI, speed, migration rehearsal, rehearsal, cleanup all passed on a1b2c3d.");
         let failed = note("Rehearsal: failed on a1b2c3d (two findings)\nCleanup: pending on a1b2c3d");
-        assert_eq!(missing_pre_live_steps(&[other, failed], &hashes).len(), 6);
+        assert_eq!(missing_pre_live_steps(&[other, failed], &hashes).len(), 5);
 
-        // "Migration rehearsal" is its own step: it never stands for the rehearsal.
+        // "Migration rehearsal" never stands for the rehearsal, and records nothing the update waits for.
         let partial = note("Round 7, steps 1 and 3:\n- **CI: passed on `a1b2c3d`** (all green)\n- migration rehearsal: passed on a1b2c3d4.");
         assert_eq!(
             missing_pre_live_steps(std::slice::from_ref(&partial), &hashes),
@@ -2363,7 +2371,7 @@ mod tests {
         assert!(pre_live_steps().iter().all(|step| msg.contains(step.as_str())), "{msg}");
         assert!(msg.contains("<step>: passed on"), "{msg}");
 
-        // CI and the migration rehearsal recorded on commit1: still refused for the others.
+        // CI recorded on commit1 (and a migration rehearsal, which the update runs itself): still refused for the others.
         let book = crate::logbook::Book::Channel(channel.clone());
         let record = async |text: String| {
             crate::logbook::write(&state, &book, crate::logbook::Entry::new(crate::logbook::kind::NOTE, "Claude for Ada", text))

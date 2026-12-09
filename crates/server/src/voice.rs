@@ -477,7 +477,8 @@ mod tests {
         set(&state, bo, f(1), 2_000).await.unwrap();
         set(&state, bo, f(4), 3_000).await.unwrap();
 
-        crate::files::delete_for(&state.db, &state.layout.files(), &[m(1)]).await.unwrap();
+        let stored = crate::files::take_off_of(&state.db, &[m(1)]).await.unwrap();
+        crate::files::remove_stored(&state.layout.files(), &stored).await;
         assert!(listed(&state, ada, c(1)).await.unwrap().is_empty());
         assert_eq!(listed(&state, bo, c(1)).await.unwrap(), [(f(4), 3_000)]);
         let mut rows = state.db.conn().await.query("SELECT COUNT(*) FROM voice_positions", ()).await.unwrap();

@@ -1144,7 +1144,7 @@ mod tests {
             crate::chat::post_anchored(&state, c(1), &users[3], say("For Ada.", None, vec![f(3)]), None).await.unwrap();
         assert!(call(&state, &cy, &calls, "downloads", &json!({ "message": general.id })).await.is_ok());
         // A message deleted takes who fetched its files with it.
-        crate::files::delete_for(&state.db, &state.layout.files(), &[sent.id]).await.unwrap();
+        crate::chat::remove_message(&state.db, &state.layout.files(), sent.id).await.unwrap();
         assert!(crate::downloads::fetches(&state.db, f(1)).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

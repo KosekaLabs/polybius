@@ -1,10 +1,13 @@
-//! What an agent asks people for: the new versions of an `AGENTS.md` it proposes (the workspace's, or a channel's), and
-//! its commits attributed to someone else, which Polybius holds for the heads; and, as they were decided, the cards of
-//! what it no longer asks (what it asked to do as it worked under a permission mode, a read of a terminal). Their cards
-//! are in the conversations, where whoever may decide approves or denies them (`access`), and then say who did, and
-//! when. A card never expires: it waits, with its two buttons, until someone who may
-//! decides it, however far back in the conversation it is, and every page showing it changes as soon as one does.
-//! (Cards from before that rule may say they expired: they stay so.)
+//! What an agent asks people for: the new versions of an `AGENTS.md` it proposes (the workspace's, or a channel's), its
+//! commits attributed to someone else, which Polybius holds for the heads, and the questions it asks with answers to
+//! pick; and, as they were decided, the cards of what it no longer asks (what it asked to do as it worked under a
+//! permission mode, a read of a terminal). Their cards are only in the direct conversations between the agent and each
+//! person it asks, where that person approves, denies or answers them (`access`), and then say who did, and when. A
+//! card never expires: it waits at the end of the conversation, above the message box, until someone it waits for
+//! decides it, and every copy of it changes as soon as one does. (Cards from before that rule may say they expired:
+//! they stay so.)
+
+use std::{cell::RefCell, collections::HashMap};
 
 use polybius_protocol::{AnswerQuestions, Decide, HeldCommits, Id, PermissionRequest, PickAnswers, TerminalRead};
 use sycamore::prelude::*;
@@ -114,7 +117,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
-        _ => waiting_for(store, &request, leads),
+        _ => waiting_for(&request, leads),
     };
     // A proposal reads as its diff; anything else, exactly as it would have run.
     let what = if request.summary.is_empty() {
@@ -166,12 +169,11 @@ fn waiting_state() -> (&'static str, &'static str, &'static str) {
 /// Whom a waiting request waits for, as every kind of card says it: the people it is shown to (each in their direct
 /// conversation with the agent: "you" to the one reading, when it waits on them alone), or, on cards from before those
 /// were said, who may decide.
-fn waiting_for(store: Store, request: &PermissionRequest, leads: bool) -> String {
-    let me = store.me.with_untracked(|me| me.as_ref().map(|u| u.display_name.clone()));
+fn waiting_for(request: &PermissionRequest, leads: bool) -> String {
     match request.targets.as_slice() {
         [] if leads => tr("Waiting for one of the channel's leads, or a head. It stays open until one decides.").to_owned(),
         [] => tr("Waiting for a head. It stays open until one decides.").to_owned(),
-        [one] if me.as_deref() == Some(one.as_str()) => {
+        [_] if request.waits_on_you => {
             tr("Waiting for you. It stays here, at the end of the conversation, until it is decided.").to_owned()
         }
         [one] => trf(
@@ -185,12 +187,84 @@ fn waiting_for(store: Store, request: &PermissionRequest, leads: bool) -> String
     }
 }
 
+/// A pick on a questions card on its way to the server, by its request and question: what was picked last, whether a
+/// pick is being sent, and whether another was made meanwhile. One pick of a question is sent at a time, the latest
+/// once the one on its way is taken, so that quick clicks reach the server in their order; and the card, made again
+/// each time a copy of it changes (another person's pick, the server's echo of this one), shows what was picked here.
+#[derive(Default)]
+struct Unsent {
+    picked: Vec<u32>,
+    sending: bool,
+    again: bool,
+}
+
+thread_local! {
+    static UNSENT: RefCell<HashMap<(Id, u32), Unsent>> = RefCell::new(HashMap::new());
+}
+
+/// What was picked here for a question and not yet taken by the server, if anything.
+fn unsent(request: Id, question: u32) -> Option<Vec<u32>> {
+    UNSENT.with(|u| u.borrow().get(&(request, question)).map(|e| e.picked.clone()))
+}
+
+/// Keeps a pick, and sends it unless one of the same question is on its way (it is sent once that one is taken).
+fn keep_pick(store: Store, request: Id, question: u32, picked: Vec<u32>) {
+    let send_now = UNSENT.with(|u| {
+        let mut u = u.borrow_mut();
+        let entry = u.entry((request, question)).or_default();
+        entry.picked = picked;
+        entry.again = entry.sending;
+        !entry.sending
+    });
+    if send_now {
+        send_pick(store, request, question);
+    }
+}
+
+/// Sends the latest pick of a question, then the one made meanwhile, if any.
+fn send_pick(store: Store, request: Id, question: u32) {
+    let Some(picked) = UNSENT.with(|u| {
+        let mut u = u.borrow_mut();
+        let entry = u.get_mut(&(request, question))?;
+        entry.sending = true;
+        entry.again = false;
+        Some(entry.picked.clone())
+    }) else {
+        return;
+    };
+    spawn_local(async move {
+        let body = PickAnswers { question, picked };
+        let sent = api::put::<PermissionRequest>(&format!("/api/agent/requests/{request}/picked"), &body).await;
+        let again = UNSENT.with(|u| {
+            let mut u = u.borrow_mut();
+            let again = sent.is_ok() && u.get(&(request, question)).is_some_and(|e| e.again);
+            if !again {
+                u.remove(&(request, question));
+            }
+            again
+        });
+        match sent {
+            Ok(_) if again => send_pick(store, request, question),
+            Ok(_) => {}
+            Err(e) => store.fail(e),
+        }
+    });
+}
+
 /// An agent's questions (or suggestions), each with its prepared answers: whoever it waits on picks theirs (kept as
 /// they go, on every device, until they send them), then sends them all at once; the first to send answers for
 /// everyone it was asked of, and every copy then shows who answered, and what.
 fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) -> View {
     let id = request.id;
-    let picked = create_signal(request.questions.iter().map(|q| q.picked.clone()).collect::<Vec<Vec<u32>>>());
+    // (What this device picked and the server has not taken yet shows over what the server last said.)
+    let picked = create_signal(
+        request
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(at, q)| unsent(id, at as u32).unwrap_or_else(|| q.picked.clone()))
+            .collect::<Vec<Vec<u32>>>(),
+    );
     let busy = create_signal(false);
     let pick = move |question: usize, choice: u32, multiple: bool| {
         let mut now = picked.get_clone_untracked();
@@ -205,17 +279,15 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
         } else {
             *chosen = vec![choice];
         }
-        let body = PickAnswers { question: question as u32, picked: chosen.clone() };
+        let chosen = chosen.clone();
         picked.set(now);
-        spawn_local(async move {
-            if let Err(e) = api::put::<PermissionRequest>(&format!("/api/agent/requests/{id}/picked"), &body).await {
-                store.fail(e);
-            }
-        });
+        keep_pick(store, id, question as u32, chosen);
     };
     let complete = move || picked.with(|p| p.iter().all(|chosen| !chosen.is_empty()));
     let send = move |_| {
         busy.set(true);
+        // (The answers carry every pick: one still on its way is not sent again after them.)
+        UNSENT.with(|u| u.borrow_mut().retain(|(request, _), _| *request != id));
         let body = AnswerQuestions { answers: picked.get_clone_untracked() };
         spawn_local(async move {
             let answered = api::post::<PermissionRequest>(&format!("/api/agent/requests/{id}/answer"), &body).await;
@@ -230,7 +302,6 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     };
     let (class, state_icon, state) = match request.state.as_str() {
         "answered" => ("pull-state merged", "check-circle", tr("Answered")),
-        "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
         _ => waiting_state(),
     };
     let questions = request
@@ -284,8 +355,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     let when = request.decided_at.map(|at| format!(" {}", crate::reads::when(at))).unwrap_or_default();
     let said = match request.state.as_str() {
         "answered" => trf("Answered by {name}{when}.", &[("name", &by), ("when", &when)]),
-        "outdated" => tr("Retired: agents no longer ask for this, so nothing was done.").to_owned(),
-        _ => waiting_for(store, &request, false),
+        _ => waiting_for(&request, false),
     };
     let foot = if may_answer {
         view! {
@@ -452,7 +522,7 @@ fn held_card(
             }
         }
         "outdated" => trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)]),
-        _ => waiting_for(store, request, leads),
+        _ => waiting_for(request, leads),
     };
     // (Held for their authorship, and changing an `AGENTS.md` too: said beside.)
     let also = if !leads && !held.instructions.is_empty() {
