@@ -56,13 +56,16 @@ use crate::{
     repos::{Identity, Refs, is_object_id},
 };
 
-/// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for a head, or denied.
+/// Why a branch holds the agent's commits for their authorship (see `unmerged`): waiting for a head, denied, or
+/// settled with no one left to decide them.
 pub(crate) const HELD: &str = "authorship";
 pub(crate) const DENIED: &str = "authorship-denied";
+pub(crate) const OUTDATED: &str = "authorship-outdated";
 /// Why a branch holds the agent's commits that change instructions (`is_instructions`; and nothing else held them):
-/// waiting for the channel's leads or a head, or denied.
+/// waiting for the channel's leads or a head, denied, or settled with no one left to decide them.
 pub(crate) const INSTRUCTIONS_HELD: &str = "instructions";
 pub(crate) const INSTRUCTIONS_DENIED: &str = "instructions-denied";
+pub(crate) const INSTRUCTIONS_OUTDATED: &str = "instructions-outdated";
 /// The files that are an agent's instructions, at a repository's root or in any folder: a channel's own (`AGENTS.md`),
 /// and those Claude Code reads (`CLAUDE.md`, and `CLAUDE.local.md`, its personal kind).
 const INSTRUCTIONS_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
@@ -1321,9 +1324,22 @@ async fn release(state: &AppState, repo: &FsPath, channel: Id) {
 /// A head denied held commits: their branch stays, flagged, and so does any branch held only for some of them, with
 /// no card of its own.
 pub(crate) async fn deny(state: &AppState, held: &Held) {
-    let denied_why = if held.for_instructions_only() { INSTRUCTIONS_DENIED } else { DENIED };
-    unmerged::set_why(state, held.channel, &held.branch, denied_why).await;
-    let denied: HashSet<&str> = held.commits.iter().map(|c| c.id.as_str()).collect();
+    flag(state, held, (DENIED, INSTRUCTIONS_DENIED)).await;
+}
+
+/// Held commits were settled with no one left to decide them (see `approvals::relocate`): their branch stays, flagged
+/// so, and so does any branch held only for some of them, with no card of its own.
+pub(crate) async fn outdated(state: &AppState, held: &Held) {
+    flag(state, held, (OUTDATED, INSTRUCTIONS_OUTDATED)).await;
+}
+
+/// Flags the branch of held commits no longer waiting, and any branch still waiting only for some of them with no card
+/// of its own, with why each stays (`whys`: held for their authorship, and held only for the instructions they change).
+async fn flag(state: &AppState, held: &Held, whys: (&str, &str)) {
+    let (for_authorship, for_instructions) = whys;
+    let own_why = if held.for_instructions_only() { for_instructions } else { for_authorship };
+    unmerged::set_why(state, held.channel, &held.branch, own_why).await;
+    let settled: HashSet<&str> = held.commits.iter().map(|c| c.id.as_str()).collect();
     let carded: HashSet<String> = cards(state, held.channel)
         .await
         .into_iter()
@@ -1333,8 +1349,8 @@ pub(crate) async fn deny(state: &AppState, held: &Held) {
     for branch in unmerged::held(state, held.channel).await {
         let waiting = branch.why == HELD || branch.why == INSTRUCTIONS_HELD;
         let along = waiting && branch.branch != held.branch && !carded.contains(&branch.branch);
-        if along && branch.files.iter().any(|id| denied.contains(id.as_str())) {
-            let why = if branch.why == HELD { DENIED } else { INSTRUCTIONS_DENIED };
+        if along && branch.files.iter().any(|id| settled.contains(id.as_str())) {
+            let why = if branch.why == HELD { for_authorship } else { for_instructions };
             unmerged::set_why(state, held.channel, &branch.branch, why).await;
         }
     }

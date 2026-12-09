@@ -70,8 +70,8 @@ const OLD_LINES: &[&str] = &[
 pub(crate) struct Relocated {
     /// How many cards moved.
     pub moved: usize,
-    /// The requests settled as outdated as they moved, waiting on no one any more: their agents are to be told (see
-    /// `tell_settled`).
+    /// The requests settled as outdated as they moved, waiting on no one any more: each is marked until its agent is
+    /// told (see `tell_settled`).
     pub settled: Vec<Id>,
     /// The cards that could not be moved, each with why: each is left as it was, to be moved at the next start.
     pub failed: Vec<(Id, String)>,
@@ -114,33 +114,58 @@ pub(crate) async fn relocate_in(db: &Db, files: &Path) -> ApiResult<Relocated> {
     Ok(done)
 }
 
-/// Tells the agent of each request in `settled` (settled as it moved, waiting on no one any more: see `relocate_in`)
-/// what became of it, as a decision is told (see `late::note`), woken for it: once the workspace has started (see
-/// `workspaces::start_all`), so that its sessions start as they should.
-pub(crate) async fn tell_settled(state: &AppState, settled: &[Id]) {
-    for &id in settled {
-        let request = match late::kept(&state.db, id).await {
-            Ok(Some(request)) => request,
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}");
-                continue;
+/// Tells the agent of each request the move settled and its agent was not told of yet (settled as it moved, waiting on
+/// no one any more: see `relocate_in`) what became of it, as a decision is told (see `late::note`), woken for it, its
+/// held commits' branch flagged first (see `authorship::outdated`); then unmarks it. It runs as the workspace starts,
+/// once its sessions may (see `workspaces::start`): a start cut short before tells them at the next.
+pub(crate) async fn tell_settled(state: &AppState) {
+    let untold: Vec<Id> = {
+        let conn = state.db.conn().await;
+        let found = async {
+            let mut rows = conn.query("SELECT DISTINCT request_id FROM agent_requests WHERE untold = 1", ()).await?;
+            let mut untold = Vec::new();
+            while let Some(row) = rows.next().await? {
+                untold.push(row.id(0)?);
             }
+            Ok::<_, ApiError>(untold)
         };
-        let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
-            .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
-            .flatten();
-        let told = match held {
-            Some(held) => format!(
-                "Your commits held on {} in #{} (request {id}) were settled. {NO_ONE_LEFT} They stay on that branch, not \
-                 brought in: leave it (never merge it yourself), and if their changes are still wanted, ask whoever \
-                 asked for them.",
-                held.branch, held.channel_name
-            ),
-            None => format!("Your request {id} ({}) was settled. {NO_ONE_LEFT} Nothing came of it.", request.what()),
-        };
-        late::note(state, id, &told, late::Wake::Yes).await;
+        match found.await {
+            Ok(untold) => untold,
+            Err(e) => return tracing::error!("The requests settled as their cards moved could not be read: {e}"),
+        }
+    };
+    for id in untold {
+        tell_one(state, id).await;
+        let conn = state.db.conn().await;
+        if let Err(e) = conn.execute("UPDATE agent_requests SET untold = 0 WHERE request_id = ?1", [id]).await {
+            tracing::error!("The request {id} could not be marked as told: its agent may be told it again: {e}");
+        }
     }
+}
+
+/// `tell_settled`, for the request `id`.
+async fn tell_one(state: &AppState, id: Id) {
+    let request = match late::kept(&state.db, id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(e) => return tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}"),
+    };
+    let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
+        .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
+        .flatten();
+    let told = match held {
+        Some(held) => {
+            crate::work::authorship::outdated(state, &held).await;
+            format!(
+                "Your commits held on {} in #{} (request {id}) were settled. {NO_ONE_LEFT} They stay on that branch, \
+                 not brought in: leave it (never merge it yourself), and if their changes are still wanted, ask \
+                 whoever asked for them.",
+                held.branch, held.channel_name
+            )
+        }
+        None => format!("Your request {id} ({}) was settled. {NO_ONE_LEFT} Nothing came of it.", request.what()),
+    };
+    late::note(state, id, &told, late::Wake::Yes).await;
 }
 
 /// Moves `card` (see `move_card`) as one change: its copies and its removal, or nothing if a step fails. It runs apart,
@@ -149,6 +174,8 @@ pub(crate) async fn tell_settled(state: &AppState, settled: &[Id]) {
 /// writes in between.
 async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
     let run = db.clone();
+    let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marked = committed.clone();
     let ran = tokio::spawn(async move {
         run.conn().await.execute("BEGIN IMMEDIATE", ()).await?;
         let done = move_card(&run, &card).await;
@@ -162,11 +189,18 @@ async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
             done?;
             return Err(e.into());
         }
+        if done.is_ok() {
+            marked.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         done
     })
     .await;
     match ran {
         Ok(done) => done,
+        Err(stopped) if committed.load(std::sync::atomic::Ordering::SeqCst) => {
+            tracing::error!("Moving a card stopped after its change went in (its attachments' files may be left): {stopped}");
+            Err(ApiError::Internal)
+        }
         Err(stopped) => {
             // (Whatever it began is taken back: with no transaction open, this only fails, harmlessly.)
             let _ = db.conn().await.execute("ROLLBACK", ()).await;
@@ -207,6 +241,11 @@ async fn move_card(db: &Db, card: &InChannel) -> ApiResult<Done> {
         if let Some(person) = person {
             copy_to(db, card, &found, person, kept, &cleaned(&found.body), true).await?;
         }
+    }
+    if settled {
+        // (Its agent is told once the workspace has started: see `tell_settled`.)
+        let conn = db.conn().await;
+        conn.execute("UPDATE agent_requests SET untold = 1 WHERE request_id = ?1", [card.request]).await?;
     }
     if !has_copies(db, card).await? {
         return Ok(Done { moved: None, settled });
@@ -496,6 +535,13 @@ mod tests {
         rows.next().await.unwrap().map(|row| row.get(0).unwrap())
     }
 
+    /// What the query `sql`, counting rows, answers.
+    async fn count_of(db: &Db, sql: &str) -> i64 {
+        let conn = db.conn().await;
+        let mut rows = conn.query(sql, ()).await.unwrap();
+        rows.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+
     /// How many messages and cards there are in all.
     async fn count(db: &Db) -> (i64, i64) {
         let conn = db.conn().await;
@@ -686,7 +732,7 @@ mod tests {
         assert_eq!(read_upto(&state.db, bo.id, bos).await, Some(5001));
         assert!(crate::chat::message_by_id(&state.db, m(10)).await.unwrap().is_none());
         // Once the workspace has started, the agent is told, where the work was asked, woken for it.
-        tell_settled(&state, &done.settled).await;
+        tell_settled(&state).await;
         let told = late::told_in_tests()
             .iter()
             .find(|t| t.said.contains(&format!("request {}", m(10))) && t.said.contains(NO_ONE_LEFT))
@@ -694,6 +740,84 @@ mod tests {
             .expect("the agent is told its request was settled");
         assert_eq!((told.agent, told.place, told.wake), (claude.id, (c(1), None), late::Wake::Yes));
         assert!(told.said.starts_with(&format!("Your request {} (change) was settled.", m(10))), "{}", told.said);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn held_commits_settled_as_they_move_are_flagged_and_their_agent_told_once() {
+        // No head: commits the agent made for Bo wait in #general on its branch, held for their authorship.
+        let held = crate::work::authorship::Held {
+            channel: c(1),
+            channel_name: "general".into(),
+            branch: "claude/held".into(),
+            tip: "0".repeat(40),
+            base: "1".repeat(40),
+            landing: "main".into(),
+            asked_by: "Bo".into(),
+            asked: Some("Bo".into()),
+            author: None,
+            agent: u(3),
+            place: None,
+            attributed_to: vec!["Dee".into()],
+            commits: Vec::new(),
+            others: 0,
+            unknown: Vec::new(),
+            unknown_asked: Vec::new(),
+            not_allowed: Vec::new(),
+            instructions: Vec::new(),
+            ahead: Vec::new(),
+            outcome: None,
+        };
+        let summary = serde_json::to_string(&held).unwrap().replace('\'', "''");
+        let (data, state) = workspace(
+            "held",
+            &format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{bo}', 'bo', 'Bo', 'member', 0, 2), ('{k}', 'claude', 'Claude', 'agent', 1, 3);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{bo}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role)
+                 VALUES ('{c1}', '{bo}', 0, 'member'), ('{c1}', '{k}', 0, 'member');
+                 INSERT INTO messages (id, channel_id, author_id, body, created_at, thread_root)
+                 VALUES ('{h}', '{c1}', '{k}', 'Commits held.', 5000, NULL);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
+                                             agent_id, asked_by, asked_in)
+                 VALUES ('{h}', '{h}', '{AUTHORSHIP}', 'git', 'Bring in commits', '{summary}', 'heads', 'pending', 5, '{k}',
+                         '{bo}', '{c1}');
+                 INSERT INTO agent_branches (channel_id, branch, why, files, created_at)
+                 VALUES ('{c1}', 'claude/held', 'authorship', '', 0);",
+                bo = u(2),
+                k = u(3),
+                c1 = c(1),
+                h = m(20),
+            ),
+        )
+        .await;
+        let claude = crate::auth::all_users(&state.db).await.unwrap()[1].clone();
+        let done = relocate_in(&state.db, &state.layout.files()).await.unwrap();
+        assert_eq!(done.settled, [m(20)]);
+        let untold = || count_of(&state.db, "SELECT COUNT(*) FROM agent_requests WHERE untold = 1");
+        assert_eq!(untold().await, 1, "its record is marked until its agent is told");
+
+        // As the workspace starts, its branch is flagged as settled, and the agent told to leave it.
+        tell_settled(&state).await;
+        let why = count_of(&state.db, "SELECT COUNT(*) FROM agent_branches WHERE why = 'authorship-outdated'");
+        assert_eq!(why.await, 1);
+        let told_of_it = || {
+            late::told_in_tests()
+                .iter()
+                .filter(|t| t.said.contains(&format!("request {}", m(20))) && t.said.contains(NO_ONE_LEFT))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let told = told_of_it();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].agent, claude.id);
+        assert!(told[0].said.starts_with("Your commits held on claude/held in #general"), "{}", told[0].said);
+        // Told, it is no longer marked: the next start tells it nothing again.
+        assert_eq!(untold().await, 0);
+        tell_settled(&state).await;
+        assert_eq!(told_of_it().len(), 1);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

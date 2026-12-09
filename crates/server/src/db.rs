@@ -1068,9 +1068,11 @@ Retired: agents no longer ask for this, so nothing was done.'
     // the answers picked so far on a card of questions not answered yet
     // (`request_picks`: per request, per question, the places of the answers picked, as a JSON array, and who picked
     // them last; every copy shows them). The cards still in a channel move into direct conversations at the next start
-    // (see `approvals::relocate`).
+    // (see `approvals::relocate`), and a request that move settles, waiting on no one any more, is marked until its
+    // agent is told (`untold`), so that a start cut short before telling it tells it at the next.
     Step::Sql("
     ALTER TABLE agent_requests ADD COLUMN channel_id TEXT;
+    ALTER TABLE agent_requests ADD COLUMN untold INTEGER NOT NULL DEFAULT 0;
     UPDATE agent_requests SET channel_id = (
         SELECT m.channel_id FROM messages m JOIN channels c ON c.id = m.channel_id
         WHERE m.id = agent_requests.message_id AND c.kind = 'channel')

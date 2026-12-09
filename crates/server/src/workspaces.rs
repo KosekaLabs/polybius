@@ -330,23 +330,18 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
 /// What a workspace's data is brought to once, before anything of any workspace starts (see `start_all`): its messages
 /// kept with their mentions by id, then their histories (which wait for the messages, see `message_edits::convert`),
 /// each only if no start did it already; then the cards of requests still in a channel moved into direct conversations
-/// (`approvals::relocate`, which finds nothing to do once done). Answers the requests that move settled, waiting on no
-/// one any more, whose agents are told once the workspace has started (see `start_all`).
-pub async fn convert(state: &AppState) -> Vec<Id> {
+/// (`approvals::relocate`, which finds nothing to do once done; the agents of the requests it settled are told as the
+/// workspace starts, see `start`).
+pub async fn convert(state: &AppState) {
     crate::mentions::convert(state).await;
     crate::message_edits::convert(state).await;
     match crate::approvals::relocate::relocate_in(&state.db, &state.layout.files()).await {
-        Ok(done) => {
-            if !done.failed.is_empty() {
-                let count = done.failed.len();
-                tracing::error!("{count} card(s) of requests in channels could not be moved into direct conversations");
-            }
-            done.settled
+        Ok(done) if !done.failed.is_empty() => {
+            let count = done.failed.len();
+            tracing::error!("{count} card(s) of requests in channels could not be moved into direct conversations");
         }
-        Err(e) => {
-            tracing::error!("The cards of requests in channels could not be moved into direct conversations: {e}");
-            Vec::new()
-        }
+        Ok(_) => {}
+        Err(e) => tracing::error!("The cards of requests in channels could not be moved into direct conversations: {e}"),
     }
 }
 
@@ -356,13 +351,11 @@ pub async fn convert(state: &AppState) -> Vec<Id> {
 /// version keeps them.
 pub async fn start_all(install: &Installation) {
     let all = install.all();
-    let mut settled = Vec::with_capacity(all.len());
     for state in &all {
-        settled.push(convert(state).await);
+        convert(state).await;
     }
-    for (state, settled) in all.iter().zip(settled) {
+    for state in &all {
         start(state).await;
-        crate::approvals::relocate::tell_settled(state, &settled).await;
     }
 }
 
@@ -390,6 +383,8 @@ pub async fn start(state: &AppState) {
     crate::due::start(state);
     crate::agent_jobs::start(state);
     crate::told::retry_undelivered(state);
+    // (The agents of the requests settled as their cards moved out of channels, told once their sessions may start.)
+    crate::approvals::relocate::tell_settled(state).await;
     crate::presence::start(state).await;
     crate::screentime::start(state).await;
     crate::drafts::start(state).await;

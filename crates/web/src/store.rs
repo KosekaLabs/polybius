@@ -556,17 +556,28 @@ impl Shown {
     /// Lets go of the decided cards kept docked (`dock`) once their place in the history is loaded (older messages
     /// read, a link followed to them): they show there, and only there.
     fn undock_shown(self) {
-        let shown: Vec<Id> = self.docked.with_untracked(|docked| {
+        let shown: Vec<Message> = self.docked.with_untracked(|docked| {
             docked
                 .iter()
-                .filter(|m| m.permission.as_ref().is_some_and(|p| p.state != "pending"))
+                .filter(|m| m.permission.is_some() && !waits(m))
                 .filter(|m| self.messages.with_untracked(|list| list.iter().any(|l| l.id == m.id)))
-                .map(|m| m.id)
+                .cloned()
                 .collect()
         });
-        if !shown.is_empty() {
-            self.docked.update(|docked| docked.retain(|m| !shown.contains(&m.id)));
+        if shown.is_empty() {
+            return;
         }
+        // (A page read before the decision brought the card in still waiting: it takes the decision shown.)
+        if self.messages.with_untracked(|list| list.iter().any(|l| waits(l) && shown.iter().any(|s| s.id == l.id))) {
+            self.messages.update(|list| {
+                for decided in &shown {
+                    if let Some(existing) = list.iter_mut().find(|l| l.id == decided.id) {
+                        take_over(existing, decided.clone());
+                    }
+                }
+            });
+        }
+        self.docked.update(|docked| docked.retain(|m| !shown.iter().any(|s| s.id == m.id)));
     }
 
     /// Shows nothing any more (the thread's pane closes; another conversation opens).
@@ -586,6 +597,11 @@ impl Shown {
     fn dock(self, message: &Message) {
         let Some(request) = &message.permission else { return };
         let waiting = request.state == "pending";
+        // (A copy read before its decision never docks it again: `take_over`.)
+        let decided = |list: &Vec<Message>| list.iter().any(|m| m.id == message.id && m.permission.is_some() && !waits(m));
+        if waiting && (self.messages.with_untracked(decided) || self.docked.with_untracked(decided)) {
+            return;
+        }
         let leaving = !waiting && self.docked.with_untracked(|d| d.iter().any(|m| m.id == message.id));
         if leaving && !self.messages.with_untracked(|list| list.iter().any(|m| m.id == message.id)) {
             let loaded_there = !self.more_after.get_untracked()
@@ -661,10 +677,25 @@ fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Mess
 
 /// Messages merged by id, oldest first (by the moment each was posted): what was loaded, and what arrived live
 /// meanwhile.
+/// Whether a request's card, as it was read, still waits: a copy read before it was decided says so after.
+fn waits(message: &Message) -> bool {
+    message.permission.as_ref().is_some_and(|p| p.state == "pending")
+}
+
+/// Takes a newer copy of a message over the one shown. A request's state only moves on from waiting, never back: a
+/// copy read before its decision (a page, a card read again, on its way as the decision came) keeps the decision
+/// shown.
+fn take_over(existing: &mut Message, mut message: Message) {
+    if waits(&message) && existing.permission.is_some() && !waits(existing) {
+        message.permission = existing.permission.take();
+    }
+    *existing = message;
+}
+
 fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
     for message in more {
         match into.iter_mut().find(|m| m.id == message.id) {
-            Some(existing) => *existing = message,
+            Some(existing) => take_over(existing, message),
             None => into.push(message),
         }
     }
@@ -1238,11 +1269,13 @@ impl Store {
     /// takes its state too, so that it never ends up neither docked nor shown.
     fn load_docked(self, id: Id) {
         spawn_local(async move {
-            let waiting = match api::get::<Vec<Message>>(&format!("/api/channels/{id}/requests")).await {
+            let mut waiting = match api::get::<Vec<Message>>(&format!("/api/channels/{id}/requests")).await {
                 Ok(waiting) if self.current.get_untracked() == Some(id) => waiting,
                 Ok(_) => return,
                 Err(e) => return self.fail(e),
             };
+            // (Decided here as the list was on its way: it waits no more.)
+            waiting.retain(|w| self.decided_copy(w.id).is_none());
             let unlisted: Vec<Id> = self.conversation.docked.with_untracked(|docked| {
                 docked
                     .iter()
@@ -1263,7 +1296,11 @@ impl Store {
                 docked.sort_by_key(|m| m.created_at);
             });
             for card in unlisted {
-                match api::get::<Message>(&format!("/api/messages/{card}")).await {
+                let read = api::get::<Message>(&format!("/api/messages/{card}")).await;
+                if self.current.get_untracked() != Some(id) {
+                    return;
+                }
+                match read {
                     Ok(message) => self.refresh(&message),
                     // (Gone, or no longer the person's to see: it leaves the dock.)
                     Err(e) if matches!(e.status, 403 | 404) => {
@@ -1462,7 +1499,7 @@ impl Store {
 
     fn upsert_message(list: &mut Vec<Message>, message: &Message) {
         match list.iter_mut().find(|m| m.id == message.id) {
-            Some(existing) => *existing = message.clone(),
+            Some(existing) => take_over(existing, message.clone()),
             None => {
                 list.push(message.clone());
                 list.sort_by_key(|m| m.created_at);
@@ -1490,16 +1527,32 @@ impl Store {
 
     /// Updates a message wherever it is shown (the conversation, the thread open), if it is.
     fn refresh(&self, message: &Message) {
+        // (A card read before its decision, which shows already, keeps it: `take_over`.)
+        let mut message = message.clone();
+        if waits(&message)
+            && let Some(decided) = self.decided_copy(message.id)
+        {
+            message.permission = decided.permission;
+        }
         for pane in self.panes() {
             pane.messages.update(|list| {
                 if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
-                    *existing = message.clone();
+                    take_over(existing, message.clone());
                 }
             });
         }
         if self.current.get_untracked() == Some(message.channel_id) && message.thread_root.is_none() {
-            self.conversation.dock(message);
+            self.conversation.dock(&message);
         }
+    }
+
+    /// A copy of a request's card shown decided, if one is (in the history of either pane, or kept docked).
+    fn decided_copy(&self, id: Id) -> Option<Message> {
+        let decided = |list: &Vec<Message>| list.iter().find(|m| m.id == id && m.permission.is_some() && !waits(m)).cloned();
+        self.panes()
+            .into_iter()
+            .find_map(|pane| pane.messages.with_untracked(decided))
+            .or_else(|| self.conversation.docked.with_untracked(decided))
     }
 
     /// The draft for a conversation (and thread), as it is now.
@@ -1883,6 +1936,41 @@ mod tests {
             archived_at: None,
             versioning: Default::default(),
         }
+    }
+
+    /// A request's card, waiting or decided, as the server sends it.
+    fn card(state: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": "qcard0000001",
+            "channel_id": "chan00000001",
+            "author_id": "user00000001",
+            "thread_root": null,
+            "body": "",
+            "created_at": 1,
+            "edited_at": null,
+            "reply_count": 0,
+            "attachments": [],
+            "permission": {
+                "id": "qcard0000001", "tool": "ask", "action": "Which?", "summary": "", "deciders": "people",
+                "state": state, "decided_by": null, "decided_at": null, "replaced_by": null,
+                "replaced_by_clashed": false, "replaces_waiting": false, "replaced_clashed": false,
+                "kind": "questions", "targets": [], "questions": [], "may_decide": false,
+            },
+        }))
+        .expect("a card")
+    }
+
+    #[test]
+    fn a_cards_state_only_moves_on_from_waiting() {
+        let state = |list: &[Message]| list[0].permission.as_ref().map(|p| p.state.clone());
+        // A page read before the decision leaves the decision shown; a newer state comes in.
+        let shown = merge(vec![card("answered")], [card("pending")]);
+        assert_eq!(state(&shown).as_deref(), Some("answered"));
+        let shown = merge(vec![card("pending")], [card("answered")]);
+        assert_eq!(state(&shown).as_deref(), Some("answered"));
+        let mut list = vec![card("allowed")];
+        Store::upsert_message(&mut list, &card("pending"));
+        assert_eq!(state(&list).as_deref(), Some("allowed"));
     }
 
     #[test]

@@ -784,33 +784,65 @@ async fn resolve(db: &Db, id: Id) -> ApiResult<Option<Found>> {
 /// The channel a request of a channel's kind is about, while it exists: the channel a proposal is for, the channel
 /// commits are held in. (None for the other kinds.)
 async fn subject(db: &Db, request: Id, kind: &str) -> ApiResult<Option<Channel>> {
-    if !of_a_channel(kind) && kind != AUTHORSHIP {
-        return Ok(None);
+    Ok(subjects(db, vec![(request, kind.to_owned())]).await?.remove(&request).flatten())
+}
+
+/// `subject` for each of `requests` (each by id, with its kind), read together: one query for them all, and one for
+/// each channel they are about. (A request of another kind, or not found, is not among what it answers.)
+async fn subjects(db: &Db, requests: Vec<(Id, String)>) -> ApiResult<std::collections::HashMap<Id, Option<Channel>>> {
+    let kinds: std::collections::HashMap<Id, String> =
+        requests.into_iter().filter(|(_, kind)| of_a_channel(kind) || kind == AUTHORSHIP).collect();
+    let mut found = std::collections::HashMap::new();
+    if kinds.is_empty() {
+        return Ok(found);
     }
-    let (kept, summary, card_in): (Option<Id>, String, Id) = {
+    let ids: Vec<Id> = kinds.keys().copied().collect();
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let mut about: Vec<(Id, Id)> = Vec::new();
+    {
         let conn = db.conn().await;
         let mut rows = conn
             .query(
                 format!(
-                    "SELECT r.channel_id, r.summary, m.channel_id FROM agent_requests r JOIN messages m ON m.id = r.message_id
-                     WHERE r.request_id = ?1 AND {ONE_CARD}"
+                    "SELECT r.request_id, r.channel_id, r.summary, m.channel_id FROM agent_requests r
+                     JOIN messages m ON m.id = r.message_id WHERE r.request_id IN ({placeholders}) AND {ONE_CARD}"
                 ),
-                [request],
+                turso::params_from_iter(ids),
             )
             .await?;
-        let Some(row) = rows.next().await? else { return Ok(None) };
-        (row.id_if_any(0)?, row.get(1)?, row.id(2)?)
-    };
-    // (Kept since requests knew it; before, a proposal's card was in the channel, and held commits name theirs.)
-    let id = match kept {
-        Some(id) => id,
-        None if kind == CHANNEL_PROPOSAL => card_in,
-        None => match serde_json::from_str::<crate::work::authorship::Held>(&summary) {
-            Ok(held) => held.channel,
-            Err(_) => return Ok(None),
-        },
-    };
-    Ok(crate::chat::channel_by_id(db, id).await?.filter(|c| c.kind == ChannelKind::Channel))
+        while let Some(row) = rows.next().await? {
+            let request: Id = row.id(0)?;
+            let proposal = match kinds.get(&request) {
+                Some(kind) => kind == CHANNEL_PROPOSAL,
+                None => continue,
+            };
+            let (kept, summary, card_in): (Option<Id>, String, Id) = (row.id_if_any(1)?, row.get(2)?, row.id(3)?);
+            // (Kept since requests knew it; before, a proposal's card was in the channel, and held commits name theirs.)
+            let channel = match kept {
+                Some(id) => Some(id),
+                None if proposal => Some(card_in),
+                None => serde_json::from_str::<crate::work::authorship::Held>(&summary).ok().map(|held| held.channel),
+            };
+            match channel {
+                Some(channel) => about.push((request, channel)),
+                None => {
+                    found.insert(request, None);
+                }
+            }
+        }
+    }
+    let mut distinct: Vec<Id> = about.iter().map(|&(_, channel)| channel).collect();
+    crate::ids::each_once(&mut distinct);
+    let mut channels: std::collections::HashMap<Id, Channel> = std::collections::HashMap::new();
+    for id in distinct {
+        if let Some(channel) = crate::chat::channel_by_id(db, id).await?.filter(|c| c.kind == ChannelKind::Channel) {
+            channels.insert(id, channel);
+        }
+    }
+    for (request, channel) in about {
+        found.insert(request, channels.get(&channel).cloned());
+    }
+    Ok(found)
 }
 
 /// The people a request's cards wait on (each card's conversation's person, its agent aside), each once, by id and
@@ -852,12 +884,12 @@ async fn targets_of(db: &Db, requests: &[Id]) -> ApiResult<Vec<(Id, Id, Id, Stri
 /// Whether `user` may decide (or answer) `request`, as it stands: only while it waits, never an agent, nor on a card of
 /// a kind no longer made; questions by one of their people (`targets`: the people the cards of the requests at hand
 /// wait on, see `targets_of`), the rest by whoever holds the power its kind asks (a head; for a channel's, also a lead
-/// of the channel it is about), as they stand (`standings`: read once for all the cards at hand; the same standing a
+/// of the channel it is about), as they stand (`deciding`: read once for all the cards at hand; the same standing a
 /// decision is checked against, see `decide_with`, the installation's powers included).
 async fn may_decide(
     db: &Db,
     user: &User,
-    standings: &mut Standings,
+    deciding: &mut Deciding,
     request: &PermissionRequest,
     targets: &[(Id, Id, Id, String)],
 ) -> ApiResult<bool> {
@@ -867,11 +899,34 @@ async fn may_decide(
     if request.kind == QUESTIONS {
         return Ok(targets.iter().any(|t| t.0 == request.id && t.2 == user.id));
     }
-    let subject = if of_a_channel(&request.kind) { subject(db, request.id, &request.kind).await? } else { None };
-    Ok(access::may(standings.of(db, user).await?, power_for(&request.kind), subject.as_ref()))
+    let standing = deciding.standings.of(db, user).await?;
+    let subject = if of_a_channel(&request.kind) { deciding.subjects.get(&request.id).and_then(Option::as_ref) } else { None };
+    Ok(access::may(standing, power_for(&request.kind), subject))
 }
 
-/// Where people stand (see `access::standing`), each read once, as they are first needed, for all the cards at hand.
+/// What saying who may decide the cards at hand needs, each read once for them all: the channel each request waiting
+/// of a channel's kind is about, and where people stand, as first needed.
+struct Deciding {
+    subjects: std::collections::HashMap<Id, Option<Channel>>,
+    standings: Standings,
+}
+
+impl Deciding {
+    /// For the cards of the requests `waiting` (see `waiting`).
+    async fn of(db: &Db, waiting: Vec<(Id, String)>) -> ApiResult<Self> {
+        Ok(Self { subjects: subjects(db, waiting).await?, standings: Standings::default() })
+    }
+
+    /// Of `requests`, those waiting whose kind is a channel's, by id with their kind: what `of` reads the channels of.
+    fn waiting<'a>(requests: impl Iterator<Item = &'a PermissionRequest>) -> Vec<(Id, String)> {
+        requests
+            .filter(|request| request.state == "pending" && of_a_channel(&request.kind))
+            .map(|request| (request.id, request.kind.clone()))
+            .collect()
+    }
+}
+
+/// Where people stand (see `access::standing`), each read once, as they are first needed.
 #[derive(Default)]
 struct Standings(std::collections::HashMap<Id, access::Standing>);
 
@@ -1014,7 +1069,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     let targets = targets_of(db, &requests).await?;
     let picks = questions::picks_of(db, &requests).await?;
     let mut people: std::collections::HashMap<Id, Option<User>> = std::collections::HashMap::new();
-    let mut standings = Standings::default();
+    let mut deciding = Deciding::of(db, Deciding::waiting(cards.iter().map(|(_, request, _)| request))).await?;
     let mut decides: std::collections::HashMap<(Id, Id), bool> = std::collections::HashMap::new();
     for (card, mut request, result) in cards {
         request.targets = targets.iter().filter(|t| t.0 == request.id).map(|t| t.3.clone()).collect();
@@ -1034,7 +1089,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
                         entry.insert(crate::auth::user_by_id(db, person).await?);
                     }
                     let decide = match people.get(&person).and_then(Option::as_ref) {
-                        Some(user) => may_decide(db, user, &mut standings, &request, &targets).await?,
+                        Some(user) => may_decide(db, user, &mut deciding, &request, &targets).await?,
                         None => false,
                     };
                     decides.insert((request.id, person), decide);
@@ -1074,7 +1129,15 @@ pub async fn for_viewer(db: &Db, messages: &mut [Message], viewer: &User) -> Api
         .collect();
     crate::ids::each_once(&mut requests);
     let targets = targets_of(db, &requests).await?;
-    let mut standings = Standings::default();
+    // (Its own person sees a card as `attach` told it, and an agent decides none: neither is asked again.)
+    let own: std::collections::HashSet<Id> = targets.iter().filter(|t| t.2 == viewer.id).map(|t| t.1).collect();
+    let others = match viewer.is_agent {
+        true => Vec::new(),
+        false => Deciding::waiting(
+            messages.iter().filter(|m| !own.contains(&m.id)).filter_map(|m| m.permission.as_ref()),
+        ),
+    };
+    let mut deciding = Deciding::of(db, others).await?;
     for message in messages.iter_mut() {
         let card = message.id;
         let Some(request) = message.permission.as_mut() else { continue };
@@ -1082,12 +1145,11 @@ pub async fn for_viewer(db: &Db, messages: &mut [Message], viewer: &User) -> Api
             (request.may_decide, request.waits_on_you) = (false, false);
             continue;
         }
-        // (Its own person sees it as `attach` told it.)
-        if targets.iter().any(|t| t.1 == card && t.2 == viewer.id) {
+        if own.contains(&card) {
             continue;
         }
         request.waits_on_you = targets.iter().any(|t| t.0 == request.id && t.2 == viewer.id);
-        request.may_decide = may_decide(db, viewer, &mut standings, request, &targets).await?;
+        request.may_decide = may_decide(db, viewer, &mut deciding, request, &targets).await?;
     }
     Ok(())
 }

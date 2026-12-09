@@ -196,6 +196,10 @@ struct Unsent {
     picked: Vec<u32>,
     sending: bool,
     again: bool,
+    /// The answers were sent from here after it was picked: carrying every pick, they make what this pick meets no
+    /// longer matter (a refusal for being answered already included), unless another is picked after them (the
+    /// answers refused, say).
+    answered: bool,
 }
 
 thread_local! {
@@ -214,6 +218,7 @@ fn keep_pick(store: Store, request: Id, question: u32, picked: Vec<u32>) {
         let entry = u.entry((request, question)).or_default();
         entry.picked = picked;
         entry.again = entry.sending;
+        entry.answered = false;
         !entry.sending
     });
     if send_now {
@@ -235,18 +240,18 @@ fn send_pick(store: Store, request: Id, question: u32) {
     spawn_local(async move {
         let body = PickAnswers { question, picked };
         let sent = api::put::<PermissionRequest>(&format!("/api/agent/requests/{request}/picked"), &body).await;
-        // (None: the answers were sent from here meanwhile, carrying every pick, so what this one met no longer
-        // matters, a refusal for being answered already included.)
-        let again = UNSENT.with(|u| {
+        let (again, answered) = UNSENT.with(|u| {
             let mut u = u.borrow_mut();
-            let again = u.get(&(request, question)).map(|e| e.again);
-            if again == Some(false) {
+            let Some(entry) = u.get(&(request, question)) else { return (false, true) };
+            let seen = (entry.again, entry.answered);
+            if !entry.again {
                 u.remove(&(request, question));
             }
-            again
+            seen
         });
-        let Some(again) = again else { return };
-        if let Err(e) = sent {
+        if let Err(e) = sent
+            && !answered
+        {
             store.fail(e);
         }
         // (A pick made meanwhile goes, even after a failure: it carries the whole of the question's picks.)
@@ -291,8 +296,18 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     let complete = move || picked.with(|p| p.iter().all(|chosen| !chosen.is_empty()));
     let send = move |_| {
         busy.set(true);
-        // (The answers carry every pick: one still on its way is not sent again after them.)
-        UNSENT.with(|u| u.borrow_mut().retain(|(request, _), _| *request != id));
+        // (The answers carry every pick: one still on its way is not sent again after them, nor its refusal shown.
+        // It stays known until it is answered, so that a pick made after a failed answer waits its turn behind it.)
+        UNSENT.with(|u| {
+            let mut u = u.borrow_mut();
+            u.retain(|(request, _), e| *request != id || e.sending);
+            for ((request, _), entry) in u.iter_mut() {
+                if *request == id {
+                    entry.again = false;
+                    entry.answered = true;
+                }
+            }
+        });
         let body = AnswerQuestions { answers: picked.get_clone_untracked() };
         spawn_local(async move {
             let answered = api::post::<PermissionRequest>(&format!("/api/agent/requests/{id}/answer"), &body).await;

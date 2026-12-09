@@ -24,9 +24,10 @@ pub(crate) struct Unmerged {
     pub branch: String,
     /// Why it is there: `clashing`, `stopped`, `kept`, `rewritten` or `removed` (the agent was taken out of the
     /// channel); `authorship` (held for whom its commits are attributed to, until a head decides), `authorship-denied`
-    /// (a head denied them), `instructions` (held for the instructions they change: `AGENTS.md`, `CLAUDE.md`,
-    /// `.claude/…`, until the channel's leads or a head decide), `instructions-denied`, or `approved` (held only for
-    /// commits another card held, which was approved since).
+    /// (a head denied them), `authorship-outdated` (settled with no one left to decide them), `instructions` (held for
+    /// the instructions they change: `AGENTS.md`, `CLAUDE.md`, `.claude/…`, until the channel's leads or a head
+    /// decide), `instructions-denied`, `instructions-outdated`, or `approved` (held only for commits another card held,
+    /// which was approved since).
     pub why: String,
     /// The files that clashed, if it clashed; the commits held, if they were held for a card.
     pub files: Vec<String>,
@@ -58,10 +59,10 @@ pub(crate) async fn record(state: &AppState, unmerged: &Unmerged) {
 }
 
 /// The branches of a channel that hold the agent's commits for a card (for their authorship, or for the instructions
-/// they change: waiting, or denied).
+/// they change: waiting, denied, or settled with no one left to decide them).
 pub(crate) async fn held(state: &AppState, channel: Id) -> Vec<Unmerged> {
-    use super::authorship::{DENIED, HELD, INSTRUCTIONS_DENIED, INSTRUCTIONS_HELD};
-    let held = [HELD, DENIED, INSTRUCTIONS_HELD, INSTRUCTIONS_DENIED];
+    use super::authorship::{DENIED, HELD, INSTRUCTIONS_DENIED, INSTRUCTIONS_HELD, INSTRUCTIONS_OUTDATED, OUTDATED};
+    let held = [HELD, DENIED, OUTDATED, INSTRUCTIONS_HELD, INSTRUCTIONS_DENIED, INSTRUCTIONS_OUTDATED];
     kept(state, Some(channel)).await.into_iter().filter(|u| held.contains(&u.why.as_str())).collect()
 }
 
@@ -291,10 +292,14 @@ pub(crate) async fn listed(state: &AppState, me: &User, asker: &User, place: Opt
             "approved" => ("held for the authorship of commits a head approved since".to_owned(), false),
             super::authorship::HELD => ("waiting for a head's decision".to_owned(), true),
             super::authorship::DENIED => ("a head denied them".to_owned(), true),
+            super::authorship::OUTDATED => ("no one was left to decide them".to_owned(), true),
             super::authorship::INSTRUCTIONS_HELD => {
                 ("they change instructions: waiting for the channel's leads or a head".to_owned(), true)
             }
             super::authorship::INSTRUCTIONS_DENIED => ("they change instructions, and were denied".to_owned(), true),
+            super::authorship::INSTRUCTIONS_OUTDATED => {
+                ("they change instructions, and no one was left to decide them".to_owned(), true)
+            }
             other => (other.to_owned(), false),
         };
         found.push(Listed {
