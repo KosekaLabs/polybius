@@ -280,7 +280,8 @@ pub struct PlannedCommit {
 }
 
 /// One branch that would move: from where it was published (none: new there), to where; its new commits (the newest
-/// first, the first hundred), and how many in all.
+/// first, the first hundred), and how many in all; and how many things the scan found in what it would bring (any
+/// holds that branch back, and that branch alone, once the repository was published to).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedBranch {
     pub name: String,
@@ -288,6 +289,8 @@ pub struct PlannedBranch {
     pub to: String,
     pub commits: Vec<PlannedCommit>,
     pub total: u64,
+    #[serde(default)]
+    pub findings: u64,
 }
 
 /// What the scan found.
@@ -328,7 +331,8 @@ pub struct MirrorPlan {
     /// The files at its tip, as published (the first thousand), and how many in all.
     pub files: Vec<String>,
     pub files_total: u64,
-    /// What the scan found (the first two hundred), and how many in all: anything found refuses the publication.
+    /// What the scan found (the first two hundred), and how many in all: anything found holds back the branches it is
+    /// in (all of them for the first publication to a repository).
     pub findings: Vec<Finding>,
     pub findings_total: u64,
     /// What the branches' `.mirror-exempt` lets through the scan, one rule each as written there (see `EXEMPT_FILE`).

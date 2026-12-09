@@ -719,7 +719,7 @@ async fn plan(state: &AppState, channel: &Channel, settings: &MirrorSettings) ->
                 signed: raw.fields.iter().any(|(k, _)| k == "gpgsig" || k == "gpgsig-sha256"),
             });
         }
-        branches.push(PlannedBranch { name: name.clone(), from, to: tip.clone(), commits, total });
+        branches.push(PlannedBranch { name: name.clone(), from, to: tip.clone(), commits, total, findings: 0 });
     }
     let moving: Vec<String> = branches.iter().map(|b| b.to.clone()).collect();
     let commits = if moving.is_empty() {
@@ -753,6 +753,17 @@ async fn plan(state: &AppState, channel: &Channel, settings: &MirrorSettings) ->
     } else {
         scan::scan(&state.git, &made.repo, &moving, &known, &rules).await?
     };
+    // (Which branches what was found is in: each holds back only itself. One branch moving holds all that was found.)
+    if found.total > 0 {
+        if let [only] = branches.as_mut_slice() {
+            only.findings = found.total;
+        } else {
+            for branch in &mut branches {
+                let tip = std::slice::from_ref(&branch.to);
+                branch.findings = scan::scan(&state.git, &made.repo, tip, &known, &rules).await?.total;
+            }
+        }
+    }
     let plan = MirrorPlan {
         remote: settings.remote.clone(),
         first: here.is_none(),
@@ -898,13 +909,21 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
             }
         }
     }
-    if plan.findings_total > 0 {
+    // (What the scan found holds back the branches it is in; the first publication goes out whole or not at all.)
+    let held: Vec<&PlannedBranch> = plan.branches.iter().filter(|b| first || b.findings > 0).collect();
+    let refused = (plan.findings_total > 0).then(|| {
         let first_found = plan.findings.first().map(finding_words).unwrap_or_default();
-        return Err(format!(
-            "Nothing was published: the scan found {} things that must not go out, the first: {first_found}. A dry run \
-             lists them.",
-            plan.findings_total
-        ));
+        let names: Vec<&str> = held.iter().map(|b| b.name.as_str()).collect();
+        format!(
+            "the scan found {} things that must not go out (in {}), the first: {first_found}. A dry run lists them.",
+            plan.findings_total,
+            names.join(", ")
+        )
+    });
+    if let Some(refused) = &refused
+        && held.len() == plan.branches.len()
+    {
+        return Err(format!("Nothing was published: {refused}"));
     }
     if plan.exempt_new && !admin {
         return Err(format!(
@@ -924,21 +943,29 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
         approve().await?;
         return Ok(format!("Nothing new to publish to {}.", settings.remote));
     }
-    let moving: Vec<String> = plan.branches.iter().map(|b| b.name.clone()).collect();
+    let going_out: Vec<&PlannedBranch> = plan.branches.iter().filter(|b| refused.is_none() || b.findings == 0).collect();
+    let moving: Vec<String> = going_out.iter().map(|b| b.name.clone()).collect();
     push(state, channel.id, &going, &made, &moving).await?;
-    approve().await?;
+    if refused.is_none() {
+        approve().await?;
+    }
     let mut branches: Vec<PublishedBranch> = published_here(published.as_ref(), settings)
         .map(|p| p.branches.iter().filter(|b| !moving.contains(&b.name)).cloned().collect())
         .unwrap_or_default();
-    branches.extend(plan.branches.iter().map(|b| PublishedBranch { name: b.name.clone(), commit: b.to.clone() }));
+    branches.extend(going_out.iter().map(|b| PublishedBranch { name: b.name.clone(), commit: b.to.clone() }));
     branches.sort_by(|a, b| a.name.cmp(&b.name));
     let record = Published { remote: settings.remote.clone(), at: crate::db::now(), branches };
     write(state, &published_key(channel.id), &record).await.map_err(|e| e.to_string())?;
-    let count = match plan.commits {
+    let commits = if refused.is_none() { plan.commits } else { going_out.iter().map(|b| b.total).sum() };
+    let count = match commits {
         1 => "1 commit".to_owned(),
         n => format!("{n} commits"),
     };
-    Ok(format!("Published {count} to {} ({}).", settings.remote, moving.join(", ")))
+    let published = format!("Published {count} to {} ({}).", settings.remote, moving.join(", "));
+    match refused {
+        None => Ok(published),
+        Some(refused) => Err(format!("{published} Held back: {refused}")),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
