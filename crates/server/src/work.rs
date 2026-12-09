@@ -3451,7 +3451,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_commit_changing_an_agents_md_waits_for_the_channels_leads_or_a_head() {
-        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         use axum::{
             Json,
             extract::{Path, State},
@@ -3486,7 +3485,7 @@ pub(crate) mod tests {
         // (What became of its requests wakes the agent: see `approvals::late`.)
         let told_of = |id: Id| {
             let request = format!("(request {id})");
-            crate::approvals::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).map(|(_, at, said)| (*at, said.clone()))
+            crate::approvals::told_in_tests().iter().find(|t| t.said.contains(&request)).map(|t| (t.place, t.said.clone(), t.person))
         };
         let own = agent_as(&state, None).await;
 
@@ -3588,7 +3587,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_agents_commits_come_in_only_as_whom_it_worked_for_or_itself() {
-        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         use axum::{
             Json,
             extract::{Path, State},
@@ -3694,15 +3692,16 @@ pub(crate) mod tests {
         // (What became of its requests wakes the agent: see `approvals::late`.)
         let decided_told = |id: Id| {
             let request = format!("(request {id})");
-            crate::approvals::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).map(|(_, at, said)| (*at, said.clone()))
+            crate::approvals::told_in_tests().iter().find(|t| t.said.contains(&request)).map(|t| (t.place, t.said.clone(), t.person))
         };
         let told = decided_told(id).unwrap();
-        assert_eq!(told.0, place);
-        assert_eq!(
-            told.1,
-            format!(
+        assert_eq!((told.0, told.2), (place, bo.id));
+        assert!(
+            told.1.starts_with(&format!(
                 "A head decided your commits held for their authorship on {branch} in #guard (request {id}). Approved by Ada. {went}"
-            )
+            )),
+            "{}",
+            told.1
         );
         // What was built on it is let go: the agent is told to merge it, as its other branches.
         assert!(unmerged::held(&state, channel.id).await.is_empty());
@@ -3774,6 +3773,23 @@ pub(crate) mod tests {
         let id = newest_held_card(&state).await.unwrap();
         assert!(card_of(id).await.body.contains("in #guard (on its own): approve to bring it in, or deny."));
         assert_eq!(dev().await, became(&state, &channel, &now).await);
+        // Its branch moved since, the head's approval comes too late: nothing comes in, and the agent is told, on its
+        // own account (no one asked), to merge what the branch holds now if the work is still wanted.
+        let mut late = None;
+        for held in unmerged::held(&state, channel.id).await {
+            if state.git.branch(&repo, &held.branch).await.ok().as_deref() == Some(looked.as_str()) {
+                late = Some(held.branch);
+            }
+        }
+        let late = late.expect("the wake-up's branch");
+        let moved = agent_commits(&tree, &repo, &own, &looked, &[(&[("f.md", "f, again\n")], "docs: f, again")]);
+        let full = format!("refs/heads/{late}");
+        assert!(state.git.run(&repo, &["update-ref", &full, &moved], None, 1024).await.unwrap().ok);
+        assert!(matches!(decide_as(&ada, id, true).await, Err(crate::error::ApiError::Conflict(_))));
+        assert_eq!(dev().await, became(&state, &channel, &now).await);
+        let told = decided_told(id).unwrap();
+        assert_eq!((told.0, told.2), (place, claude.id));
+        assert!(told.1.contains("Outdated: the branch") && told.1.contains("If that work is still wanted"), "{}", told.1);
 
         // The channel's history only grows: work that does not build on dev goes onto a branch of its own.
         let rewritten = agent_commits(&tree, &repo, &own, &base, &[(&[("a.rs", "fn a() { 9 }\n")], "fix: a, again")]);
