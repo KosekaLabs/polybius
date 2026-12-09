@@ -1238,6 +1238,18 @@
 		padding: 0;
 	}
 
+	/* A button that is one of several options (an agent's prepared answer, a way to resolve a conflict): its words,
+	   however long, wrap onto as many lines as they need. One that stays on or off shows it as every toggle does
+	   (`btn-toggle`). */
+	.btn-option {
+		height: auto;
+		min-height: 1.875rem;
+		padding-block: var(--space-1-3);
+		text-align: left;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
 	.btn-primary {
 		background-color: rgb(var(--accent));
 		background-image: var(--glass-sheen);
@@ -5705,7 +5717,8 @@
 	   button's words start, so its first and last letters stand a space from the corner's curve. Shapes (the tag,
 	   the buttons, code, the facts' pills) stay at the padding, their curves concentric with the card's. */
 	.pull-card .card-title,
-	.pull-card > :is(p, ul) {
+	.pull-card > :is(p, ul),
+	.request-question > p {
 		padding-inline: var(--space);
 	}
 
@@ -5714,29 +5727,18 @@
 		border-radius: calc(var(--radius) - var(--space));
 	}
 
-	/* An agent's question on its card: its words, then its prepared answers, each a toggle button as anywhere else
-	   (on, it shows as every pressed toggle does), wrapping onto as many lines as they need. Its words keep the
-	   card's inset for text; the answers, being shapes, stay at the padding. */
+	/* An agent's question on its card: its words, then its prepared answers, each an option (`btn-option`) that
+	   stays on or off. Its words keep the card's inset for text (see `.pull-card`); the answers, being shapes, stay
+	   at the padding. */
 	.request-question {
 		display: grid;
 		gap: var(--space-1-3);
-	}
-
-	.request-question > p {
-		padding-inline: var(--space);
 	}
 
 	.answer-choices {
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-1-3);
-	}
-
-	.answer-choice {
-		height: auto;
-		min-height: 1.875rem;
-		padding-block: var(--space-1-3);
-		white-space: normal;
 	}
 
 	.pull-state {
@@ -6084,22 +6086,6 @@
 
 	.conflict-base .resolve-lines {
 		color: rgb(var(--muted));
-	}
-
-	button.resolve-option,
-	button.resolve-shortcut {
-		height: auto;
-		min-height: 1.875rem;
-		padding-top: var(--space-1-3);
-		padding-bottom: var(--space-1-3);
-		text-align: left;
-		white-space: normal;
-		overflow-wrap: anywhere;
-	}
-
-	.resolve-option[aria-pressed="true"] {
-		box-shadow: inset 0 0 0 1.5px var(--ready);
-		color: var(--ready);
 	}
 
 	.resolve-commit {

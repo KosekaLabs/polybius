@@ -440,9 +440,17 @@ fn head(row_class: &'static str, row: View) -> View {
 /// A screen's title in its header: its badge (its icon, as its pill's), its name, and what goes under it
 /// (`under`: a line of its own, or nothing).
 pub fn screen_title(screen: crate::store::Screen, under: View) -> View {
-    let name = screen.name().unwrap_or_default();
+    let title = head_title(screen.name().unwrap_or_default().to_owned(), under);
     view! {
         (channel_badge(Some(screen.icon().to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
+        (title)
+    }
+}
+
+/// A header's title: its name, and what goes under it (`under`: a line of its own, or nothing). It takes the room the
+/// header's other things leave.
+pub fn head_title(name: String, under: View) -> View {
+    view! {
         div(class="min-w-0 flex-1 px-1/3 leading-tight") {
             h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (name) }
             (under)
@@ -512,6 +520,18 @@ pub fn fold_toggle(
             span(class=move || if open() { "chevron open" } else { "chevron" }, aria-hidden="true") {
                 (icon("alt-arrow-down", "h-4 w-4"))
             }
+        }
+    }
+}
+
+/// The way back to where one came from: an arrow and the name of that place (`to`), one look everywhere. `class` adds
+/// the button's own (where it shows, how it sits, `btn-glass` over a blur).
+pub fn back_button(to: &'static str, class: &'static str, go: impl Fn() + 'static) -> View {
+    let class = format!("btn btn-small {class}");
+    view! {
+        button(r#type="button", class=class.trim_end().to_owned(), on:click=move |_| go()) {
+            (icon("alt-arrow-left", "h-4 w-4"))
+            (to)
         }
     }
 }

@@ -177,6 +177,29 @@ pub struct Ran {
     pub stderr: String,
 }
 
+/// An object of a repository, as `git cat-file --batch-check` says it: its id, its kind (`blob`, `tree`, `commit`) and
+/// its size in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub id: String,
+    pub kind: String,
+    pub size: usize,
+}
+
+impl Object {
+    /// A line of `git cat-file --batch-check`: none for what it does not find (`missing`, `ambiguous`).
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let (Some(id), Some(kind), Some(size), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            return None;
+        };
+        if !is_object_id(id) {
+            return None;
+        }
+        Some(Self { id: id.to_owned(), kind: kind.to_owned(), size: size.parse().unwrap_or(usize::MAX) })
+    }
+}
+
 impl Ran {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -589,6 +612,34 @@ impl Git {
                 tracing::error!("git merge-base could not compare two commits: {}", ran.stderr.trim());
                 Err(ApiError::Internal)
             }
+        }
+    }
+
+    /// What `paths` hold in the commit `rev` (a branch, a commit), in their order, each none where the path holds
+    /// nothing: one `git cat-file --batch-check` for them all. None when `rev` has no commit (a branch with none yet)
+    /// or git could not read them all.
+    pub async fn objects_at(&self, repo: &FsPath, rev: &str, paths: &[&str]) -> ApiResult<Option<Vec<Option<Object>>>> {
+        // `rev` first: whether it is a commit at all, then each path in it, a line each, in order.
+        let mut input = format!("{rev}\n");
+        for path in paths {
+            input.push_str(&format!("{rev}:{path}\n"));
+        }
+        let ran = self.run(repo, &["cat-file", "--batch-check"], Some(input.into_bytes()), 1 << 20).await?;
+        let text = ran.text();
+        let mut lines = text.lines().map(Object::parse);
+        if !ran.ok || ran.truncated || !lines.next().flatten().is_some_and(|head| head.kind == "commit") {
+            return Ok(None);
+        }
+        let found: Vec<Option<Object>> = lines.collect();
+        Ok((found.len() == paths.len()).then_some(found))
+    }
+
+    /// Which of `paths` the commit `rev` (a branch, a commit) does not hold: none when `rev` has no commit yet, or
+    /// git cannot tell (see `objects_at`).
+    pub async fn missing_on<'a>(&self, repo: &FsPath, rev: &str, paths: &[&'a str]) -> Vec<&'a str> {
+        match self.objects_at(repo, rev, paths).await {
+            Ok(Some(found)) => paths.iter().zip(found).filter(|(_, object)| object.is_none()).map(|(path, _)| *path).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -1537,17 +1588,14 @@ pub async fn blob(
     if path.is_empty() {
         return Err(not_found());
     }
-    let check = state.git.run(&repo, &["cat-file", "--batch-check"], Some(format!("{commit}:{path}\n").into_bytes()), 1024);
-    let check = check.await?.text();
-    let mut fields = check.split_whitespace();
-    let (Some(object), Some("blob"), Some(size)) = (fields.next(), fields.next(), fields.next()) else {
+    let found = state.git.objects_at(&repo, &commit, &[&path]).await?.and_then(|found| found.into_iter().next().flatten());
+    let Some(object) = found.filter(|object| object.kind == "blob") else {
         return Err(not_found());
     };
-    if size.parse::<usize>().unwrap_or(usize::MAX) > MAX_BLOB {
+    if object.size > MAX_BLOB {
         return Err(ApiError::BadRequest("This file is too large to show here.".into()));
     }
-    let object = object.to_owned();
-    let ran = state.git.run(&repo, &["cat-file", "blob", &object], None, MAX_BLOB).await?;
+    let ran = state.git.run(&repo, &["cat-file", "blob", &object.id], None, MAX_BLOB).await?;
     if !ran.ok {
         return Err(not_found());
     }
@@ -2033,6 +2081,21 @@ mod tests {
         assert_eq!(head_and_branches(&state.git.path_of(next)).0, "trunk");
         assert_eq!(head_and_branches(&state.git.path_of(id)).0, "dev");
         assert_eq!(crate::space::space(&state.db).await.unwrap().default_branch, "trunk");
+        std::fs::remove_dir_all(state.layout.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_branch_holds_is_looked_up_at_once() {
+        let (state, _) = workspace("objects").await;
+        let repo = state.git.path_of(channel(&state, "site").await);
+        // A new channel's repository holds its `.gitignore` on its main branch.
+        assert_eq!(state.git.missing_on(&repo, "HEAD", &[".gitignore", "missing.md"]).await, ["missing.md"]);
+        let found = state.git.objects_at(&repo, "HEAD", &[".gitignore", "missing.md"]).await.unwrap().unwrap();
+        assert_eq!(found[0].as_ref().map(|object| object.kind.as_str()), Some("blob"));
+        assert_eq!(found[1], None);
+        // A branch with no commit yet tells nothing missing.
+        assert_eq!(state.git.objects_at(&repo, "nothing-yet", &["missing.md"]).await.unwrap(), None);
+        assert!(state.git.missing_on(&repo, "nothing-yet", &["missing.md"]).await.is_empty());
         std::fs::remove_dir_all(state.layout.root()).unwrap();
     }
 

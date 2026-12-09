@@ -764,9 +764,7 @@ pub async fn remove_member(
             return Err(ApiError::BadRequest("The last person in a channel cannot leave it.".into()));
         }
         state.db.conn().await.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (id, user_id)).await?;
-        if let Some(gone) = users.iter().find(|u| u.id == user_id) {
-            crate::user_files::left(&state, id, gone).await?;
-        }
+        crate::user_files::left(&state, id, user_id).await?;
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         state.live.send(Some(vec![user_id]), Event::ChannelLeft { channel_id: id });
@@ -1672,21 +1670,10 @@ pub(crate) async fn take_off_message(db: &Db, id: Id) -> ApiResult<(Vec<Id>, Vec
     let placeholders = vec!["?"; doomed.len()].join(", ");
     {
         let conn = db.conn().await;
-        // A request's cards go with their messages while another card of it stays (a copy in another conversation,
-        // which still shows it). A settled request's last card leaves its row, its message gone, as the request's
-        // record: what became of it, who decided or answered it and when, and what was answered, for the agent's
-        // `requests`. A request still waiting keeps no row without a card: nothing would show it to decide. (People
-        // delete no card still waiting, nor a thread holding one: see `approvals::kept_while_waiting`.)
-        conn.execute(
-            format!(
-                "DELETE FROM agent_requests WHERE message_id IN ({placeholders}) AND (state = 'pending' OR EXISTS (
-                    SELECT 1 FROM agent_requests o WHERE o.request_id = agent_requests.request_id
-                    AND o.message_id NOT IN ({placeholders})
-                 ))"
-            ),
-            turso::params_from_iter([doomed.as_slice(), doomed.as_slice()].concat()),
-        )
-        .await?;
+        // (A request's cards among them go as `approvals::cards_going` says: a settled request keeps its record.)
+        for statement in crate::approvals::cards_going(&placeholders) {
+            conn.execute(statement, turso::params_from_iter([doomed.as_slice(), doomed.as_slice()].concat())).await?;
+        }
         conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;
         conn.execute("DELETE FROM messages WHERE id = ?1", [id]).await?;
     }
@@ -2656,7 +2643,8 @@ mod tests {
                  INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state,
                                              created_at, agent_id, asked_by, asked_in)
                  VALUES ('{card}', '{card}', 'instructions', 'AGENTS.md', 'Change AGENTS.md', '', 'heads', 'pending', 1,
-                         '{k}', '{ada}', '{c1}');",
+                         '{k}', '{ada}', '{c1}');
+                 INSERT INTO instructions_proposals (request_id, base, content) VALUES ('{card}', NULL, 'Be kind.');",
                 c1 = c(1),
                 k = agent.id,
                 ada = ada.id,
@@ -2668,12 +2656,14 @@ mod tests {
         assert!(matches!(delete(root).await, Err(ApiError::Conflict(_))));
         assert!(matches!(delete(card).await, Err(ApiError::Conflict(_))));
         assert!(message_by_id(&state.db, root).await.unwrap().is_some());
-        // Taken off below those checks all the same, it leaves no request waiting with no card to decide it on.
+        // Taken off below those checks all the same, it leaves no request waiting with no card to decide it on, nor
+        // its proposal.
         take_off_message(&state.db, root).await.unwrap();
         let conn = state.db.conn().await;
-        let mut rows = conn.query("SELECT COUNT(*) FROM agent_requests", ()).await.unwrap();
-        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
-        drop(rows);
+        for table in ["agent_requests", "instructions_proposals"] {
+            let mut rows = conn.query(format!("SELECT COUNT(*) FROM {table}"), ()).await.unwrap();
+            assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0, "{table}");
+        }
         drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

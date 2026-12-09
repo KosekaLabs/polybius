@@ -369,9 +369,11 @@ pub fn repository(store: Store) -> View {
     view! {
         div(class="flex min-h-0 flex-1 flex-col") {
             // (Browsing, the way back is in the browser's own bar, which would cover this one.)
-            button(r#type="button", class=move || if shape.with(|s| matches!(s, Shape::Browse)) { "hidden" } else { "btn btn-small m-1 mb-0 w-fit md:hidden" }, on:click=move |_| store.files_repo.set(false)) {
-                (icon("alt-arrow-left", "h-4 w-4")) (tr("Repo"))
-            }
+            (move || if shape.with(|s| matches!(s, Shape::Browse)) {
+                view! {}
+            } else {
+                crate::ui::back_button(tr("Repo"), "m-1 mb-0 w-fit md:hidden", move || store.files_repo.set(false))
+            })
             (body())
         }
     }
@@ -1223,19 +1225,18 @@ fn commit(store: Store, channel: Id, id: String) -> View {
             }
         });
     }
-    let back = view! {
-        button(r#type="button", class="btn btn-small", on:click=move |_| {
+    let back = crate::ui::back_button(
+        match store.code_return.get_clone_untracked() {
+            Some(CodeView::Pull { .. }) => tr("Pull request"),
+            Some(CodeView::Files { .. } | CodeView::File { .. }) => tr("Files"),
+            _ => tr("History"),
+        },
+        "",
+        move || {
             let back = store.code_return.get_clone_untracked().filter(|v| !matches!(v, CodeView::Commit { .. }));
             store.code.set(back.unwrap_or(CodeView::History));
-        }) {
-            (icon("alt-arrow-left", "h-4 w-4"))
-            (match store.code_return.get_clone_untracked() {
-                Some(CodeView::Pull { .. }) => tr("Pull request"),
-                Some(CodeView::Files { .. } | CodeView::File { .. }) => tr("Files"),
-                _ => tr("History"),
-            })
-        }
-    };
+        },
+    );
     let body = move || match detail.get_clone() {
         Load::Loading => view! { p(class="px-1 py-2 text-sm text-faint") { (tr("Loading…")) } },
         Load::Failed(message) => view! { p(class="px-1 py-2 text-sm text-muted") { (message) } },

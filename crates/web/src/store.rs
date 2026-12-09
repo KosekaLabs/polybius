@@ -1683,6 +1683,9 @@ impl Store {
                         self.code_rev.set(None);
                     }
                 }
+                // A channel with a repository listed again (brought back, or joined again) brings back the files pinned
+                // or opened there that were kept (see `ChannelLeft`).
+                let listed_again = channel.repository.is_some() && self.channel(channel.id).is_none();
                 let order = self.channel_order.get_clone_untracked();
                 self.channels.update(|list| {
                     match list.iter_mut().find(|c| c.id == channel.id) {
@@ -1691,10 +1694,20 @@ impl Store {
                     }
                     arrange(list, &order);
                 });
+                if listed_again {
+                    crate::user_files::load(*self);
+                }
             }
             Event::ChannelLeft { channel_id } => {
                 self.channels.update(|list| list.retain(|c| c.id != channel_id));
                 self.shared_drafts.update(|all| all.retain(|d| d.channel_id != channel_id));
+                // Its files leave the Files lists, left, archived or deleted alike. (The server forgets them for whoever
+                // left, and for everyone as the channel is deleted; an archived channel keeps them, for when it comes
+                // back.)
+                self.user_files.update(|files| {
+                    files.pinned.retain(|f| f.channel_id != channel_id);
+                    files.recent.retain(|f| f.channel_id != channel_id);
+                });
                 if self.current.get_untracked() == Some(channel_id) {
                     self.current.set(None);
                     self.conversation.close();

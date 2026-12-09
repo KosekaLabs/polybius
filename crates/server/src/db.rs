@@ -1090,6 +1090,15 @@ Retired: agents no longer ask for this, so nothing was done.'
         PRIMARY KEY (request_id, question)
     );
     "),
+    // 66: why a request settled as outdated no longer applies (`outdated_reason`, see `OutdatedReason`): its card words
+    // it. Every request settled before says `changed` (its file or branch changed since), but the cards of kinds no
+    // longer made (a command under a permission mode, a read of a terminal, a change of the agents' conduct), which
+    // were retired.
+    Step::Sql("
+    ALTER TABLE agent_requests ADD COLUMN outdated_reason TEXT NOT NULL DEFAULT 'changed';
+    UPDATE agent_requests SET outdated_reason = 'retired'
+        WHERE state = 'outdated' AND kind IN ('permission', 'terminal', 'conduct');
+    "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,

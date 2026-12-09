@@ -42,7 +42,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Decide, Event, Id, Message, PermissionRequest, Role, TerminalRead, User,
+    Channel, ChannelKind, Decide, Event, Id, Message, OutdatedReason, PermissionRequest, Role, TerminalRead, User,
     access::{self, Act},
 };
 use serde_json::Value;
@@ -684,10 +684,10 @@ async fn settle_replaced(db: &Db, old_request: Id, posted: &[(Id, Id)], clashed:
     Ok(settled)
 }
 
-/// Records a request's outcome (`allowed`, `denied`, `outdated` for a proposal or held commits, `replaced` for a
-/// proposal a newer one took the place of, or `answered` for questions, with what they gave, `result`), by `by` if
-/// someone decided, unless it has one already, and says it at the end of each of its cards' texts (what transcripts
-/// and notifications read): `said`, else the usual words. Answers whether this was it: the first decision wins.
+/// Records a request's outcome (`allowed`, `denied`, `outdated` for a proposal whose file or held commits whose branch
+/// changed since, or `answered` for questions, with what they gave, `result`), by `by` if someone decided, unless it
+/// has one already, and says it at the end of each of its cards' texts (what transcripts and notifications read):
+/// `said`, else the usual words. Answers whether this was it: the first decision wins.
 async fn settle_saying(
     db: &Db,
     id: Id,
@@ -696,30 +696,62 @@ async fn settle_saying(
     said: Option<String>,
     result: Option<&str>,
 ) -> ApiResult<bool> {
+    let name = by.map_or("Someone", |u| u.display_name.as_str());
+    let said = said.unwrap_or_else(|| match outcome {
+        "allowed" => format!("Approved by {name}."),
+        "denied" => format!("Denied by {name}."),
+        _ => format!("Outdated: {} changed since, so nothing was written.", crate::work::INSTRUCTIONS),
+    });
+    settle(db, id, outcome, OutdatedReason::Changed, by, Some(&said), result).await
+}
+
+/// Settles a request as outdated, for `reason`, unless it has an outcome already; its cards word the reason
+/// themselves. `said`: what its cards' texts end with besides, if anything. Answers whether this was it.
+pub(super) async fn settle_outdated(db: &Db, id: Id, reason: OutdatedReason, said: Option<&str>) -> ApiResult<bool> {
+    settle(db, id, "outdated", reason, None, said, None).await
+}
+
+/// `settle_saying` and `settle_outdated`: the outcome, and why if outdated (`reason`), recorded, and `said` at the end
+/// of each card's text.
+async fn settle(
+    db: &Db,
+    id: Id,
+    outcome: &str,
+    reason: OutdatedReason,
+    by: Option<&User>,
+    said: Option<&str>,
+    result: Option<&str>,
+) -> ApiResult<bool> {
     let conn = db.conn().await;
     let changed = conn
         .execute(
-            "UPDATE agent_requests SET state = ?1, decided_by = ?2, decided_at = ?3, result = COALESCE(?5, result)
+            "UPDATE agent_requests SET state = ?1, decided_by = ?2, decided_at = ?3, result = COALESCE(?5, result),
+                    outdated_reason = ?6
              WHERE request_id = ?4 AND state = 'pending'",
-            (outcome, by.map(|u| u.id), now(), id, result),
+            (outcome, by.map(|u| u.id), now(), id, result, reason.as_str()),
         )
         .await?;
     if changed == 0 {
         return Ok(false);
     }
-    let name = by.map_or("Someone", |u| u.display_name.as_str());
-    let said = match (said, outcome) {
-        (Some(said), _) => format!("\n\n{said}"),
-        (None, "allowed") => format!("\n\nApproved by {name}."),
-        (None, "denied") => format!("\n\nDenied by {name}."),
-        (None, _) => format!("\n\nOutdated: {} changed since, so nothing was written.", crate::work::INSTRUCTIONS),
-    };
-    conn.execute(
-        "UPDATE messages SET body = body || ?1 WHERE id IN (SELECT message_id FROM agent_requests WHERE request_id = ?2)",
-        (said.as_str(), id),
-    )
-    .await?;
+    if let Some(said) = said {
+        conn.execute(
+            "UPDATE messages SET body = body || ?1 WHERE id IN (SELECT message_id FROM agent_requests WHERE request_id = ?2)",
+            (format!("\n\n{said}"), id),
+        )
+        .await?;
+    }
     Ok(true)
+}
+
+/// Why the request `id` no longer applies, as recorded (see `OutdatedReason`).
+async fn outdated_reason(db: &Db, id: Id) -> ApiResult<OutdatedReason> {
+    let conn = db.conn().await;
+    let mut rows = conn.query("SELECT outdated_reason FROM agent_requests WHERE request_id = ?1 LIMIT 1", [id]).await?;
+    Ok(match rows.next().await? {
+        Some(row) => OutdatedReason::named(&row.get::<String>(0)?),
+        None => OutdatedReason::default(),
+    })
 }
 
 /// A request's state and who decided it, by name, if it exists.
@@ -1007,7 +1039,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
                 format!(
                     "SELECT r.message_id, r.request_id, r.tool, r.action, r.summary, r.deciders, r.state, u.display_name,
                             r.decided_at, r.kind, r.replaced_by, r.replaced_by_clashed, r.replaces_waiting, r.replaced_clashed,
-                            r.result
+                            r.result, r.outdated_reason
                      FROM agent_requests r LEFT JOIN users u ON u.id = r.decided_by WHERE r.message_id IN ({placeholders})"
                 ),
                 turso::params_from_iter(ids),
@@ -1041,6 +1073,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
                 summary,
                 deciders: row.get(5)?,
                 state: row.get(6)?,
+                outdated_reason: OutdatedReason::named(&row.get::<String>(15)?),
                 decided_by: row.get(7)?,
                 decided_at: row.get(8)?,
                 terminal,
@@ -1100,6 +1133,31 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
         }
     }
     Ok(())
+}
+
+/// The statements that take the cards among the messages `messages` (an SQL list of message ids, a subquery or
+/// placeholders, written twice in each statement) off their requests, as those messages go, run in order in the
+/// caller's connection (inside its transaction, if it has one). A card's row goes while another card of its request
+/// stays (a copy in another conversation, which still shows it). A settled request's last card leaves its row, its
+/// message gone, as the request's record: what became of it, who decided or answered it and when, and what was
+/// answered, for the agent's `requests`. A request still waiting keeps no row without a card, since nothing would
+/// show it to decide: it goes whole, with its proposal and the answers picked on it. (People delete no card still
+/// waiting, nor a thread holding one: see `kept_while_waiting`.)
+pub(crate) fn cards_going(messages: &str) -> [String; 3] {
+    let gone_whole = format!(
+        "SELECT r.request_id FROM agent_requests r WHERE r.message_id IN ({messages}) AND r.state = 'pending'
+         AND NOT EXISTS (SELECT 1 FROM agent_requests o WHERE o.request_id = r.request_id AND o.message_id NOT IN ({messages}))"
+    );
+    [
+        format!("DELETE FROM instructions_proposals WHERE request_id IN ({gone_whole})"),
+        format!("DELETE FROM request_picks WHERE request_id IN ({gone_whole})"),
+        format!(
+            "DELETE FROM agent_requests WHERE message_id IN ({messages}) AND (state = 'pending' OR EXISTS (
+                SELECT 1 FROM agent_requests o WHERE o.request_id = agent_requests.request_id
+                AND o.message_id NOT IN ({messages})
+             ))"
+        ),
+    ]
 }
 
 /// Refuses to delete or edit `message` if it is the card of a request still waiting, whoever asks (a head included):
@@ -1278,7 +1336,7 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
     }
     // (Settled as outdated as its channel went: see `settle_about_gone`.)
     if subject.is_none() && of_a_channel_gone(&state.db, id, &kind).await? {
-        return Err(ApiError::Conflict("The channel this request is about was deleted: it no longer applies.".into()));
+        return Err(channel_deleted());
     }
     let about = subject.clone();
     let decision = match kind.as_str() {
@@ -1310,6 +1368,11 @@ async fn write_down(state: &AppState, subject: Option<&Channel>, me: &User, text
     }
 }
 
+/// Why a request about a channel deleted since cannot be decided.
+fn channel_deleted() -> ApiError {
+    ApiError::Conflict("The channel this request is about was deleted: it no longer applies.".into())
+}
+
 /// Whether a card is of a kind no longer made: what the agent asked to do as it works, a read of a terminal.
 fn retired(kind: &str) -> bool {
     kind == PERMISSION || kind == TERMINAL
@@ -1319,18 +1382,24 @@ fn retired(kind: &str) -> bool {
 /// waited) it expired.
 async fn decided_already(db: &Db, id: Id) -> ApiError {
     let said = match recorded(db, id).await {
-        Ok(Some((state, Some(by)))) if state == "allowed" => format!("{by} approved it already."),
-        Ok(Some((state, Some(by)))) if state == "denied" => format!("{by} denied it already."),
-        Ok(Some((state, Some(by)))) if state == ANSWERED => format!("{by} answered it already."),
-        Ok(Some((state, _))) if state == REPLACED => "A newer proposal for the same file replaced it.".to_owned(),
-        Ok(Some((state, _))) if state == "outdated" => format!(
-            "{} changed since it was proposed, and the proposal clashes with the change: it no longer applies.",
-            crate::work::INSTRUCTIONS
-        ),
+        Ok(Some((state, Some(by)))) if state == "allowed" => words("{name} approved it already.").with("name", by),
+        Ok(Some((state, Some(by)))) if state == "denied" => words("{name} denied it already.").with("name", by),
+        Ok(Some((state, Some(by)))) if state == ANSWERED => words("{name} answered it already.").with("name", by),
+        Ok(Some((state, _))) if state == REPLACED => words("A newer proposal for the same file replaced it."),
+        Ok(Some((state, _))) if state == "outdated" => match outdated_reason(db, id).await {
+            Ok(OutdatedReason::Changed) => words(
+                "{file} changed since it was proposed, and the proposal clashes with the change: it no longer applies.",
+            )
+            .with("file", crate::work::INSTRUCTIONS),
+            Ok(OutdatedReason::Retired) => words("Agents no longer ask for this: it no longer applies."),
+            Ok(OutdatedReason::ChannelDeleted) => return channel_deleted(),
+            Ok(OutdatedReason::NoOneLeft) => words("No one was left who could decide it: it no longer applies."),
+            Err(e) => return e,
+        },
         Err(e) => return e,
-        _ => "It expired: nothing waits for an answer any more.".to_owned(),
+        _ => words("It expired: nothing waits for an answer any more."),
     };
-    ApiError::Conflict(said.into())
+    ApiError::Conflict(said)
 }
 
 /// A head (`me`, checked already) decides a proposal for the workspace's instructions, whenever. Approved, the version
@@ -1565,7 +1634,7 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<P
     let said = "Outdated: the agents' conduct is now part of the workspace's AGENTS.md, so nothing changed. Propose a new \
                 version of AGENTS.md instead."
         .to_owned();
-    if !settle_saying(&state.db, id, "outdated", None, Some(said.clone()), None).await? {
+    if !settle_outdated(&state.db, id, OutdatedReason::Retired, Some(&said)).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} decided the old proposal {id} for the agents' conduct: outdated", me.username);
@@ -1665,14 +1734,11 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     card_for(state, id, me).await
 }
 
-/// What a request about a channel deleted since says as it is settled.
-const CHANNEL_GONE: &str = "Outdated: the channel it is about was deleted, so nothing came of it.";
-
 /// Settles, as outdated, every request still waiting about a channel that is no longer there: a proposal for its
 /// instructions, commits held in it. Nothing can be written or brought in there any more, and no one could settle them
 /// otherwise. It runs once a channel's deletion has taken its rows away (see `archive::delete`), and as the workspace
 /// starts, for those a deletion before left waiting. Each card says so, everyone who sees one is told, and the agent is
-/// told as of any request that no longer applies, woken for it (see `late::note`).
+/// told (see `tell_outdated`).
 pub(crate) async fn settle_about_gone(state: &AppState) {
     let settled: Vec<Id> = {
         // (A decision under way ends first: what it settled stays as it settled it.)
@@ -1684,7 +1750,7 @@ pub(crate) async fn settle_about_gone(state: &AppState) {
         };
         let mut settled = Vec::new();
         for id in gone {
-            match settle_saying(&state.db, id, "outdated", None, Some(CHANNEL_GONE.to_owned()), None).await {
+            match settle_outdated(&state.db, id, OutdatedReason::ChannelDeleted, None).await {
                 Ok(true) => settled.push(id),
                 Ok(false) => {}
                 Err(e) => tracing::error!("The request {id}, about a channel deleted, could not be settled: {e}"),
@@ -1695,7 +1761,7 @@ pub(crate) async fn settle_about_gone(state: &AppState) {
     for id in settled {
         tracing::info!("The request {id} was settled as outdated: the channel it is about was deleted");
         retell(state, id).await;
-        tell_about_gone(state, id).await;
+        tell_outdated(state, id, OutdatedReason::ChannelDeleted).await;
     }
 }
 
@@ -1737,29 +1803,47 @@ async fn of_a_channel_gone(db: &Db, id: Id, kind: &str) -> ApiResult<bool> {
     }
 }
 
-/// Tells the agent of the request `id`, settled as its channel was deleted (see `settle_about_gone`), what became of it.
-/// (Held commits' branch went with the channel's repository: there is nothing left to flag.)
-async fn tell_about_gone(state: &AppState, id: Id) {
+/// Tells the agent of the request `id`, settled as outdated with no one deciding it (its channel deleted, or no one
+/// left who could decide it), what became of it, woken for it (see `late::note`). Held commits still on their branch
+/// are flagged first (see `authorship::outdated`); a channel deleted took their branch with its repository. Answers
+/// whether it is done with: told, or no one is there to tell; not when the request could not be read (it is told later
+/// then).
+pub(super) async fn tell_outdated(state: &AppState, id: Id, reason: OutdatedReason) -> bool {
     let request = match late::kept(&state.db, id).await {
         Ok(Some(request)) => request,
-        Ok(None) => return,
-        Err(e) => return tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}"),
+        Ok(None) => return true,
+        Err(e) => {
+            tracing::error!("The agent's request {id} could not be read, so it is not told it no longer applies: {e}");
+            return false;
+        }
     };
     let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
         .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
         .flatten();
+    let why = match reason {
+        OutdatedReason::Changed => "what it is about changed since",
+        OutdatedReason::Retired => "agents no longer ask for this",
+        OutdatedReason::ChannelDeleted => "the channel it is about was deleted",
+        OutdatedReason::NoOneLeft => "no one is left who could decide it",
+    };
     let told = match held {
-        Some(held) => format!(
-            "Your commits held on {} in #{} (request {id}) no longer apply: the channel was deleted, with its repository, \
-             so nothing came in.",
+        Some(held) if reason == OutdatedReason::ChannelDeleted => format!(
+            "Your commits held on {} in #{} (request {id}) no longer apply: {why}, with its repository, so nothing came \
+             in.",
             held.branch, held.channel_name
         ),
-        None => format!(
-            "Your request {id} ({}) no longer applies: the channel it is about was deleted, so nothing came of it.",
-            request.what()
-        ),
+        Some(held) => {
+            crate::work::authorship::outdated(state, &held).await;
+            format!(
+                "Your commits held on {} in #{} (request {id}) no longer apply: {why}. They stay on that branch, not \
+                 brought in: leave it (never merge it yourself), and if their changes are still wanted, ask whoever \
+                 asked for them.",
+                held.branch, held.channel_name
+            )
+        }
+        None => format!("Your request {id} ({}) no longer applies: {why}, so nothing came of it.", request.what()),
     };
-    late::note(state, id, &told, late::Wake::Yes).await;
+    late::note(state, id, &told, late::Wake::Yes).await
 }
 
 #[cfg(test)]
@@ -2591,15 +2675,17 @@ mod tests {
         all.sort_unstable_by_key(Id::to_string);
         assert_eq!(docked().await, all);
 
-        // #engine deleted: what waited about it is settled as outdated, every card saying why and told to who sees
-        // it; the rest waits on.
+        // #engine deleted: what waited about it is settled as outdated, every card saying why (in the words of whoever
+        // reads it: its text gains no line) and told to who sees it; the rest waits on.
         let mut heard = state.live.listen();
         crate::archive::delete(&state, &ada, engine.id).await.unwrap();
         let events = heard.drain();
         for id in about_engine {
             assert_eq!(recorded(&state.db, id).await.unwrap().unwrap(), ("outdated".to_owned(), None), "{id}");
             for (card, _, body) in copies(&state, id).await {
-                assert!(body.ends_with(CHANNEL_GONE), "{body}");
+                assert!(!body.contains("Outdated"), "{body}");
+                let shown = crate::chat::message_by_id(&state.db, card).await.unwrap().unwrap().permission.unwrap();
+                assert_eq!(shown.outdated_reason, OutdatedReason::ChannelDeleted, "{card}");
                 let told = |(_, e): &(Option<Vec<Id>>, Event)| matches!(e, Event::MessageEdited(m) if m.id == card);
                 assert!(events.iter().any(told), "the card {card} told");
             }
@@ -2673,6 +2759,14 @@ mod tests {
             .find(|m| m.contains("Retired: agents no longer ask"))
             .unwrap();
         state.db.conn().await.execute_batch(retiring).await.unwrap();
+        // (And the one that keeps why each request no longer applies, after it, as it ran.)
+        let reasons = crate::db::MIGRATIONS
+            .iter()
+            .map(crate::db::Step::sql)
+            .find(|m| m.contains("ADD COLUMN outdated_reason"))
+            .unwrap()
+            .replace("ALTER TABLE agent_requests ADD COLUMN outdated_reason TEXT NOT NULL DEFAULT 'changed';", "");
+        state.db.conn().await.execute_batch(&reasons).await.unwrap();
         for (key, value) in [
             // (The settings stay this round, for the live version a rollback without a backup puts back.)
             ("agent_approvals", Some("heads")),
@@ -2686,6 +2780,7 @@ mod tests {
             assert_eq!(recorded(&state.db, id).await.unwrap().unwrap().0, "outdated");
             let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap();
             assert!(card.body.ends_with("Retired: agents no longer ask for this, so nothing was done."), "{}", card.body);
+            assert_eq!(card.permission.unwrap().outdated_reason, OutdatedReason::Retired);
             assert!(matches!(decide_with(&state, &ada, id, true).await, Err(ApiError::Conflict(_))));
         }
         // What was decided stays as it was decided.
@@ -2729,6 +2824,7 @@ mod tests {
         // Decided, it no longer applies: the agent is told where it asked, for Bo, without being woken for it.
         assert!(decide_with(&state, &ada, m(930), true).await.is_ok());
         assert_eq!(recorded(&state.db, m(930)).await.unwrap().unwrap().0, "outdated");
+        assert_eq!(outdated_reason(&state.db, m(930)).await.unwrap(), OutdatedReason::Retired);
         let told = told_of(m(930)).expect("the agent is told");
         assert_eq!((told.agent, told.place, told.person, told.wake), (claude.id, (c(1), None), bo.id, late::Wake::No));
         assert!(told.said.starts_with("Your old proposal for the agents' conduct"), "{}", told.said);

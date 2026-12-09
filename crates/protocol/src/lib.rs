@@ -1814,9 +1814,9 @@ pub struct MessageVersion {
 /// Cards of kinds no longer made (what it asked to do as it works under a permission mode, a read of a terminal) stay
 /// as they were decided. `deciders` says who may answer: `heads` (the workspace's heads: the workspace's `AGENTS.md`,
 /// held commits), `leads` (the channel's leads and the workspace's heads: a channel's `AGENTS.md`), or, on cards from
-/// before, `members` or `admin`; `state` is `pending`, `allowed`, `denied`, `expired`, `replaced` (a newer proposal of
-/// the same agent for the same file took its place), or, for a proposal whose file changed since (or held commits whose
-/// branch changed since, or a card of a kind no longer made), `outdated`.
+/// before, `members` or `admin`; `state` is `pending`, `allowed`, `denied`, `answered`, `expired`, `replaced` (a newer
+/// proposal of the same agent for the same file took its place), or `outdated` when it no longer applies
+/// (`outdated_reason` says why).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: Id,
@@ -1828,9 +1828,12 @@ pub struct PermissionRequest {
     pub summary: String,
     pub deciders: String,
     /// How it stands: `pending` while it waits; `allowed` or `denied` once decided; `answered` once one of its people
-    /// answered its questions (a `questions` card); `outdated` when it no longer applied (the file or branch changed
-    /// since); `replaced` for a proposal a newer one took the place of; `expired` on cards from before cards waited.
+    /// answered its questions (a `questions` card); `outdated` when it no longer applied (`outdated_reason` says why);
+    /// `replaced` for a proposal a newer one took the place of; `expired` on cards from before cards waited.
     pub state: String,
+    /// When `state` is `outdated`, why it no longer applied.
+    #[serde(default)]
+    pub outdated_reason: OutdatedReason,
     /// Who decided or answered it, by name.
     pub decided_by: Option<String>,
     /// When it was answered, or expired (none while it waits).
@@ -1877,6 +1880,41 @@ pub struct PermissionRequest {
     /// (`targets`), with a copy of it in their own direct conversation with the agent.
     #[serde(default)]
     pub waits_on_you: bool,
+}
+
+/// Why a request no longer applies (its `state` is `outdated`): what it is about changed since it was made (a proposal's
+/// file, held commits' branch: the default, and what every request settled before reasons were kept says), it is of
+/// a kind agents no longer ask for, the channel it is about was deleted, or no one is left who could decide it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutdatedReason {
+    #[default]
+    Changed,
+    Retired,
+    ChannelDeleted,
+    NoOneLeft,
+}
+
+impl OutdatedReason {
+    /// The reason's name, as the server keeps it and a client reads it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutdatedReason::Changed => "changed",
+            OutdatedReason::Retired => "retired",
+            OutdatedReason::ChannelDeleted => "channel-deleted",
+            OutdatedReason::NoOneLeft => "no-one-left",
+        }
+    }
+
+    /// The reason a name says: `changed` for one it does not know.
+    pub fn named(name: &str) -> Self {
+        match name {
+            "retired" => OutdatedReason::Retired,
+            "channel-deleted" => OutdatedReason::ChannelDeleted,
+            "no-one-left" => OutdatedReason::NoOneLeft,
+            _ => OutdatedReason::Changed,
+        }
+    }
 }
 
 /// One question (or suggestion) of a `questions` card: its words, its prepared answers, whether more than one may be

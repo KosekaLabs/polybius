@@ -114,8 +114,8 @@ pub(crate) async fn list_for(state: &AppState, user: &User) -> ApiResult<UserFil
     Ok(UserFiles { pinned: shown(pinned), recent: shown(recent) })
 }
 
-/// Which of `files` are no longer on their channel's main branch: one `git cat-file --batch-check` per channel, as the
-/// Repo pane looks a file up before opening it. A repository with no commit yet, or that git cannot read, drops none.
+/// Which of `files` are no longer on their channel's main branch (see `Git::missing_on`, as the Repo pane looks a file
+/// up before opening it): one look per channel. A repository with no commit yet, or that git cannot read, drops none.
 async fn gone_from_main<'a>(state: &AppState, files: impl Iterator<Item = &'a Row>) -> HashSet<(Id, String)> {
     let mut by_channel: HashMap<Id, Vec<&str>> = HashMap::new();
     for (channel_id, path, _) in files {
@@ -126,41 +126,22 @@ async fn gone_from_main<'a>(state: &AppState, files: impl Iterator<Item = &'a Ro
     }
     let mut gone = HashSet::new();
     for (channel_id, paths) in by_channel {
-        // `HEAD` first: whether the main branch has a commit at all, then each path on it, a line each, in order.
-        let mut input = String::from("HEAD\n");
-        for path in &paths {
-            input.push_str(&format!("HEAD:{path}\n"));
-        }
         let repo = state.git.path_of(channel_id);
-        let Ok(ran) = state.git.run(&repo, &["cat-file", "--batch-check"], Some(input.into_bytes()), 64 * 1024).await
-        else {
-            continue;
-        };
-        let text = ran.text();
-        let mut lines = text.lines();
-        if !ran.ok || ran.truncated || lines.next().is_none_or(|head| head.ends_with(" missing")) {
-            continue;
-        }
-        for (path, line) in paths.iter().zip(lines) {
-            if line.ends_with(" missing") {
-                gone.insert((channel_id, (*path).to_owned()));
-            }
+        for path in state.git.missing_on(&repo, "HEAD", &paths).await {
+            gone.insert((channel_id, path.to_owned()));
         }
     }
     gone
 }
 
-/// Forgets `user`'s pinned and recent files of `channel_id`, as they leave it or are taken out of it, and tells their
-/// devices.
-pub(crate) async fn left(state: &AppState, channel_id: Id, user: &User) -> ApiResult<()> {
-    {
-        let conn = state.db.conn().await;
-        for table in ["pinned_files", "recent_files"] {
-            conn.execute(&format!("DELETE FROM {table} WHERE user_id = ?1 AND channel_id = ?2"), (user.id, channel_id))
-                .await?;
-        }
+/// Forgets `user`'s pinned and recent files of `channel_id`, as they leave it or are taken out of it. (Their devices
+/// drop them from the lists as they are told they left: `Event::ChannelLeft`.)
+pub(crate) async fn left(state: &AppState, channel_id: Id, user: Id) -> ApiResult<()> {
+    let conn = state.db.conn().await;
+    for table in ["pinned_files", "recent_files"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE user_id = ?1 AND channel_id = ?2"), (user, channel_id)).await?;
     }
-    notify(state, user).await.map(drop)
+    Ok(())
 }
 
 async fn notify(state: &AppState, user: &User) -> ApiResult<UserFiles> {
@@ -174,9 +155,8 @@ pub(crate) async fn pin_for(state: &AppState, user: &User, channel_id: Id, raw_p
     // (Whether the file is there is looked at only once the channel is known to be theirs to read.)
     let channel = repo_channel(state, channel_id, user).await?;
     let path = clean_path(raw_path)?;
-    let repo = state.git.path_of(channel_id);
-    let ran = async |args: &[&str]| state.git.run(&repo, args, None, 256).await.is_ok_and(|ran| ran.ok);
-    if ran(&["rev-parse", "--verify", "--quiet", "HEAD"]).await && !ran(&["cat-file", "-e", &format!("HEAD:{path}")]).await {
+    // (A main branch with no commit yet tells nothing missing.)
+    if !state.git.missing_on(&state.git.path_of(channel_id), "HEAD", &[&path]).await.is_empty() {
         let refusal = words("`{path}` was not found on #{channel}'s main branch.").with("path", &path);
         return Err(ApiError::BadRequest(refusal.with("channel", &channel.name)));
     }
@@ -395,7 +375,7 @@ mod tests {
         pin_for(&state, bo, c(1), ".gitignore").await.unwrap();
         record_recent_for(&state, bo, c(1), ".gitignore").await.unwrap();
         record_recent_for(&state, bo, c(3), ".gitignore").await.unwrap();
-        left(&state, c(1), bo).await.unwrap();
+        left(&state, c(1), bo.id).await.unwrap();
         assert_eq!(count("pinned_files", bo.id).await, 0);
         assert_eq!(count("recent_files", bo.id).await, 1);
 
