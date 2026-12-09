@@ -5,19 +5,21 @@
 //! the work, at the moment it was posted and read already: it is a record, not news. Each copy keeps its card's text
 //! (without the mentions and the last line cards in channels had, saying who could decide them), state, decision,
 //! result and request, so a request decided stays decided, and one waiting can be decided from any copy. Copies a
-//! request has already in a direct conversation stay as they are. A card that began a thread others replied in stays
-//! in its channel as a plain message (their words are theirs), saying where its card went; any other goes, as a
+//! request has already in a direct conversation stay as they are. A card that began a thread, whoever replied in it,
+//! stays in its channel as a plain message (its thread is kept whole), saying where its card went; any other goes, as a
 //! deletion removes it. A card settled that concerns no person stays where it is, as its record.
 //!
 //! It runs for every workspace as Polybius starts (see `workspaces::convert`), and finds nothing left to do once done:
-//! what it does is read from where the cards are, so running it again changes nothing.
+//! what it does is read from where the cards are, so running it again changes nothing. Each card moves as one change:
+//! one that cannot is left as it was, for the next start, and the others move all the same.
 
 use std::path::Path;
 
 use polybius_protocol::{Id, MessageAt};
 
-use super::{asked_each, deciders_now, deciding_leads, settle_saying, subject};
+use super::{AUTHORSHIP, CHANNEL_COMMITS, asked_each, deciders_now, deciding_leads, late, settle_saying, subject};
 use crate::{
+    AppState,
     db::{Db, RowIds, now},
     error::{ApiError, ApiResult},
 };
@@ -30,7 +32,7 @@ struct InChannel {
 
 /// A card in a channel as it is: its kind and state, its conversation, its author (the agent), its text, push
 /// (Polybius's mark) and moment, the person who decided it and the person who asked for the work (people only), and
-/// whether others replied to it in a thread.
+/// whether anyone replied to it in a thread (its agent and Polybius's notices included).
 struct AsItIs {
     kind: String,
     state: String,
@@ -63,59 +65,130 @@ const OLD_LINES: &[&str] = &[
     "Only the channel's leads and the workspace's heads can approve or deny it, in Polybius.",
 ];
 
+/// What a move of the cards in channels did (see `relocate_in`).
+#[derive(Debug, Default)]
+pub(crate) struct Relocated {
+    /// How many cards moved.
+    pub moved: usize,
+    /// The requests settled as outdated as they moved, waiting on no one any more: their agents are to be told (see
+    /// `tell_settled`).
+    pub settled: Vec<Id>,
+    /// The cards that could not be moved, each with why: each is left as it was, to be moved at the next start.
+    pub failed: Vec<(Id, String)>,
+}
+
+/// What the move did to one card: if it went, the attachments of its thread whose files are to be deleted now that it
+/// is in; and whether its request was settled first, as waiting on no one any more.
+#[derive(Default)]
+struct Done {
+    moved: Option<Vec<Id>>,
+    settled: bool,
+}
+
 /// Moves every card in a channel of the workspace's database `db` into direct conversations (`files`: where its
-/// attachments are kept, for the cards that go), each card as one change. Answers how many cards moved.
-pub(crate) async fn relocate_in(db: &Db, files: &Path) -> ApiResult<usize> {
-    let mut moved = 0;
+/// attachments are kept, for the cards that go), each card as one change: one that cannot move is logged and left as it
+/// was, and the others move all the same. Answers what it did.
+pub(crate) async fn relocate_in(db: &Db, files: &Path) -> ApiResult<Relocated> {
+    let mut done = Relocated::default();
     for card in in_channels(db).await? {
-        if let Some(stored) = at_once(db, card).await? {
-            crate::files::remove_stored(files, &stored).await;
-            moved += 1;
+        let (id, request) = (card.card, card.request);
+        match at_once(db, card).await {
+            Ok(Done { moved, settled }) => {
+                if settled {
+                    done.settled.push(request);
+                }
+                if let Some(stored) = moved {
+                    crate::files::remove_stored(files, &stored).await;
+                    done.moved += 1;
+                }
+            }
+            Err(e) => {
+                tracing::error!("The card {id} could not be moved into direct conversations, and stays as it was: {e}");
+                done.failed.push((id, e.to_string()));
+            }
         }
     }
-    if moved > 0 {
-        tracing::info!("{moved} card(s) moved from channels into direct conversations");
+    if done.moved > 0 {
+        tracing::info!("{} card(s) moved from channels into direct conversations", done.moved);
     }
-    Ok(moved)
+    Ok(done)
+}
+
+/// Tells the agent of each request in `settled` (settled as it moved, waiting on no one any more: see `relocate_in`)
+/// what became of it, as a decision is told (see `late::note`), woken for it: once the workspace has started (see
+/// `workspaces::start_all`), so that its sessions start as they should.
+pub(crate) async fn tell_settled(state: &AppState, settled: &[Id]) {
+    for &id in settled {
+        let request = match late::kept(&state.db, id).await {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}");
+                continue;
+            }
+        };
+        let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
+            .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
+            .flatten();
+        let told = match held {
+            Some(held) => format!(
+                "Your commits held on {} in #{} (request {id}) were settled. {NO_ONE_LEFT} They stay on that branch, not \
+                 brought in: leave it (never merge it yourself), and if their changes are still wanted, ask whoever \
+                 asked for them.",
+                held.branch, held.channel_name
+            ),
+            None => format!("Your request {id} ({}) was settled. {NO_ONE_LEFT} Nothing came of it.", request.what()),
+        };
+        late::note(state, id, &told, late::Wake::Yes).await;
+    }
 }
 
 /// Moves `card` (see `move_card`) as one change: its copies and its removal, or nothing if a step fails. It runs apart,
-/// to its end, so the one connection is never left inside an open transaction; and before the workspace starts (see
-/// `workspaces::convert`), so nothing else writes in between. Answers, if it moved, the attachments whose files are to
-/// be deleted now that it is in.
-async fn at_once(db: &Db, card: InChannel) -> ApiResult<Option<Vec<Id>>> {
-    let db = db.clone();
-    tokio::spawn(async move {
-        db.conn().await.execute("BEGIN IMMEDIATE", ()).await?;
-        let moved = move_card(&db, &card).await;
-        let conn = db.conn().await;
-        let ended = match &moved {
+/// to its end, so the one connection is never left inside an open transaction (nor when it stops half way, a panic
+/// say: what it began is taken back); and before the workspace starts (see `workspaces::convert`), so nothing else
+/// writes in between.
+async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
+    let run = db.clone();
+    let ran = tokio::spawn(async move {
+        run.conn().await.execute("BEGIN IMMEDIATE", ()).await?;
+        let done = move_card(&run, &card).await;
+        let conn = run.conn().await;
+        let ended = match &done {
             Ok(_) => conn.execute("COMMIT", ()).await,
             Err(_) => conn.execute("ROLLBACK", ()).await,
         };
         if let Err(e) = ended {
             let _ = conn.execute("ROLLBACK", ()).await;
-            moved?;
+            done?;
             return Err(e.into());
         }
-        moved
+        done
     })
-    .await
-    .map_err(|_| ApiError::Internal)?
+    .await;
+    match ran {
+        Ok(done) => done,
+        Err(stopped) => {
+            // (Whatever it began is taken back: with no transaction open, this only fails, harmlessly.)
+            let _ = db.conn().await.execute("ROLLBACK", ()).await;
+            tracing::error!("Moving a card stopped half way, and what it did was taken back: {stopped}");
+            Err(ApiError::Internal)
+        }
+    }
 }
 
-/// Moves `card` (see the module's text): its copies, then the card itself out of its channel. Answers, if it moved,
-/// the attachments of its thread whose files are to be deleted; none if it stays where it is.
-async fn move_card(db: &Db, card: &InChannel) -> ApiResult<Option<Vec<Id>>> {
-    let Some(mut found) = as_it_is(db, card.card).await? else { return Ok(None) };
+/// Moves `card` (see the module's text): its copies, then the card itself out of its channel. Answers what it did (see
+/// `Done`): nothing moved if it stays where it is.
+async fn move_card(db: &Db, card: &InChannel) -> ApiResult<Done> {
+    let Some(mut found) = as_it_is(db, card.card).await? else { return Ok(Done::default()) };
     let subject = subject(db, card.request, &found.kind).await?;
     let kept = subject.as_ref().map(|c| c.id);
     let mut moved_to = MOVED_TO_DECIDERS;
+    let mut settled = false;
     if found.state == "pending" {
         let people = deciders_now(db, &found.kind, subject.as_ref()).await?;
         if people.is_empty() {
             tracing::warn!("The card {} waits on no one any more: it is settled as outdated", card.card);
-            settle_saying(db, card.request, "outdated", None, Some(NO_ONE_LEFT.to_owned()), None).await?;
+            settled = settle_saying(db, card.request, "outdated", None, Some(NO_ONE_LEFT.to_owned()), None).await?;
             found = as_it_is(db, card.card).await?.ok_or(ApiError::Internal)?;
         } else {
             let body = format!("{}{}", cleaned(&found.body), asked_each(deciding_leads(&found.kind, subject.as_ref())));
@@ -135,18 +208,19 @@ async fn move_card(db: &Db, card: &InChannel) -> ApiResult<Option<Vec<Id>>> {
             copy_to(db, card, &found, person, kept, &cleaned(&found.body), true).await?;
         }
     }
-    point_at_copies(db, card.card).await?;
     if !has_copies(db, card).await? {
-        return Ok(None);
+        return Ok(Done { moved: None, settled });
     }
+    // (Only now that it goes do the cards it replaced name its copies instead: one that stays is still theirs to name.)
+    point_at_copies(db, card.card).await?;
     if found.replied {
         let conn = db.conn().await;
         conn.execute("UPDATE messages SET body = body || ?1 WHERE id = ?2", (moved_to, card.card)).await?;
         conn.execute("DELETE FROM agent_requests WHERE message_id = ?1", [card.card]).await?;
-        return Ok(Some(Vec::new()));
+        return Ok(Done { moved: Some(Vec::new()), settled });
     }
     let (_, stored) = crate::chat::take_off_message(db, card.card).await?;
-    Ok(Some(stored))
+    Ok(Done { moved: Some(stored), settled })
 }
 
 /// Every card of a request in a conversation that is not a direct one, oldest first.
@@ -175,7 +249,7 @@ async fn as_it_is(db: &Db, card: Id) -> ApiResult<Option<AsItIs>> {
             "SELECT r.kind, r.state, m.channel_id, m.author_id, m.body, m.push, m.created_at,
                     (SELECT u.id FROM users u WHERE u.id = r.decided_by AND u.is_agent = 0),
                     (SELECT u.id FROM users u WHERE u.id = r.asked_by AND u.is_agent = 0),
-                    EXISTS (SELECT 1 FROM messages t WHERE t.thread_root = m.id AND t.author_id <> m.author_id)
+                    EXISTS (SELECT 1 FROM messages t WHERE t.thread_root = m.id)
              FROM agent_requests r JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
             [card],
         )
@@ -500,7 +574,7 @@ mod tests {
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
         let files = state.layout.files();
-        assert_eq!(relocate_in(&state.db, &files).await.unwrap(), 4);
+        assert_eq!(relocate_in(&state.db, &files).await.unwrap().moved, 4);
 
         // Ada's conversation with the agent holds, by the agent, each its request still: the replaced card she asked
         // for and the one she approved, at the moments they were posted, read already; then the two waiting on her,
@@ -567,7 +641,7 @@ mod tests {
 
         // Once done, there is nothing left to do.
         let before = count(&state.db).await;
-        assert_eq!(relocate_in(&state.db, &files).await.unwrap(), 0);
+        assert_eq!(relocate_in(&state.db, &files).await.unwrap().moved, 0);
         assert_eq!(count(&state.db).await, before);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -598,7 +672,8 @@ mod tests {
         .await;
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (bo, claude) = (users[0].clone(), users[1].clone());
-        assert_eq!(relocate_in(&state.db, &state.layout.files()).await.unwrap(), 1);
+        let done = relocate_in(&state.db, &state.layout.files()).await.unwrap();
+        assert_eq!((done.moved, done.settled.as_slice()), (1, [m(10)].as_slice()));
 
         // It is settled, outdated, and its record is in Bo's conversation with the agent, where it was posted, read.
         let bos = crate::chat::direct_of(&state.db, claude.id, bo.id).await.unwrap().unwrap().id;
@@ -610,6 +685,124 @@ mod tests {
         assert_eq!(crate::chat::position_of(&state.db, in_bos[0].id).await.unwrap(), Some(5001));
         assert_eq!(read_upto(&state.db, bo.id, bos).await, Some(5001));
         assert!(crate::chat::message_by_id(&state.db, m(10)).await.unwrap().is_none());
+        // Once the workspace has started, the agent is told, where the work was asked, woken for it.
+        tell_settled(&state, &done.settled).await;
+        let told = late::told_in_tests()
+            .iter()
+            .find(|t| t.said.contains(&format!("request {}", m(10))) && t.said.contains(NO_ONE_LEFT))
+            .cloned()
+            .expect("the agent is told its request was settled");
+        assert_eq!((told.agent, told.place, told.wake), (claude.id, (c(1), None), late::Wake::Yes));
+        assert!(told.said.starts_with(&format!("Your request {} (change) was settled.", m(10))), "{}", told.said);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_card_that_cannot_move_is_left_whole_and_the_others_move_threads_kept() {
+        // Ada is a head. In #general, a proposal waits on her; one she approved began a thread only the agent replied
+        // in. The first cannot move: while the moves run, the answers picked on questions are not where they are
+        // kept, and it would take them off as it goes.
+        let (data, state) = workspace(
+            "fails",
+            &format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{ada}', 'ada', 'Ada', 'head', 0, 1), ('{k}', 'claude', 'Claude', 'agent', 1, 3);
+                 INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{ada}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role)
+                 VALUES ('{c1}', '{ada}', 0, 'member'), ('{c1}', '{k}', 0, 'member');
+                 INSERT INTO messages (id, channel_id, author_id, body, created_at, thread_root) VALUES
+                     ('{p}', '{c1}', '{k}', 'May I change AGENTS.md?', 10000, NULL),
+                     ('{d}', '{c1}', '{k}', 'May I change AGENTS.md?\n\nApproved by Ada.', 11000, NULL),
+                     ('{reply}', '{c1}', '{k}', 'Done: it is committed.', 12000, '{d}');
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
+                                             agent_id, asked_by, asked_in, decided_by)
+                 VALUES ('{p}', '{p}', '{PROPOSAL}', 'AGENTS.md', 'Change', '', 'heads', 'pending', 10, '{k}', '{ada}', '{c1}', NULL),
+                        ('{d}', '{d}', '{PROPOSAL}', 'AGENTS.md', 'Change', '', 'heads', 'allowed', 11, '{k}', '{ada}', '{c1}', '{ada}');",
+                ada = u(1),
+                k = u(3),
+                c1 = c(1),
+                p = m(10),
+                d = m(11),
+                reply = m(12),
+            ),
+        )
+        .await;
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let (ada, claude) = (users[0].clone(), users[1].clone());
+        let moves = || async {
+            let away = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+            state.db.conn().await.execute(away("request_picks", "picks_away"), ()).await.unwrap();
+            let done = relocate_in(&state.db, &state.layout.files()).await.unwrap();
+            state.db.conn().await.execute(away("picks_away", "request_picks"), ()).await.unwrap();
+            done
+        };
+        let done = moves().await;
+        assert_eq!((done.moved, done.failed.len()), (1, 1));
+        assert_eq!(done.failed[0].0, m(10));
+
+        // The one that could not move is as it was, and none of its copies is left: Ada's conversation with the agent
+        // holds only the record of the one she approved.
+        let waiting = cards_in(&state.db, c(1), &ada).await;
+        assert_eq!(waiting.len(), 1);
+        assert_eq!((waiting[0].id, waiting[0].permission.as_ref().unwrap().state.as_str()), (m(10), "pending"));
+        let adas = crate::chat::direct_of(&state.db, claude.id, ada.id).await.unwrap().unwrap().id;
+        let in_adas = cards_in(&state.db, adas, &ada).await;
+        assert_eq!(in_adas.len(), 1);
+        assert_eq!(in_adas[0].permission.as_ref().unwrap().id, m(11));
+        // The one the agent alone replied to stays, a plain message saying where its card went, its thread whole.
+        let kept = crate::chat::message_by_id(&state.db, m(11)).await.unwrap().unwrap();
+        assert!(kept.permission.is_none() && kept.body.ends_with(MOVED_TO_DECIDER), "{}", kept.body);
+        assert!(crate::chat::message_by_id(&state.db, m(12)).await.unwrap().is_some());
+
+        // Nothing is left half done: the next start tries the one left again, and changes nothing else.
+        let before = count(&state.db).await;
+        assert_eq!(before, (4, 2));
+        let again = moves().await;
+        assert_eq!((again.moved, again.failed.len()), (0, 1));
+        assert_eq!(count(&state.db).await, before);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_card_that_stays_as_its_record_is_still_named_by_the_cards_it_replaced() {
+        // A permission no person decided or asked for, in #general, replaced a proposal whose card is in Ada's
+        // conversation with the agent already. It concerns no person, so it stays where it is, as its record.
+        let (data, state) = workspace(
+            "stays",
+            &format!(
+                "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+                 VALUES ('{ada}', 'ada', 'Ada', 'head', 0, 1), ('{k}', 'claude', 'Claude', 'agent', 1, 3);
+                 INSERT INTO channels (id, kind, name, created_by, created_at)
+                 VALUES ('{c1}', 'channel', 'general', '{ada}', 0), ('{dm}', 'direct', '', '{ada}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role)
+                 VALUES ('{c1}', '{ada}', 0, 'member'), ('{c1}', '{k}', 0, 'member'),
+                        ('{dm}', '{ada}', 0, 'member'), ('{dm}', '{k}', 0, 'member');
+                 INSERT INTO messages (id, channel_id, author_id, body, created_at, thread_root) VALUES
+                     ('{r}', '{dm}', '{k}', 'May I? Replaced by [a newer proposal](/?m={t}).', 9000, NULL),
+                     ('{t}', '{c1}', '{k}', 'May I run cargo? Denied.', 10000, NULL);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
+                                             agent_id, asked_by, asked_in, replaced_by, decided_by)
+                 VALUES ('{r}', '{r}', '{PROPOSAL}', 'AGENTS.md', 'Change', '', 'heads', '{REPLACED}', 9, '{k}', '{ada}', '{dm}', '{t}', NULL),
+                        ('{t}', '{t}', '{PERMISSION}', 'Bash', 'cargo', '', 'heads', 'denied', 10, '{k}', '{k}', '{c1}', NULL, NULL);",
+                ada = u(1),
+                k = u(3),
+                c1 = c(1),
+                dm = c(2),
+                r = m(10),
+                t = m(11),
+            ),
+        )
+        .await;
+        let users = crate::auth::all_users(&state.db).await.unwrap();
+        let ada = users[0].clone();
+        let done = relocate_in(&state.db, &state.layout.files()).await.unwrap();
+        assert_eq!((done.moved, done.failed.len()), (0, 0));
+        assert_eq!(cards_in(&state.db, c(1), &ada).await.len(), 1);
+        let replaced = &cards_in(&state.db, c(2), &ada).await[0];
+        assert_eq!(replaced.permission.as_ref().unwrap().replaced_by, Some(m(11)));
+        assert!(replaced.body.ends_with(&format!("Replaced by [a newer proposal](/?m={}).", m(11))), "{}", replaced.body);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

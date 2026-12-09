@@ -269,10 +269,20 @@ async fn started(
         // The cards of requests in channels moved into direct conversations, on the copy (see `approvals::relocate`;
         // no attachment of the data folder's is touched: the copy's are looked for where there are none).
         let none = path.with_extension("no-files");
-        let moved = crate::approvals::relocate::relocate_in(db, &none).await;
-        match moved.map_err(|e| format!("{name}: the cards in channels could not be moved ({e:?})"))? {
-            0 => {}
-            moved => said.push(format!("{name}: its start would move {moved} cards into direct conversations")),
+        let done = crate::approvals::relocate::relocate_in(db, &none).await;
+        let done = done.map_err(|e| format!("{name}: the cards in channels could not be moved ({e:?})"))?;
+        if !done.failed.is_empty() {
+            let shown: Vec<String> = done.failed.iter().take(5).map(|(id, why)| format!("card {id} ({why})")).collect();
+            let more = if done.failed.len() > 5 { format!(" and {} more", done.failed.len() - 5) } else { String::new() };
+            let count = done.failed.len();
+            return Err(format!("{name}: {count} cards in channels could not be moved: {}{more}", shown.join(", ")));
+        }
+        if done.moved > 0 {
+            said.push(format!("{name}: its start would move {} cards into direct conversations", done.moved));
+        }
+        if !done.settled.is_empty() {
+            let count = done.settled.len();
+            said.push(format!("{name}: its start would settle {count} cards waiting on no one any more, as outdated"));
         }
     }
     Ok(said)

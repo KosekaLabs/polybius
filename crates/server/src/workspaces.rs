@@ -330,12 +330,23 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
 /// What a workspace's data is brought to once, before anything of any workspace starts (see `start_all`): its messages
 /// kept with their mentions by id, then their histories (which wait for the messages, see `message_edits::convert`),
 /// each only if no start did it already; then the cards of requests still in a channel moved into direct conversations
-/// (`approvals::relocate`, which finds nothing to do once done).
-pub async fn convert(state: &AppState) {
+/// (`approvals::relocate`, which finds nothing to do once done). Answers the requests that move settled, waiting on no
+/// one any more, whose agents are told once the workspace has started (see `start_all`).
+pub async fn convert(state: &AppState) -> Vec<Id> {
     crate::mentions::convert(state).await;
     crate::message_edits::convert(state).await;
-    if let Err(e) = crate::approvals::relocate::relocate_in(&state.db, &state.layout.files()).await {
-        tracing::error!("The cards of requests in channels could not all be moved into direct conversations: {e}");
+    match crate::approvals::relocate::relocate_in(&state.db, &state.layout.files()).await {
+        Ok(done) => {
+            if !done.failed.is_empty() {
+                let count = done.failed.len();
+                tracing::error!("{count} card(s) of requests in channels could not be moved into direct conversations");
+            }
+            done.settled
+        }
+        Err(e) => {
+            tracing::error!("The cards of requests in channels could not be moved into direct conversations: {e}");
+            Vec::new()
+        }
     }
 }
 
@@ -345,11 +356,13 @@ pub async fn convert(state: &AppState) {
 /// version keeps them.
 pub async fn start_all(install: &Installation) {
     let all = install.all();
+    let mut settled = Vec::with_capacity(all.len());
     for state in &all {
-        convert(state).await;
+        settled.push(convert(state).await);
     }
-    for state in &all {
+    for (state, settled) in all.iter().zip(settled) {
         start(state).await;
+        crate::approvals::relocate::tell_settled(state, &settled).await;
     }
 }
 

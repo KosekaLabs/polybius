@@ -235,18 +235,23 @@ fn send_pick(store: Store, request: Id, question: u32) {
     spawn_local(async move {
         let body = PickAnswers { question, picked };
         let sent = api::put::<PermissionRequest>(&format!("/api/agent/requests/{request}/picked"), &body).await;
+        // (None: the answers were sent from here meanwhile, carrying every pick, so what this one met no longer
+        // matters, a refusal for being answered already included.)
         let again = UNSENT.with(|u| {
             let mut u = u.borrow_mut();
-            let again = sent.is_ok() && u.get(&(request, question)).is_some_and(|e| e.again);
-            if !again {
+            let again = u.get(&(request, question)).map(|e| e.again);
+            if again == Some(false) {
                 u.remove(&(request, question));
             }
             again
         });
-        match sent {
-            Ok(_) if again => send_pick(store, request, question),
-            Ok(_) => {}
-            Err(e) => store.fail(e),
+        let Some(again) = again else { return };
+        if let Err(e) = sent {
+            store.fail(e);
+        }
+        // (A pick made meanwhile goes, even after a failure: it carries the whole of the question's picks.)
+        if again {
+            send_pick(store, request, question);
         }
     });
 }

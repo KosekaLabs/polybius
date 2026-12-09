@@ -531,11 +531,12 @@ impl Shown {
             true => create_selector(move || messages.with(|m| m.first().map(|m| m.id))),
             false => *create_signal(None),
         };
-        Self {
+        let docked = create_signal(Vec::<Message>::new());
+        let shown = Self {
             in_thread,
             root,
             messages,
-            docked: create_signal(Vec::new()),
+            docked,
             more_before: create_signal(false),
             loading_older: create_signal(false),
             more_after: create_signal(false),
@@ -543,6 +544,28 @@ impl Shown {
             target: create_signal(None),
             to_end: create_signal(false),
             asked: create_signal(0),
+        };
+        // (Whatever loads the history: older pages, a page around a message, the latest again.)
+        create_effect(move || {
+            messages.track();
+            shown.undock_shown();
+        });
+        shown
+    }
+
+    /// Lets go of the decided cards kept docked (`dock`) once their place in the history is loaded (older messages
+    /// read, a link followed to them): they show there, and only there.
+    fn undock_shown(self) {
+        let shown: Vec<Id> = self.docked.with_untracked(|docked| {
+            docked
+                .iter()
+                .filter(|m| m.permission.as_ref().is_some_and(|p| p.state != "pending"))
+                .filter(|m| self.messages.with_untracked(|list| list.iter().any(|l| l.id == m.id)))
+                .map(|m| m.id)
+                .collect()
+        });
+        if !shown.is_empty() {
+            self.docked.update(|docked| docked.retain(|m| !shown.contains(&m.id)));
         }
     }
 
@@ -1209,19 +1232,47 @@ impl Store {
         });
     }
 
-    /// Loads the requests still waiting in a conversation, docked at its end (`Shown::docked`).
+    /// Loads the requests still waiting in a conversation, docked at its end (`Shown::docked`). A card docked here
+    /// that the server no longer lists as waiting (decided elsewhere while the connection was down, or posted live as
+    /// the list was on its way) is read again, and docked, kept or let go as it now stands: its copy in the history
+    /// takes its state too, so that it never ends up neither docked nor shown.
     fn load_docked(self, id: Id) {
         spawn_local(async move {
-            match api::get::<Vec<Message>>(&format!("/api/channels/{id}/requests")).await {
-                Ok(waiting) if self.current.get_untracked() == Some(id) => self.conversation.docked.update(|docked| {
-                    // (A card decided here and kept docked, as its place in the history is not loaded, stays.)
-                    docked.retain(|m| m.channel_id == id && m.permission.as_ref().is_some_and(|p| p.state != "pending"));
-                    docked.retain(|m| !waiting.iter().any(|w| w.id == m.id));
-                    docked.extend(waiting);
-                    docked.sort_by_key(|m| m.created_at);
-                }),
-                Ok(_) => {}
-                Err(e) => self.fail(e),
+            let waiting = match api::get::<Vec<Message>>(&format!("/api/channels/{id}/requests")).await {
+                Ok(waiting) if self.current.get_untracked() == Some(id) => waiting,
+                Ok(_) => return,
+                Err(e) => return self.fail(e),
+            };
+            let unlisted: Vec<Id> = self.conversation.docked.with_untracked(|docked| {
+                docked
+                    .iter()
+                    .filter(|m| m.channel_id == id && !waiting.iter().any(|w| w.id == m.id))
+                    .filter(|m| m.permission.as_ref().is_some_and(|p| p.state == "pending"))
+                    .map(|m| m.id)
+                    .collect()
+            });
+            for message in &waiting {
+                self.refresh(message);
+            }
+            self.conversation.docked.update(|docked| {
+                // (Cards of another conversation go; a card decided here and kept docked, as its place in the history
+                // is not loaded, stays.)
+                docked.retain(|m| m.channel_id == id);
+                docked.retain(|m| !waiting.iter().any(|w| w.id == m.id));
+                docked.extend(waiting);
+                docked.sort_by_key(|m| m.created_at);
+            });
+            for card in unlisted {
+                match api::get::<Message>(&format!("/api/messages/{card}")).await {
+                    Ok(message) => self.refresh(&message),
+                    // (Gone, or no longer the person's to see: it leaves the dock.)
+                    Err(e) if matches!(e.status, 403 | 404) => {
+                        self.conversation.docked.update(|d| d.retain(|m| m.id != card));
+                    }
+                    // (Unanswered, the connection down again: the next reconnection reads it.)
+                    Err(e) if e.unanswered() => {}
+                    Err(e) => self.fail(e),
+                }
             }
         });
     }

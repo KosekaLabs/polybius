@@ -849,19 +849,40 @@ async fn targets_of(db: &Db, requests: &[Id]) -> ApiResult<Vec<(Id, Id, Id, Stri
     Ok(found)
 }
 
-/// Whether `user` may decide (or answer) the request `request` of the kind `kind`, as it stands (`state_now`): only
-/// while it waits, never an agent, nor on a card of a kind no longer made; questions by one of their people, the rest by
-/// whoever holds the power its kind asks (a head; for a channel's, also a lead of the channel it is about).
-async fn may_decide(db: &Db, user: &User, request: Id, kind: &str, state_now: &str) -> ApiResult<bool> {
-    if state_now != "pending" || user.is_agent || retired(kind) {
+/// Whether `user` may decide (or answer) `request`, as it stands: only while it waits, never an agent, nor on a card of
+/// a kind no longer made; questions by one of their people (`targets`: the people the cards of the requests at hand
+/// wait on, see `targets_of`), the rest by whoever holds the power its kind asks (a head; for a channel's, also a lead
+/// of the channel it is about), as they stand (`standings`: read once for all the cards at hand; the same standing a
+/// decision is checked against, see `decide_with`, the installation's powers included).
+async fn may_decide(
+    db: &Db,
+    user: &User,
+    standings: &mut Standings,
+    request: &PermissionRequest,
+    targets: &[(Id, Id, Id, String)],
+) -> ApiResult<bool> {
+    if request.state != "pending" || user.is_agent || retired(&request.kind) {
         return Ok(false);
     }
-    if kind == QUESTIONS {
-        return Ok(targets(db, request).await?.iter().any(|&(id, _)| id == user.id));
+    if request.kind == QUESTIONS {
+        return Ok(targets.iter().any(|t| t.0 == request.id && t.2 == user.id));
     }
-    // (The same standing a decision is checked against, see `decide_with`: the installation's powers included.)
-    let subject = if of_a_channel(kind) { subject(db, request, kind).await? } else { None };
-    Ok(access::may(&crate::access::standing(db, user).await?, power_for(kind), subject.as_ref()))
+    let subject = if of_a_channel(&request.kind) { subject(db, request.id, &request.kind).await? } else { None };
+    Ok(access::may(standings.of(db, user).await?, power_for(&request.kind), subject.as_ref()))
+}
+
+/// Where people stand (see `access::standing`), each read once, as they are first needed, for all the cards at hand.
+#[derive(Default)]
+struct Standings(std::collections::HashMap<Id, access::Standing>);
+
+impl Standings {
+    /// Where `user` stands.
+    async fn of(&mut self, db: &Db, user: &User) -> ApiResult<&access::Standing> {
+        Ok(match self.0.entry(user.id) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(first) => first.insert(crate::access::standing(db, user).await?),
+        })
+    }
 }
 
 /// The request `id` is a card of (or is), by its own id, if there is one.
@@ -993,6 +1014,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     let targets = targets_of(db, &requests).await?;
     let picks = questions::picks_of(db, &requests).await?;
     let mut people: std::collections::HashMap<Id, Option<User>> = std::collections::HashMap::new();
+    let mut standings = Standings::default();
     let mut decides: std::collections::HashMap<(Id, Id), bool> = std::collections::HashMap::new();
     for (card, mut request, result) in cards {
         request.targets = targets.iter().filter(|t| t.0 == request.id).map(|t| t.3.clone()).collect();
@@ -1012,7 +1034,7 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
                         entry.insert(crate::auth::user_by_id(db, person).await?);
                     }
                     let decide = match people.get(&person).and_then(Option::as_ref) {
-                        Some(user) => may_decide(db, user, request.id, &request.kind, &request.state).await?,
+                        Some(user) => may_decide(db, user, &mut standings, &request, &targets).await?,
                         None => false,
                     };
                     decides.insert((request.id, person), decide);
@@ -1042,14 +1064,30 @@ pub(crate) fn kept_while_waiting(message: &Message) -> ApiResult<()> {
 }
 
 /// Says, on each card among `messages`, whether it waits on `viewer` and whether they may decide it now (each card is
-/// told as its conversation's person sees it: someone else reading it, an agent say, may not be them).
+/// told as its conversation's person sees it, by `attach`: someone else reading it, an agent say, may not be them).
 pub async fn for_viewer(db: &Db, messages: &mut [Message], viewer: &User) -> ApiResult<()> {
+    let mut requests: Vec<Id> = messages
+        .iter()
+        .filter_map(|m| m.permission.as_ref())
+        .filter(|request| request.state == "pending")
+        .map(|request| request.id)
+        .collect();
+    crate::ids::each_once(&mut requests);
+    let targets = targets_of(db, &requests).await?;
+    let mut standings = Standings::default();
     for message in messages.iter_mut() {
+        let card = message.id;
         let Some(request) = message.permission.as_mut() else { continue };
-        request.may_decide = may_decide(db, viewer, request.id, &request.kind, &request.state).await?;
-        request.waits_on_you = request.state == "pending"
-            && !viewer.is_agent
-            && targets(db, request.id).await?.iter().any(|&(person, _)| person == viewer.id);
+        if request.state != "pending" {
+            (request.may_decide, request.waits_on_you) = (false, false);
+            continue;
+        }
+        // (Its own person sees it as `attach` told it.)
+        if targets.iter().any(|t| t.1 == card && t.2 == viewer.id) {
+            continue;
+        }
+        request.waits_on_you = targets.iter().any(|t| t.0 == request.id && t.2 == viewer.id);
+        request.may_decide = may_decide(db, viewer, &mut standings, request, &targets).await?;
     }
     Ok(())
 }
