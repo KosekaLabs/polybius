@@ -147,18 +147,18 @@ async fn branches(state: &AppState, copy: &Copy) -> Result<Vec<String>, String> 
     Ok(listed.lines().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).collect())
 }
 
-/// Whether a copy has worktrees' records.
-async fn has_worktrees(state: &AppState, copy: &Copy) -> bool {
+/// Whether a copy has worktrees' records. (Not known, an error: never taken for none, which would lose them.)
+async fn has_worktrees(state: &AppState, copy: &Copy) -> Result<bool, String> {
     let sh = system_program("sh");
-    let asked = in_folder(state, &copy.path, None, &[&sh, "-c", "test -d .git/worktrees && echo yes || true"], &[]).await;
-    asked.is_ok_and(|said| said.trim() == "yes")
+    let said = in_folder(state, &copy.path, None, &[&sh, "-c", "test -d .git/worktrees && echo yes || true"], &[]).await?;
+    Ok(said.trim() == "yes")
 }
 
-/// The names of a copy's worktrees' records (`.git/worktrees/<name>`).
-async fn worktree_names(state: &AppState, copy: &Copy) -> Vec<String> {
+/// The names of a copy's worktrees' records (`.git/worktrees/<name>`). (Not known, an error, as `has_worktrees`.)
+async fn worktree_names(state: &AppState, copy: &Copy) -> Result<Vec<String>, String> {
     let sh = system_program("sh");
-    let listed = in_folder(state, &copy.path, None, &[&sh, "-c", "ls -1 .git/worktrees 2>/dev/null || true"], &[]).await;
-    listed.unwrap_or_default().lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()
+    let listed = in_folder(state, &copy.path, None, &[&sh, "-c", "ls -1 .git/worktrees 2>/dev/null || true"], &[]).await?;
+    Ok(listed.lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect())
 }
 
 /// The heads of a bundle of kept lanes: each local branch's full name, with its commit (never the main branch).
@@ -197,13 +197,14 @@ fn kept_beside(head: &str) -> Option<(&str, &str)> {
         .then_some((lane, commit))
 }
 
-/// The names of a copy's worktrees that have the branch `head` (full name) out.
-async fn worktrees_on(state: &AppState, copy: &Copy, head: &str) -> Vec<String> {
+/// The names of a copy's worktrees that have the branch `head` (full name) out. (Not known, an error: a lane never
+/// moves on under a worktree not seen.)
+async fn worktrees_on(state: &AppState, copy: &Copy, head: &str) -> Result<Vec<String>, String> {
     let sh = system_program("sh");
     let script = "for n in $(ls -1 .git/worktrees 2>/dev/null); do \
         [ \"$(cat \".git/worktrees/$n/HEAD\" 2>/dev/null)\" = \"ref: $1\" ] && echo \"$n\"; done; true";
-    let said = in_folder(state, &copy.path, None, &[&sh, "-c", script, "sh", head], &[]).await.unwrap_or_default();
-    said.lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()
+    let said = in_folder(state, &copy.path, None, &[&sh, "-c", script, "sh", head], &[]).await?;
+    Ok(said.lines().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect())
 }
 
 /// Where a worktree is on the server, from where its record says it is in the agent's containers (`gitdir`, its `.git`
@@ -297,7 +298,7 @@ async fn move_on(state: &AppState, copy: &Copy, home: &FsPath, head: &str, to: &
 
 async fn try_move_on(state: &AppState, copy: &Copy, home: &FsPath, head: &str, to: &str, from: &str) -> Result<bool, String> {
     let mut worktrees = Vec::new();
-    for name in worktrees_on(state, copy, head).await {
+    for name in worktrees_on(state, copy, head).await? {
         let stands = worktree_stands(state, copy, home, &name, from, to).await;
         if stands == Stands::Apart {
             return Ok(false);
@@ -378,7 +379,7 @@ async fn objects(state: &AppState, copy: &Copy, bundle: &str, head: &str) -> Res
 async fn records_missing(state: &AppState, copy: &Copy, records: &FsPath, began: &[String]) -> Result<Vec<String>, String> {
     let tar = system_program("tar");
     let listed = in_folder(state, &copy.path, None, &[&tar, "-tf", &text(records)], &[]).await?;
-    let here = worktree_names(state, copy).await;
+    let here = worktree_names(state, copy).await?;
     let mut missing: Vec<String> = Vec::new();
     for name in listed.lines().filter_map(|l| l.strip_prefix("worktrees/")).filter_map(|l| l.split('/').next()) {
         let deleted = began.iter().any(|b| b.strip_prefix("worktree ") == Some(name));
@@ -423,20 +424,20 @@ pub(super) async fn began(state: &AppState, copy: &Copy) {
         return;
     }
     let main = format!("refs/heads/{}", copy.main);
-    let listed = copy_git(state, &copy.path, None, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"], &[]);
-    let lines: Vec<String> = match listed.await {
-        Ok(listed) => listed
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && l.split(' ').next() != Some(main.as_str()))
-            .map(|l| format!("branch {l}"))
-            .collect(),
+    let listed = async {
+        let format = "--format=%(refname) %(objectname)";
+        let branches = copy_git(state, &copy.path, None, &["for-each-ref", format, "refs/heads"], &[]).await?;
+        Ok::<_, String>((branches, worktree_names(state, copy).await?))
+    };
+    let (branches, worktrees) = match listed.await {
+        Ok(listed) => listed,
         Err(problem) => {
             tracing::warn!("The agent's lanes in channel {} could not be noted: {problem}", copy.channel.id);
             return;
         }
     };
-    let lines = lines.into_iter().chain(worktree_names(state, copy).await.into_iter().map(|n| format!("worktree {n}")));
+    let branches = branches.lines().map(str::trim).filter(|l| !l.is_empty() && l.split(' ').next() != Some(main.as_str()));
+    let lines = branches.map(|l| format!("branch {l}")).chain(worktrees.into_iter().map(|n| format!("worktree {n}")));
     let mut args = vec![system_program("sh"), "-c".into(), format!("printf '%s\\n' \"$@\" > {BEGAN}"), "sh".into()];
     args.extend(lines);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -571,7 +572,7 @@ async fn try_keep(state: &AppState, copy: &Copy, home: &FsPath) -> Result<(), St
     // (What is folded is no longer kept apart: the lanes are read again after it.)
     fold_beside(state, copy, home).await;
     let lanes: Vec<String> = branches(state, copy).await?.into_iter().filter(|b| *b != main).collect();
-    let worktrees = has_worktrees(state, copy).await;
+    let worktrees = has_worktrees(state, copy).await?;
     if lanes.is_empty() && !worktrees {
         if folder.exists() {
             std::fs::remove_dir_all(&folder).map_err(|e| format!("could not empty {}: {e}", folder.display()))?;

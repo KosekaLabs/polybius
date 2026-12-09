@@ -1905,8 +1905,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(stopped.load(Ordering::Relaxed), "the measuring given up still runs");
-        let meta = recording.file.metadata().unwrap();
-        assert!(!lengths().iter().any(|(kept, _)| kept.1 == meta.ino() && kept.0 == meta.dev()));
+        // (Told by its whole identity, as lengths are kept: another test's file, gone since, may have had its inode.)
+        let identity = identity(&recording).unwrap();
+        assert!(!lengths().iter().any(|(kept, _)| *kept == identity));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

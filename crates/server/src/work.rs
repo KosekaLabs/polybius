@@ -5011,6 +5011,9 @@ pub(crate) mod tests {
         assert_eq!(at(&next, "ws-t22").await.as_deref(), Some(new.as_str()), "the newest commit keeps the name");
         assert_eq!(lanes_of(&next).await, ["dev", "ws-t22"], "nothing set aside");
         // The worktree that has it out holds the newer commit's files in its index.
+        let kept = state.layout.agent().join("lanes").join(channel.id.to_string()).join("worktrees.tar");
+        let records = std::fs::read_dir(next.path.join(".git/worktrees")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+        assert!(next.path.join(".git/worktrees/wt-t22/HEAD").is_file(), "its records came back ({records:?}; kept: {})", kept.exists());
         let index = git(&next, &["--git-dir", ".git/worktrees/wt-t22", "ls-files"]).await.unwrap();
         assert!(index.lines().any(|f| f == "t22.md"), "{index}");
         // Lanes kept as the older keeping kept them (the name at the older commit, the newer beside it) are folded back
