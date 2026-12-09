@@ -2129,7 +2129,25 @@ async function steps(page) {
 			// as the page hides and goes, in requests that outlive it; one cut off is no error of the app's).
 			await page.eval(`${sent(id)}[0].setAttribute("data-e2e", "ogg")`)
 			await page.click('[data-e2e="ogg"] .voice-chip-play')
-			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play")
+			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play").catch(async (error) => {
+				// (What the engine makes of the file, said with the failure: what to fix is then known.)
+				const seen = await page.eval(`(async () => {
+					const seen = {chip: !!document.querySelector('[data-e2e="ogg"]'), element: document.createElement("audio").canPlayType("audio/ogg; codecs=opus")}
+					const context = new AudioContext()
+					try {
+						const bytes = await fetch("/api/files/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.arrayBuffer())
+						seen.decoded = (await context.decodeAudioData(bytes)).duration.toFixed(2)
+					} catch (problem) {
+						seen.decoded = String(problem)
+					}
+					const from = context.currentTime
+					await new Promise((done) => setTimeout(done, 300))
+					Object.assign(seen, {context: context.state, advances: context.currentTime > from})
+					await context.close()
+					return JSON.stringify(seen)
+				})()`).catch((problem) => String(problem))
+				throw new Error(`${error.message} (${seen})`)
+			})
 			await page.until(`parseFloat(document.querySelector('[data-e2e="ogg"]').style.getPropertyValue("--played")) > 0.1`, "it to have played a little")
 		} finally {
 			// (The browser's own recorder again, for the steps after.)
