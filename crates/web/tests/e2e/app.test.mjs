@@ -3305,12 +3305,79 @@ async function steps(page) {
 							},
 						}
 						if (/\\/api\\/(w\\/[^/]+\\/)?messages\\/propcard0002$/.test(path.pathname)) return json(newerCard)
+						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/requests$/.test(path.pathname)) {
+							return json(path.pathname.includes(${JSON.stringify(channelId)}) ? [newerCard] : [])
+						}
 						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/messages$/.test(path.pathname) && path.pathname.includes(${JSON.stringify(channelId)})) {
 							const answer = await real.call(window, input, init)
 							if (!answer.ok) return answer
 							const payload = await answer.json()
 							const list = Array.isArray(payload) ? payload : payload.messages || []
 							const merged = [...list, replacedCard, newerCard]
+							return json(Array.isArray(payload) ? merged : {...payload, messages: merged})
+						}
+					}
+					if (sessionStorage.getItem("e2e-question-card")) {
+						const answered = sessionStorage.getItem("e2e-question-answered")
+						const question = {
+							id: "qcard0000001",
+							tool: "questions",
+							action: "How should the report be sent?",
+							summary: "",
+							deciders: "",
+							state: answered ? "answered" : "pending",
+							decided_by: answered ? "Ada Lovelace" : null,
+							decided_at: answered ? Date.now() : null,
+							replaced_by: null,
+							replaced_by_clashed: false,
+							replaces_waiting: false,
+							replaced_clashed: false,
+							kind: "questions",
+							targets: ["Ada Lovelace", "Bo Builder"],
+							questions: [
+								{text: "Which format?", choices: ["PDF", "Markdown"], multiple: false, picked: answered ? [1] : []},
+								{text: "To whom?", choices: ["The team", "The heads", "Only me"], multiple: true, picked: answered ? [0, 2] : [1]},
+							],
+							may_decide: !answered,
+						}
+						const card = {
+							id: "qcard0000001",
+							channel_id: ${JSON.stringify(channelId)},
+							author_id: id,
+							thread_root: null,
+							body: "How should the report be sent?",
+							created_at: Date.now() - 60 * 60 * 1000,
+							edited_at: null,
+							reply_count: 0,
+							attachments: [],
+							permission: question,
+						}
+						const inChannel = path.pathname.includes(${JSON.stringify(channelId)})
+						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/requests$/.test(path.pathname)) return json(inChannel && !answered ? [card] : [])
+						if (/\\/agent\\/requests\\/qcard0000001\\/picked$/.test(path.pathname)) {
+							const picks = JSON.parse(sessionStorage.getItem("e2e-picks") || "[]")
+							picks.push(JSON.parse(init.body))
+							sessionStorage.setItem("e2e-picks", JSON.stringify(picks))
+							return json(question)
+						}
+						if (/\\/agent\\/requests\\/qcard0000001\\/answer$/.test(path.pathname)) {
+							sessionStorage.setItem("e2e-answers", init.body)
+							const body = JSON.parse(init.body)
+							return json({
+								...question,
+								state: "answered",
+								decided_by: "Ada Lovelace",
+								decided_at: Date.now(),
+								may_decide: false,
+								questions: question.questions.map((q, i) => ({...q, picked: body.answers[i]})),
+							})
+						}
+						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/messages$/.test(path.pathname) && inChannel) {
+							const answer = await real.call(window, input, init)
+							if (!answer.ok) return answer
+							const payload = await answer.json()
+							const list = Array.isArray(payload) ? payload : payload.messages || []
+							const merged = [card, ...list]
 							return json(Array.isArray(payload) ? merged : {...payload, messages: merged})
 						}
 					}
@@ -3482,8 +3549,72 @@ async function steps(page) {
 			await sleep(250)
 			await page.click('[data-message="propcard0001"] .pull-card button.btn')
 			await page.until(`document.querySelector('[data-message="propcard0002"]')?.classList.contains("lit")`, "clicking Open the newer proposal lights up the newer card")
+			// The waiting proposal is not among the messages by its moment but docked at the very end, above the box.
+			assert.ok(await page.eval(`!!document.querySelector('.requests-dock [data-message="propcard0002"]') && !document.querySelector('.requests-dock [data-message="propcard0001"]')`), "only the waiting proposal is docked")
+			// An agent's questions, posted an hour ago, wait at the end of the conversation: its prepared answers picked
+			// (each pick kept as it is made, the one picked earlier shown again), sent once every question has one, and
+			// then answered, for everyone it was asked of, back in its place among the messages.
+			await page.eval(`sessionStorage.removeItem("e2e-replaced-cards"); sessionStorage.setItem("e2e-question-card", "1")`)
+			await reload()
+			await toChannel()
+			const dockCard = '.requests-dock [data-message="qcard0000001"] .pull-card'
+			await page.until(`!!document.querySelector(${JSON.stringify(dockCard)})`, "the questions' card, docked")
+			const docked = await page.eval(`(() => {
+				const dock = document.querySelector(".requests-dock")
+				const rows = [...document.querySelectorAll("[data-message]")]
+				const card = document.querySelector(${JSON.stringify(dockCard)})
+				return {
+					last: rows[rows.length - 1]?.dataset.message,
+					afterEverything: rows.filter((r) => !dock.contains(r)).every((r) => r.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING),
+					once: document.querySelectorAll('[data-message="qcard0000001"]').length,
+					state: card.querySelector(".pull-state")?.textContent?.trim(),
+					pressed: [...card.querySelectorAll(".answer-choice")].map((b) => b.getAttribute("aria-pressed")),
+					send: card.querySelector("button.btn-primary")?.disabled,
+					text: card.textContent,
+				}
+			})()`)
+			assert.equal(docked.last, "qcard0000001", "the waiting card is the conversation's last row")
+			assert.ok(docked.afterEverything, "the dock comes after every message")
+			assert.equal(docked.once, 1, "the card shows once, docked, not also at its moment")
+			assert.equal(docked.state, "Waiting")
+			assert.deepEqual(docked.pressed, ["false", "false", "false", "true", "false"], "the pick kept earlier shows again")
+			assert.equal(docked.send, true, "Send waits until every question has an answer")
+			assert.ok(docked.text.includes("Waiting for Ada Lovelace and Bo Builder."), "it says whom it waits for")
+			await sleep(250)
+			await mark(`${dockCard} .answer-choice`, "Markdown", "choice")
+			await page.click('[data-e2e="choice"]')
+			await page.until(`document.querySelector(${JSON.stringify(dockCard)}).querySelector("button.btn-primary")?.disabled === false`, "Send, once each question has an answer")
+			await mark(`${dockCard} .answer-choice`, "The team", "choice")
+			await page.click('[data-e2e="choice"]')
+			await mark(`${dockCard} .answer-choice`, "Only me", "choice")
+			await page.click('[data-e2e="choice"]')
+			await mark(`${dockCard} .answer-choice`, "The heads", "choice")
+			await page.click('[data-e2e="choice"]')
+			await page.until(`JSON.parse(sessionStorage.getItem("e2e-picks") || "[]").length === 4`, "each pick kept as it is made")
+			assert.deepEqual(await page.eval(`JSON.parse(sessionStorage.getItem("e2e-picks"))`), [
+				{question: 0, picked: [1]},
+				{question: 1, picked: [0, 1]},
+				{question: 1, picked: [0, 1, 2]},
+				{question: 1, picked: [0, 2]},
+			], "a single answer replaces, several add and take away")
+			await page.click(`${dockCard} button.btn-primary`)
+			await page.until(`!!sessionStorage.getItem("e2e-answers") && !document.querySelector(".requests-dock [data-message]")`, "the answers sent, and the dock empty")
+			assert.deepEqual(await page.eval(`JSON.parse(sessionStorage.getItem("e2e-answers"))`), {answers: [[1], [0, 2]]})
+			await page.until(`document.querySelector('[data-message="qcard0000001"] .pull-state')?.textContent.trim() === "Answered"`, "the card answered, in its place")
+			const settled = await page.eval(`(() => {
+				const card = document.querySelector('[data-message="qcard0000001"] .pull-card')
+				return {
+					text: card.textContent,
+					pressed: [...card.querySelectorAll(".answer-choice")].map((b) => b.getAttribute("aria-pressed")),
+					disabled: [...card.querySelectorAll(".answer-choice")].every((b) => b.disabled),
+					send: !!card.querySelector("button.btn-primary"),
+				}
+			})()`)
+			assert.ok(settled.text.includes("Answered by Ada Lovelace"), "it says who answered")
+			assert.deepEqual(settled.pressed, ["false", "true", "true", "false", "true"], "and what was picked")
+			assert.ok(settled.disabled && !settled.send, "an answered card takes no more picks")
 		} finally {
-			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards")`)
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards"); for (const k of ["e2e-question-card", "e2e-question-answered", "e2e-picks", "e2e-answers"]) sessionStorage.removeItem(k)`)
 			await reload()
 		}
 		await toChannel()

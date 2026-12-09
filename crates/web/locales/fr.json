@@ -2515,5 +2515,13 @@
 	"Widen": "Élargir",
 	"Shrink": "Réduire",
 	"Give a valid file path in the channel's repository.": "Indiquez un chemin de fichier valide dans le dépôt du canal.",
-	"Only files from a channel's repository can be pinned or opened here.": "Seuls les fichiers du dépôt d’un canal peuvent être épinglés ou ouverts ici."
+	"Only files from a channel's repository can be pinned or opened here.": "Seuls les fichiers du dépôt d’un canal peuvent être épinglés ou ouverts ici.",
+	"Answered": "Répondu",
+	"Pick any that apply.": "Choisissez toutes celles qui conviennent.",
+	"Pick one.": "Choisissez-en une.",
+	"Send the answers": "Envoyer les réponses",
+	"Answered by {name}{when}.": "Répondu par {name}{when}.",
+	"Waiting for you. It stays here, at the end of the conversation, until it is decided.": "En attente de vous. Elle reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée.",
+	"Waiting for {names}. It stays here, at the end of the conversation, until one of them decides, for all.": "En attente de {names}. Elle reste ici, à la fin de la conversation, jusqu’à ce que l’un d’eux décide, pour tous.",
+	"Waiting for {name}. It stays here, at the end of the conversation, until it is decided.": "En attente de {name}. Elle reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée."
 }

@@ -501,6 +501,11 @@ pub struct Shown {
     pub root: ReadSignal<Option<Id>>,
     /// The place's messages loaded so far, oldest first.
     pub messages: Signal<Vec<Message>>,
+    /// The requests in the conversation that still wait (an agent's cards: what it proposes, holds or asks), oldest
+    /// first, whatever of its history is loaded: they stay docked at its end, above the message box, until they are
+    /// decided or answered, and then take their place in its history (`chat::rows` leaves waiting ones out). None in
+    /// the thread's pane.
+    pub docked: Signal<Vec<Message>>,
     /// Whether older messages may exist before the first one loaded.
     pub more_before: Signal<bool>,
     /// Whether a page of older messages is being loaded.
@@ -530,6 +535,7 @@ impl Shown {
             in_thread,
             root,
             messages,
+            docked: create_signal(Vec::new()),
             more_before: create_signal(false),
             loading_older: create_signal(false),
             more_after: create_signal(false),
@@ -547,6 +553,21 @@ impl Shown {
         self.more_after.set(false);
         self.target.set(None);
         self.messages.set(Vec::new());
+        self.docked.set(Vec::new());
+    }
+
+    /// Keeps a request's card docked while it waits, and lets it go once it is decided or answered (it then shows in
+    /// the history, where it was posted).
+    fn dock(self, message: &Message) {
+        let Some(request) = &message.permission else { return };
+        let waiting = request.state == "pending";
+        self.docked.update(|docked| {
+            docked.retain(|m| m.id != message.id);
+            if waiting {
+                docked.push(message.clone());
+                docked.sort_by_key(|m| m.created_at);
+            }
+        });
     }
 
     /// Shows the thread begun by the first of `messages`, whole.
@@ -1142,6 +1163,7 @@ impl Store {
             let _ = s.set_item(LAST_CHANNEL_KEY, &id.to_string());
         }
         self.load_reads(id);
+        self.load_docked(id);
         if let Some(at) = at {
             self.show_around(id, at);
             return;
@@ -1162,6 +1184,17 @@ impl Store {
                         self.conversation.messages.update(|shown| *shown = merge(messages, std::mem::take(shown)));
                     }
                 }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+
+    /// Loads the requests still waiting in a conversation, docked at its end (`Shown::docked`).
+    fn load_docked(self, id: Id) {
+        spawn_local(async move {
+            match api::get::<Vec<Message>>(&format!("/api/channels/{id}/requests")).await {
+                Ok(waiting) if self.current.get_untracked() == Some(id) => self.conversation.docked.set(waiting),
                 Ok(_) => {}
                 Err(e) => self.fail(e),
             }
@@ -1370,6 +1403,13 @@ impl Store {
                 }
             });
         }
+        let decided = self.conversation.docked.with_untracked(|docked| {
+            docked.iter().find(|m| m.permission.as_ref().is_some_and(|p| p.id == request.id)).cloned()
+        });
+        if let Some(mut message) = decided {
+            message.permission = Some(request.clone());
+            self.conversation.dock(&message);
+        }
     }
 
     /// Updates a message wherever it is shown (the conversation, the thread open), if it is.
@@ -1380,6 +1420,9 @@ impl Store {
                     *existing = message.clone();
                 }
             });
+        }
+        if self.current.get_untracked() == Some(message.channel_id) && message.thread_root.is_none() {
+            self.conversation.dock(message);
         }
     }
 
@@ -1458,6 +1501,9 @@ impl Store {
                         continue;
                     }
                     pane.messages.update(|list| Self::upsert_message(list, &message));
+                }
+                if here && message.thread_root.is_none() {
+                    self.conversation.dock(&message);
                 }
             }
             Event::MessageEdited(message) => {
