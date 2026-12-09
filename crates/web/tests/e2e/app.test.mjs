@@ -1838,9 +1838,9 @@ async function steps(page) {
 		await page.until(`!${BOX_WORDS}`, "words cleared before sending voice message")
 	})
 
-	// (What the conversation shows: outside the message box, and the messages themselves, never one still on its way,
-	// whose voice message does not play yet.)
-	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx, [data-sending]"))`
+	// (What the conversation shows: outside the message box, and the messages themselves, never a live one (a message
+	// still on its way, someone's draft), whose voice message does not play.)
+	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx, .draft-live"))`
 
 	await test(page, "the voice message is sent, and plays", async () => {
 		await page.click(".pbx-editor")
