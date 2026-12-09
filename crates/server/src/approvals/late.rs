@@ -1,11 +1,10 @@
 //! What the agent is told of its requests decided, and its requests kept for its `requests` tool. A request's card
-//! waits until someone decides it; the agent waits on none of them, and is told, where it asked, for it alone (as `told`
-//! tells it things, kept for its `notices` tool too), what became of a proposal for the workspace's instructions.
+//! waits until someone decides it; the agent waits on none of them, and is told, where it asked, for it alone (kept for
+//! its `notices` tool too), what became of it: a proposal for an `AGENTS.md`, commits held, decided in time or too late,
+//! woken for it if idle (see `note`).
 //!
 //! Each request keeps which agent made it, for whom and where (see `record`), and what a terminal's read gave, from
 //! when agents asked for those, so the agent looks its requests up again with its `requests` tool (`of_agent`).
-
-use std::time::Duration;
 
 use polybius_protocol::{Id, User};
 use serde_json::Value;
@@ -16,11 +15,6 @@ use crate::{
     db::{Db, RowIds},
     error::ApiResult,
 };
-
-/// How long the notice of a late decision waits for other work in its place to end, before it gives up (the
-/// decision stands, and the agent's `requests` tool still shows it).
-#[cfg_attr(test, allow(dead_code))]
-const WAIT_AT_MOST: Duration = Duration::from_secs(30 * 60);
 
 /// A request as it is kept: its id (its first card's), kind, action and summary, state, who decided it (by name)
 /// and when, when it was made, by which agent, for whom, where (the conversation and thread it worked in), and what it
@@ -141,14 +135,6 @@ pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) ->
 /// A proposal for the workspace's instructions that `me` approved no longer applies: the agent is told, where it
 /// proposed it.
 pub(super) async fn proposal_outdated(state: &AppState, id: Id, me: &User) {
-    let request = match kept(&state.db, id).await {
-        Ok(Some(request)) => request,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::error!("The agent's proposal {id} could not be read: {e}");
-            return;
-        }
-    };
     let file = crate::work::INSTRUCTIONS;
     let said = format!(
         "{} approved your proposal for the workspace's {file} (request {id}), but {file} changed since you proposed it, \
@@ -156,84 +142,119 @@ pub(super) async fn proposal_outdated(state: &AppState, id: Id, me: &User) {
          matters.",
         me.display_name
     );
-    tell(state, &request, me, said);
+    note(state, id, &said, Wake::Yes).await;
 }
 
-/// Tells the agent that made the request `id` what became of it (`said`), where it asked, for whom it asked (else for
-/// `decider`), for it alone (see `tell`): into its session at work there, else waking it, as a piece of work of its
-/// own once no other work is under way there, so that it acts on the decision then, never only at its next input.
-/// Kept for its `notices` tool too.
-pub(super) async fn note(state: &AppState, id: Id, decider: &User, said: &str) {
-    match kept(&state.db, id).await {
-        Ok(Some(request)) => tell(state, &request, decider, said.to_owned()),
-        Ok(None) => {}
-        Err(e) => tracing::error!("The agent's request {id} could not be read: {e}"),
+/// Whether the agent is woken for what it is told of its request (see `note`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// Woken for it if idle, so that it acts on the decision then.
+    Yes,
+    /// Only told, into its turn under way or with its next input: nothing follows from it.
+    No,
+}
+
+/// Tells the agent that made the request `id` what became of it (`said`), where it asked, for whom it asked while they
+/// are still there (else on its own account, see `told::told_for`), for it alone. With `Wake::Yes`, as Polybius tells
+/// it of its jobs' ends (see `agent_tools::wake_for`): into its turn under way, else waking or starting its session,
+/// and when no session can take it, kept and given again (`told::keep_undelivered`), through restarts; with `Wake::No`,
+/// into its turn under way or with its next input (`work::note_for`). Either way it is kept for its `notices` tool. In
+/// a conversation it no longer works in, it is not told (its `requests` tool still shows the decision).
+pub(super) async fn note(state: &AppState, id: Id, said: &str, wake: Wake) {
+    let request = match kept(&state.db, id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::error!("The agent's request {id} could not be read, so it is not told what became of it: {e}");
+            return;
+        }
+    };
+    let Some(agent) = request.agent else { return };
+    let agent = match crate::auth::user_by_id(&state.db, agent).await {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return tracing::info!("The agent of request {id} is gone: no one is told what became of it"),
+        Err(e) => return tracing::error!("The agent of request {id} could not be read, so it is not told: {e}"),
+    };
+    let place = (request.asked_in, request.asked_thread);
+    if crate::work::membership(state, agent.id, place.0).await == crate::work::Membership::Out {
+        let who = &agent.username;
+        return tracing::info!("{who} is not told what became of request {id}: it no longer works where it asked");
+    }
+    let (person, _, why) = crate::told::told_for(state, &agent, request.asked_by.unwrap_or(agent.id), None, place.0).await;
+    let text = words(said, why.as_deref());
+    #[cfg(test)]
+    told_in_tests().push(Told { agent: agent.id, place, person: person.id, said: text, wake });
+    #[cfg(not(test))]
+    {
+        let state = state.clone();
+        tokio::spawn(async move { give(&state, &agent, &person, place, text, wake).await });
     }
 }
 
-/// A notice of a late decision, as the tests see it: the agent, the place and the words.
-#[cfg(test)]
-pub(crate) type ToldInTests = (Id, (Id, Option<Id>), String);
+/// What `note` tells, given: woken for it (`wake_for`, which keeps it when no session can take it), else into its next
+/// input.
+#[cfg_attr(test, allow(dead_code))]
+async fn give(state: &AppState, agent: &User, person: &User, place: (Id, Option<Id>), text: String, wake: Wake) {
+    if wake == Wake::Yes {
+        match crate::chat::channel_by_id(&state.db, place.0).await {
+            Ok(Some(channel)) => {
+                let woken = crate::agent_tools::wake_for(state, agent, person, None, &channel, place.1, text.clone(), KIND);
+                match woken.await {
+                    Ok(_) => return,
+                    Err(not) if not.kept => return tracing::info!("{} is told its {KIND} later: {not}", agent.username),
+                    Err(not) => tracing::info!("{} could not be woken for its {KIND}: {not}", agent.username),
+                }
+                // (Taken out of it meanwhile: not told there.)
+                if crate::work::membership(state, agent.id, place.0).await == crate::work::Membership::Out {
+                    return;
+                }
+            }
+            Ok(None) => return tracing::info!("{} is not told its {KIND}: the place it asked in is gone", agent.username),
+            Err(e) => tracing::error!("The place {} could not be read to wake {} for its {KIND}: {e}", place.0, agent.username),
+        }
+    }
+    crate::work::note_for(state, place, agent.id, person.id, &text).await;
+}
 
-/// The notices of late decisions given in the tests, rather than to an agent at work.
+/// What the agent's notices name what it is told of its requests.
+#[cfg_attr(test, allow(dead_code))]
+const KIND: &str = "card decided";
+
+/// A notice of a decision, as the tests see it: the agent, the place, for whom, the words, and whether it wakes it.
 #[cfg(test)]
-pub(crate) fn told_in_tests() -> std::sync::MutexGuard<'static, Vec<ToldInTests>> {
-    static TOLD: std::sync::Mutex<Vec<ToldInTests>> = std::sync::Mutex::new(Vec::new());
+#[derive(Debug, Clone)]
+pub(crate) struct Told {
+    pub agent: Id,
+    pub place: (Id, Option<Id>),
+    pub person: Id,
+    pub said: String,
+    pub wake: Wake,
+}
+
+/// The notices of decisions given in the tests, rather than to an agent at work.
+#[cfg(test)]
+pub(crate) fn told_in_tests() -> std::sync::MutexGuard<'static, Vec<Told>> {
+    static TOLD: std::sync::Mutex<Vec<Told>> = std::sync::Mutex::new(Vec::new());
     TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Tells the agent that made `request` what became of it (`said`), where it asked, for whom it asked (else for
-/// `decider`), for it alone: in the background, as `told` tells it things (into its session at work there, else as a
-/// piece of work of its own once no other work is under way there).
-fn tell(state: &AppState, request: &Kept, decider: &User, said: String) {
-    let Some(agent) = request.agent else { return };
-    let place = (request.asked_in, request.asked_thread);
-    #[cfg(test)]
-    {
-        let _ = (state, decider);
-        told_in_tests().push((agent, place, said));
-    }
-    #[cfg(not(test))]
-    {
-        let (state, decider, asker, id) = (state.clone(), decider.clone(), request.asked_by, request.id);
-        tokio::spawn(async move {
-            let what = format!("what became of its request {id}");
-            let Ok(Some(agent)) = crate::auth::user_by_id(&state.db, agent).await else { return };
-            let Some((own, config)) = crate::told::as_agent(&state, &agent, &what).await else { return };
-            let state = &own;
-            let Ok(Some(channel)) = crate::chat::channel_by_id(&state.db, place.0).await else { return };
-            let person = match asker {
-                Some(asker) => crate::auth::user_by_id(&state.db, asker).await.ok().flatten().unwrap_or(decider),
-                None => decider,
-            };
-            let say = |joined: bool| words(&said, joined);
-            crate::told::deliver_as_work(state, &config, &agent, &person, &channel, place.1, &say, WAIT_AT_MOST, &what)
-                .await;
-        });
-    }
-}
-
-/// What the agent is told of a late decision (`said`), into a turn under way (`joined`) or as a piece of work of its
-/// own.
-fn words(said: &str, joined: bool) -> String {
-    if joined {
-        return format!(
-            "Polybius tells you, for you alone (no one sees this): {said} Act on it once what you are doing allows; if \
-             this is all you have to answer, answer only the word quiet, and nothing is posted."
-        );
-    }
+/// What the agent is told of a decision (`said`), with why it is told on its own account (`why`, see
+/// `told::told_for`), and what it is to do of it.
+fn words(said: &str, why: Option<&str>) -> String {
+    let why = why.map(|why| format!(" {why}")).unwrap_or_default();
     format!(
-        "{said} Polybius tells you so here, where you asked, for you alone: no one sees it. Do what follows from it with \
-         your tools, and tell the person you work for where things stand: nothing you write outside a tool call reaches \
-         anyone. When there is nothing to do, send nothing, and answer only quiet."
+        "{said}{why} Polybius tells you so here, where you asked, for you alone: no one sees it. Do what follows from it \
+         with your tools, and tell the person you work for where things stand: nothing you write outside a tool call \
+         reaches anyone. When there is nothing to do, send nothing, and answer only quiet."
     )
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_late_words_say_it_is_for_the_agent_alone() {
-        assert!(super::words("Ada approved.", true).starts_with("Polybius tells you, for you alone"));
-        assert!(super::words("Ada approved.", false).starts_with("Ada approved. Polybius tells you so here"));
+    fn the_words_say_it_is_for_the_agent_alone_and_why_on_its_own_account() {
+        assert!(super::words("Ada approved.", None).starts_with("Ada approved. Polybius tells you so here"));
+        let own = super::words("Ada approved.", Some("It was set for someone no longer in the workspace."));
+        assert!(own.starts_with("Ada approved. It was set for someone no longer in the workspace. Polybius tells you"));
     }
 }
