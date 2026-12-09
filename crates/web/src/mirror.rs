@@ -1003,6 +1003,24 @@ pub fn workspace_card(store: Store) -> View {
     crate::settings::card(tr("Publishing"), tr("Where the channels' code is published. Only the heads see this."), content)
 }
 
+/// A ref of the repository published to that Polybius did not leave as it is, in words.
+fn foreign_ref_words(found: &polybius_protocol::mirror::ForeignRef) -> String {
+    let name = match (found.name.strip_prefix("refs/heads/"), found.name.strip_prefix("refs/tags/")) {
+        (Some(branch), _) => trf("branch {name}", &[("name", &branch)]),
+        (None, Some(tag)) => trf("tag {name}", &[("name", &tag)]),
+        (None, None) => found.name.clone(),
+    };
+    let short = |commit: &str| commit.chars().take(12).collect::<String>();
+    match (&found.published, found.commit.is_empty()) {
+        (Some(ours), true) => trf("{name} is gone (Polybius published {ours})", &[("name", &name), ("ours", &short(ours))]),
+        (Some(ours), false) => trf(
+            "{name} is at {commit} (Polybius published {ours})",
+            &[("name", &name), ("commit", &short(&found.commit)), ("ours", &short(ours))],
+        ),
+        (None, _) => trf("{name} at {commit} (Polybius never published it)", &[("name", &name), ("commit", &short(&found.commit))]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,23 +1064,5 @@ mod tests {
         );
         assert_eq!(replacements_text(&read[..3]), "Garden => Orchard\nre:(?i)\\bgarden\\b => orchard\nsecret =>");
         assert_eq!(replacements_of(&replacements_text(&read)), read, "written and read back, the same");
-    }
-}
-
-/// A ref of the repository published to that Polybius did not leave as it is, in words.
-fn foreign_ref_words(found: &polybius_protocol::mirror::ForeignRef) -> String {
-    let name = match (found.name.strip_prefix("refs/heads/"), found.name.strip_prefix("refs/tags/")) {
-        (Some(branch), _) => trf("branch {name}", &[("name", branch)]),
-        (None, Some(tag)) => trf("tag {name}", &[("name", tag)]),
-        (None, None) => found.name.clone(),
-    };
-    let short = |commit: &str| commit.chars().take(12).collect::<String>();
-    match (&found.published, found.commit.is_empty()) {
-        (Some(ours), true) => trf("{name} is gone (Polybius published {ours})", &[("name", &name), ("ours", &short(ours))]),
-        (Some(ours), false) => trf(
-            "{name} is at {commit} (Polybius published {ours})",
-            &[("name", &name), ("commit", &short(&found.commit)), ("ours", &short(ours))],
-        ),
-        (None, _) => trf("{name} at {commit} (Polybius never published it)", &[("name", &name), ("commit", &short(&found.commit))]),
     }
 }
