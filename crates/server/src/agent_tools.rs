@@ -1988,6 +1988,9 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
         if let Some(at) = card.decided_at {
             shown_card["decided_at"] = json!(time(at, false));
         }
+        if card.state == "outdated" {
+            shown_card["why"] = json!(card.outdated_reason.as_str());
+        }
         if let Some(outcome) = card.authorship.as_ref().and_then(|held| held.outcome.as_ref()) {
             shown_card["outcome"] = json!(outcome);
         }
