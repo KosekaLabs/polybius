@@ -9,4 +9,10 @@ ignore = [
     # crypto-bigint 0.5.5 comes in through p256 0.13.2 (latest stable; 0.14 is pre-release) via elliptic-curve 0.13.8.
     # Review and remove once p256 releases a stable version on crypto-bigint >= 0.7.6.
     "RUSTSEC-2026-0387",
+    # chrono is unmaintained, not vulnerable; it comes in through turso (turso_core, turso_ext) and goes away when
+    # turso drops it.
+    "RUSTSEC-2026-0543",
+    # pin-utils is unmaintained, not vulnerable; it comes in through nix 0.26 via webrtc-util and goes away when
+    # webrtc-util moves to a newer nix.
+    "RUSTSEC-2026-0441",
 ]

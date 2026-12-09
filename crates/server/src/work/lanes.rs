@@ -71,8 +71,16 @@ pub(super) struct Aside {
 
 impl Aside {
     /// The lanes made of it (full names).
+    #[cfg(test)]
     pub(super) fn lanes(&self) -> Vec<String> {
         self.lanes.iter().map(|(lane, _, _)| lane.clone()).collect()
+    }
+
+    /// Whether a lane kept for the channel, `head` at `commit`, is one made of this copy, under its own name or the one
+    /// beside it (should another copy set aside in the same second have taken its name, see `beside`): said with it
+    /// (see `said_aside`), never again as a lane that came back.
+    fn made(&self, head: &str, commit: &str) -> bool {
+        self.lanes.iter().any(|(lane, made, _)| made == commit && (head == lane || head == beside(lane, made)))
     }
 }
 
@@ -515,8 +523,7 @@ pub(super) async fn restore(state: &AppState, me: &User, copy: &Copy) {
         return;
     }
     let home = super::view::home(&state.layout, &me.username);
-    let said_with = aside.as_ref().map(Aside::lanes).unwrap_or_default();
-    let restored = match try_restore(state, copy, &home, &said_with).await {
+    let restored = match try_restore(state, copy, &home, aside.as_ref()).await {
         Ok(Some(said)) => {
             CAME_BACK.lock().unwrap_or_else(PoisonError::into_inner).insert(copy.path.clone(), said);
             true
@@ -536,7 +543,7 @@ pub(super) async fn restore(state: &AppState, me: &User, copy: &Copy) {
     }
 }
 
-async fn try_restore(state: &AppState, copy: &Copy, home: &FsPath, said_with: &[String]) -> Result<Option<String>, String> {
+async fn try_restore(state: &AppState, copy: &Copy, home: &FsPath, aside: Option<&Aside>) -> Result<Option<String>, String> {
     let folder = folder(state, copy);
     let _held = hold(&folder).await;
     let (bundle, records) = (folder.join("lanes.bundle"), folder.join("worktrees.tar"));
@@ -551,7 +558,7 @@ async fn try_restore(state: &AppState, copy: &Copy, home: &FsPath, said_with: &[
             let name = head.trim_start_matches("refs/heads/").to_owned();
             let Some(here) = commit_of(state, copy, &head).await else {
                 take(state, copy, &bundle_text, &head, &head).await?;
-                if !said_with.contains(&head) {
+                if !aside.is_some_and(|aside| aside.made(&head, &commit)) {
                     came.push(name);
                 }
                 continue;
@@ -573,6 +580,9 @@ async fn try_restore(state: &AppState, copy: &Copy, home: &FsPath, said_with: &[
             let other = beside(&head, &commit);
             if commit_of(state, copy, &other).await.is_none() {
                 take(state, copy, &bundle_text, &head, &other).await?;
+                if aside.is_some_and(|aside| aside.made(&head, &commit)) {
+                    continue;
+                }
                 let other = other.trim_start_matches("refs/heads/");
                 came.push(if newer {
                     format!("{other} (a newer commit of {name}, which stays where it is: a worktree of yours has it out, and its files could not follow: changes of its own, or a file in the way)")
@@ -807,11 +817,13 @@ async fn said_aside(state: &AppState, copy: &Copy, aside: Aside, restored: bool)
     let Aside { channel, main, problem, lanes, mut lost } = aside;
     let (mut held, mut later) = (Vec::new(), Vec::new());
     for (lane, commit, what) in lanes {
-        // (The branch that holds that very commit: the lane, or, should another copy set aside in the same second have
-        // taken its name in the lanes kept, the name it came back under beside it, see `beside`.)
+        // (The branch that holds that commit, as it is or moved on from it: the lane, or, should another copy set aside
+        // in the same second have taken its name in the lanes kept, the name it came back under beside it, see `beside`.)
         let mut holding = None;
         for name in [lane.clone(), beside(&lane, &commit)] {
-            if commit_of(state, copy, &name).await.as_deref() == Some(commit.as_str()) {
+            if let Some(tip) = commit_of(state, copy, &name).await
+                && holds(state, copy, &tip, &commit).await
+            {
                 holding = Some(name);
                 break;
             }

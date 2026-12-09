@@ -3468,6 +3468,8 @@ pub(crate) mod tests {
             conn.execute(lead, (channel.id, u(2))).await.unwrap();
             let member = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
             conn.execute(member, (channel.id, u(4))).await.unwrap();
+            // (The agent works there: what becomes of its cards is told to it there.)
+            conn.execute(member, (channel.id, u(3))).await.unwrap();
         }
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
@@ -3595,6 +3597,8 @@ pub(crate) mod tests {
         let (channel, repo, tree, base) = channel_with(&state, "guard", &[("a.rs", "fn a() {}\n")]).await;
         let joined = "INSERT INTO members (channel_id, user_id, joined_at) VALUES (?1, ?2, 0)";
         state.db.conn().await.execute(joined, (channel.id, u(2))).await.unwrap();
+        // (The agent works there: what becomes of its cards is told to it there.)
+        state.db.conn().await.execute(joined, (channel.id, u(3))).await.unwrap();
         let channel = crate::chat::channel_by_id(&state.db, channel.id).await.unwrap().unwrap();
         let users = crate::auth::all_users(&state.db).await.unwrap();
         let (ada, bo, claude) = (users[0].clone(), users[1].clone(), users[2].clone());
@@ -4563,7 +4567,8 @@ pub(crate) mod tests {
             let start = "In your new copy, the branch ";
             let named = told.split(start).nth(1).and_then(|rest| rest.split(' ').next()).unwrap_or_else(|| panic!("{told}"));
             assert!(named == short || named == format!("{short}@{}", &own[..8]), "{named}: {told}");
-            assert_eq!(git(&copy, &["rev-parse", &format!("{named}^")]).await.unwrap().trim(), *own, "{told}");
+            assert!(git(&copy, &["merge-base", "--is-ancestor", own, named]).await.is_ok(), "{named} holds {own}: {told}");
+            assert!(!told.contains("came back from your earlier sessions"), "said once, with the copy set aside: {told}");
         }
         let _ = std::fs::remove_dir_all(&data);
     }
