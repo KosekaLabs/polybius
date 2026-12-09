@@ -1,6 +1,6 @@
 //! The logs: the workspace's, and each channel's. What happened, one Markdown file a day (UTC), each entry under its
 //! time, never in git. The workspace's is in its folder (`logs/2026-11-22.md`); a channel's is in its data folder
-//! (`logs/2026-11-22.md` there: its people see it, read only, in its Files, and it is in the backups). Polybius writes
+//! (`logs/2026-11-22.md` there: its people see it, read only, in its Repo pane, and it is in the backups). Polybius writes
 //! in them what an agent would need to trace back what went on: work beginning and ending (whose, where, for whom, how
 //! it went), commits coming in, cards decided, updates and restarts, sessions' compactions, wake-ups, voice messages transcribed,
 //! people joining, channels made and settings changed, tickets added and closed (see `tickets`), and errors (the workspace's, kind `error`, see `faults`). Agents

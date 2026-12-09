@@ -3346,8 +3346,8 @@ async function steps(page) {
 			await page.until(`!!document.querySelector(".browser-window")`, "the browser's window")
 			// Layered glass, blur gradients follow the shared method, and side margins match the sidebar's.
 			await blursFollowTheMethod(page, ".browser-window")
-			// Below the header, whole, down to the stage's foot as the sidebar goes, over the message box's place too (Amon,
-			// 2026-12-07), over the conversation, which stays (never replaced), and its tabs switcher chooses between open tabs.
+			// Below the header, whole, down to the stage's foot as the sidebar goes, over the message box's place too,
+			// over the conversation, which stays (never replaced), and its tabs switcher chooses between open tabs.
 			const placed = await page.eval(`(() => {
 				const head = document.querySelector(".main-head").getBoundingClientRect()
 				const winEl = document.querySelector(".browser-window")

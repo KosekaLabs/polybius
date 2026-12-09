@@ -545,7 +545,7 @@ pub async fn merge(
         let Ok(_push) = tokio::time::timeout(std::time::Duration::from_secs(30), lock.lock()).await else {
             return Err(ApiError::Conflict("A push to this repository is under way: try again in a moment.".into()));
         };
-        // What is being written in the Files pane is committed first.
+        // What is being written in the Repo pane is committed first.
         crate::folders::flush_drafts(&state, channel.id, &repo).await?;
         // Read again under the lock: someone may have merged or closed it while this waited.
         let pull = pull_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;

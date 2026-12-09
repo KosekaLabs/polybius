@@ -4,4 +4,4 @@ Use it to pin, unpin, or list repository files in the person's Files pill, in th
 
 Pinned and recent files are personal to each user and sync immediately across all of their devices. Only pin files that exist in the channel's repository and that the person you work for may read.
 
-Example: `files` with `action` `"pin"`, `channel` `"#site"`, and `path` `".polybius/Blueprint.md"` → pins the file to the person's Files menu and returns their pinned and recent files.
+Example: `files` with `action` `"pin"`, `channel` `"#site"`, and `path` `".polybius/Blueprint.md"` → pins the file to the person's Files, in their sidebar, and returns their pinned and recent files.

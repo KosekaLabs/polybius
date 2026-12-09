@@ -373,7 +373,7 @@ pub struct Store {
     pub tree: Signal<Vec<Entry>>,
     /// The note, whiteboard or file open in the project folder.
     pub open_path: Signal<Option<String>>,
-    /// Whether the Files pane shows the repository (`code`: a code file, the history, the branches, a commit) rather
+    /// Whether the Repo pane shows the repository (`code`: a code file, the history, the branches, a commit) rather
     /// than the note open.
     pub files_repo: Signal<bool>,
     /// Whether the note open has changes not yet saved (it saves a second after the last keystroke).

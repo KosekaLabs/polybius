@@ -520,7 +520,13 @@ pub fn fold_toggle(
 /// asked in, a newer proposal. One look and one icon everywhere; `label` says where it leads.
 pub fn go_there(label: &'static str, go: impl Fn() + 'static) -> View {
     view! {
-        button(r#type="button", class="btn btn-small btn-glass go-there", title=label, on:click=move |_| go()) {
+        button(
+            r#type="button",
+            class="btn btn-small btn-glass go-there",
+            title=label,
+            aria-label=label,
+            on:click=move |_| go(),
+        ) {
             (icon("arrow-right-up", "h-4 w-4"))
             span { (label) }
         }

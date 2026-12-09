@@ -120,7 +120,7 @@ pub async fn commit(
         };
         // Still the channel's (it may have been removed while this waited).
         let (_, repository, repo) = hosted(&state, id, &me).await?;
-        // What is being written in the Files pane is committed first, so this change goes on top of it.
+        // What is being written in the Repo pane is committed first, so this change goes on top of it.
         crate::folders::flush_drafts(&state, id, &repo).await?;
         let before = state.git.refs(&repo).await?;
         let tip = before.get(&format!("refs/heads/{branch}")).map(|(_, commit)| commit.clone());

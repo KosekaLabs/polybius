@@ -7,7 +7,7 @@
 //! `work::view`), written to when the agent may change the channel (it is in it), read only otherwise (see `mounts`):
 //! its session is everyone's who writes to it, so the agent writes there only for someone who may change the channel,
 //! as it is told; the server's own programs read and write it where it is. The channel's people see
-//! it in its Files, read only (its folders and files, with their sizes and dates, a file downloaded), and its size in
+//! it in its Repo pane, read only (its folders and files, with their sizes and dates, a file downloaded), and its size in
 //! its settings, where the admin also sees where it is. It is in Polybius's backups. Archiving the channel keeps it;
 //! deleting the channel removes it.
 //!
@@ -110,7 +110,7 @@ pub fn told(mounts: &[(Channel, Mount)], shown: impl Fn(&Channel) -> PathBuf) ->
     format!(
         "\n\nEach channel's data folder is the place for its large, changing files that do not belong in git (training \
          runs, model binaries, logs, datasets): outside its repository, never committed, kept in Polybius's backups, and \
-         shown to the channel's people, read only, in its Files. What you change there is not undone, and other programs \
+         shown to the channel's people, read only, in its Repo pane. What you change there is not undone, and other programs \
          on the server may read it, so write in one only for someone who may change its channel (check with `may`). \
          Yours (written to for the channels you are in, read only for the others):\n{}",
         listed.join("\n")
