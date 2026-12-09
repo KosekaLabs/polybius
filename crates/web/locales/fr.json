@@ -308,6 +308,8 @@
 	"Keyboard": "Clavier",
 	"kind": "type",
 	"Last try: {said}": "Dernier essai : {said}",
+	"The repository holds commits Polybius did not push there ({refs}), found {when}: someone pushed to it outside Polybius.": "Le dépôt contient des commits que Polybius n’y a pas poussés ({refs}), vus {when} : quelqu’un y a poussé en dehors de Polybius.",
+	"Polybius could not look at the repository: {problem}": "Polybius n’a pas pu regarder le dépôt : {problem}",
 	"Layout": "Disposition",
 	"Left out": "Laissé de côté",
 	"let someone update Polybius": "autoriser quelqu’un à mettre à jour Polybius",

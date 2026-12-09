@@ -598,9 +598,28 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
             Some(last) => view! { p(class="text-xs text-record") { (trf("Last try: {said}", &[("said", &last.said)])) } },
             None => view! {},
         };
+        let watched = match mirror.watched.filter(|w| w.remote == destination) {
+            Some(w) if w.problem.is_none() && !w.foreign.is_empty() => {
+                let refs: Vec<String> = w.foreign.iter().map(|f| f.name.trim_start_matches("refs/heads/").to_owned()).collect();
+                view! {
+                    p(class="text-xs text-record") {
+                        (trf(
+                            "The repository holds commits Polybius did not push there ({refs}), found {when}: someone pushed to it outside Polybius.",
+                            &[("refs", &refs.join(", ")), ("when", &crate::updates::moment(w.at))],
+                        ))
+                    }
+                }
+            }
+            Some(w) => match w.problem {
+                Some(problem) => view! { p(class="text-xs text-muted") { (trf("Polybius could not look at the repository: {problem}", &[("problem", &problem)])) } },
+                None => view! {},
+            },
+            None => view! {},
+        };
         view! {
             p(class="text-sm text-muted") { (state) " " (published) }
             (last)
+            (watched)
         }
     };
     let locked = !may_set;

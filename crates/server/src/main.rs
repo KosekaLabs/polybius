@@ -713,6 +713,8 @@ pub async fn serve(layout: Layout, inert: Option<u16>) -> Result<()> {
     // (The addresses of a workspace renamed before the stop that have not all followed yet follow, in a round of their
     // own.)
     workspace_moves::spawn(&install);
+    // (Each repository a channel publishes to, looked at now and then for what Polybius did not push there.)
+    mirror::watch(&install);
     // The installation's own, run once: backups, builds, the server's resources, the terminals, updates, the command
     // line, the address.
     backups::schedule(state.clone());

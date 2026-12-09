@@ -197,6 +197,35 @@ pub struct MirrorRun {
     pub said: String,
 }
 
+/// A branch or a tag of the repository a channel publishes to that is not as Polybius left it: someone pushed there
+/// outside Polybius (or deleted what Polybius pushed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignRef {
+    /// Its whole name there (`refs/heads/dev`, `refs/tags/v1`).
+    pub name: String,
+    /// The commit it is at there; empty: it is gone from there.
+    pub commit: String,
+    /// The commit Polybius left it at, if Polybius published it.
+    #[serde(default)]
+    pub published: Option<String>,
+}
+
+/// What Polybius last found in the repository a channel publishes to (or would publish to), looking at it at each
+/// start, every hour and after each publication, whether its publication is on or off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorWatch {
+    pub at: Timestamp,
+    /// The repository looked at.
+    pub remote: String,
+    /// What it holds that Polybius did not push there (none: all it holds is what Polybius published, or it holds
+    /// nothing Polybius can see).
+    #[serde(default)]
+    pub foreign: Vec<ForeignRef>,
+    /// Why it could not be looked at this time, if it could not (what it found before is kept).
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
 /// What `GET /api/channels/{id}/mirror` answers (the workspace's heads, and the admins).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mirror {
@@ -220,6 +249,9 @@ pub struct Mirror {
     /// Where it was last published, if ever.
     pub published: Option<Published>,
     pub last: Option<MirrorRun>,
+    /// What Polybius last found in the repository, if it looked.
+    #[serde(default)]
+    pub watched: Option<MirrorWatch>,
     /// Whether the one asking may change the settings (a head).
     pub may_set: bool,
     /// Whether they may turn it on or off, set what the scan lets through, make the key and publish for the first time
@@ -461,6 +493,7 @@ mod tests {
             workspace_key: None,
             published: None,
             last: None,
+            watched: None,
             may_set: true,
             may_allow: true,
         };

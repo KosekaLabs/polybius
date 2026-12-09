@@ -1,6 +1,6 @@
 # Publishing code
 
-How a channel's code is published to a public repository as a filtered copy: turning it on, what goes out and what is left out, address rewrites and replacements, the scan before any push, keys, the dry run, the first publication, and a workspace's publishing base.
+How a channel's code is published to a public repository as a filtered copy: turning it on, what goes out and what is left out, address rewrites and replacements, the scan before any push, keys, the dry run, the first publication, a workspace's publishing base, the log of every publication, and the watch on the repositories published to.
 
 ## What it is
 
@@ -30,6 +30,14 @@ It pushes over SSH with a deploy key Polybius makes for the channel (its public 
 ## A workspace's base
 
 The heads may give the workspace a base (Publishing card): the address its channels' repositories are under, up to a repository's name (`git@example.com:acme/`). A channel with no address of its own is then published to the base followed by its repository's name and `.git`. Changing the base, or a channel's repository name, turns the channels concerned off until each is turned on again and its first publication confirmed. Polybius makes no repository on the host: each must exist. The workspace may have a key of its own, for an account that may write to all its repositories; the base has its own host key for a host other than GitHub.
+
+## The log and the watch
+
+Every publication is written in the channel's log (`publishing` entries): who made it and how (by hand in the app, from the command line, or by itself once commits came in) and what it pushed; so is every refusal asked for by hand, and each new reason a publication by itself was refused for. Every change to a channel's publication is written there too (turned on or off, where it goes, which rules changed, and who changed them), and a change of the workspace's base in the workspace's log.
+
+The switch decides only what Polybius does: anyone with a shell on the server as its user can still push by hand with its keys. So Polybius looks at each repository a channel publishes to (or would, under the workspace's base, whether its publication is on or off) a couple of minutes after it starts, then once an hour, and after each of its own publications. What the repository holds that Polybius did not push there (a branch whose tip is not what it published, a branch it never published, any tag, or a branch it published that is gone) is shown in the channel's publishing settings and in `polybius mirror show`, written in the channel's log, and told at once to the workspace's heads, once for each new finding. A repository that does not exist, or that the key cannot see, holds nothing. When Polybius cannot look (no key, the host refused it), the settings say why and the log says it once.
+
+A deploy key opens one repository only: keep the keys that publish as deploy keys, one for each public repository, so a key taken from the server can push nowhere else.
 
 ## From the command line
 

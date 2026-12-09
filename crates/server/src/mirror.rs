@@ -56,8 +56,8 @@ use polybius_protocol::{Id,
     access::{self, Act, Standing},
     mirror::{
         AddressRewrite, CheckMirrorBase, DEFAULT_BRANCHES, DEFAULT_EXCLUDE, DEFAULT_FALLBACK, EXEMPT_FILE, EditMirror, EditMirrorBase, Finding,
-        FindingKind, GITHUB, GITHUB_OF, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
-        MirrorBaseCheck, PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
+        FindingKind, ForeignRef, GITHUB, GITHUB_OF, INTERNAL_FILE, Mirror, MirrorBase, MirrorPlan, MirrorRun, MirrorSettings, PlannedBranch,
+        MirrorBaseCheck, MirrorWatch, PlannedCommit, PublishMirror, Published, PublishedBranch, derived_remote,
     },
     words::{Words, words},
 };
@@ -95,6 +95,11 @@ fn published_key(channel: Id) -> String {
 
 fn last_key(channel: Id) -> String {
     format!("mirror_last:{channel}")
+}
+
+/// The setting that keeps what Polybius last found in the repository a channel publishes to (see `look`).
+fn watched_key(channel: Id) -> String {
+    format!("mirror_watched:{channel}")
 }
 
 fn exempt_key(channel: Id) -> String {
@@ -826,14 +831,10 @@ fn push_failed(said: &str, key: Key) -> String {
     }
 }
 
-/// Pushes the copy's branches that move to the remote, never forced.
-async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving: &[String]) -> Result<(), String> {
+/// Sets how git reaches the remote a publication goes to: over SSH with its key, trusting only the host keys known
+/// for it; a folder on the server, never over SSH.
+fn reach(state: &AppState, channel: Id, going: &Going, command: &mut tokio::process::Command) -> Result<(), String> {
     let settings = &going.settings;
-    let mut command = state.git.command();
-    command.arg("--git-dir").arg(&made.repo).args(["push", "--porcelain", "--quiet", &settings.remote]);
-    for name in moving {
-        command.arg(format!("refs/heads/{name}:refs/heads/{name}"));
-    }
     match remote_of(&state.layout, &settings.remote)? {
         Remote::Ssh(host) => {
             let ssh = match going.key {
@@ -843,10 +844,21 @@ async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving:
             command.env("GIT_SSH_COMMAND", ssh);
         }
         Remote::Folder(_) => {
-            // (Nothing goes over SSH.)
             command.env("GIT_SSH_COMMAND", "false");
         }
     }
+    Ok(())
+}
+
+/// Pushes the copy's branches that move to the remote, never forced.
+async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving: &[String]) -> Result<(), String> {
+    let settings = &going.settings;
+    let mut command = state.git.command();
+    command.arg("--git-dir").arg(&made.repo).args(["push", "--porcelain", "--quiet", &settings.remote]);
+    for name in moving {
+        command.arg(format!("refs/heads/{name}:refs/heads/{name}"));
+    }
+    reach(state, channel, going, &mut command)?;
     let output = match tokio::time::timeout(PUSH_TIME, command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => return Err(format!("git could not start: {e}")),
@@ -860,19 +872,76 @@ async fn push(state: &AppState, channel: Id, going: &Going, made: &Made, moving:
     Err(push_failed(&said, going.key))
 }
 
+/// Who publishes: a person, by hand in the app; someone at the server's command line; or Polybius on its own, once
+/// commits came in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By<'a> {
+    Person(&'a str),
+    CommandLine,
+    Itself,
+}
+
+impl By<'_> {
+    /// Who, as the channel's log names them.
+    fn who(self) -> String {
+        match self {
+            By::Person(name) => name.to_owned(),
+            By::CommandLine => COMMAND_LINE.to_owned(),
+            By::Itself => "Polybius".to_owned(),
+        }
+    }
+
+    /// How, in a few words.
+    fn how(self) -> &'static str {
+        match self {
+            By::Person(_) => "by hand, in the app",
+            By::CommandLine => "from the server's command line (`polybius mirror publish`)",
+            By::Itself => "on its own, once commits came in",
+        }
+    }
+}
+
+/// Who the channel's log names for what was done at the server's command line.
+const COMMAND_LINE: &str = "The server's command line";
+
+/// Writes in the channel's log (and the server's own) what was done to its publication.
+async fn note(state: &AppState, channel: &Channel, who: &str, text: String) {
+    tracing::info!("#{} ({who}): {text}", channel.name);
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::PUBLISHING, who, text);
+    crate::logbook::write(state, &crate::logbook::Book::of(channel), entry).await;
+}
+
 /// Publishes a channel's code now: refused while it is off, for the first publication to a repository unless a head or
 /// an admin confirms it (`admin`: one of them asks, and `confirmed` the number of commits the dry run said), and if the
-/// scan finds anything. Answers what it did; what it did or why it did not is kept as the last run.
-pub async fn publish(state: &AppState, channel: &Channel, admin: bool, confirmed: Option<u64>) -> Result<String, String> {
+/// scan finds anything. Answers what it did; what it did or why it did not is kept as the last run, and written in the
+/// channel's log (every push, and every refusal but one Polybius met on its own for the same reason as the last time).
+/// Once it pushed, it looks at the repository (see `look`).
+pub async fn publish(state: &AppState, channel: &Channel, by: By<'_>, admin: bool, confirmed: Option<u64>) -> Result<String, String> {
     if crate::inert() {
         return Err("This server runs inert (a rehearsal): it publishes nothing.".into());
     }
     let lock = run_lock(channel.id);
-    let _one = lock.lock().await;
+    let one = lock.lock().await;
+    let before: Option<MirrorRun> = read(state, &last_key(channel.id)).await;
+    let record = published_of(state, channel.id).await;
     let done = publish_now(state, channel, admin, confirmed).await;
     match &done {
         Ok(said) => keep_last(state, channel.id, true, said).await,
         Err(said) => keep_last(state, channel.id, false, said).await,
+    }
+    let pushed = published_of(state, channel.id).await != record;
+    let again = matches!((&before, &done), (Some(b), Err(said)) if !b.ok && &b.said == said);
+    if pushed || (done.is_err() && !(by == By::Itself && again)) {
+        let said = match &done {
+            Ok(said) | Err(said) => said,
+        };
+        let how = by.how();
+        let text = if pushed { format!("Published {how}. {said}") } else { format!("Not published ({how}): {said}") };
+        note(state, channel, &by.who(), text).await;
+    }
+    drop(one);
+    if pushed {
+        look(state, channel).await;
     }
     done
 }
@@ -1024,8 +1093,8 @@ pub async fn moved(state: &AppState, channel: Id, branches: &[String]) {
 async fn by_itself(state: &AppState, channel_id: Id) {
     let Ok(channel) = hosted(state, channel_id).await else { return };
     let before: Option<MirrorRun> = read(state, &last_key(channel_id)).await;
-    match publish(state, &channel, false, None).await {
-        Ok(said) => tracing::info!("#{}: {said}", channel.name),
+    match publish(state, &channel, By::Itself, false, None).await {
+        Ok(_) => {}
         Err(problem) => {
             if before.is_some_and(|b| !b.ok && b.said == problem) {
                 return;
@@ -1036,6 +1105,209 @@ async fn by_itself(state: &AppState, channel_id: Id) {
                 .with("problem", problem);
             crate::access::tell_people(state, &heads, &said.into()).await;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Watching the repositories published to.
+
+/// How often Polybius looks at the repositories its channels publish to, or would under the workspace's base.
+pub const WATCH_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How long after a start it first looks.
+const WATCH_FIRST: Duration = Duration::from_secs(2 * 60);
+/// How long a look may take before it is given up.
+const LOOK_TIME: Duration = Duration::from_secs(60);
+
+/// Looks at every workspace's repositories published to, once soon after the start, then every `WATCH_EVERY`, so a
+/// push Polybius did not make (by hand, from anywhere, its publication on or off) never goes unnoticed: see `look`.
+pub fn watch(install: &Arc<crate::workspaces::Installation>) {
+    if crate::inert() {
+        return;
+    }
+    let install = Arc::downgrade(install);
+    tokio::spawn(async move {
+        tokio::time::sleep(WATCH_FIRST).await;
+        loop {
+            let Some(held) = install.upgrade() else { return };
+            let workspaces = held.all();
+            drop(held);
+            for state in workspaces {
+                watch_workspace(&state).await;
+            }
+            tokio::time::sleep(WATCH_EVERY).await;
+        }
+    });
+}
+
+/// The channels whose repository on a host Polybius watches: each whose publication was ever set, and with a base,
+/// every channel with a repository (each would go under it).
+async fn watched_channels(state: &AppState) -> Vec<Id> {
+    let mut ids = set_channels(state).await.unwrap_or_default();
+    if !base_of(state).await.is_empty() {
+        let all = crate::chat::all_channels(&state.db).await.unwrap_or_default();
+        ids.extend(all.into_iter().filter(|c| c.kind == ChannelKind::Channel && c.repository.is_some()).map(|c| c.id));
+    }
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    ids
+}
+
+/// Looks at each repository of a workspace's channels on a host.
+async fn watch_workspace(state: &AppState) {
+    for id in watched_channels(state).await {
+        if let Ok(channel) = hosted(state, id).await {
+            look(state, &channel).await;
+        }
+    }
+}
+
+/// The branches and tags the remote a publication goes to holds (each its full name and commit): none when there is
+/// no repository there yet, or none the key may see. A repository on GitHub is also looked at as anyone sees it (over
+/// HTTPS, signed in as no one) when the key sees nothing there: what matters most is what is public.
+async fn remote_refs(state: &AppState, channel: Id, going: &Going) -> Result<Vec<(String, String)>, String> {
+    let mut command = state.git.command();
+    command.args(["ls-remote", "--heads", "--tags", &going.settings.remote]);
+    reach(state, channel, going, &mut command)?;
+    let seen = ls_remote(command).await.map_err(|said| {
+        push_failed(&said, going.key).replace("The push failed", "Looking failed").replace("nothing was pushed", "it was not looked at")
+    });
+    if matches!(&seen, Ok(refs) if !refs.is_empty()) {
+        return seen;
+    }
+    let Some(public) = github_https(&going.settings.remote) else { return seen };
+    let mut command = state.git.command();
+    command.args(["ls-remote", "--heads", "--tags", &public]).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "false");
+    match ls_remote(command).await {
+        Ok(refs) if !refs.is_empty() => Ok(refs),
+        _ => seen,
+    }
+}
+
+/// Runs `git ls-remote` as `command` says: what it lists, none when there is no repository there (or none it may
+/// see), else what git said.
+async fn ls_remote(mut command: tokio::process::Command) -> Result<Vec<(String, String)>, String> {
+    command.kill_on_drop(true);
+    let output = match tokio::time::timeout(LOOK_TIME, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("git could not start: {e}")),
+        Err(_) => return Err("Looking at the repository took too long, and was stopped.".into()),
+    };
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        let lower = said.to_lowercase();
+        let none = ["repository not found", "does not appear to be a git repository", "could not read username"];
+        return if none.iter().any(|n| lower.contains(n)) { Ok(Vec::new()) } else { Err(said) };
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, name)| !name.ends_with("^{}"))
+        .map(|(commit, name)| (name.trim().to_owned(), commit.trim().to_owned()))
+        .collect())
+}
+
+/// The address anyone reads a repository on GitHub at, for its SSH address (`git@github.com:owner/name.git`).
+fn github_https(remote: &str) -> Option<String> {
+    let rest = remote.strip_prefix("git@github.com:").or_else(|| remote.strip_prefix("ssh://git@github.com/"))?;
+    Some(format!("https://github.com/{rest}"))
+}
+
+/// What the remote holds that Polybius did not push there: a branch whose tip is not the commit it published (or one
+/// it never published), any tag (it pushes none), and a branch it published that is gone.
+fn foreign(refs: &[(String, String)], published: Option<&Published>) -> Vec<ForeignRef> {
+    let ours = |branch: &str| published.and_then(|p| p.branches.iter().find(|b| b.name == branch)).map(|b| b.commit.clone());
+    let mut found: Vec<ForeignRef> = refs
+        .iter()
+        .filter_map(|(name, commit)| {
+            let ours = name.strip_prefix("refs/heads/").and_then(ours);
+            (ours.as_ref() != Some(commit)).then(|| ForeignRef { name: name.clone(), commit: commit.clone(), published: ours })
+        })
+        .collect();
+    for branch in published.map(|p| p.branches.as_slice()).unwrap_or_default() {
+        let name = format!("refs/heads/{}", branch.name);
+        if !refs.iter().any(|(held, _)| *held == name) {
+            found.push(ForeignRef { name, commit: String::new(), published: Some(branch.commit.clone()) });
+        }
+    }
+    found
+}
+
+/// A ref found, in words.
+fn foreign_words(found: &ForeignRef) -> String {
+    let name = found.name.strip_prefix("refs/heads/").map(|b| format!("branch {b}"));
+    let name = name.or_else(|| found.name.strip_prefix("refs/tags/").map(|t| format!("tag {t}"))).unwrap_or_else(|| found.name.clone());
+    let short = |commit: &str| commit.chars().take(12).collect::<String>();
+    match (&found.published, found.commit.is_empty()) {
+        (Some(ours), true) => format!("{name} is gone (Polybius published {})", short(ours)),
+        (Some(ours), false) => format!("{name} is at {} (Polybius published {})", short(&found.commit), short(ours)),
+        (None, _) => format!("{name} at {} (Polybius never published it)", short(&found.commit)),
+    }
+}
+
+/// What Polybius last found in a repository published to, in words.
+fn watched_words(watched: &MirrorWatch) -> String {
+    let when = crate::backups::age(watched.at);
+    match (&watched.problem, watched.foreign.is_empty()) {
+        (Some(problem), _) => format!("Last look at {}, {when}: it could not look ({problem}).", watched.remote),
+        (None, true) => format!("Last look at {}, {when}: it holds only what Polybius published there.", watched.remote),
+        (None, false) => format!(
+            "Last look at {}, {when}: it holds what Polybius did not push there: {}.",
+            watched.remote,
+            watched.foreign.iter().map(foreign_words).collect::<Vec<_>>().join("; ")
+        ),
+    }
+}
+
+/// Looks at the repository a channel publishes to (or would, under the workspace's base), whether its publication is
+/// on or off, and keeps what it found: what it holds that Polybius did not push there. When that is new, the heads
+/// are told at once and the channel's log says so; when it is gone, the log says that too.
+pub async fn look(state: &AppState, channel: &Channel) {
+    let lock = run_lock(channel.id);
+    let _one = lock.lock().await;
+    let going = going(state, channel).await;
+    if going.settings.remote.is_empty() {
+        return;
+    }
+    let before: Option<MirrorWatch> = read(state, &watched_key(channel.id)).await;
+    let before = before.filter(|b| b.remote == going.settings.remote);
+    let was = before.as_ref().map(|b| b.foreign.clone()).unwrap_or_default();
+    let remote = going.settings.remote.clone();
+    let now = match remote_refs(state, channel.id, &going).await {
+        Ok(refs) => {
+            let published = published_of(state, channel.id).await;
+            let found = foreign(&refs, published_here(published.as_ref(), &going.settings));
+            MirrorWatch { at: crate::db::now(), remote: remote.clone(), foreign: found, problem: None }
+        }
+        Err(problem) => {
+            if before.as_ref().and_then(|b| b.problem.as_ref()) != Some(&problem) {
+                note(state, channel, "Polybius", format!("Could not look at {remote}: {problem}")).await;
+            }
+            MirrorWatch { at: crate::db::now(), remote: remote.clone(), foreign: was.clone(), problem: Some(problem) }
+        }
+    };
+    if let Err(e) = write(state, &watched_key(channel.id), &now).await {
+        tracing::error!("Could not keep what Polybius found in #{}'s repository: {e:?}", channel.name);
+    }
+    if now.problem.is_some() {
+        return;
+    }
+    let new: Vec<String> = now.foreign.iter().filter(|f| !was.contains(f)).map(foreign_words).collect();
+    if !new.is_empty() {
+        let listed = new.join("; ");
+        note(state, channel, "Polybius", format!("{remote} holds what Polybius did not push there: {listed}.")).await;
+        let heads: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
+        let said = words(
+            "{channel}'s repository on its host, {remote}, holds commits Polybius did not push there (its publication \
+             is {state}): {listed}. Someone pushed to it outside Polybius: check who, and whether the code should be \
+             there.",
+        )
+        .with("channel", channel.shown_name())
+        .with("remote", remote.as_str())
+        .with("state", if going.settings.on { "on" } else { "off" })
+        .with("listed", listed);
+        crate::access::tell_people(state, &heads, &said.into()).await;
+    } else if now.foreign.is_empty() && !was.is_empty() {
+        note(state, channel, "Polybius", format!("{remote} holds only what Polybius published there again.")).await;
     }
 }
 
@@ -1058,6 +1330,7 @@ async fn view_of(state: &AppState, channel: &Channel, standing: &Standing) -> Mi
         workspace_key: if may_allow && with_workspace_key { workspace_public_key(state) } else { None },
         published: published_of(state, channel.id).await,
         last: read(state, &last_key(channel.id)).await,
+        watched: read(state, &watched_key(channel.id)).await,
         may_set: access::may(standing, Act::SetMirror, None),
         may_allow,
     }
@@ -1103,6 +1376,7 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
     let bad = |problem: String| ApiError::BadRequest(problem.into());
     let _one = CHANGES.lock().await;
     let mut settings = settings_of(state, id).await;
+    let kept = settings.clone();
     let base = base_of(state).await;
     if let Some(remote) = &form.remote {
         let remote = clean_remote(&state.layout, remote).map_err(bad)?;
@@ -1176,7 +1450,45 @@ async fn change(state: &AppState, id: Id, standing: &Standing, form: &EditMirror
         }
         settings.on = on;
     }
-    write(state, &settings_key(id), &settings).await
+    write(state, &settings_key(id), &settings).await?;
+    let who = crate::auth::user_by_id(&state.db, standing.id).await?.map(|u| u.display_name).unwrap_or_default();
+    let channel = hosted(state, id).await?;
+    let said = changes_words(&kept, &settings, &channel, &workspace_base(state).await);
+    if !said.is_empty() {
+        note(state, &channel, &who, said).await;
+    }
+    Ok(())
+}
+
+/// What changed in a channel's publication, from `was` to `now`, in words (empty: nothing).
+fn changes_words(was: &MirrorSettings, now: &MirrorSettings, channel: &Channel, base: &Base) -> String {
+    let from = aim(was.clone(), channel, base).settings.remote;
+    let to = aim(now.clone(), channel, base).settings.remote;
+    let shown = |remote: &str| if remote.is_empty() { "nowhere".to_owned() } else { remote.to_owned() };
+    let mut said = Vec::new();
+    match (was.on, now.on) {
+        (false, true) => said.push(format!("Turned its publication on, to {}.", shown(&to))),
+        (true, false) => said.push("Turned its publication off.".to_owned()),
+        _ => {}
+    }
+    if from != to {
+        said.push(format!("It would publish to {} now (it was {}).", shown(&to), shown(&from)));
+    }
+    let fields = [
+        ("the branches", was.branches != now.branches),
+        ("what is left out", was.exclude != now.exclude),
+        ("the authors' rewrites", was.rewrites != now.rewrites),
+        ("the fallback author", was.fallback != now.fallback),
+        ("the replacements", was.replacements != now.replacements),
+        ("the words looked for", was.words != now.words),
+        ("what the scan allows", was.allow != now.allow),
+        ("the host key", was.host_key != now.host_key),
+    ];
+    let changed: Vec<&str> = fields.iter().filter(|(_, changed)| *changed).map(|(name, _)| *name).collect();
+    if !changed.is_empty() {
+        said.push(format!("Changed {}.", changed.join(", ")));
+    }
+    said.join(" ")
 }
 
 /// `PATCH /api/channels/{id}/mirror`: changes how the channel's code is published.
@@ -1232,7 +1544,7 @@ pub async fn publish_by_hand(
     let channel = hosted(&state, id).await?;
     let admin = access::may(&access.standing, Act::AllowMirror, None);
     to_completion(async move {
-        publish(&state, &channel, admin, form.commits).await.map_err(|e| ApiError::BadRequest(e.into()))?;
+        publish(&state, &channel, By::Person(&access.me.display_name), admin, form.commits).await.map_err(|e| ApiError::BadRequest(e.into()))?;
         Ok(Json(view_of(&state, &channel, &access.standing).await))
     })
     .await
@@ -1278,7 +1590,7 @@ async fn turned_on(state: &AppState) -> Result<Vec<Id>, String> {
 /// Where a channel turned on goes changes with it (but when its address was already that one), which is a change of
 /// its repository: it is turned off, and waits to be turned on again, its first publication there confirmed. Answers
 /// the base as kept, and the channels turned off.
-pub async fn set_base(state: &AppState, given: &str) -> ApiResult<(String, Vec<Id>)> {
+pub async fn set_base(state: &AppState, given: &str, by: &str) -> ApiResult<(String, Vec<Id>)> {
     let base = clean_base(&state.layout, given).map_err(ApiError::BadRequest)?;
     let _one = CHANGES.lock().await;
     let before = workspace_base(state).await;
@@ -1301,11 +1613,16 @@ pub async fn set_base(state: &AppState, given: &str) -> ApiResult<(String, Vec<I
         if settings.on && now != was {
             settings.on = false;
             off.push(id);
+            note(state, &channel, by, format!("Turned its publication off: with the workspace's new base, it would publish to {now}.")).await;
         }
         write(state, &settings_key(id), &settings).await?;
     }
     crate::db::set_setting(&state.db, BASE, Some(base.as_str()).filter(|b| !b.is_empty())).await?;
-    tracing::info!("The workspace's publishing base is {:?} now; {} channels were turned off", base, off.len());
+    let shown = if base.is_empty() { "none".to_owned() } else { base.clone() };
+    let text = format!("The workspace's publishing base is {shown} now (it was {}); {} channels were turned off.",
+        if before.address.is_empty() { "none" } else { &before.address }, off.len());
+    tracing::info!("{text}");
+    crate::logbook::write_workspace(state, crate::logbook::Entry::new(crate::logbook::kind::PUBLISHING, by, text)).await;
     Ok((base, off))
 }
 
@@ -1367,7 +1684,7 @@ pub async fn edit_base(
             set_base_host_key(&state, host_key).await?;
         }
         if let Some(base) = &form.base {
-            set_base(&state, base).await?;
+            set_base(&state, base, &access.me.display_name).await?;
         }
         Ok(Json(base_view_of(&state).await))
     })
@@ -1577,7 +1894,7 @@ pub async fn base_words(state: &AppState, given: Option<&str>) -> Result<String,
         return Ok(lines.join("\n"));
     };
     let given = if given == "none" { "" } else { given };
-    let (base, off) = set_base(state, given).await.map_err(|e| e.to_string())?;
+    let (base, off) = set_base(state, given, COMMAND_LINE).await.map_err(|e| e.to_string())?;
     let mut said = match base.as_str() {
         "" => "The workspace has no base any more.".to_owned(),
         base => format!("The workspace's base is {base} now."),
@@ -1666,6 +1983,9 @@ pub async fn shown(state: &AppState, id: Id) -> Result<String, String> {
     if let Some(last) = read::<MirrorRun>(state, &last_key(id)).await {
         lines.push(format!("Last run, {}: {}", crate::backups::age(last.at), last.said));
     }
+    if let Some(watched) = read::<MirrorWatch>(state, &watched_key(id)).await {
+        lines.push(watched_words(&watched));
+    }
     Ok(lines.join("\n"))
 }
 
@@ -1746,7 +2066,7 @@ pub async fn dry_run_words(state: &AppState, id: Id) -> Result<String, String> {
 /// `polybius mirror publish CHANNEL [--confirm N]`.
 pub async fn publish_words(state: &AppState, id: Id, confirmed: Option<u64>) -> Result<String, String> {
     let channel = hosted(state, id).await.map_err(|e| e.to_string())?;
-    publish(state, &channel, true, confirmed).await
+    publish(state, &channel, By::CommandLine, true, confirmed).await
 }
 
 #[cfg(test)]
