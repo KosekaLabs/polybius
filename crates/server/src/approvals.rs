@@ -1606,10 +1606,9 @@ mod tests {
         assert_eq!((said.channel_id, said.body.as_str()), (engine.id, "AGENTS.md updated, approved by Bo."));
         // The agent is told where it was asked, for whom.
         let request = format!("(request {id})");
-        let logged = crate::told::logged(&state, claude.id, None, None, 50).await;
-        let told = logged.into_iter().find(|n| n.words.contains(&request)).unwrap();
-        assert_eq!((told.place, told.asker), ((c(1), None), cy.id));
-        assert!(told.words.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.words);
+        let told = late::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).cloned().expect("told");
+        assert_eq!((told.0, told.1), (claude.id, (c(1), None)));
+        assert!(told.2.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.2);
 
         // The head, who is not in the channel, decides one too; then one made on the file as it was, merged with what
         // changed since.
