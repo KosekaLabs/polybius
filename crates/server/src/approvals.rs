@@ -21,16 +21,15 @@
 //!   is the card above, which only a head decides.
 //!
 //! A card's copies are one request: deciding one decides them all, and each says who decided. No request expires: a
-//! card waits until someone who may decide does, across restarts, and every person who may decide it finds it in their
-//! "Waiting for you". Each request keeps which agent made it, for whom and where, so the agent looks its requests up
-//! again with its `requests` tool (see `agent_tools`).
+//! card waits until someone who may decide does, across restarts, in the conversations above. Each request keeps which
+//! agent made it, for whom and where, so the agent looks its requests up again with its `requests` tool (see
+//! `agent_tools`).
 //!
 //! Cards of kinds no longer made (what the agent asked to do as it works under a permission mode, a read of a
 //! terminal) are kept as they were decided; those still waiting were retired by a migration, each saying so, and are
 //! decided by no one (see `retired`).
 
 use polybius_protocol::words::words;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use axum::{
@@ -577,7 +576,6 @@ async fn record(
         None => None,
     };
     state.live.send(crate::chat::audience(channel), Event::MessagePosted { message: message.clone(), root });
-    state.live.send_all(Event::WaitingChanged);
     if card.by_polybius {
         let polybius = User { display_name: "Polybius".to_owned(), ..agent.clone() };
         crate::push::notify(state, channel, &message, &polybius);
@@ -700,8 +698,6 @@ async fn retell(state: &AppState, id: Id) {
             tracing::warn!("Could not tell about the agent's request {id}: {e}");
         }
     }
-    // Every "Waiting for you" follows, a head's too, whose cards may be in conversations they are not in.
-    state.live.send_all(Event::WaitingChanged);
 }
 
 /// Gives the messages that are requests' cards their request.
@@ -833,72 +829,6 @@ fn reaches(standing: &access::Standing, member: bool) -> bool {
     member || access::may(standing, Act::ReachEveryChannel, None)
 }
 
-/// The cards waiting for the signed-in person: every request still open that they may decide, oldest first, each as
-/// its card (the one in a conversation they are in, if one of its cards is, else its first), so none is lost however far
-/// back it was posted.
-pub async fn waiting_cards(State(state): State<AppState>, CurrentUser(me): CurrentUser) -> ApiResult<Json<Vec<Message>>> {
-    Ok(Json(waiting_for(&state, &me).await?))
-}
-
-/// `waiting`, for `me`.
-pub(crate) async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Message>> {
-    if me.is_agent {
-        return Ok(Vec::new());
-    }
-    let standing = crate::access::standing(&state.db, me).await?;
-    // Each open request's cards: (request, card, its conversation, kind), oldest request first (by its first card),
-    // each request's in the order they were posted.
-    let cards: Vec<(Id, Id, Id, String)> = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT r.request_id, r.message_id, m.channel_id, r.kind FROM agent_requests r
-                 JOIN messages m ON m.id = r.message_id JOIN messages first ON first.id = r.request_id
-                 WHERE r.state = 'pending' ORDER BY first.created_at, m.created_at",
-                (),
-            )
-            .await?;
-        let mut cards = Vec::new();
-        while let Some(row) = rows.next().await? {
-            cards.push((row.id(0)?, row.id(1)?, row.id(2)?, row.get(3)?));
-        }
-        cards
-    };
-    // (request, card shown, whether they are in its conversation)
-    let mut chosen: Vec<(Id, Id, bool)> = Vec::new();
-    let mut channels: HashMap<Id, Option<Channel>> = HashMap::new();
-    for (request, card, channel, kind) in cards {
-        if retired(&kind) {
-            continue;
-        }
-        if let std::collections::hash_map::Entry::Vacant(entry) = channels.entry(channel) {
-            entry.insert(crate::chat::channel_by_id(&state.db, channel).await?);
-        }
-        let channel = channels.get(&channel).and_then(Option::as_ref);
-        let member = channel.is_some_and(|c| c.members.contains(&me.id));
-        if !access::may(&standing, power_for(&kind), channel) || !reaches(&standing, member) {
-            continue;
-        }
-        match chosen.last_mut() {
-            // (Its first card is already there: one in a conversation they are in takes its place.)
-            Some((last, shown, in_it)) if *last == request => {
-                if member && !*in_it {
-                    (*shown, *in_it) = (card, true);
-                }
-            }
-            _ => chosen.push((request, card, member)),
-        }
-    }
-    let mut messages = Vec::new();
-    for (_, card, _) in chosen {
-        if let Some(message) = crate::chat::message_by_id(&state.db, card).await?
-            && message.permission.as_ref().is_some_and(|p| p.state == "pending")
-        {
-            messages.push(message);
-        }
-    }
-    Ok(messages)
-}
 
 /// Why a request cannot be decided any more: someone did, it no longer applies, or (a card from before requests
 /// waited) it expired.
@@ -1243,6 +1173,67 @@ mod tests {
     use super::*;
     use crate::ids::{c, m, u};
 
+    /// The cards waiting for `me`: every request still open that they may decide, oldest first, each as its card (the one
+    /// in a conversation they are in, if one of its cards is, else its first).
+    async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Message>> {
+        if me.is_agent {
+            return Ok(Vec::new());
+        }
+        let standing = crate::access::standing(&state.db, me).await?;
+        // Each open request's cards: (request, card, its conversation, kind), oldest request first (by its first card),
+        // each request's in the order they were posted.
+        let cards: Vec<(Id, Id, Id, String)> = {
+            let conn = state.db.conn().await;
+            let mut rows = conn
+                .query(
+                    "SELECT r.request_id, r.message_id, m.channel_id, r.kind FROM agent_requests r
+                     JOIN messages m ON m.id = r.message_id JOIN messages first ON first.id = r.request_id
+                     WHERE r.state = 'pending' ORDER BY first.created_at, m.created_at",
+                    (),
+                )
+                .await?;
+            let mut cards = Vec::new();
+            while let Some(row) = rows.next().await? {
+                cards.push((row.id(0)?, row.id(1)?, row.id(2)?, row.get(3)?));
+            }
+            cards
+        };
+        // (request, card shown, whether they are in its conversation)
+        let mut chosen: Vec<(Id, Id, bool)> = Vec::new();
+        let mut channels: std::collections::HashMap<Id, Option<Channel>> = std::collections::HashMap::new();
+        for (request, card, channel, kind) in cards {
+            if retired(&kind) {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = channels.entry(channel) {
+                entry.insert(crate::chat::channel_by_id(&state.db, channel).await?);
+            }
+            let channel = channels.get(&channel).and_then(Option::as_ref);
+            let member = channel.is_some_and(|c| c.members.contains(&me.id));
+            if !access::may(&standing, power_for(&kind), channel) || !reaches(&standing, member) {
+                continue;
+            }
+            match chosen.last_mut() {
+                // (Its first card is already there: one in a conversation they are in takes its place.)
+                Some((last, shown, in_it)) if *last == request => {
+                    if member && !*in_it {
+                        (*shown, *in_it) = (card, true);
+                    }
+                }
+                _ => chosen.push((request, card, member)),
+            }
+        }
+        let mut messages = Vec::new();
+        for (_, card, _) in chosen {
+            if let Some(message) = crate::chat::message_by_id(&state.db, card).await?
+                && message.permission.as_ref().is_some_and(|p| p.state == "pending")
+            {
+                messages.push(message);
+            }
+        }
+        Ok(messages)
+    }
+
     /// The newest message in the conversation `channel`.
     async fn newest_in(state: &AppState, channel: Id) -> Message {
         crate::chat::messages_in(&state.db, channel, None, Some(1)).await.unwrap().remove(0)
@@ -1319,9 +1310,8 @@ mod tests {
         };
         assert!(waiting_ids(&ada).await.is_empty());
 
-        // Held commits, which only a head decides, in a channel the head is not in: waiting for the head alone, and
-        // every person told the cards waiting changed (a head is not told of a channel they are not in otherwise).
-        let mut heard = state.live.listen();
+        // Held commits, which only a head decides, in a channel the head is not in: waiting for the head alone, its card
+        // copied into the head's own conversation.
         let held = hold_commits(&state, &place, "claude/authorship-1", "2 commits attributed to Ada", "commits").await.unwrap();
         let shown = waiting_ids(&ada).await;
         assert_eq!(shown.len(), 1, "{shown:?}");
@@ -1330,13 +1320,11 @@ mod tests {
         assert_ne!(card.channel_id, c(1), "the copy in the head's own conversation, which the head is in");
         assert!(waiting_ids(&bo).await.is_empty());
         assert!(waiting_ids(&claude).await.is_empty());
-        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
 
-        // Decided, it waits no more, and every person is told so.
+        // Decided, it waits no more.
         assert!(settle_saying(&state.db, held, "denied", Some(&ada), None).await.unwrap());
         retell(&state, held).await;
         assert!(waiting_ids(&ada).await.is_empty());
-        assert!(heard.drain().iter().any(|(to, e)| to.is_none() && *e == Event::WaitingChanged));
         let _ = std::fs::remove_dir_all(&data);
     }
 

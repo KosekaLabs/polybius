@@ -113,14 +113,7 @@ pub fn pin_button(store: Store, channel_id: Id, path: String) -> View {
 /// Opens the Files screen (cross-faded, unless the sidebar slides away over it on a phone).
 pub fn open(store: Store) {
     load(store);
-    if store.screen.get_untracked() == Screen::Files {
-        store.sidebar_open.set(false);
-    } else if store.sidebar_open.get_untracked() {
-        store.screen.set(Screen::Files);
-        store.sidebar_open.set(false);
-    } else {
-        crate::ui::cross_fade(move || store.screen.set(Screen::Files));
-    }
+    crate::ui::show_screen(store, Screen::Files);
 }
 
 /// The sidebar's "Files" pill, directly below "Search", with a badge showing the number of pinned files.
@@ -138,60 +131,11 @@ pub fn side_pill(store: Store) -> View {
     pill.view(move || open(store))
 }
 
-/// Icon for a repository file based on its extension.
-fn file_icon(path: &str) -> &'static str {
-    let lower = path.to_lowercase();
-    if lower.ends_with(".md") {
-        "document-text"
-    } else if lower.ends_with(".excalidraw") {
-        "palette-2"
-    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-        "window-frame"
-    } else if lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".svg")
-    {
-        "file-image"
-    } else {
-        "file-code"
-    }
-}
-
-/// Human-friendly display name for a repo file path.
-fn display_name(path: &str) -> String {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    file.strip_suffix(".md")
-        .or_else(|| file.strip_suffix(".excalidraw"))
-        .or_else(|| file.strip_suffix(".html"))
-        .or_else(|| file.strip_suffix(".htm"))
-        .unwrap_or(file)
-        .to_owned()
-}
-
-/// Opens a file directly in its channel's Repo view.
+/// Opens a file in its channel's Files pane, as its row in the tree does.
 fn open_in_channel(store: Store, channel_id: Id, path: String) {
     store.screen.set(Screen::Chat);
     store.open(channel_id);
-    store.pane.set(crate::store::Pane::Folder);
-    let lower = path.to_lowercase();
-    let is_image = lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".svg");
-    if lower.ends_with(".md") || lower.ends_with(".excalidraw") || lower.ends_with(".html") || lower.ends_with(".htm") || is_image
-    {
-        store.files_repo.set(false);
-        store.open_path.set(Some(path));
-    } else {
-        store.code_rev.set(None);
-        store.code.set(crate::store::CodeView::File { path });
-        crate::code::show_in_files(store);
-    }
+    crate::notes::open_in_files(store, &path);
 }
 
 /// The Files view: Pinned files and Recent files across all channels, plus the shared full-stage file viewer overlay.
@@ -205,7 +149,7 @@ pub fn FilesView() -> View {
     // clicking the header Back button closes it cleanly.
     let header_content = move || match viewing.get_clone() {
         Some((channel_id, channel_name, path)) => {
-            let title = display_name(&path);
+            let title = crate::notes::shown_name_of(&path).to_owned();
             let channel_label = format!("#{channel_name}");
             let pin_btn = pin_button(store, channel_id, path.clone());
             let jump_path = path.clone();
@@ -247,8 +191,8 @@ pub fn FilesView() -> View {
         let channel_slug = item.channel_name.clone();
         let channel_display = if item.channel_display_name.is_empty() { item.channel_name.clone() } else { item.channel_display_name.clone() };
         let path = item.path.clone();
-        let name = display_name(&path);
-        let glyph = file_icon(&path);
+        let name = crate::notes::shown_name_of(&path).to_owned();
+        let glyph = crate::notes::icon_of(&path);
         let subtitle = format!("#{channel_display} · {path}");
         let when = if show_time { crate::code::when(item.at) } else { String::new() };
         let pin_btn = pin_button(store, channel_id, path.clone());

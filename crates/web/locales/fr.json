@@ -1578,7 +1578,7 @@
 	"Up for": "En marche depuis",
 	"Up to date": "À jour",
 	"Update available: {version}": "Mise à jour disponible : {version}",
-	"Update to {commit} refused: #{channel}'s log is missing pre-live steps for this commit: {missing}. Run them on this commit and record each in #{channel}'s log with `log`.": "Mise à jour vers {commit} refusée : le journal de #{channel} ne comporte pas toutes les étapes avant mise en ligne pour ce commit : {missing}. Exécutez-les sur ce commit et consignez chacune dans le journal de #{channel} avec `log`.",
+	"Update to {commit} refused: #{channel}'s log does not record these pre-live steps as passed on this commit: {missing}. Run them on this commit and record each in #{channel}'s log with `log`, on a line of its own: `<step>: passed on {commit}`.": "Mise à jour vers {commit} refusée : le journal de #{channel} n’indique pas ces étapes avant mise en ligne comme passées sur ce commit : {missing}. Exécutez-les sur ce commit et consignez chacune dans le journal de #{channel} avec `log`, sur une ligne à elle : `<step>: passed on {commit}`.",
 	"Updates": "Mises à jour",
 	"Upload": "Envoyer",
 	"Upload a picture": "Envoyer une photo",
@@ -2515,7 +2515,6 @@
 	"No recent files yet.": "Aucun fichier récent pour l’instant.",
 	"Widen": "Élargir",
 	"Shrink": "Réduire",
-	"A file path cannot contain `.` or `..` segments.": "Un chemin de fichier ne peut pas contenir de segments `.` ni `..`.",
 	"Give a valid file path in the channel's repository.": "Indiquez un chemin de fichier valide dans le dépôt du canal.",
 	"Only files from a channel's repository can be pinned or opened here.": "Seuls les fichiers du dépôt d’un canal peuvent être épinglés ou ouverts ici."
 }

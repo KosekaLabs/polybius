@@ -120,26 +120,14 @@ pub fn go_to(store: Store, id: String) {
             store.ticket_pin.set(Some(ticket.clone()));
         }
         store.ticket_target.set(Some(Target { ticket, read: open }));
-        show(store);
+        crate::ui::show_screen(store, Screen::Tickets);
     });
 }
 
 /// Opens the workspace's view of every list, read again.
 pub fn open(store: Store) {
     load(store);
-    show(store);
-}
-
-/// Shows the workspace's view of every list (cross-faded, unless the sidebar slides away over it on a phone).
-fn show(store: Store) {
-    if store.screen.get_untracked() == Screen::Tickets {
-        store.sidebar_open.set(false);
-    } else if store.sidebar_open.get_untracked() {
-        store.screen.set(Screen::Tickets);
-        store.sidebar_open.set(false);
-    } else {
-        crate::ui::cross_fade(move || store.screen.set(Screen::Tickets));
-    }
+    crate::ui::show_screen(store, Screen::Tickets);
 }
 
 /// The key of a list (as the server's `GET /api/tickets?channel=` takes it): its channel's identifier, `workspace` for
@@ -250,7 +238,7 @@ pub fn TicketsView() -> View {
                                         h2(class="tickets-heading") { (title) }
                                         button(
                                             r#type="button",
-                                            class="btn btn-ghost waiting-open",
+                                            class="btn btn-ghost go-there",
                                             on:click=move |_| open_in_channel(store, id),
                                         ) {
                                             (icon("arrow-right-up", "h-4 w-4"))
@@ -646,7 +634,7 @@ fn details(store: Store, ticket: ReadSignal<Option<Ticket>>) -> View {
                         })
                         (match message {
                             Some(at) => view! {
-                                button(r#type="button", class="btn btn-ghost waiting-open", on:click=move |_| store.go_to_message(at)) {
+                                button(r#type="button", class="btn btn-ghost go-there", on:click=move |_| store.go_to_message(at)) {
                                     (icon("arrow-right-up", "h-4 w-4"))
                                     span { (tr("Where it was asked")) }
                                 }

@@ -566,7 +566,7 @@ pub fn App() -> View {
     let settings_made = kept_while_away(store, Screen::Settings);
     let space_settings_made = kept_while_away(store, Screen::WorkspaceSettings);
     // The stage's two blurs, one under the headers and one over its foot, the same height and look whatever shows in it
-    // (a conversation, the settings, the search, the cards waiting): the conversation's header's and message box's
+    // (a conversation, the settings, the search, the files): the conversation's header's and message box's
     // (styles.css, `.stage-blur`). None over a channel's files, whose panes have their own bars. The views in the stage
     // carry none of their own.
     let stage_head = move || match (screen.get(), store.pane.get()) {

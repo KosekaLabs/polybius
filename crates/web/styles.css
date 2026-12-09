@@ -1014,7 +1014,7 @@
 	}
 
 	/* The stage's own two blurs (app.rs): one under the header, one over the foot, the same height and look whatever
-	   view shows in the stage (a conversation, the settings, the search, the cards waiting): the conversation's header's
+	   view shows in the stage (a conversation, the settings, the search, the files): the conversation's header's
 	   height and its message box's (`--stage-head`, `--stage-foot`, kept by the conversation alone: chat.rs,
 	   composer.rs), never remade per view. The views carry none of their own. Over a channel's files (panes with bars
 	   of their own) and the server's resources (the key numbers' bar, the terminals' pane) neither shows. */
@@ -6819,14 +6819,8 @@
 		font-size: 0.8125rem;
 	}
 
-	/* Waiting for you: where and when a card was posted, and the way there, above it. */
-	.waiting-where {
-		align-items: center;
-		padding: 0 var(--space-1-2);
-		margin-bottom: var(--space-1-2);
-	}
-
-	.waiting-open {
+	/* The way to where a thing is, at its row's end: a list's channel, the message a ticket was asked in (Tickets). */
+	.go-there {
 		margin-left: auto;
 		display: inline-flex;
 		align-items: center;

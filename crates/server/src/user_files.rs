@@ -20,19 +20,14 @@ use crate::{
 /// How many recently opened files are kept per person (newest first). Recents gather by themselves as files are
 /// opened, so the oldest go; pins are each one a person's own choice, kept until they unpin it, so none has a cap.
 const MAX_RECENT: usize = 50;
-/// Maximum length of a repository file path stored here.
-const MAX_PATH: usize = 512;
 
-/// Validates and normalizes a repository file path.
+/// A file's path in a channel's repository, as every repository path is cleaned (`repos::clean_path`); the
+/// repository's top is not a file.
 pub(crate) fn clean_path(raw: &str) -> Result<String, ApiError> {
-    let path = raw.trim().trim_start_matches('/').trim_end_matches('/');
-    if path.is_empty() || path.len() > MAX_PATH || path.contains('\0') {
-        return Err(ApiError::BadRequest("Give a valid file path in the channel's repository.".into()));
+    match crate::repos::clean_path(raw.trim()) {
+        Ok(path) if !path.is_empty() => Ok(path),
+        _ => Err(ApiError::BadRequest("Give a valid file path in the channel's repository.".into())),
     }
-    if path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-        return Err(ApiError::BadRequest("A file path cannot contain `.` or `..` segments.".into()));
-    }
-    Ok(path.to_owned())
 }
 
 /// Checks that `user` may read `channel_id` and that it is a live channel with a repository.

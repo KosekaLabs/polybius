@@ -1570,8 +1570,8 @@ impl Store {
             }
             Event::ArchivedChanged => self.archived_version.update(|v| *v += 1),
             Event::TerminalsChanged => self.terminals_version.update(|v| *v = v.wrapping_add(1)),
-            // (Heard above, by `waiting::heard` and `tickets::heard`.)
-            Event::WaitingChanged | Event::TicketsChanged { .. } => {}
+            // (Heard above, by `tickets::heard`.)
+            Event::TicketsChanged { .. } => {}
             Event::BrowserTabsChanged { agent } => crate::browser_tabs::changed(*self, agent),
             Event::CallChanged(call) => crate::calls::changed(*self, call),
             Event::CallEnded { channel_id } => crate::calls::ended(*self, channel_id),

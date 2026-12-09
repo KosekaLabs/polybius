@@ -1587,7 +1587,7 @@ pub fn composer(store: Store, channel_id: Id, thread_root: Option<Id>, placehold
             },
             data-size-var="--composer-height --stage-foot",
             // (In a conversation, on the stage, whose blur over the message box stays whatever shows: a conversation,
-            // a profile, the settings, the cards waiting (`--stage-foot`, styles.css). A thread's, outside it, on its
+            // a profile, the settings, the files (`--stage-foot`, styles.css). A thread's, outside it, on its
             // own pane.)
             data-size-var-on=".main-area",
         ) {

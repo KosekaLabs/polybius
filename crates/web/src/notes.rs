@@ -267,6 +267,17 @@ fn is_image(path: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"].iter().any(|ext| lower.ends_with(ext))
 }
 
+/// A file's name as Polybius shows it anywhere (the tree, a chip, the Files view): its name, without the ending of a
+/// note, a canvas or a page.
+pub(crate) fn shown_name_of(path: &str) -> &str {
+    shown_name(name_of(path))
+}
+
+/// The icon a file shows by its name anywhere (the tree, a chip, the Files view), when it has none of its own.
+pub(crate) fn icon_of(path: &str) -> &'static str {
+    default_icon(entry_kind_of(path))
+}
+
 /// The icon an entry shows when it has none of its own.
 fn default_icon(kind: EntryKind) -> &'static str {
     match kind {
@@ -296,7 +307,7 @@ fn is_page(path: &str) -> bool {
 }
 
 /// A file's name as the tree and its view show it: a note's, a page's and a board's without their ending.
-fn shown_name(name: &str) -> &str {
+pub(crate) fn shown_name(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
     [".md", ".excalidraw", ".html", ".htm"]
         .iter()
@@ -1191,8 +1202,8 @@ pub fn entry_icon(store: Store, channel_id: Id) -> View {
     }
 }
 
-/// Widen/Shrink toggle button for the Repo file viewer: hides the files/folders tree pane and expands the viewer to
-/// the shared `.stage-window` full-stage overlay beneath the header.
+/// Widen/Shrink toggle button for the Repo file viewer: hides the files/folders tree pane and makes the viewer the
+/// shared full-stage window beneath the header (`ui::stage_window_class`).
 pub(crate) fn widen_button(store: Store) -> View {
     let widened = create_selector(move || store.repo_widened.get());
     let label = move || if widened.get() { tr("Shrink") } else { tr("Widen") };
@@ -1257,14 +1268,14 @@ fn viewer(store: Store) -> View {
         })
     };
     // On a phone, the file shows only once one is open (the tree takes the whole width until then). When widened on
-    // desktop, it takes the shared `.stage-window` full-stage overlay geometry beneath the header.
+    // desktop, it becomes the shared full-stage window beneath the header (`ui::stage_window`), as the same element.
     let class = move || {
         if widened.get() {
-            "stage-window repo-window glass pane layered"
+            crate::ui::stage_window_class("repo-window")
         } else if store.open_path.with(Option::is_some) || store.files_repo.get() {
-            "glass pane layered relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            "glass pane layered relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden".to_owned()
         } else {
-            "glass pane layered relative hidden min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex"
+            "glass pane layered relative hidden min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex".to_owned()
         }
     };
     view! { section(class=class) { (pane()) } }
