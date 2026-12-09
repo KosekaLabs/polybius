@@ -7,13 +7,16 @@
 # - Full browser E2E suite in Chromium, Firefox and WebKit (`e2e`)
 # - Interleaved speed comparison against the previous/base commit in all three engines (`speed-vs-live`)
 #
+# A candidate branch (`candidate/<name>`: a change on its way to going live, published by Polybius before it reaches
+# `dev`) runs every check, and its speed is compared with `dev`'s tip: the version live now.
+#
 # Called by release.yaml on version tags via workflow_call.
 
 name: CI
 
 on:
   push:
-    branches: [dev, "v*"]
+    branches: [dev, "v*", "candidate/**"]
   pull_request:
     branches: [dev, "v*"]
   workflow_dispatch:
@@ -261,6 +264,7 @@ jobs:
     needs: [server-build, web]
     if: >-
       github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/candidate/')) ||
       (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
     runs-on: ubuntu-latest
     timeout-minutes: 55
@@ -339,6 +343,10 @@ jobs:
         run: |
           if [ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
             export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+          fi
+          # A candidate is compared with the version live now: dev's tip.
+          if [[ "$GITHUB_REF" == refs/heads/candidate/* ]]; then
+            BASE_SHA="$(git rev-parse origin/dev)"
           fi
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "Base commit $BASE_SHA is not present in history; skipping comparison."
