@@ -1558,7 +1558,6 @@ mod tests {
 
     #[tokio::test]
     async fn replacing_links_each_heads_card_rebases_onto_current_file_and_keeps_newest_precedence() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-replace-multi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let layout = crate::layout::Layout::within(&data);
