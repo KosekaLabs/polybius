@@ -1827,8 +1827,11 @@ pub struct PermissionRequest {
     /// terminal's read, why the agent asks.
     pub summary: String,
     pub deciders: String,
+    /// How it stands: `pending` while it waits; `allowed` or `denied` once decided; `answered` once one of its people
+    /// answered its questions (a `questions` card); `outdated` when it no longer applied (the file or branch changed
+    /// since); `replaced` for a proposal a newer one took the place of; `expired` on cards from before cards waited.
     pub state: String,
-    /// Who answered it, by name.
+    /// Who decided or answered it, by name.
     pub decided_by: Option<String>,
     /// When it was answered, or expired (none while it waits).
     #[serde(default)]
@@ -1854,6 +1857,49 @@ pub struct PermissionRequest {
     /// When `replaces_waiting` is true, whether the two proposals clashed (and this newer one stood where they did).
     #[serde(default)]
     pub replaced_clashed: bool,
+    /// What it asks: `instructions` (the workspace's `AGENTS.md`), `channel-instructions` (a channel's), `authorship` and
+    /// `channel-instructions-commits` (commits held to be merged), `questions` (an agent's questions or suggestions,
+    /// each with its prepared answers), or, on cards from before, `permission`, `terminal` or `conduct`.
+    #[serde(default)]
+    pub kind: String,
+    /// The people it waits on, by name: each sees it in their direct conversation with the agent (never in a channel),
+    /// and whoever decides or answers first does so for all.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// For a `questions` card: its questions, in order, each with its prepared answers and what is picked (by whoever
+    /// reads it while it waits, kept as they go; once answered, the answer, `decided_by` saying whose).
+    #[serde(default)]
+    pub questions: Vec<RequestQuestion>,
+    /// Whether the person it is shown to may decide or answer it now.
+    #[serde(default)]
+    pub may_decide: bool,
+}
+
+/// One question (or suggestion) of a `questions` card: its words, its prepared answers, whether more than one may be
+/// picked, and the answers picked (by their place in `choices`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestQuestion {
+    pub text: String,
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
+    pub picked: Vec<u32>,
+}
+
+/// What `PUT /api/agent/requests/{id}/picked` takes: the answers picked so far for one question of a `questions` card
+/// (none: taken back), shared by every copy of the card and kept until one of its people answers it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PickAnswers {
+    pub question: u32,
+    pub picked: Vec<u32>,
+}
+
+/// What `POST /api/agent/requests/{id}/answer` takes: the answers to every question of a `questions` card, in order
+/// (each the places of its picked answers in `choices`). The first answer settles the card for all its people.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnswerQuestions {
+    pub answers: Vec<Vec<u32>>,
 }
 
 /// The agent's commits held for a card (for their authorship, or for the `AGENTS.md` files they change): where (the

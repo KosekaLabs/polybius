@@ -9,7 +9,7 @@
 use polybius_protocol::{Id, User};
 use serde_json::Value;
 
-use super::{PERMISSION, TERMINAL, lowercase_first};
+use super::{ONE_CARD, PERMISSION, QUESTIONS, TERMINAL, lowercase_first};
 use crate::{
     AppState,
     db::{Db, RowIds},
@@ -49,11 +49,14 @@ impl Kept {
         Some((id, name, kept["ended"].as_bool().unwrap_or(false), lines))
     }
 
-    /// What it asks, in words, short: `run this command \`cargo test\``.
+    /// What it asks, in words, short: `run this command \`cargo test\``, `questions: Which colour?`.
     pub fn what(&self) -> String {
         if let Some((_, name, ended, lines)) = self.terminal() {
             let ended = if ended { " (ended)" } else { "" };
             return format!("read {name}{ended}, its {}", last_lines(lines));
+        }
+        if self.kind == QUESTIONS {
+            return format!("questions: {}", self.action);
         }
         let what = lowercase_first(&self.action);
         let summary = self.summary.trim();
@@ -106,7 +109,7 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
 /// A request, by its id.
 pub(super) async fn kept(db: &Db, id: Id) -> ApiResult<Option<Kept>> {
     let conn = db.conn().await;
-    let mut rows = conn.query(format!("{KEPT} WHERE r.message_id = ?1 AND r.request_id = ?1"), [id]).await?;
+    let mut rows = conn.query(format!("{KEPT} WHERE r.request_id = ?1 AND {ONE_CARD}"), [id]).await?;
     Ok(match rows.next().await? {
         Some(row) => Some(kept_from(&row)?),
         None => None,
@@ -119,8 +122,8 @@ pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) ->
     let mut rows = conn
         .query(
             format!(
-                "{KEPT} WHERE r.message_id = r.request_id AND r.agent_id = ?1 AND (?2 = '' OR r.request_id = ?2)
-                 ORDER BY m.created_at DESC LIMIT ?3"
+                "{KEPT} WHERE {ONE_CARD} AND r.agent_id = ?1 AND (?2 = '' OR r.request_id = ?2)
+                 ORDER BY r.created_at DESC, m.created_at DESC LIMIT ?3"
             ),
             (agent, crate::db::key_of(one), limit),
         )
@@ -130,6 +133,45 @@ pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) ->
         found.push(kept_from(&row)?);
     }
     Ok(found)
+}
+
+/// What the agent is told of its requests still waiting on `person` (each with a card in its direct conversation with
+/// them), as it writes to them or takes their request: which, what each asks and since when, and that they see each
+/// docked at the bottom of that conversation. None when none waits on them. (Never another agent's requests.)
+pub(crate) async fn waiting_on(db: &Db, agent: Id, person: &User) -> ApiResult<Option<String>> {
+    let waiting: Vec<Kept> = {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!(
+                    "{KEPT} WHERE r.agent_id = ?1 AND r.state = 'pending' AND m.channel_id IN (
+                         SELECT c.id FROM channels c JOIN members a ON a.channel_id = c.id AND a.user_id = ?1
+                         JOIN members p ON p.channel_id = c.id AND p.user_id = ?2 WHERE c.kind = 'direct')
+                     ORDER BY r.created_at, r.message_id"
+                ),
+                (agent, person.id),
+            )
+            .await?;
+        let mut waiting = Vec::new();
+        while let Some(row) = rows.next().await? {
+            waiting.push(kept_from(&row)?);
+        }
+        waiting
+    };
+    if waiting.is_empty() {
+        return Ok(None);
+    }
+    let listed: Vec<String> = waiting
+        .iter()
+        .map(|r| format!("request {} ({}), waiting since {}", r.id, r.what(), crate::agent_tools::time(r.made_at, false)))
+        .collect();
+    let name = &person.display_name;
+    let (requests, them) = if waiting.len() == 1 { ("request", "it") } else { ("requests", "them") };
+    Ok(Some(format!(
+        "Your {requests} still waiting on {name}: {}. {name} sees {them} docked at the bottom of their conversation with \
+         you, to decide or answer there: `requests` shows how each stands.",
+        listed.join("; ")
+    )))
 }
 
 /// A proposal for the workspace's instructions that `me` approved no longer applies: the agent is told, where it

@@ -67,6 +67,7 @@ const TOOL_NOTES: &[(&str, &str)] = tool_notes![
     "edit",
     "delete",
     "requests",
+    "ask",
     "ticket",
     "tickets",
     "files",

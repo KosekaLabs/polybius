@@ -328,11 +328,15 @@ async fn open_one(install: &Arc<Installation>, layout: crate::layout::Layout, ro
 }
 
 /// What a workspace's data is brought to once, before anything of any workspace starts (see `start_all`): its messages
-/// kept with their mentions by id, then their histories (which wait for the messages, see `message_edits::convert`).
-/// Each only if no start did it already.
+/// kept with their mentions by id, then their histories (which wait for the messages, see `message_edits::convert`),
+/// each only if no start did it already; then the cards of requests still in a channel moved into direct conversations
+/// (`approvals::relocate`, which finds nothing to do once done).
 pub async fn convert(state: &AppState) {
     crate::mentions::convert(state).await;
     crate::message_edits::convert(state).await;
+    if let Err(e) = crate::approvals::relocate::relocate_in(&state.db, &state.layout.files()).await {
+        tracing::error!("The cards of requests in channels could not all be moved into direct conversations: {e}");
+    }
 }
 
 /// As the server starts: every workspace's data converted first (`convert`), then each workspace's own started

@@ -181,8 +181,9 @@ async fn migrated(
 /// is brought up to date (`handle_history::reconcile`), then in each workspace what it would do to its instructions
 /// for agents is said (`conduct::planned`, changing nothing; if they were copied, `instructions`), its messages'
 /// mentions and their histories are kept by id (`mentions::convert_in`, `message_edits::convert_in`), and the slugs it
-/// would move are said (`slugs::planned`, changing nothing), and how many of the tickets' old numbers it would write in
-/// its lists' logs (`tickets::old_numbers_planned`). A line for each that would change something, saying how much, and
+/// would move are said (`slugs::planned`, changing nothing), how many of the tickets' old numbers it would write in
+/// its lists' logs (`tickets::old_numbers_planned`), and the cards of requests in channels are moved into direct
+/// conversations (`approvals::relocate`). A line for each that would change something, saying how much, and
 /// one for each workspace's instructions and old numbers; an error if a step fails, or a message's history cannot be read
 /// back after them.
 async fn started(
@@ -265,6 +266,14 @@ async fn started(
         // What its start would write of the tickets' old numbers in its lists' logs (see `tickets::cite_old_numbers`).
         let cited = crate::tickets::old_numbers_planned(db).await;
         said.push(format!("{name}: {}", cited.map_err(|e| format!("{name}: the tickets' old numbers ({e:?})"))?));
+        // The cards of requests in channels moved into direct conversations, on the copy (see `approvals::relocate`;
+        // no attachment of the data folder's is touched: the copy's are looked for where there are none).
+        let none = path.with_extension("no-files");
+        let moved = crate::approvals::relocate::relocate_in(db, &none).await;
+        match moved.map_err(|e| format!("{name}: the cards in channels could not be moved ({e:?})"))? {
+            0 => {}
+            moved => said.push(format!("{name}: its start would move {moved} cards into direct conversations")),
+        }
     }
     Ok(said)
 }
@@ -485,6 +494,45 @@ mod tests {
         drop(rows);
         drop(conn);
         drop(copy);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The rehearsal moves the cards in channels into direct conversations on the copies, saying how many, and the
+    /// live data keeps them where they were.
+    #[tokio::test]
+    async fn the_cards_a_start_would_move_are_said() {
+        use crate::ids::{c, m, u};
+        let data = older_installation("cards").await;
+        let live = data.join("workspaces/ada/workspace.db");
+        let insert = format!(
+            "INSERT INTO users (id, username, display_name, role, is_agent, created_at)
+             VALUES ('{ada}', 'ada', 'Ada', 'head', 0, 1), ('{k}', 'claude', 'Claude', 'agent', 1, 2);
+             INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{c1}', 'channel', 'general', '{ada}', 0);
+             INSERT INTO members (channel_id, user_id, joined_at) VALUES ('{c1}', '{ada}', 0), ('{c1}', '{k}', 0);
+             INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES ('{card}', '{c1}', '{k}', 'May I?', 1);
+             INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
+                                         agent_id, asked_by, asked_in)
+             VALUES ('{card}', '{card}', 'instructions', 'AGENTS.md', 'Change', '', 'heads', 'pending', 1, '{k}', '{ada}', '{c1}');",
+            ada = u(1),
+            k = u(3),
+            c1 = c(1),
+            card = m(1),
+        );
+        Db::open_as_is(&live.to_string_lossy()).await.unwrap().conn().await.execute_batch(&insert).await.unwrap();
+        let copies = data.join(format!("{PREFIX}test"));
+        new_folder(&copies).unwrap();
+        copy_installation(&data, &copies).await.unwrap();
+        let said = check(&copies, &[]).await.unwrap();
+        assert!(said.iter().any(|s| s == "the workspace ada: its start would move 1 cards into direct conversations"), "{said:?}");
+        let in_general = async |path: &std::path::Path| {
+            let db = Db::open_as_is(&path.to_string_lossy()).await.unwrap();
+            let conn = db.conn().await;
+            let sql = "SELECT COUNT(*) FROM agent_requests r JOIN messages m ON m.id = r.message_id WHERE m.channel_id = ?1";
+            let mut rows = conn.query(sql, [c(1)]).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        };
+        assert_eq!(in_general(&copies.join(WORKSPACES).join("ada.db")).await, 0);
+        assert_eq!(in_general(&live).await, 1);
         let _ = std::fs::remove_dir_all(&data);
     }
 

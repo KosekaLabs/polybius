@@ -903,6 +903,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "commits" => lookups::commits(state, arguments).await,
         "notices" => lookups::notices(state, caller, arguments).await,
         "requests" => lookups::requests(state, caller, arguments).await,
+        "ask" => ask(state, caller, calls, arguments).await,
         "ticket" => ticketing::ticket(state, caller, arguments).await,
         "tickets" => ticketing::tickets(state, caller, arguments).await,
         "files" => user_files::files(state, caller, arguments).await,
@@ -1212,6 +1213,11 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     if in_their_name {
         may_write_for(state, caller, &place).await?;
     }
+    // (Written to a person as itself: told of its requests still waiting on them.)
+    let person = match &place {
+        Target::Party(party) if !in_their_name => Some(party.clone()),
+        _ => None,
+    };
     let counted = calls.count()?;
     let made = async {
         if in_their_name {
@@ -1247,7 +1253,93 @@ async fn post(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Valu
     };
     let (posted, said) = made.await.inspect_err(|_| calls.uncount(counted))?;
     record(state, calls, asker, &posted, &said, wakes(arguments)).await;
-    Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root }))
+    let mut answer = json!({ "id": posted.id, "to": said, "thread": posted.thread_root });
+    with_waiting(state, agent, person, &mut answer).await;
+    Ok(answer)
+}
+
+/// Adds to what `post` or `send` answers, written to a person (`person`), a `note` of the agent's requests still
+/// waiting on them (see `approvals::late::waiting_on`), if any.
+async fn with_waiting(state: &AppState, agent: &User, person: Option<User>, answer: &mut Value) {
+    let Some(person) = person else { return };
+    match crate::approvals::late::waiting_on(&state.db, agent.id, &person).await {
+        Ok(Some(note)) => answer["note"] = json!(note),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("The agent's requests waiting on {} could not be read: {e}", person.username),
+    }
+}
+
+/// `ask`: questions for people to answer, each with its prepared answers, on a card in the agent's direct conversation
+/// with each person named (opened if need be), every copy one request (see `approvals::questions`). Answers the
+/// request's id and whom it asks; the answer comes to the agent later, where it works now.
+async fn ask(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Value) -> Result<Value, String> {
+    use crate::approvals::questions::{Asked, MAX_PEOPLE, Question};
+    let named: Vec<&str> = match &arguments["to"] {
+        Value::Array(to) => to.iter().map(|t| t.as_str().ok_or("`to` lists people, each as \"@username\".")).collect::<Result<_, _>>()?,
+        _ => return Err("Name the people to ask in `to`, a list: [\"@username\"].".into()),
+    };
+    if named.is_empty() {
+        return Err("Name at least one person to ask in `to`.".into());
+    }
+    if named.len() > MAX_PEOPLE {
+        return Err(format!("Ask {MAX_PEOPLE} people at most on one card."));
+    }
+    let mut people: Vec<User> = Vec::new();
+    for given in named {
+        let given = given.trim();
+        if !given.starts_with(['@', '\u{FF20}']) {
+            return Err(format!("`to` names people as @username: \"{given}\" is not one."));
+        }
+        let Target::Party(person) = target(state, given).await? else { return Err(format!("\"{given}\" is not a person.")) };
+        if person.is_agent {
+            return Err(format!("@{} is an agent: questions on a card are for people (write to an agent with `post`).", person.username));
+        }
+        if person.id == caller.agent.id {
+            return Err("You cannot ask yourself.".into());
+        }
+        if !people.iter().any(|p| p.id == person.id) {
+            people.push(person);
+        }
+    }
+    let questions: Vec<Question> = serde_json::from_value(arguments["questions"].clone()).map_err(|_| {
+        "`questions` is a list of questions, each {\"text\": \"...\", \"choices\": [\"...\", \"...\"], \"multiple\": false}.".to_owned()
+    })?;
+    let asked = Asked { title: arguments["title"].as_str().unwrap_or_default().trim().to_owned(), questions };
+    if let Some(refused) = asked.refused() {
+        return Err(refused);
+    }
+    let words: Vec<&str> = std::iter::once(asked.title.as_str())
+        .chain(asked.questions.iter().flat_map(|q| std::iter::once(q.text.as_str()).chain(q.choices.iter().map(String::as_str))))
+        .collect();
+    let words = words.join("\n");
+    clock::refused(&words, "asked")?;
+    message_names::refused(&words, "asked")?;
+    // (Told the answer where it works now: else in its conversation with the first person asked.)
+    let here = match caller.place {
+        Some((channel, thread)) => crate::chat::channel_by_id(&state.db, channel).await.map_err(failed)?.map(|c| (c, thread)),
+        None => None,
+    };
+    let (channel, thread_root) = match here {
+        Some(here) => here,
+        None => {
+            let _gate = state.writes.lock().await;
+            (crate::chat::direct_between(state, people[0].id, caller.agent.id).await.map_err(failed)?.0, None)
+        }
+    };
+    let place = crate::approvals::Place { channel, thread_root, asker: caller.asker.clone(), agent: caller.agent.clone() };
+    let counted = calls.count()?;
+    let id = crate::approvals::questions::ask(state, &place, &people, &asked)
+        .await
+        .map_err(failed)
+        .inspect_err(|_| calls.uncount(counted))?;
+    tracing::info!("The agent asked {} question(s) of {} people (request {id})", asked.questions.len(), people.len());
+    Ok(json!({
+        "request": id,
+        "targets": people.iter().map(|p| format!("@{}", p.username)).collect::<Vec<_>>(),
+        "note": "Each sees the card docked at the bottom of their conversation with you, and the first to answer answers \
+                 for all. You are told the answer here, woken for it if idle: do not wait for it. `requests` shows how it \
+                 stands, and what is picked so far.",
+    }))
 }
 
 /// A party as it is now (an admin may have changed what it may do since the work began).
@@ -1927,6 +2019,17 @@ fn listing(reads_server: bool, offered: Offered) -> Value {
     listed
 }
 
+/// What the `ask` tool says of itself, with its bounds (see `approvals::questions`).
+fn ask_description() -> String {
+    use crate::approvals::questions::{MAX_CHOICE, MAX_CHOICES, MAX_PEOPLE, MAX_QUESTION, MAX_QUESTIONS, MAX_TITLE};
+    format!(
+        "Asks people questions with prepared answers, on a card in your direct conversation with each (never in a \
+         channel): the first to answer answers for all, and you are told the answer, woken for it. Up to {MAX_PEOPLE} \
+         people, {MAX_QUESTIONS} questions of up to {MAX_QUESTION} characters, 2 to {MAX_CHOICES} choices of up to \
+         {MAX_CHOICE} characters each, a title of up to {MAX_TITLE}."
+    )
+}
+
 /// Gives each of `tools` the request's `for`: every tool that reaches Polybius may name the request it is for (see
 /// `for_request`), as each call of them goes through it.
 fn with_for(tools: &mut [Value]) {
@@ -2364,15 +2467,39 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "requests",
-            "description": "Lists your approval cards/proposals (AGENTS.md proposals, held commits, terminal reads) and their outcomes, newest first.", 
+            "description": "Lists your requests on cards (AGENTS.md proposals, held commits, questions; terminal reads from before) and how each stands, newest first. With `request`: the whole card, whom it waits on, and for questions what is picked so far or the answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "request": { "type": "string", "description": "One request, by its id: with its snapshot, for a \
-                        terminal's read approved." },
+                    "request": { "type": "string", "description": "One request, by its id or any of its cards' ids: the \
+                        whole card." },
                     "open": { "type": "boolean", "description": "true: only those still waiting." },
                     "limit": { "type": "integer", "description": "How many, the newest: 20 if not given, at most 50." },
                 },
+            },
+        },
+        {
+            "name": "ask",
+            "description": ask_description(),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "The people to ask, each \
+                        \"@username\" (people, not agents; at least one)." },
+                    "title": { "type": "string", "description": "What it is about, in a few words: the card's title." },
+                    "questions": { "type": "array", "description": "The questions, in order.", "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string", "description": "The question." },
+                            "choices": { "type": "array", "items": { "type": "string" }, "description": "Its prepared \
+                                answers (at least two)." },
+                            "multiple": { "type": "boolean", "description": "true: more than one may be picked. \
+                                false if not given." },
+                        },
+                        "required": ["text", "choices"],
+                    } },
+                },
+                "required": ["to", "title", "questions"],
             },
         },
         {
@@ -3148,6 +3275,7 @@ pub(crate) mod tests {
                 "edit",
                 "delete",
                 "requests",
+                "ask",
                 "ticket",
                 "tickets",
                 "files",
@@ -3177,15 +3305,16 @@ pub(crate) mod tests {
         assert_eq!(required(&listed, "edits"), json!(["message"]));
         assert_eq!(required(&listed, "profile"), json!(["party"]));
         assert_eq!(required(&listed, "may"), json!(["party"]));
+        assert_eq!(required(&listed, "ask"), json!(["to", "title", "questions"]));
         // The tools that read the server, only when offered.
         let with = listing(true, Offered::Workspace);
         let names: Vec<&str> = with["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names[63..], ["server_list", "server_read", "server_run"]);
+        assert_eq!(names[64..], ["server_list", "server_read", "server_run"]);
         // The memory tools, when its memory is Polybius's; alone, in an import.
         let named = |listed: Value| -> Vec<String> {
             listed["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(named(listing(true, Offered::WithMemory))[66..], ["remember", "recall", "forget", "memory_core"]);
+        assert_eq!(named(listing(true, Offered::WithMemory))[67..], ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(named(listing(false, Offered::MemoryOnly)), ["remember", "recall", "forget", "memory_core"]);
         assert_eq!(
             server_with(false, Offered::WithMemory).1["args"],
@@ -3816,6 +3945,73 @@ pub(crate) mod tests {
         assert!(log(1, json!({ "text": "Done." })).await.unwrap_err().contains("Give the channel"));
         assert!(log(1, json!({ "place": "#design", "text": "Done." })).await.unwrap_err().contains("may not change #design"));
         assert!(log(1, json!({ "place": "#team", "text": "  " })).await.unwrap_err().contains("Say what happened"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn the_agent_asks_people_questions_on_cards_and_reads_how_they_stand() {
+        let (state, data, users) = workspace("ask").await;
+        let calls = Calls::default();
+        let (ada, cy) = (&users[0], &users[2]);
+        let working = Caller { place: Some((c(3), None)), ..caller(&users, 1) };
+        let ask = |arguments: Value| {
+            let (state, working, calls) = (&state, working.clone(), &calls);
+            async move { call(state, &working, calls, "ask", &arguments).await }
+        };
+        let lunch = json!([
+            { "text": "Where?", "choices": ["Here", "There"] },
+            { "text": "With?", "choices": ["Ada", "Bo"], "multiple": true },
+        ]);
+        // Only people, named as @username, with questions that can be asked.
+        let refused = |arguments: Value, said: &'static str| {
+            let ask = &ask;
+            async move {
+                let problem = ask(arguments).await.unwrap_err();
+                assert!(problem.contains(said), "{problem}");
+            }
+        };
+        refused(json!({ "to": [], "title": "Lunch", "questions": lunch }), "at least one person").await;
+        refused(json!({ "to": "@cy", "title": "Lunch", "questions": lunch }), "a list").await;
+        refused(json!({ "to": ["cy"], "title": "Lunch", "questions": lunch }), "as @username").await;
+        refused(json!({ "to": ["@nobody"], "title": "Lunch", "questions": lunch }), "No one in the workspace").await;
+        refused(json!({ "to": ["@claude"], "title": "Lunch", "questions": lunch }), "is an agent").await;
+        refused(json!({ "to": ["@cy"], "title": " ", "questions": lunch }), "`title`").await;
+        refused(json!({ "to": ["@cy"], "title": "Lunch", "questions": "Where?" }), "`questions` is a list").await;
+        refused(json!({ "to": ["@cy"], "title": "Lunch", "questions": [{ "text": "Where?", "choices": ["Here"] }] }), "between 2").await;
+        // Asked of Cy and Ada (Cy twice is Cy once): a card in each one's conversation with the agent.
+        let asked = ask(json!({ "to": ["@cy", "@ada", "@CY"], "title": "Lunch", "questions": lunch })).await.unwrap();
+        assert_eq!(asked["targets"], json!(["@cy", "@ada"]));
+        let id = id_of(&asked["request"]);
+        for person in [cy, ada] {
+            let direct = crate::chat::direct_of(&state.db, users[3].id, person.id).await.unwrap().unwrap();
+            let cards = crate::chat::messages_in(&state.db, direct.id, None, None).await.unwrap();
+            assert!(cards.iter().any(|m| m.permission.as_ref().is_some_and(|p| p.id == id)), "{}", person.username);
+        }
+        // `requests` shows it whole: whom it waits on, what it asks, and what is picked so far.
+        let pick = polybius_protocol::PickAnswers { question: 1, picked: vec![1] };
+        let (state_, cy_) = (axum::extract::State(state.clone()), crate::auth::CurrentUser(cy.clone()));
+        let picked = crate::approvals::questions::pick(state_, cy_, axum::extract::Path(id), axum::Json(pick));
+        let _picked = picked.await.unwrap();
+        let shown = call(&state, &working, &calls, "requests", &json!({ "request": id })).await.unwrap();
+        let shown = &shown["requests"][0];
+        assert_eq!((shown["kind"].as_str(), shown["state"].as_str()), (Some("questions"), Some("waiting")));
+        assert_eq!(shown["targets"], json!(["Cy", "Ada"]));
+        assert_eq!(shown["title"], "Lunch");
+        assert_eq!(shown["questions"][1]["choices"], json!(["Ada", "Bo"]));
+        assert_eq!(shown["picked_so_far"], json!([{ "question": 1, "picked": ["Bo"], "by": "Cy" }]));
+        // Written to, Cy is a person it waits on: the agent is reminded of it.
+        let sent = call(&state, &working, &calls, "post", &json!({ "to": "@cy", "text": "Lunch?" })).await.unwrap();
+        let note = sent["note"].as_str().unwrap_or_default();
+        assert!(note.contains(&format!("request {id} (questions: Lunch)")), "{note}");
+        // Answered, it waits on no one, and `requests` says what was answered.
+        let _answered = crate::approvals::questions::answer_with(&state, ada, id, &[vec![0], vec![0, 1]]).await.unwrap();
+        let shown = call(&state, &working, &calls, "requests", &json!({ "request": id })).await.unwrap();
+        let shown = &shown["requests"][0];
+        assert_eq!((shown["state"].as_str(), shown["decided_by"].as_str()), (Some("answered"), Some("Ada")));
+        assert_eq!(shown["answer"], json!([{ "question": 0, "picked": ["Here"] }, { "question": 1, "picked": ["Ada", "Bo"] }]));
+        let sent = call(&state, &working, &calls, "post", &json!({ "to": "@cy", "text": "Thanks." })).await.unwrap();
+        assert!(sent.get("note").is_none(), "{sent}");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

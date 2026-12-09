@@ -1061,6 +1061,30 @@ Retired: agents no longer ask for this, so nothing was done.'
     );
     CREATE INDEX recent_files_by_user ON recent_files(user_id, opened_at DESC);
     "),
+    // 65: every card of a request sits in a direct conversation of the agent with one of its people (see `approvals`):
+    // the channel a request is about, kept with it now that its cards are no longer posted there (`channel_id`: for a
+    // proposal for a channel's instructions, the channel its card was in), where each was asked kept with it rather than
+    // read from where its card was, and the answers picked so far on a card of questions not answered yet
+    // (`request_picks`: per request, per question, the places of the answers picked, as a JSON array, and who picked
+    // them last; every copy shows them). The cards still in a channel move into direct conversations at the next start
+    // (see `approvals::relocate`).
+    Step::Sql("
+    ALTER TABLE agent_requests ADD COLUMN channel_id TEXT;
+    UPDATE agent_requests SET channel_id = (
+        SELECT m.channel_id FROM messages m JOIN channels c ON c.id = m.channel_id
+        WHERE m.id = agent_requests.message_id AND c.kind = 'channel')
+        WHERE kind = 'channel-instructions';
+    UPDATE agent_requests SET asked_in = (SELECT m.channel_id FROM messages m WHERE m.id = agent_requests.message_id)
+        WHERE asked_in IS NULL OR asked_in = '';
+    CREATE TABLE request_picks (
+        request_id TEXT NOT NULL,
+        question INTEGER NOT NULL,
+        picked TEXT NOT NULL,
+        picked_by TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (request_id, question)
+    );
+    "),
 ];
 
 /// The step of `MIGRATIONS` that names each task by an identifier: one drawn for each (`ids::random`) as the step begins,
