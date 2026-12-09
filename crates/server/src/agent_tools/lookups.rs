@@ -996,6 +996,9 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
         if let Some(at) = request.decided_at.filter(|_| request.state != "pending") {
             shown["decided"] = json!(time(at, false));
         }
+        if request.state == "outdated" {
+            shown["why"] = json!(request.outdated_reason.as_str());
+        }
         if one.is_some() {
             let whole = crate::approvals::whole(&state.db, request, &users).await.map_err(failed)?;
             if let Some(object) = shown.as_object_mut() {

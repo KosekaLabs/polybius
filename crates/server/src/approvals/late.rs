@@ -17,8 +17,8 @@ use crate::{
 };
 
 /// A request as it is kept: its id (its first card's), kind, action and summary, state, who decided it (by name)
-/// and when, when it was made, by which agent, for whom, where (the conversation and thread it worked in), and what it
-/// gave (a terminal's snapshot, approved, from when agents asked for those).
+/// and when, when it was made, by which agent, for whom, where (the conversation and thread it worked in), what it
+/// gave (a terminal's snapshot, approved, from when agents asked for those), and why it no longer applies if outdated.
 #[derive(Debug, Clone)]
 pub(crate) struct Kept {
     pub id: Id,
@@ -34,6 +34,8 @@ pub(crate) struct Kept {
     pub asked_in: Id,
     pub asked_thread: Option<Id>,
     pub result: Option<String>,
+    /// Why it no longer applies, when its state is `outdated`.
+    pub outdated_reason: polybius_protocol::OutdatedReason,
 }
 
 impl Kept {
@@ -87,7 +89,8 @@ fn last_lines(lines: usize) -> String {
 /// request whose cards were all deleted is still read, from the row its last card left (see `chat::take_off_message`):
 /// where it was asked is then its own record of it. Callers add their conditions after `AND`.
 const KEPT: &str = "SELECT r.request_id, r.kind, r.action, r.summary, r.state, u.display_name, r.decided_at,
-        r.created_at, r.agent_id, r.asked_by, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, r.result
+        r.created_at, r.agent_id, r.asked_by, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, r.result,
+        r.outdated_reason
     FROM agent_requests r LEFT JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.decided_by
     WHERE (m.id IS NOT NULL OR NULLIF(r.asked_in, '') IS NOT NULL)";
 
@@ -106,6 +109,7 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
         asked_in: row.id(10)?,
         asked_thread: row.id_if_any(11)?,
         result: row.get(12)?,
+        outdated_reason: polybius_protocol::OutdatedReason::named(&row.get::<String>(13)?),
     })
 }
 
