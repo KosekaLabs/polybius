@@ -4619,7 +4619,11 @@ pub(crate) mod tests {
             let named = told.split(start).nth(1).and_then(|rest| rest.split(' ').next()).unwrap_or_else(|| panic!("{told}"));
             assert!(named == short || named == format!("{short}@{}", &own[..8]), "{named}: {told}");
             assert!(git(&copy, &["merge-base", "--is-ancestor", own, named]).await.is_ok(), "{named} holds {own}: {told}");
-            assert!(!told.contains("came back from your earlier sessions"), "said once, with the copy set aside: {told}");
+            // Its own lane is said once, with the copy set aside, never again as a lane that came back. (The other
+            // copy's lane, kept in the same lanes, does come back into it, and is said so: it is another session's work.)
+            let came = told.lines().find(|line| line.contains("came back from your earlier sessions")).unwrap_or_default();
+            let listed: Vec<&str> = came.split([' ', ',', ';', '.']).collect();
+            assert!(!listed.contains(&named), "said once, with the copy set aside: {told}");
         }
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4699,7 +4703,9 @@ pub(crate) mod tests {
         git(&first, &["branch", "-D", kept[0]]).await.unwrap();
         let again = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
         let holding = git(&again, &["for-each-ref", "--contains", &own, "--format=%(refname)", "refs/heads"]).await.unwrap_or_default();
-        let in_repo = !git_in(&repo, &["for-each-ref", "--contains", &own, "--format=%(refname)"]).trim().is_empty();
+        // (A commit that never came in is no object of the channel's at all: `--contains` would refuse it, so what its
+        // branches reach is read instead.)
+        let in_repo = git_in(&repo, &["rev-list", "--all"]).lines().any(|commit| commit == own);
         assert!(!holding.trim().is_empty() || in_repo, "its commit on dev is kept");
         let _ = std::fs::remove_dir_all(&data);
     }

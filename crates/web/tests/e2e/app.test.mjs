@@ -1279,9 +1279,10 @@ async function steps(page) {
 		})()`
 		await page.until(`${check} === "ok"`, "the blur.js bands, at the end of the text")
 		await blursFollowTheMethod(page, ".pbx")
-		await page.eval(`(() => { const e = document.querySelector(".pbx-editor"); e.scrollTop = Math.floor(e.scrollHeight / 3); e.dispatchEvent(new Event("scroll")) })()`)
+		await page.eval(`(() => { const e = document.querySelector(".pbx-editor"); e.scrollTop = Math.floor((e.scrollHeight - e.clientHeight) / 2); e.dispatchEvent(new Event("scroll")) })()`)
+		// (Halfway through what scrolls, whatever the box's height: a third of the whole text can already be its end.)
 		await page.until(`!!document.querySelector(".pbx[data-more-above][data-more-below]")`, "both overflow edges active mid-scroll")
-		assert.equal(await page.eval(check), "ok", "scrolled to a third")
+		assert.equal(await page.eval(check), "ok", "scrolled halfway")
 		await blursFollowTheMethod(page, ".pbx")
 		// (The box emptied again for the steps after this one.)
 		await page.eval(`(() => { const e = document.querySelector(".pbx-editor"); e.focus(); getSelection().selectAllChildren(e); document.dispatchEvent(new Event("selectionchange")) })()`)
