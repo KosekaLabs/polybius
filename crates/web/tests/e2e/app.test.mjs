@@ -182,7 +182,7 @@ class Page {
 		const id = this.next++
 		this.socket.send(JSON.stringify({id, method, params, sessionId: session}))
 		const answer = new Promise((done, fail) => this.waiting.set(id, {done, fail}))
-		return within(answer, SEND_AT_MOST_MS, `${ENGINE}'s ${method}`).catch((problem) => {
+		return within(answer, SEND_AT_MOST_MS, `chromium's ${method}`).catch((problem) => {
 			this.waiting.delete(id)
 			throw problem
 		})
@@ -419,7 +419,6 @@ async function keepPicture(page, name) {
 	writeFileSync(file, Buffer.from(shot.data, "base64"))
 	return file
 }
-
 
 // Waits until the machine is quiet: other work (a build, a training's checks) busy with less than one processor and a
 // half, twice running over three seconds, so a training that holds one processor for hours (as a card's does) never
@@ -1708,7 +1707,8 @@ async function steps(page) {
 			await keepPicture(bo, "e2e-failure-bo.png")
 			throw e
 		} finally {
-			await page.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
+			// (Bo's page is Chromium's in every pass, closed as the other pages are: by itself.)
+			if (bo) await bo.send("Target.closeTarget", {targetId: bo.target}, undefined).catch(() => {})
 		}
 		// Back to the channel, for the steps after.
 		await page.until(
