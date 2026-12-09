@@ -1314,8 +1314,11 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     run(&public, &["tag", "by-hand", "dev"]);
     run(&public, &["update-ref", "refs/hidden/x", "dev"]);
     run(&public, &["update-ref", "refs/heads/dev", "dev~1"]);
-    let db = state.db.conn().await;
-    db.execute("UPDATE users SET is_agent = 0 WHERE role = 'agent'", ()).await.unwrap();
+    let agents = async |on: i64| {
+        let db = state.db.conn().await;
+        db.execute("UPDATE users SET is_agent = ?1 WHERE role = 'agent'", [on]).await.unwrap();
+    };
+    agents(0).await;
     look(&state, &channel).await;
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     let names: Vec<&str> = watched.foreign.iter().map(|f| f.name.as_str()).collect();
@@ -1323,8 +1326,7 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     assert_eq!(watched.foreign[0].published.as_deref(), Some(tip.as_str()));
     assert!(watched.untold);
     assert_eq!(told_of_foreign(&state).await, heads);
-    db.execute("UPDATE users SET is_agent = 1 WHERE role = 'agent'", ()).await.unwrap();
-    drop(db);
+    agents(1).await;
     look(&state, &channel).await;
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     assert!(!watched.untold);
