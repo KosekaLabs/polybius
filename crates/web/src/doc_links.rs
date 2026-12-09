@@ -305,40 +305,19 @@ fn forget_in_address(name: &str) {
     }
 }
 
-/// What a document is, by its name: its icon.
-fn icon_of(path: &str) -> &'static str {
-    match path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
-        Some("md") => "document-text",
-        Some("excalidraw") => "pen-new-square",
-        Some("pdf") => "file-text",
-        Some("html" | "htm") => "window-frame",
-        _ => "file",
-    }
-}
-
-/// A document's name as a chip shows it: its file's name, without the ending of a note, a canvas or a page.
-fn name_of(path: &str) -> &str {
-    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-    let lower = name.to_ascii_lowercase();
-    [".md", ".excalidraw", ".html", ".htm"]
-        .iter()
-        .find(|ending| lower.ends_with(*ending) && lower.len() > ending.len())
-        .map_or(name, |ending| &name[..name.len() - ending.len()])
-}
-
 /// A document's chip in a message's text: a pill, as a file's, with its icon and its name (or the words given) and its
 /// heading, never a miniature of it; pointed at, it says where it is.
 pub fn chip_html(link: &DocLink, words: Option<&str>) -> String {
     let shown = match (words, &link.heading) {
         (Some(words), _) => words.to_owned(),
-        (None, Some(heading)) => format!("{} › {heading}", name_of(&link.path)),
-        (None, None) => name_of(&link.path).to_owned(),
+        (None, Some(heading)) => format!("{} › {heading}", crate::notes::shown_name_of(&link.path)),
+        (None, None) => crate::notes::shown_name_of(&link.path).to_owned(),
     };
     let place = match &link.heading {
         Some(heading) => format!("#{}/{}#{heading}", link.channel, link.path),
         None => format!("#{}/{}", link.channel, link.path),
     };
-    pill_html(&address(link), &place, icon_of(&link.path), &shown, "")
+    pill_html(&address(link), &place, crate::notes::icon_of(&link.path), &shown, "")
 }
 
 /// A web address's chip in a message's text: the same pill, with the web's icon and the address, short (its site and
@@ -513,7 +492,7 @@ pub fn forget_address() {
 /// and what to do; nothing of the document.
 pub fn no_access(store: Store) -> View {
     let refused = REFUSED.with_borrow(Clone::clone);
-    let (channel, name) = refused.map(|l| (l.channel.clone(), name_of(&l.path).to_owned())).unwrap_or_default();
+    let (channel, name) = refused.map(|l| (l.channel.clone(), crate::notes::shown_name_of(&l.path).to_owned())).unwrap_or_default();
     let said = trf("{name} is in #{channel}, and you are not in that channel.", &[("name", &name), ("channel", &channel)]);
     view! {
         div(class="flex flex-col items-center gap-1 py-1 text-center") {

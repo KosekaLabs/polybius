@@ -9,6 +9,8 @@ The sizes, counts and times Polybius holds to, in one place: messages, files, na
 - A voice message: paused and resumed at will; played at 1× to 3×.
 - An agent: 10 messages a minute at most (posted and sent together); a clock time in its messages must carry its zone, or the message is refused.
 - A page of a channel reads its data folder's files up to 16 MiB each.
+- The Files pill: pinned files without a cap (each one's own choice, kept until unpinned); the latest 50 files opened.
+- A repository's tree: up to 100 open folders kept per person in each list (the tree, the data folder), each path up to 256 characters.
 
 ## Names and profiles
 

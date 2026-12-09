@@ -3255,30 +3255,6 @@ async function steps(page) {
 							proposed: 0,
 						})
 					}
-					if (/\\/api\\/(w\\/[^/]+\\/)?agent\\/waiting$/.test(path.pathname) && sessionStorage.getItem("e2e-waiting")) {
-						return json([
-							{
-								id: "waiting00001",
-								channel_id: ${JSON.stringify(channelId)},
-								author_id: id,
-								thread_root: null,
-								body: "Waiting card",
-								created_at: Date.now(),
-								edited_at: null,
-								reply_count: 0,
-								attachments: [],
-								permission: {
-									id: "waiting00001",
-									tool: "AGENTS.md",
-									action: "Change the workspace's AGENTS.md",
-									summary: "",
-									deciders: "heads",
-									state: "pending",
-									decided_by: null,
-								},
-							},
-						])
-					}
 					if (sessionStorage.getItem("e2e-replaced-cards")) {
 						const newerCard = {
 							id: "propcard0002",
@@ -3357,13 +3333,11 @@ async function steps(page) {
 			await sleep(500)
 			assert.ok(await page.eval(`!(${button})`), "the browser's button shows while the agent has no tab")
 			await toChannel()
-			await page.eval(`sessionStorage.setItem("e2e-agent-tabs", "2"); sessionStorage.setItem("e2e-waiting", "1")`)
+			await page.eval(`sessionStorage.setItem("e2e-agent-tabs", "2")`)
 			await reload()
-			await page.until(`!!document.querySelector(".waiting-entry")`, "the temporary Waiting for you pill")
-			const pillOrder = await page.eval(
-				`[...document.querySelectorAll(".side-entry")].map((e) => e.classList.contains("server-entry") ? "server" : e.classList.contains("search-entry") ? "search" : e.classList.contains("tickets-entry") ? "tickets" : e.classList.contains("waiting-entry") ? "waiting" : null).filter(Boolean)`
-			)
-			assert.deepEqual(pillOrder, ["server", "search", "tickets", "waiting"], "Waiting for you sits below every permanent pill, under Tickets")
+			await page.until(`!!document.querySelector(".tickets-entry")`, "the sidebar's pills")
+			const pillOrder = await page.eval(`[...document.querySelectorAll(".side-nav-pills .side-entry")].map((e) => [...e.classList].find((c) => c.endsWith("-entry") && c !== "side-entry"))`)
+			assert.deepEqual(pillOrder, ["server-entry", "search-entry", "files-entry", "tickets-entry"], "the sidebar's own pills, and no other")
 			await partyRow(page, "Bo Builder", "bo-agent")
 			await page.click('[data-e2e="bo-agent"]')
 			await page.until(`!!(${button})`, "the browser's button in the header")
@@ -3509,7 +3483,7 @@ async function steps(page) {
 			await page.click('[data-message="propcard0001"] .pull-card button.btn')
 			await page.until(`document.querySelector('[data-message="propcard0002"]')?.classList.contains("lit")`, "clicking Open the newer proposal lights up the newer card")
 		} finally {
-			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-waiting"); sessionStorage.removeItem("e2e-replaced-cards")`)
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards")`)
 			await reload()
 		}
 		await toChannel()

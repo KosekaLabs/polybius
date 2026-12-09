@@ -124,14 +124,7 @@ const ADMIN_ICON: &str = "shield-keyhole-minimalistic";
 
 /// Opens the Server view (cross-faded, unless the sidebar slides away over it on a phone).
 pub fn open(store: Store) {
-    if store.screen.get_untracked() == Screen::Server {
-        store.sidebar_open.set(false);
-    } else if store.sidebar_open.get_untracked() {
-        store.screen.set(Screen::Server);
-        store.sidebar_open.set(false);
-    } else {
-        crate::ui::cross_fade(move || store.screen.set(Screen::Server));
-    }
+    crate::ui::show_screen(store, Screen::Server);
 }
 
 /// The server's own pill, under the workspace's at the top of the sidebar, for whoever has its view (`has_view`: an

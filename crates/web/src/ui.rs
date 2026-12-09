@@ -172,7 +172,7 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
     }
 }
 
-/// One of the sidebar's own pills, below the workspace's (the Server, Search, Tickets, Waiting for you): its badge's
+/// One of the sidebar's own pills, below the workspace's (the Server, Search, Tickets, Files): its badge's
 /// icon, its name (said in the language shown: `tr`), and the view it opens, lit while that view shows. `kind` names it
 /// (`server`: `.server-entry`, `.server-pill`, `.server-badge`); `label`, what a screen reader says of it, when more
 /// than its name; `mark`, a mark on its badge's corner; `end`, what follows its name (a count, a shortcut's keys);
@@ -393,6 +393,19 @@ pub fn linger<T: Clone + PartialEq + 'static>(
     (*shown, *leaving)
 }
 
+/// Shows one of the app's own screens (the Server, Search, Files, Tickets) as its pill does: from another screen, cross-
+/// faded in its place; from the sidebar on a phone, at once with the sidebar closed; already shown, the sidebar closed.
+pub fn show_screen(store: crate::store::Store, screen: crate::store::Screen) {
+    if store.screen.get_untracked() == screen {
+        store.sidebar_open.set(false);
+    } else if store.sidebar_open.get_untracked() {
+        store.screen.set(screen);
+        store.sidebar_open.set(false);
+    } else {
+        cross_fade(move || store.screen.set(screen));
+    }
+}
+
 /// The classes of one of several views kept in the page while another may show in its place (a conversation's
 /// messages and its files, the conversation and the settings): laid over one another, the one not shown hidden.
 pub fn layer_class(shown: bool) -> &'static str {
@@ -400,16 +413,22 @@ pub fn layer_class(shown: bool) -> &'static str {
 }
 
 /// A full-stage window floating beneath the stage header and extending down over the composer space: shared by the
-/// agent browser (`browser_tabs::stage_window`), the widened repo file viewer (`notes::Folder`), and the Files pill's
-/// open file (`pinned_files::FilesView`), so every full-stage element looks and behaves identically.
+/// agent browser (`browser_tabs::stage_window`), the Files pill's open file (`pinned_files::FilesView`) and the widened
+/// repo file viewer (`notes::viewer`, which takes its classes, `stage_window_class`, on the pane it already is, so
+/// widening never rebuilds the file), so every full-stage element looks and behaves identically.
 pub fn stage_window(extra_class: &str, label: &'static str, content: View) -> View {
-    let class = if extra_class.is_empty() {
+    let class = stage_window_class(extra_class);
+    view! {
+        div(class=class, role="region", aria-label=label) { (content) }
+    }
+}
+
+/// The classes of a full-stage window (`stage_window`), with its own (`extra_class`, or none).
+pub fn stage_window_class(extra_class: &str) -> String {
+    if extra_class.is_empty() {
         "stage-window glass layered pane".to_owned()
     } else {
         format!("stage-window {extra_class} glass layered pane")
-    };
-    view! {
-        div(class=class, role="region", aria-label=label) { (content) }
     }
 }
 

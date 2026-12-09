@@ -2,9 +2,15 @@
 
 What a channel's Files hold and how they are opened, edited and linked: notes, whiteboards, pages, PDFs and code in its repository, files attached to messages, the data folder, and the size limits.
 
-## The Files view
+## The Repo pane
 
 A channel's Repo pane (its header's Repo button) shows its repository: first its notes, in the `.polybius/` folder, in the order people give them, then its code, a click away, then its data folder at the end. Each document has an icon, chosen by describing it. A document has its own address (`/?w=<workspace>&c=<channel>&file=<path>`, and `#<heading>` for a note's section).
+
+The folders open in a channel's tree (and in its data folder) are kept for each person, on all their devices: the tree opens again as they left it. An open file has **Widen** beside it (on a computer): the tree is put away and the file takes the whole stage beneath the header, as the agent browser does; **Shrink** brings the tree back. Its pin (beside Widen) pins it to the Files pill.
+
+## The Files pill
+
+The sidebar's Files pill, below Search, gathers one's own files of every channel one can read: **Pinned** (each kept until it is unpinned, the pill showing how many) and **Recent** (the latest 50 opened, newest first, gathering by themselves). A click opens the file in the same full-stage window, beneath the header; its way there opens it in its channel's Repo pane. Pins and recents follow each person on all their devices, and a channel one leaves takes its files out of the lists. An agent pins, unpins and lists them for the person it works for (`files`).
 
 ## Kinds of documents
 

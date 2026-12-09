@@ -1,6 +1,6 @@
 # Cards and approvals
 
-The cards Polybius puts in a conversation for a person's decision: an agent's proposals for an `AGENTS.md` (the workspace's or a channel's), held commits, memories proposed for the whole workspace; who decides each, how long they wait, and the Waiting for you view.
+The cards Polybius puts in a conversation for a person's decision: an agent's proposals for an `AGENTS.md` (the workspace's or a channel's), held commits, memories proposed for the whole workspace; who decides each, how long they wait, and where each shows.
 
 ## Agents work unrestricted
 
@@ -20,6 +20,6 @@ Cards from before agents worked unrestricted (a command, a file change or a plan
 
 No card expires: each waits, with its Approve and Deny, until someone who may decide does, through the end of the work and restarts, and the decision takes effect at once. One exception: an agent that proposes a new version of a file while its own proposal for that same file still waits replaces it. The waiting card says "Replaced" and links straight to the newer card in the same conversation, and the new one carries both changes, merged as git merges them: where the two clash, the newer stands, every other change of the older one is kept, and the new card says so (and whether anything clashed). So one agent never has two cards waiting for one file, which approved one after the other could clash. Another agent's proposal for the same file stays its own card; approved after the first, it is merged into what the first wrote. The agent is told what became of its card, where it was asked (approved, denied, or no longer applying because the file or branch changed since), and woken for it if it is idle, so it acts on the decision then; one taken out of that conversation since is not told there. An agent's `requests` tool lists its requests and what became of them.
 
-## Waiting for you
+## Where cards show
 
-Every open card a person may decide shows in their **Waiting for you** view, a pill in the sidebar below the Tickets pill while one waits, so nothing waits unseen in a conversation they have not opened.
+A card shows in the conversation it concerns, and stays there until it is decided. One only a head decides (commits held for their authorship), in a conversation no head is in, is also copied into each head's direct conversation with the agent, so nothing waits unseen where they never look; deciding any copy decides them all, and each copy says who did.

@@ -287,14 +287,7 @@ fn history(store: Store, past: Vec<PastSearch>, more: bool, older: Older, again:
 
 /// Opens Search (cross-faded, unless the sidebar slides away over it on a phone), its field ready to type in.
 pub fn open(store: Store) {
-    if store.screen.get_untracked() == Screen::Search {
-        store.sidebar_open.set(false);
-    } else if store.sidebar_open.get_untracked() {
-        store.screen.set(Screen::Search);
-        store.sidebar_open.set(false);
-    } else {
-        crate::ui::cross_fade(move || store.screen.set(Screen::Search));
-    }
+    crate::ui::show_screen(store, Screen::Search);
     gloo_timers::callback::Timeout::new(60, focus_field).forget();
 }
 

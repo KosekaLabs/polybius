@@ -2374,10 +2374,6 @@ pub enum Event {
     },
     /// A terminal on the server opened, or closed or ended (sent to the admins, whose devices read the list again).
     TerminalsChanged,
-    /// A card was posted, or settled (approved, denied, outdated, replaced), wherever it is (sent to every person: a
-    /// head's "Waiting for you" holds cards of conversations they are not in, whose own events never reach them): each
-    /// reads the cards waiting for them again.
-    WaitingChanged,
     /// A list of tickets changed: a ticket added, edited, moved, started, waiting, patched (a temporary solution landed),
     /// done or dropped (sent to every person; the event says only which list, and those who show it read it again, as
     /// they may see it).
