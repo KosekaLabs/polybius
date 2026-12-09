@@ -1376,8 +1376,10 @@ async fn start_with(
         crate::told::log(state, me.id, asker.id, at.place, "note", &seed).await;
         format!("{seed}\n\n{prompt}")
     };
-    // The lanes that came back into its copies, if any (see `lanes`).
-    let prompt = match super::lanes::told(&copies) {
+    // The lanes that came back into its copies, if any (see `lanes`): kept to be told again should its process not
+    // start.
+    let mut telling = super::lanes::telling(&copies);
+    let prompt = match telling.words() {
         Some(lanes) => {
             crate::told::log(state, me.id, asker.id, at.place, "note", &lanes).await;
             format!("A note from Polybius: {lanes}\n\n{prompt}")
@@ -1474,6 +1476,7 @@ async fn start_with(
         None => resident::spawn(at.agent, focus, command, harness.protocol(), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
+    telling.given();
     handle.shared().slot = slot.take();
     handles().insert(at.agent, handle.clone());
     placed(at.agent);
