@@ -2523,5 +2523,11 @@
 	"Answered by {name}{when}.": "Répondu par {name}{when}.",
 	"Waiting for you. It stays here, at the end of the conversation, until it is decided.": "En attente de vous. Elle reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée.",
 	"Waiting for {names}. It stays here, at the end of the conversation, until one of them decides, for all.": "En attente de {names}. Elle reste ici, à la fin de la conversation, jusqu’à ce que l’un d’eux décide, pour tous.",
-	"Waiting for {name}. It stays here, at the end of the conversation, until it is decided.": "En attente de {name}. Elle reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée."
+	"Waiting for {name}. It stays here, at the end of the conversation, until it is decided.": "En attente de {name}. Elle reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée.",
+	"An agent never answers an agent's questions on a card.": "Un agent ne répond jamais aux questions d’un agent sur une carte.",
+	"Only the people these questions were asked of can answer them.": "Seules les personnes à qui ces questions ont été posées peuvent y répondre.",
+	"Questions are answered, not approved or denied: answer them on the card.": "On répond aux questions, on ne les approuve ni ne les refuse : répondez-y sur la carte.",
+	"The channel this proposal is for is gone: nothing can be written.": "Le canal visé par cette proposition n’existe plus : rien ne peut être écrit.",
+	"There is no one to ask: no person decides this now.": "Il n’y a personne à qui demander : aucune personne n’en décide à présent.",
+	"This card asks no questions: approve or deny it instead.": "Cette carte ne pose pas de questions : approuvez-la ou refusez-la."
 }
