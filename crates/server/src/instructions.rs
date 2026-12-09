@@ -3,8 +3,9 @@
 //! (`proposals/AGENTS.md`). When its work ends, Polybius takes that proposal (moved aside, so it is never proposed
 //! twice) and, if it differs from the file, posts a card with the diff in each head's direct conversation with the
 //! agent, for every head to decide (see `approvals`). A channel's own `AGENTS.md` (at its repository's root) is
-//! proposed the same way (`proposals/<repository>/AGENTS.md`), on a card in that channel for its leads and the heads;
-//! approved, it is committed on the channel's main branch. The proposal is kept in the database as the card
+//! proposed the same way (`proposals/<repository>/AGENTS.md`), on a card for its leads and the heads, in each one's
+//! direct conversation with the agent; approved, it is committed on the channel's main branch. The proposal is kept
+//! in the database as the card
 //! shows it, with the file as it was then, so what is written is exactly what the head approved. Approved, the new
 //! version is written over the old in place (see `write`), so the agent's sessions under way read it at once where
 //! their containers show the file, and each is told to read it again (see `changed`); the version before is kept in
