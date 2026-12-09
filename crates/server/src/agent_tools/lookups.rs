@@ -944,7 +944,12 @@ pub(super) async fn notices(state: &AppState, caller: &Caller, arguments: &Value
 /// hidden: in full for one asked for). Every one, where the agent may still look, each saying for whom its work was.
 pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let limit = arguments["limit"].as_i64().unwrap_or(REQUESTS_DEFAULT).clamp(1, REQUESTS_MAX);
-    let one = id_in(arguments, "request")?;
+    let given = id_in(arguments, "request")?;
+    // (Any of its cards names it.)
+    let one = match given {
+        Some(id) => Some(crate::approvals::request_of(&state.db, id).await.map_err(failed)?.unwrap_or(id)),
+        None => None,
+    };
     let open = arguments["open"].as_bool().unwrap_or(false);
     let users = crate::auth::all_users(&state.db).await.map_err(failed)?;
     // (A few hundred at most: then those it may show, the newest of them.)
@@ -969,6 +974,7 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
         };
         let Some(said) = said else { continue };
         let name = |id: Option<Id>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
+        // (`answered` for questions answered, `outdated`, `replaced`, `denied` as they are.)
         let state_now = match request.state.as_str() {
             "pending" => "waiting",
             "allowed" => "approved",
@@ -990,7 +996,13 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
         if let Some(at) = request.decided_at.filter(|_| request.state != "pending") {
             shown["decided"] = json!(time(at, false));
         }
-        if let Some(result) = &request.result {
+        if one.is_some() {
+            let whole = crate::approvals::whole(&state.db, request, &users).await.map_err(failed)?;
+            if let Some(object) = shown.as_object_mut() {
+                object.extend(whole);
+            }
+        }
+        if let Some(result) = request.result.as_ref().filter(|_| request.kind != "questions") {
             if one.is_some() {
                 shown["snapshot"] = json!(result);
                 shown["note"] = json!(
@@ -1002,9 +1014,15 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
                     json!(format!("Kept: ask for this request alone to read it ({{\"request\": {}}}).", request.id));
             }
         }
-        listed.push(shown);
+        listed.push((request.id, shown));
     }
     listed.truncate(limit as usize);
+    // (Whom each waits on, or waited on: the people its cards are with.)
+    for (id, shown) in &mut listed {
+        let targets = crate::approvals::targets(&state.db, *id).await.map_err(failed)?;
+        shown["targets"] = json!(targets.into_iter().map(|(_, name)| name).collect::<Vec<_>>());
+    }
+    let listed: Vec<Value> = listed.into_iter().map(|(_, shown)| shown).collect();
     if let Some(one) = one
         && listed.is_empty()
     {

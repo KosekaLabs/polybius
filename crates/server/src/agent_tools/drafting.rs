@@ -365,6 +365,10 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
     let thread = id_in(arguments, "thread")?;
     let none = || "You have no draft there: write one with `draft` first.".to_owned();
     // A draft is only ever where the agent is (nothing is opened or joined here).
+    let person = match &place {
+        Target::Party(party) => Some(party.clone()),
+        Target::Channel(_) => None,
+    };
     let (channel, said) = match place {
         Target::Party(party) => {
             let direct = crate::chat::direct_of(&state.db, agent.id, party.id).await.map_err(failed)?;
@@ -396,7 +400,9 @@ pub(super) async fn send(state: &AppState, caller: &Caller, calls: &Calls, argum
     };
     held(&calls.typing).remove(&(channel.id, thread_root));
     record(state, calls, asker, &posted, &said, super::wakes(arguments)).await;
-    Ok(json!({ "id": posted.id, "to": said, "thread": posted.thread_root, "files": draft.attachments.len() }))
+    let mut sent = json!({ "id": posted.id, "to": said, "thread": posted.thread_root, "files": draft.attachments.len() });
+    super::with_waiting(state, agent, person, &mut sent).await;
+    Ok(sent)
 }
 
 /// How much of a draft's words the agent is told as its work begins: their end, when there are more.

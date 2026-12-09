@@ -106,7 +106,7 @@ pub async fn reread(db: &Db, user_id: Id, channel_id: Id, thread_root: Option<Id
 
 /// Moves a party's mark in a place to `message` if that is further; answers the mark as it is then, or none when it
 /// did not move.
-async fn advance(
+pub(crate) async fn advance(
     db: &Db,
     user_id: Id,
     channel_id: Id,

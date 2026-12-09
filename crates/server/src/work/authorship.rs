@@ -1165,13 +1165,13 @@ pub(super) async fn hold(
     let summary = serde_json::to_string(&held).map_err(|e| e.to_string())?;
     let action = format!("Bring in {} {}", count(n), held.why_in_words());
     let place = card_place(state, copy, me).await;
+    // (Decided as what is the channel's they are held in: by its leads and the heads for its instructions alone.)
+    let channel = crate::chat::channel_by_id(&state.db, copy.channel.id).await.ok().flatten();
+    let channel = channel.unwrap_or_else(|| copy.channel.clone());
     let posted = if instructions_only {
-        // (In the channel, as a proposal for its instructions is.)
-        let channel = crate::chat::channel_by_id(&state.db, copy.channel.id).await.ok().flatten();
-        let channel = channel.unwrap_or_else(|| copy.channel.clone());
         crate::approvals::hold_instructions_commits(state, &place, &channel, &action, &summary, &held.text(a)).await
     } else {
-        crate::approvals::hold_commits(state, &place, &action, &summary, &held.text(a)).await
+        crate::approvals::hold_commits(state, &place, &channel, &action, &summary, &held.text(a)).await
     };
     match posted {
         Ok(id) => tracing::info!("The agent's commits on {branch} wait for a head (request {id})"),
@@ -1191,7 +1191,8 @@ async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(Id, String, H
         .cloned()
 }
 
-/// Where a held commits' card goes: where the work was asked, else the channel itself.
+/// Where a held commits' card says the work was asked (where the agent is told what became of it): where it was, else
+/// the channel itself.
 async fn card_place(state: &AppState, copy: &Copy, me: &User) -> crate::approvals::Place {
     let asked_in = match copy.place {
         Some((id, thread_root)) => crate::chat::channel_by_id(&state.db, id).await.ok().flatten().map(|c| (c, thread_root)),

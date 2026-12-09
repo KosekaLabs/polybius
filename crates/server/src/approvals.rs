@@ -1,33 +1,38 @@
-//! The few things an agent asks people for, decided on cards in the conversations. Every agent works unrestricted in its
-//! container (no permission modes, nothing asked as it works), so what is put on a card is:
+//! The few things an agent asks people for, decided on cards in the direct conversations. Every agent works
+//! unrestricted in its container (no permission modes, nothing asked as it works), so what is put on a card is:
 //!
 //! - **A new version of the workspace's instructions** (`AGENTS.md`) the agent proposes (see `instructions`): every
-//!   head decides it. Its card sits in each head's direct conversation with the agent, every copy one request: the
-//!   first head to decide decides for all. Approved after the file changed, the proposal is merged into the file as it
-//!   is now, if the two do not clash (else it no longer applies, and the agent is told).
+//!   head decides it. Approved after the file changed, the proposal is merged into the file as it is now, if the two do
+//!   not clash (else it no longer applies, and the agent is told).
 //! - **A new version of a channel's own `AGENTS.md`** (at its repository's root), proposed the same way: the channel's
-//!   leads and the workspace's heads decide it, on its card in the channel. Approved, Polybius commits it on the
-//!   channel's main branch, by whoever approved it, merged with what changed since as the workspace's is.
+//!   leads and the workspace's heads decide it. Approved, Polybius commits it on the channel's main branch, by whoever
+//!   approved it, merged with what changed since as the workspace's is.
 //! - **Commits held for their authorship**, which are not the agent's to ask: commits it made that are attributed to
 //!   someone else than whom it worked for (or itself), which Polybius holds on a branch of their own as it brings the
 //!   work in (see `work::authorship`). Their card is Polybius's (shown with its mark, in its words), names the commits
-//!   (short hash, subject, author) and who asked, and is posted where the work was asked, with a copy in each head's
-//!   own conversation with the agent when no head is in that conversation. Only a head decides it, and it waits until
-//!   one does: approved, the commits come in as they would have; denied, they stay on their branch.
+//!   (short hash, subject, author) and who asked. Only a head decides it, and it waits until one does: approved, the
+//!   commits come in as they would have; denied, they stay on their branch.
 //! - **Commits that change instructions** (an `AGENTS.md`, a `CLAUDE.md` or a `CLAUDE.local.md` in any folder, anything
 //!   in a `.claude` folder, or the root's `.mcp.json`: see `work::authorship`), held the same way when nothing else held
-//!   them: their card is Polybius's too, sits in the channel, and is decided as a
-//!   proposal for its instructions is, by its leads and the workspace's heads. Held for their authorship too, theirs
-//!   is the card above, which only a head decides.
+//!   them: their card is Polybius's too, and is decided as a proposal for the channel's instructions is, by its leads
+//!   and the workspace's heads. Held for their authorship too, theirs is the card above, which only a head decides.
+//! - **Questions** the agent asks people (see `questions`), each with its prepared answers: the people it names answer
+//!   them, and the first answer is the answer.
 //!
-//! A card's copies are one request: deciding one decides them all, and each says who decided. No request expires: a
-//! card waits until someone who may decide does, across restarts, in the conversations above. Each request keeps which
-//! agent made it, for whom and where, so the agent looks its requests up again with its `requests` tool (see
-//! `agent_tools`).
+//! A request's cards sit only in direct conversations, never in a channel and never mentioning anyone: one copy in the
+//! agent's direct conversation with each person it waits on (its targets: the heads; the channel's leads and the heads;
+//! or the people asked). The copies are one request (their `request_id`, the first copy's id): deciding or answering
+//! any copy settles them all, and each says who did. Who may decide does not depend on where a copy is: a head for what
+//! the heads decide, a lead of the channel the request is about or a head for a channel's, one of its people for
+//! questions; never an agent. No request expires: a card waits until someone who may decide does, across restarts. Each
+//! request keeps which agent made it, for whom and where, so the agent looks its requests up again with its `requests`
+//! tool (see `agent_tools`), and is told of those still waiting on a person whenever it writes to them (see
+//! `late::waiting_on`).
 //!
 //! Cards of kinds no longer made (what the agent asked to do as it works under a permission mode, a read of a
 //! terminal) are kept as they were decided; those still waiting were retired by a migration, each saying so, and are
-//! decided by no one (see `retired`).
+//! decided by no one (see `retired`). Cards posted in channels before are moved into direct conversations (see
+//! `relocate`).
 
 use polybius_protocol::words::words;
 use std::path::PathBuf;
@@ -37,7 +42,7 @@ use axum::{
     extract::{Path, State},
 };
 use polybius_protocol::{
-    Channel, ChannelKind, Decide, Event, Id, Message, PermissionRequest, TerminalRead, User,
+    Channel, ChannelKind, Decide, Event, Id, Message, PermissionRequest, Role, TerminalRead, User,
     access::{self, Act},
 };
 use serde_json::Value;
@@ -50,6 +55,8 @@ use crate::{
 };
 
 pub(crate) mod late;
+pub(crate) mod questions;
+pub(crate) mod relocate;
 
 pub(crate) use late::of_agent;
 #[cfg(test)]
@@ -149,9 +156,10 @@ fn lowercase_first(text: &str) -> String {
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }
 
-/// What a request is: a proposal for the workspace's instructions or for a channel's, or commits held for their
-/// authorship; and kinds no longer made, kept as they were decided: what the agent asked to do as it works (under a
-/// permission mode), a proposal for the agents' conduct (see `conduct`), and a read of one of the admin's terminals.
+/// What a request is: a proposal for the workspace's instructions or for a channel's, commits held for their
+/// authorship or for the instructions they change, or questions; and kinds no longer made, kept as they were decided:
+/// what the agent asked to do as it works (under a permission mode), a proposal for the agents' conduct (see
+/// `conduct`), and a read of one of the admin's terminals.
 const PERMISSION: &str = "permission";
 const PROPOSAL: &str = "instructions";
 const CHANNEL_PROPOSAL: &str = "channel-instructions";
@@ -159,21 +167,32 @@ const CONDUCT: &str = "conduct";
 const TERMINAL: &str = "terminal";
 const AUTHORSHIP: &str = "authorship";
 const CHANNEL_COMMITS: &str = "channel-instructions-commits";
+const QUESTIONS: &str = "questions";
 
 /// The outcome of a proposal a newer one of the same agent's, for the same file, took the place of (see `replacing`).
 const REPLACED: &str = "replaced";
 
+/// The outcome of questions once one of their people answered them.
+const ANSWERED: &str = "answered";
+
 /// Who decides a card, as it says: the workspace's heads (the workspace's instructions, commits held for their
-/// authorship), or the channel's leads and the heads (a channel's instructions, commits held for changing them). (Cards from before heads say `admin`: their kind tells them apart.)
+/// authorship), the channel's leads and the heads (a channel's instructions, commits held for changing them), or the
+/// people asked (questions). (Cards from before heads say `admin`: their kind tells them apart.)
 const THE_HEADS: &str = "heads";
 const THE_LEADS: &str = "leads";
+const THE_PEOPLE: &str = "people";
 
-/// What one must be allowed to do to decide a card of the kind `kind` (in its channel, for a channel's instructions).
+/// What one must be allowed to do to decide a card of the kind `kind` (in the channel it is about, for a channel's).
 fn power_for(kind: &str) -> Act {
     match kind {
         CHANNEL_PROPOSAL | CHANNEL_COMMITS => Act::DecideChannelInstructions,
         _ => Act::DecideForHeads,
     }
+}
+
+/// Whether a request of the kind `kind` is about a channel (decided by its leads and the heads).
+fn of_a_channel(kind: &str) -> bool {
+    power_for(kind) == Act::DecideChannelInstructions
 }
 
 /// One decision or write at a time on the proposals and workspace instructions, from the check of the file to the
@@ -183,10 +202,15 @@ pub(crate) static PROPOSALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 /// One decision at a time on held commits, from the check of their branch to the record of what was done.
 static HELD_COMMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The condition on `agent_requests r` that keeps one card per request: its first card while it is there, else the copy
+/// with the lowest id (cards moved out of a channel keep their request's id, which was the card gone from it).
+pub(crate) const ONE_CARD: &str = "r.message_id = (SELECT o.message_id FROM agent_requests o WHERE o.request_id = r.request_id
+     ORDER BY o.message_id = o.request_id DESC, o.message_id LIMIT 1)";
+
 /// A request's card as it is posted: its kind, the tool, the action in words, exactly what (the summary), who decides,
 /// what the card's text shows of it, for a proposal the file it replaces (none if there is none) and the whole new
-/// version, kept as shown, whether it replaces an earlier waiting proposal and whether the two clashed, and whether it
-/// is Polybius's own (held commits), not the agent's.
+/// version, kept as shown, whether it replaces an earlier waiting proposal and whether the two clashed, whether it is
+/// Polybius's own (held commits), not the agent's, and the channel it is about, for a channel's.
 struct Card<'a> {
     kind: &'a str,
     tool: &'a str,
@@ -198,12 +222,45 @@ struct Card<'a> {
     replaces_waiting: bool,
     replaced_clashed: bool,
     by_polybius: bool,
+    subject: Option<Id>,
 }
 
 /// How many lines a proposal adds and removes, as its card says it.
 fn lines_changed(diff: &crate::instructions::Diff) -> String {
     let lines = |n: usize| if n == 1 { "1 line".to_owned() } else { format!("{n} lines") };
     format!("\n({} added, {} removed: the card shows them.)\n", lines(diff.added), lines(diff.removed))
+}
+
+/// What every copy of a request says of who is asked: each person in their own conversation with the agent, and the
+/// first to decide decides for all.
+fn asked_each(who: &str) -> String {
+    format!("\n{who} asked, each here: whoever decides first decides for all.")
+}
+
+/// The people who decide what the heads decide: the workspace's heads, in the order they joined.
+async fn heads_asked(db: &Db) -> ApiResult<Vec<User>> {
+    Ok(crate::access::heads(db).await?.into_iter().filter(|u| !u.is_agent).collect())
+}
+
+/// The people who decide what is `channel`'s: its leads, then the workspace's heads, each once (people only).
+async fn leads_and_heads(db: &Db, channel: &Channel) -> ApiResult<Vec<User>> {
+    let users = crate::auth::all_users(db).await?;
+    let mut asked: Vec<User> = users.iter().filter(|u| !u.is_agent && access::leads(channel, u.id)).cloned().collect();
+    for user in users {
+        if !user.is_agent && access::workspace_role(&user) == Role::Head && !asked.iter().any(|a| a.id == user.id) {
+            asked.push(user);
+        }
+    }
+    Ok(asked)
+}
+
+/// Who a request of the kind `kind` waits on now (`subject`: the channel it is about, for a channel's): the heads, or
+/// the channel's leads and the heads. (Questions wait on the people they name, kept with their cards.)
+pub(crate) async fn deciders_now(db: &Db, kind: &str, subject: Option<&Channel>) -> ApiResult<Vec<User>> {
+    match subject.filter(|c| of_a_channel(kind) && c.kind == ChannelKind::Channel) {
+        Some(channel) => leads_and_heads(db, channel).await,
+        None => heads_asked(db).await,
+    }
 }
 
 /// Posts a card proposing a new version of the workspace's instructions (`base`: the file as it is, none if there is
@@ -240,45 +297,34 @@ pub(crate) async fn propose_locked(
         replaces_waiting: !replaced.replaced.is_empty(),
         replaced_clashed: replaced.clashed,
         by_polybius: false,
-    };
-    let heads = crate::access::heads(&state.db).await?;
-    let from = match place.channel.kind {
-        ChannelKind::Channel => format!(" (asked by {} in #{})", place.asker.display_name, place.channel.name),
-        ChannelKind::Direct => format!(" (asked by {})", place.asker.display_name),
+        subject: None,
     };
     let body = format!(
-        "May I {}?{from}{}\nEvery head is asked, each here: whoever decides first decides for all.",
+        "May I {}?{}{}{}",
         lowercase_first(&action),
-        card.shown
+        asked_from(place),
+        card.shown,
+        asked_each("Every head is")
     );
-    let mut first = None;
-    let mut posted: Vec<(Id, Id)> = Vec::new();
-    for head in &heads {
-        let direct = {
-            let _gate = state.writes.lock().await;
-            crate::chat::direct_between(state, head.id, place.agent.id).await
-        };
-        match direct {
-            Ok((direct, _)) => match record(state, &direct, None, place, &body, first, &card).await {
-                Ok(id) => {
-                    first = first.or(Some(id));
-                    posted.push((direct.id, id));
-                }
-                Err(e) => tracing::error!("Could not ask head {} about the agent's proposal: {e}", head.id),
-            },
-            Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
-        }
-    }
-    let id = first.ok_or(ApiError::Internal)?;
+    let (id, posted) = post_copies(state, place, &heads_asked(&state.db).await?, &body, &card).await?;
     replaced.settle(state, &posted).await;
     Ok(id)
 }
 
+/// Who asked for the work a card comes from, and where, as the card says it: ` (asked by Ada in #general)`.
+fn asked_from(place: &Place) -> String {
+    match place.channel.kind {
+        ChannelKind::Channel => format!(" (asked by {} in #{})", place.asker.display_name, place.channel.name),
+        ChannelKind::Direct => format!(" (asked by {})", place.asker.display_name),
+    }
+}
+
 /// Posts a card proposing a new version of the channel `channel`'s own instructions (its repository's `AGENTS.md`;
-/// `base`: the file as it is on its main branch, none if there is none; `content`: the whole new version), in that
-/// channel, for its leads and the workspace's heads to decide, whenever one does. It takes the place of the agent's own
-/// proposal for that file still waiting, if any, carrying its changes (see `replacing`). (`place`: where the work was
-/// asked, where the agent is told what became of it.) Answers the request's id.
+/// `base`: the file as it is on its main branch, none if there is none; `content`: the whole new version), for its
+/// leads and the workspace's heads to decide, whenever one does: in each one's direct conversation with the agent,
+/// every copy one request. It takes the place of the agent's own proposal for that file still waiting, if any,
+/// carrying its changes (see `replacing`). (`place`: where the work was asked, where the agent is told what became of
+/// it.) Answers the request's id.
 #[cfg(test)]
 pub async fn propose_for_channel(
     state: &AppState,
@@ -303,7 +349,7 @@ pub(crate) async fn propose_for_channel_locked(
     let replaced = replacing(state, CHANNEL_PROPOSAL, place, Some(channel.id), base, content).await?;
     let content = replaced.content.as_str();
     let diff = crate::instructions::diff(base.unwrap_or_default(), content);
-    let action = format!("Change this channel's {}", crate::work::INSTRUCTIONS);
+    let action = format!("Change #{}'s {}", channel.name, crate::work::INSTRUCTIONS);
     let card = Card {
         kind: CHANNEL_PROPOSAL,
         tool: crate::work::INSTRUCTIONS,
@@ -315,21 +361,17 @@ pub(crate) async fn propose_for_channel_locked(
         replaces_waiting: !replaced.replaced.is_empty(),
         replaced_clashed: replaced.clashed,
         by_polybius: false,
+        subject: Some(channel.id),
     };
-    let leads: Vec<String> = crate::auth::all_users(&state.db)
-        .await?
-        .iter()
-        .filter(|u| access::leads(channel, u.id))
-        .map(|u| format!("@{}", u.username))
-        .collect();
-    let who = if leads.is_empty() { "The channel's leads".to_owned() } else { leads.join(", ") };
     let body = format!(
-        "{who}: may I {}?{}\nOnly the channel's leads and the workspace's heads can approve or deny it, in Polybius.",
+        "May I {}?{}{}{}",
         lowercase_first(&action),
-        card.shown
+        asked_from(place),
+        card.shown,
+        asked_each(&format!("#{}'s leads and the workspace's heads are", channel.name))
     );
-    let id = record(state, channel, None, place, &body, None, &card).await?;
-    replaced.settle(state, &[(channel.id, id)]).await;
+    let (id, posted) = post_copies(state, place, &leads_and_heads(&state.db, channel).await?, &body, &card).await?;
+    replaced.settle(state, &posted).await;
     Ok(id)
 }
 
@@ -377,11 +419,13 @@ async fn replacing(
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT r.request_id, p.base, p.content FROM agent_requests r
-                 JOIN instructions_proposals p ON p.request_id = r.request_id JOIN messages m ON m.id = r.message_id
-                 WHERE r.message_id = r.request_id AND r.kind = ?1 AND r.agent_id = ?2 AND r.state = 'pending'
-                   AND (?3 IS NULL OR m.channel_id = ?3)
-                 ORDER BY r.created_at, r.message_id",
+                format!(
+                    "SELECT r.request_id, p.base, p.content FROM agent_requests r
+                     JOIN instructions_proposals p ON p.request_id = r.request_id
+                     WHERE {ONE_CARD} AND r.kind = ?1 AND r.agent_id = ?2 AND r.state = 'pending'
+                       AND (?3 IS NULL OR r.channel_id = ?3)
+                     ORDER BY r.created_at, r.message_id"
+                ),
                 (kind, place.agent.id, channel),
             )
             .await?;
@@ -411,14 +455,18 @@ async fn replacing(
     Ok(Replacing { content: carried, replaced: waiting.into_iter().map(|(id, _, _)| id).collect(), clashed, said })
 }
 
-/// Posts the card of commits held for their authorship (see `work::authorship`; `action`: its title, `summary`: what
-/// is kept of them, `text`: what it says of them), as Polybius's, for a head to decide: where the work was asked
-/// (`place`), mentioning the heads in that conversation, and if none is, a copy in each head's own conversation with the
-/// agent too. It waits until a head decides. Answers its id.
-pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary: &str, text: &str) -> ApiResult<Id> {
-    let channel = crate::chat::channel_by_id(&state.db, place.channel.id).await?.unwrap_or_else(|| place.channel.clone());
-    let heads = crate::access::heads(&state.db).await?;
-    let heads_here: Vec<&User> = heads.iter().filter(|a| channel.members.contains(&a.id)).collect();
+/// Posts the card of commits held for their authorship in `channel` (see `work::authorship`; `action`: its title,
+/// `summary`: what is kept of them, `text`: what it says of them), as Polybius's, for a head to decide: in each head's
+/// direct conversation with the agent, every copy one request. It waits until a head decides. (`place`: where the work
+/// was asked, where the agent is told what became of it.) Answers its id.
+pub async fn hold_commits(
+    state: &AppState,
+    place: &Place,
+    channel: &Channel,
+    action: &str,
+    summary: &str,
+    text: &str,
+) -> ApiResult<Id> {
     let card = Card {
         kind: AUTHORSHIP,
         tool: "git",
@@ -430,38 +478,17 @@ pub async fn hold_commits(state: &AppState, place: &Place, action: &str, summary
         replaces_waiting: false,
         replaced_clashed: false,
         by_polybius: true,
+        subject: Some(channel.id),
     };
-    let body = if heads_here.is_empty() {
-        format!("{text}\nOnly a head can approve or deny it, in Polybius.")
-    } else {
-        let who = heads_here.iter().map(|a| format!("@{}", a.username)).collect::<Vec<_>>().join(", ");
-        format!("{who}: {text}\nOnly a head can approve or deny it, in Polybius.")
-    };
-    let id = record(state, &channel, place.thread_root, place, &body, None, &card).await?;
-    if heads_here.is_empty() {
-        let body = format!("{text}\nApprove or deny it here.");
-        for head in &heads {
-            let direct = {
-                let _gate = state.writes.lock().await;
-                crate::chat::direct_between(state, head.id, place.agent.id).await
-            };
-            match direct {
-                Ok((direct, _)) => {
-                    if let Err(e) = record(state, &direct, None, place, &body, Some(id), &card).await {
-                        tracing::error!("Could not ask head {} about the agent's held commits: {e}", head.id);
-                    }
-                }
-                Err(e) => tracing::error!("Could not open head {}'s conversation with the agent: {e}", head.id),
-            }
-        }
-    }
-    Ok(id)
+    let body = format!("{text}{}", asked_each("Every head is"));
+    Ok(post_copies(state, place, &heads_asked(&state.db).await?, &body, &card).await?.0)
 }
 
-/// Posts the card of commits held only for the instructions they change (see `work::authorship`; `action`: its
-/// title, `summary`: what is kept of them, `text`: what it says of them), as Polybius's, in `channel`, mentioning its
-/// leads, for them and the workspace's heads to decide, as a proposal for its instructions is (`place`: where the work
-/// was asked, where the agent is told what became of it). It waits until one decides. Answers its id.
+/// Posts the card of commits held in `channel` only for the instructions they change (see `work::authorship`;
+/// `action`: its title, `summary`: what is kept of them, `text`: what it says of them), as Polybius's, for its leads and
+/// the workspace's heads to decide, as a proposal for its instructions is: in each one's direct conversation with the
+/// agent (`place`: where the work was asked, where the agent is told what became of it). It waits until one decides.
+/// Answers its id.
 pub async fn hold_instructions_commits(
     state: &AppState,
     place: &Place,
@@ -481,25 +508,21 @@ pub async fn hold_instructions_commits(
         replaces_waiting: false,
         replaced_clashed: false,
         by_polybius: true,
+        subject: Some(channel.id),
     };
-    let leads: Vec<String> = crate::auth::all_users(&state.db)
-        .await?
-        .iter()
-        .filter(|u| access::leads(channel, u.id))
-        .map(|u| format!("@{}", u.username))
-        .collect();
-    let said = format!("{text}\nOnly the channel's leads and the workspace's heads can approve or deny it, in Polybius.");
-    let body = if leads.is_empty() { said } else { format!("{}: {said}", leads.join(", ")) };
-    record(state, channel, None, place, &body, None, &card).await
+    let body = format!("{text}{}", asked_each(&format!("#{}'s leads and the workspace's heads are", channel.name)));
+    Ok(post_copies(state, place, &leads_and_heads(&state.db, channel).await?, &body, &card).await?.0)
 }
 
-/// The cards of held commits (their first card each), with their state and what is kept of them, oldest first.
+/// The cards of held commits (one card each), with their state and what is kept of them, oldest first.
 pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, String)>> {
     let conn = db.conn().await;
     let mut rows = conn
         .query(
-            "SELECT r.request_id, r.state, r.summary FROM agent_requests r JOIN messages m ON m.id = r.message_id
-             WHERE r.kind IN (?1, ?2) AND r.message_id = r.request_id ORDER BY m.created_at",
+            format!(
+                "SELECT r.request_id, r.state, r.summary FROM agent_requests r
+                 WHERE r.kind IN (?1, ?2) AND {ONE_CARD} ORDER BY r.created_at, r.request_id"
+            ),
             [AUTHORSHIP, CHANNEL_COMMITS],
         )
         .await?;
@@ -510,39 +533,60 @@ pub(crate) async fn held_commits_cards(db: &Db) -> ApiResult<Vec<(Id, String, St
     Ok(cards)
 }
 
-/// Writes one card of a request (`of`: the request it is a copy of) in `channel`, in the thread `thread_root` if it is
-/// still there, made where the agent works (`asked`: the agent, for whom, where), and tells the conversation's members
-/// (with notifications). A proposal's versions are kept with its first card. Answers the card's id.
-async fn record(
+/// Posts a request's card in the agent's direct conversation with each of `targets` (opened if need be), every copy
+/// one request (its id, the first copy's), and never anywhere else: a request is between the agent and the people it
+/// waits on. Answers the request's id and each copy, `(conversation, card)`.
+async fn post_copies(
     state: &AppState,
-    channel: &Channel,
-    thread_root: Option<Id>,
-    asked: &Place,
+    place: &Place,
+    targets: &[User],
     body: &str,
-    of: Option<Id>,
     card: &Card<'_>,
-) -> ApiResult<Id> {
+) -> ApiResult<(Id, Vec<(Id, Id)>)> {
+    let mut first = None;
+    let mut posted: Vec<(Id, Id)> = Vec::new();
+    for target in targets {
+        let direct = {
+            let _gate = state.writes.lock().await;
+            crate::chat::direct_between(state, target.id, place.agent.id).await
+        };
+        match direct {
+            Ok((direct, _)) => match record(state, &direct, place, body, first, card).await {
+                Ok(id) => {
+                    first = first.or(Some(id));
+                    posted.push((direct.id, id));
+                }
+                Err(e) => tracing::error!("Could not ask {} about the agent's request: {e}", target.username),
+            },
+            Err(e) => tracing::error!("Could not open {}'s conversation with the agent: {e}", target.username),
+        }
+    }
+    match first {
+        Some(id) => Ok((id, posted)),
+        None if targets.is_empty() => Err(ApiError::Conflict("There is no one to ask: no person decides this now.".into())),
+        None => Err(ApiError::Internal),
+    }
+}
+
+/// Writes one card of a request (`of`: the request it is a copy of) in the direct conversation `channel`, made where
+/// the agent works (`asked`: the agent, for whom, where), and tells the conversation's members (with notifications). A
+/// proposal's versions are kept with its first card. Answers the card's id.
+async fn record(state: &AppState, channel: &Channel, asked: &Place, body: &str, of: Option<Id>, card: &Card<'_>) -> ApiResult<Id> {
     let agent = &asked.agent;
     let body: String = body.chars().take(crate::chat::MAX_BODY).collect();
-    let (message_id, thread_root) = {
-        // From the check to the insert, the thread cannot be deleted.
+    let message_id = {
         let _gate = state.writes.lock().await;
-        let thread_root = match thread_root {
-            Some(root) => {
-                crate::chat::message_by_id(&state.db, root).await?.filter(|m| m.channel_id == channel.id).map(|_| root)
-            }
-            None => None,
-        };
         let conn = state.db.conn().await;
         let created = now();
         let polybius = card.by_polybius.then_some(crate::chat::BY_POLYBIUS);
-        let row = crate::chat::NewRow { thread_root, push: polybius, ..crate::chat::NewRow::new(channel.id, agent.id, &body) };
+        let row = crate::chat::NewRow { push: polybius, ..crate::chat::NewRow::new(channel.id, agent.id, &body) };
         let message_id = crate::chat::insert_message(&conn, row).await?;
         let request_id = of.unwrap_or(message_id);
         conn.execute(
             "INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
-                                         agent_id, asked_by, asked_in, asked_thread, replaces_waiting, replaced_clashed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                         agent_id, asked_by, asked_in, asked_thread, replaces_waiting, replaced_clashed,
+                                         channel_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             (
                 message_id,
                 request_id,
@@ -558,6 +602,7 @@ async fn record(
                 asked.thread_root,
                 i64::from(card.replaces_waiting),
                 i64::from(card.replaced_clashed),
+                card.subject,
             ),
         )
         .await?;
@@ -568,14 +613,10 @@ async fn record(
             )
             .await?;
         }
-        (message_id, thread_root)
+        message_id
     };
     let message = crate::chat::message_by_id(&state.db, message_id).await?.ok_or(ApiError::Internal)?;
-    let root = match thread_root {
-        Some(root) => crate::chat::message_by_id(&state.db, root).await?,
-        None => None,
-    };
-    state.live.send(crate::chat::audience(channel), Event::MessagePosted { message: message.clone(), root });
+    state.live.send(crate::chat::audience(channel), Event::MessagePosted { message: message.clone(), root: None });
     if card.by_polybius {
         let polybius = User { display_name: "Polybius".to_owned(), ..agent.clone() };
         crate::push::notify(state, channel, &message, &polybius);
@@ -632,16 +673,24 @@ async fn settle_replaced(db: &Db, old_request: Id, posted: &[(Id, Id)], clashed:
     Ok(settled)
 }
 
-/// Records a request's outcome (`allowed`, `denied`, `outdated` for a proposal or held commits, or `replaced` for a
-/// proposal a newer one took the place of), by `by` if someone decided, unless it has one already, and says it at the
-/// end of each of its cards' texts (what transcripts and notifications read): `said`, else the usual words. Answers
-/// whether this was it: the first decision wins.
-async fn settle_saying(db: &Db, id: Id, outcome: &str, by: Option<&User>, said: Option<String>) -> ApiResult<bool> {
+/// Records a request's outcome (`allowed`, `denied`, `outdated` for a proposal or held commits, `replaced` for a
+/// proposal a newer one took the place of, or `answered` for questions, with what they gave, `result`), by `by` if
+/// someone decided, unless it has one already, and says it at the end of each of its cards' texts (what transcripts
+/// and notifications read): `said`, else the usual words. Answers whether this was it: the first decision wins.
+async fn settle_saying(
+    db: &Db,
+    id: Id,
+    outcome: &str,
+    by: Option<&User>,
+    said: Option<String>,
+    result: Option<&str>,
+) -> ApiResult<bool> {
     let conn = db.conn().await;
     let changed = conn
         .execute(
-            "UPDATE agent_requests SET state = ?1, decided_by = ?2, decided_at = ?3 WHERE request_id = ?4 AND state = 'pending'",
-            (outcome, by.map(|u| u.id), now(), id),
+            "UPDATE agent_requests SET state = ?1, decided_by = ?2, decided_at = ?3, result = COALESCE(?5, result)
+             WHERE request_id = ?4 AND state = 'pending'",
+            (outcome, by.map(|u| u.id), now(), id, result),
         )
         .await?;
     if changed == 0 {
@@ -668,7 +717,7 @@ async fn recorded(db: &Db, id: Id) -> ApiResult<Option<(String, Option<String>)>
     let mut rows = conn
         .query(
             "SELECT r.state, u.display_name FROM agent_requests r LEFT JOIN users u ON u.id = r.decided_by
-             WHERE r.message_id = ?1",
+             WHERE r.request_id = ?1 LIMIT 1",
             [id],
         )
         .await?;
@@ -700,70 +749,346 @@ async fn retell(state: &AppState, id: Id) {
     }
 }
 
-/// Gives the messages that are requests' cards their request.
+/// A request found by the id of any of its cards, or its own: its id and its kind.
+struct Found {
+    request: Id,
+    kind: String,
+}
+
+/// The request `id` is a card of (or is), if any.
+async fn resolve(db: &Db, id: Id) -> ApiResult<Option<Found>> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT request_id, kind FROM agent_requests WHERE message_id = ?1 OR request_id = ?1 LIMIT 1",
+            [id],
+        )
+        .await?;
+    Ok(match rows.next().await? {
+        Some(row) => Some(Found { request: row.id(0)?, kind: row.get(1)? }),
+        None => None,
+    })
+}
+
+/// The channel a request of a channel's kind is about, while it exists: the channel a proposal is for, the channel
+/// commits are held in. (None for the other kinds.)
+async fn subject(db: &Db, request: Id, kind: &str) -> ApiResult<Option<Channel>> {
+    if !of_a_channel(kind) && kind != AUTHORSHIP {
+        return Ok(None);
+    }
+    let (kept, summary, card_in): (Option<Id>, String, Id) = {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!(
+                    "SELECT r.channel_id, r.summary, m.channel_id FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                     WHERE r.request_id = ?1 AND {ONE_CARD}"
+                ),
+                [request],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else { return Ok(None) };
+        (row.id_if_any(0)?, row.get(1)?, row.id(2)?)
+    };
+    // (Kept since requests knew it; before, a proposal's card was in the channel, and held commits name theirs.)
+    let id = match kept {
+        Some(id) => id,
+        None if kind == CHANNEL_PROPOSAL => card_in,
+        None => match serde_json::from_str::<crate::work::authorship::Held>(&summary) {
+            Ok(held) => held.channel,
+            Err(_) => return Ok(None),
+        },
+    };
+    Ok(crate::chat::channel_by_id(db, id).await?.filter(|c| c.kind == ChannelKind::Channel))
+}
+
+/// The people a request's cards wait on (each card's conversation's person, its agent aside), each once, by id and
+/// name, in the order their cards were posted.
+pub(crate) async fn targets(db: &Db, request: Id) -> ApiResult<Vec<(Id, String)>> {
+    Ok(targets_of(db, &[request]).await?.into_iter().map(|(_, _, user, name)| (user, name)).collect())
+}
+
+/// The cards of the requests `requests` in direct conversations, each with its request and its person (by id and
+/// name), in the order they were posted, each person once per request.
+async fn targets_of(db: &Db, requests: &[Id]) -> ApiResult<Vec<(Id, Id, Id, String)>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; requests.len()].join(", ");
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT r.request_id, r.message_id, u.id, u.display_name FROM agent_requests r
+                 JOIN messages m ON m.id = r.message_id JOIN channels c ON c.id = m.channel_id
+                 JOIN members mb ON mb.channel_id = c.id JOIN users u ON u.id = mb.user_id
+                 WHERE c.kind = 'direct' AND u.is_agent = 0 AND r.request_id IN ({placeholders})
+                 ORDER BY m.created_at, r.message_id"
+            ),
+            turso::params_from_iter(requests.iter().copied()),
+        )
+        .await?;
+    let mut found: Vec<(Id, Id, Id, String)> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let (request, card, user): (Id, Id, Id) = (row.id(0)?, row.id(1)?, row.id(2)?);
+        if !found.iter().any(|&(r, _, u, _)| r == request && u == user) {
+            found.push((request, card, user, row.get(3)?));
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `user` may decide (or answer) the request `request` of the kind `kind`, as it stands (`state_now`): only
+/// while it waits, never an agent, nor on a card of a kind no longer made; questions by one of their people, the rest by
+/// whoever holds the power its kind asks (a head; for a channel's, also a lead of the channel it is about).
+async fn may_decide(db: &Db, user: &User, request: Id, kind: &str, state_now: &str) -> ApiResult<bool> {
+    if state_now != "pending" || user.is_agent || retired(kind) {
+        return Ok(false);
+    }
+    if kind == QUESTIONS {
+        return Ok(targets(db, request).await?.iter().any(|&(id, _)| id == user.id));
+    }
+    let subject = if of_a_channel(kind) { subject(db, request, kind).await? } else { None };
+    Ok(access::may(&access::Standing::of(user), power_for(kind), subject.as_ref()))
+}
+
+/// The request `id` is a card of (or is), by its own id, if there is one.
+pub(crate) async fn request_of(db: &Db, id: Id) -> ApiResult<Option<Id>> {
+    Ok(resolve(db, id).await?.map(|found| found.request))
+}
+
+/// The whole of a request, for its agent's `requests` tool (`users`: everyone, to name who picked what): who decides it,
+/// the channel it is about, and what it holds: a proposal's changes, held commits as their card shows them, questions
+/// with their prepared answers and, once answered, the answer, or while they wait, what is picked so far and by whom.
+pub(crate) async fn whole(db: &Db, request: &late::Kept, users: &[User]) -> ApiResult<serde_json::Map<String, Value>> {
+    let mut shown = serde_json::Map::new();
+    shown.insert("action".into(), Value::from(request.action.clone()));
+    if let Some(channel) = subject(db, request.id, &request.kind).await? {
+        shown.insert("channel".into(), Value::from(format!("#{}", channel.name)));
+    }
+    match request.kind.as_str() {
+        TERMINAL => {}
+        AUTHORSHIP | CHANNEL_COMMITS => {
+            if let Ok(held) = serde_json::from_str::<crate::work::authorship::Held>(&request.summary) {
+                shown.insert("held".into(), serde_json::to_value(held.shown()).unwrap_or_default());
+            }
+        }
+        QUESTIONS => {
+            let Some(asked) = questions::Asked::kept(&request.summary) else { return Ok(shown) };
+            shown.insert("title".into(), Value::from(asked.title.clone()));
+            shown.insert("questions".into(), serde_json::to_value(&asked.questions).unwrap_or_default());
+            let answers: Option<Vec<Vec<u32>>> = request.result.as_deref().and_then(|r| serde_json::from_str(r).ok());
+            if let Some(answers) = answers.filter(|_| request.state == ANSWERED) {
+                let answer: Vec<Value> = (0..asked.questions.len())
+                    .map(|i| {
+                        let picked = asked.picked_words(i, answers.get(i).map(Vec::as_slice).unwrap_or_default());
+                        serde_json::json!({ "question": i, "picked": picked })
+                    })
+                    .collect();
+                shown.insert("answer".into(), Value::from(answer));
+            } else if request.state == "pending" {
+                let picks = questions::picks_of(db, &[request.id]).await?;
+                let so_far: Vec<Value> = picks
+                    .iter()
+                    .map(|(_, question, picked, by)| {
+                        let i = usize::try_from(*question).unwrap_or(usize::MAX);
+                        let name = users.iter().find(|u| u.id == *by).map(|u| u.display_name.clone());
+                        serde_json::json!({ "question": question, "picked": asked.picked_words(i, picked), "by": name })
+                    })
+                    .collect();
+                shown.insert("picked_so_far".into(), Value::from(so_far));
+            }
+        }
+        _ => {
+            shown.insert("summary".into(), Value::from(request.summary.clone()));
+        }
+    }
+    Ok(shown)
+}
+
+/// Gives the messages that are requests' cards their request, each as its card's person sees it (whether they may
+/// decide it: see `for_viewer` for anyone else).
 pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
     if messages.is_empty() {
         return Ok(());
     }
     let ids: Vec<turso::Value> = messages.iter().map(|m| m.id.into()).collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
-    let conn = db.conn().await;
-    let mut rows = conn
-        .query(
-            format!(
-                "SELECT r.message_id, r.request_id, r.tool, r.action, r.summary, r.deciders, r.state, u.display_name,
-                        r.decided_at, r.kind, r.replaced_by, r.replaced_by_clashed, r.replaces_waiting, r.replaced_clashed
-                 FROM agent_requests r LEFT JOIN users u ON u.id = r.decided_by WHERE r.message_id IN ({placeholders})"
-            ),
-            turso::params_from_iter(ids),
-        )
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let message_id = row.id(0)?;
-        let summary: String = row.get(4)?;
-        let kind: String = row.get(9)?;
-        // (A terminal's read keeps which terminal, how much and why, together: the card shows each. Held commits keep
-        // what the card shows of them, and what Polybius needs to bring them in.)
-        let (summary, terminal, authorship) = if kind == TERMINAL {
-            let kept: Value = serde_json::from_str(&summary).unwrap_or_default();
-            let read = TerminalRead {
-                session: kept["session"].as_str().unwrap_or_default().to_owned(),
-                lines: kept["lines"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
-                ended: kept["ended"].as_bool().unwrap_or(false),
+    let mut cards: Vec<(Id, PermissionRequest, Option<String>)> = Vec::new();
+    {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!(
+                    "SELECT r.message_id, r.request_id, r.tool, r.action, r.summary, r.deciders, r.state, u.display_name,
+                            r.decided_at, r.kind, r.replaced_by, r.replaced_by_clashed, r.replaces_waiting, r.replaced_clashed,
+                            r.result
+                     FROM agent_requests r LEFT JOIN users u ON u.id = r.decided_by WHERE r.message_id IN ({placeholders})"
+                ),
+                turso::params_from_iter(ids),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let summary: String = row.get(4)?;
+            let kind: String = row.get(9)?;
+            // (A terminal's read keeps which terminal, how much and why, together: the card shows each. Held commits
+            // keep what the card shows of them, and what Polybius needs to bring them in. Questions keep theirs.)
+            let (summary, terminal, authorship, questions) = if kind == TERMINAL {
+                let kept: Value = serde_json::from_str(&summary).unwrap_or_default();
+                let read = TerminalRead {
+                    session: kept["session"].as_str().unwrap_or_default().to_owned(),
+                    lines: kept["lines"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                    ended: kept["ended"].as_bool().unwrap_or(false),
+                };
+                (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read), None, Vec::new())
+            } else if kind == AUTHORSHIP || kind == CHANNEL_COMMITS {
+                let held = serde_json::from_str::<crate::work::authorship::Held>(&summary).ok();
+                (String::new(), None, held.map(|held| held.shown()), Vec::new())
+            } else if kind == QUESTIONS {
+                (String::new(), None, None, questions::shown(&summary))
+            } else {
+                (summary, None, None, Vec::new())
             };
-            (kept["reason"].as_str().unwrap_or_default().to_owned(), Some(read), None)
-        } else if kind == AUTHORSHIP || kind == CHANNEL_COMMITS {
-            let held = serde_json::from_str::<crate::work::authorship::Held>(&summary).ok();
-            (String::new(), None, held.map(|held| held.shown()))
-        } else {
-            (summary, None, None)
-        };
-        let request = PermissionRequest {
-            id: row.id(1)?,
-            tool: row.get(2)?,
-            action: row.get(3)?,
-            summary,
-            deciders: row.get(5)?,
-            state: row.get(6)?,
-            decided_by: row.get(7)?,
-            decided_at: row.get(8)?,
-            terminal,
-            authorship,
-            replaced_by: row.id_if_any(10)?,
-            replaced_by_clashed: row.get::<i64>(11)? != 0,
-            replaces_waiting: row.get::<i64>(12)? != 0,
-            replaced_clashed: row.get::<i64>(13)? != 0,
-        };
-        if let Some(message) = messages.iter_mut().find(|m| m.id == message_id) {
+            let request = PermissionRequest {
+                id: row.id(1)?,
+                tool: row.get(2)?,
+                action: row.get(3)?,
+                summary,
+                deciders: row.get(5)?,
+                state: row.get(6)?,
+                decided_by: row.get(7)?,
+                decided_at: row.get(8)?,
+                terminal,
+                authorship,
+                replaced_by: row.id_if_any(10)?,
+                replaced_by_clashed: row.get::<i64>(11)? != 0,
+                replaces_waiting: row.get::<i64>(12)? != 0,
+                replaced_clashed: row.get::<i64>(13)? != 0,
+                kind,
+                targets: Vec::new(),
+                questions,
+                may_decide: false,
+            };
+            cards.push((row.id(0)?, request, row.get(14)?));
+        }
+    }
+    if cards.is_empty() {
+        return Ok(());
+    }
+    let mut requests: Vec<Id> = cards.iter().map(|(_, r, _)| r.id).collect();
+    crate::ids::each_once(&mut requests);
+    let targets = targets_of(db, &requests).await?;
+    let picks = questions::picks_of(db, &requests).await?;
+    let mut people: std::collections::HashMap<Id, Option<User>> = std::collections::HashMap::new();
+    let mut decides: std::collections::HashMap<(Id, Id), bool> = std::collections::HashMap::new();
+    for (card, mut request, result) in cards {
+        request.targets = targets.iter().filter(|t| t.0 == request.id).map(|t| t.3.clone()).collect();
+        if request.kind == QUESTIONS {
+            questions::fill_picked(&mut request, result.as_deref(), &picks);
+        }
+        // (Each card is its conversation's person's: whether they may decide it, as they see it.)
+        if request.state == "pending"
+            && let Some(&(_, _, person, _)) = targets.iter().find(|t| t.1 == card)
+        {
+            let decide = match decides.get(&(request.id, person)) {
+                Some(&decide) => decide,
+                None => {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = people.entry(person) {
+                        entry.insert(crate::auth::user_by_id(db, person).await?);
+                    }
+                    let decide = match people.get(&person).and_then(Option::as_ref) {
+                        Some(user) => may_decide(db, user, request.id, &request.kind, &request.state).await?,
+                        None => false,
+                    };
+                    decides.insert((request.id, person), decide);
+                    decide
+                }
+            };
+            request.may_decide = decide;
+        }
+        if let Some(message) = messages.iter_mut().find(|m| m.id == card) {
             message.permission = Some(request);
         }
     }
     Ok(())
 }
 
+/// Says, on each card among `messages`, whether `viewer` may decide it now (each card is told as its conversation's
+/// person sees it: someone else reading it, an agent say, may not be them).
+pub async fn for_viewer(db: &Db, messages: &mut [Message], viewer: &User) -> ApiResult<()> {
+    for message in messages.iter_mut() {
+        let Some(request) = message.permission.as_mut() else { continue };
+        request.may_decide = may_decide(db, viewer, request.id, &request.kind, &request.state).await?;
+    }
+    Ok(())
+}
+
+/// A request's card as `me` sees it: their own copy if they have one, else any, with whether they may decide it.
+async fn card_for(state: &AppState, request: Id, me: &User) -> ApiResult<Json<PermissionRequest>> {
+    let cards: Vec<(Id, Id)> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT r.message_id, m.channel_id FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                 WHERE r.request_id = ?1 ORDER BY m.created_at, r.message_id",
+                [request],
+            )
+            .await?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next().await? {
+            cards.push((row.id(0)?, row.id(1)?));
+        }
+        cards
+    };
+    let mut chosen = cards.first().map(|&(card, _)| card);
+    for &(card, channel) in &cards {
+        if crate::chat::channel_by_id(&state.db, channel).await?.is_some_and(|c| c.members.contains(&me.id)) {
+            chosen = Some(card);
+            break;
+        }
+    }
+    let card = match chosen {
+        Some(card) => crate::chat::message_by_id(&state.db, card).await?,
+        None => None,
+    };
+    let mut card = card.ok_or(ApiError::Internal)?;
+    for_viewer(&state.db, std::slice::from_mut(&mut card), me).await?;
+    card.permission.map(Json).ok_or(ApiError::Internal)
+}
+
+/// `GET /api/channels/{id}/requests`: the requests' cards still waiting in a conversation (outside threads), oldest
+/// first, each as the one asking sees it: for who may read the conversation, as its messages are.
+pub async fn waiting(
+    State(state): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<polybius_protocol::Named>,
+) -> ApiResult<Json<Vec<Message>>> {
+    let id = id.id(polybius_protocol::Kind::Channel);
+    crate::chat::accessible_channel(&state.db, id, &me).await?;
+    let cards: Vec<Id> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT r.message_id FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                 WHERE m.channel_id = ?1 AND m.thread_root IS NULL AND r.state = 'pending' ORDER BY m.created_at",
+                [id],
+            )
+            .await?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next().await? {
+            cards.push(row.id(0)?);
+        }
+        cards
+    };
+    let mut messages = crate::chat::messages_by_ids(&state.db, &cards).await?;
+    for_viewer(&state.db, &mut messages, &me).await?;
+    Ok(Json(messages))
+}
+
 /// `POST /api/agent/requests/{id}`: someone who may decide it approves or denies what the agent proposed, or commits
-/// held for their authorship, whenever: no request expires. Deciding one of a request's cards decides them all. A card
-/// of a kind no longer made (see `retired`) is decided by no one.
+/// held, whenever: no request expires. `id` is any of its cards, or the request itself, and deciding it decides every
+/// copy. Who may decide does not depend on where a card is (see `may_decide`). A card of a kind no longer made (see
+/// `retired`) is decided by no one; questions are answered, not decided (see `questions::answer`).
 pub async fn decide(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -775,47 +1100,40 @@ pub async fn decide(
 
 /// `decide`, by `me`.
 pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool) -> ApiResult<Json<PermissionRequest>> {
-    let not_found = || ApiError::NotFound("This request does not exist.".into());
-    let (channel_id, kind) = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query(
-                "SELECT m.channel_id, r.kind FROM agent_requests r JOIN messages m ON m.id = r.message_id
-                 WHERE r.message_id = ?1 AND r.request_id = ?1",
-                [id],
-            )
-            .await?;
-        let Some(row) = rows.next().await? else { return Err(not_found()) };
-        (row.id(0)?, row.get::<String>(1)?)
-    };
-    let channel = crate::chat::channel_by_id(&state.db, channel_id).await?;
-    let member = channel.as_ref().is_some_and(|c| c.members.contains(&me.id));
+    let found = resolve(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This request does not exist.".into()))?;
+    let (id, kind) = (found.request, found.kind);
     if me.is_agent {
         return Err(ApiError::Forbidden("An agent never decides what an agent may do.".into()));
-    }
-    let standing = crate::access::standing(&state.db, me).await?;
-    if !reaches(&standing, member) {
-        return Err(not_found());
     }
     if retired(&kind) {
         return Err(ApiError::Conflict("Agents no longer ask for this: the card was retired, and nothing was done.".into()));
     }
-    if !access::may(&standing, power_for(&kind), channel.as_ref()) {
+    if kind == QUESTIONS {
+        return Err(ApiError::BadRequest("Questions are answered, not approved or denied: answer them on the card.".into()));
+    }
+    let subject = subject(&state.db, id, &kind).await?;
+    let standing = crate::access::standing(&state.db, me).await?;
+    if !access::may(&standing, power_for(&kind), subject.as_ref()) {
         return Err(ApiError::Forbidden(access::refusal(power_for(&kind))));
     }
-    // The log says who decided which card (whatever comes of it after).
-    if let Some(channel) = &channel {
-        let decided = if allow { "approved" } else { "denied" };
-        let text = format!("{} {decided} card {id} ({kind}).", me.display_name);
-        crate::logbook::write_in(state, channel, None, crate::logbook::Entry::new(crate::logbook::kind::CARD, &me.display_name, text))
-            .await;
-    }
+    // The log says who decided which card (whatever comes of it after): the channel's it is about, else the workspace's.
+    let decided = if allow { "approved" } else { "denied" };
+    write_down(state, subject.as_ref(), me, format!("{} {decided} card {id} ({kind}).", me.display_name)).await;
     match kind.as_str() {
         PROPOSAL => decide_proposal(state, id, me, allow).await,
-        CHANNEL_PROPOSAL => decide_channel_proposal(state, id, me, allow).await,
+        CHANNEL_PROPOSAL => decide_channel_proposal(state, id, me, allow, subject).await,
         CONDUCT => decide_conduct(state, id, me).await,
         AUTHORSHIP | CHANNEL_COMMITS => decide_held_commits(state, id, me, allow).await,
-        _ => Err(not_found()),
+        _ => Err(ApiError::NotFound("This request does not exist.".into())),
+    }
+}
+
+/// Writes in the log who decided or answered a card (`text`): in the channel's it is about, else the workspace's.
+async fn write_down(state: &AppState, subject: Option<&Channel>, me: &User, text: String) {
+    let entry = crate::logbook::Entry::new(crate::logbook::kind::CARD, &me.display_name, text);
+    match subject {
+        Some(channel) => crate::logbook::write_in(state, channel, None, entry).await,
+        None => crate::logbook::write_workspace(state, entry).await,
     }
 }
 
@@ -824,18 +1142,13 @@ fn retired(kind: &str) -> bool {
     kind == PERMISSION || kind == TERMINAL
 }
 
-/// Whether someone of `standing` reaches a card (`member`: they are in its conversation).
-fn reaches(standing: &access::Standing, member: bool) -> bool {
-    member || access::may(standing, Act::ReachEveryChannel, None)
-}
-
-
 /// Why a request cannot be decided any more: someone did, it no longer applies, or (a card from before requests
 /// waited) it expired.
 async fn decided_already(db: &Db, id: Id) -> ApiError {
     let said = match recorded(db, id).await {
         Ok(Some((state, Some(by)))) if state == "allowed" => format!("{by} approved it already."),
         Ok(Some((state, Some(by)))) if state == "denied" => format!("{by} denied it already."),
+        Ok(Some((state, Some(by)))) if state == ANSWERED => format!("{by} answered it already."),
         Ok(Some((state, _))) if state == REPLACED => "A newer proposal for the same file replaced it.".to_owned(),
         Ok(Some((state, _))) if state == "outdated" => format!(
             "{} changed since it was proposed, and the proposal clashes with the change: it no longer applies.",
@@ -858,9 +1171,12 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT p.base, p.content, r.state, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, m.author_id
-                 FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
-                 JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
+                format!(
+                    "SELECT p.base, p.content, r.state, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread,
+                            COALESCE(r.agent_id, m.author_id)
+                     FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
+                     JOIN messages m ON m.id = r.message_id WHERE r.request_id = ?1 AND {ONE_CARD}"
+                ),
                 [id],
             )
             .await?;
@@ -901,7 +1217,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         )),
         _ => None,
     };
-    if !settle_saying(&state.db, id, outcome, by, said).await? {
+    if !settle_saying(&state.db, id, outcome, by, said, None).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} {outcome} the agent's proposal {id} for {}", me.username, crate::work::INSTRUCTIONS);
@@ -954,37 +1270,46 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         let reached = crate::work::tell_workspace_sessions(state.workspace.id, &changed).await;
         tracing::info!("{reached} session(s) of the agent told that {} changed", crate::work::INSTRUCTIONS);
     }
-    let card = crate::chat::message_by_id(&state.db, id).await?;
-    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
+    card_for(state, id, me).await
 }
 
 /// Someone who may (`me`: one of the channel's leads or a head, checked already) decides a proposal for a channel's own
-/// instructions, its card in that channel, whenever. Approved, the version kept with its card is committed on the
+/// instructions (`channel`: that channel, if it is still there), whenever. Approved, the version kept with its card is committed on the
 /// channel's main branch by `me`; if the file changed since it was proposed, the proposal is merged into it as it is
 /// now (see `instructions::resolve`), and if the two clash it no longer applies (outdated), and the agent is told. The
 /// channel hears what was written. Denied, nothing changes.
-async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
+async fn decide_channel_proposal(
+    state: &AppState,
+    id: Id,
+    me: &User,
+    allow: bool,
+    channel: Option<Channel>,
+) -> ApiResult<Json<PermissionRequest>> {
     use crate::instructions::{Applied, Unwritten};
     let _one = PROPOSALS.lock().await;
-    let (base, content, state_now, channel_id, agent_id) = {
+    let (base, content, state_now, agent_id) = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT p.base, p.content, r.state, m.channel_id, m.author_id
-                 FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
-                 JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?1",
+                format!(
+                    "SELECT p.base, p.content, r.state, COALESCE(r.agent_id, m.author_id)
+                     FROM agent_requests r JOIN instructions_proposals p ON p.request_id = r.request_id
+                     JOIN messages m ON m.id = r.message_id WHERE r.request_id = ?1 AND {ONE_CARD}"
+                ),
                 [id],
             )
             .await?;
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         let base: Option<String> = row.get(0)?;
         let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.id(3)?, row.id(4)?)
+        (base, content, row.get::<String>(2)?, row.id(3)?)
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
     }
-    let channel = crate::chat::channel_by_id(&state.db, channel_id).await?.ok_or(ApiError::Internal)?;
+    let channel =
+        channel.ok_or_else(|| ApiError::Conflict("The channel this proposal is for is gone: nothing can be written.".into()))?;
+    let channel_id = channel.id;
     let agent = crate::auth::user_by_id(&state.db, agent_id).await?.ok_or(ApiError::Internal)?;
     let file = crate::work::INSTRUCTIONS;
     let (outcome, applied) = if allow {
@@ -1016,7 +1341,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
         }
         _ => None,
     };
-    if !settle_saying(&state.db, id, outcome, by, said).await? {
+    if !settle_saying(&state.db, id, outcome, by, said, None).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} {outcome} the agent's proposal {id} for #{}'s {file}", me.username, channel.name);
@@ -1056,8 +1381,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
         };
         crate::ended::notice(state, &channel, &agent, None, &body.into()).await;
     }
-    let card = crate::chat::message_by_id(&state.db, id).await?;
-    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
+    card_for(state, id, me).await
 }
 
 /// A head (`me`, checked already) decides a proposal for the agents' conduct, from before the conduct went into each
@@ -1068,7 +1392,7 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<P
     let said = "Outdated: the agents' conduct is now part of the workspace's AGENTS.md, so nothing changed. Propose a new \
                 version of AGENTS.md instead."
         .to_owned();
-    if !settle_saying(&state.db, id, "outdated", None, Some(said.clone())).await? {
+    if !settle_saying(&state.db, id, "outdated", None, Some(said.clone()), None).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} decided the old proposal {id} for the agents' conduct: outdated", me.username);
@@ -1076,11 +1400,11 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<P
     // (Only told, never woken: nothing follows from it.)
     let told = format!("Your old proposal for the agents' conduct (request {id}) was decided. {said}");
     late::note(state, id, &told, late::Wake::No).await;
-    let card = crate::chat::message_by_id(&state.db, id).await?;
-    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
+    card_for(state, id, me).await
 }
 
-/// The admin (`me`, checked already) decides commits held for their authorship (see `work::authorship`). Approved,
+/// A head (`me`, checked already; for commits held only for the instructions they change, a lead of their channel
+/// too) decides commits held for their authorship (see `work::authorship`). Approved,
 /// they come in as they would have (onto the main branch, or a branch of their own if they clash), unless their branch
 /// changed since (then nothing comes in); denied, they stay on their branch, flagged. The card says which, and where
 /// they went.
@@ -1089,8 +1413,9 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     let _one = HELD_COMMITS.lock().await;
     let (summary, state_now) = {
         let conn = state.db.conn().await;
-        let mut rows =
-            conn.query("SELECT summary, state FROM agent_requests WHERE message_id = ?1 AND request_id = ?1", [id]).await?;
+        let mut rows = conn
+            .query(format!("SELECT r.summary, r.state FROM agent_requests r WHERE r.request_id = ?1 AND {ONE_CARD}"), [id])
+            .await?;
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         (row.get::<String>(0)?, row.get::<String>(1)?)
     };
@@ -1130,7 +1455,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
         conn.execute("UPDATE agent_requests SET summary = ?1 WHERE request_id = ?2", (kept.as_str(), id)).await?;
     }
     let by = (outcome != "outdated").then_some(me);
-    if !settle_saying(&state.db, id, outcome, by, Some(said.clone())).await? {
+    if !settle_saying(&state.db, id, outcome, by, Some(said.clone()), None).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} {outcome} the agent's held commits {id} (branch {branch})", me.username);
@@ -1164,8 +1489,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     if outcome == "outdated" {
         return Err(outdated());
     }
-    let card = crate::chat::message_by_id(&state.db, id).await?;
-    card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
+    card_for(state, id, me).await
 }
 
 #[cfg(test)]
@@ -1173,64 +1497,27 @@ mod tests {
     use super::*;
     use crate::ids::{c, m, u};
 
-    /// The cards waiting for `me`: every request still open that they may decide, oldest first, each as its card (the one
-    /// in a conversation they are in, if one of its cards is, else its first).
+    /// The cards waiting for `me`: the cards still open in their conversations that they may decide or answer, oldest
+    /// first, as they see them.
     async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Message>> {
-        if me.is_agent {
-            return Ok(Vec::new());
-        }
-        let standing = crate::access::standing(&state.db, me).await?;
-        // Each open request's cards: (request, card, its conversation, kind), oldest request first (by its first card),
-        // each request's in the order they were posted.
-        let cards: Vec<(Id, Id, Id, String)> = {
+        let cards: Vec<Id> = {
             let conn = state.db.conn().await;
             let mut rows = conn
                 .query(
-                    "SELECT r.request_id, r.message_id, m.channel_id, r.kind FROM agent_requests r
-                     JOIN messages m ON m.id = r.message_id JOIN messages first ON first.id = r.request_id
-                     WHERE r.state = 'pending' ORDER BY first.created_at, m.created_at",
-                    (),
+                    "SELECT r.message_id FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                     JOIN members b ON b.channel_id = m.channel_id AND b.user_id = ?1 WHERE r.state = 'pending'",
+                    [me.id],
                 )
                 .await?;
             let mut cards = Vec::new();
             while let Some(row) = rows.next().await? {
-                cards.push((row.id(0)?, row.id(1)?, row.id(2)?, row.get(3)?));
+                cards.push(row.id(0)?);
             }
             cards
         };
-        // (request, card shown, whether they are in its conversation)
-        let mut chosen: Vec<(Id, Id, bool)> = Vec::new();
-        let mut channels: std::collections::HashMap<Id, Option<Channel>> = std::collections::HashMap::new();
-        for (request, card, channel, kind) in cards {
-            if retired(&kind) {
-                continue;
-            }
-            if let std::collections::hash_map::Entry::Vacant(entry) = channels.entry(channel) {
-                entry.insert(crate::chat::channel_by_id(&state.db, channel).await?);
-            }
-            let channel = channels.get(&channel).and_then(Option::as_ref);
-            let member = channel.is_some_and(|c| c.members.contains(&me.id));
-            if !access::may(&standing, power_for(&kind), channel) || !reaches(&standing, member) {
-                continue;
-            }
-            match chosen.last_mut() {
-                // (Its first card is already there: one in a conversation they are in takes its place.)
-                Some((last, shown, in_it)) if *last == request => {
-                    if member && !*in_it {
-                        (*shown, *in_it) = (card, true);
-                    }
-                }
-                _ => chosen.push((request, card, member)),
-            }
-        }
-        let mut messages = Vec::new();
-        for (_, card, _) in chosen {
-            if let Some(message) = crate::chat::message_by_id(&state.db, card).await?
-                && message.permission.as_ref().is_some_and(|p| p.state == "pending")
-            {
-                messages.push(message);
-            }
-        }
+        let mut messages = crate::chat::messages_by_ids(&state.db, &cards).await?;
+        for_viewer(&state.db, &mut messages, me).await?;
+        messages.retain(|m| m.permission.as_ref().is_some_and(|p| p.may_decide));
         Ok(messages)
     }
 
@@ -1312,7 +1599,9 @@ mod tests {
 
         // Held commits, which only a head decides, in a channel the head is not in: waiting for the head alone, its card
         // copied into the head's own conversation.
-        let held = hold_commits(&state, &place, "claude/authorship-1", "2 commits attributed to Ada", "commits").await.unwrap();
+        let general = place.channel.clone();
+        let held =
+            hold_commits(&state, &place, &general, "claude/authorship-1", "2 commits attributed to Ada", "commits").await.unwrap();
         let shown = waiting_ids(&ada).await;
         assert_eq!(shown.len(), 1, "{shown:?}");
         let card = crate::chat::message_by_id(&state.db, shown[0]).await.unwrap().unwrap();
@@ -1322,7 +1611,7 @@ mod tests {
         assert!(waiting_ids(&claude).await.is_empty());
 
         // Decided, it waits no more.
-        assert!(settle_saying(&state.db, held, "denied", Some(&ada), None).await.unwrap());
+        assert!(settle_saying(&state.db, held, "denied", Some(&ada), None, None).await.unwrap());
         retell(&state, held).await;
         assert!(waiting_ids(&ada).await.is_empty());
         let _ = std::fs::remove_dir_all(&data);
@@ -1379,7 +1668,7 @@ mod tests {
         // Neither a member (even the one who asked: its card is in the heads' conversations, which he does not see)
         // nor the agent decides it.
         let id = proposed("Be kind.\n", "Be kind.\nBe brief.\n").await;
-        assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::NotFound(_))));
+        assert!(matches!(decide_as(&bo, id, true).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(decide_as(&claude, id, true).await, Err(ApiError::Forbidden(_))));
         assert_eq!((state_of(id).await.as_str(), read().as_str()), ("pending", "Be kind.\n"));
         // A head's approval writes exactly what the card was made with, and keeps the version before.
@@ -1818,13 +2107,22 @@ mod tests {
         };
         let id = proposed(None, "Test with cargo.\n").await;
 
-        // Its card is in the channel, mentioning its leads.
+        // Its cards are in its lead's and the head's own conversations with the agent, none in a channel, mentioning
+        // no one.
         let cards = copies(&state, id).await;
-        assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].1, engine.id);
-        assert!(cards[0].2.starts_with("@bo: may I change this channel's AGENTS.md?"), "{}", cards[0].2);
+        let direct = |who: &User| {
+            let (state, who, claude) = (state.clone(), who.clone(), claude.clone());
+            async move { crate::chat::direct_of(&state.db, claude.id, who.id).await.unwrap().unwrap().id }
+        };
+        assert_eq!(cards.iter().map(|(_, channel, _)| *channel).collect::<Vec<_>>(), [direct(&bo).await, direct(&ada).await]);
+        for (_, _, body) in &cards {
+            assert!(body.starts_with("May I change #engine's AGENTS.md? (asked by Cy in #general)"), "{body}");
+            assert!(body.contains("#engine's leads and the workspace's heads are asked, each here"), "{body}");
+            assert!(!body.contains('@'), "{body}");
+        }
         let card = crate::chat::message_by_id(&state.db, id).await.unwrap().unwrap().permission.unwrap();
-        assert_eq!((card.deciders.as_str(), card.state.as_str()), ("leads", "pending"));
+        assert_eq!((card.deciders.as_str(), card.state.as_str(), card.kind.as_str()), ("leads", "pending", CHANNEL_PROPOSAL));
+        assert_eq!(card.targets, ["Bo", "Ada"]);
         // Waiting for its lead and the head, not for a member of it, nor the agent.
         let waiting = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
@@ -1857,7 +2155,9 @@ mod tests {
         // The head, who is not in the channel, decides one too; then one made on the file as it was, merged with what
         // changed since.
         let edited = proposed(Some("Test with cargo.\n"), "Test with cargo.\nLint with clippy.\n").await;
-        assert_eq!(decide_with(&state, &ada, edited, true).await.unwrap().0.state, "allowed");
+        let adas = copies(&state, edited).await[1].0;
+        assert_ne!(adas, edited, "the head decides from the copy in their own conversation");
+        assert_eq!(decide_with(&state, &ada, adas, true).await.unwrap().0.state, "allowed");
         let apart = proposed(Some("Test with cargo.\n"), "Hello.\nTest with cargo.\n").await;
         let merged = decide_with(&state, &ada, apart, true).await.unwrap().0;
         assert_eq!(merged.state, "allowed");

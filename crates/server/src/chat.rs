@@ -789,13 +789,23 @@ pub async fn remove_member(
 /// The direct conversation between `me` and `other` (`me` alone for notes to self), created the first time. Returns it
 /// and whether it was just created.
 pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(Channel, bool)> {
-    if let Some(existing) = direct_of(&state.db, me, other).await? {
+    let (channel, made) = direct_made(&state.db, me, other).await?;
+    if made {
+        state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    }
+    Ok((channel, made))
+}
+
+/// `direct_between` in the database `db` alone, telling no one: what a start does before anyone is there to hear it
+/// (see `approvals::relocate`).
+pub(crate) async fn direct_made(db: &Db, me: Id, other: Id) -> ApiResult<(Channel, bool)> {
+    if let Some(existing) = direct_of(db, me, other).await? {
         return Ok((existing, false));
     }
     let mut wanted = vec![me, other];
     crate::ids::each_once(&mut wanted);
     let id = {
-        let conn = state.db.conn().await;
+        let conn = db.conn().await;
         let created = now();
         let id = crate::ids::new();
         conn.execute(
@@ -809,8 +819,7 @@ pub async fn direct_between(state: &AppState, me: Id, other: Id) -> ApiResult<(C
         }
         id
     };
-    let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
-    state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
+    let channel = channel_by_id(db, id).await?.ok_or(ApiError::Internal)?;
     Ok((channel, true))
 }
 
@@ -873,15 +882,17 @@ pub async fn list_messages(
         None => None,
     };
     let limit = page.limit.unwrap_or(50);
-    if let Some(at) = page.around {
+    let mut messages = if let Some(at) = page.around {
         let at = position_of(&state.db, at).await?.ok_or_else(|| ApiError::NotFound("This message does not exist.".into()))?;
-        return Ok(Json(messages_around(&state.db, id, thread_root, at, limit).await?));
-    }
-    if let Some(after) = page.after {
-        return Ok(Json(oldest_after(&state.db, id, thread_root, after, limit).await?));
-    }
-    let before = page.before.unwrap_or(Timestamp::MAX);
-    Ok(Json(messages_before(&state.db, id, thread_root, before, limit).await?))
+        messages_around(&state.db, id, thread_root, at, limit).await?
+    } else if let Some(after) = page.after {
+        oldest_after(&state.db, id, thread_root, after, limit).await?
+    } else {
+        messages_before(&state.db, id, thread_root, page.before.unwrap_or(Timestamp::MAX), limit).await?
+    };
+    // (Each card says whether the one reading it may decide it.)
+    crate::approvals::for_viewer(&state.db, &mut messages, &me).await?;
+    Ok(Json(messages))
 }
 
 /// The messages of a place around the message posted at `at` (its place in the order: see `MessageAt`), oldest first:
@@ -922,8 +933,9 @@ pub async fn get_message(
 ) -> ApiResult<Json<Message>> {
     let id = id.id(Kind::Message);
     let gone = || ApiError::NotFound("This message does not exist, or is not in a conversation of yours.".into());
-    let message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
+    let mut message = message_by_id(&state.db, id).await?.ok_or_else(gone)?;
     accessible_channel(&state.db, message.channel_id, &me).await.map_err(|_| gone())?;
+    crate::approvals::for_viewer(&state.db, std::slice::from_mut(&mut message), &me).await?;
     Ok(Json(message))
 }
 
@@ -1602,22 +1614,7 @@ pub async fn delete_message(
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
         }
-        let mut doomed = vec![id];
-        {
-            let conn = state.db.conn().await;
-            let mut rows = conn.query("SELECT id FROM messages WHERE thread_root = ?1", [id]).await?;
-            while let Some(row) = rows.next().await? {
-                doomed.push(row.id(0)?);
-            }
-        }
-        crate::files::delete_for(&state.db, &state.layout.files(), &doomed).await?;
-        crate::comments::forget(&state.db, &doomed).await?;
-        crate::message_edits::forget(&state.db, &doomed).await?;
-        {
-            let conn = state.db.conn().await;
-            conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;
-            conn.execute("DELETE FROM messages WHERE id = ?1", [id]).await?;
-        }
+        remove_message(&state.db, &state.layout.files(), id).await?;
         let root = match message.thread_root {
             Some(root_id) => message_by_id(&state.db, root_id).await?,
             None => None,
@@ -1626,6 +1623,37 @@ pub async fn delete_message(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// Removes the message `id` from the database `db` (the files of `files` holding its attachments), with the replies of
+/// the thread it begins: their attachments, line comments, histories, and the cards of requests they were, then the
+/// messages themselves. Tells no one: the caller does (see `delete_message`). Answers the messages removed.
+pub(crate) async fn remove_message(db: &Db, files: &std::path::Path, id: Id) -> ApiResult<Vec<Id>> {
+    let mut doomed = vec![id];
+    {
+        let conn = db.conn().await;
+        let mut rows = conn.query("SELECT id FROM messages WHERE thread_root = ?1", [id]).await?;
+        while let Some(row) = rows.next().await? {
+            doomed.push(row.id(0)?);
+        }
+    }
+    crate::files::delete_for(db, files, &doomed).await?;
+    crate::comments::forget(db, &doomed).await?;
+    crate::message_edits::forget(db, &doomed).await?;
+    let placeholders = vec!["?"; doomed.len()].join(", ");
+    {
+        let conn = db.conn().await;
+        conn.execute(
+            format!("DELETE FROM agent_requests WHERE message_id IN ({placeholders})"),
+            turso::params_from_iter(doomed.iter().copied()),
+        )
+        .await?;
+        // (The answers picked on questions go with the last of their cards.)
+        conn.execute("DELETE FROM request_picks WHERE request_id NOT IN (SELECT request_id FROM agent_requests)", ()).await?;
+        conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id]).await?;
+    }
+    Ok(doomed)
 }
 
 /// The messages `ids` that are still there, oldest first.

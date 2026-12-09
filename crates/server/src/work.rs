@@ -1758,8 +1758,9 @@ pub(crate) fn asking(who: &str, me: &User, notified: Option<Id>, again: bool, un
 }
 
 /// What the agent is told to do about `message`, `asker`'s, in `place` (`again`: a restart cut its work on it short;
-/// `notified`: a notice told it of the message): what `asking` says, then its branches not on the main branch yet (see `unmerged::told`), then its drafts not
-/// sent yet.
+/// `notified`: a notice told it of the message): what `asking` says, then its tickets, its requests still waiting on
+/// `asker` (see `approvals::late::waiting_on`), its branches not on the main branch yet (see `unmerged::told`), then its
+/// drafts not sent yet.
 pub(crate) async fn ask_for(
     state: &AppState,
     asker: &User,
@@ -1777,7 +1778,18 @@ pub(crate) async fn ask_for(
     let running = crate::bash_gate::still_running(me.id);
     let who = crate::notices::writer(state, asker, message).await;
     let ask = asking(&who, me, notified.then_some(message.id), again, None);
-    [Some(ask), Some(tickets), unmerged, unsent, Some(subagents), running].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    let waiting = match crate::approvals::late::waiting_on(&state.db, me.id, asker).await {
+        Ok(waiting) => waiting,
+        Err(e) => {
+            tracing::warn!("{}'s requests waiting on {} could not be read: {e}", me.username, asker.username);
+            None
+        }
+    };
+    [Some(ask), Some(tickets), waiting, unmerged, unsent, Some(subagents), running]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// What it is given to read: the conversation (or what was said since it last read it, edited messages first), then
