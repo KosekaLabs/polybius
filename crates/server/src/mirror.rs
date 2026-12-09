@@ -20,7 +20,7 @@
 //! out. The heads set the rest (where to, which branches, what is left out, how addresses are rewritten, the texts
 //! replaced, the words that must not go out); a change of the repository turns it off again. Everything is in the
 //! settings table (`mirror:<channel>`, `mirror_published:<channel>`, `mirror_last:<channel>`,
-//! `mirror_exempt:<channel>`); the twins are made in a repository of the channel's own (`Layout::mirror_repository`),
+//! `mirror_exempt:<channel>`, `mirror_trying:<channel>`, `mirror_watched:<channel>`); the twins are made in a repository of the channel's own (`Layout::mirror_repository`),
 //! which remembers what each commit became.
 //!
 //! **The workspace's base.** An organisation usually has one place on a git host, so the heads may give the workspace
@@ -97,11 +97,13 @@ fn last_key(channel: Id) -> String {
     format!("mirror_last:{channel}")
 }
 
-/// The setting that keeps what Polybius last found in the repository a channel publishes to (see `look`).
+/// The setting that keeps what a publication is pushing, from before its push until what went out is recorded: found
+/// still there, the push may have gone through unrecorded (see `own_after_all`).
 fn trying_key(channel: Id) -> String {
-    format!("mirror_trying.{channel}")
+    format!("mirror_trying:{channel}")
 }
 
+/// The setting that keeps what Polybius last found in the repository a channel publishes to (see `look`).
 fn watched_key(channel: Id) -> String {
     format!("mirror_watched:{channel}")
 }
@@ -1054,9 +1056,9 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
     let trying = Published { remote: settings.remote.clone(), at: crate::db::now(), branches: pushing.clone(), earlier: Vec::new() };
     write(state, &trying_key(channel.id), &trying).await.map_err(|e| e.to_string())?;
     push(state, channel.id, &going, &made, &moving).await?;
-    if refused.is_none() {
-        approve().await?;
-    }
+    // (Branches held back for what the scan found leave what they let through approved all the same: it was shown in
+    // the dry run the head or admin published after, and held back, it stops nothing by itself later.)
+    approve().await?;
     let mut branches: Vec<PublishedBranch> = published_here(published.as_ref(), settings)
         .map(|p| p.branches.iter().filter(|b| !moving.contains(&b.name)).cloned().collect())
         .unwrap_or_default();
@@ -1135,6 +1137,7 @@ pub async fn moved(state: &AppState, channel: Id, branches: &[String]) {
 async fn by_itself(state: &AppState, channel_id: Id) {
     let Ok(channel) = hosted(state, channel_id).await else { return };
     let before: Option<MirrorRun> = read(state, &last_key(channel_id)).await;
+    let record = published_of(state, channel_id).await;
     match publish(state, &channel, By::Itself, false, None).await {
         Ok(_) => {}
         Err(problem) => {
@@ -1142,9 +1145,14 @@ async fn by_itself(state: &AppState, channel_id: Id) {
                 return;
             }
             let heads: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
-            let said = words("Polybius did not publish {channel}'s code: {problem}")
-                .with("channel", channel.shown_name())
-                .with("problem", problem);
+            // (Some branches went out, others were held back: it published part of it.)
+            let partly = published_of(state, channel_id).await != record;
+            let said = if partly {
+                words("Polybius published only part of {channel}'s code: {problem}")
+            } else {
+                words("Polybius did not publish {channel}'s code: {problem}")
+            };
+            let said = said.with("channel", channel.shown_name()).with("problem", problem);
             crate::access::tell_people(state, &heads, &said.into()).await;
         }
     }
@@ -1432,8 +1440,11 @@ pub async fn look(state: &AppState, channel: &Channel) {
         let new: Vec<ForeignRef> = now.foreign.iter().filter(|f| !was.contains(f)).cloned().collect();
         if !new.is_empty() {
             let listed = foreign_list(&new);
-            if !before.as_ref().is_some_and(|b| b.untold) {
-                note(state, channel, "Polybius", format!("{remote} holds what Polybius did not push there: {listed}.")).await;
+            // (Written in the log once each: what was found before, though no head could be told of it, was written.)
+            let unwritten: Vec<ForeignRef> = new.iter().filter(|f| !kept.contains(f)).cloned().collect();
+            if !unwritten.is_empty() {
+                let unwritten = foreign_list(&unwritten);
+                note(state, channel, "Polybius", format!("{remote} holds what Polybius did not push there: {unwritten}.")).await;
             }
             let heads: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();
             let said = if going.settings.on {
@@ -1450,7 +1461,8 @@ pub async fn look(state: &AppState, channel: &Channel) {
                 )
             };
             let said = said.with("channel", channel.shown_name()).with("remote", remote.as_str()).with("listed", listed);
-            if crate::access::tell_people(state, &heads, &said.into()).await == 0 {
+            // (A workspace with no head at all has no one to tell: the log says it.)
+            if !heads.is_empty() && crate::access::tell_people(state, &heads, &said.into()).await == 0 {
                 tracing::error!("No head could be told what #{}'s repository on its host holds: told at the next look", channel.name);
                 now.untold = true;
             }

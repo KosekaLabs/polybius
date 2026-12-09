@@ -842,7 +842,7 @@ Expired: nobody answered in time.'
     ALTER TABLE messages ADD COLUMN send_key TEXT;
     CREATE UNIQUE INDEX messages_send_key ON messages(author_id, send_key) WHERE send_key IS NOT NULL;
     "),
-    // The tasks (see `tasks`): what people asked to be done, in ranked lists, a channel's (`channel_id`) or the
+    // The tasks (see `tickets`): what people asked to be done, in ranked lists, a channel's (`channel_id`) or the
     // workspace's (0). An open task has its rank in its list (1 first, no gap); one done or dropped has rank 0, and says
     // how it ended (`outcome`), by whom, when, and the word said on it (`note`). `started_at`: when an agent last took
     // it up (a review before it is closed is one begun since).

@@ -197,10 +197,8 @@ pub async fn set_grant(state: &AppState, user_id: Id, power: &str, on: bool, by:
                 (user_id, power, by, now()),
             )
             .await?;
-            if server {
-                // Any unused recovery link made before this person gained server powers must be invalidated.
-                conn.execute("DELETE FROM recoveries WHERE user_id = ?1 AND used_at IS NULL", [user_id]).await?;
-            }
+            // (A recovery link made before someone gained server powers stays: it is checked again as it is used, and
+            // opens nothing once its maker could not make it any more: `passkeys::recovery_user_conn`.)
         } else {
             conn.execute("DELETE FROM grants WHERE user_id = ?1 AND power = ?2", (user_id, power)).await?;
         }

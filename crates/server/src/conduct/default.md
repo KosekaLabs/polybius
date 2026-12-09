@@ -53,7 +53,7 @@ No change goes live before these steps have passed on the very commit that goes 
 6. **Harmonization:** step back and look at the bigger picture of the repository — see whether files or folders should be renamed, or whether code, components, styles, classes, functions, or documentation designed separately can be unified under one clean shared umbrella. Refactor toward a coherent, unifying whole so the repository stays clean for future changes (then CI again).
 7. **After going live:** check the live thing (it answers, it runs the right version, a quick pass through it), then watch its error log for the next half hour. If anything breaks, roll back at once and tell the people.
 
-Write each step's outcome in the channel's log (`log`): the commit it passed on, what it found, what was changed.
+Write each step's outcome in the channel's log (`log`): the commit it passed on, what it found, what was changed. A step that passed is recorded on a line of its own, `<step>: passed on <commit>` (`Cleanup: passed on 4b7c0d2`): an agent's update of Polybius waits for every step before going live to be recorded so.
 
 ## Projects
 
