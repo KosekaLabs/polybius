@@ -110,7 +110,7 @@ pub(crate) async fn pin_for(state: &AppState, user: &User, channel_id: Id, raw_p
     let repo = state.git.path_of(channel_id);
     let ran = async |args: &[&str]| state.git.run(&repo, args, None, 256).await.is_ok_and(|ran| ran.ok);
     if ran(&["rev-parse", "--verify", "--quiet", "HEAD"]).await && !ran(&["cat-file", "-e", &format!("HEAD:{path}")]).await {
-        return Err(ApiError::BadRequest(format!("`{path}` was not found on #{}'s main branch.", channel.name)));
+        return Err(ApiError::BadRequest(format!("`{path}` was not found on #{}'s main branch.", channel.name).into()));
     }
     {
         let conn = state.db.conn().await;
