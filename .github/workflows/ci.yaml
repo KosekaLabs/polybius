@@ -212,19 +212,28 @@ jobs:
           name: polybius-web-dist
           path: crates/web/dist
 
+      # Playwright at the version the server's own tools carry (`PLAYWRIGHT` in crates/server/src/tools.rs), never
+      # the registry's latest: what fails here then fails the same way on the server, and a new release of it moves
+      # nothing until the tools move with it.
+      - name: Playwright's version
+        id: playwright
+        run: |
+          echo "version=$(sed -n 's/^pub const PLAYWRIGHT: &str = "\(.*\)";/\1/p' crates/server/src/tools.rs)" >> "$GITHUB_OUTPUT"
+
       - name: Cache browser binaries
         uses: actions/cache@v6
         with:
           path: |
             /tmp/pw-browsers
             target/e2e-browser
-          key: browsers-${{ runner.os }}-${{ matrix.engine }}-v1
+          key: browsers-${{ runner.os }}-${{ matrix.engine }}-${{ steps.playwright.outputs.version }}
 
       - name: Install Playwright and browser dependencies
         run: |
           chmod +x target/debug/polybius
           mkdir -p /tmp/pw /tmp/pw-browsers
-          npm --prefix /tmp/pw install --no-save playwright-core
+          test -n "${{ steps.playwright.outputs.version }}"
+          npm --prefix /tmp/pw install --no-save "playwright-core@${{ steps.playwright.outputs.version }}"
           export PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers
           # Chromium is used for passkey sign-up and the second person even on Firefox/WebKit runs.
           /tmp/pw/node_modules/.bin/playwright-core install-deps chromium
@@ -332,19 +341,28 @@ jobs:
           name: polybius-web-dist
           path: crates/web/dist
 
+      # Playwright at the version the server's own tools carry (`PLAYWRIGHT` in crates/server/src/tools.rs), never
+      # the registry's latest: what fails here then fails the same way on the server, and a new release of it moves
+      # nothing until the tools move with it.
+      - name: Playwright's version
+        id: playwright
+        run: |
+          echo "version=$(sed -n 's/^pub const PLAYWRIGHT: &str = "\(.*\)";/\1/p' crates/server/src/tools.rs)" >> "$GITHUB_OUTPUT"
+
       - name: Cache browser binaries
         uses: actions/cache@v6
         with:
           path: |
             /tmp/pw-browsers
             target/e2e-browser
-          key: browsers-${{ runner.os }}-${{ matrix.engine }}-v1
+          key: browsers-${{ runner.os }}-${{ matrix.engine }}-${{ steps.playwright.outputs.version }}
 
       - name: Install Playwright and browser dependencies
         run: |
           chmod +x target/debug/polybius
           mkdir -p /tmp/pw /tmp/pw-browsers
-          npm --prefix /tmp/pw install --no-save playwright-core
+          test -n "${{ steps.playwright.outputs.version }}"
+          npm --prefix /tmp/pw install --no-save "playwright-core@${{ steps.playwright.outputs.version }}"
           export PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers
           /tmp/pw/node_modules/.bin/playwright-core install-deps chromium
           if [ "${{ matrix.engine }}" != "chromium" ]; then
