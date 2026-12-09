@@ -9,6 +9,34 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::i18n::{tr, trf};
 
+/// The readings of one thing, asked close together: each answer is taken unless one asked after it was taken already,
+/// so an older one arriving last never undoes a newer (kept in a `thread_local!`, one for each thing read).
+pub struct Readings {
+    asked: Cell<u64>,
+    taken: Cell<u64>,
+}
+
+impl Readings {
+    pub const fn new() -> Self {
+        Self { asked: Cell::new(0), taken: Cell::new(0) }
+    }
+
+    /// A reading asked now: its number, to give `take` with its answer.
+    pub fn ask(&self) -> u64 {
+        self.asked.set(self.asked.get() + 1);
+        self.asked.get()
+    }
+
+    /// Whether the answer to reading `asked` is to be taken (none asked after it was): it is the one held from now on.
+    pub fn take(&self, asked: u64) -> bool {
+        let newer = self.taken.get() < asked;
+        if newer {
+            self.taken.set(asked);
+        }
+        newer
+    }
+}
+
 /// What went wrong, ready to show the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiError {

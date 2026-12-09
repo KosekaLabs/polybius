@@ -27,18 +27,13 @@ use crate::{api, store::Store};
 const ITEM: &str = "polybius-open-folders-";
 /// The item they were all in before the person and the workspace were in its name.
 const ITEM_BEFORE: &str = "polybius-open-folders";
-/// How long a conversation's folders are kept once its Files stop showing: 90 days.
+/// How long a conversation's folders are kept once its Repo pane stops showing: 90 days.
 const FORGET_AFTER_MS: f64 = 90.0 * 24.0 * 3600.0 * 1000.0;
-/// At most this many conversations, the ones whose Files showed last.
-const MAX_CONVERSATIONS: usize = 100;
-/// The item's size at most, in bytes: the conversations whose Files showed last fill it first. (One conversation at
-/// its fullest fits, so the one in front of the person is always kept.)
-const MAX_BYTES: usize = 64 * 1024;
 
 /// What is open in one conversation's Files.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Opened {
-    /// When its Files last showed, or something in them opened or closed, by this device's clock (milliseconds).
+    /// When its Repo pane last showed, or something in it opened or closed, by this device's clock (milliseconds).
     #[serde(default)]
     seen: f64,
     /// The server's revision of it this device holds (none: never told or heard).
@@ -105,7 +100,8 @@ fn parse(text: Option<&str>) -> Book {
 }
 
 /// Forgets what is not worth keeping: the conversations with nothing to say, those whose Files have not shown for
-/// `FORGET_AFTER_MS`, then, from the one shown longest ago, those past `MAX_CONVERSATIONS` or `MAX_BYTES`.
+/// `FORGET_AFTER_MS`, then, from the one shown longest ago, those past `OpenFolders::MAX_CONVERSATIONS` or
+/// `OpenFolders::MAX_BYTES`.
 fn prune(book: &mut Book, now: f64) {
     for opened in book.values_mut() {
         opened.tree = OpenFolders::tidy(std::mem::take(&mut opened.tree));
@@ -119,7 +115,7 @@ fn prune(book: &mut Book, now: f64) {
     for (at, (key, _)) in by_recency.iter().enumerate() {
         let size = serde_json::to_string(&book[key]).map_or(usize::MAX, |text| text.len()) + key.len() + 4;
         bytes = bytes.saturating_add(size);
-        if at >= MAX_CONVERSATIONS || (at > 0 && bytes > MAX_BYTES) {
+        if at >= OpenFolders::MAX_CONVERSATIONS || (at > 0 && bytes > OpenFolders::MAX_BYTES) {
             book.remove(key);
         }
     }
@@ -417,10 +413,10 @@ mod tests {
     fn the_size_is_capped_from_the_oldest() {
         let now = 1000.0 * DAY;
         // Too many conversations: those shown last stay.
-        let mut book: Book = (0..MAX_CONVERSATIONS + 20).map(|i| (i.to_string(), opened(now - i as f64, &["docs"]))).collect();
+        let mut book: Book = (0..OpenFolders::MAX_CONVERSATIONS + 20).map(|i| (i.to_string(), opened(now - i as f64, &["docs"]))).collect();
         prune(&mut book, now);
-        assert_eq!(book.len(), MAX_CONVERSATIONS);
-        assert!(book.contains_key("0") && !book.contains_key(&MAX_CONVERSATIONS.to_string()));
+        assert_eq!(book.len(), OpenFolders::MAX_CONVERSATIONS);
+        assert!(book.contains_key("0") && !book.contains_key(&OpenFolders::MAX_CONVERSATIONS.to_string()));
         // Too many bytes: the same.
         let full = |seen: f64| Opened {
             seen,
@@ -432,12 +428,12 @@ mod tests {
         let mut book: Book = (0..5).map(|i| (i.to_string(), full(now - f64::from(i)))).collect();
         prune(&mut book, now);
         assert_eq!(book.keys().map(String::as_str).collect::<Vec<_>>(), ["0"]);
-        assert!(serde_json::to_string(&book).unwrap().len() <= MAX_BYTES, "one conversation at its fullest fits");
+        assert!(serde_json::to_string(&book).unwrap().len() <= OpenFolders::MAX_BYTES, "one conversation at its fullest fits");
         // Small ones all fit.
         let mut book: Book = (0..50).map(|i| (i.to_string(), opened(now, &["docs", "docs/old", "notes"]))).collect();
         prune(&mut book, now);
         assert_eq!(book.len(), 50);
-        assert!(serde_json::to_string(&book).unwrap().len() <= MAX_BYTES);
+        assert!(serde_json::to_string(&book).unwrap().len() <= OpenFolders::MAX_BYTES);
     }
 
     // The server's order decides: a revision newer than the one here is taken in, unless a change made here is on its

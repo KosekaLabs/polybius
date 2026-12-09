@@ -75,13 +75,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id, channel: Id) -
     {
         view! {
             div(class="flex flex-wrap gap-1/2") {
-                button(
-                    r#type="button",
-                    class="btn btn-small btn-glass",
-                    on:click=move |_| store.go_to_message(newer),
-                ) {
-                    (icon("arrow-right-up", "h-4 w-4")) (tr("Open the newer proposal"))
-                }
+                (crate::ui::go_there(tr("Open the newer proposal"), move || store.go_to_message(newer)))
             }
         }
     } else {

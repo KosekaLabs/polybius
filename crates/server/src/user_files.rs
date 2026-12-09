@@ -1,5 +1,5 @@
 //! Each person's pinned and recently visited repository files across all channels (`UserFiles`), synced across all
-//! of their devices (`Event::UserFilesChanged`). Agents can also pin, unpin, and list files for the person they work
+//! of their devices (`Event::UserFiles`). Agents can also pin, unpin, and list files for the person they work
 //! for via the `files` tool (`agent_tools`).
 
 use std::collections::HashMap;
@@ -93,7 +93,7 @@ pub(crate) async fn list_for(state: &AppState, user: &User) -> ApiResult<UserFil
 
 async fn notify(state: &AppState, user: &User) -> ApiResult<UserFiles> {
     let files = list_for(state, user).await?;
-    state.live.send(Some(vec![user.id]), Event::UserFilesChanged(files.clone()));
+    state.live.send(Some(vec![user.id]), Event::UserFiles(files.clone()));
     Ok(files)
 }
 
@@ -178,7 +178,7 @@ pub async fn view(State(state): State<AppState>, CurrentUser(me): CurrentUser) -
     Ok(Json(list_for(&state, &me).await?))
 }
 
-/// `PUT /api/me/pinned-files`: pins a repository file for the signed-in person.
+/// `PUT /api/me/files/pinned`: pins a repository file for the signed-in person.
 pub async fn pin(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -187,7 +187,7 @@ pub async fn pin(
     Ok(Json(pin_for(&state, &me, input.channel_id, &input.path).await?))
 }
 
-/// `DELETE /api/me/pinned-files?channel_id=...&path=...`: unpins a repository file for the signed-in person.
+/// `DELETE /api/me/files/pinned?channel_id=...&path=...`: unpins a repository file for the signed-in person.
 pub async fn unpin(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -196,7 +196,7 @@ pub async fn unpin(
     Ok(Json(unpin_for(&state, &me, input.channel_id, &input.path).await?))
 }
 
-/// `POST /api/me/recent-files`: records a repository file as recently opened by the signed-in person.
+/// `POST /api/me/files/recent`: records a repository file as recently opened by the signed-in person.
 pub async fn record_recent(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,

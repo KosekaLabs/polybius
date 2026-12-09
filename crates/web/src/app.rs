@@ -57,7 +57,7 @@ fn notice_view(store: Store, text: Option<String>, leaving: ReadSignal<bool>) ->
     }
 }
 
-/// On a phone, a finger swiped from left to right across any view (a conversation, its thread or its Files, the Server
+/// On a phone, a finger swiped from left to right across any view (a conversation, its thread or its Repo pane, the Server
 /// view, Settings) brings the sidebar in, as its button does, and one swiped from right to left across the sidebar puts
 /// it away; the sidebar follows the finger, and once it lifts, goes the rest of the way (a third of the way, or a quick
 /// flick) or back. Not where a swipe means something else: the message box, a field, a voice message's bar, a code
@@ -489,13 +489,8 @@ pub fn App() -> View {
     let title = create_selector(move || {
         let space = store.space.with(|s| s.name.clone());
         let place = match store.screen.get() {
-            Screen::Settings => Some(tr("Settings").to_owned()),
-            Screen::WorkspaceSettings => Some(tr("Workspace settings").to_owned()),
-            Screen::Server => Some(tr("Server").to_owned()),
-            Screen::Search => Some(tr("Search").to_owned()),
-            Screen::Files => Some(tr("Files").to_owned()),
-            Screen::Tickets => Some(tr("Tickets").to_owned()),
             Screen::Chat => store.current.get().and_then(|id| store.channel(id)).map(|c| store.title(&c)),
+            other => other.name().map(str::to_owned),
         };
         tab_title(&space, place.as_deref(), store.unread.with(std::collections::HashSet::len))
     });
@@ -541,20 +536,10 @@ pub fn App() -> View {
     // (`server::has_view`): in the page from the start and kept there, as the conversation is, so its terminals go on
     // while another view shows. Whoever no longer has it is taken back to the conversation.
     let server_view = create_selector(move || store.phase.get() == Phase::Ready && crate::server::has_view(store));
-    let search_made = create_signal(false);
-    let files_made = create_signal(false);
-    let tickets_made = create_signal(false);
-    create_effect(move || {
-        if screen.get() == Screen::Search && !search_made.get_untracked() {
-            search_made.set(true);
-        }
-        if screen.get() == Screen::Files && !files_made.get_untracked() {
-            files_made.set(true);
-        }
-        if screen.get() == Screen::Tickets && !tickets_made.get_untracked() {
-            tickets_made.set(true);
-        }
-    });
+    // Search, the Files pill's and Tickets: each made the first time it opens, and kept (what was typed stays).
+    let search_made = made_once(store, Screen::Search);
+    let files_made = made_once(store, Screen::Files);
+    let tickets_made = made_once(store, Screen::Tickets);
     create_effect(move || {
         if !server_view.get() && store.phase.get() == Phase::Ready && untrack(|| store.screen.get() == Screen::Server) {
             store.screen.set(Screen::Chat);
@@ -574,18 +559,10 @@ pub fn App() -> View {
         _ => "header",
     };
     let stage_foot = move || match (screen.get(), store.pane.get()) {
-        (Screen::Chat, Pane::Folder) | (Screen::Files, _) => "none",
+        (Screen::Chat, Pane::Folder) => "none",
         _ => "composer",
     };
-    let stage_screen = move || match screen.get() {
-        Screen::Chat => "chat",
-        Screen::Settings => "settings",
-        Screen::WorkspaceSettings => "workspace-settings",
-        Screen::Server => "server",
-        Screen::Search => "search",
-        Screen::Files => "files",
-        Screen::Tickets => "tickets",
-    };
+    let stage_screen = move || screen.get().key();
 
     view! {
         (match phase.get() {
@@ -624,30 +601,13 @@ pub fn App() -> View {
                         data-head=stage_head,
                         data-foot=stage_foot,
                     ) {
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Chat), "inert"=move || crate::ui::inert(screen.get() != Screen::Chat)) {
-                            Conversation()
-                        }
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Settings), "inert"=move || crate::ui::inert(screen.get() != Screen::Settings)) {
-                            (move || if settings_made.get() { untrack(|| view! { Settings() }) } else { view! {} })
-                        }
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::WorkspaceSettings), "inert"=move || crate::ui::inert(screen.get() != Screen::WorkspaceSettings)) {
-                            (move || if space_settings_made.get() { untrack(|| view! { crate::settings::WorkspaceSettings() }) } else { view! {} })
-                        }
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Server), "inert"=move || crate::ui::inert(screen.get() != Screen::Server)) {
-                            (move || if server_view.get() { untrack(|| view! { crate::server::ServerView() }) } else { view! {} })
-                        }
-                        // Search, made the first time it opens, and kept (what was typed stays) as the others are.
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Search), "inert"=move || crate::ui::inert(screen.get() != Screen::Search)) {
-                            (move || if search_made.get() { untrack(|| view! { crate::search::SearchView() }) } else { view! {} })
-                        }
-                        // Pinned and recent repository files across all channels, made the first time it opens.
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Files), "inert"=move || crate::ui::inert(screen.get() != Screen::Files)) {
-                            (move || if files_made.get() { untrack(|| view! { crate::pinned_files::FilesView() }) } else { view! {} })
-                        }
-                        // Every list of tickets the person sees, made the first time it opens.
-                        div(class=move || crate::ui::layer_class(screen.get() == Screen::Tickets), "inert"=move || crate::ui::inert(screen.get() != Screen::Tickets)) {
-                            (move || if tickets_made.get() { untrack(|| view! { crate::tickets::TicketsView() }) } else { view! {} })
-                        }
+                        (screen_layer(store, Screen::Chat, *create_signal(true), || view! { Conversation() }))
+                        (screen_layer(store, Screen::Settings, *settings_made, || view! { Settings() }))
+                        (screen_layer(store, Screen::WorkspaceSettings, *space_settings_made, || view! { crate::settings::WorkspaceSettings() }))
+                        (screen_layer(store, Screen::Server, server_view, || view! { crate::server::ServerView() }))
+                        (screen_layer(store, Screen::Search, search_made, || view! { crate::search::SearchView() }))
+                        (screen_layer(store, Screen::Files, files_made, || view! { crate::user_files::FilesView() }))
+                        (screen_layer(store, Screen::Tickets, tickets_made, || view! { crate::tickets::TicketsView() }))
                         // (Over the views, under their headers and message boxes: they never go as one view gives
                         // way to another, only their heights follow what shows.)
                         div(class="menu-blur upper stage-blur", data-blur="to top", aria-hidden="true")
@@ -678,6 +638,28 @@ pub fn App() -> View {
 
 /// Whether the view `which` is made: from when it first opens, and while it is away for a minute after (back at once if
 /// it opens again), then let go, to be made afresh.
+/// One of the views kept in the stage, laid over the others (`ui::layer_class`): shown while `which` is the screen,
+/// out of reach otherwise (inert), and in the page only while `made` holds (`make` makes it then).
+fn screen_layer(store: Store, which: Screen, made: ReadSignal<bool>, make: fn() -> View) -> View {
+    let shown = create_selector(move || store.screen.get() == which);
+    view! {
+        div(class=move || crate::ui::layer_class(shown.get()), "inert"=move || crate::ui::inert(!shown.get())) {
+            (move || if made.get() { untrack(make) } else { view! {} })
+        }
+    }
+}
+
+/// Whether `which` has shown once: a view made the first time it opens, and kept.
+fn made_once(store: Store, which: Screen) -> ReadSignal<bool> {
+    let made = create_signal(false);
+    create_effect(move || {
+        if store.screen.get() == which && !made.get_untracked() {
+            made.set(true);
+        }
+    });
+    *made
+}
+
 fn kept_while_away(store: Store, which: Screen) -> Signal<bool> {
     let made = create_signal(false);
     let left = create_signal(0u32);

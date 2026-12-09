@@ -249,11 +249,11 @@ pub(crate) fn open_code(store: Store, view: CodeView, rev: Option<String>) {
     }
     store.code_return.set(None);
     store.code.set(view);
-    show_in_files(store);
+    show_in_repo(store);
 }
 
 /// Shows the repository (whatever `code` says) in the Files pane, in place of a note.
-pub(crate) fn show_in_files(store: Store) {
+pub(crate) fn show_in_repo(store: Store) {
     store.open_path.set(None);
     store.files_repo.set(true);
     store.pane.set(Pane::Folder);
@@ -370,7 +370,7 @@ pub fn repository(store: Store) -> View {
         div(class="flex min-h-0 flex-1 flex-col") {
             // (Browsing, the way back is in the browser's own bar, which would cover this one.)
             button(r#type="button", class=move || if shape.with(|s| matches!(s, Shape::Browse)) { "hidden" } else { "btn btn-small m-1 mb-0 w-fit md:hidden" }, on:click=move |_| store.files_repo.set(false)) {
-                (icon("alt-arrow-left", "h-4 w-4")) (tr("Files"))
+                (icon("alt-arrow-left", "h-4 w-4")) (tr("Repo"))
             }
             (body())
         }
@@ -651,8 +651,8 @@ fn browser(store: Store, channel: Id, info: Signal<Load<RepositoryView>>) -> Vie
     // What is shown scrolls under the toolbar, through its blur.
     view! {
         div(class="code-toolbar pane-bar top flex items-center gap-1 p-1 sm:px-2", data-size-var="--bar-top") {
-            // On a phone, the way back to the files, in the bar (what is shown scrolls under it).
-            button(r#type="button", class="btn btn-small btn-icon shrink-0 md:hidden", aria-label=tr("Files"), title=tr("Files"), on:click=move |_| store.files_repo.set(false)) {
+            // On a phone, the way back to the Repo pane, in the bar (what is shown scrolls under it).
+            button(r#type="button", class="btn btn-small btn-icon shrink-0 md:hidden", aria-label=tr("Repo"), title=tr("Repo"), on:click=move |_| store.files_repo.set(false)) {
                 (icon("alt-arrow-left", "h-4 w-4"))
             }
             (picker())
@@ -942,7 +942,7 @@ enum Content {
 }
 
 fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
-    crate::pinned_files::record_recent(store, channel, path.clone());
+    crate::user_files::record_recent(store, channel, path.clone());
     let Place { rev, tip, branch } = place;
     let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let crumbs = breadcrumb(store, &name, &path);
@@ -978,7 +978,7 @@ fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: Str
         None => view! {},
     };
     let download = download_url(channel, &rev, &path);
-    let pin_btn = crate::pinned_files::pin_button(store, channel, path.clone());
+    let pin_btn = crate::user_files::pin_button(store, channel, path.clone());
     let header = {
         let file_name = file_name.clone();
         view! {

@@ -71,6 +71,7 @@ mod wake;
 mod ticketing;
 mod terminal_read;
 mod unpack;
+mod user_files;
 mod voice;
 
 #[cfg(test)]
@@ -904,7 +905,7 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         "requests" => lookups::requests(state, caller, arguments).await,
         "ticket" => ticketing::ticket(state, caller, arguments).await,
         "tickets" => ticketing::tickets(state, caller, arguments).await,
-        "files" => files_tool(state, caller, arguments).await,
+        "files" => user_files::files(state, caller, arguments).await,
         "time" => lookups::time_now(state, caller, arguments).await,
         "location" => Ok(crate::whereabouts::place_of(state, caller.asker.id).await),
         "local_prompt" => crate::local_prompt::tool(state, &caller.agent, &caller.asker, arguments).await,
@@ -923,54 +924,6 @@ pub async fn call(state: &AppState, caller: &Caller, calls: &Calls, tool: &str, 
         tool if crate::server_read::TOOLS.contains(&tool) => crate::server_read::call(state, caller, tool, arguments).await,
         _ => Err(format!("There is no tool called {tool}.")),
     }
-}
-
-/// `files`: lists, pins, or unpins repository files in the person's sidebar Files view (pinned & recent files).
-async fn files_tool(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
-    let asker = &caller.asker;
-    let action = arguments["action"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("list");
-    let listed = match action {
-        "list" => crate::user_files::list_for(state, asker).await.map_err(failed)?,
-        "pin" | "unpin" => {
-            let channel_arg = arguments["channel"].as_str().unwrap_or_default().trim();
-            if channel_arg.is_empty() {
-                return Err("`channel` is required (as `#name`).".into());
-            }
-            let raw_path = arguments["path"].as_str().unwrap_or_default().trim();
-            if raw_path.is_empty() {
-                return Err("`path` is required (a path in the channel's repository).".into());
-            }
-            let place = target(state, channel_arg).await?;
-            let Target::Channel(channel) = place else {
-                return Err("`channel` must be a channel with a repository, as `#name`.".into());
-            };
-            let path = crate::user_files::clean_path(raw_path).map_err(failed)?;
-            if action == "pin" {
-                crate::user_files::pin_for(state, asker, channel.id, &path).await.map_err(failed)?
-            } else {
-                crate::user_files::unpin_for(state, asker, channel.id, &path).await.map_err(failed)?
-            }
-        }
-        other => return Err(format!("Unknown `action` `{other}`: use `list`, `pin`, or `unpin`.")),
-    };
-    let show = |files: &[polybius_protocol::UserFile]| -> Vec<Value> {
-        files
-            .iter()
-            .map(|f| {
-                json!({
-                    "channel": format!("#{}", f.channel_name),
-                    "path": f.path,
-                    "at": time(f.at, false),
-                })
-            })
-            .collect()
-    };
-    Ok(json!({
-        "action": action,
-        "for": format!("@{}", asker.username),
-        "pinned": show(&listed.pinned),
-        "recent": show(&listed.recent),
-    }))
 }
 
 /// A database problem, as a tool says it.
@@ -2460,7 +2413,7 @@ fn workspace_listing() -> Value {
         },
         {
             "name": "files",
-            "description": "Lists, pins, or unpins repository files in the requester's sidebar Files view (`list`, `pin`, `unpin`).",
+            "description": "Lists, pins, or unpins repository files in the requester's Files pill, in the sidebar (`list`, `pin`, `unpin`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

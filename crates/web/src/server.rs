@@ -132,10 +132,9 @@ pub fn open(store: Store) {
 /// Polybius is out (for those who may update), and the view it opens.
 pub fn side_pill(store: Store) -> View {
     let has = create_selector(move || has_view(store));
-    let current = create_selector(move || store.screen.get() == Screen::Server);
     view! {
         (if has.get() {
-            let mut pill = crate::ui::SidePill::new("server", "server-minimalistic", tr("Server"), current);
+            let mut pill = crate::ui::SidePill::new(store, Screen::Server);
             pill.label = Some(Box::new(move || {
                 if store.update_available.get() { tr("Server: update available") } else { tr("Server") }.to_owned()
             }));
@@ -371,16 +370,10 @@ fn header(
         })
     };
     view! {
-        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
-            div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
-                (crate::ui::channel_badge(Some("server-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
-                div(class="min-w-0 flex-1 px-1/3") {
-                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (tr("Server")) }
-                    (subtitle)
-                }
-                (choose)
-            }
-        }
+        (crate::ui::screen_head(view! {
+            (crate::ui::screen_title(Screen::Server, view! { (subtitle) }))
+            (choose)
+        }))
     }
 }
 
@@ -415,14 +408,9 @@ pub fn ServerView() -> View {
         let powers = powers.get_clone();
         untrack(|| {
             let cards = crate::settings::server_section(store, &powers);
-            view! {
-                div(
-                    class="server-settings glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                    style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
-                ) {
-                    div(class="mx-auto w-full max-w-2xl space-y-2") { (cards) }
-                }
-            }
+            crate::ui::screen_page("server-settings", create_node_ref(), crate::ui::PageFoot::Stage, view! {
+                div(class="mx-auto w-full max-w-2xl space-y-2") { (cards) }
+            })
         })
     };
     watch_device(store);

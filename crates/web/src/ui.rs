@@ -172,7 +172,7 @@ pub fn dialog_sized(close: impl Fn() + Copy + 'static, title: &'static str, widt
     }
 }
 
-/// One of the sidebar's own pills, below the workspace's (the Server, Search, Tickets, Files): its badge's
+/// One of the sidebar's own pills, below the workspace's (the Server, Search, Files, Tickets): its badge's
 /// icon, its name (said in the language shown: `tr`), and the view it opens, lit while that view shows. `kind` names it
 /// (`server`: `.server-entry`, `.server-pill`, `.server-badge`); `label`, what a screen reader says of it, when more
 /// than its name; `mark`, a mark on its badge's corner; `end`, what follows its name (a count, a shortcut's keys);
@@ -190,8 +190,24 @@ pub struct SidePill {
 }
 
 impl SidePill {
-    pub fn new(kind: &'static str, icon: &'static str, name: &'static str, current: ReadSignal<bool>) -> Self {
+    /// The pill of one of the app's own screens: its key, icon and name (`Screen`), lit while it shows.
+    pub fn new(store: Store, screen: crate::store::Screen) -> Self {
+        let current = create_selector(move || store.screen.get() == screen);
+        let (kind, icon, name) = (screen.key(), screen.icon(), screen.name().unwrap_or_default());
         Self { kind, icon, name, current, label: None, mark: View::default(), end: View::default(), shortcut: None }
+    }
+
+    /// The same pill, with a count after its name (shown when more than none) that its label says too (`label`, given
+    /// the count).
+    pub fn with_count(mut self, count: ReadSignal<usize>, label: impl Fn(usize) -> String + 'static) -> Self {
+        self.label = Some(Box::new(move || label(count.get())));
+        self.end = view! {
+            (move || {
+                let n = count.get();
+                if n > 0 { view! { span(class="unread-count") { (n.to_string()) } } } else { view! {} }
+            })
+        };
+        self
     }
 
     /// The pill, opening its view with `open`.
@@ -393,6 +409,60 @@ pub fn linger<T: Clone + PartialEq + 'static>(
     (*shown, *leaving)
 }
 
+/// What a screen's page leaves free at its foot (`screen_page`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PageFoot {
+    /// The stage's foot, as high as the conversation's message box (`--stage-foot`): a page with nothing at its foot.
+    Stage,
+    /// A message box of its own over its foot (Search's, a conversation's), lifted with the keyboard.
+    Composer,
+}
+
+/// A screen's header (the Server, Search, the Files pill's, Tickets): over its page, its height told to the stage
+/// (`--header-height`), with its row (`row`: its title, `screen_title`, then its own controls).
+pub fn screen_head(row: View) -> View {
+    head("flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3", row)
+}
+
+/// The settings' header (one's own, the workspace's): as a screen's, its row as wide as their cards.
+pub fn settings_head(row: View) -> View {
+    head("mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1", row)
+}
+
+fn head(row_class: &'static str, row: View) -> View {
+    view! {
+        header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
+            div(class=row_class) { (row) }
+        }
+    }
+}
+
+/// A screen's title in its header: its badge (its icon, as its pill's), its name, and what goes under it
+/// (`under`: a line of its own, or nothing).
+pub fn screen_title(screen: crate::store::Screen, under: View) -> View {
+    let name = screen.name().unwrap_or_default();
+    view! {
+        (channel_badge(Some(screen.icon().to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
+        div(class="min-w-0 flex-1 px-1/3 leading-tight") {
+            h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (name) }
+            (under)
+        }
+    }
+}
+
+/// A screen's page: glass panes that scroll beneath its header, from its header's foot to what `foot` leaves free,
+/// within the stage's edges. `class` is its own; `page` takes its element.
+pub fn screen_page(class: &'static str, page: NodeRef, foot: PageFoot, content: View) -> View {
+    let class = format!("{class} glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]");
+    let style = match foot {
+        PageFoot::Stage => "padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
+        PageFoot::Composer => "padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--keyboard-lift, 0px));",
+    };
+    view! {
+        div(r#ref=page, class=class.trim_start().to_owned(), style=style) { (content) }
+    }
+}
+
 /// Shows one of the app's own screens (the Server, Search, Files, Tickets) as its pill does: from another screen, cross-
 /// faded in its place; from the sidebar on a phone, at once with the sidebar closed; already shown, the sidebar closed.
 pub fn show_screen(store: crate::store::Store, screen: crate::store::Screen) {
@@ -413,13 +483,47 @@ pub fn layer_class(shown: bool) -> &'static str {
 }
 
 /// A full-stage window floating beneath the stage header and extending down over the composer space: shared by the
-/// agent browser (`browser_tabs::stage_window`), the Files pill's open file (`pinned_files::FilesView`) and the widened
+/// agent browser (`browser_tabs::stage_window`), the Files pill's open file (`user_files::FilesView`) and the widened
 /// repo file viewer (`notes::viewer`, which takes its classes, `stage_window_class`, on the pane it already is, so
 /// widening never rebuilds the file), so every full-stage element looks and behaves identically.
 pub fn stage_window(extra_class: &str, label: &'static str, content: View) -> View {
     let class = stage_window_class(extra_class);
     view! {
         div(class=class, role="region", aria-label=label) { (content) }
+    }
+}
+
+/// What opens or folds a part of a list, the same everywhere (a memory's kind, a review's earlier comments, a list's
+/// closed tickets): its icon if any, its label, how many if told, and a chevron that turns as it opens.
+pub fn fold_toggle(
+    extra_class: &'static str,
+    glyph: Option<&'static str>,
+    label: View,
+    count: Option<String>,
+    open: impl Fn() -> bool + Copy + 'static,
+    mut toggle: impl FnMut() + 'static,
+) -> View {
+    let class = format!("fold-toggle {extra_class}");
+    view! {
+        button(r#type="button", class=class, aria-expanded=move || open().to_string(), on:click=move |_| toggle()) {
+            (glyph.map(|g| icon(g, "h-4 w-4")).unwrap_or_default())
+            span(class="min-w-0 truncate") { (label) }
+            (count.clone().map(|n| view! { span(class="role-tag") { (n) } }).unwrap_or_default())
+            span(class=move || if open() { "chevron open" } else { "chevron" }, aria-hidden="true") {
+                (icon("alt-arrow-down", "h-4 w-4"))
+            }
+        }
+    }
+}
+
+/// The way to where a thing is, at the end of its row or bar: a file's or a list's channel, the message a ticket was
+/// asked in, a newer proposal. One look and one icon everywhere; `label` says where it leads.
+pub fn go_there(label: &'static str, go: impl Fn() + 'static) -> View {
+    view! {
+        button(r#type="button", class="btn btn-small btn-glass go-there", title=label, on:click=move |_| go()) {
+            (icon("arrow-right-up", "h-4 w-4"))
+            span { (label) }
+        }
     }
 }
 

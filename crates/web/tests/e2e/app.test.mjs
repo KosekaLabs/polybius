@@ -2510,7 +2510,7 @@ async function steps(page) {
 		await page.click('[data-e2e="closed"]')
 		await page.until(`[...document.querySelectorAll(".tickets-stage .tickets-row.closed .tickets-title-text")].some((t) => t.textContent.trim() === "Check the links")`, "the ticket among what was done")
 		// The sidebar's Tickets: one open, under the channel's name.
-		await page.until(`document.querySelector(".tickets-pill .tickets-count")?.textContent.trim() === "1"`, "one ticket open in the sidebar's Tickets")
+		await page.until(`document.querySelector(".tickets-pill .unread-count")?.textContent.trim() === "1"`, "one ticket open in the sidebar's Tickets")
 		await page.click(".tickets-pill")
 		await page.until(
 			`[...document.querySelectorAll(".tickets-page .tickets-pane")].some((p) => p.querySelector(".tickets-heading")?.textContent.trim() === ${JSON.stringify(channel)} && p.textContent.includes("Write the release notes"))`,

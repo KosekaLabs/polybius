@@ -2507,7 +2507,6 @@
 	"Unpin file": "Désépingler le fichier",
 	"Files: {count}": "Fichiers : {count}",
 	"Back to files": "Retour aux fichiers",
-	"Open in channel": "Ouvrir dans le canal",
 	"No pinned or recent files yet.": "Aucun fichier épinglé ni récent pour l’instant.",
 	"Pin files from any channel's Repo to keep them here.": "Épinglez des fichiers depuis le dépôt d’un canal pour les garder ici.",
 	"No pinned files yet.": "Aucun fichier épinglé pour l’instant.",

@@ -541,7 +541,7 @@ pub(crate) fn channel_settings(store: Store, id: Id) -> View {
             div(class="flex items-center gap-1 rounded bg-[var(--hover)] p-1 pl-2") {
                 span(class="channel-badge h-9 w-9") { (icon("folder-with-files", "h-[18px] w-[18px]")) }
                 div(class="min-w-0 flex-1") {
-                    p(class="text-sm font-medium") { (tr("Files")) }
+                    p(class="text-sm font-medium") { (tr("Repo")) }
                     p(class="text-xs text-muted") { (tr("Notes, canvases, pages, PDFs and code, kept in this channel's repository.")) }
                 }
                 button(r#type="button", class="btn btn-small btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.pane.set(Pane::Folder))) { (tr("Open")) }

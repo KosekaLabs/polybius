@@ -1,6 +1,6 @@
 # Files and documents
 
-What a channel's Files hold and how they are opened, edited and linked: notes, whiteboards, pages, PDFs and code in its repository, files attached to messages, the data folder, and the size limits.
+What a channel's Repo pane holds and how they are opened, edited and linked: notes, whiteboards, pages, PDFs and code in its repository, files attached to messages, the data folder, and the size limits.
 
 ## The Repo pane
 
@@ -22,7 +22,7 @@ The sidebar's Files pill, below Search, gathers one's own files of every channel
 
 ## Linking a document
 
-In a message, `[[#channel/path]]` (or `[[#channel/path#Heading]]`), or the document's address written out, shows as a chip with the document's icon and name; a click opens it in place, in its channel's Files, for those in that channel (anyone else is told they have no access, and shown nothing of it). In a note, `[[#channel/path]]` is a link that does the same. A rename or a move brings links along when Polybius makes it.
+In a message, `[[#channel/path]]` (or `[[#channel/path#Heading]]`), or the document's address written out, shows as a chip with the document's icon and name; a click opens it in place, in its channel's Repo pane, for those in that channel (anyone else is told they have no access, and shown nothing of it). In a note, `[[#channel/path]]` is a link that does the same. A rename or a move brings links along when Polybius makes it.
 
 ## Changing files from the browser
 

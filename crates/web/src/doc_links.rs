@@ -412,8 +412,7 @@ pub fn open_here(store: Store, link: DocLink) {
         store.dialog.set(Some(Dialog::NoAccess));
         return;
     };
-    store.open(channel);
-    crate::notes::open_in_files(store, &link.path);
+    crate::notes::open_in_channel(store, channel, &link.path);
     if let Some(heading) = link.heading {
         to_heading(store, link.path, heading);
     }
