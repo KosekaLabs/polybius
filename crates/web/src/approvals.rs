@@ -296,14 +296,14 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     let complete = move || picked.with(|p| p.iter().all(|chosen| !chosen.is_empty()));
     let send = move |_| {
         busy.set(true);
-        // (The answers carry every pick: one still on its way is not sent again after them, nor its refusal shown.
-        // It stays known until it is answered, so that a pick made after a failed answer waits its turn behind it.)
+        // (The answers carry every pick: what a pick on its way meets is not shown after them. A pick waiting behind
+        // it still goes, so that none is lost if the answers fail; and it stays known until it is taken, so that a
+        // pick made after a failed answer waits its turn behind it.)
         UNSENT.with(|u| {
             let mut u = u.borrow_mut();
             u.retain(|(request, _), e| *request != id || e.sending);
             for ((request, _), entry) in u.iter_mut() {
                 if *request == id {
-                    entry.again = false;
                     entry.answered = true;
                 }
             }

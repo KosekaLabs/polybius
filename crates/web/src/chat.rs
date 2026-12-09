@@ -20,7 +20,7 @@ use crate::{
     api,
     composer::composer,
     i18n::{plural, tr, trf},
-    store::{Dialog, Pane, Screen, Store},
+    store::{self, Dialog, Pane, Screen, Store},
     time,
     ui::{avatar, channel_face, icon, ring_frame},
 };
@@ -1127,14 +1127,10 @@ struct Row {
 
 /// Whether a message is a request that still waits: docked at the conversation's end (`Shown::docked`), not in its
 /// history, until it is decided or answered.
-fn waiting_request(message: &Message) -> bool {
-    message.permission.as_ref().is_some_and(|request| request.state == "pending")
-}
-
 fn rows(messages: &[Message]) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut previous: Option<&Message> = None;
-    for message in messages.iter().filter(|m| !waiting_request(m)) {
+    for message in messages.iter().filter(|m| !store::waits(m)) {
         let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
         // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs), as does a
         // notice of Polybius's own, apart from what its agent says, and an update's, apart from what its starter says.

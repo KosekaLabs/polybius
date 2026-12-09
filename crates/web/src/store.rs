@@ -571,7 +571,7 @@ impl Shown {
         if self.messages.with_untracked(|list| list.iter().any(|l| waits(l) && shown.iter().any(|s| s.id == l.id))) {
             self.messages.update(|list| {
                 for decided in &shown {
-                    if let Some(existing) = list.iter_mut().find(|l| l.id == decided.id) {
+                    if let Some(existing) = list.iter_mut().find(|l| l.id == decided.id && waits(l)) {
                         take_over(existing, decided.clone());
                     }
                 }
@@ -675,10 +675,8 @@ fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Mess
     merge(latest, newer)
 }
 
-/// Messages merged by id, oldest first (by the moment each was posted): what was loaded, and what arrived live
-/// meanwhile.
 /// Whether a request's card, as it was read, still waits: a copy read before it was decided says so after.
-fn waits(message: &Message) -> bool {
+pub(crate) fn waits(message: &Message) -> bool {
     message.permission.as_ref().is_some_and(|p| p.state == "pending")
 }
 
@@ -692,6 +690,8 @@ fn take_over(existing: &mut Message, mut message: Message) {
     *existing = message;
 }
 
+/// Messages merged by id, oldest first (by the moment each was posted): what was loaded, and what arrived live
+/// meanwhile.
 fn merge(mut into: Vec<Message>, more: impl IntoIterator<Item = Message>) -> Vec<Message> {
     for message in more {
         match into.iter_mut().find(|m| m.id == message.id) {

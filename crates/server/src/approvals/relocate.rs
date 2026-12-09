@@ -116,8 +116,9 @@ pub(crate) async fn relocate_in(db: &Db, files: &Path) -> ApiResult<Relocated> {
 
 /// Tells the agent of each request the move settled and its agent was not told of yet (settled as it moved, waiting on
 /// no one any more: see `relocate_in`) what became of it, as a decision is told (see `late::note`), woken for it, its
-/// held commits' branch flagged first (see `authorship::outdated`); then unmarks it. It runs as the workspace starts,
-/// once its sessions may (see `workspaces::start`): a start cut short before tells them at the next.
+/// held commits' branch flagged first (see `authorship::outdated`); then unmarks it, once it is told (or no one is left
+/// to tell). It runs as the workspace starts, once its sessions may (see `workspaces::start`): a start cut short before,
+/// or a request that could not be read, tells them at the next.
 pub(crate) async fn tell_settled(state: &AppState) {
     let untold: Vec<Id> = {
         let conn = state.db.conn().await;
@@ -135,7 +136,9 @@ pub(crate) async fn tell_settled(state: &AppState) {
         }
     };
     for id in untold {
-        tell_one(state, id).await;
+        if !tell_one(state, id).await {
+            continue;
+        }
         let conn = state.db.conn().await;
         if let Err(e) = conn.execute("UPDATE agent_requests SET untold = 0 WHERE request_id = ?1", [id]).await {
             tracing::error!("The request {id} could not be marked as told: its agent may be told it again: {e}");
@@ -143,12 +146,15 @@ pub(crate) async fn tell_settled(state: &AppState) {
     }
 }
 
-/// `tell_settled`, for the request `id`.
-async fn tell_one(state: &AppState, id: Id) {
+/// `tell_settled`, for the request `id`. Answers whether it is done with (see `late::note`).
+async fn tell_one(state: &AppState, id: Id) -> bool {
     let request = match late::kept(&state.db, id).await {
         Ok(Some(request)) => request,
-        Ok(None) => return,
-        Err(e) => return tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}"),
+        Ok(None) => return true,
+        Err(e) => {
+            tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}");
+            return false;
+        }
     };
     let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
         .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
@@ -165,23 +171,27 @@ async fn tell_one(state: &AppState, id: Id) {
         }
         None => format!("Your request {id} ({}) was settled. {NO_ONE_LEFT} Nothing came of it.", request.what()),
     };
-    late::note(state, id, &told, late::Wake::Yes).await;
+    late::note(state, id, &told, late::Wake::Yes).await
 }
 
 /// Moves `card` (see `move_card`) as one change: its copies and its removal, or nothing if a step fails. It runs apart,
 /// to its end, so the one connection is never left inside an open transaction (nor when it stops half way, a panic
 /// say: what it began is taken back); and before the workspace starts (see `workspaces::convert`), so nothing else
-/// writes in between.
+/// writes in between. Stopped as it was committing, it went in if nothing is left to take back: then it answers that it
+/// moved (its attachments' files left, as it says).
 async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
     let run = db.clone();
-    let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let marked = committed.clone();
+    let committing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marked = committing.clone();
     let ran = tokio::spawn(async move {
         run.conn().await.execute("BEGIN IMMEDIATE", ()).await?;
         let done = move_card(&run, &card).await;
         let conn = run.conn().await;
         let ended = match &done {
-            Ok(_) => conn.execute("COMMIT", ()).await,
+            Ok(_) => {
+                marked.store(true, std::sync::atomic::Ordering::SeqCst);
+                conn.execute("COMMIT", ()).await
+            }
             Err(_) => conn.execute("ROLLBACK", ()).await,
         };
         if let Err(e) = ended {
@@ -189,25 +199,21 @@ async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
             done?;
             return Err(e.into());
         }
-        if done.is_ok() {
-            marked.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
         done
     })
     .await;
-    match ran {
-        Ok(done) => done,
-        Err(stopped) if committed.load(std::sync::atomic::Ordering::SeqCst) => {
-            tracing::error!("Moving a card stopped after its change went in (its attachments' files may be left): {stopped}");
-            Err(ApiError::Internal)
-        }
-        Err(stopped) => {
-            // (Whatever it began is taken back: with no transaction open, this only fails, harmlessly.)
-            let _ = db.conn().await.execute("ROLLBACK", ()).await;
-            tracing::error!("Moving a card stopped half way, and what it did was taken back: {stopped}");
-            Err(ApiError::Internal)
-        }
+    let stopped = match ran {
+        Ok(done) => return done,
+        Err(stopped) => stopped,
+    };
+    // (Whatever it began is taken back: with no transaction open, this only fails, harmlessly.)
+    let taken_back = db.conn().await.execute("ROLLBACK", ()).await.is_ok();
+    if committing.load(std::sync::atomic::Ordering::SeqCst) && !taken_back {
+        tracing::error!("Moving a card stopped as its change went in (its attachments' files may be left): {stopped}");
+        return Ok(Done { moved: None, settled: false });
     }
+    tracing::error!("Moving a card stopped half way, and what it did was taken back: {stopped}");
+    Err(ApiError::Internal)
 }
 
 /// Moves `card` (see the module's text): its copies, then the card itself out of its channel. Answers what it did (see

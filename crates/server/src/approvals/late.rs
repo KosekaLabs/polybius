@@ -201,26 +201,34 @@ pub(crate) enum Wake {
 /// it of its jobs' ends (see `agent_tools::wake_for`): into its turn under way, else waking or starting its session,
 /// and when no session can take it, kept and given again (`told::keep_undelivered`), through restarts; with `Wake::No`,
 /// into its turn under way or with its next input (`work::note_for`). Either way it is kept for its `notices` tool. In
-/// a conversation it no longer works in, it is not told (its `requests` tool still shows the decision).
-pub(super) async fn note(state: &AppState, id: Id, said: &str, wake: Wake) {
+/// a conversation it no longer works in, it is not told (its `requests` tool still shows the decision). Answers whether
+/// it is done with: told (handed on), or no one is there to tell; not when what it needed could not be read.
+pub(super) async fn note(state: &AppState, id: Id, said: &str, wake: Wake) -> bool {
     let request = match kept(&state.db, id).await {
         Ok(Some(request)) => request,
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(e) => {
             tracing::error!("The agent's request {id} could not be read, so it is not told what became of it: {e}");
-            return;
+            return false;
         }
     };
-    let Some(agent) = request.agent else { return };
+    let Some(agent) = request.agent else { return true };
     let agent = match crate::auth::user_by_id(&state.db, agent).await {
         Ok(Some(agent)) => agent,
-        Ok(None) => return tracing::info!("The agent of request {id} is gone: no one is told what became of it"),
-        Err(e) => return tracing::error!("The agent of request {id} could not be read, so it is not told: {e}"),
+        Ok(None) => {
+            tracing::info!("The agent of request {id} is gone: no one is told what became of it");
+            return true;
+        }
+        Err(e) => {
+            tracing::error!("The agent of request {id} could not be read, so it is not told: {e}");
+            return false;
+        }
     };
     let place = (request.asked_in, request.asked_thread);
     if crate::work::membership(state, agent.id, place.0).await == crate::work::Membership::Out {
         let who = &agent.username;
-        return tracing::info!("{who} is not told what became of request {id}: it no longer works where it asked");
+        tracing::info!("{who} is not told what became of request {id}: it no longer works where it asked");
+        return true;
     }
     let (person, _, why) = crate::told::told_for(state, &agent, request.asked_by.unwrap_or(agent.id), None, place.0).await;
     let text = words(said, why.as_deref());
@@ -231,6 +239,7 @@ pub(super) async fn note(state: &AppState, id: Id, said: &str, wake: Wake) {
         let state = state.clone();
         tokio::spawn(async move { give(&state, &agent, &person, place, text, wake).await });
     }
+    true
 }
 
 /// What `note` tells, given: woken for it (`wake_for`, which keeps it when no session can take it), else into its next
