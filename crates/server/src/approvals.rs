@@ -790,6 +790,22 @@ async fn subject(db: &Db, request: Id, kind: &str) -> ApiResult<Option<Channel>>
 /// `subject` for each of `requests` (each by id, with its kind), read together: one query for them all, and one for
 /// each channel they are about. (A request of another kind, or not found, is not among what it answers.)
 async fn subjects(db: &Db, requests: Vec<(Id, String)>) -> ApiResult<std::collections::HashMap<Id, Option<Channel>>> {
+    let about = channels_about(db, requests).await?;
+    let mut distinct: Vec<Id> = about.values().filter_map(|&channel| channel).collect();
+    crate::ids::each_once(&mut distinct);
+    let mut channels: std::collections::HashMap<Id, Channel> = std::collections::HashMap::new();
+    for id in distinct {
+        if let Some(channel) = crate::chat::channel_by_id(db, id).await?.filter(|c| c.kind == ChannelKind::Channel) {
+            channels.insert(id, channel);
+        }
+    }
+    Ok(about.into_iter().map(|(request, channel)| (request, channel.and_then(|id| channels.get(&id).cloned()))).collect())
+}
+
+/// The channel each of `requests` (each by id, with its kind) is about, by id, as the request keeps it, whether that
+/// channel is still there or not: none when it is not known. Read in one query, from the request's row even when all its
+/// cards are gone. (A request of another kind, or not found, is not among what it answers.)
+async fn channels_about(db: &Db, requests: Vec<(Id, String)>) -> ApiResult<std::collections::HashMap<Id, Option<Id>>> {
     let kinds: std::collections::HashMap<Id, String> =
         requests.into_iter().filter(|(_, kind)| of_a_channel(kind) || kind == AUTHORSHIP).collect();
     let mut found = std::collections::HashMap::new();
@@ -798,49 +814,30 @@ async fn subjects(db: &Db, requests: Vec<(Id, String)>) -> ApiResult<std::collec
     }
     let ids: Vec<Id> = kinds.keys().copied().collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
-    let mut about: Vec<(Id, Id)> = Vec::new();
-    {
-        let conn = db.conn().await;
-        let mut rows = conn
-            .query(
-                format!(
-                    "SELECT r.request_id, r.channel_id, r.summary, m.channel_id FROM agent_requests r
-                     JOIN messages m ON m.id = r.message_id WHERE r.request_id IN ({placeholders}) AND {ONE_CARD}"
-                ),
-                turso::params_from_iter(ids),
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            let request: Id = row.id(0)?;
-            let proposal = match kinds.get(&request) {
-                Some(kind) => kind == CHANNEL_PROPOSAL,
-                None => continue,
-            };
-            let (kept, summary, card_in): (Option<Id>, String, Id) = (row.id_if_any(1)?, row.get(2)?, row.id(3)?);
-            // (Kept since requests knew it; before, a proposal's card was in the channel, and held commits name theirs.)
-            let channel = match kept {
-                Some(id) => Some(id),
-                None if proposal => Some(card_in),
-                None => serde_json::from_str::<crate::work::authorship::Held>(&summary).ok().map(|held| held.channel),
-            };
-            match channel {
-                Some(channel) => about.push((request, channel)),
-                None => {
-                    found.insert(request, None);
-                }
-            }
-        }
-    }
-    let mut distinct: Vec<Id> = about.iter().map(|&(_, channel)| channel).collect();
-    crate::ids::each_once(&mut distinct);
-    let mut channels: std::collections::HashMap<Id, Channel> = std::collections::HashMap::new();
-    for id in distinct {
-        if let Some(channel) = crate::chat::channel_by_id(db, id).await?.filter(|c| c.kind == ChannelKind::Channel) {
-            channels.insert(id, channel);
-        }
-    }
-    for (request, channel) in about {
-        found.insert(request, channels.get(&channel).cloned());
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            format!(
+                "SELECT r.request_id, r.channel_id, r.summary, m.channel_id FROM agent_requests r
+                 LEFT JOIN messages m ON m.id = r.message_id WHERE r.request_id IN ({placeholders}) AND {ONE_CARD}"
+            ),
+            turso::params_from_iter(ids),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let request: Id = row.id(0)?;
+        let proposal = match kinds.get(&request) {
+            Some(kind) => kind == CHANNEL_PROPOSAL,
+            None => continue,
+        };
+        let (kept, summary, card_in): (Option<Id>, String, Option<Id>) = (row.id_if_any(1)?, row.get(2)?, row.id_if_any(3)?);
+        // (Kept since requests knew it; before, a proposal's card was in the channel, and held commits name theirs.)
+        let channel = match kept {
+            Some(id) => Some(id),
+            None if proposal => card_in,
+            None => serde_json::from_str::<crate::work::authorship::Held>(&summary).ok().map(|held| held.channel),
+        };
+        found.insert(request, channel);
     }
     Ok(found)
 }
@@ -1118,6 +1115,27 @@ pub(crate) fn kept_while_waiting(message: &Message) -> ApiResult<()> {
     Ok(())
 }
 
+/// Refuses to delete the thread the message `root` begins (its replies go with it) while one of its replies is the card
+/// of a request still waiting, as `kept_while_waiting` refuses for the card itself.
+pub(crate) async fn kept_while_waiting_in(db: &Db, root: Id) -> ApiResult<()> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM agent_requests r JOIN messages m ON m.id = r.message_id
+             WHERE m.thread_root = ?1 AND r.state = 'pending' LIMIT 1",
+            [root],
+        )
+        .await?;
+    if rows.next().await?.is_some() {
+        return Err(ApiError::Conflict(
+            "A card in this thread still waits for a decision or an answer, so the thread cannot be deleted: deciding or \
+             answering it settles it."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Says, on each card among `messages`, whether it waits on `viewer` and whether they may decide it now (each card is
 /// told as its conversation's person sees it, by `attach`: someone else reading it, an agent say, may not be them).
 pub async fn for_viewer(db: &Db, messages: &mut [Message], viewer: &User) -> ApiResult<()> {
@@ -1257,6 +1275,10 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
     let standing = crate::access::standing(&state.db, me).await?;
     if !access::may(&standing, power_for(&kind), subject.as_ref()) {
         return Err(ApiError::Forbidden(access::refusal(power_for(&kind))));
+    }
+    // (Settled as outdated as its channel went: see `settle_about_gone`.)
+    if subject.is_none() && of_a_channel_gone(&state.db, id, &kind).await? {
+        return Err(ApiError::Conflict("The channel this request is about was deleted: it no longer applies.".into()));
     }
     let about = subject.clone();
     let decision = match kind.as_str() {
@@ -1643,33 +1665,120 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     card_for(state, id, me).await
 }
 
+/// What a request about a channel deleted since says as it is settled.
+const CHANNEL_GONE: &str = "Outdated: the channel it is about was deleted, so nothing came of it.";
+
+/// Settles, as outdated, every request still waiting about a channel that is no longer there: a proposal for its
+/// instructions, commits held in it. Nothing can be written or brought in there any more, and no one could settle them
+/// otherwise. It runs once a channel's deletion has taken its rows away (see `archive::delete`), and as the workspace
+/// starts, for those a deletion before left waiting. Each card says so, everyone who sees one is told, and the agent is
+/// told as of any request that no longer applies, woken for it (see `late::note`).
+pub(crate) async fn settle_about_gone(state: &AppState) {
+    let settled: Vec<Id> = {
+        // (A decision under way ends first: what it settled stays as it settled it.)
+        let _proposals = PROPOSALS.lock().await;
+        let _held = HELD_COMMITS.lock().await;
+        let gone = match about_gone(&state.db).await {
+            Ok(gone) => gone,
+            Err(e) => return tracing::error!("The requests about channels deleted could not be read: {e}"),
+        };
+        let mut settled = Vec::new();
+        for id in gone {
+            match settle_saying(&state.db, id, "outdated", None, Some(CHANNEL_GONE.to_owned()), None).await {
+                Ok(true) => settled.push(id),
+                Ok(false) => {}
+                Err(e) => tracing::error!("The request {id}, about a channel deleted, could not be settled: {e}"),
+            }
+        }
+        settled
+    };
+    for id in settled {
+        tracing::info!("The request {id} was settled as outdated: the channel it is about was deleted");
+        retell(state, id).await;
+        tell_about_gone(state, id).await;
+    }
+}
+
+/// The requests still waiting about a channel that is no longer there (see `settle_about_gone`).
+async fn about_gone(db: &Db) -> ApiResult<Vec<Id>> {
+    let waiting: Vec<(Id, String)> = {
+        let conn = db.conn().await;
+        let mut rows = conn
+            .query(
+                format!(
+                    "SELECT r.request_id, r.kind FROM agent_requests r
+                     WHERE r.state = 'pending' AND r.kind IN (?1, ?2, ?3) AND {ONE_CARD}"
+                ),
+                [CHANNEL_PROPOSAL, CHANNEL_COMMITS, AUTHORSHIP],
+            )
+            .await?;
+        let mut waiting = Vec::new();
+        while let Some(row) = rows.next().await? {
+            waiting.push((row.id(0)?, row.get(1)?));
+        }
+        waiting
+    };
+    let mut gone = Vec::new();
+    for (request, channel) in channels_about(db, waiting).await? {
+        if let Some(channel) = channel
+            && crate::chat::channel_by_id(db, channel).await?.is_none()
+        {
+            gone.push(request);
+        }
+    }
+    Ok(gone)
+}
+
+/// Whether the request `id` (of the kind `kind`) is about a channel that is no longer there.
+async fn of_a_channel_gone(db: &Db, id: Id, kind: &str) -> ApiResult<bool> {
+    match channels_about(db, vec![(id, kind.to_owned())]).await?.remove(&id).flatten() {
+        Some(channel) => Ok(crate::chat::channel_by_id(db, channel).await?.is_none()),
+        None => Ok(false),
+    }
+}
+
+/// Tells the agent of the request `id`, settled as its channel was deleted (see `settle_about_gone`), what became of it.
+/// (Held commits' branch went with the channel's repository: there is nothing left to flag.)
+async fn tell_about_gone(state: &AppState, id: Id) {
+    let request = match late::kept(&state.db, id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(e) => return tracing::error!("The agent's request {id} could not be read, so it is not told it was settled: {e}"),
+    };
+    let held = (request.kind == AUTHORSHIP || request.kind == CHANNEL_COMMITS)
+        .then(|| serde_json::from_str::<crate::work::authorship::Held>(&request.summary).ok())
+        .flatten();
+    let told = match held {
+        Some(held) => format!(
+            "Your commits held on {} in #{} (request {id}) no longer apply: the channel was deleted, with its repository, \
+             so nothing came in.",
+            held.branch, held.channel_name
+        ),
+        None => format!(
+            "Your request {id} ({}) no longer applies: the channel it is about was deleted, so nothing came of it.",
+            request.what()
+        ),
+    };
+    late::note(state, id, &told, late::Wake::Yes).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ids::{c, m, u};
 
-    /// The cards waiting for `me`: the cards still open in their conversations that they may decide or answer, oldest
-    /// first, as they see them.
-    async fn waiting_for(state: &AppState, me: &User) -> ApiResult<Vec<Message>> {
-        let cards: Vec<Id> = {
-            let conn = state.db.conn().await;
-            let mut rows = conn
-                .query(
-                    "SELECT r.message_id FROM agent_requests r JOIN messages m ON m.id = r.message_id
-                     JOIN members b ON b.channel_id = m.channel_id AND b.user_id = ?1 WHERE r.state = 'pending'",
-                    [me.id],
-                )
-                .await?;
-            let mut cards = Vec::new();
-            while let Some(row) = rows.next().await? {
-                cards.push(row.id(0)?);
-            }
-            cards
-        };
-        let mut messages = crate::chat::messages_by_ids(&state.db, &cards).await?;
-        for_viewer(&state.db, &mut messages, me).await?;
-        messages.retain(|m| m.permission.as_ref().is_some_and(|p| p.may_decide));
-        Ok(messages)
+    /// The cards waiting for `me`: in each of their conversations, the cards docked at its end as they see them
+    /// (`GET /api/channels/{id}/requests`, which the client reads for each), those they may decide or answer, oldest
+    /// first.
+    async fn docked_for(state: &AppState, me: &User) -> ApiResult<Vec<Message>> {
+        let mut found = Vec::new();
+        for conversation in crate::chat::conversations_of(&state.db, me.id).await? {
+            let place = Path(polybius_protocol::Named::Id(conversation.id));
+            let Json(cards) = waiting(State(state.clone()), CurrentUser(me.clone()), place).await?;
+            found.extend(cards.into_iter().filter(|m| m.permission.as_ref().is_some_and(|p| p.may_decide)));
+        }
+        found.sort_by_key(|m| (m.created_at, m.id.to_string()));
+        Ok(found)
     }
 
     /// The newest message in the conversation `channel`.
@@ -1744,7 +1853,7 @@ mod tests {
         let place = Place { channel, thread_root: None, asker: bo.clone(), agent: claude.clone() };
         let waiting_ids = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
-            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+            async move { docked_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
         };
         assert!(waiting_ids(&ada).await.is_empty());
 
@@ -1923,7 +2032,7 @@ mod tests {
         };
         let waiting = || {
             let (state, ada) = (state.clone(), ada.clone());
-            async move { waiting_for(&state, &ada).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+            async move { docked_for(&state, &ada).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
         };
 
         // Claude proposes, then proposes again, each on the file as it is (as an agent writes its whole new version
@@ -2195,7 +2304,7 @@ mod tests {
         // Each head finds it waiting for them, as its copy in their own conversation; no one else does.
         let waiting = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
-            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| (m.id, m.channel_id)).collect::<Vec<_>>() }
+            async move { docked_for(&state, &who).await.unwrap().iter().map(|m| (m.id, m.channel_id)).collect::<Vec<_>>() }
         };
         assert_eq!(waiting(&ada).await, [(cards[0].0, adas)]);
         assert_eq!(waiting(&cy).await, [(cards[1].0, cys)]);
@@ -2356,7 +2465,7 @@ mod tests {
         // Waiting for its lead and the head, not for a member of it, nor the agent.
         let waiting = |who: &User| {
             let (state, who) = (state.clone(), who.clone());
-            async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
+            async move { docked_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
         };
         assert_eq!(waiting(&bo).await, [id]);
         assert_eq!(waiting(&ada).await, [cards[1].0]);
@@ -2417,6 +2526,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_waits_about_a_channel_deleted_is_settled_and_its_agent_told() {
+        let data = std::env::temp_dir().join(format!("polybius-channel-gone-{}", std::process::id()));
+        let (state, ada, bo, claude, general) = people(&data, true).await;
+        // #engine, which Bo leads and the agent works in.
+        let engine = c(2);
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO channels (id, kind, name, created_by, created_at) VALUES ('{engine}', 'channel', 'engine', '{bo}', 0);
+                 INSERT INTO members (channel_id, user_id, joined_at, role)
+                 VALUES ('{engine}', '{bo}', 0, 'lead'), ('{engine}', '{claude}', 0, 'member');",
+                bo = bo.id,
+                claude = claude.id,
+            ))
+            .await
+            .unwrap();
+        let engine = crate::chat::channel_by_id(&state.db, engine).await.unwrap().unwrap();
+        // Asked by Bo in #general: a proposal for #engine's instructions, commits held in #engine for their authorship
+        // and for the instructions they change, and a proposal for #general's instructions.
+        let place = Place { channel: general.clone(), thread_root: None, asker: bo.clone(), agent: claude.clone() };
+        let held = |branch: &str, instructions: Vec<String>| {
+            let held = crate::work::authorship::Held {
+                channel: engine.id,
+                channel_name: "engine".into(),
+                branch: branch.into(),
+                tip: "0".repeat(40),
+                base: "1".repeat(40),
+                landing: "main".into(),
+                asked_by: "Bo".into(),
+                asked: Some("Bo".into()),
+                author: None,
+                agent: claude.id,
+                place: None,
+                attributed_to: if instructions.is_empty() { vec!["Dee".into()] } else { Vec::new() },
+                commits: Vec::new(),
+                others: 0,
+                unknown: Vec::new(),
+                unknown_asked: Vec::new(),
+                not_allowed: Vec::new(),
+                instructions,
+                ahead: Vec::new(),
+                outcome: None,
+            };
+            serde_json::to_string(&held).unwrap()
+        };
+        let proposal = propose_for_channel(&state, &place, &engine, None, "Test with cargo.\n").await.unwrap();
+        let authorship = hold_commits(&state, &place, &engine, "Commits held", &held("claude/held", Vec::new()), "Held.")
+            .await
+            .unwrap();
+        let instructions = held("claude/instructions", vec!["AGENTS.md".into()]);
+        let changing = hold_instructions_commits(&state, &place, &engine, "Commits held", &instructions, "Held.").await.unwrap();
+        let other = propose_for_channel(&state, &place, &general, None, "Be kind.\n").await.unwrap();
+        let about_engine = [proposal, authorship, changing];
+        let docked = async || {
+            let cards = docked_for(&state, &ada).await.unwrap();
+            let mut requests: Vec<Id> = cards.iter().filter_map(|m| m.permission.as_ref()).map(|p| p.id).collect();
+            requests.sort_unstable_by_key(Id::to_string);
+            requests
+        };
+        let mut all = vec![proposal, authorship, changing, other];
+        all.sort_unstable_by_key(Id::to_string);
+        assert_eq!(docked().await, all);
+
+        // #engine deleted: what waited about it is settled as outdated, every card saying why and told to who sees
+        // it; the rest waits on.
+        let mut heard = state.live.listen();
+        crate::archive::delete(&state, &ada, engine.id).await.unwrap();
+        let events = heard.drain();
+        for id in about_engine {
+            assert_eq!(recorded(&state.db, id).await.unwrap().unwrap(), ("outdated".to_owned(), None), "{id}");
+            for (card, _, body) in copies(&state, id).await {
+                assert!(body.ends_with(CHANNEL_GONE), "{body}");
+                let told = |(_, e): &(Option<Vec<Id>>, Event)| matches!(e, Event::MessageEdited(m) if m.id == card);
+                assert!(events.iter().any(told), "the card {card} told");
+            }
+        }
+        assert_eq!(recorded(&state.db, other).await.unwrap().unwrap().0, "pending");
+        assert_eq!(docked().await, [other]);
+        // The agent is told of each, where it was asked, for whom, woken for it.
+        for id in about_engine {
+            let request = format!("request {id}");
+            let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
+            let to = (told.agent, told.place, told.person, told.wake);
+            assert_eq!(to, (claude.id, (general.id, None), bo.id, late::Wake::Yes));
+            assert!(told.said.contains("deleted"), "{}", told.said);
+        }
+        let request = format!("(request {authorship})");
+        let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().unwrap();
+        assert!(told.said.starts_with("Your commits held on claude/held in #engine"), "{}", told.said);
+        // Decided late, from a page that still showed it: no longer applies, and says why.
+        let late = decide_with(&state, &ada, proposal, true).await;
+        assert!(matches!(&late, Err(ApiError::Conflict(said)) if said.english().contains("was deleted")), "{late:?}");
+
+        // One a deletion before left waiting is settled as the workspace starts.
+        state
+            .db
+            .conn()
+            .await
+            .execute("UPDATE agent_requests SET channel_id = ?1 WHERE request_id = ?2", (c(9), other))
+            .await
+            .unwrap();
+        settle_about_gone(&state).await;
+        assert_eq!(recorded(&state.db, other).await.unwrap().unwrap().0, "outdated");
+        assert!(docked().await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
     async fn cards_of_what_agents_no_longer_ask_are_retired() {
         let data = std::env::temp_dir().join(format!("polybius-retired-cards-{}", std::process::id()));
         let (state, ada, bo, claude, _) = people(&data, true).await;
@@ -2472,7 +2692,7 @@ mod tests {
         assert_eq!(recorded(&state.db, m(12)).await.unwrap().unwrap().0, "allowed");
         assert!(crate::chat::message_by_id(&state.db, m(12)).await.unwrap().unwrap().body.ends_with("edit this file?"));
         // Nobody waits for them, and nobody decides them, a member or the agent least of all.
-        assert!(waiting_for(&state, &ada).await.unwrap().is_empty());
+        assert!(docked_for(&state, &ada).await.unwrap().is_empty());
         assert!(matches!(decide_with(&state, &bo, m(10), true).await, Err(ApiError::Conflict(_))));
         assert!(matches!(decide_with(&state, &claude, m(10), true).await, Err(ApiError::Forbidden(_))));
         drop(state);

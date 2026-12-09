@@ -8,7 +8,7 @@ Polybius can publish a channel's code to a public repository (on GitHub, say), a
 
 ## What goes out
 
-- Only the branches chosen (`dev` and the version branches by default: no other branch, no tag). Adding `candidate/*` publishes the candidate branches agents bring in (changes on their way to going live), so that the project's CI runs on them before they reach the main branch; what the scan refuses in one of them holds back the whole publication, as for any branch, and adding it is a change of the rules (below).
+- Only the branches chosen (`dev` and the version branches by default: no other branch, no tag). Adding `candidate/*` publishes the candidate branches agents bring in (changes on their way to going live), so that the project's CI runs on them before they reach the main branch; what the scan finds in one of them holds that branch back, as for any branch, and adding it is a change of the rules (below).
 - In each commit, the files but those left out: by default the team's notes and whiteboards (the `.polybius/` folder, `Base.md`, `Blueprint.md`, `Log.md`, `Development/` and `*.excalidraw`, at any depth). Patterns are written as a `.gitignore`'s; a branch's own `.internal` file leaves out more, and is itself never published.
 - The author and committer by name and date, their addresses rewritten (the server's own become GitHub's address for the person whose it was when the commit was made, if they linked their GitHub account, else a neutral one; rules per pattern: `github`, `github:username` or an address; a `github:username` names whoever had that username when the rule was saved (a rule left as it was keeps naming them; one typed or changed names whoever has the username then), and follows them through renames, never whoever takes the one they gave up; one naming a username no one had then names whoever has it, and follows them once the server has started again; a rule saved before rules followed people through renames names whoever had its username when the server first started with this version), and so are the addresses in the message.
 - The texts the heads ask to replace, replaced in every text file and message (each a text or a regular expression, `re:`, and what it becomes).
@@ -17,7 +17,7 @@ A commit that changed only what is left out does not go out; the others become n
 
 ## The scan
 
-Before any push, a scan reads everything it would send and refuses it all if it finds a path left out, an internal address or host, something shaped like a secret (private keys, tokens, passwords in addresses, values named as secret), or one of the words the heads say must never go out. Files a head or an admin lets through (test data) are not searched for secrets. A branch's own `.mirror-exempt` file, never published, says what the scan lets through for its project: a pattern alone (files not searched for secrets), or `text: pattern` (files that may hold that word). The heads are told when publishing by itself is refused. When the rules change, nothing goes out by itself until a head or an admin publishes by hand once.
+Before any push, a scan reads everything it would send and refuses what holds a path left out, an internal address or host, something shaped like a secret (private keys, tokens, passwords in addresses, values named as secret), or one of the words the heads say must never go out. A branch where it finds any of these is held back until none is left there, and the others go out; the first publication to a repository goes out whole or not at all. Files a head or an admin lets through (test data) are not searched for secrets. A branch's own `.mirror-exempt` file, never published, says what the scan lets through for its project: a pattern alone (files not searched for secrets), or `text: pattern` (files that may hold that word). The heads are told when publishing by itself is refused. When the rules change, nothing goes out by itself until a head or an admin publishes by hand once.
 
 ## Keys and hosts
 
@@ -25,7 +25,7 @@ It pushes over SSH with a deploy key Polybius makes for the channel (its public 
 
 ## Dry run and first publication
 
-**Dry run** shows exactly what would go out (the commits, the files at the tip, the scan). The first publication to a repository is never made by itself: a head or an admin confirms it with the number of commits it pushes. Changing the repository turns publishing off.
+**Dry run** shows exactly what would go out (the commits, the files at the tip, the scan, and how many things it found in each branch). The first publication to a repository is never made by itself: a head or an admin confirms it with the number of commits it pushes. Changing the repository turns publishing off.
 
 ## A workspace's base
 

@@ -1632,6 +1632,7 @@ pub async fn delete_message(
             return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
         }
         crate::approvals::kept_while_waiting(&message)?;
+        crate::approvals::kept_while_waiting_in(&state.db, id).await?;
         remove_message(&state.db, &state.layout.files(), id).await?;
         let root = match message.thread_root {
             Some(root_id) => message_by_id(&state.db, root_id).await?,
@@ -1644,8 +1645,9 @@ pub async fn delete_message(
 }
 
 /// Removes the message `id` from the database `db` (the files of `files` holding its attachments), with the replies of
-/// the thread it begins: their attachments, line comments, histories, and the cards of requests they were (a request's
-/// record stays once its last card goes), then the messages themselves. Tells no one: the caller does (see `delete_message`). Answers the messages removed.
+/// the thread it begins: their attachments, line comments, histories, and the cards of requests they were (a settled
+/// request's record stays once its last card goes), then the messages themselves. Tells no one: the caller does (see
+/// `delete_message`). Answers the messages removed.
 pub(crate) async fn remove_message(db: &Db, files: &std::path::Path, id: Id) -> ApiResult<Vec<Id>> {
     let (doomed, stored) = take_off_message(db, id).await?;
     crate::files::remove_stored(files, &stored).await;
@@ -1671,15 +1673,16 @@ pub(crate) async fn take_off_message(db: &Db, id: Id) -> ApiResult<(Vec<Id>, Vec
     {
         let conn = db.conn().await;
         // A request's cards go with their messages while another card of it stays (a copy in another conversation,
-        // which still shows it); the last one's row stays, its message gone, as the request's record: who decided what,
-        // and the answers picked on its questions, for the agent's `requests` and the request's history. (Only a
-        // settled card is deleted: see `approvals::kept_while_waiting`.)
+        // which still shows it). A settled request's last card leaves its row, its message gone, as the request's
+        // record: what became of it, who decided or answered it and when, and what was answered, for the agent's
+        // `requests`. A request still waiting keeps no row without a card: nothing would show it to decide. (People
+        // delete no card still waiting, nor a thread holding one: see `approvals::kept_while_waiting`.)
         conn.execute(
             format!(
-                "DELETE FROM agent_requests WHERE message_id IN ({placeholders}) AND EXISTS (
+                "DELETE FROM agent_requests WHERE message_id IN ({placeholders}) AND (state = 'pending' OR EXISTS (
                     SELECT 1 FROM agent_requests o WHERE o.request_id = agent_requests.request_id
                     AND o.message_id NOT IN ({placeholders})
-                 )"
+                 ))"
             ),
             turso::params_from_iter([doomed.as_slice(), doomed.as_slice()].concat()),
         )
@@ -2572,23 +2575,31 @@ mod tests {
         let (state, data, users) = crate::agent_tools::tests::workspace("cards-deleted").await;
         let (ada, agent) = (&users[0], &users[3]);
         let (first, copy) = (crate::ids::m(20), crate::ids::m(21));
-        // A question the agent asked of two people, a card in each of their conversations with it, answered by Ada.
+        let (proposal, its_copy) = (crate::ids::m(22), crate::ids::m(23));
+        // A question the agent asked of two people, a card in each of their conversations with it, answered by Ada
+        // (what she answered kept with the request, the picks gone with the answer); and a proposal for #team's
+        // instructions, denied, its two cards elsewhere than #team.
         state
             .db
             .conn()
             .await
             .execute_batch(&format!(
                 "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
-                     ('{first}', '{c4}', '{k}', 'Which one?', 900001), ('{copy}', '{c1}', '{k}', 'Which one?', 900002);
+                     ('{first}', '{c4}', '{k}', 'Which one?', 900001), ('{copy}', '{c1}', '{k}', 'Which one?', 900002),
+                     ('{proposal}', '{c4}', '{k}', 'May I?', 900003), ('{its_copy}', '{c1}', '{k}', 'May I?', 900004);
                  INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state,
-                                             decided_by, decided_at, created_at, agent_id, asked_by, asked_in)
-                 VALUES ('{first}', '{first}', 'questions', 'ask', 'Ask', '', 'members', 'answered', '{ada}', 5, 1, '{k}',
-                         '{ada}', '{c1}'),
-                        ('{copy}', '{first}', 'questions', 'ask', 'Ask', '', 'members', 'answered', '{ada}', 5, 1, '{k}',
-                         '{ada}', '{c1}');
-                 INSERT INTO request_picks (request_id, question, picked, picked_by, at)
-                 VALUES ('{first}', 0, '[1]', '{ada}', 4);",
+                                             decided_by, decided_at, created_at, agent_id, asked_by, asked_in, result,
+                                             channel_id)
+                 VALUES ('{first}', '{first}', 'questions', 'ask', 'Ask', '', 'people', 'answered', '{ada}', 5, 1, '{k}',
+                         '{ada}', '{c1}', '[[1]]', NULL),
+                        ('{copy}', '{first}', 'questions', 'ask', 'Ask', '', 'people', 'answered', '{ada}', 5, 1, '{k}',
+                         '{ada}', '{c1}', '[[1]]', NULL),
+                        ('{proposal}', '{proposal}', 'channel-instructions', 'AGENTS.md', 'Change #team''s AGENTS.md',
+                         '', 'leads', 'denied', '{ada}', 6, 2, '{k}', '{ada}', '{c1}', NULL, '{c3}'),
+                        ('{its_copy}', '{proposal}', 'channel-instructions', 'AGENTS.md', 'Change #team''s AGENTS.md',
+                         '', 'leads', 'denied', '{ada}', 6, 2, '{k}', '{ada}', '{c1}', NULL, '{c3}');",
                 c1 = c(1),
+                c3 = c(3),
                 c4 = c(4),
                 k = agent.id,
                 ada = ada.id,
@@ -2600,21 +2611,70 @@ mod tests {
             let mut rows = conn.query(sql, ()).await.unwrap();
             rows.next().await.unwrap().unwrap().get(0).unwrap()
         };
-        let kept = async || crate::approvals::of_agent(&state.db, agent.id, None, 10).await.unwrap();
+        let kept = async |id: Id| crate::approvals::of_agent(&state.db, agent.id, Some(id), 10).await.unwrap();
         // One copy deleted: the other still shows the request, and its row is the one read.
         remove_message(&state.db, &state.layout.files(), first).await.unwrap();
-        assert_eq!(count("SELECT COUNT(*) FROM agent_requests").await, 1);
-        let read = kept().await;
+        assert_eq!(count(&format!("SELECT COUNT(*) FROM agent_requests WHERE request_id = '{first}'")).await, 1);
+        let read = kept(first).await;
         assert_eq!(read.len(), 1);
         assert_eq!((read[0].id, read[0].state.as_str()), (first, "answered"));
-        // The last one deleted: the request's record stays, who answered it and what was picked.
+        // The last one deleted: the request's record stays, who answered it, when, and what.
         remove_message(&state.db, &state.layout.files(), copy).await.unwrap();
-        assert_eq!(count("SELECT COUNT(*) FROM messages WHERE id IN (SELECT message_id FROM agent_requests)").await, 0);
-        assert_eq!(count("SELECT COUNT(*) FROM agent_requests").await, 1);
-        assert_eq!(count("SELECT COUNT(*) FROM request_picks").await, 1);
-        let read = kept().await;
+        assert_eq!(count("SELECT COUNT(*) FROM messages WHERE id IN (SELECT message_id FROM agent_requests)").await, 2);
+        assert_eq!(count(&format!("SELECT COUNT(*) FROM agent_requests WHERE request_id = '{first}'")).await, 1);
+        let read = kept(first).await;
         assert_eq!(read.len(), 1);
-        assert_eq!((read[0].id, read[0].decided_by.as_deref(), read[0].asked_in), (first, Some("Ada"), c(1)));
+        let answered = (read[0].id, read[0].state.as_str(), read[0].decided_by.as_deref(), read[0].decided_at);
+        assert_eq!(answered, (first, "answered", Some("Ada"), Some(5)));
+        assert_eq!((read[0].asked_in, read[0].result.as_deref()), (c(1), Some("[[1]]")));
+        // A proposal whose cards are all gone still says which channel it was for.
+        for card in [proposal, its_copy] {
+            remove_message(&state.db, &state.layout.files(), card).await.unwrap();
+        }
+        let read = kept(proposal).await;
+        assert_eq!((read.len(), read[0].state.as_str()), (1, "denied"));
+        let whole = crate::approvals::whole(&state.db, &read[0], &users).await.unwrap();
+        assert_eq!(whole.get("channel"), Some(&serde_json::Value::from("#team")));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_thread_holding_a_card_still_waiting_is_kept_whole() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("card-in-thread").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (root, card) = (crate::ids::m(30), crate::ids::m(31));
+        // A thread in #general whose reply is a card from before cards moved into direct conversations, still waiting.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO messages (id, channel_id, author_id, thread_root, body, created_at) VALUES
+                     ('{root}', '{c1}', '{ada}', NULL, 'Can you?', 900001),
+                     ('{card}', '{c1}', '{k}', '{root}', 'May I?', 900002);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state,
+                                             created_at, agent_id, asked_by, asked_in)
+                 VALUES ('{card}', '{card}', 'instructions', 'AGENTS.md', 'Change AGENTS.md', '', 'heads', 'pending', 1,
+                         '{k}', '{ada}', '{c1}');",
+                c1 = c(1),
+                k = agent.id,
+                ada = ada.id,
+            ))
+            .await
+            .unwrap();
+        // Neither the card nor the thread it is in can be deleted, by its author or a head.
+        let delete = async |id: Id| delete_message(State(state.clone()), CurrentUser(ada.clone()), Path(Named::Id(id))).await;
+        assert!(matches!(delete(root).await, Err(ApiError::Conflict(_))));
+        assert!(matches!(delete(card).await, Err(ApiError::Conflict(_))));
+        assert!(message_by_id(&state.db, root).await.unwrap().is_some());
+        // Taken off below those checks all the same, it leaves no request waiting with no card to decide it on.
+        take_off_message(&state.db, root).await.unwrap();
+        let conn = state.db.conn().await;
+        let mut rows = conn.query("SELECT COUNT(*) FROM agent_requests", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
+        drop(rows);
+        drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
