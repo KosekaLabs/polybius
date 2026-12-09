@@ -3204,6 +3204,8 @@ async function steps(page) {
 				const json = (body) => new Response(JSON.stringify(body), {status: 200, headers: {"content-type": "application/json"}})
 				window.fetch = async function (input, init) {
 					const path = new URL(input instanceof Request ? input.url : String(input), location.href)
+					// (What was sent: the app's calls come as a \`Request\`, which holds their body, not \`init\`.)
+					const sent = async () => init?.body ?? (input instanceof Request ? await input.clone().text() : undefined)
 					if (/\\/api\\/(w\\/[^/]+\\/)?workspace$/.test(path.pathname)) {
 						const answer = await real.call(window, input, init)
 						if (!answer.ok) return answer
@@ -3274,6 +3276,8 @@ async function steps(page) {
 								summary: "@@ -1 +1,2 @@\\n Be kind.\\n+Be calm.\\n",
 								deciders: "leads",
 								state: "pending",
+								// (The server says whether the person shown it may decide it: here, a head.)
+								may_decide: true,
 								decided_by: null,
 								replaced_by: null,
 								replaced_by_clashed: false,
@@ -3298,6 +3302,7 @@ async function steps(page) {
 								summary: "@@ -1 +1,2 @@\\n Be kind.\\n+Be loud.\\n",
 								deciders: "leads",
 								state: "replaced",
+								may_decide: false,
 								decided_by: null,
 								replaced_by: "propcard0002",
 								replaced_by_clashed: true,
@@ -3358,7 +3363,7 @@ async function steps(page) {
 						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/requests$/.test(path.pathname)) return json(inChannel && !answered ? [card] : [])
 						if (/\\/agent\\/requests\\/qcard0000001\\/picked$/.test(path.pathname)) {
 							// (Slow to answer, as a server far away: a pick made meanwhile must wait for this one.)
-							const body = JSON.parse(init.body)
+							const body = JSON.parse(await sent())
 							const flying = JSON.parse(sessionStorage.getItem("e2e-picks-flying") || "[]")
 							if (flying.includes(body.question)) sessionStorage.setItem("e2e-picks-overlap", "1")
 							sessionStorage.setItem("e2e-picks-flying", JSON.stringify([...flying, body.question]))
@@ -3372,8 +3377,9 @@ async function steps(page) {
 							return json(question)
 						}
 						if (/\\/agent\\/requests\\/qcard0000001\\/answer$/.test(path.pathname)) {
-							sessionStorage.setItem("e2e-answers", init.body)
-							const body = JSON.parse(init.body)
+							const answers = await sent()
+							sessionStorage.setItem("e2e-answers", answers)
+							const body = JSON.parse(answers)
 							return json({
 								...question,
 								state: "answered",
