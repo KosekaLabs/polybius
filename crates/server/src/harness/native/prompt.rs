@@ -63,8 +63,9 @@ fn read(path: &Path) -> Option<String> {
 }
 
 /// The whole system prompt: the harness's words, what Polybius tells the agent (`told`), its memory at
-/// `memory` and the instructions at `instructions`, each with what it is.
-pub fn system(told: &str, memory: Option<&Path>, instructions: &Path) -> String {
+/// `memory` and the workspace's instructions at `instructions` (when the harness is given them: see
+/// `harness::instructions_for`), each with what it is.
+pub fn system(told: &str, memory: Option<&Path>, instructions: Option<&Path>) -> String {
     let mut parts = vec![harness_words(), told.trim().to_owned()];
     let mut read_first = Vec::new();
     if let Some(memory) = memory
@@ -72,13 +73,8 @@ pub fn system(told: &str, memory: Option<&Path>, instructions: &Path) -> String 
     {
         read_first.push(format!("Contents of {} (your memory, the same in every conversation):\n\n{text}", memory.display()));
     }
-    if !told.contains("# The workspace's instructions")
-        && let Some(text) = read(instructions)
-    {
-        read_first.push(format!(
-            "Contents of {} (the workspace's instructions for agents, read before anything else):\n\n{text}",
-            instructions.display()
-        ));
+    if let Some(told) = instructions.and_then(crate::harness::instructions_told) {
+        read_first.push(told);
     }
     if !read_first.is_empty() {
         parts.push(format!("# Read as this session began\n\n{}", read_first.join("\n\n")));
@@ -98,12 +94,13 @@ mod tests {
         let (memory, instructions) = (folder.join("CLAUDE.md"), folder.join("AGENTS.md"));
         std::fs::write(&memory, "# Your memory\n- Ada likes tea.\n").unwrap();
         std::fs::write(&instructions, "# How you work here\nBe kind.\n").unwrap();
-        let prompt = system("# Polybius's manual for agents\n\nThe manual.", Some(&memory), &instructions);
+        let prompt = system("# Polybius's manual for agents\n\nThe manual.", Some(&memory), Some(&instructions));
         let at = |text: &str| prompt.find(text).unwrap_or_else(|| panic!("{text} in {prompt}"));
         assert!(at("# How you work") < at("# Polybius's manual") && at("The manual.") < at("Ada likes tea."));
         assert!(at("Ada likes tea.") < at("Be kind."));
         assert!(!prompt.contains("plan mode"));
-        assert!(!system("Told.", Some(&folder.join("none")), &folder.join("none")).contains("Read as this session"));
+        assert!(!system("Told.", Some(&folder.join("none")), Some(&folder.join("none"))).contains("Read as this session"));
+        assert!(!system("Told.", Some(&memory), None).contains("Be kind."), "only when given them");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

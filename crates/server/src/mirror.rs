@@ -959,7 +959,7 @@ pub async fn publish(state: &AppState, channel: &Channel, by: By<'_>, admin: boo
         Err(said) => keep_last(state, channel.id, false, said).await,
     }
     let pushed = published_of(state, channel.id).await != record;
-    let again = matches!((&before, &done), (Some(b), Err(said)) if !b.ok && &b.said == said);
+    let again = matches!((&before, &done), (Some(b), Err(said)) if !b.ok && refusal(&b.said) == refusal(said));
     if pushed || (done.is_err() && !(by == By::Itself && again)) {
         let said = match &done {
             Ok(said) | Err(said) => said,
@@ -1077,8 +1077,17 @@ async fn publish_now(state: &AppState, channel: &Channel, admin: bool, confirmed
     let published = format!("Published {count} to {} ({}).", settings.remote, moving.join(", "));
     match refused {
         None => Ok(published),
-        Some(refused) => Err(format!("{published} Held back: {refused}")),
+        Some(refused) => Err(format!("{published}{HELD_BACK}{refused}")),
     }
+}
+
+/// What a partial publication's refusal says between what went out and what was held back (see `publish_now`).
+const HELD_BACK: &str = " Held back: ";
+
+/// What a refusal says of why it refused: for a partial publication, only what it held back and why, not what went out
+/// beside it (its commits, its branches), which changes at each push while the refusal stands.
+fn refusal(said: &str) -> &str {
+    said.split_once(HELD_BACK).map_or(said, |(_, held)| held)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1141,7 +1150,8 @@ async fn by_itself(state: &AppState, channel_id: Id) {
     match publish(state, &channel, By::Itself, false, None).await {
         Ok(_) => {}
         Err(problem) => {
-            if before.is_some_and(|b| !b.ok && b.said == problem) {
+            // (The same refusal as the last run's, the same branches held back for the same reason: told already.)
+            if before.is_some_and(|b| !b.ok && refusal(&b.said) == refusal(&problem)) {
                 return;
             }
             let heads: Vec<Id> = crate::access::heads(&state.db).await.unwrap_or_default().iter().map(|h| h.id).collect();

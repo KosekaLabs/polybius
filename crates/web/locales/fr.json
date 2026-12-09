@@ -2530,5 +2530,7 @@
 	"The channel this proposal is for is gone: nothing can be written.": "Le canal visé par cette proposition n’existe plus : rien ne peut être écrit.",
 	"There is no one to ask: no person decides this now.": "Il n’y a personne à qui demander : aucune personne n’en décide à présent.",
 	"This card asks no questions: approve or deny it instead.": "Cette carte ne pose pas de questions : approuvez-la ou refusez-la.",
-	"This card still waits for a decision or an answer, so it can be neither deleted nor edited: deciding or answering it settles it.": "Cette carte attend encore une décision ou une réponse, elle ne peut donc être ni supprimée ni modifiée : la décider ou y répondre la règle."
+	"This card still waits for a decision or an answer, so it can be neither deleted nor edited: deciding or answering it settles it.": "Cette carte attend encore une décision ou une réponse, elle ne peut donc être ni supprimée ni modifiée : la décider ou y répondre la règle.",
+	"`{path}` was not found on #{channel}'s main branch.": "`{path}` est introuvable sur la branche principale de #{channel}.",
+	"Only an admin may make a recovery link for someone who belongs to no workspace.": "Seul un admin peut créer un lien de récupération pour quelqu’un qui n’appartient à aucun espace."
 }

@@ -854,8 +854,8 @@ mod tests {
     #[tokio::test]
     async fn a_card_that_cannot_move_is_left_whole_and_the_others_move_threads_kept() {
         // Ada is a head. In #general, a proposal waits on her; one she approved began a thread only the agent replied
-        // in. The first cannot move: while the moves run, the answers picked on questions are not where they are
-        // kept, and it would take them off as it goes.
+        // in. The first cannot move: while the moves run, the earlier versions of edited messages are not where they
+        // are kept, and it would take its own off as it goes.
         let (data, state) = workspace(
             "fails",
             &format!(
@@ -885,9 +885,9 @@ mod tests {
         let (ada, claude) = (users[0].clone(), users[1].clone());
         let moves = || async {
             let away = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
-            state.db.conn().await.execute(away("request_picks", "picks_away"), ()).await.unwrap();
+            state.db.conn().await.execute(away("message_edits", "edits_away"), ()).await.unwrap();
             let done = relocate_in(&state.db, &state.layout.files()).await.unwrap();
-            state.db.conn().await.execute(away("picks_away", "request_picks"), ()).await.unwrap();
+            state.db.conn().await.execute(away("edits_away", "message_edits"), ()).await.unwrap();
             done
         };
         let done = moves().await;

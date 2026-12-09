@@ -2,13 +2,13 @@
 //! of their devices (`Event::UserFiles`). Agents can also pin, unpin, and list files for the person they work
 //! for via the `files` tool (`agent_tools`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
     extract::{Query, State},
 };
-use polybius_protocol::{Channel, ChannelKind, Event, Id, User, UserFile, UserFileInput, UserFiles};
+use polybius_protocol::{Channel, ChannelKind, Event, Id, User, UserFile, UserFileInput, UserFiles, words::words};
 
 use crate::{
     AppState,
@@ -39,7 +39,13 @@ async fn repo_channel(state: &AppState, channel_id: Id, user: &User) -> ApiResul
     Ok(channel)
 }
 
+/// A row of `pinned_files` or `recent_files`: the channel, the path, and when it was pinned or opened.
+type Row = (Id, String, i64);
+
 /// Lists `user`'s pinned and recent repository files (filtered to channels they can currently read), newest first.
+/// What no longer leads anywhere goes as it is read: a file of a channel deleted or left (an archived channel's former
+/// members keep theirs, for when it comes back), and a file no longer on its channel's main branch (renamed, moved or
+/// deleted since).
 pub(crate) async fn list_for(state: &AppState, user: &User) -> ApiResult<UserFiles> {
     let channels = crate::chat::conversations_of(&state.db, user.id).await?;
     let by_id: HashMap<Id, &Channel> = channels
@@ -47,48 +53,114 @@ pub(crate) async fn list_for(state: &AppState, user: &User) -> ApiResult<UserFil
         .filter(|c| c.kind == ChannelKind::Channel && c.repository.is_some())
         .map(|c| (c.id, c))
         .collect();
-    let conn = state.db.conn().await;
-    let mut pinned = Vec::new();
-    {
+    // (`at` is when the file was pinned or opened; recents are kept to the newest `MAX_RECENT`.)
+    let read = async |table: &str, at: &str, limit: usize| -> ApiResult<Vec<Row>> {
+        let conn = state.db.conn().await;
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE user_id = ?1 AND channel_id NOT IN (
+                    SELECT channel_id FROM members WHERE user_id = ?1
+                    UNION SELECT channel_id FROM former_members WHERE user_id = ?1
+                 )"
+            ),
+            [user.id],
+        )
+        .await?;
         let mut rows = conn
             .query(
-                "SELECT channel_id, path, pinned_at FROM pinned_files WHERE user_id = ?1 ORDER BY pinned_at DESC, path",
-                [user.id],
+                &format!("SELECT channel_id, path, {at} FROM {table} WHERE user_id = ?1 ORDER BY {at} DESC, path LIMIT ?2"),
+                (user.id, i64::try_from(limit).unwrap_or(i64::MAX)),
             )
             .await?;
+        let mut read = Vec::new();
         while let Some(row) = rows.next().await? {
-            let channel_id = row.id(0)?;
-            let Some(channel) = by_id.get(&channel_id) else { continue };
-            pinned.push(UserFile {
-                channel_id,
-                channel_name: channel.name.clone(),
-                channel_display_name: channel.display_name.clone(),
-                path: row.get(1)?,
-                at: row.get(2)?,
-            });
+            read.push((row.id(0)?, row.get(1)?, row.get(2)?));
+        }
+        Ok(read)
+    };
+    let mut pinned = read("pinned_files", "pinned_at", usize::MAX).await?;
+    let mut recent = read("recent_files", "opened_at", MAX_RECENT).await?;
+    pinned.retain(|(channel_id, ..)| by_id.contains_key(channel_id));
+    recent.retain(|(channel_id, ..)| by_id.contains_key(channel_id));
+    let gone = gone_from_main(state, pinned.iter().chain(&recent)).await;
+    if !gone.is_empty() {
+        let conn = state.db.conn().await;
+        for (channel_id, path) in &gone {
+            for table in ["pinned_files", "recent_files"] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE user_id = ?1 AND channel_id = ?2 AND path = ?3"),
+                    (user.id, *channel_id, path.as_str()),
+                )
+                .await?;
+            }
+        }
+        pinned.retain(|(channel_id, path, _)| !gone.contains(&(*channel_id, path.clone())));
+        recent.retain(|(channel_id, path, _)| !gone.contains(&(*channel_id, path.clone())));
+    }
+    let shown = |rows: Vec<Row>| {
+        rows.into_iter()
+            .filter_map(|(channel_id, path, at)| {
+                let channel = by_id.get(&channel_id)?;
+                Some(UserFile {
+                    channel_id,
+                    channel_name: channel.name.clone(),
+                    channel_display_name: channel.display_name.clone(),
+                    path,
+                    at,
+                })
+            })
+            .collect()
+    };
+    Ok(UserFiles { pinned: shown(pinned), recent: shown(recent) })
+}
+
+/// Which of `files` are no longer on their channel's main branch: one `git cat-file --batch-check` per channel, as the
+/// Repo pane looks a file up before opening it. A repository with no commit yet, or that git cannot read, drops none.
+async fn gone_from_main<'a>(state: &AppState, files: impl Iterator<Item = &'a Row>) -> HashSet<(Id, String)> {
+    let mut by_channel: HashMap<Id, Vec<&str>> = HashMap::new();
+    for (channel_id, path, _) in files {
+        let paths = by_channel.entry(*channel_id).or_default();
+        if !paths.contains(&path.as_str()) {
+            paths.push(path);
         }
     }
-    let mut recent = Vec::new();
+    let mut gone = HashSet::new();
+    for (channel_id, paths) in by_channel {
+        // `HEAD` first: whether the main branch has a commit at all, then each path on it, a line each, in order.
+        let mut input = String::from("HEAD\n");
+        for path in &paths {
+            input.push_str(&format!("HEAD:{path}\n"));
+        }
+        let repo = state.git.path_of(channel_id);
+        let Ok(ran) = state.git.run(&repo, &["cat-file", "--batch-check"], Some(input.into_bytes()), 64 * 1024).await
+        else {
+            continue;
+        };
+        let text = ran.text();
+        let mut lines = text.lines();
+        if !ran.ok || ran.truncated || lines.next().is_none_or(|head| head.ends_with(" missing")) {
+            continue;
+        }
+        for (path, line) in paths.iter().zip(lines) {
+            if line.ends_with(" missing") {
+                gone.insert((channel_id, (*path).to_owned()));
+            }
+        }
+    }
+    gone
+}
+
+/// Forgets `user`'s pinned and recent files of `channel_id`, as they leave it or are taken out of it, and tells their
+/// devices.
+pub(crate) async fn left(state: &AppState, channel_id: Id, user: &User) -> ApiResult<()> {
     {
-        let mut rows = conn
-            .query(
-                "SELECT channel_id, path, opened_at FROM recent_files WHERE user_id = ?1 ORDER BY opened_at DESC, path LIMIT ?2",
-                (user.id, i64::try_from(MAX_RECENT).unwrap_or(50)),
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            let channel_id = row.id(0)?;
-            let Some(channel) = by_id.get(&channel_id) else { continue };
-            recent.push(UserFile {
-                channel_id,
-                channel_name: channel.name.clone(),
-                channel_display_name: channel.display_name.clone(),
-                path: row.get(1)?,
-                at: row.get(2)?,
-            });
+        let conn = state.db.conn().await;
+        for table in ["pinned_files", "recent_files"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE user_id = ?1 AND channel_id = ?2"), (user.id, channel_id))
+                .await?;
         }
     }
-    Ok(UserFiles { pinned, recent })
+    notify(state, user).await.map(drop)
 }
 
 async fn notify(state: &AppState, user: &User) -> ApiResult<UserFiles> {
@@ -105,7 +177,8 @@ pub(crate) async fn pin_for(state: &AppState, user: &User, channel_id: Id, raw_p
     let repo = state.git.path_of(channel_id);
     let ran = async |args: &[&str]| state.git.run(&repo, args, None, 256).await.is_ok_and(|ran| ran.ok);
     if ran(&["rev-parse", "--verify", "--quiet", "HEAD"]).await && !ran(&["cat-file", "-e", &format!("HEAD:{path}")]).await {
-        return Err(ApiError::BadRequest(format!("`{path}` was not found on #{}'s main branch.", channel.name).into()));
+        let refusal = words("`{path}` was not found on #{channel}'s main branch.").with("path", &path);
+        return Err(ApiError::BadRequest(refusal.with("channel", &channel.name)));
     }
     {
         let conn = state.db.conn().await;
@@ -270,6 +343,61 @@ mod tests {
         let after_unpin = unpin_for(&state, &ada, chan_b, "README.md").await.unwrap();
         assert_eq!(after_unpin.pinned.len(), 1);
         assert_eq!(after_unpin.pinned[0].path, ".polybius/Base.md");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn files_that_lead_nowhere_go_as_the_lists_are_read() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("user-files-gone").await;
+        let (ada, bo) = (&users[0], &users[1]);
+        crate::repos::establish(&state, c(1)).await.unwrap();
+        crate::repos::establish(&state, c(3)).await.unwrap();
+        // Only what is on the main branch is pinned: a new channel's repository holds its `.gitignore`.
+        pin_for(&state, ada, c(1), ".gitignore").await.unwrap();
+        assert!(pin_for(&state, ada, c(1), "missing.md").await.is_err());
+        let count = async |table: &str, user: Id| -> i64 {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query(&format!("SELECT COUNT(*) FROM {table} WHERE user_id = ?1"), [user]).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        // A file moved or deleted since, one of a channel Ada is not in, one of a channel deleted, and one of a
+        // channel archived while she was in it.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO pinned_files (user_id, channel_id, path, pinned_at) VALUES
+                     ('{ada}', '{c1}', 'moved.md', 1), ('{ada}', '{c2}', 'design.md', 2),
+                     ('{ada}', '{gone}', 'old.md', 3), ('{ada}', '{c3}', 'kept.md', 4);
+                 INSERT INTO recent_files (user_id, channel_id, path, opened_at) VALUES
+                     ('{ada}', '{c1}', 'moved.md', 1), ('{ada}', '{c1}', '.gitignore', 2), ('{ada}', '{gone}', 'old.md', 3);
+                 INSERT INTO former_members (channel_id, user_id, joined_at, archived_at) VALUES ('{c3}', '{ada}', 0, 5);",
+                ada = ada.id,
+                c1 = c(1),
+                c2 = c(2),
+                c3 = c(3),
+                gone = c(9),
+            ))
+            .await
+            .unwrap();
+        let files = list_for(&state, ada).await.unwrap();
+        let paths = |files: &[UserFile]| files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&files.pinned), [".gitignore"]);
+        assert_eq!(paths(&files.recent), [".gitignore"]);
+        // Their rows went too, but the archived channel's, kept for when it comes back (shown only once she is in it).
+        assert_eq!(count("pinned_files", ada.id).await, 2);
+        assert_eq!(count("recent_files", ada.id).await, 1);
+
+        // Leaving a channel takes its files out of the lists.
+        pin_for(&state, bo, c(1), ".gitignore").await.unwrap();
+        record_recent_for(&state, bo, c(1), ".gitignore").await.unwrap();
+        record_recent_for(&state, bo, c(3), ".gitignore").await.unwrap();
+        left(&state, c(1), bo).await.unwrap();
+        assert_eq!(count("pinned_files", bo.id).await, 0);
+        assert_eq!(count("recent_files", bo.id).await, 1);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data);

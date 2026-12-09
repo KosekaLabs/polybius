@@ -14,11 +14,13 @@ use crate::{
     ui::icon,
 };
 
+thread_local! {
+    /// The lists' readings: a live update makes any reading still on its way too old to show.
+    static READINGS: api::Readings = const { api::Readings::new() };
+}
+
 /// Loads the signed-in person's pinned and recent files from the server.
 pub fn load(store: Store) {
-    thread_local! {
-        static READINGS: api::Readings = const { api::Readings::new() };
-    }
     let asked = READINGS.with(api::Readings::ask);
     spawn_local(async move {
         if let Ok(files) = api::get::<UserFiles>("/api/me/files").await
@@ -30,8 +32,10 @@ pub fn load(store: Store) {
     });
 }
 
-/// Applies a live `Event::UserFiles` update.
+/// Applies a live `Event::UserFiles` update: the lists as they are now, after every change from any device (this one's
+/// pins and visits included), so it alone sets them once loaded, and a reading on its way, older, no longer shows.
 pub fn take(store: Store, files: UserFiles) {
+    READINGS.with(|r| r.take(r.ask()));
     store.user_files.set(files);
 }
 
@@ -44,10 +48,9 @@ pub fn is_pinned(store: Store, channel_id: Id, path: &str) -> bool {
 pub fn pin(store: Store, channel_id: Id, path: String) {
     spawn_local(async move {
         let form = UserFileInput { channel_id, path };
-        match api::put::<UserFiles>("/api/me/files/pinned", &form).await {
-            Ok(files) if store.user_files.is_alive() => store.user_files.set(files),
-            Ok(_) => {}
-            Err(e) => store.fail(e),
+        // (The lists follow from the live update the change sends: a reply could arrive after a newer one.)
+        if let Err(e) = api::put::<UserFiles>("/api/me/files/pinned", &form).await {
+            store.fail(e);
         }
     });
 }
@@ -56,26 +59,20 @@ pub fn pin(store: Store, channel_id: Id, path: String) {
 pub fn unpin(store: Store, channel_id: Id, path: String) {
     spawn_local(async move {
         let url = format!("/api/me/files/pinned?channel_id={channel_id}&path={}", markdown::encode(&path));
-        match api::delete::<UserFiles>(&url).await {
-            Ok(files) if store.user_files.is_alive() => store.user_files.set(files),
-            Ok(_) => {}
-            Err(e) => store.fail(e),
+        if let Err(e) = api::delete::<UserFiles>(&url).await {
+            store.fail(e);
         }
     });
 }
 
 /// Records `(channel_id, path)` as recently opened by the signed-in person (best-effort, silent on failure).
-pub fn record_recent(store: Store, channel_id: Id, path: String) {
+pub fn record_recent(channel_id: Id, path: String) {
     if path.trim().is_empty() {
         return;
     }
     spawn_local(async move {
         let form = UserFileInput { channel_id, path };
-        if let Ok(files) = api::post::<UserFiles>("/api/me/files/recent", &form).await
-            && store.user_files.is_alive()
-        {
-            store.user_files.set(files);
-        }
+        let _ = api::post::<UserFiles>("/api/me/files/recent", &form).await;
     });
 }
 

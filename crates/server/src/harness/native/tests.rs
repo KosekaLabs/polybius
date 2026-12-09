@@ -78,7 +78,7 @@ fn config(folder: &Path, url: &str, resuming: bool) -> Config {
         conversations: folder.join("conversations"),
         system: folder.join("system-prompt.md"),
         memory: None,
-        instructions: folder.join("AGENTS.md"),
+        instructions: Some(folder.join("AGENTS.md")),
         home: folder.join("home"),
         workspace: None,
         endpoint: Some(Endpoint {
@@ -482,7 +482,7 @@ async fn the_driver_gives_the_harness_its_configuration_in_the_sessions_folder()
     let written: Config = serde_json::from_str(&std::fs::read_to_string(own.join("config.json")).unwrap()).unwrap();
     assert_eq!((written.session.as_str(), written.resuming), ("polybius-session-1", true));
     assert_eq!(written.memory.as_deref(), Some(Path::new(super::MEMORY_SHOWN)));
-    assert_eq!(written.instructions, Path::new("/workspace/AGENTS.md"));
+    assert_eq!(written.instructions.as_deref(), Some(Path::new("/workspace/AGENTS.md")));
     assert_eq!(written.workspace.unwrap().socket, Path::new("/run/polybius/workspace.sock"));
     assert_eq!(written.endpoint, None);
     // It compacts at its head's mark for the agent (the idle mark, which rolls Claude Code's sessions over).

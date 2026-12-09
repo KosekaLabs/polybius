@@ -1228,7 +1228,7 @@ pub(crate) fn widen_button(store: Store) -> View {
 /// file shown becomes a recent one.
 pub(crate) fn file_body(store: Store, channel_id: Id, path: String, in_repo: bool) -> View {
     // Every file shown is one of its viewer's recent files (the repository's code view records its own, `code::file`).
-    crate::user_files::record_recent(store, channel_id, path.clone());
+    crate::user_files::record_recent(channel_id, path.clone());
     match entry_kind_of(&path) {
         EntryKind::Note => note_view(store, channel_id, path, in_repo),
         EntryKind::Page => page_view(store, channel_id, path, in_repo),

@@ -59,6 +59,7 @@ fn config(name: &str, harness: &str, resuming: bool) -> (Config, std::path::Path
         state: folder.clone(),
         system: folder.join("system.md"),
         memory: Some(folder.join("memory.md")),
+        workspace_instructions: None,
         socket: None,
         mcp: Mcp { name: "polybius-workspace".into(), command: "/run/polybius/polybius".into(), args: vec!["mcp-workspace".into()] },
         model: Some("gpt-6.2-sol".into()),
@@ -255,7 +256,10 @@ fn a_session_carried_on_goes_on_from_its_own_thread_or_is_said_lost() {
 
 #[test]
 fn antigravity_is_started_given_messages_and_read() {
-    let (config, folder) = config("acp", "antigravity", false);
+    let (mut config, folder) = config("acp", "antigravity", false);
+    // (Antigravity cuts its rule files off past a size: it is given the workspace's instructions whole.)
+    std::fs::write(folder.join("AGENTS.md"), "# How you work here\nBe kind.\n").unwrap();
+    config.workspace_instructions = Some(folder.join("AGENTS.md"));
     let written = Written::default();
     let mut out = Out::new(Box::new(written.clone()), "s-1");
     let mut peer = Peer::detached(true);
@@ -275,6 +279,8 @@ fn antigravity_is_started_given_messages_and_read() {
     assert_eq!(params["mcpServers"][0]["env"], json!([]));
     let told = params["_meta"]["antigravity"]["systemPrompt"]["append"].as_str().unwrap();
     assert!(told.contains("You are an agent") && told.contains("Ada likes short answers."));
+    assert_eq!(told.matches("Be kind.").count(), 1, "{told}");
+    assert!(told.find("Ada likes short answers.") < told.find("Be kind."), "{told}");
     // Its session open: its model and thinking level set as it offers them, the message waiting given.
     let options = json!([
         { "id": "model", "category": "model", "type": "select", "options": [{ "value": "gpt-6.2-sol", "name": "GPT" }] },
@@ -685,20 +691,25 @@ async fn bridge_launch_masks_sibling_harness_dirs_with_a_host_dir_outside_writab
     std::fs::create_dir_all(&folder).unwrap();
     let tools = crate::agent_tools::Tools::open(&state, crate::agent_tools::tests::caller(&users, 0)).unwrap();
     let view = crate::work::tests::bare_view(&layout);
+    let spec = SessionSpec {
+        view: &view,
+        folder: &folder,
+        session: "s-1",
+        resuming: false,
+        system: "sys",
+        model: None,
+        effort: None,
+        tools: Some(&tools),
+        compact_at: None,
+    };
+    // The workspace's instructions are given only to a harness that does not read them whole by itself.
+    let written = || -> Config { serde_json::from_str(&std::fs::read_to_string(folder.join("bridge.json")).unwrap()).unwrap() };
+    let antigravity = super::Bridge { kind: Kind::Antigravity, program: "/opt/agy/bin/agy".into() };
+    antigravity.launch(&spec).unwrap();
+    assert_eq!(written().workspace_instructions, Some(std::path::PathBuf::from("/workspace/AGENTS.md")));
     let bridge = super::Bridge { kind: Kind::Codex, program: "/opt/codex/bin/codex".into() };
-    let launch = bridge
-        .launch(&SessionSpec {
-            view: &view,
-            folder: &folder,
-            session: "s-1",
-            resuming: false,
-            system: "sys",
-            model: None,
-            effort: None,
-            tools: Some(&tools),
-            compact_at: None,
-        })
-        .unwrap();
+    let launch = bridge.launch(&spec).unwrap();
+    assert_eq!(written().workspace_instructions, None);
     let state_host = launch.mounts.iter().find(|b| b.container == std::path::Path::new(super::STATE_SHOWN)).unwrap().host.clone();
     for sibling in view.sibling_harness_dirs(Kind::Codex) {
         let mount = launch.mounts.iter().find(|b| b.container == sibling).unwrap();

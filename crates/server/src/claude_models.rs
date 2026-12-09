@@ -48,13 +48,15 @@ pub struct Model {
     pub efforts: Option<Vec<String>>,
 }
 
-/// What is kept for an agent: its list and when it was had, when the last failure to have one was, and the lock its
-/// questions take (one at a time).
+/// What is kept for an agent: its list and when it was had, when the last failure to have one was, the lock its
+/// questions take (one at a time), and how many times it was forgotten (`forget`): a question asked before that
+/// was for the account it was signed in to then, and its answer is not kept.
 #[derive(Default)]
 struct Entry {
     models: Option<(Vec<Model>, Instant)>,
     failed: Option<Instant>,
     asking: Arc<tokio::sync::Mutex<()>>,
+    generation: u64,
 }
 
 /// Each agent's, by its own folder.
@@ -95,31 +97,43 @@ pub async fn of(bin: &str, layout: &Layout, agent: &str) -> Option<Vec<Model>> {
 
 /// Asks Claude Code for the agent's list and keeps what it says (on a failure, when that was).
 async fn refresh(bin: &str, layout: &Layout, agent: &str) -> Option<Vec<Model>> {
-    match ask(bin, layout, agent).await {
-        Ok(models) if !models.is_empty() => {
-            with_entry(layout, |e| {
-                e.models = Some((models.clone(), Instant::now()));
-                e.failed = None;
-            });
-            Some(models)
-        }
-        found => {
-            if let Err(e) = found {
-                tracing::warn!("Claude Code did not list its models for @{agent}: {e}");
-            }
-            with_entry(layout, |e| {
-                e.failed = Some(Instant::now());
-                e.models.as_ref().map(|(models, _)| models.clone())
-            })
-        }
-    }
+    let asked = with_entry(layout, |e| e.generation);
+    let found = ask(bin, layout, agent).await;
+    keep(layout, agent, asked, found)
 }
 
-/// Forgets the list kept for the agent (signed in or out: its account, and so its models, may be another).
+/// Keeps what Claude Code said of the agent's list when asked at `asked` (the entry's generation then), unless the list
+/// was forgotten meanwhile (signed in or out: the answer may be the account's before). Answers the list kept now.
+fn keep(layout: &Layout, agent: &str, asked: u64, found: Result<Vec<Model>, String>) -> Option<Vec<Model>> {
+    with_entry(layout, |e| {
+        if e.generation != asked {
+            tracing::info!("@{agent} signed in or out while its models were asked: the answer is not kept");
+            return e.models.as_ref().map(|(models, _)| models.clone());
+        }
+        match found {
+            Ok(models) if !models.is_empty() => {
+                e.models = Some((models.clone(), Instant::now()));
+                e.failed = None;
+                Some(models)
+            }
+            found => {
+                if let Err(error) = found {
+                    tracing::warn!("Claude Code did not list its models for @{agent}: {error}");
+                }
+                e.failed = Some(Instant::now());
+                e.models.as_ref().map(|(models, _)| models.clone())
+            }
+        }
+    })
+}
+
+/// Forgets the list kept for the agent (signed in or out: its account, and so its models, may be another), and what a
+/// question under way will answer.
 pub fn forget(layout: &Layout) {
     with_entry(layout, |e| {
         e.models = None;
         e.failed = None;
+        e.generation += 1;
     });
 }
 
@@ -267,6 +281,27 @@ mod tests {
         assert_eq!(in_effect(&models, None).unwrap().id, "default");
         assert_eq!(in_effect(&models, Some("claude-opus-9")).unwrap().id, "opus", "by the model it stands for, never the default");
         assert_eq!(in_effect(&models, Some("sonnet[1m]")).unwrap().id, "sonnet[1m]");
+    }
+
+    #[test]
+    fn a_list_asked_before_a_sign_in_or_out_is_not_kept() {
+        let data = std::env::temp_dir().join(format!("polybius-claude-models-{}", crate::ids::new()));
+        let layout = Layout::within(&data).for_agent(Some("claude"));
+        let kept = || with_entry(&layout, |e| e.models.as_ref().map(|(models, _)| models.clone()));
+        // Asked, then signed in to another account before the answer: nothing of it is kept.
+        let asked = with_entry(&layout, |e| e.generation);
+        forget(&layout);
+        assert_eq!(keep(&layout, "claude", asked, Ok(listed())), None);
+        assert_eq!(kept(), None);
+        // A failure then is not one of the new account's either.
+        assert_eq!(keep(&layout, "claude", asked, Err("it ended".into())), None);
+        assert!(with_entry(&layout, |e| e.failed.is_none()));
+        // Asked since: kept.
+        let asked = with_entry(&layout, |e| e.generation);
+        assert_eq!(keep(&layout, "claude", asked, Ok(listed())), Some(listed()));
+        assert_eq!(kept(), Some(listed()));
+        forget(&layout);
+        assert_eq!(kept(), None);
     }
 
     #[test]

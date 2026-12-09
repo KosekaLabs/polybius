@@ -61,12 +61,13 @@ pub struct Config {
     /// The session's id, and whether it goes on.
     pub session: String,
     pub resuming: bool,
-    /// The folder of its conversations; what Polybius tells the agent; its memory; the workspace's instructions; its
-    /// home.
+    /// The folder of its conversations; what Polybius tells the agent; its memory; the workspace's instructions (see
+    /// `harness::instructions_for`); its home.
     pub conversations: PathBuf,
     pub system: PathBuf,
     pub memory: Option<PathBuf>,
-    pub instructions: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<PathBuf>,
     pub home: PathBuf,
     /// The workspace tools' socket and the relay's flags (what it offers).
     pub workspace: Option<WorkspaceSocket>,
@@ -126,7 +127,7 @@ impl Harness for Native {
             conversations: CONVERSATIONS_SHOWN.into(),
             system: super::claude_code::SYSTEM_SHOWN.into(),
             memory: memory.as_ref().map(|_| MEMORY_SHOWN.into()),
-            instructions: Path::new(crate::work::view::WORKSPACE).join(crate::work::INSTRUCTIONS),
+            instructions: super::instructions_for(Kind::Polybius),
             home: spec.view.home().to_path_buf(),
             workspace: Some(workspace),
             endpoint: None,

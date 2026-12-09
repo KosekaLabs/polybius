@@ -764,6 +764,9 @@ pub async fn remove_member(
             return Err(ApiError::BadRequest("The last person in a channel cannot leave it.".into()));
         }
         state.db.conn().await.execute("DELETE FROM members WHERE channel_id = ?1 AND user_id = ?2", (id, user_id)).await?;
+        if let Some(gone) = users.iter().find(|u| u.id == user_id) {
+            crate::user_files::left(&state, id, gone).await?;
+        }
         let channel = channel_by_id(&state.db, id).await?.ok_or(ApiError::Internal)?;
         state.live.send(audience(&channel), Event::ChannelUpdated(channel.clone()));
         state.live.send(Some(vec![user_id]), Event::ChannelLeft { channel_id: id });
@@ -1641,8 +1644,8 @@ pub async fn delete_message(
 }
 
 /// Removes the message `id` from the database `db` (the files of `files` holding its attachments), with the replies of
-/// the thread it begins: their attachments, line comments, histories, and the cards of requests they were, then the
-/// messages themselves. Tells no one: the caller does (see `delete_message`). Answers the messages removed.
+/// the thread it begins: their attachments, line comments, histories, and the cards of requests they were (a request's
+/// record stays once its last card goes), then the messages themselves. Tells no one: the caller does (see `delete_message`). Answers the messages removed.
 pub(crate) async fn remove_message(db: &Db, files: &std::path::Path, id: Id) -> ApiResult<Vec<Id>> {
     let (doomed, stored) = take_off_message(db, id).await?;
     crate::files::remove_stored(files, &stored).await;
@@ -1667,35 +1670,20 @@ pub(crate) async fn take_off_message(db: &Db, id: Id) -> ApiResult<(Vec<Id>, Vec
     let placeholders = vec!["?"; doomed.len()].join(", ");
     {
         let conn = db.conn().await;
-        // (The answers picked on questions go with the last of their cards: only the requests of the cards removed
-        // here are looked at.)
-        let mut rows = conn
-            .query(
-                format!("SELECT DISTINCT request_id FROM agent_requests WHERE message_id IN ({placeholders})"),
-                turso::params_from_iter(doomed.iter().copied()),
-            )
-            .await?;
-        let mut requests: Vec<Id> = Vec::new();
-        while let Some(row) = rows.next().await? {
-            requests.push(row.id(0)?);
-        }
-        drop(rows);
+        // A request's cards go with their messages while another card of it stays (a copy in another conversation,
+        // which still shows it); the last one's row stays, its message gone, as the request's record: who decided what,
+        // and the answers picked on its questions, for the agent's `requests` and the request's history. (Only a
+        // settled card is deleted: see `approvals::kept_while_waiting`.)
         conn.execute(
-            format!("DELETE FROM agent_requests WHERE message_id IN ({placeholders})"),
-            turso::params_from_iter(doomed.iter().copied()),
+            format!(
+                "DELETE FROM agent_requests WHERE message_id IN ({placeholders}) AND EXISTS (
+                    SELECT 1 FROM agent_requests o WHERE o.request_id = agent_requests.request_id
+                    AND o.message_id NOT IN ({placeholders})
+                 )"
+            ),
+            turso::params_from_iter([doomed.as_slice(), doomed.as_slice()].concat()),
         )
         .await?;
-        if !requests.is_empty() {
-            let asked = vec!["?"; requests.len()].join(", ");
-            conn.execute(
-                format!(
-                    "DELETE FROM request_picks WHERE request_id IN ({asked})
-                     AND NOT EXISTS (SELECT 1 FROM agent_requests r WHERE r.request_id = request_picks.request_id)"
-                ),
-                turso::params_from_iter(requests),
-            )
-            .await?;
-        }
         conn.execute("DELETE FROM messages WHERE thread_root = ?1", [id]).await?;
         conn.execute("DELETE FROM messages WHERE id = ?1", [id]).await?;
     }
@@ -1784,7 +1772,7 @@ pub async fn search_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::u;
+    use crate::ids::{c, u};
 
     #[test]
     fn display_names_hold_letters_digits_spaces_and_three_marks() {
@@ -2577,5 +2565,57 @@ mod tests {
         assert_eq!((direct.name.as_str(), direct.display_name.as_str()), ("", ""));
         drop(db);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_settled_request_keeps_its_record_when_its_cards_are_deleted() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("cards-deleted").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        let (first, copy) = (crate::ids::m(20), crate::ids::m(21));
+        // A question the agent asked of two people, a card in each of their conversations with it, answered by Ada.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
+                     ('{first}', '{c4}', '{k}', 'Which one?', 900001), ('{copy}', '{c1}', '{k}', 'Which one?', 900002);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state,
+                                             decided_by, decided_at, created_at, agent_id, asked_by, asked_in)
+                 VALUES ('{first}', '{first}', 'questions', 'ask', 'Ask', '', 'members', 'answered', '{ada}', 5, 1, '{k}',
+                         '{ada}', '{c1}'),
+                        ('{copy}', '{first}', 'questions', 'ask', 'Ask', '', 'members', 'answered', '{ada}', 5, 1, '{k}',
+                         '{ada}', '{c1}');
+                 INSERT INTO request_picks (request_id, question, picked, picked_by, at)
+                 VALUES ('{first}', 0, '[1]', '{ada}', 4);",
+                c1 = c(1),
+                c4 = c(4),
+                k = agent.id,
+                ada = ada.id,
+            ))
+            .await
+            .unwrap();
+        let count = async |sql: &str| -> i64 {
+            let conn = state.db.conn().await;
+            let mut rows = conn.query(sql, ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        let kept = async || crate::approvals::of_agent(&state.db, agent.id, None, 10).await.unwrap();
+        // One copy deleted: the other still shows the request, and its row is the one read.
+        remove_message(&state.db, &state.layout.files(), first).await.unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM agent_requests").await, 1);
+        let read = kept().await;
+        assert_eq!(read.len(), 1);
+        assert_eq!((read[0].id, read[0].state.as_str()), (first, "answered"));
+        // The last one deleted: the request's record stays, who answered it and what was picked.
+        remove_message(&state.db, &state.layout.files(), copy).await.unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM messages WHERE id IN (SELECT message_id FROM agent_requests)").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM agent_requests").await, 1);
+        assert_eq!(count("SELECT COUNT(*) FROM request_picks").await, 1);
+        let read = kept().await;
+        assert_eq!(read.len(), 1);
+        assert_eq!((read[0].id, read[0].decided_by.as_deref(), read[0].asked_in), (first, Some("Ada"), c(1)));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

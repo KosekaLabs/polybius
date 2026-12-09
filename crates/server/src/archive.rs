@@ -223,9 +223,10 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 }
 
 /// Deletes the channel `id` for good, archived or not, as the head `me`: its messages and their files, its pull
-/// requests, the agent's records there, the drafts and read marks, who was and is in it, its repository with what
-/// lies beside it, its picture, its data folder, and the agent's copies of it. The agent's work there is stopped
-/// first, and nothing is posted about it. The backups made before still hold it. Answers it as it was.
+/// requests, the agent's records there, the drafts and read marks, the files people pinned or opened there, who was
+/// and is in it, its repository with what lies beside it, its picture, its data folder, and the agent's copies of it.
+/// The agent's work there is stopped first, and nothing is posted about it. The backups made before still hold it.
+/// Answers it as it was.
 ///
 /// Should its rows fail to go (all of them go together, or none), the channel stays as it was, files included, and so
 /// do what was asked of its agents there and their copies of it (on disk, as they were; their sessions let go of
@@ -273,6 +274,8 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
                 "UPDATE agent_branches SET place_channel = '', place_thread = '' WHERE place_channel = ?1".into(),
                 "DELETE FROM drafts WHERE channel_id = ?1".into(),
                 "DELETE FROM reads WHERE channel_id = ?1".into(),
+                "DELETE FROM pinned_files WHERE channel_id = ?1".into(),
+                "DELETE FROM recent_files WHERE channel_id = ?1".into(),
                 "DELETE FROM members WHERE channel_id = ?1".into(),
                 "DELETE FROM former_members WHERE channel_id = ?1".into(),
                 "DELETE FROM repositories WHERE channel_id = ?1".into(),

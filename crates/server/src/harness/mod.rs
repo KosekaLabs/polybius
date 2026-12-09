@@ -43,6 +43,37 @@ pub fn compact_command(kind: Kind, focus: &str) -> Option<String> {
     }
 }
 
+/// Whether the harness `kind` reads the workspace's `AGENTS.md` whole by itself, from the folder it works in
+/// (`work::view::WORKSPACE`), as a project's instructions: Claude Code does, and Codex (its project document, allowed the
+/// whole file: see `bridge::codex`). Polybius's own harness reads none, and Antigravity cuts a rule file off past its
+/// size limit: Polybius gives these two the file whole itself, read as the session starts, after what it tells them
+/// (`native::prompt::system`, `bridge::Config::instructions`).
+pub fn reads_instructions(kind: Kind) -> bool {
+    match kind {
+        Kind::ClaudeCode | Kind::Codex => true,
+        Kind::Polybius | Kind::Antigravity => false,
+    }
+}
+
+/// The workspace's `AGENTS.md`, as the container shows it, for a harness of `kind` that does not read it whole by itself
+/// (see `reads_instructions`).
+pub fn instructions_for(kind: Kind) -> Option<PathBuf> {
+    (!reads_instructions(kind)).then(|| std::path::Path::new(crate::work::view::WORKSPACE).join(crate::work::INSTRUCTIONS))
+}
+
+/// The workspace's instructions as a harness given them is told them (see `instructions_for`), if the file at
+/// `instructions` holds anything.
+pub fn instructions_told(instructions: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(instructions).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| {
+        format!(
+            "Contents of {} (the workspace's instructions for agents, read before anything else):\n\n{text}",
+            instructions.display()
+        )
+    })
+}
+
 /// A harness, as Polybius runs it.
 pub trait Harness: Send + Sync {
     /// Which harness it is.

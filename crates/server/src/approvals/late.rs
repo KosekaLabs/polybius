@@ -83,10 +83,13 @@ fn last_lines(lines: usize) -> String {
     format!("last {grouped} lines")
 }
 
-/// The columns `Kept` reads, from `agent_requests r` (its first card), its card's message `m` and its decider `u`.
+/// The columns `Kept` reads, from `agent_requests r` (its first card), its card's message `m` and its decider `u`. A
+/// request whose cards were all deleted is still read, from the row its last card left (see `chat::take_off_message`):
+/// where it was asked is then its own record of it. Callers add their conditions after `AND`.
 const KEPT: &str = "SELECT r.request_id, r.kind, r.action, r.summary, r.state, u.display_name, r.decided_at,
         r.created_at, r.agent_id, r.asked_by, COALESCE(NULLIF(r.asked_in, ''), m.channel_id), r.asked_thread, r.result
-    FROM agent_requests r JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.decided_by";
+    FROM agent_requests r LEFT JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.decided_by
+    WHERE (m.id IS NOT NULL OR NULLIF(r.asked_in, '') IS NOT NULL)";
 
 fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
     Ok(Kept {
@@ -109,7 +112,7 @@ fn kept_from(row: &turso::Row) -> turso::Result<Kept> {
 /// A request, by its id.
 pub(super) async fn kept(db: &Db, id: Id) -> ApiResult<Option<Kept>> {
     let conn = db.conn().await;
-    let mut rows = conn.query(format!("{KEPT} WHERE r.request_id = ?1 AND {ONE_CARD}"), [id]).await?;
+    let mut rows = conn.query(format!("{KEPT} AND r.request_id = ?1 AND {ONE_CARD}"), [id]).await?;
     Ok(match rows.next().await? {
         Some(row) => Some(kept_from(&row)?),
         None => None,
@@ -122,7 +125,7 @@ pub(crate) async fn of_agent(db: &Db, agent: Id, one: Option<Id>, limit: i64) ->
     let mut rows = conn
         .query(
             format!(
-                "{KEPT} WHERE {ONE_CARD} AND r.agent_id = ?1 AND (?2 = '' OR r.request_id = ?2)
+                "{KEPT} AND {ONE_CARD} AND r.agent_id = ?1 AND (?2 = '' OR r.request_id = ?2)
                  ORDER BY r.created_at DESC, m.created_at DESC LIMIT ?3"
             ),
             (agent, crate::db::key_of(one), limit),
@@ -144,7 +147,7 @@ pub(crate) async fn waiting_on(db: &Db, agent: Id, person: &User) -> ApiResult<O
         let mut rows = conn
             .query(
                 format!(
-                    "{KEPT} WHERE r.agent_id = ?1 AND r.state = 'pending' AND m.channel_id IN (
+                    "{KEPT} AND r.agent_id = ?1 AND r.state = 'pending' AND m.channel_id IN (
                          SELECT c.id FROM channels c JOIN members a ON a.channel_id = c.id AND a.user_id = ?1
                          JOIN members p ON p.channel_id = c.id AND p.user_id = ?2 WHERE c.kind = 'direct')
                      ORDER BY r.created_at, r.message_id"

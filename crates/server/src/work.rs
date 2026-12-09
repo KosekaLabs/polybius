@@ -2299,17 +2299,6 @@ async fn set_up_with(
         }
         false => Vec::new(),
     };
-    // The workspace's AGENTS.md, whole, so every harness (Claude Code, Codex, Antigravity, Polybius's own) gets the
-    // exact same global rules without harness-side truncation.
-    if let Ok(rules) = std::fs::read_to_string(state.layout.instructions()) {
-        let rules = rules.trim();
-        if !rules.is_empty() {
-            system.push_str(&format!(
-                "\n\n# The workspace's instructions ({}/{INSTRUCTIONS})\n\n{rules}",
-                view::WORKSPACE
-            ));
-        }
-    }
     // Its local system prompt, its own ways, last (see `local_prompt`).
     if let Some(own) = crate::local_prompt::text(state, me.id).await {
         system.push_str(&crate::local_prompt::told(&own));

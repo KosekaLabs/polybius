@@ -302,6 +302,50 @@ async fn the_first_publication_is_confirmed_by_an_admin_then_it_goes_on_by_itsel
 }
 
 #[tokio::test]
+async fn a_branch_held_back_while_others_go_out_is_told_once() {
+    let (state, data, users, channel, host) = workspace("partly").await;
+    let ada = &users[0];
+    let work = clone(&state, &data);
+    project(&work, &host);
+    push_in(&work, &["dev", "v1"]);
+    let public = remote(&data);
+    aim(&state, ada, &public).await;
+    change(&state, c(1), &standing(&state, ada).await, &EditMirror { on: Some(true), ..EditMirror::default() })
+        .await
+        .unwrap();
+    publish(&state, &channel, By::CommandLine, true, Some(3)).await.unwrap();
+    // A leak on `v1` holds it back; `dev` goes on going out, a different number of commits each time.
+    let who = ("Bo", "bo@example.com");
+    run(&work, &["checkout", "--quiet", "v1"]);
+    let token = format!("GITHUB_TOKEN=ghp_{}0123456789", "abcdefghij".repeat(2));
+    commit(&work, &[("config.txt", Some(&format!("{token}\n")))], "chore: settings", who, None);
+    push_in(&work, &["v1"]);
+    run(&work, &["checkout", "--quiet", "dev"]);
+    commit(&work, &[("README.md", Some("# Site\n\nOne.\n"))], "docs: one", who, None);
+    push_in(&work, &["dev"]);
+    by_itself(&state, c(1)).await;
+    commit(&work, &[("README.md", Some("# Site\n\nTwo.\n"))], "docs: two", who, None);
+    commit(&work, &[("README.md", Some("# Site\n\nThree.\n"))], "docs: three", who, None);
+    push_in(&work, &["dev"]);
+    by_itself(&state, c(1)).await;
+    assert_eq!(run(&public, &["log", "-1", "--format=%s", "dev"]), "docs: three");
+    let said = read::<MirrorRun>(&state, &last_key(c(1))).await.unwrap().said;
+    assert!(said.starts_with("Published 2 commits") && said.contains("Held back: the scan found"), "{said}");
+    let told = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query("SELECT COUNT(*) FROM messages WHERE body LIKE 'Polybius published only part of site''s code:%'", ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+    };
+    assert_eq!(told, 1);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&public);
+}
+
+#[tokio::test]
 async fn the_scan_refuses_a_leak_and_the_heads_are_told() {
     let (state, data, users, channel, host) = workspace("scan").await;
     let ada = &users[0];

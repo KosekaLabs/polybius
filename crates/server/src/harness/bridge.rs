@@ -19,7 +19,8 @@
 //!   (`danger-full-access`), Antigravity with its permissions skipped (and any permission it still asks for granted).
 //! - **Its MCP server** is the workspace tools, nothing else; what Polybius tells the agent, with its memory, comes after
 //!   the harness's own instructions (Codex's developer instructions, Antigravity's appended system prompt). Both read the
-//!   workspace's `AGENTS.md` themselves, from the folder they work in.
+//!   workspace's `AGENTS.md` themselves, from the folder they work in; Antigravity cuts a rule file off past its size
+//!   limit, so it is given the file whole too (see `harness::reads_instructions`).
 //! - **It compacts its own context**: Codex at the head's mark at the latest (`model_auto_compact_token_limit`), and as a
 //!   compaction of Codex's ends, the bridge gives it back the requests open for its session (as Claude Code's hook does,
 //!   see `context::requests_after_compaction`); Antigravity by itself, saying nothing of it over ACP.
@@ -58,11 +59,14 @@ pub struct Config {
     /// Polybius's id for the session, and whether it goes on.
     pub session: String,
     pub resuming: bool,
-    /// The bridge's own folder (the harness's id for the session), what Polybius tells the agent, and its memory.
+    /// The bridge's own folder (the harness's id for the session), what Polybius tells the agent, its memory, and the
+    /// workspace's instructions, for a harness that does not read them whole by itself (`harness::instructions_for`).
     pub state: PathBuf,
     pub system: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_instructions: Option<PathBuf>,
     /// The workspace tools' socket (to ask for the requests open after a compaction), and their MCP server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
@@ -88,11 +92,18 @@ pub struct Mcp {
 }
 
 impl Config {
-    /// What the agent is told after the harness's own instructions: Polybius's words, then its memory.
+    /// What the agent is told after the harness's own instructions: Polybius's words, then its memory, then the
+    /// workspace's instructions when it is given them, each read as the session starts.
     pub fn instructions(&self) -> String {
-        let told = std::fs::read_to_string(&self.system).unwrap_or_default();
+        let mut told = std::fs::read_to_string(&self.system).unwrap_or_default();
         let memory = self.memory.as_ref().and_then(|m| std::fs::read_to_string(m).ok()).unwrap_or_default();
-        if memory.trim().is_empty() { told } else { format!("{told}\n\n{}", memory.trim_end()) }
+        if !memory.trim().is_empty() {
+            told = format!("{told}\n\n{}", memory.trim_end());
+        }
+        if let Some(rules) = self.workspace_instructions.as_deref().and_then(super::instructions_told) {
+            told = format!("{told}\n\n{rules}");
+        }
+        told
     }
 
     /// The harness's own id for this session, as the bridge kept it as the session began.
@@ -219,6 +230,7 @@ impl Harness for Bridge {
             state: STATE_SHOWN.into(),
             system: super::claude_code::SYSTEM_SHOWN.into(),
             memory: memory.as_ref().map(|_| super::native::MEMORY_SHOWN.into()),
+            workspace_instructions: super::instructions_for(self.kind),
             socket: Some(crate::agent_tools::SOCKET_IN_CONTAINER.into()),
             mcp,
             model: spec.model.map(str::to_owned),

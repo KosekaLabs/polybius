@@ -942,7 +942,7 @@ enum Content {
 }
 
 fn file(store: Store, channel: Id, info: Signal<Load<RepositoryView>>, name: String, place: Place, path: String) -> View {
-    crate::user_files::record_recent(store, channel, path.clone());
+    crate::user_files::record_recent(channel, path.clone());
     let Place { rev, tip, branch } = place;
     let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let crumbs = breadcrumb(store, &name, &path);

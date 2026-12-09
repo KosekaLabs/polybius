@@ -637,8 +637,8 @@ pub async fn remove(
 /// valid recovery link for `target`.
 ///
 /// Accounts, passkeys and server grants are installation-wide, so a non-admin head may never make or use a recovery
-/// link for an installation admin, anyone holding a server power, or anyone who belongs to any workspace (live or
-/// archived) that `creator` does not head.
+/// link for an installation admin, anyone holding a server power, anyone who belongs to any workspace (live or
+/// archived) that `creator` does not head, or anyone who belongs to no workspace at all (none of theirs to head).
 async fn check_recovery_conn(conn: &turso::Connection, creator: Id, target: Id) -> ApiResult<()> {
     let mut rows = conn.query("SELECT is_agent FROM users WHERE id = ?1", [creator]).await?;
     if rows.next().await?.is_none_or(|row| row.get::<i64>(0).unwrap_or(1) != 0) {
@@ -679,6 +679,7 @@ async fn check_recovery_conn(conn: &turso::Connection, creator: Id, target: Id) 
         return Err(ApiError::Forbidden("Only a head may make a recovery link.".into()));
     }
     let mut rows = conn.query("SELECT workspace_id FROM workspace_members WHERE user_id = ?1", [target]).await?;
+    let mut theirs = 0;
     while let Some(row) = rows.next().await? {
         if !my_heads.contains(&row.id(0)?) {
             return Err(ApiError::Forbidden(
@@ -686,6 +687,12 @@ async fn check_recovery_conn(conn: &turso::Connection, creator: Id, target: Id) 
                     .into(),
             ));
         }
+        theirs += 1;
+    }
+    if theirs == 0 {
+        return Err(ApiError::Forbidden(
+            "Only an admin may make a recovery link for someone who belongs to no workspace.".into(),
+        ));
     }
     Ok(())
 }
@@ -711,9 +718,13 @@ pub(crate) async fn recoverable(state: &AppState, me: &User, users: &[User]) -> 
         .collect();
     let outside: std::collections::HashSet<Id> =
         memberships.iter().filter(|(_, wid, _)| !my_heads.contains(wid)).map(|(uid, _, _)| *uid).collect();
+    let inside: std::collections::HashSet<Id> =
+        memberships.iter().filter(|(_, wid, _)| my_heads.contains(wid)).map(|(uid, _, _)| *uid).collect();
     Ok(users
         .iter()
-        .filter(|u| !u.is_agent && !u.removed && !granted.contains(&u.id) && !outside.contains(&u.id))
+        .filter(|u| {
+            !u.is_agent && !u.removed && !granted.contains(&u.id) && inside.contains(&u.id) && !outside.contains(&u.id)
+        })
         .map(|u| u.id)
         .collect())
 }
@@ -746,7 +757,8 @@ pub async fn make_recovery(
 }
 
 /// The account a recovery link opens, checked atomically under `conn`: unused, unexpired, and its creator still
-/// permitted to recover that account (no server powers or unheaded workspaces acquired since it was made).
+/// permitted to recover that account (no server powers or unheaded workspaces acquired since it was made). Every link
+/// is made by someone (`make_recovery`): one whose maker is not known opens nothing.
 async fn recovery_user_conn(conn: &turso::Connection, hash: &str) -> ApiResult<Option<Id>> {
     let mut rows = conn
         .query(
@@ -758,9 +770,8 @@ async fn recovery_user_conn(conn: &turso::Connection, hash: &str) -> ApiResult<O
     let user_id = row.id(0)?;
     let created_by = row.id_if_any(1)?;
     drop(rows);
-    if let Some(creator) = created_by
-        && check_recovery_conn(conn, creator, user_id).await.is_err()
-    {
+    let Some(creator) = created_by else { return Ok(None) };
+    if check_recovery_conn(conn, creator, user_id).await.is_err() {
         return Ok(None);
     }
     Ok(Some(user_id))
@@ -1267,6 +1278,31 @@ mod tests {
         )
         .await;
         assert!(matches!(finish_after_demote, Err(ApiError::Forbidden(_))));
+
+        // Someone who belongs to no workspace is no non-admin head's to recover, and a link made before stops opening.
+        let gina = signed_up(&two.first, "gina", &Device::new(14)).await;
+        crate::access::set_head(&two.first, &bo, true).await.unwrap();
+        let link = make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(gina.id)).await.unwrap().0;
+        let out = "DELETE FROM workspace_members WHERE user_id = ?1";
+        two.first.accounts.conn().await.execute(out, [gina.id]).await.unwrap();
+        assert!(!recovery_info(State(two.first.clone()), Path(link.token.clone())).await.unwrap().0.valid);
+        assert!(matches!(
+            make_recovery(State(two.first.clone()), CurrentUser(bo.clone()), Path(gina.id)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let listed_for_bo = crate::parties::list(State(two.first.clone()), CurrentUser(bo.clone())).await.unwrap().0;
+        assert!(listed_for_bo.iter().find(|p| p.party == gina.id).is_none_or(|p| !p.may_recover));
+        let link = make_recovery(State(two.first.clone()), CurrentUser(ada.clone()), Path(gina.id)).await.unwrap().0;
+        assert!(recovery_info(State(two.first.clone()), Path(link.token.clone())).await.unwrap().0.valid);
+        // A link no one made opens nothing.
+        let unmade = "UPDATE recoveries SET created_by = NULL WHERE token_hash = ?1";
+        two.first.accounts.conn().await.execute(unmade, [token_hash(&link.token)]).await.unwrap();
+        assert!(!recovery_info(State(two.first.clone()), Path(link.token.clone())).await.unwrap().0.valid);
+        assert!(matches!(
+            recover_start(State(two.first.clone()), HeaderMap::new(), Json(Recover { token: link.token, answer: None })).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        crate::workspaces::join(&two.first, gina.id, polybius_protocol::Role::Member).await.unwrap();
 
         // An installation admin may recover anyone in the workspace (admin, updater, multi-workspace, or plain).
         for target in [&ada, &bo, &cy, &dan, &eve] {

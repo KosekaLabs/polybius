@@ -142,7 +142,7 @@ pub async fn run(config: Config, input: impl AsyncRead + Unpin + Send + 'static,
     let told = std::fs::read_to_string(&config.system).unwrap_or_default();
     let tmp = config.tmp.clone().unwrap_or_else(|| PathBuf::from("/tmp"));
     let workspace = config.workspace.clone().map(|w| tools::workspace::Workspace { socket: w.socket, flags: w.flags });
-    let system = prompt::system(&told, config.memory.as_deref(), &config.instructions);
+    let system = prompt::system(&told, config.memory.as_deref(), config.instructions.as_deref());
     let (mut tools, mut heard) =
         Tools::new(&config.session, &tmp, super::permissions::Caller::Native, workspace);
     tools.todos = conversation.todos.clone();
