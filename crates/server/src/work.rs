@@ -1087,7 +1087,8 @@ fn instructions(
          the team to try or review before it is merged, make a local branch `design/<name>` from the main branch \
          (`<name>`: letters, digits, `-`, `_` or `.`, 48 at most), commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
          same name, never onto its main branch. A change on its way to going live goes the same way on a branch \
-         `candidate/<name>`, for the project's checks to run on before it reaches the main branch."
+         `candidate/<name>`: merge it into the main branch only once its checks have passed, and bring it up to \
+         date by merging the main branch into it, never by rebasing."
     );
     // It works unrestricted in its container; what it cannot run there, people run.
     let doing = format!(

@@ -1,13 +1,13 @@
 //! The agent's shared branches, kept beside its main branch: a design branch (`design/<name>`) holds another version of
 //! a project (a new look, a new feature) for the team to try or review before it is merged; a candidate branch
 //! (`candidate/<name>`) holds a change on its way to going live, for its checks (a project's CI, on the published copy)
-//! to run on before it reaches the main branch. The agent makes one in its copy as a local branch (from the main branch
-//! as it came in), commits there, and goes back to the main branch; as its work comes in, each such branch comes into
-//! the channel's repository onto the branch of the same name: made there the
-//! first time, then moved forward only (never forced: a branch that moved elsewhere meanwhile is left as it is, and the
-//! agent told so). Its commits are checked and signed as those that come onto the main branch are (see `authorship` and
-//! `signed`); commits held for a head's decision wait on a branch of their own, as any. The main branch never takes a
-//! design branch's commits but through a merge someone asks for (a pull request).
+//! to run on before it is merged. The agent makes one in its copy as a local branch (from the main branch as it came
+//! in), commits there, and goes back to the main branch; as its work comes in, each such branch comes into the
+//! channel's repository onto the branch of the same name: made there the first time, then moved forward only (never
+//! forced: a branch that moved elsewhere meanwhile is left as it is, and the agent told so). Its commits are checked and
+//! signed as those that come onto the main branch are (see `authorship` and `signed`); commits held for a head's
+//! decision wait on a branch of their own, as any. The main branch never takes a shared branch's commits but through a
+//! merge someone asks for (a pull request), or the agent makes once a candidate's checks passed.
 
 use std::path::Path as FsPath;
 
@@ -130,7 +130,7 @@ async fn bring_in_one(
     let _held = lock.lock().await;
     let before = state.git.refs(&repo).await.map_err(|e| e.to_string())?;
     let theirs = before.get(&full).map(|(_, commit)| commit.clone());
-    let incoming = "refs/polybius/agent-incoming-design";
+    let incoming = "refs/polybius/agent-incoming-shared";
     let fetched = state
         .git
         .run(&repo, &["fetch", "--quiet", "--no-tags", &outgoing_text, &format!("+{full}:{incoming}")], None, 4096)

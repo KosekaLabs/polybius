@@ -16,7 +16,7 @@ name: CI
 
 on:
   push:
-    branches: [dev, "v*", "candidate/**"]
+    branches: [dev, "v*", "candidate/*"]
   pull_request:
     branches: [dev, "v*"]
   workflow_dispatch:
@@ -27,7 +27,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/candidate/') }}
 
 env:
   CARGO_TERM_COLOR: always
