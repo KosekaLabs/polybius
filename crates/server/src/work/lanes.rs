@@ -70,6 +70,34 @@ pub(super) struct Aside {
 }
 
 impl Aside {
+    /// A copy whose folder holds files but no git repository, set aside as it is (see `prepare_in`).
+    pub(super) fn no_repository(copy: &Copy) -> Self {
+        Self {
+            channel: copy.channel.name.clone(),
+            main: copy.main.clone(),
+            problem: "its folder held no git repository any more".to_owned(),
+            lanes: Vec::new(),
+            lost: vec!["what its folder held".to_owned()],
+        }
+    }
+
+    /// A sound copy that could not be put back on its channel's main branch, and whose lanes could not be kept for the
+    /// copy made in its place: set aside as it is, all it held with it (see `prepare_in`).
+    pub(super) fn unkept(copy: &Copy, problem: &str) -> Self {
+        Self {
+            channel: copy.channel.name.clone(),
+            main: copy.main.clone(),
+            problem: format!("it could not be put back on the main branch, nor its other branches kept ({problem})"),
+            lanes: Vec::new(),
+            lost: vec!["your other local branches and your worktrees' records".to_owned()],
+        }
+    }
+
+    /// Why it was set aside, in words.
+    pub(super) fn problem(&self) -> &str {
+        &self.problem
+    }
+
     /// The lanes made of it (full names).
     #[cfg(test)]
     pub(super) fn lanes(&self) -> Vec<String> {
@@ -428,13 +456,67 @@ async fn began_with(state: &AppState, copy: &Copy) -> Option<Vec<String>> {
 
 /// Keeps the lanes of `copy`, which is about to go (its session closes, or it is made anew): its local branches but the
 /// main one, and its worktrees' records, in place of those kept before. With none, nothing is kept.
-pub(super) async fn keep(state: &AppState, me: &User, copy: &Copy) {
+pub(super) async fn keep(state: &AppState, me: &User, copy: &Copy) -> Result<(), String> {
+    if !copy.writable {
+        return Ok(());
+    }
+    let home = super::view::home(&state.layout, &me.username);
+    try_keep(state, copy, &home).await
+}
+
+/// Keeps the main branch's own commits of a copy about to be put back on its channel's main branch (see `prepare_in`)
+/// when they never came in, which happens only when what it had out was another branch: on a branch of their own in
+/// the copy, `<main>-kept-<when>`, its session told (see `told`), unless another of its branches holds them already.
+/// What could not be kept, or told, leaves the copy as it is: an error.
+pub(super) async fn keep_main(state: &AppState, copy: &Copy, repo: &FsPath, at: i64) -> Result<(), String> {
+    // (A copy whose work never comes in has nothing of its own to keep: its lanes are not kept either, see `keep`.)
+    if !copy.writable {
+        return Ok(());
+    }
+    let main = format!("refs/heads/{}", copy.main);
+    let Some(tip) = commit_of(state, copy, &main).await else { return Ok(()) };
+    if super::in_channel(state, copy, repo, &tip).await? {
+        return Ok(());
+    }
+    let format = "--format=%(refname)";
+    let holding = copy_git(state, &copy.path, None, &["for-each-ref", format, "--contains", &tip, "refs/heads"], &[]).await?;
+    if holding.lines().map(str::trim).any(|name| !name.is_empty() && name != main) {
+        return Ok(());
+    }
+    let when = crate::db::utc(at).replace(':', "").replace(' ', "-");
+    let wanted = format!("{main}-kept-{when}");
+    let mut lane = wanted.clone();
+    for n in 2..100 {
+        if commit_of(state, copy, &lane).await.is_none() {
+            break;
+        }
+        lane = format!("{wanted}-{n}");
+    }
+    let message = "polybius: the main branch's own commits, kept";
+    copy_git(state, &copy.path, None, &["update-ref", "-m", message, &lane, &tip, ""], &[]).await?;
+    let short = lane.trim_start_matches("refs/heads/");
+    let said = format!(
+        "Your commits on {main_name} in #{channel} had not come in (you had another branch out), so before your copy was \
+         put back on the channel's {main_name}, they were kept on the branch {short}: merge it into {main_name} or carry \
+         on from it.",
+        main_name = copy.main,
+        channel = copy.channel.name
+    );
+    tracing::info!("The agent's own commits on the main branch of channel {} were kept on {short}", copy.channel.id);
+    let mut all = ASIDE_SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    all.entry(copy.path.clone()).and_modify(|before| *before = format!("{before}\n{said}")).or_insert(said);
+    Ok(())
+}
+
+/// Keeps the lanes of a copy being set aside (see `keep`): what could not be kept is said with it (see `said_aside`).
+pub(super) async fn keep_with(state: &AppState, me: &User, copy: &Copy, aside: &mut Aside) {
     if !copy.writable {
         return;
     }
     let home = super::view::home(&state.layout, &me.username);
     if let Err(problem) = try_keep(state, copy, &home).await {
-        tracing::warn!("The agent's lanes in channel {} could not be kept: {problem}", copy.channel.id);
+        tracing::warn!("The lanes of the agent's copy of channel {} set aside could not be kept: {problem}", copy.channel.id);
+        aside.lost.push("your other local branches and your worktrees' records".to_owned());
     }
 }
 
@@ -668,8 +750,10 @@ async fn try_keep_aside(
 ) -> Result<(Vec<(String, String, String)>, Vec<String>), String> {
     let main = format!("refs/heads/{}", copy.main);
     let when = crate::db::utc(at).replace(':', "").replace(' ', "-");
-    let head = copy_git(state, &copy.path, None, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], &[]).await?;
-    let head = head.trim().to_owned();
+    // (None on a branch with no commit yet: then nothing left uncommitted can be committed on it, and its main branch
+    // is kept all the same.)
+    let head = copy_git(state, &copy.path, None, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], &[]).await;
+    let head = head.ok().map(|head| head.trim().to_owned()).filter(|head| !head.is_empty());
     let checked_out = copy_git(state, &copy.path, None, &["symbolic-ref", "--quiet", "HEAD"], &[]).await.ok();
     let checked_out = checked_out.as_deref().map(str::trim);
     let (on_main, on_a_branch) = (checked_out == Some(main.as_str()), checked_out.is_some());
@@ -677,26 +761,35 @@ async fn try_keep_aside(
     let mut lost = Vec::new();
     // What was left uncommitted, committed on the commit the copy has out (an index of Polybius's own, its own
     // untouched). If it cannot be, it stays only in the copy set aside, and the rest is kept all the same.
-    let out = match commit_left(state, me, copy, &head).await {
-        Ok(out) => out,
-        Err(trouble) => {
-            tracing::warn!(
-                "What the agent left uncommitted in its copy of channel {} could not be committed: {trouble}",
-                copy.channel.id
-            );
-            lost.push(trouble.what);
+    let out = match &head {
+        Some(head) => match commit_left(state, me, copy, head).await {
+            Ok(out) => out,
+            Err(trouble) => {
+                tracing::warn!(
+                    "What the agent left uncommitted in its copy of channel {} could not be committed: {trouble}",
+                    copy.channel.id
+                );
+                lost.push(trouble.what);
+                None
+            }
+        },
+        None => {
+            let status = copy_git(state, &copy.path, None, &["status", "--porcelain"], &[]).await;
+            if !status.is_ok_and(|status| status.trim().is_empty()) {
+                lost.push("what you had left uncommitted, on a branch with no commit yet".to_owned());
+            }
             None
         }
     };
     let left = out.is_some();
-    let out = out.unwrap_or_else(|| head.clone());
+    let out = out.or_else(|| head.clone());
     let came_in = async |commit: &str| super::in_channel(state, copy, repo, commit).await.unwrap_or(false);
     // Its main branch, when it holds commits that never came in (as they came in, signed, if they did), or what was left
     // uncommitted on it.
     let mut wanted: Vec<(String, String, String)> = Vec::new();
     let main_lane = format!("{main}-set-aside-{when}");
-    if on_main {
-        let new_commits = !came_in(&head).await;
+    if on_main && let Some(head) = &head {
+        let new_commits = !came_in(head).await;
         let what = match (new_commits, left) {
             (true, true) => Some(format!(
                 "your commits on {} that had not come in, with what you had left uncommitted on top",
@@ -706,17 +799,23 @@ async fn try_keep_aside(
             (false, true) => Some(format!("what you had left uncommitted, on {}", copy.main)),
             (false, false) => None,
         };
-        if let Some(what) = what {
-            wanted.push((main_lane, out.clone(), what));
+        if let Some((what, out)) = what.zip(out.clone()) {
+            wanted.push((main_lane, out, what));
         }
-    } else if let Some(tip) = main_at
+    } else if !on_main
+        && let Some(tip) = main_at.clone()
         && !came_in(&tip).await
     {
         wanted.push((main_lane, tip, format!("your commits on {} that had not come in", copy.main)));
     }
     // The commit it had out, if not its main branch nor another of its branches (those are lanes already), or with what
-    // it left uncommitted on top.
-    if !on_main && (left || !on_a_branch) && !came_in(&out).await {
+    // it left uncommitted on top. (Its main branch's very commit, out on no branch, is that lane already.)
+    if !on_main
+        && let Some(out) = out
+        && (left || !on_a_branch)
+        && (left || main_at.as_deref() != Some(out.as_str()))
+        && !came_in(&out).await
+    {
         let what = if left {
             "what you had left uncommitted, on the commit you had out".to_owned()
         } else {
@@ -857,7 +956,7 @@ async fn said_aside(state: &AppState, copy: &Copy, aside: Aside, restored: bool)
     if !lost.is_empty() {
         let (are, them) = if lost.len() > 1 { ("they are", "them") } else { ("it is", "it") };
         said.push_str(&format!(
-            " {} could not be kept on a branch: {are} only in the copy set aside, on the server, where an admin can reach \
+            " {} could not be kept for your new copy: {are} only in the copy set aside, on the server, where an admin can reach \
              {them}.",
             capitalized(&lost.join(" and "))
         ));
@@ -876,13 +975,58 @@ fn capitalized(words: &str) -> String {
 
 /// What the session working in `copies` is told of them, if anything: a copy set aside in their place (see
 /// `keep_aside`), and the lanes that came back into them (taken: told once).
+#[cfg(test)]
 pub(super) fn told(copies: &[Copy]) -> Option<String> {
+    let mut telling = telling(copies);
+    let words = telling.words();
+    telling.given();
+    words
+}
+
+/// What a session is to be told of its copies' lanes (see `told`), taken from what is kept for it until it is given
+/// (`given`): dropped before, as when its process could not start, it is kept again, to be told the next time.
+pub(super) struct Telling {
+    /// What is said of each copy, by its path: what was said of it set aside, then what came back into it.
+    said: Vec<(PathBuf, Option<String>, Option<String>)>,
+    given: bool,
+}
+
+impl Telling {
+    /// What it says, in words, if anything.
+    pub(super) fn words(&self) -> Option<String> {
+        let said: Vec<&str> = self.said.iter().flat_map(|(_, aside, came)| [aside, came]).flatten().map(String::as_str).collect();
+        (!said.is_empty()).then(|| said.join("\n"))
+    }
+
+    /// It was given to the session: it is kept no more.
+    pub(super) fn given(&mut self) {
+        self.given = true;
+    }
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        if self.given {
+            return;
+        }
+        let mut aside = ASIDE_SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut came = CAME_BACK.lock().unwrap_or_else(PoisonError::into_inner);
+        for (path, was_aside, was_came) in self.said.drain(..) {
+            // (Before what was kept of it since.)
+            if let Some(said) = was_aside {
+                aside.entry(path.clone()).and_modify(|since| *since = format!("{said}\n{since}")).or_insert(said);
+            }
+            if let Some(said) = was_came {
+                came.entry(path).and_modify(|since| *since = format!("{said}\n{since}")).or_insert(said);
+            }
+        }
+    }
+}
+
+/// Takes what a session is to be told of its copies' lanes (see `Telling`).
+pub(super) fn telling(copies: &[Copy]) -> Telling {
     let mut aside = ASIDE_SAID.lock().unwrap_or_else(PoisonError::into_inner);
     let mut came = CAME_BACK.lock().unwrap_or_else(PoisonError::into_inner);
-    let said: Vec<String> = copies
-        .iter()
-        .flat_map(|c| [aside.remove(&c.path), came.remove(&c.path)])
-        .flatten()
-        .collect();
-    (!said.is_empty()).then(|| said.join("\n"))
+    let said = copies.iter().map(|c| (c.path.clone(), aside.remove(&c.path), came.remove(&c.path))).collect();
+    Telling { said, given: false }
 }
