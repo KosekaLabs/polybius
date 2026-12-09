@@ -1225,16 +1225,6 @@ async fn told_of_foreign(state: &AppState) -> i64 {
     rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
 }
 
-async fn all_bodies(state: &AppState) -> Vec<String> {
-    let conn = state.db.conn().await;
-    let mut rows = conn.query("SELECT body FROM messages", ()).await.unwrap();
-    let mut out = vec![];
-    while let Some(row) = rows.next().await.unwrap() {
-        out.push(row.get::<String>(0).unwrap());
-    }
-    out
-}
-
 #[tokio::test]
 async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_found() {
     let (state, data, users, channel, host) = workspace("watched").await;
@@ -1272,7 +1262,9 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     assert_eq!(watched.foreign.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["refs/heads/dev"]);
     assert_eq!(watched.foreign[0].published, None);
-    assert_eq!(told_of_foreign(&state).await, 1, "{:?}", all_bodies(&state).await);
+    let heads = crate::access::heads(&state.db).await.unwrap().len() as i64;
+    assert!(heads >= 1);
+    assert_eq!(told_of_foreign(&state).await, heads, "each head told once, not again at the second look");
     let log = publishing_log(&state, &channel).await;
     assert_eq!(log.iter().filter(|(_, text)| text.contains("holds what Polybius did not push there: branch dev at")).count(), 1, "{log:?}");
     assert!(shown(&state, c(1)).await.unwrap().contains("did not push there: branch dev at"));
@@ -1294,7 +1286,7 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     assert!(log.iter().any(|(who, text)| who == "Ada" && text.starts_with("Published by hand, in the app. Published 3 commits")), "{log:?}");
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     assert!(watched.foreign.is_empty(), "{watched:?}");
-    assert_eq!(told_of_foreign(&state).await, 1);
+    assert_eq!(told_of_foreign(&state).await, heads);
 
     // A tag pushed by hand, and a published branch moved by hand: both found, the heads told again.
     let tip = run(&public, &["rev-parse", "dev"]);
@@ -1305,7 +1297,7 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     let names: Vec<&str> = watched.foreign.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["refs/heads/dev", "refs/tags/by-hand"]);
     assert_eq!(watched.foreign[0].published.as_deref(), Some(tip.as_str()));
-    assert_eq!(told_of_foreign(&state).await, 2);
+    assert_eq!(told_of_foreign(&state).await, 2 * heads);
 
     // Turned off: the log says so, with who.
     change(&state, c(1), &standing(&state, ada).await, &EditMirror { on: Some(false), ..EditMirror::default() }).await.unwrap();

@@ -63,7 +63,8 @@ pub(super) struct Aside {
     channel: String,
     main: String,
     problem: String,
-    lanes: Vec<(String, String)>,
+    /// Each lane made: its full name, its commit, what it holds in words.
+    lanes: Vec<(String, String, String)>,
     /// What could not be kept as a lane, in words.
     lost: Vec<String>,
 }
@@ -71,7 +72,7 @@ pub(super) struct Aside {
 impl Aside {
     /// The lanes made of it (full names).
     pub(super) fn lanes(&self) -> Vec<String> {
-        self.lanes.iter().map(|(lane, _)| lane.clone()).collect()
+        self.lanes.iter().map(|(lane, _, _)| lane.clone()).collect()
     }
 }
 
@@ -529,7 +530,9 @@ pub(super) async fn restore(state: &AppState, me: &User, copy: &Copy) {
     // (Said only now, of the lanes it has: what did not come back is said so.)
     if let Some(aside) = aside {
         let said = said_aside(state, copy, aside, restored).await;
-        ASIDE_SAID.lock().unwrap_or_else(PoisonError::into_inner).insert(copy.path.clone(), said);
+        // (Beside what an earlier setting aside of it said, should its session not have been told yet.)
+        let mut all = ASIDE_SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        all.entry(copy.path.clone()).and_modify(|before| *before = format!("{before}\n{said}")).or_insert(said);
     }
 }
 
@@ -652,7 +655,7 @@ async fn try_keep_aside(
     copy: &Copy,
     repo: &FsPath,
     at: i64,
-) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+) -> Result<(Vec<(String, String, String)>, Vec<String>), String> {
     let main = format!("refs/heads/{}", copy.main);
     let when = crate::db::utc(at).replace(':', "").replace(' ', "-");
     let head = copy_git(state, &copy.path, None, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], &[]).await?;
@@ -730,11 +733,11 @@ async fn try_keep_aside(
         let shape = copy_git(state, &copy.path, None, &["log", "-1", "--format=%T %P", &tip], &[]).await;
         let shape = shape.map(|shape| shape.trim().to_owned()).unwrap_or_default();
         let same = |(_, commit, kept): &&(&str, &str, &str)| *commit == tip || (!shape.is_empty() && *kept == shape);
-        if let Some((there, _, _)) = kept.iter().find(same) {
-            made.push(((*there).to_owned(), what));
+        if let Some((there, commit, _)) = kept.iter().find(same) {
+            made.push(((*there).to_owned(), (*commit).to_owned(), what));
             continue;
         }
-        // (A name of its own, should a copy set aside in the same minute have taken it; made only if no such branch is
+        // (A name of its own, should a copy set aside in the same second have taken it; made only if no such branch is
         // there: never one moved.)
         let mut name = lane.clone();
         for n in 2..100 {
@@ -746,7 +749,7 @@ async fn try_keep_aside(
         let lane = name;
         let message = "polybius: what a copy set aside held";
         match copy_git(state, &copy.path, None, &["update-ref", "-m", message, &lane, &tip, ""], &[]).await {
-            Ok(_) => made.push((lane, what)),
+            Ok(_) => made.push((lane, tip, what)),
             Err(trouble) => {
                 let channel = copy.channel.id;
                 tracing::warn!("A lane of the agent's copy of channel {channel} set aside could not be made: {trouble}");
@@ -803,9 +806,18 @@ g commit-tree "$tree" -p "$tip" -m "$message""#;
 async fn said_aside(state: &AppState, copy: &Copy, aside: Aside, restored: bool) -> String {
     let Aside { channel, main, problem, lanes, mut lost } = aside;
     let (mut held, mut later) = (Vec::new(), Vec::new());
-    for (lane, what) in lanes {
-        if commit_of(state, copy, &lane).await.is_some() {
-            held.push(format!("the branch {} holds {what}", lane.trim_start_matches("refs/heads/")));
+    for (lane, commit, what) in lanes {
+        // (The branch that holds that very commit: the lane, or, should another copy set aside in the same second have
+        // taken its name in the lanes kept, the name it came back under beside it, see `beside`.)
+        let mut holding = None;
+        for name in [lane.clone(), beside(&lane, &commit)] {
+            if commit_of(state, copy, &name).await.as_deref() == Some(commit.as_str()) {
+                holding = Some(name);
+                break;
+            }
+        }
+        if let Some(name) = holding {
+            held.push(format!("the branch {} holds {what}", name.trim_start_matches("refs/heads/")));
         } else if restored {
             lost.push(what);
         } else {
