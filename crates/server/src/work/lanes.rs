@@ -81,6 +81,23 @@ impl Aside {
         }
     }
 
+    /// A sound copy that could not be put back on its channel's main branch, and whose lanes could not be kept for the
+    /// copy made in its place: set aside as it is, all it held with it (see `prepare_in`).
+    pub(super) fn unkept(copy: &Copy, problem: &str) -> Self {
+        Self {
+            channel: copy.channel.name.clone(),
+            main: copy.main.clone(),
+            problem: format!("it could not be put back on the main branch, nor its other branches kept ({problem})"),
+            lanes: Vec::new(),
+            lost: vec!["your other local branches and your worktrees' records".to_owned()],
+        }
+    }
+
+    /// Why it was set aside, in words.
+    pub(super) fn problem(&self) -> &str {
+        &self.problem
+    }
+
     /// The lanes made of it (full names).
     #[cfg(test)]
     pub(super) fn lanes(&self) -> Vec<String> {
@@ -439,14 +456,12 @@ async fn began_with(state: &AppState, copy: &Copy) -> Option<Vec<String>> {
 
 /// Keeps the lanes of `copy`, which is about to go (its session closes, or it is made anew): its local branches but the
 /// main one, and its worktrees' records, in place of those kept before. With none, nothing is kept.
-pub(super) async fn keep(state: &AppState, me: &User, copy: &Copy) {
+pub(super) async fn keep(state: &AppState, me: &User, copy: &Copy) -> Result<(), String> {
     if !copy.writable {
-        return;
+        return Ok(());
     }
     let home = super::view::home(&state.layout, &me.username);
-    if let Err(problem) = try_keep(state, copy, &home).await {
-        tracing::warn!("The agent's lanes in channel {} could not be kept: {problem}", copy.channel.id);
-    }
+    try_keep(state, copy, &home).await
 }
 
 /// Keeps the main branch's own commits of a copy about to be put back on its channel's main branch (see `prepare_in`)
@@ -454,6 +469,10 @@ pub(super) async fn keep(state: &AppState, me: &User, copy: &Copy) {
 /// the copy, `<main>-kept-<when>`, its session told (see `told`), unless another of its branches holds them already.
 /// What could not be kept, or told, leaves the copy as it is: an error.
 pub(super) async fn keep_main(state: &AppState, copy: &Copy, repo: &FsPath, at: i64) -> Result<(), String> {
+    // (A copy whose work never comes in has nothing of its own to keep: its lanes are not kept either, see `keep`.)
+    if !copy.writable {
+        return Ok(());
+    }
     let main = format!("refs/heads/{}", copy.main);
     let Some(tip) = commit_of(state, copy, &main).await else { return Ok(()) };
     if super::in_channel(state, copy, repo, &tip).await? {
@@ -956,6 +975,7 @@ fn capitalized(words: &str) -> String {
 
 /// What the session working in `copies` is told of them, if anything: a copy set aside in their place (see
 /// `keep_aside`), and the lanes that came back into them (taken: told once).
+#[cfg(test)]
 pub(super) fn told(copies: &[Copy]) -> Option<String> {
     let mut telling = telling(copies);
     let words = telling.words();
@@ -997,7 +1017,7 @@ impl Drop for Telling {
                 aside.entry(path.clone()).and_modify(|since| *since = format!("{said}\n{since}")).or_insert(said);
             }
             if let Some(said) = was_came {
-                came.entry(path).or_insert(said);
+                came.entry(path).and_modify(|since| *since = format!("{said}\n{since}")).or_insert(said);
             }
         }
     }
