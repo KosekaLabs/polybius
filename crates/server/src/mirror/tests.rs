@@ -1324,6 +1324,7 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     assert!(watched.untold);
     assert_eq!(told_of_foreign(&state).await, heads);
     db.execute("UPDATE users SET is_agent = 1 WHERE role = 'agent'", ()).await.unwrap();
+    drop(db);
     look(&state, &channel).await;
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     assert!(!watched.untold);
