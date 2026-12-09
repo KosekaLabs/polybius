@@ -1838,8 +1838,9 @@ async function steps(page) {
 		await page.until(`!${BOX_WORDS}`, "words cleared before sending voice message")
 	})
 
-	// (Outside the message box: what the conversation shows.)
-	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx"))`
+	// (What the conversation shows: outside the message box, and the messages themselves, never one still on its way,
+	// whose voice message does not play yet.)
+	const shown = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].filter((e) => !e.closest(".pbx, [data-sending]"))`
 
 	await test(page, "the voice message is sent, and plays", async () => {
 		await page.click(".pbx-editor")
@@ -2022,6 +2023,7 @@ async function steps(page) {
 		await page.until(`document.querySelector(".toast")?.textContent.includes("interrupted")`, "the person told")
 		await sleep(1000)
 		assert.equal(await page.eval(`${shown(".voice-chip[data-voice]")}.length`), 1, "nothing was sent by itself")
+		assert.equal(await page.eval(`!!document.querySelector("[data-sending]")`), false, "nothing on its way by itself")
 		page.healthy()
 		// (The notice stands over the box: closed, for what comes next.)
 		await page.click(".toast-close")
