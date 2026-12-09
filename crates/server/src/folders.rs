@@ -1,5 +1,5 @@
 //! A conversation's files. Every conversation is a git repository on the server (`repos.rs`), and its files are what is
-//! tracked on its main branch (where `HEAD` points, whatever it is called). The Files pane reads them from git and
+//! tracked on its main branch (where `HEAD` points, whatever it is called). The Repo pane reads them from git and
 //! changes them by commits, each by whoever made it, written without a working tree under the repository's lock: a
 //! folder made (git keeps no empty folder: a hidden `.keep` file holds it), an entry moved or deleted, a file
 //! uploaded. These commits are not said in the conversation; they show in the history.
@@ -406,7 +406,7 @@ async fn text_at(git: &Git, repo: &FsPath, commit: Option<&str>, path: &str) -> 
 
 /// Writes the file `path` on the channel `id`'s main branch as `make` makes it from its text there now (none: no such
 /// file), in one commit by `identity` with `message`, under the repository's lock and after what is being written in
-/// its Files pane is committed. `make` answers the text to write (none: nothing to write), or why it is not written.
+/// its Repo pane is committed. `make` answers the text to write (none: nothing to write), or why it is not written.
 /// Answers what `make` answered, with the commit when one was made.
 pub(crate) async fn rewrite_text<T, E>(
     state: &AppState,

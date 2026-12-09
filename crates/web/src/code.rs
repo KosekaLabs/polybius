@@ -252,7 +252,7 @@ pub(crate) fn open_code(store: Store, view: CodeView, rev: Option<String>) {
     show_in_repo(store);
 }
 
-/// Shows the repository (whatever `code` says) in the Files pane, in place of a note.
+/// Shows the repository (whatever `code` says) in the Repo pane, in place of a note.
 pub(crate) fn show_in_repo(store: Store) {
     store.open_path.set(None);
     store.files_repo.set(true);
@@ -301,7 +301,7 @@ enum Shape {
     Browse,
 }
 
-/// The conversation's repository, inside the Files pane's content: a code file, a folder of any branch, the history,
+/// The conversation's repository, inside the Repo pane's content: a code file, a folder of any branch, the history,
 /// a commit, the pull requests.
 pub fn repository(store: Store) -> View {
     let Some(channel) = store.current.get_untracked() else { return view! {} };
@@ -332,7 +332,7 @@ pub fn repository(store: Store) -> View {
     let asked = create_signal(0u32);
     create_effect(move || {
         store.code_version.track();
-        // The Files pane's commits too (notes saved, files uploaded), once their saves have paused.
+        // The Repo pane's commits too (notes saved, files uploaded), once their saves have paused.
         files_settled.track();
         let hosted = repository.with(Option::is_some);
         if !hosted {

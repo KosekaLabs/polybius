@@ -636,8 +636,6 @@ pub fn App() -> View {
     }
 }
 
-/// Whether the view `which` is made: from when it first opens, and while it is away for a minute after (back at once if
-/// it opens again), then let go, to be made afresh.
 /// One of the views kept in the stage, laid over the others (`ui::layer_class`): shown while `which` is the screen,
 /// out of reach otherwise (inert), and in the page only while `made` holds (`make` makes it then).
 fn screen_layer(store: Store, which: Screen, made: ReadSignal<bool>, make: fn() -> View) -> View {
@@ -660,6 +658,8 @@ fn made_once(store: Store, which: Screen) -> ReadSignal<bool> {
     *made
 }
 
+/// Whether the view `which` is made: from when it first opens, and while it is away for a minute after (back at once if
+/// it opens again), then let go, to be made afresh.
 fn kept_while_away(store: Store, which: Screen) -> Signal<bool> {
     let made = create_signal(false);
     let left = create_signal(0u32);

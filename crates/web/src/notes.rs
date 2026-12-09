@@ -2013,7 +2013,7 @@ fn whiteboard(store: Store, channel_id: Id, path: String, in_repo: bool) -> View
         let (mounted, saving, url, path) = (Rc::clone(&mounted), Rc::clone(&saving), url.clone(), path.clone());
         let seen_version = Cell::new(store.code_version.get_untracked());
         create_effect(move || {
-            // Saved by someone in the Files pane, or perhaps changed by a commit from elsewhere.
+            // Saved by someone in the Repo pane, or perhaps changed by a commit from elsewhere.
             let version = store.code_version.get();
             let committed = version != seen_version.replace(version);
             let here = |c: &Option<(Id, String)>| c.as_ref().is_some_and(|(id, changed)| *id == channel_id && *changed == path);

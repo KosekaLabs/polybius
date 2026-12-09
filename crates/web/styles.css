@@ -6810,9 +6810,16 @@
 	.go-there {
 		margin-left: auto;
 		display: inline-flex;
+		flex-shrink: 0;
 		align-items: center;
 		gap: var(--space-1-2);
 		font-size: 0.75rem;
+	}
+	/* In a header on a phone, its icon alone (its words stay in its title), so the title keeps the room. */
+	@media (max-width: 639px) {
+		.main-head .go-there > span {
+			display: none;
+		}
 	}
 
 	.search-text {
