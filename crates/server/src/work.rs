@@ -1297,7 +1297,8 @@ printf 'proposal:'; head -c {limit} -- "$s" | base64 -w 0"#,
     }
 }
 
-/// Git in one of the agent's copies, contained (see `in_folder`), with hooks and the file system monitor off.
+/// Git in one of the agent's copies, contained (see `in_folder`), with hooks, the file system monitor and git's own
+/// maintenance after a command off.
 async fn copy_git(
     state: &AppState,
     dir: &FsPath,

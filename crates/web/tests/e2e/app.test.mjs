@@ -2131,7 +2131,9 @@ async function steps(page) {
 			await page.click('[data-e2e="ogg"] .voice-chip-play')
 			await page.until(`!!document.querySelector('[data-e2e="ogg"][data-playing]')`, "it to play").catch(async (error) => {
 				// (What the engine makes of the file, said with the failure: what to fix is then known.)
-				const seen = await page.eval(`(async () => {
+				// (Raced against a timer, as every look is: a stuck page still fails with the wait's own words.)
+				const quiet = new Promise((done) => setTimeout(() => done("no answer from the page"), 10_000).unref())
+				const seen = await Promise.race([quiet, page.eval(`(async () => {
 					const seen = {chip: !!document.querySelector('[data-e2e="ogg"]'), element: document.createElement("audio").canPlayType("audio/ogg; codecs=opus")}
 					// (What the press landed on, and what the app's player holds and hears.)
 					const play = document.querySelector('[data-e2e="ogg"] .voice-chip-play')
@@ -2167,7 +2169,7 @@ async function steps(page) {
 					Object.assign(seen, {context: context.state, advances: context.currentTime > from})
 					await context.close()
 					return JSON.stringify(seen)
-				})()`).catch((problem) => String(problem))
+				})()`).catch((problem) => String(problem))])
 				throw new Error(`${error.message} (${seen})`)
 			})
 			await page.until(`parseFloat(document.querySelector('[data-e2e="ogg"]').style.getPropertyValue("--played")) > 0.1`, "it to have played a little")

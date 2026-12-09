@@ -241,7 +241,7 @@ async fn worktree_stands(state: &AppState, copy: &Copy, home: &FsPath, name: &st
     // (Its files against an index read from `to`, then against a copy of its own index, which must be `from`'s.)
     let script = r#"git="$1"; dir="$2"; tree="$3"; from="$4"; to="$5"
 [ -d "$tree" ] || { echo gone; exit 0; }
-g() { "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false --git-dir="$dir" --work-tree="$tree" "$@"; }
+g() { "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c maintenance.auto=false -c gc.auto=0 --git-dir="$dir" --work-tree="$tree" "$@"; }
 GIT_INDEX_FILE="$PWD/$dir/polybius-index.$$"; export GIT_INDEX_FILE
 trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 g read-tree "$to" && { g update-index -q --refresh >/dev/null 2>&1; g diff-files --quiet; } && { echo newer; exit 0; }
@@ -424,18 +424,21 @@ pub(super) async fn began(state: &AppState, copy: &Copy) {
         return;
     }
     let main = format!("refs/heads/{}", copy.main);
-    let listed = async {
-        let format = "--format=%(refname) %(objectname)";
-        let branches = copy_git(state, &copy.path, None, &["for-each-ref", format, "refs/heads"], &[]).await?;
-        Ok::<_, String>((branches, worktree_names(state, copy).await?))
-    };
-    let (branches, worktrees) = match listed.await {
-        Ok(listed) => listed,
+    let format = "--format=%(refname) %(objectname)";
+    let branches = match copy_git(state, &copy.path, None, &["for-each-ref", format, "refs/heads"], &[]).await {
+        Ok(branches) => branches,
         Err(problem) => {
+            // (No note rather than an old one, which would be taken for this copy's: with none, nothing is dropped.)
             tracing::warn!("The agent's lanes in channel {} could not be noted: {problem}", copy.channel.id);
+            let _ = in_folder(state, &copy.path, None, &[&system_program("rm"), "-f", "--", BEGAN], &[]).await;
             return;
         }
     };
+    // (Worktrees not known are noted as none it began with: their records are then never taken for deleted.)
+    let worktrees = worktree_names(state, copy).await.unwrap_or_else(|problem| {
+        tracing::warn!("The agent's worktrees in channel {} could not be noted: {problem}", copy.channel.id);
+        Vec::new()
+    });
     let branches = branches.lines().map(str::trim).filter(|l| !l.is_empty() && l.split(' ').next() != Some(main.as_str()));
     let lines = branches.map(|l| format!("branch {l}")).chain(worktrees.into_iter().map(|n| format!("worktree {n}")));
     let mut args = vec![system_program("sh"), "-c".into(), format!("printf '%s\\n' \"$@\" > {BEGAN}"), "sh".into()];
@@ -894,7 +897,7 @@ async fn commit_left(state: &AppState, me: &User, copy: &Copy, head: &str) -> Re
     let identity = super::Identity::of(me, &state.public_origin);
     let message = format!("chore: what {} left uncommitted in a copy set aside", me.display_name);
     let script = r#"git="$1"; tip="$2"; message="$3"
-g() { "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+g() { "$git" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c maintenance.auto=false -c gc.auto=0 "$@"; }
 GIT_INDEX_FILE="$PWD/.git/polybius-aside-index.$$"; export GIT_INDEX_FILE
 trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 cp .git/index "$GIT_INDEX_FILE" 2>/dev/null || g read-tree "$tip" || exit 1
