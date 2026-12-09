@@ -599,21 +599,27 @@ fn panel(store: Store, channel: Id, info: Signal<Option<Mirror>>) -> View {
             None => view! {},
         };
         let watched = match mirror.watched.filter(|w| w.remote == destination) {
-            Some(w) if w.problem.is_none() && !w.foreign.is_empty() => {
-                let refs: Vec<String> = w.foreign.iter().map(|f| f.name.trim_start_matches("refs/heads/").to_owned()).collect();
-                view! {
-                    p(class="text-xs text-record") {
-                        (trf(
-                            "The repository holds commits Polybius did not push there ({refs}), found {when}: someone pushed to it outside Polybius.",
-                            &[("refs", &refs.join(", ")), ("when", &crate::updates::moment(w.at))],
-                        ))
-                    }
-                }
+            Some(w) => {
+                let found = (!w.foreign.is_empty()).then(|| {
+                    let refs: Vec<String> = w.foreign.iter().map(foreign_ref_words).collect();
+                    trf(
+                        "The repository holds what Polybius did not push there, found {when}: {refs}. Someone pushed to it outside Polybius, or deleted what it pushed.",
+                        &[("refs", &refs.join("; ")), ("when", &crate::updates::moment(w.at))],
+                    )
+                });
+                let found = match found {
+                    Some(found) => view! { p(class="text-xs text-record") { (found) } },
+                    None if w.unseen && w.problem.is_none() => view! {
+                        p(class="text-xs text-muted") { (tr("Nothing there can be seen: no repository, or a private one its key may not read.")) }
+                    },
+                    None => view! {},
+                };
+                let problem = match w.problem {
+                    Some(problem) => view! { p(class="text-xs text-muted") { (trf("Polybius could not look at the repository: {problem}", &[("problem", &problem)])) } },
+                    None => view! {},
+                };
+                view! { (found) (problem) }
             }
-            Some(w) => match w.problem {
-                Some(problem) => view! { p(class="text-xs text-muted") { (trf("Polybius could not look at the repository: {problem}", &[("problem", &problem)])) } },
-                None => view! {},
-            },
             None => view! {},
         };
         view! {
@@ -1040,5 +1046,23 @@ mod tests {
         );
         assert_eq!(replacements_text(&read[..3]), "Garden => Orchard\nre:(?i)\\bgarden\\b => orchard\nsecret =>");
         assert_eq!(replacements_of(&replacements_text(&read)), read, "written and read back, the same");
+    }
+}
+
+/// A ref of the repository published to that Polybius did not leave as it is, in words.
+fn foreign_ref_words(found: &polybius_protocol::mirror::ForeignRef) -> String {
+    let name = match (found.name.strip_prefix("refs/heads/"), found.name.strip_prefix("refs/tags/")) {
+        (Some(branch), _) => trf("branch {name}", &[("name", branch)]),
+        (None, Some(tag)) => trf("tag {name}", &[("name", tag)]),
+        (None, None) => found.name.clone(),
+    };
+    let short = |commit: &str| commit.chars().take(12).collect::<String>();
+    match (&found.published, found.commit.is_empty()) {
+        (Some(ours), true) => trf("{name} is gone (Polybius published {ours})", &[("name", &name), ("ours", &short(ours))]),
+        (Some(ours), false) => trf(
+            "{name} is at {commit} (Polybius published {ours})",
+            &[("name", &name), ("commit", &short(&found.commit)), ("ours", &short(ours))],
+        ),
+        (None, _) => trf("{name} at {commit} (Polybius never published it)", &[("name", &name), ("commit", &short(&found.commit))]),
     }
 }

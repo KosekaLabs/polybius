@@ -611,7 +611,7 @@ async fn pushes_trust_only_the_known_host_key() {
     assert!(remote_of(&state.layout, "https://github.com/Org/site").is_err());
     let mut settings = settings_of(&state, c(1)).await;
     assert!(ssh_command(&state.layout, c(1), "github.com", &settings).unwrap_err().contains("deploy key"));
-    make_key(&state, &channel).await.unwrap();
+    make_key(&state, &channel, "Ada").await.unwrap();
     let command = ssh_command(&state.layout, c(1), "github.com", &settings).unwrap();
     for part in ["-o IdentitiesOnly=yes", "-o StrictHostKeyChecking=yes", "-o BatchMode=yes", "-F /dev/null"] {
         assert!(command.contains(part), "{command}");
@@ -1287,21 +1287,65 @@ async fn nothing_is_published_while_off_and_a_push_polybius_did_not_make_is_foun
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     assert!(watched.foreign.is_empty(), "{watched:?}");
     assert_eq!(told_of_foreign(&state).await, heads);
+    assert!(read::<Published>(&state, &trying_key(c(1))).await.is_none(), "a push that went through is no longer being tried");
 
-    // A tag pushed by hand, and a published branch moved by hand: both found, the heads told again.
+    // A push the host took though Polybius could not tell (git failed after, or its record could not be written): the
+    // look takes it for Polybius's own, records it, and tells no one.
+    let earlier = run(&public, &["rev-parse", "dev~1"]);
+    let trying = Published {
+        remote: public_path.clone(),
+        at: crate::db::now(),
+        branches: vec![PublishedBranch { name: "late".into(), commit: earlier.clone() }],
+        earlier: Vec::new(),
+    };
+    write(&state, &trying_key(c(1)), &trying).await.unwrap();
+    run(&public, &["update-ref", "refs/heads/late", &earlier]);
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.foreign.is_empty(), "{watched:?}");
+    let record = published_of(&state, c(1)).await.unwrap();
+    assert!(record.branches.iter().any(|b| b.name == "late" && b.commit == earlier), "{record:?}");
+    assert!(publishing_log(&state, &channel).await.iter().any(|(_, text)| text.contains("took Polybius's push of late after all")));
+    assert_eq!(told_of_foreign(&state).await, heads);
+
+    // A tag pushed by hand, a ref neither a branch nor a tag, and a published branch moved by hand: all found. With no
+    // agent to say it, no head can be told: the log says it once, and the heads are told at the next look that can.
     let tip = run(&public, &["rev-parse", "dev"]);
     run(&public, &["tag", "by-hand", "dev"]);
+    run(&public, &["update-ref", "refs/hidden/x", "dev"]);
     run(&public, &["update-ref", "refs/heads/dev", "dev~1"]);
+    let db = state.db.conn().await;
+    db.execute("UPDATE users SET is_agent = 0 WHERE role = 'agent'", ()).await.unwrap();
     look(&state, &channel).await;
     let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
     let names: Vec<&str> = watched.foreign.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["refs/heads/dev", "refs/tags/by-hand"]);
+    assert_eq!(names, ["refs/heads/dev", "refs/hidden/x", "refs/tags/by-hand"]);
     assert_eq!(watched.foreign[0].published.as_deref(), Some(tip.as_str()));
+    assert!(watched.untold);
+    assert_eq!(told_of_foreign(&state).await, heads);
+    db.execute("UPDATE users SET is_agent = 1 WHERE role = 'agent'", ()).await.unwrap();
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(!watched.untold);
     assert_eq!(told_of_foreign(&state).await, 2 * heads);
+    look(&state, &channel).await;
+    assert_eq!(told_of_foreign(&state).await, 2 * heads, "told once");
+    let found = publishing_log(&state, &channel).await.iter().filter(|(_, text)| text.contains("tag by-hand")).count();
+    assert_eq!(found, 1, "the log says it once");
 
     // Turned off: the log says so, with who.
     change(&state, c(1), &standing(&state, ada).await, &EditMirror { on: Some(false), ..EditMirror::default() }).await.unwrap();
     assert!(publishing_log(&state, &channel).await.iter().any(|(_, text)| text == "Turned its publication off."));
+
+    // The repository gone (deleted, made private, its key refused): a problem, never taken for "it holds nothing"; what
+    // was found before is kept, and shown with it.
+    std::fs::remove_dir_all(&public).unwrap();
+    look(&state, &channel).await;
+    let watched: MirrorWatch = read(&state, &watched_key(c(1))).await.unwrap();
+    assert!(watched.problem.as_deref().is_some_and(|p| p.contains("neither its key nor anyone can see it")), "{watched:?}");
+    assert_eq!(watched.foreign.len(), 3);
+    assert!(shown(&state, c(1)).await.unwrap().contains("when it last could, it holds what Polybius did not push there"));
+    assert_eq!(told_of_foreign(&state).await, 2 * heads);
     drop(state);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&public);
@@ -1316,6 +1360,7 @@ fn what_polybius_did_not_push_is_told_apart_from_what_it_did() {
             PublishedBranch { name: "dev".into(), commit: "a".into() },
             PublishedBranch { name: "v1".into(), commit: "b".into() },
         ],
+        earlier: Vec::new(),
     };
     let refs = vec![("refs/heads/dev".to_owned(), "a".to_owned()), ("refs/heads/main".to_owned(), "c".to_owned())];
     let found = foreign(&refs, Some(&published));
@@ -1329,6 +1374,29 @@ fn what_polybius_did_not_push_is_told_apart_from_what_it_did() {
     assert_eq!(foreign_words(&found[1]), "branch v1 is gone (Polybius published b)");
     // Nothing published there: everything it holds is foreign.
     assert_eq!(foreign(&refs, None).len(), 2);
+    // A long list names the first ones and counts the rest.
+    let many: Vec<ForeignRef> =
+        (0..25).map(|i| ForeignRef { name: format!("refs/tags/t{i}"), commit: "c".into(), published: None }).collect();
+    let listed = foreign_list(&many);
+    assert!(listed.contains("tag t19 at c") && !listed.contains("tag t20") && listed.ends_with("and 5 more"), "{listed}");
+}
+
+#[test]
+fn what_was_published_to_a_repository_before_another_is_kept() {
+    let branch = |commit: &str| vec![PublishedBranch { name: "dev".into(), commit: commit.into() }];
+    let first = recorded(None, "one", branch("a"));
+    let second = recorded(Some(first), "two", branch("b"));
+    assert_eq!(second.remote, "two");
+    assert_eq!(published_to(Some(&second), "one").map(|p| p.branches.clone()), Some(branch("a")));
+    assert_eq!(published_to(Some(&second), "two").map(|p| p.branches.clone()), Some(branch("b")));
+    assert!(published_to(Some(&second), "three").is_none());
+    // Back to the first: its record is the one published to now, and the second's is kept in its place.
+    let third = recorded(Some(second), "one", branch("c"));
+    assert_eq!(third.earlier.iter().map(|p| p.remote.as_str()).collect::<Vec<_>>(), ["two"]);
+    assert!(third.earlier.iter().all(|p| p.earlier.is_empty()));
+    // Nothing seen there: said as such, not as a repository holding only what Polybius published.
+    let watched = MirrorWatch { at: 0, remote: "r".into(), foreign: Vec::new(), problem: None, unseen: true, untold: false };
+    assert!(watched_words(&watched).contains("nothing there can be seen"));
 }
 
 #[test]

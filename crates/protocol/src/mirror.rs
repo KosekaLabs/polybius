@@ -186,6 +186,10 @@ pub struct Published {
     pub remote: String,
     pub at: Timestamp,
     pub branches: Vec<PublishedBranch>,
+    /// What it published to the repositories it published to before, each as it was left there (its own `earlier`
+    /// empty), so that going back to one never takes what Polybius pushed there for someone else's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Published>,
 }
 
 /// How the last publication, or the last try, went.
@@ -221,9 +225,15 @@ pub struct MirrorWatch {
     /// nothing Polybius can see).
     #[serde(default)]
     pub foreign: Vec<ForeignRef>,
-    /// Why it could not be looked at this time, if it could not (what it found before is kept).
+    /// Why it could not be looked at this time, if it could not (what it found before is kept, and shown with it).
     #[serde(default)]
     pub problem: Option<String>,
+    /// Nothing could be seen there: no repository, or a private one its key may not read (nothing public, then).
+    #[serde(default)]
+    pub unseen: bool,
+    /// What it found could not be told to any head yet: it is told again at the next look.
+    #[serde(default)]
+    pub untold: bool,
 }
 
 /// What `GET /api/channels/{id}/mirror` answers (the workspace's heads, and the admins).

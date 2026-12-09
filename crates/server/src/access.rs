@@ -294,24 +294,34 @@ pub async fn list_admins(State(state): State<AppState>, access: Access) -> ApiRe
 }
 
 /// Tells some people something of Polybius's own, each in their conversation with the workspace's agent (if it has
-/// one), as Polybius's notice.
-pub(crate) async fn tell_people(state: &AppState, people: &[Id], said: &Notice) {
-    let Ok(users) = all_users(&state.db).await else { return };
-    let Some(agent) = users.iter().find(|u| u.is_agent) else { return };
+/// one), as Polybius's notice. Answers how many were told.
+pub(crate) async fn tell_people(state: &AppState, people: &[Id], said: &Notice) -> usize {
+    let users = match all_users(&state.db).await {
+        Ok(users) => users,
+        Err(e) => {
+            tracing::error!("Could not tell anyone something of Polybius's own: {e:?}");
+            return 0;
+        }
+    };
+    let Some(agent) = users.iter().find(|u| u.is_agent) else {
+        tracing::error!("Could not tell anyone something of Polybius's own: the workspace has no agent to say it");
+        return 0;
+    };
+    let mut told = 0;
     for id in people {
         let direct = {
             let _gate = state.writes.lock().await;
             crate::chat::direct_between(state, *id, agent.id).await
         };
         match direct {
-            Ok((channel, _)) => {
-                if let Err(e) = crate::chat::post_notice(state, channel.id, agent, None, said).await {
-                    tracing::error!("Could not tell party {id} something of Polybius's own: {e:?}");
-                }
-            }
+            Ok((channel, _)) => match crate::chat::post_notice(state, channel.id, agent, None, said).await {
+                Ok(_) => told += 1,
+                Err(e) => tracing::error!("Could not tell party {id} something of Polybius's own: {e:?}"),
+            },
             Err(e) => tracing::error!("Could not tell party {id} something of Polybius's own: {e:?}"),
         }
     }
+    told
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
