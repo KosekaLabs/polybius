@@ -1040,11 +1040,12 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<P
     let said = "Outdated: the agents' conduct is now part of the workspace's AGENTS.md, so nothing changed. Propose a new \
                 version of AGENTS.md instead."
         .to_owned();
-    if !settle_saying(&state.db, id, "outdated", None, Some(said)).await? {
+    if !settle_saying(&state.db, id, "outdated", None, Some(said.clone())).await? {
         return Err(decided_already(&state.db, id).await);
     }
     tracing::info!("{} decided the old proposal {id} for the agents' conduct: outdated", me.username);
     retell(state, id).await;
+    late::note(state, id, me, &format!("Your old proposal for the agents' conduct (request {id}) was decided. {said}")).await;
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
