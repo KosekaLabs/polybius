@@ -3403,6 +3403,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_commit_changing_an_agents_md_waits_for_the_channels_leads_or_a_head() {
+        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         use axum::{
             Json,
             extract::{Path, State},
@@ -3434,12 +3435,10 @@ pub(crate) mod tests {
             let db = state.db.clone();
             async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
         };
+        // (What became of its requests wakes the agent: see `approvals::late`.)
         let told_of = |id: Id| {
-            let state = state.clone();
-            async move {
-                let request = format!("(request {id})");
-                crate::told::logged(&state, u(3), None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
-            }
+            let request = format!("(request {id})");
+            crate::approvals::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).map(|(_, at, said)| (*at, said.clone()))
         };
         let own = agent_as(&state, None).await;
 
@@ -3494,7 +3493,7 @@ pub(crate) mod tests {
         assert_eq!(dev().await, became(&state, &channel, &tip).await);
         assert_eq!(file_at(&repo, "dev:AGENTS.md"), "# Rules\n\nTest first.");
         assert!(unmerged::held(&state, channel.id).await.is_empty());
-        let told = told_of(id).await.unwrap().words;
+        let told = told_of(id).unwrap().1;
         assert!(told.contains("for the instructions they change were decided") && told.contains("Approved by Bo"), "{told}");
         let now = tip;
 
@@ -3511,7 +3510,7 @@ pub(crate) mod tests {
         assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), tip);
         let held = unmerged::held(&state, channel.id).await;
         assert_eq!((held.len(), held[0].why.as_str()), (1, "instructions-denied"));
-        let told = told_of(id).await.unwrap().words;
+        let told = told_of(id).unwrap().1;
         assert!(told.contains("Denied by Ada") && told.contains("Leave that branch"), "{told}");
 
         // Attributed to Ada while it worked for Bo, and changing AGENTS.md: the heads' card, which the lead cannot decide.
@@ -3541,6 +3540,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_agents_commits_come_in_only_as_whom_it_worked_for_or_itself() {
+        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         use axum::{
             Json,
             extract::{Path, State},
@@ -3643,17 +3643,15 @@ pub(crate) mod tests {
         assert!(state.git.branch(&repo, &branch).await.is_err());
         assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
         // The agent is told, where the work was asked.
+        // (What became of its requests wakes the agent: see `approvals::late`.)
         let decided_told = |id: Id| {
-            let state = state.clone();
-            async move {
-                let request = format!("(request {id})");
-                crate::told::logged(&state, u(3), None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
-            }
+            let request = format!("(request {id})");
+            crate::approvals::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).map(|(_, at, said)| (*at, said.clone()))
         };
-        let told = decided_told(id).await.unwrap();
-        assert_eq!(told.place, place);
+        let told = decided_told(id).unwrap();
+        assert_eq!(told.0, place);
         assert_eq!(
-            told.words,
+            told.1,
             format!(
                 "A head decided your commits held for their authorship on {branch} in #guard (request {id}). Approved by Ada. {went}"
             )
@@ -3690,7 +3688,7 @@ pub(crate) mod tests {
         assert!(
             card_of(id).await.body.ends_with(&format!("\n\nDenied by Ada: it stays on the branch {branch}, not brought in."))
         );
-        let told = decided_told(id).await.unwrap().words;
+        let told = decided_told(id).unwrap().1;
         assert!(told.contains("Denied by Ada") && told.contains("Leave that branch (never merge it yourself)"), "{told}");
         let told = unmerged::told(&state, &claude, &ada, place).await.unwrap();
         assert!(

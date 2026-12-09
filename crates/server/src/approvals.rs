@@ -53,6 +53,8 @@ use crate::{
 pub(crate) mod late;
 
 pub(crate) use late::of_agent;
+#[cfg(test)]
+pub(crate) use late::told_in_tests;
 
 /// Where the container finds this program (for each MCP server and hook it runs as).
 pub const RELAY_IN_CONTAINER: &str = "/opt/polybius/polybius";
@@ -880,7 +882,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
         late::proposal_outdated(state, id, me).await;
         return Err(decided_already(&state.db, id).await);
     }
-    // The agent is told, where it proposed it (it waits on nothing: never a turn of its own).
+    // The agent is told, where it proposed it, woken for it if idle (see `late::note`).
     let told = match (outcome, applied) {
         ("denied", _) => format!(
             "{} denied your proposal for the workspace's {file} (request {id}): nothing was written.",
@@ -1105,7 +1107,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     if outcome == "outdated" {
         return Err(outdated());
     }
-    // The agent is told, where the work was asked (it waits on nothing: never a turn of its own).
+    // The agent is told, where the work was asked, woken for it if idle (see `late::note`).
     let leave = if outcome == "denied" {
         " Leave that branch (never merge it yourself): if its changes are still wanted, ask whoever asked for them."
     } else {
@@ -1123,8 +1125,7 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
             held.channel_name
         )
     };
-    let at = held.place.unwrap_or((held.channel, None));
-    crate::work::note_for(state, at, held.agent, held.author.unwrap_or(me.id), &told).await;
+    late::note(state, id, me, &told).await;
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
@@ -1307,18 +1308,15 @@ mod tests {
         // The conversation heard the approval, and the agent is told where it proposed it, for whom it worked.
         let said = newest_in(&state, c(1)).await;
         assert_eq!(said.body, "AGENTS.md updated, approved by Ada.");
+        // (Woken for it, as for every decision: see `late::tell`.)
         let told_of = |id: Id| {
-            let state = state.clone();
-            async move {
-                let request = format!("(request {id})");
-                let told = crate::told::logged(&state, u(3), None, None, 50).await;
-                told.into_iter().find(|n| n.words.contains(&request)).unwrap()
-            }
+            let request = format!("(request {id})");
+            late::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).cloned().expect("the agent is told")
         };
-        let told = told_of(id).await;
-        assert_eq!((told.place, told.asker), ((c(1), None), bo.id));
+        let (agent, place, said) = told_of(id);
+        assert_eq!((agent, place), (claude.id, (c(1), None)));
         assert_eq!(
-            told.words,
+            said,
             format!(
                 "Ada approved your proposal for the workspace's AGENTS.md (request {id}): it is written, and in your container now."
             )
@@ -1344,8 +1342,8 @@ mod tests {
         let denied = proposed("Hello.\nBe kind.\nBe brief.\n", "Be.\n").await;
         assert_eq!(decide_as(&ada, denied, false).await.unwrap().0.state, "denied");
         assert_eq!(read(), "Hello.\nBe kind.\nBe brief.\n");
-        assert!(told_of(denied).await.words.starts_with("Ada denied your proposal"));
-        assert!(told_of(apart).await.words.contains("it was merged with the changes made since"));
+        assert!(told_of(denied).2.starts_with("Ada denied your proposal"));
+        assert!(told_of(apart).2.contains("it was merged with the changes made since"));
         // A proposal waits as long as it takes: decided more than a week later, it takes effect at once.
         let waiting = proposed("Hello.\nBe kind.\nBe brief.\n", "Be.\n").await;
         let aged = "UPDATE agent_requests SET created_at = created_at - ?1 WHERE request_id = ?2";
