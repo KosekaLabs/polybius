@@ -318,8 +318,8 @@ fn api() -> Router<AppState> {
         .route("/me/open-folders", get(open_folders::view))
         .route("/me/open-folders/{conversation}", put(open_folders::keep))
         .route("/me/files", get(user_files::view))
-        .route("/me/pinned-files", put(user_files::pin).delete(user_files::unpin))
-        .route("/me/recent-files", post(user_files::record_recent))
+        .route("/me/files/pinned", put(user_files::pin).delete(user_files::unpin))
+        .route("/me/files/recent", post(user_files::record_recent))
         .route("/me/devices/{id}/merge", post(devices::merge))
         .route("/me/devices/{id}/split", post(devices::split))
         .route(

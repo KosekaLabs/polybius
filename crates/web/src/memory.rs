@@ -456,7 +456,7 @@ fn folded_by_kind(
                 let list = untrack(|| listed(store, items.clone(), changed, empty));
                 view! { div(class="memory-group-body") { (list) } }
             };
-            let toggle = move |_| {
+            let toggle = move || {
                 let next = !open.get_untracked();
                 open.set(next);
                 if !unfold && open_kinds.is_alive() {
@@ -469,20 +469,10 @@ fn folded_by_kind(
                     });
                 }
             };
+            let fold = crate::ui::fold_toggle("memory-group-toggle", None, view! { (heading) }, Some(count), move || open.get(), toggle);
             view! {
                 section(class="memory-group", data-memory-kind=kind_id) {
-                    button(
-                        r#type="button",
-                        class="memory-group-toggle",
-                        aria-expanded=move || open.get().to_string(),
-                        on:click=toggle,
-                    ) {
-                        span(class=move || if open.get() { "chevron open" } else { "chevron" }, aria-hidden="true") {
-                            (icon("alt-arrow-down", "h-4 w-4"))
-                        }
-                        span(class="min-w-0 flex-1 truncate") { (heading) }
-                        span(class="role-tag") { (count) }
-                    }
+                    (fold)
                     (body)
                 }
             }

@@ -196,13 +196,20 @@ fn name_of(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-/// Opens a file of the open conversation's folder in its Files pane, as its row in the tree does: a note, a board, a
+/// Opens a file in its channel's Repo pane, from anywhere (the Files pill, the search, a link): the channel (on the
+/// conversation's screen, `Store::open`), then the file, as its row in the tree opens it.
+pub(crate) fn open_in_channel(store: Store, channel_id: Id, path: &str) {
+    store.open(channel_id);
+    open_in_repo(store, path);
+}
+
+/// Opens a file of the open conversation's folder in its Repo pane, as its row in the tree does: a note, a board, a
 /// page, a PDF or a picture as Polybius shows it, any other file in the repository's view, on the main branch.
-pub(crate) fn open_in_files(store: Store, path: &str) {
+pub(crate) fn open_in_repo(store: Store, path: &str) {
     if entry_kind_of(path) == EntryKind::File && !is_image(path) {
         store.code_rev.set(None);
         store.code.set(CodeView::File { path: path.to_owned() });
-        crate::code::show_in_files(store);
+        crate::code::show_in_repo(store);
     } else {
         store.files_repo.set(false);
         store.open_path.set(Some(path.to_owned()));
@@ -299,11 +306,6 @@ fn entry_kind_of(path: &str) -> EntryKind {
         Some("html" | "htm") => EntryKind::Page,
         _ => EntryKind::File,
     }
-}
-
-/// Whether a path is a page's (`.html`, `.htm`).
-fn is_page(path: &str) -> bool {
-    entry_kind_of(path) == EntryKind::Page
 }
 
 /// A file's name as the tree and its view show it: a note's, a page's and a board's without their ending.
@@ -755,7 +757,7 @@ pub fn Folder() -> View {
                 EntryKind::File if !is_image(&path) => {
                     store.code_rev.set(None);
                     store.code.set(CodeView::File { path: path.clone() });
-                    crate::code::show_in_files(store);
+                    crate::code::show_in_repo(store);
                 }
                 _ => {
                     store.files_repo.set(false);
@@ -965,7 +967,7 @@ pub fn Folder() -> View {
         if !is_folder
             && let Some(channel_id) = current.get_untracked()
         {
-            let pinned = crate::pinned_files::is_pinned(store, channel_id, &path);
+            let pinned = crate::user_files::is_pinned(store, channel_id, &path);
             let (label, glyph) = if pinned { (tr("Unpin file"), "bold/pin") } else { (tr("Pin file"), "pin") };
             choices.insert(0, Choice::new(RowAction::TogglePin, label).with_icon(glyph));
         }
@@ -992,10 +994,10 @@ pub fn Folder() -> View {
         let pick = move |action: RowAction| match action {
             RowAction::TogglePin => {
                 if let Some(channel_id) = current.get_untracked() {
-                    if crate::pinned_files::is_pinned(store, channel_id, &path) {
-                        crate::pinned_files::unpin(store, channel_id, path.clone());
+                    if crate::user_files::is_pinned(store, channel_id, &path) {
+                        crate::user_files::unpin(store, channel_id, path.clone());
                     } else {
-                        crate::pinned_files::pin(store, channel_id, path.clone());
+                        crate::user_files::pin(store, channel_id, path.clone());
                     }
                 }
             }
@@ -1068,7 +1070,6 @@ pub fn Folder() -> View {
             }
         }
     };
-    let pressed = |on: bool| if on { "btn btn-icon btn-small bg-[var(--hover)] text-text" } else { "btn btn-icon btn-small" };
     let others_name = move || if show_all.get() { tr("Show only the notes") } else { tr("Show the whole repository") };
     let upload = move || {
         if let Some(input) = picker.try_get().and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok()) {
@@ -1121,7 +1122,7 @@ pub fn Folder() -> View {
                     span(class="flex-1")
                     button(
                         r#type="button",
-                        class=move || pressed(show_all.get()),
+                        class="btn btn-icon btn-small btn-toggle",
                         title=others_name,
                         aria-label=others_name,
                         aria-pressed=move || show_all.get().to_string(),
@@ -1131,13 +1132,13 @@ pub fn Folder() -> View {
                     }
                     button(
                         r#type="button",
-                        class=move || pressed(store.files_repo.get()),
+                        class="btn btn-icon btn-small btn-toggle",
                         title=tr("History and branches"),
                         aria-label=tr("History and branches"),
                         aria-pressed=move || store.files_repo.get().to_string(),
                         on:click=move |_| {
                             store.code.set(CodeView::History);
-                            crate::code::show_in_files(store);
+                            crate::code::show_in_repo(store);
                         },
                     ) {
                         (crate::ui::icon("history", "h-[18px] w-[18px]"))
@@ -1210,11 +1211,7 @@ pub(crate) fn widen_button(store: Store) -> View {
     view! {
         button(
             r#type="button",
-            class=move || if widened.get() {
-                "btn btn-small btn-icon btn-primary hidden md:inline-flex"
-            } else {
-                "btn btn-small btn-icon btn-glass hidden md:inline-flex"
-            },
+            class="btn btn-small btn-icon btn-glass btn-toggle hidden md:inline-flex",
             aria-label=label,
             title=label,
             aria-pressed=move || widened.get().to_string(),
@@ -1225,20 +1222,30 @@ pub(crate) fn widen_button(store: Store) -> View {
     }
 }
 
-/// Renders any repository file standalone (used by the sidebar Files pill's full-stage viewer overlay).
-pub(crate) fn render_standalone_file(store: Store, channel_id: Id, path: String) -> View {
-    let lower = path.to_lowercase();
-    if lower.ends_with(".md") {
-        note_view(store, channel_id, path, false)
-    } else if is_page(&path) {
-        page_view(store, channel_id, path, false)
-    } else if lower.ends_with(".excalidraw") {
-        whiteboard(store, channel_id, path, false)
-    } else if is_image(&path) || lower.ends_with(".pdf") {
-        file_view(store, channel_id, path, false)
-    } else {
-        crate::code::standalone_file(store, channel_id, path)
+/// A repository file's view, chosen by what it is (`entry_kind_of`): a note, a page, a board, a PDF or a picture as
+/// Polybius shows it; any other file as code, or, in the Repo pane (`in_repo`), where the repository's view takes it.
+/// The one way every viewer picks it (the Repo pane's, `viewer`, and the Files pill's full-stage window), and where a
+/// file shown becomes a recent one.
+pub(crate) fn file_body(store: Store, channel_id: Id, path: String, in_repo: bool) -> View {
+    // Every file shown is one of its viewer's recent files (the repository's code view records its own, `code::file`).
+    crate::user_files::record_recent(store, channel_id, path.clone());
+    match entry_kind_of(&path) {
+        EntryKind::Note => note_view(store, channel_id, path, in_repo),
+        EntryKind::Page => page_view(store, channel_id, path, in_repo),
+        EntryKind::Drawing => whiteboard(store, channel_id, path, in_repo),
+        EntryKind::File if !in_repo && !is_image(&path) => crate::code::standalone_file(store, channel_id, path),
+        _ => file_view(store, channel_id, path, in_repo),
     }
+}
+
+/// A file's own tools in its view's header, in the Repo pane: its pin (to the Files pill) and Widen.
+fn file_tools(store: Store, channel_id: Id, path: &str, in_repo: bool) -> View {
+    if !in_repo {
+        return view! {};
+    }
+    let pin = crate::user_files::pin_button(store, channel_id, path.to_owned());
+    let widen = widen_button(store);
+    view! { (pin) (widen) }
 }
 
 /// The note, whiteboard or file open, or the repository; rebuilt only when another one opens.
@@ -1255,17 +1262,7 @@ fn viewer(store: Store) -> View {
         let (Some(channel_id), Some(path)) = open.get_clone() else {
             return view! { div(class="m-auto p-3 text-center text-sm text-muted") { (tr("Pick a note, a canvas or a page, or make one.")) } };
         };
-        untrack(move || {
-            if path.to_lowercase().ends_with(".md") {
-                note_view(store, channel_id, path, true)
-            } else if is_page(&path) {
-                page_view(store, channel_id, path, true)
-            } else if path.to_lowercase().ends_with(".excalidraw") {
-                whiteboard(store, channel_id, path, true)
-            } else {
-                file_view(store, channel_id, path, true)
-            }
-        })
+        untrack(move || file_body(store, channel_id, path, true))
     };
     // On a phone, the file shows only once one is open (the tree takes the whole width until then). When widened on
     // desktop, it becomes the shared full-stage window beneath the header (`ui::stage_window`), as the same element.
@@ -1282,13 +1279,11 @@ fn viewer(store: Store) -> View {
 }
 
 fn file_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View {
-    crate::pinned_files::record_recent(store, channel_id, path.clone());
     let url = format!("/api/channels/{channel_id}/raw?path={}", markdown::encode(&path));
     let download = format!("{url}&download=true");
     let name = name_of(&path).to_owned();
     let alt = name.clone();
-    let pin_btn = if in_repo { crate::pinned_files::pin_button(store, channel_id, path.clone()) } else { view! {} };
-    let widen_btn = if in_repo { widen_button(store) } else { view! {} };
+    let tools = file_tools(store, channel_id, &path, in_repo);
     let save = view! { a(href=download, download="", class="btn btn-glass w-fit") { (crate::ui::icon("download-minimalistic", "h-[18px] w-[18px]")) (tr("Download")) } };
     let body = if is_image(&path) {
         view! {
@@ -1313,13 +1308,12 @@ fn file_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
         div(class="space-y-2 overflow-y-auto p-2") {
             div(class="flex items-center gap-1") {
                 (if in_repo {
-                    view! { button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) } }
+                    view! { button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Repo")) } }
                 } else {
                     view! {}
                 })
                 h2(class="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight") { (name) }
-                (pin_btn)
-                (widen_btn)
+                (tools)
             }
             (body)
         }
@@ -1676,7 +1670,6 @@ impl TextFile {
 
 /// A note: rendered, or edited in place and saved a second after the last keystroke.
 fn note_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View {
-    crate::pinned_files::record_recent(store, channel_id, path.clone());
     let file = TextFile::open(store, channel_id, &path);
     let (content, loaded) = (file.content, file.loaded);
     let editing = create_signal(false);
@@ -1693,8 +1686,7 @@ fn note_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
         file.status(),
         file.conflict_banner(store, tr("Someone else changed this note since you opened it. Your changes are not saved yet.")),
     );
-    let pin_btn = if in_repo { crate::pinned_files::pin_button(store, channel_id, path.clone()) } else { view! {} };
-    let widen_btn = if in_repo { widen_button(store) } else { view! {} };
+    let tools = file_tools(store, channel_id, &path, in_repo);
 
     // As a page: no header over it, so no blur; only its status and its switch to editing float over its top corner
     // (with the warning of a conflict under them), and its title is its own (the `#` at its top, which is its name).
@@ -1706,8 +1698,7 @@ fn note_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
                 div(class="flex items-center gap-1 px-2 pt-1") {
                     span(class="flex-1")
                     (status)
-                    (pin_btn)
-                    (widen_btn)
+                    (tools)
                     (if editing.get() {
                         let done = done.clone();
                         view! { button(r#type="button", class="btn btn-small btn-primary", on:click=move |_| { done.finish(store); editing.set(false); }) { (tr("Done")) } }
@@ -1745,7 +1736,6 @@ fn note_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
 /// data folder through this page), filling the whole pane. Its code is never shown: agents make and change pages, and
 /// people use them (or download them, from the tree's menu). A change made elsewhere shows at once.
 fn page_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View {
-    crate::pinned_files::record_recent(store, channel_id, path.clone());
     let file = TextFile::open(store, channel_id, &path);
     let (content, loaded) = (file.content, file.loaded);
     let code = create_signal(false);
@@ -1775,8 +1765,7 @@ fn page_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
     // On a phone, the page is put away by pulling it down from the pane's top (`pull_to_close`).
     let (pulled, grabber) = pull_to_close(store, code);
 
-    let pin_btn = if in_repo { crate::pinned_files::pin_button(store, channel_id, path.clone()) } else { view! {} };
-    let widen_btn = if in_repo { widen_button(store) } else { view! {} };
+    let tools = file_tools(store, channel_id, &path, in_repo);
 
     // The page fills the whole pane, with no header: only its status floats over its top corner (and the warning of
     // a conflict under it).
@@ -1785,14 +1774,13 @@ fn page_view(store: Store, channel_id: Id, path: String, in_repo: bool) -> View 
             header(class=move || if code.get() { "pane-bar top pb-1" } else { "pane-bar top over-page pb-1" }, data-size-var="--bar-top") {
                 div(class="flex items-center gap-1 px-2 pt-1") {
                     (if in_repo {
-                        view! { button(r#type="button", class=move || if code.get() { "btn btn-small md:hidden" } else { "hidden" }, on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) } }
+                        view! { button(r#type="button", class=move || if code.get() { "btn btn-small md:hidden" } else { "hidden" }, on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Repo")) } }
                     } else {
                         view! {}
                     })
                     h2(class=move || if code.get() { "min-w-0 flex-1 truncate text-base font-semibold" } else { "min-w-0 flex-1 truncate text-base font-semibold invisible" }, aria-hidden=move || (!code.get()).to_string()) { (title) }
                     (status)
-                    (pin_btn)
-                    (widen_btn)
+                    (tools)
                 }
                 (warning)
             }
@@ -1951,7 +1939,6 @@ type Mounted = Option<(JsValue, web_sys::Element, Closure<dyn FnMut(String)>)>;
 /// when someone else saved the board meanwhile, it reloads with their version (if nothing is unsaved here), and a save
 /// that would overwrite theirs is refused and said.
 fn whiteboard(store: Store, channel_id: Id, path: String, in_repo: bool) -> View {
-    crate::pinned_files::record_recent(store, channel_id, path.clone());
     let host = create_node_ref();
     let status = create_signal(tr("Loading…"));
     let mounted: Rc<RefCell<Mounted>> = Rc::default();
@@ -2074,19 +2061,17 @@ fn whiteboard(store: Store, channel_id: Id, path: String, in_repo: bool) -> View
     });
 
     let title = name_of(&path).trim_end_matches(".excalidraw").to_owned();
-    let pin_btn = if in_repo { crate::pinned_files::pin_button(store, channel_id, path.clone()) } else { view! {} };
-    let widen_btn = if in_repo { widen_button(store) } else { view! {} };
+    let tools = file_tools(store, channel_id, &path, in_repo);
     view! {
         header(class="flex items-center gap-1 px-2 pt-1 pb-1") {
             (if in_repo {
-                view! { button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Files")) } }
+                view! { button(r#type="button", class="btn btn-small md:hidden", on:click=move |_| store.open_path.set(None)) { (crate::ui::icon("alt-arrow-left", "h-4 w-4")) (tr("Repo")) } }
             } else {
                 view! {}
             })
             h2(class="min-w-0 flex-1 truncate text-base font-semibold") { (title) }
             span(class="text-xs text-faint") { (status.get()) }
-            (pin_btn)
-            (widen_btn)
+            (tools)
         }
         div(class="relative min-h-0 flex-1") {
             div(r#ref=host, class="absolute inset-0")

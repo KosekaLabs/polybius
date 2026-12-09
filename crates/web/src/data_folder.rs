@@ -1,6 +1,6 @@
 //! A channel's data folder, read only: the place for its large, changing files that do not belong in git (training
 //! runs, model binaries, logs, datasets), outside its repository. Its settings say what it holds (and, to the admin,
-//! where it is on the server); its Files show it as a Data section under the documents, closed at first, its folders
+//! where it is on the server); its Repo pane shows it as a Data section under the documents, closed at first, its folders
 //! opened one by one (and open again as this device left them, `open_folders`), its files downloaded with a click.
 //! Nothing is changed from here: the agent writes there for those who may change the channel, and the server's own
 //! programs at its path.
@@ -165,7 +165,7 @@ pub fn settings_row(store: Store, channel_id: Id) -> View {
     }
 }
 
-/// The Data section of a channel's Files: shown once its data folder holds anything, closed at first. (A direct
+/// The Data section of a channel's Repo pane: shown once its data folder holds anything, closed at first. (A direct
 /// conversation has none.)
 pub fn section(store: Store, channel_id: Id) -> View {
     if !store.channel(channel_id).is_some_and(|c| c.kind == ChannelKind::Channel) {

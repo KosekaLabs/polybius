@@ -41,17 +41,11 @@ pub fn load(store: Store) {
 /// one arriving last never brings back a ticket that left.
 pub async fn read_open(store: Store) -> api::ApiResult<()> {
     thread_local! {
-        static ASKED: Cell<u64> = const { Cell::new(0) };
-        // (The reading the store holds.)
-        static TAKEN: Cell<u64> = const { Cell::new(0) };
+        static READINGS: api::Readings = const { api::Readings::new() };
     }
-    let asked = ASKED.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
-    });
+    let asked = READINGS.with(api::Readings::ask);
     let tickets = api::get::<Vec<Ticket>>("/api/tickets").await?;
-    if TAKEN.with(Cell::get) < asked {
-        TAKEN.with(|n| n.set(asked));
+    if READINGS.with(|r| r.take(asked)) {
         store.tickets.set(tickets);
         store.tickets_changed.update(|n| *n += 1);
     }
@@ -179,16 +173,9 @@ fn name(store: Store, id: Id) -> String {
 /// The sidebar's pill: the workspace's view of the tickets, with how many are open in the lists the person sees.
 pub fn side_pill(store: Store) -> View {
     let count = create_selector(move || store.tickets.with(Vec::len));
-    let current = create_selector(move || store.screen.get() == Screen::Tickets);
-    let mut pill = crate::ui::SidePill::new("tickets", "checklist-minimalistic", tr("Tickets"), current);
-    pill.label = Some(Box::new(move || trf("Tickets: {count}", &[("count", &count.get().to_string())])));
-    pill.end = view! {
-        (move || {
-            let n = count.get();
-            if n > 0 { view! { span(class="unread-count tickets-count") { (n.to_string()) } } } else { view! {} }
-        })
-    };
-    pill.view(move || open(store))
+    crate::ui::SidePill::new(store, Screen::Tickets)
+        .with_count(count, |n| trf("Tickets: {count}", &[("count", &n.to_string())]))
+        .view(move || open(store))
 }
 
 /// The workspace's view: the workspace's list, then each channel's with open tickets (or a ticket a link led to), in the
@@ -211,17 +198,8 @@ pub fn TicketsView() -> View {
     crate::ui::light_up(store.ticket_target, page, "data-ticket", key, read, missing, scroll);
     view! {
         section(class="tickets-page relative h-full") {
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
-                div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
-                    (crate::ui::channel_badge(Some("checklist-minimalistic".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
-                    h1(class="min-w-0 flex-1 truncate px-1/3 text-[15px] font-semibold leading-tight tracking-tight") { (tr("Tickets")) }
-                }
-            }
-            div(
-                r#ref=page,
-                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
-            ) {
+            (crate::ui::screen_head(crate::ui::screen_title(Screen::Tickets, view! {})))
+            (crate::ui::screen_page("", page, crate::ui::PageFoot::Stage, view! {
                 div(class="mx-auto w-full max-w-[60rem] space-y-2 py-1") {
                     section(class="glass pane tickets-pane p-2") {
                         h2(class="tickets-heading") { (tr("The workspace")) }
@@ -236,14 +214,7 @@ pub fn TicketsView() -> View {
                                 section(class="glass pane tickets-pane p-2") {
                                     div(class="tickets-heading-row") {
                                         h2(class="tickets-heading") { (title) }
-                                        button(
-                                            r#type="button",
-                                            class="btn btn-ghost go-there",
-                                            on:click=move |_| open_in_channel(store, id),
-                                        ) {
-                                            (icon("arrow-right-up", "h-4 w-4"))
-                                            span { (tr("Open in the channel")) }
-                                        }
+                                        (crate::ui::go_there(tr("Open in the channel"), move || open_in_channel(store, id)))
                                     }
                                     (ticket_list(store, Some(id), true))
                                 }
@@ -252,7 +223,7 @@ pub fn TicketsView() -> View {
                         key=|id| *id,
                     )
                 }
-            }
+            }))
         }
     }
 }
@@ -294,7 +265,7 @@ fn ticket_list(store: Store, channel: Option<Id>, linked: bool) -> View {
         div(class="tickets-list-wrap") {
             (if may_add(store, channel) { add_box(store, channel) } else { view! {} })
             (move || if ids.with(Vec::is_empty) {
-                view! { p(class="tickets-empty") { (tr("Nothing to do here.")) } }
+                view! { p(class="empty-note") { (tr("Nothing to do here.")) } }
             } else {
                 view! {}
             })
@@ -634,10 +605,7 @@ fn details(store: Store, ticket: ReadSignal<Option<Ticket>>) -> View {
                         })
                         (match message {
                             Some(at) => view! {
-                                button(r#type="button", class="btn btn-ghost go-there", on:click=move |_| store.go_to_message(at)) {
-                                    (icon("arrow-right-up", "h-4 w-4"))
-                                    span { (tr("Where it was asked")) }
-                                }
+                                (crate::ui::go_there(tr("Where it was asked"), move || store.go_to_message(at)))
                             },
                             None => view! {},
                         })
@@ -719,8 +687,8 @@ fn closed_section(store: Store, channel: Option<Id>, linked: bool) -> View {
             return view! {};
         }
         match closed.get_clone() {
-            None => view! { p(class="tickets-empty") { (tr("Loading…")) } },
-            Some(found) if found.is_empty() => view! { p(class="tickets-empty") { (tr("Nothing done here yet.")) } },
+            None => view! { p(class="empty-note") { (tr("Loading…")) } },
+            Some(found) if found.is_empty() => view! { p(class="empty-note") { (tr("Nothing done here yet.")) } },
             Some(found) => View::from(
                 found
                     .into_iter()
@@ -757,25 +725,25 @@ fn closed_section(store: Store, channel: Option<Id>, linked: bool) -> View {
             ),
         }
     };
+    let fold = crate::ui::fold_toggle(
+        "tickets-closed-toggle",
+        Some("checklist"),
+        view! { (move || if shown.get() { tr("Hide what was done") } else { tr("What was done lately") }) },
+        None,
+        move || shown.get(),
+        move || {
+            let now = !shown.get_untracked();
+            shown.set(now);
+            if now {
+                read();
+            } else if store.ticket_pin.with_untracked(pinned_here) {
+                store.ticket_pin.set(None);
+            }
+        },
+    );
     view! {
         div(class="tickets-closed") {
-            button(
-                r#type="button",
-                class="btn btn-small btn-glass tickets-closed-toggle",
-                aria-expanded=move || shown.get().to_string(),
-                on:click=move |_| {
-                    let now = !shown.get_untracked();
-                    shown.set(now);
-                    if now {
-                        read();
-                    } else if store.ticket_pin.with_untracked(pinned_here) {
-                        store.ticket_pin.set(None);
-                    }
-                },
-            ) {
-                (icon("checklist", "h-4 w-4"))
-                span { (move || if shown.get() { tr("Hide what was done") } else { tr("What was done lately") }) }
-            }
+            (fold)
             ol(class="tickets-list") { (body) }
         }
     }

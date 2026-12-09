@@ -1,8 +1,6 @@
-//! Files: each person's pinned and recently visited repository files across all channels they can read, opened from the
-//! sidebar's "Files" pill (directly below "Search", with a badge showing the pinned count). Clicking any file opens it
-//! in the shared full-stage window (`ui::stage_window`) right beneath the header, keeping the header visible.
-
-use std::cell::Cell;
+//! The Files pill: each person's pinned and recent repository files across the channels they can read, in the sidebar
+//! below Search (its count, the pinned files'). A file opens in the shared full-stage window (`ui::stage_window`),
+//! beneath the header; its way there opens it in its channel's Repo pane.
 
 use polybius_protocol::{Id, UserFile, UserFileInput, UserFiles};
 use sycamore::prelude::*;
@@ -19,23 +17,20 @@ use crate::{
 /// Loads the signed-in person's pinned and recent files from the server.
 pub fn load(store: Store) {
     thread_local! {
-        static ASKED: Cell<u64> = const { Cell::new(0) };
+        static READINGS: api::Readings = const { api::Readings::new() };
     }
-    let asked = ASKED.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
-    });
+    let asked = READINGS.with(api::Readings::ask);
     spawn_local(async move {
         if let Ok(files) = api::get::<UserFiles>("/api/me/files").await
-            && ASKED.with(Cell::get) == asked
             && store.user_files.is_alive()
+            && READINGS.with(|r| r.take(asked))
         {
             store.user_files.set(files);
         }
     });
 }
 
-/// Applies a live `Event::UserFilesChanged` update.
+/// Applies a live `Event::UserFiles` update.
 pub fn take(store: Store, files: UserFiles) {
     store.user_files.set(files);
 }
@@ -49,7 +44,7 @@ pub fn is_pinned(store: Store, channel_id: Id, path: &str) -> bool {
 pub fn pin(store: Store, channel_id: Id, path: String) {
     spawn_local(async move {
         let form = UserFileInput { channel_id, path };
-        match api::put::<UserFiles>("/api/me/pinned-files", &form).await {
+        match api::put::<UserFiles>("/api/me/files/pinned", &form).await {
             Ok(files) if store.user_files.is_alive() => store.user_files.set(files),
             Ok(_) => {}
             Err(e) => store.fail(e),
@@ -60,7 +55,7 @@ pub fn pin(store: Store, channel_id: Id, path: String) {
 /// Unpins `(channel_id, path)` for the signed-in person.
 pub fn unpin(store: Store, channel_id: Id, path: String) {
     spawn_local(async move {
-        let url = format!("/api/me/pinned-files?channel_id={channel_id}&path={}", markdown::encode(&path));
+        let url = format!("/api/me/files/pinned?channel_id={channel_id}&path={}", markdown::encode(&path));
         match api::delete::<UserFiles>(&url).await {
             Ok(files) if store.user_files.is_alive() => store.user_files.set(files),
             Ok(_) => {}
@@ -76,7 +71,7 @@ pub fn record_recent(store: Store, channel_id: Id, path: String) {
     }
     spawn_local(async move {
         let form = UserFileInput { channel_id, path };
-        if let Ok(files) = api::post::<UserFiles>("/api/me/recent-files", &form).await
+        if let Ok(files) = api::post::<UserFiles>("/api/me/files/recent", &form).await
             && store.user_files.is_alive()
         {
             store.user_files.set(files);
@@ -92,7 +87,7 @@ pub fn pin_button(store: Store, channel_id: Id, path: String) -> View {
     view! {
         button(
             r#type="button",
-            class=move || if pinned.get() { "btn btn-small btn-icon btn-glass pin-active" } else { "btn btn-small btn-icon btn-glass" },
+            class="btn btn-small btn-icon btn-glass btn-toggle",
             aria-label=label,
             title=label,
             aria-pressed=move || pinned.get().to_string(),
@@ -119,23 +114,9 @@ pub fn open(store: Store) {
 /// The sidebar's "Files" pill, directly below "Search", with a badge showing the number of pinned files.
 pub fn side_pill(store: Store) -> View {
     let count = create_selector(move || store.user_files.with(|f| f.pinned.len()));
-    let current = create_selector(move || store.screen.get() == Screen::Files);
-    let mut pill = crate::ui::SidePill::new("files", "folder-with-files", tr("Files"), current);
-    pill.label = Some(Box::new(move || trf("Files: {count}", &[("count", &count.get().to_string())])));
-    pill.end = view! {
-        (move || {
-            let n = count.get();
-            if n > 0 { view! { span(class="unread-count files-count") { (n.to_string()) } } } else { view! {} }
-        })
-    };
-    pill.view(move || open(store))
-}
-
-/// Opens a file in its channel's Files pane, as its row in the tree does.
-fn open_in_channel(store: Store, channel_id: Id, path: String) {
-    store.screen.set(Screen::Chat);
-    store.open(channel_id);
-    crate::notes::open_in_files(store, &path);
+    crate::ui::SidePill::new(store, Screen::Files)
+        .with_count(count, |n| trf("Files: {count}", &[("count", &n.to_string())]))
+        .view(move || open(store))
 }
 
 /// The Files view: Pinned files and Recent files across all channels, plus the shared full-stage file viewer overlay.
@@ -153,6 +134,10 @@ pub fn FilesView() -> View {
             let channel_label = format!("#{channel_name}");
             let pin_btn = pin_button(store, channel_id, path.clone());
             let jump_path = path.clone();
+            let go = crate::ui::go_there(tr("Open in the channel"), move || {
+                viewing.set(None);
+                crate::notes::open_in_channel(store, channel_id, &jump_path);
+            });
             view! {
                 button(
                     r#type="button",
@@ -161,28 +146,16 @@ pub fn FilesView() -> View {
                     title=tr("Back to files"),
                     on:click=move |_| viewing.set(None),
                 ) { (icon("alt-arrow-left", "h-5 w-5")) }
-                div(class="min-w-0 flex-1 leading-tight") {
-                    h1(class="truncate text-[15px] font-semibold tracking-tight") { (title) }
+                div(class="min-w-0 flex-1 px-1/3 leading-tight") {
+                    h1(class="truncate text-[15px] font-semibold leading-tight tracking-tight") { (title) }
                     p(class="truncate text-xs text-muted") { (channel_label) " · " (path) }
                 }
                 (pin_btn)
-                button(
-                    r#type="button",
-                    class="btn btn-small btn-glass shrink-0",
-                    title=tr("Open in channel"),
-                    on:click=move |_| {
-                        viewing.set(None);
-                        open_in_channel(store, channel_id, jump_path.clone());
-                    },
-                ) {
-                    (icon("arrow-right-up", "h-4 w-4"))
-                    span(class="hidden sm:inline") { (tr("Open in channel")) }
-                }
+                (go)
             }
         }
         None => view! {
-            (crate::ui::channel_badge(Some("folder-with-files".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
-            h1(class="min-w-0 flex-1 truncate px-1/3 text-[15px] font-semibold leading-tight tracking-tight") { (tr("Files")) }
+            (crate::ui::screen_title(Screen::Files, view! {}))
         },
     };
 
@@ -204,7 +177,6 @@ pub fn FilesView() -> View {
                     r#type="button",
                     class="flex min-w-0 flex-1 items-center gap-1 py-1 text-left",
                     on:click=move |_| {
-                        record_recent(store, channel_id, open_path.clone());
                         viewing.set(Some((channel_id, open_channel_slug.clone(), open_path.clone())));
                     },
                 ) {
@@ -231,7 +203,7 @@ pub fn FilesView() -> View {
             let recent_count = files.recent.len();
             if pinned_count == 0 && recent_count == 0 {
                 return view! {
-                    div(class="search-empty") {
+                    div(class="empty-state") {
                         (icon("folder-with-files", "h-8 w-8"))
                         p { (tr("No pinned or recent files yet.")) }
                         p(class="text-xs text-faint") { (tr("Pin files from any channel's Repo to keep them here.")) }
@@ -241,12 +213,12 @@ pub fn FilesView() -> View {
             let pinned_rows: Vec<View> = files.pinned.into_iter().map(|item| render_row(item, false)).collect();
             let recent_rows: Vec<View> = files.recent.into_iter().map(|item| render_row(item, true)).collect();
             let pinned_block = if pinned_rows.is_empty() {
-                view! { p(class="px-1/3 py-1 text-sm text-muted") { (tr("No pinned files yet.")) } }
+                view! { p(class="empty-note px-1/3") { (tr("No pinned files yet.")) } }
             } else {
                 view! { div(class="space-y-1/5") { (pinned_rows) } }
             };
             let recent_block = if recent_rows.is_empty() {
-                view! { p(class="px-1/3 py-1 text-sm text-muted") { (tr("No recent files yet.")) } }
+                view! { p(class="empty-note px-1/3") { (tr("No recent files yet.")) } }
             } else {
                 view! { div(class="space-y-1/5") { (recent_rows) } }
             };
@@ -273,24 +245,17 @@ pub fn FilesView() -> View {
             crate::ui::stage_window(
                 "files-window",
                 tr("File"),
-                crate::notes::render_standalone_file(store, channel_id, path),
+                crate::notes::file_body(store, channel_id, path, false),
             )
         })
     };
 
     view! {
         section(class="files-page relative h-full") {
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
-                div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
-                    (header_content)
-                }
-            }
-            div(
-                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--space) + var(--safe-bottom));",
-            ) {
+            (crate::ui::screen_head(view! { (header_content) }))
+            (crate::ui::screen_page("", create_node_ref(), crate::ui::PageFoot::Stage, view! {
                 div(class="mx-auto w-full max-w-[60rem] space-y-2 py-1") { (body) }
-            }
+            }))
             (overlay)
         }
     }

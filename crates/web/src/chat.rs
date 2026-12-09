@@ -339,7 +339,7 @@ pub fn Sidebar() -> View {
             div(class="side-nav-pills space-y-1/5") {
                 (crate::server::side_pill(store))
                 (crate::search::side_pill(store))
-                (crate::pinned_files::side_pill(store))
+                (crate::user_files::side_pill(store))
                 (crate::tickets::side_pill(store))
             }
             div(class="side-heading pt-2") {
@@ -1785,12 +1785,9 @@ pub fn Conversation() -> View {
                 };
                 untrack(|| {
                     view! {
-                        div(
-                            class="profile-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance));",
-                        ) {
+                        (crate::ui::screen_page("profile-stage", create_node_ref(), crate::ui::PageFoot::Composer, view! {
                             div(class="mx-auto w-full max-w-2xl") { (crate::profile::party_profile(store, user)) }
-                        }
+                        }))
                     }
                 })
             };
@@ -1805,14 +1802,11 @@ pub fn Conversation() -> View {
                 };
                 untrack(|| {
                     view! {
-                        div(
-                            class="profile-stage details-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance));",
-                        ) {
+                        (crate::ui::screen_page("profile-stage details-stage", create_node_ref(), crate::ui::PageFoot::Composer, view! {
                             div(class="mx-auto w-full max-w-2xl") {
                                 section(class="glass pane p-2") { (crate::channels::channel_settings(store, id)) }
                             }
-                        }
+                        }))
                     }
                 })
             };
@@ -1826,12 +1820,9 @@ pub fn Conversation() -> View {
                 };
                 untrack(|| {
                     view! {
-                        div(
-                            class="profile-stage tickets-stage glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                            style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance));",
-                        ) {
+                        (crate::ui::screen_page("profile-stage tickets-stage", create_node_ref(), crate::ui::PageFoot::Composer, view! {
                             (crate::tickets::channel_pane(store, id))
-                        }
+                        }))
                     }
                 })
             };

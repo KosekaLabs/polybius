@@ -49,10 +49,52 @@ pub enum Screen {
     Server,
     /// Searching the workspace (`search.rs`).
     Search,
-    /// Pinned and recently visited repository files across all channels (`pinned_files.rs`).
+    /// Pinned and recently visited repository files across all channels (`user_files.rs`).
     Files,
     /// Every list of tickets the person sees (`tickets.rs`).
     Tickets,
+}
+
+impl Screen {
+    /// Its name in the page: the stage's `data-screen`, and a pill's classes (`.files-entry`, `.files-pill`,
+    /// `.files-badge`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Screen::Chat => "chat",
+            Screen::Settings => "settings",
+            Screen::WorkspaceSettings => "workspace-settings",
+            Screen::Server => "server",
+            Screen::Search => "search",
+            Screen::Files => "files",
+            Screen::Tickets => "tickets",
+        }
+    }
+
+    /// Its name as people read it (the tab's title, its header, its pill), in the language shown; a conversation's is
+    /// the conversation's own.
+    pub fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Screen::Chat => return None,
+            Screen::Settings => crate::i18n::tr("Settings"),
+            Screen::WorkspaceSettings => crate::i18n::tr("Workspace settings"),
+            Screen::Server => crate::i18n::tr("Server"),
+            Screen::Search => crate::i18n::tr("Search"),
+            Screen::Files => crate::i18n::tr("Files"),
+            Screen::Tickets => crate::i18n::tr("Tickets"),
+        })
+    }
+
+    /// Its icon: its pill's and its header's badge.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Screen::Chat => "chat-round-line",
+            Screen::Settings | Screen::WorkspaceSettings => "settings-minimalistic",
+            Screen::Server => "server-minimalistic",
+            Screen::Search => "magnifier",
+            Screen::Files => "folder-with-files",
+            Screen::Tickets => "checklist-minimalistic",
+        }
+    }
 }
 
 /// A dialog open over the app (drawn at the root: a pane of glass is the frame of anything fixed inside it).
@@ -417,7 +459,7 @@ pub struct Store {
     pub pills_in: Signal<Option<DraftKey>>,
     /// The open tickets of every list the person sees, each list's in its order (`tickets.rs`).
     pub tickets: Signal<Vec<Ticket>>,
-    /// The signed-in person's pinned and recently visited repository files across all channels (`pinned_files.rs`).
+    /// The signed-in person's pinned and recently visited repository files across all channels (`user_files.rs`).
     pub user_files: Signal<polybius_protocol::UserFiles>,
     /// Whether the Repo file viewer is currently widened to fill the full stage (`notes.rs`).
     pub repo_widened: Signal<bool>,
@@ -839,7 +881,7 @@ impl Store {
                         self.take(workspace, true);
                         self.load_faults();
                         crate::tickets::load(self);
-                        crate::pinned_files::load(self);
+                        crate::user_files::load(self);
                         self.phase.set(Phase::Ready);
                         crate::live::connect(self);
                         // What met the session's end waiting for this sign-in goes now (the files it was uploading).
@@ -982,7 +1024,7 @@ impl Store {
         }
         // A ticket changed while the connection was down is missed no more.
         crate::tickets::load(self);
-        crate::pinned_files::load(self);
+        crate::user_files::load(self);
         // The work still under way shows again (a long piece of work outlasts many reconnections, on a phone above all).
         if let Ok(jobs) = api::get::<Vec<AgentJob>>("/api/agent/jobs").await {
             self.jobs.set(jobs);
@@ -1588,7 +1630,7 @@ impl Store {
             Event::UpdateUnderWay => self.updates_started.set(self.updates_started.get_untracked().wrapping_add(1)),
             Event::SuggestionsChanged(suggestions) => self.suggestions_off.set(suggestions.off_for_me),
             Event::SearchHistory(past) => self.set_search_history(past),
-            Event::UserFilesChanged(files) => crate::pinned_files::take(*self, files),
+            Event::UserFiles(files) => crate::user_files::take(*self, files),
             Event::PowersChanged(powers) => {
                 self.powers.set(powers);
                 self.load_admins();

@@ -426,12 +426,12 @@ pub fn reviewed_change(review: Review, change: FileChange) -> View {
             _ => plural(n, "{n} comment not on the lines shown", "{n} comments not on the lines shown"),
         };
         let ids: Vec<Id> = found.iter().map(|(id, _)| *id).collect();
+        let fold = crate::ui::fold_toggle("", Some("history"), view! { (label) }, None, move || earlier_open.get(), move || {
+            earlier_open.set(!earlier_open.get_untracked())
+        });
         view! {
             div(class="earlier") {
-                button(r#type="button", class="earlier-toggle", aria-expanded=move || earlier_open.get().to_string(), on:click=move |_| earlier_open.set(!earlier_open.get())) {
-                    (icon("history", "h-4 w-4")) (label)
-                    span(class=if earlier_open.get() { "chevron open" } else { "chevron" }) { (icon("alt-arrow-down", "h-4 w-4")) }
-                }
+                (fold)
                 (if earlier_open.get() {
                     let shown = ids.iter().map(|id| comment_view(review, *id, true)).collect::<Vec<_>>();
                     view! { div(class="space-y-1 pt-1/3") { (shown) } }

@@ -1632,22 +1632,19 @@ pub fn WorkspaceSettings() -> View {
         shown(may(Act::SeeParties) || may(Act::ManageAgent), &|| crate::manage::parties_card(store)),
         shown(may(Act::SeeArchived), &|| crate::archive::archived_card(store)),
     ];
+    let head = crate::ui::settings_head(view! {
+        h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Workspace settings")) }
+        button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
+            (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
+        }
+    });
+    let page = crate::ui::screen_page("", create_node_ref(), crate::ui::PageFoot::Stage, view! {
+        div(class="mx-auto w-full max-w-2xl space-y-2") { (cards) }
+    });
     view! {
         section(class="settings-page relative h-full") {
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
-                div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
-                    h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Workspace settings")) }
-                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
-                        (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
-                    }
-                }
-            }
-            div(
-                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
-            ) {
-                div(class="mx-auto w-full max-w-2xl space-y-2") { (cards) }
-            }
+            (head)
+            (page)
         }
     }
 }
@@ -1700,46 +1697,43 @@ pub fn Settings() -> View {
     let (signed_before, signed_after) = around(tr("Signed in as {handle}"), "handle");
 
     // (Nothing in it is selected by a long press or a drag but what is typed in its fields: `.settings-page`.)
+    let head = crate::ui::settings_head(view! {
+        h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Settings")) }
+        button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
+            (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
+        }
+    });
+    let page = crate::ui::screen_page("", create_node_ref(), crate::ui::PageFoot::Stage, view! {
+        div(class="mx-auto w-full max-w-2xl space-y-2") {
+            (profile_card)
+            (commits)
+            (appearance)
+            (keyboard)
+            (suggestions)
+            (devices)
+            (notifications)
+            (passkeys_card)
+            section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
+                div {
+                    h2(class="text-lg font-semibold tracking-tight") { (tr("Account")) }
+                    p(class="text-sm text-muted") {
+                        (signed_before) span(class="whitespace-nowrap text-text") { (handle()) } (signed_after)
+                    }
+                }
+                div(class="flex flex-wrap items-center justify-end gap-1") {
+                    button(r#type="button", class="btn btn-glass", on:click=sign_out_everywhere) {
+                        (icon("logout-3", "h-[18px] w-[18px]")) (tr("Sign out everywhere"))
+                    }
+                    button(r#type="button", class="btn btn-danger", on:click=sign_out) { (icon("logout-2", "h-[18px] w-[18px]")) (tr("Sign out")) }
+                }
+            }
+        }
+    });
     view! {
         section(class="settings-page relative h-full") {
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
-                div(class="mx-auto flex h-[var(--entry-height)] w-full max-w-2xl items-center gap-1") {
-                    h1(class="flex-1 pl-1/3 text-xl font-semibold tracking-tight") { (tr("Settings")) }
-                    button(r#type="button", class="btn btn-glass", on:click=move |_| crate::ui::cross_fade(move || store.screen.set(Screen::Chat))) {
-                        (icon("close-circle", "h-[18px] w-[18px]")) (tr("Close"))
-                    }
-                }
-            }
+            (head)
             // (A page of glass panes that scroll: theirs is glass without a blur of its own, `.glass-page`.)
-            div(
-                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--stage-foot, var(--composer-height, 90px)) + var(--blur-distance));",
-            ) {
-                div(class="mx-auto w-full max-w-2xl space-y-2") {
-                    (profile_card)
-                    (commits)
-                    (appearance)
-                    (keyboard)
-                    (suggestions)
-                    (devices)
-                    (notifications)
-                    (passkeys_card)
-                    section(class="glass pane flex items-center justify-between gap-1 p-2 sm:p-2") {
-                        div {
-                            h2(class="text-lg font-semibold tracking-tight") { (tr("Account")) }
-                            p(class="text-sm text-muted") {
-                                (signed_before) span(class="whitespace-nowrap text-text") { (handle()) } (signed_after)
-                            }
-                        }
-                        div(class="flex flex-wrap items-center justify-end gap-1") {
-                            button(r#type="button", class="btn btn-glass", on:click=sign_out_everywhere) {
-                                (icon("logout-3", "h-[18px] w-[18px]")) (tr("Sign out everywhere"))
-                            }
-                            button(r#type="button", class="btn btn-danger", on:click=sign_out) { (icon("logout-2", "h-[18px] w-[18px]")) (tr("Sign out")) }
-                        }
-                    }
-                }
-            }
+            (page)
         }
     }
 }

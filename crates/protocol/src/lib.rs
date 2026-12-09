@@ -2210,6 +2210,12 @@ pub struct OpenFolders {
 }
 
 impl OpenFolders {
+    /// At most this many conversations' folders kept for a person, the latest first (changed last on the server, shown
+    /// last in a page).
+    pub const MAX_CONVERSATIONS: usize = 100;
+    /// Their size at most, in bytes, the latest conversations filling it first (one conversation at its fullest always
+    /// fits, so the one in front of the person is always kept).
+    pub const MAX_BYTES: usize = 64 * 1024;
     /// At most this many folders in each list.
     pub const MAX_FOLDERS: usize = 100;
     /// A longer path is not kept.
@@ -2361,7 +2367,7 @@ pub enum Event {
     SearchHistory(RecentSearches),
     /// The one told pinned, unpinned, or opened a repository file: their pinned and recent files now (sent to them
     /// alone, so that every device of theirs follows at once).
-    UserFilesChanged(UserFiles),
+    UserFiles(UserFiles),
     /// Someone was made an admin, or no longer: the admins now (sent to the admins, and to whoever is no longer one).
     AdminsChanged(Vec<Id>),
     /// The workspaces of the one told changed (sent to them alone, in every workspace they are in): they joined one, or
@@ -4061,7 +4067,7 @@ pub struct UserFile {
 }
 
 /// One's pinned and recently visited repository files across all channels (`GET /api/me/files`,
-/// `Event::UserFilesChanged`).
+/// `Event::UserFiles`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserFiles {
     #[serde(default)]
@@ -4070,8 +4076,8 @@ pub struct UserFiles {
     pub recent: Vec<UserFile>,
 }
 
-/// A repository file to pin, unpin, or record as recently visited (`PUT /api/me/pinned-files`,
-/// `POST /api/me/recent-files`).
+/// A repository file to pin, unpin, or record as recently visited (`PUT /api/me/files/pinned`,
+/// `POST /api/me/files/recent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserFileInput {
     pub channel_id: Id,

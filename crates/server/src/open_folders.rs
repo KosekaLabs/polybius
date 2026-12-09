@@ -3,8 +3,8 @@
 //! and tells the server each change the person makes there; the server orders the changes as they reach it (no
 //! device's clock decides), each given the person's next revision, and tells every page of theirs (`Event::OpenFolders`),
 //! which takes a revision newer than its own. Kept in the workspace's settings, one book a person: at most
-//! `MAX_CONVERSATIONS` and `MAX_BYTES`, the conversations changed last. A conversation with nothing open stays in it while
-//! it is among them, so folders closed on one device close on the others.
+//! `OpenFolders::MAX_CONVERSATIONS` and `OpenFolders::MAX_BYTES`, the conversations changed last. A conversation with
+//! nothing open stays in it while it is among them, so folders closed on one device close on the others.
 
 use std::collections::HashMap;
 
@@ -20,11 +20,6 @@ use crate::{
     auth::CurrentUser,
     error::{ApiError, ApiResult},
 };
-
-/// At most this many conversations a person, the ones changed last.
-const MAX_CONVERSATIONS: usize = 100;
-/// The book's size at most, in bytes (one conversation at its fullest always fits).
-const MAX_BYTES: usize = 64 * 1024;
 
 /// A person's book: the last revision given, and each conversation's.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +79,7 @@ fn take(book: &mut Book, conversation: Id, said: OpenFolders) -> OpenFolders {
     opened
 }
 
-/// Keeps the conversations changed last, within `MAX_CONVERSATIONS` and `MAX_BYTES`.
+/// Keeps the conversations changed last, within `OpenFolders::MAX_CONVERSATIONS` and `OpenFolders::MAX_BYTES`.
 fn prune(book: &mut Book) {
     let mut by_change: Vec<(Id, u64)> = book.conversations.iter().map(|(id, o)| (*id, o.revision)).collect();
     by_change.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.fixed_order(&b.0)));
@@ -92,7 +87,7 @@ fn prune(book: &mut Book) {
     for (at, (id, _)) in by_change.iter().enumerate() {
         let size = serde_json::to_string(&book.conversations[id]).map_or(usize::MAX, |t| t.len()) + 20;
         bytes = bytes.saturating_add(size);
-        if at >= MAX_CONVERSATIONS || (at > 0 && bytes > MAX_BYTES) {
+        if at >= OpenFolders::MAX_CONVERSATIONS || (at > 0 && bytes > OpenFolders::MAX_BYTES) {
             book.conversations.remove(id);
         }
     }
@@ -122,10 +117,10 @@ mod tests {
         assert_eq!(closed.revision, 2);
         assert_eq!(book.conversations[&c(1)], closed);
         // Bounded by count, the oldest going first.
-        for n in 2..=(i64::try_from(MAX_CONVERSATIONS).unwrap() + 5) {
+        for n in 2..=(i64::try_from(OpenFolders::MAX_CONVERSATIONS).unwrap() + 5) {
             take(&mut book, c(n), OpenFolders { tree: vec!["docs".into()], ..OpenFolders::default() });
         }
-        assert_eq!(book.conversations.len(), MAX_CONVERSATIONS);
+        assert_eq!(book.conversations.len(), OpenFolders::MAX_CONVERSATIONS);
         assert!(!book.conversations.contains_key(&c(1)), "the oldest go");
         // And by size: full lists, the latest always kept.
         let full = || OpenFolders {

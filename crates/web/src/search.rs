@@ -36,9 +36,8 @@ enum Kind {
 /// Search's own pill in the sidebar, among the permanent ones: right below the Server pill where that one shows, else
 /// the first below the workspace's pill; with its shortcut beside its name (⌘K on a Mac, Ctrl K elsewhere, `shortcut`).
 pub fn side_pill(store: Store) -> View {
-    let current = create_selector(move || store.screen.get() == Screen::Search);
     let keys = shortcut_words();
-    let mut pill = crate::ui::SidePill::new("search", "magnifier", tr("Search"), current);
+    let mut pill = crate::ui::SidePill::new(store, Screen::Search);
     pill.shortcut = (!keys.is_empty()).then(shortcut_aria);
     pill.end = if keys.is_empty() { view! {} } else { view! { kbd(class="key-hint", aria-hidden="true") { (keys) } } };
     pill.view(move || open(store))
@@ -408,8 +407,7 @@ pub(crate) fn open_message(store: Store, message: &Message) {
 
 /// Opens a file of a channel's repository, in the channel's Repo.
 fn open_file(store: Store, file: &FoundFile) {
-    store.open(file.channel_id);
-    crate::notes::open_in_files(store, &file.path);
+    crate::notes::open_in_channel(store, file.channel_id, &file.path);
 }
 
 /// Opens a commit in its channel's history.
@@ -417,7 +415,7 @@ fn open_commit(store: Store, found: &FoundCommit) {
     store.open(found.channel_id);
     store.code_rev.set(None);
     store.code.set(CodeView::Commit { id: found.commit.id.clone() });
-    crate::code::show_in_files(store);
+    crate::code::show_in_repo(store);
 }
 
 /// The view.
@@ -615,7 +613,7 @@ pub fn SearchView() -> View {
                         }
                         None => view! {},
                     };
-                    let glyph = icon("document-text", "h-[18px] w-[18px]");
+                    let glyph = icon(crate::notes::icon_of(&f.path), "h-[18px] w-[18px]");
                     let opened = f.clone();
                     view! {
                         button(r#type="button", class="search-row", on:click=move |_| { keep(); open_file(store, &opened) }) {
@@ -737,7 +735,7 @@ pub fn SearchView() -> View {
             let latest = store.search_history.get_clone();
             if latest.searches.is_empty() {
                 return view! {
-                    div(class="search-empty") {
+                    div(class="empty-state") {
                         (icon("magnifier", "h-8 w-8"))
                         p { (tr("Search messages, files, commits, people and channels.")) }
                     }
@@ -751,7 +749,7 @@ pub fn SearchView() -> View {
         if none {
             let q = query.get_clone();
             return view! {
-                div(class="search-empty") {
+                div(class="empty-state") {
                     (icon("magnifier", "h-8 w-8"))
                     p { (trf("Nothing found for “{words}”.", &[("words", &q.trim())])) }
                 }
@@ -765,22 +763,18 @@ pub fn SearchView() -> View {
         }
     };
 
+    let head = crate::ui::screen_head(view! {
+        (crate::ui::screen_title(Screen::Search, view! {}))
+        div(class="search-filters") { (filters) }
+    });
+    let page = crate::ui::screen_page("", create_node_ref(), crate::ui::PageFoot::Composer, view! {
+        p(class="sr-only", aria-live="polite") { (said) }
+        div(class="mx-auto w-full max-w-[60rem] space-y-2 py-1") { (body) }
+    });
     view! {
         section(class="search-page relative h-full") {
-            header(class="main-head absolute inset-x-0 top-0 z-30 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))] pb-1/3", data-size-var="--header-height", data-size-var-on=".main-area") {
-                div(class="flex h-[var(--entry-height)] w-full items-center gap-1 pl-1/3") {
-                    (crate::ui::channel_badge(Some("magnifier".to_owned()), "h-9 w-9 flex-none", "h-[18px] w-[18px]"))
-                    h1(class="min-w-0 flex-1 truncate px-1/3 text-[15px] font-semibold leading-tight tracking-tight") { (tr("Search")) }
-                    div(class="search-filters") { (filters) }
-                }
-            }
-            div(
-                class="glass-page absolute inset-0 overflow-y-auto overflow-x-hidden overscroll-contain pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
-                style="padding-top: calc(var(--header-height, 64px) + var(--blur-distance)); padding-bottom: calc(var(--composer-height, 90px) + var(--blur-distance) + var(--keyboard-lift, 0px));",
-            ) {
-                p(class="sr-only", aria-live="polite") { (said) }
-                div(class="mx-auto w-full max-w-[60rem] space-y-2 py-1") { (body) }
-            }
+            (head)
+            (page)
             div(
                 class="composer-zone absolute inset-x-0 bottom-0 z-10 pl-[var(--edge-left,var(--space))] pr-[var(--edge-right,var(--space))]",
                 data-size-var="--composer-height",
