@@ -1439,7 +1439,7 @@ mod tests {
 
     /// No record of a workspace is named by a number once it is migrated: no key, and no column naming a record, is
     /// an integer, and no table counts its rows. What is listed holds no record's name: a day or a moment a row is of,
-    /// a version within its record (a memory's revision, a message's edit), someone else's number (GitHub's), or the old
+    /// a version or a place within its record (a memory's revision, a message's edit, a question on a card), someone else's number (GitHub's), or the old
     /// numbers kept to say which identifier replaced each.
     #[tokio::test]
     async fn no_record_of_a_workspace_is_named_by_a_number() {
@@ -1455,6 +1455,7 @@ mod tests {
             "legacy_ids.number",
             "memory_revisions.revision",
             "message_edits.n",
+            "request_picks.question",
             "ticket_numbers.number",
             "users.github_id",
         ];
