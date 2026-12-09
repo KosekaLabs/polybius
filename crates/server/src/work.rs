@@ -4736,6 +4736,9 @@ pub(crate) mod tests {
         let mut copy = copy_for(&channel, &repo, &base, Vec::new(), (channel.id, Some(m(7))));
         copy.path = data.join("not-a-copy");
         lanes::set_aside(&copy, lanes::Aside::no_repository(&copy));
+        // (Said once the copy made in its place is ready.)
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        lanes::restore(&state, &claude, &copy).await;
         // Taken, then dropped before it was given (its process never started): it is kept, to be told the next time.
         {
             let telling = lanes::telling(std::slice::from_ref(&copy));
