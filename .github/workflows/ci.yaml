@@ -256,7 +256,7 @@ jobs:
           fi
           set -o pipefail
           if ! tools/e2e-run.sh 1800 2>&1 | tee /tmp/e2e.log; then
-            python3 -c 'lines=open("/tmp/e2e.log").read().splitlines(); fi=next((i for i,l in enumerate(lines) if l.startswith("FAIL ")),max(0,len(lines)-25)); stop=next((i for i in range(fi,len(lines)) if "the page said:" in lines[i]),len(lines)); blk=[l.strip() for l in lines[max(0,fi-2):stop] if l.strip()]; print("::error::"+" | ".join(blk)[:1800])'
+            python3 tools/ci-annotate.py /tmp/e2e.log
             exit 1
           fi
 
@@ -277,7 +277,7 @@ jobs:
           fi
           set -o pipefail
           if ! tools/e2e-run.sh 600 2>&1 | tee /tmp/e2e-agent.log; then
-            python3 -c 'lines=open("/tmp/e2e-agent.log").read().splitlines(); fi=next((i for i,l in enumerate(lines) if l.startswith("FAIL ")),max(0,len(lines)-25)); stop=next((i for i in range(fi,len(lines)) if "the page said:" in lines[i]),len(lines)); blk=[l.strip() for l in lines[max(0,fi-2):stop] if l.strip()]; print("::error::"+" | ".join(blk)[:1800])'
+            python3 tools/ci-annotate.py /tmp/e2e-agent.log
             exit 1
           fi
 
@@ -394,6 +394,6 @@ jobs:
           fi
           set -o pipefail
           if ! POLYBIUS_LIVE_COMMIT="$BASE_SHA" tools/speed-vs-live.sh 2>&1 | tee /tmp/speed.log; then
-            python3 -c 'lines=open("/tmp/speed.log").read().splitlines(); fi=next((i for i,l in enumerate(lines) if "FAIL " in l or l.startswith("Slower")),max(0,len(lines)-20)); stop=next((i for i in range(fi,len(lines)) if "the page said:" in lines[i]),min(len(lines),fi+25)); blk=[l.strip() for l in lines[max(0,fi-2):stop] if l.strip()]; print("::error::"+" | ".join(blk)[:1800])'
+            python3 tools/ci-annotate.py /tmp/speed.log
             exit 1
           fi
