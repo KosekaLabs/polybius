@@ -552,7 +552,7 @@ pub fn told(answers_here: bool) -> String {
          (UTC), each entry under its moment, never in git (the workspace's in its own folder, a channel's in its data \
          folder's `logs/`). In it: agents' work beginning and ending (for whom, how it went), what Polybius said, \
          commits coming in, cards decided, updates and restarts, compactions, wake-ups, transcriptions, people joining, \
-         settings changed and every error (the workspace's error log); and what agents and people wrote there, a \
+         settings changed, every publication of a channel's code and every error (the workspace's error log); and what agents and people wrote there, a \
          project's history included. Read a log only with `logs`, by time (a place, from when, until when, a kind), \
          never as files by line; write a channel's with `log` when something that matters there is decided or done \
          (it replaces a log file kept in the repository). To understand what happened, look there first, rather \
@@ -2189,7 +2189,7 @@ fn workspace_listing() -> Value {
                     "place": { "type": "string", "description": "`workspace` (default) or `#channel`." },
                     "from": { "type": "string", "description": "Start UTC (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM`; default 24h before `to`)." },
                     "to": { "type": "string", "description": "End UTC (default now)." },
-                    "kind": { "type": "string", "description": "Filter kind (`note`, `work`, `notice`, `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `ticket`, `error`)." },
+                    "kind": { "type": "string", "description": "Filter kind (`note`, `work`, `notice`, `commits`, `card`, `server`, `session`, `wake-up`, `voice`, `people`, `settings`, `ticket`, `publishing`, `error`)." },
                     "last": { "type": "integer", "description": "Max entries (default 100, max 500)." },
                 },
             },

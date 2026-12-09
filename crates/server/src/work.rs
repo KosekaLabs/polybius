@@ -1121,7 +1121,9 @@ fn instructions(
          commits into the channels' repositories and tells each channel. To keep work beside the main branch, for \
          the team to try or review before it is merged, make a local branch `design/<name>` from the main branch \
          (`<name>`: letters, digits, `-`, `_` or `.`, 48 at most), commit there, and come back to the main branch before you finish: it comes into the channel's branch of the \
-         same name, never onto its main branch."
+         same name, never onto its main branch. A change on its way to going live goes the same way on a branch \
+         `candidate/<name>`: merge it into the main branch only once its checks have passed, and bring it up to \
+         date by merging the main branch into it, never by rebasing."
     );
     // It works unrestricted in its container; what it cannot run there, people run.
     let doing = format!(
@@ -1354,7 +1356,14 @@ async fn prepare_in(
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
     // What the last piece of work committed or left there, if it did not come in, is kept on a branch first (for
     // whom that work was, as its set-up noted it); if it cannot be, the copy is set aside as it is, and a new one made.
-    let earlier = if sound && changed(state, &copy, &repo).await.unwrap_or(false) {
+    // (When it cannot be told whether it holds new work, it is taken to hold some: a copy is never reset over work it
+    // may hold.)
+    let holds_new = sound
+        && changed(state, &copy, &repo).await.unwrap_or_else(|trouble| {
+            tracing::warn!("Whether the agent's copy of channel {} holds new work is not known: {trouble}", copy.channel.id);
+            true
+        });
+    let earlier = if holds_new {
         let asker = asked_for_earlier(state, &copy).await;
         copy.author = match &asker {
             Some(asker) => crate::signing::author_for(state, asker).await,
@@ -1368,13 +1377,21 @@ async fn prepare_in(
     if let Some(asker) = earlier
         && let Err(problem) = bring_in(state, &copy, me, asker.as_ref(), Landing::Branch("kept")).await
     {
-        // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
+        // What it holds that never came in (its main branch's commits, what it left uncommitted) becomes lanes of its
+        // own, and its lanes (its local branches but the main one, its worktrees' records) are kept, as for a copy made
+        // anew below, so that they come back into the new one, its session told (see `lanes`); the copy itself is then
+        // set aside as it is.
         let at = crate::db::now();
+        let kept = lanes::keep_aside(state, me, &copy, &repo, at, &problem).await;
+        lanes::keep(state, me, &copy).await;
+        // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
         let aside = state.layout.copy_aside(&copy.channel, own, at);
         if let Some(folder) = aside.parent() {
             real_folders(state.layout.root(), folder)?;
         }
         std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
+        // (Noted only once set aside: its session is told of it with the copy made in its place.)
+        lanes::set_aside(&copy, kept);
         tracing::warn!(
             "What the agent left in its copy of channel {} could not be kept ({problem}): it is set aside, in {}",
             copy.channel.id,
@@ -2356,18 +2373,23 @@ async fn changed(state: &AppState, copy: &Copy, repo: &FsPath) -> Result<bool, S
     if !is_object_id(&tip) {
         return Ok(false);
     }
-    // (Its commits as they came in, signed, if they did.)
-    let tip = signed::translate(state, copy.channel.id, &tip).await;
-    if tip == copy.base {
-        return Ok(false);
+    Ok(!in_channel(state, copy, repo, tip.trim()).await?)
+}
+
+/// Whether a commit of a copy is in its channel's repository already, on one of its branches: as it came in, signed,
+/// if it did (see `signed`).
+async fn in_channel(state: &AppState, copy: &Copy, repo: &FsPath, commit: &str) -> Result<bool, String> {
+    let commit = signed::translate(state, copy.channel.id, commit).await;
+    if commit == copy.base {
+        return Ok(true);
     }
     let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
-    for (name, (_, commit)) in &refs {
-        if name.starts_with("refs/heads/") && (*commit == tip || state.git.contains(repo, &tip, commit).await == Some(true)) {
-            return Ok(false);
+    for (name, (_, tip)) in &refs {
+        if name.starts_with("refs/heads/") && (*tip == commit || state.git.contains(repo, &commit, tip).await == Some(true)) {
+            return Ok(true);
         }
     }
-    Ok(true)
+    Ok(false)
 }
 
 /// Where the agent's commits go: onto the main branch (merged if it moved, onto a branch of their own if they clash or
@@ -3429,6 +3451,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_commit_changing_an_agents_md_waits_for_the_channels_leads_or_a_head() {
+        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         use axum::{
             Json,
             extract::{Path, State},
@@ -3460,12 +3483,10 @@ pub(crate) mod tests {
             let db = state.db.clone();
             async move { crate::chat::message_by_id(&db, id).await.unwrap().unwrap() }
         };
+        // (What became of its requests wakes the agent: see `approvals::late`.)
         let told_of = |id: Id| {
-            let state = state.clone();
-            async move {
-                let request = format!("(request {id})");
-                crate::told::logged(&state, u(3), None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
-            }
+            let request = format!("(request {id})");
+            crate::approvals::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).map(|(_, at, said)| (*at, said.clone()))
         };
         let own = agent_as(&state, None).await;
 
@@ -3520,7 +3541,7 @@ pub(crate) mod tests {
         assert_eq!(dev().await, became(&state, &channel, &tip).await);
         assert_eq!(file_at(&repo, "dev:AGENTS.md"), "# Rules\n\nTest first.");
         assert!(unmerged::held(&state, channel.id).await.is_empty());
-        let told = told_of(id).await.unwrap().words;
+        let told = told_of(id).unwrap().1;
         assert!(told.contains("for the instructions they change were decided") && told.contains("Approved by Bo"), "{told}");
         let now = tip;
 
@@ -3537,7 +3558,7 @@ pub(crate) mod tests {
         assert_eq!(state.git.branch(&repo, &branch).await.unwrap(), tip);
         let held = unmerged::held(&state, channel.id).await;
         assert_eq!((held.len(), held[0].why.as_str()), (1, "instructions-denied"));
-        let told = told_of(id).await.unwrap().words;
+        let told = told_of(id).unwrap().1;
         assert!(told.contains("Denied by Ada") && told.contains("Leave that branch"), "{told}");
 
         // Attributed to Ada while it worked for Bo, and changing AGENTS.md: the heads' card, which the lead cannot decide.
@@ -3567,6 +3588,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_agents_commits_come_in_only_as_whom_it_worked_for_or_itself() {
+        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         use axum::{
             Json,
             extract::{Path, State},
@@ -3669,17 +3691,15 @@ pub(crate) mod tests {
         assert!(state.git.branch(&repo, &branch).await.is_err());
         assert!(card_of(id).await.body.ends_with(&format!("\n\nApproved by Ada. {went}")));
         // The agent is told, where the work was asked.
+        // (What became of its requests wakes the agent: see `approvals::late`.)
         let decided_told = |id: Id| {
-            let state = state.clone();
-            async move {
-                let request = format!("(request {id})");
-                crate::told::logged(&state, u(3), None, None, 50).await.into_iter().find(|n| n.words.contains(&request))
-            }
+            let request = format!("(request {id})");
+            crate::approvals::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).map(|(_, at, said)| (*at, said.clone()))
         };
-        let told = decided_told(id).await.unwrap();
-        assert_eq!(told.place, place);
+        let told = decided_told(id).unwrap();
+        assert_eq!(told.0, place);
         assert_eq!(
-            told.words,
+            told.1,
             format!(
                 "A head decided your commits held for their authorship on {branch} in #guard (request {id}). Approved by Ada. {went}"
             )
@@ -3716,7 +3736,7 @@ pub(crate) mod tests {
         assert!(
             card_of(id).await.body.ends_with(&format!("\n\nDenied by Ada: it stays on the branch {branch}, not brought in."))
         );
-        let told = decided_told(id).await.unwrap().words;
+        let told = decided_told(id).unwrap().1;
         assert!(told.contains("Denied by Ada") && told.contains("Leave that branch (never merge it yourself)"), "{told}");
         let told = unmerged::told(&state, &claude, &ada, place).await.unwrap();
         assert!(
@@ -4349,6 +4369,219 @@ pub(crate) mod tests {
         let refused = std::process::Command::new("git").current_dir(&copy).args(&update).output().unwrap();
         assert!(!refused.status.success());
         assert_eq!(git_in(&copy, &["rev-parse", "HEAD"]), later);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_copy_set_aside_keeps_what_never_came_in_as_lanes() {
+        let (state, data) = landing_workspace("aside").await;
+        ready_folders(&state.layout).unwrap();
+        let (channel, repo, _, _) = channel_with(&state, "aside", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let place = (channel.id, Some(m(7)));
+        let made = async || prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
+        let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
+        if let Err(problem) = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            assert!(problem.contains("namespace"), "{problem}");
+            eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+            return;
+        }
+        // A copy with a commit on its main branch that never came in, a lane, and a file changed but not committed.
+        let first = made().await;
+        std::fs::write(first.path.join("b.rs"), "fn b() {}\n").unwrap();
+        let by = Identity::of(&claude, &state.public_origin);
+        git(&first, &["add", "b.rs"]).await.unwrap();
+        copy_git(&state, &first.path, None, &["commit", "--quiet", "-m", "the agent's own"], &by.making(&by)).await.unwrap();
+        let own = git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim().to_owned();
+        assert_ne!(own, first.base);
+        git(&first, &["branch", "ws-a"]).await.unwrap();
+        std::fs::write(first.path.join("a.rs"), "fn a() { left() }\n").unwrap();
+        // Set aside: what never came in becomes a lane, and the copy itself is left as it was.
+        let at = crate::db::now();
+        let kept = lanes::keep_aside(&state, &claude, &first, &repo, at, "it could not be brought in").await;
+        let lanes = kept.lanes();
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        let lane = lanes[0].clone();
+        assert!(lane.starts_with("refs/heads/dev-set-aside-"), "{lane}");
+        assert_eq!(git(&first, &["status", "--porcelain"]).await.unwrap().trim(), "M a.rs", "its files and index untouched");
+        assert_eq!(git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim(), own, "its main branch untouched");
+        lanes::keep(&state, &claude, &first).await;
+        let aside = state.layout.copy_aside(&channel, Some(place), at);
+        std::fs::rename(&first.path, &aside).unwrap();
+        lanes::set_aside(&first, kept);
+        // The copy made in its place gets the lanes back, the set-aside work on its own, and its session is told.
+        let second = made().await;
+        let short = lane.trim_start_matches("refs/heads/");
+        let listed = git(&second, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]).await.unwrap();
+        let mut listed: Vec<&str> = listed.lines().collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["dev", short, "ws-a"]);
+        assert_eq!(git(&second, &["rev-parse", "HEAD"]).await.unwrap().trim(), second.base, "the new copy is on the main branch");
+        let kept = git(&second, &["rev-parse", short]).await.unwrap().trim().to_owned();
+        assert_eq!(git(&second, &["rev-parse", &format!("{kept}^")]).await.unwrap().trim(), own, "on top of its own commits");
+        assert_eq!(git(&second, &["show", &format!("{kept}:a.rs")]).await.unwrap(), "fn a() { left() }", "with what was left");
+        assert_eq!(git(&second, &["show", &format!("{kept}:b.rs")]).await.unwrap(), "fn b() {}");
+        let told = lanes::told(std::slice::from_ref(&second)).unwrap();
+        assert!(told.starts_with("Your copy of #aside held work that could not be brought in (it could not be brought in)"), "{told}");
+        let holds = format!(
+            "In your new copy, the branch {short} holds your commits on dev that had not come in, with what you had left \
+             uncommitted on top: merge it into dev"
+        );
+        assert!(told.contains(&holds), "{told}");
+        assert!(!told.contains("could not be kept"), "{told}");
+        assert!(told.contains("came back from your earlier sessions: the branches ws-a"), "{told}");
+        assert!(!told.contains(&format!("ws-a, {short}")) && !told.contains(&format!("{short}, ws-a")), "said once: {told}");
+        assert!(lanes::told(std::slice::from_ref(&second)).is_none(), "told once");
+        // A copy that holds nothing new makes no lane.
+        assert!(lanes::keep_aside(&state, &claude, &second, &repo, at + 1, "again").await.lanes().is_empty());
+        // A main branch whose tip is a merge makes one lane, however many times it is set aside.
+        let merge = ["merge", "--quiet", "--no-ff", "-m", "merged", short];
+        copy_git(&state, &second.path, None, &merge, &by.making(&by)).await.unwrap();
+        let once = lanes::keep_aside(&state, &claude, &second, &repo, at + 120_000, "again").await.lanes();
+        assert_eq!(once.len(), 1, "{once:?}");
+        assert_eq!(lanes::keep_aside(&state, &claude, &second, &repo, at + 180_000, "again").await.lanes(), once);
+        // What another copy set aside in the same second held gets a name of its own.
+        std::fs::write(second.path.join("a.rs"), "fn a() { other() }\n").unwrap();
+        let other = lanes::keep_aside(&state, &claude, &second, &repo, at + 120_000, "again").await.lanes();
+        assert_eq!(other, [format!("{}-2", once[0])]);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_work_cannot_come_in_is_set_aside_its_work_coming_back_on_a_lane() {
+        let (state, data) = landing_workspace("aside-path").await;
+        ready_folders(&state.layout).unwrap();
+        let (channel, repo, _, _) = channel_with(&state, "aside", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let place = (channel.id, Some(m(7)));
+        let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
+        let first = match prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            Ok(made) => made.unwrap(),
+            Err(problem) => {
+                assert!(problem.contains("namespace"), "{problem}");
+                eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+                return;
+            }
+        };
+        // The agent's own commit, and a file changed but not committed.
+        std::fs::write(first.path.join("b.rs"), "fn b() {}\n").unwrap();
+        let by = Identity::of(&claude, &state.public_origin);
+        git(&first, &["add", "b.rs"]).await.unwrap();
+        copy_git(&state, &first.path, None, &["commit", "--quiet", "-m", "the agent's own"], &by.making(&by)).await.unwrap();
+        let own = git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim().to_owned();
+        std::fs::write(first.path.join("a.rs"), "fn a() { left() }\n").unwrap();
+        // Its repository cannot take them in (a ref in the way of the one they are fetched into).
+        let before = git_in(&repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]);
+        git_in(&repo, &["update-ref", "refs/polybius/agent-incoming/in-the-way", &first.base]);
+        // As the copy is made ready again, what it held is brought in, which fails: the copy is set aside, a new one made
+        // in its place, and what never came in comes back on a lane, its session told.
+        let second = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
+        let heads = git_in(&repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]);
+        assert_eq!(heads, before, "nothing came in");
+        assert_eq!(git(&second, &["rev-parse", "HEAD"]).await.unwrap().trim(), second.base, "on the main branch");
+        assert_eq!(git(&second, &["status", "--porcelain"]).await.unwrap().trim(), "");
+        let listed = git(&second, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]).await.unwrap();
+        let lanes: Vec<&str> = listed.lines().filter(|l| *l != "dev").collect();
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        let lane = lanes[0];
+        assert!(lane.starts_with("dev-set-aside-"), "{lane}");
+        let kept = git(&second, &["rev-parse", lane]).await.unwrap().trim().to_owned();
+        assert!(git(&second, &["merge-base", "--is-ancestor", &own, &kept]).await.is_ok(), "its own commit kept");
+        assert_eq!(git(&second, &["show", &format!("{kept}:a.rs")]).await.unwrap(), "fn a() { left() }", "with what was left");
+        assert_eq!(git(&second, &["show", &format!("{kept}:b.rs")]).await.unwrap(), "fn b() {}");
+        let told = lanes::told(std::slice::from_ref(&second)).unwrap();
+        assert!(told.starts_with("Your copy of #aside held work that could not be brought in (git fetch failed"), "{told}");
+        let holds = format!("In your new copy, the branch {lane} holds your commits on dev that had not come in");
+        assert!(told.contains(&holds), "{told}");
+        assert!(!told.contains("could not be kept"), "{told}");
+        // Made ready once more (its repository right again), nothing is set aside, and the lane stays.
+        git_in(&repo, &["update-ref", "-d", "refs/polybius/agent-incoming/in-the-way"]);
+        let third = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
+        assert_eq!(git(&third, &["rev-parse", lane]).await.unwrap().trim(), kept);
+        assert!(lanes::told(std::slice::from_ref(&third)).is_none_or(|t| !t.contains("set aside")));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn two_copies_set_aside_in_the_same_second_are_each_told_the_branch_that_holds_their_own_work() {
+        let (state, data) = landing_workspace("aside-twice").await;
+        ready_folders(&state.layout).unwrap();
+        let (channel, repo, _, _) = channel_with(&state, "aside", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
+        let by = Identity::of(&claude, &state.public_origin);
+        // Two copies of the same channel (two sessions' own), each with a commit of its own that never came in.
+        let (one, two) = ((channel.id, Some(m(7))), (channel.id, Some(m(8))));
+        let mut copies = Vec::new();
+        for (place, file) in [(one, "b.rs"), (two, "c.rs")] {
+            let copy = match prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+                Ok(made) => made.unwrap(),
+                Err(problem) => {
+                    assert!(problem.contains("namespace"), "{problem}");
+                    eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+                    return;
+                }
+            };
+            std::fs::write(copy.path.join(file), "fn x() {}\n").unwrap();
+            git(&copy, &["add", file]).await.unwrap();
+            copy_git(&state, &copy.path, None, &["commit", "--quiet", "-m", file], &by.making(&by)).await.unwrap();
+            let own = git(&copy, &["rev-parse", "HEAD"]).await.unwrap().trim().to_owned();
+            copies.push((place, copy, own));
+        }
+        // Both set aside in the same second: each makes the same lane's name in its own copy.
+        let at = crate::db::now();
+        let mut names = Vec::new();
+        for (place, copy, _) in &copies {
+            let kept = lanes::keep_aside(&state, &claude, copy, &repo, at, "it could not be brought in").await;
+            names.push(kept.lanes());
+            lanes::keep(&state, &claude, copy).await;
+            std::fs::rename(&copy.path, state.layout.copy_aside(&channel, Some(*place), at)).unwrap();
+            lanes::set_aside(copy, kept);
+        }
+        assert_eq!(names[0], names[1], "the same name in both");
+        let short = names[0][0].trim_start_matches("refs/heads/").to_owned();
+        // Each copy made anew is told the branch that holds its own commit, whichever name it came back under.
+        for (place, _, own) in &copies {
+            let copy = prepare_in(&state, &claude, channel.clone(), true, Some(*place)).await.unwrap().unwrap();
+            let told = lanes::told(std::slice::from_ref(&copy)).unwrap();
+            let start = "In your new copy, the branch ";
+            let named = told.split(start).nth(1).and_then(|rest| rest.split(' ').next()).unwrap_or_else(|| panic!("{told}"));
+            assert!(named == short || named == format!("{short}@{}", &own[..8]), "{named}: {told}");
+            assert_eq!(git(&copy, &["rev-parse", &format!("{named}^")]).await.unwrap().trim(), *own, "{told}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_state_cannot_be_read_is_never_reset_over_its_work() {
+        let (state, data) = landing_workspace("aside-unread").await;
+        ready_folders(&state.layout).unwrap();
+        let (channel, repo, _, _) = channel_with(&state, "aside", &[("a.rs", "fn a() {}\n")]).await;
+        let claude = crate::auth::user_by_id(&state.db, u(3)).await.unwrap().unwrap();
+        let place = (channel.id, Some(m(7)));
+        let git = async |copy: &Copy, args: &[&str]| copy_git(&state, &copy.path, None, args, &[]).await;
+        let first = match prepare_in(&state, &claude, channel.clone(), true, Some(place)).await {
+            Ok(made) => made.unwrap(),
+            Err(problem) => {
+                assert!(problem.contains("namespace"), "{problem}");
+                eprintln!("Skipped: the chores' container cannot run here ({problem}).");
+                return;
+            }
+        };
+        // The agent's own commit, then its index broken: whether it holds new work cannot be read.
+        std::fs::write(first.path.join("b.rs"), "fn b() {}\n").unwrap();
+        let by = Identity::of(&claude, &state.public_origin);
+        git(&first, &["add", "b.rs"]).await.unwrap();
+        copy_git(&state, &first.path, None, &["commit", "--quiet", "-m", "the agent's own"], &by.making(&by)).await.unwrap();
+        let own = git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim().to_owned();
+        let before = git_in(&repo, &["rev-parse", "dev"]);
+        std::fs::write(first.path.join(".git/index"), "not an index").unwrap();
+        assert!(git(&first, &["status", "--porcelain"]).await.is_err());
+        // Made ready again, its commit is never lost: it came in, or a branch of the copy made ready holds it.
+        let again = prepare_in(&state, &claude, channel.clone(), true, Some(place)).await.unwrap().unwrap();
+        let holding = git(&again, &["for-each-ref", "--contains", &own, "--format=%(refname)"]).await.unwrap_or_default();
+        let came_in = git_in(&repo, &["rev-parse", "dev"]) != before;
+        assert!(!holding.trim().is_empty() || came_in, "its commit is kept");
         let _ = std::fs::remove_dir_all(&data);
     }
 

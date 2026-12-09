@@ -186,6 +186,10 @@ pub struct Published {
     pub remote: String,
     pub at: Timestamp,
     pub branches: Vec<PublishedBranch>,
+    /// What it published to the repositories it published to before, each as it was left there (its own `earlier`
+    /// empty), so that going back to one never takes what Polybius pushed there for someone else's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Published>,
 }
 
 /// How the last publication, or the last try, went.
@@ -195,6 +199,41 @@ pub struct MirrorRun {
     pub ok: bool,
     /// What it did or why it did not, in a sentence.
     pub said: String,
+}
+
+/// A branch or a tag of the repository a channel publishes to that is not as Polybius left it: someone pushed there
+/// outside Polybius (or deleted what Polybius pushed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignRef {
+    /// Its whole name there (`refs/heads/dev`, `refs/tags/v1`).
+    pub name: String,
+    /// The commit it is at there; empty: it is gone from there.
+    pub commit: String,
+    /// The commit Polybius left it at, if Polybius published it.
+    #[serde(default)]
+    pub published: Option<String>,
+}
+
+/// What Polybius last found in the repository a channel publishes to (or would publish to), looking at it at each
+/// start, every hour and after each publication, whether its publication is on or off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorWatch {
+    pub at: Timestamp,
+    /// The repository looked at.
+    pub remote: String,
+    /// What it holds that Polybius did not push there (none: all it holds is what Polybius published, or it holds
+    /// nothing Polybius can see).
+    #[serde(default)]
+    pub foreign: Vec<ForeignRef>,
+    /// Why it could not be looked at this time, if it could not (what it found before is kept, and shown with it).
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Nothing could be seen there: no repository, or a private one its key may not read (nothing public, then).
+    #[serde(default)]
+    pub unseen: bool,
+    /// What it found could not be told to any head yet: it is told again at the next look.
+    #[serde(default)]
+    pub untold: bool,
 }
 
 /// What `GET /api/channels/{id}/mirror` answers (the workspace's heads, and the admins).
@@ -220,6 +259,9 @@ pub struct Mirror {
     /// Where it was last published, if ever.
     pub published: Option<Published>,
     pub last: Option<MirrorRun>,
+    /// What Polybius last found in the repository, if it looked.
+    #[serde(default)]
+    pub watched: Option<MirrorWatch>,
     /// Whether the one asking may change the settings (a head).
     pub may_set: bool,
     /// Whether they may turn it on or off, set what the scan lets through, make the key and publish for the first time
@@ -280,7 +322,8 @@ pub struct PlannedCommit {
 }
 
 /// One branch that would move: from where it was published (none: new there), to where; its new commits (the newest
-/// first, the first hundred), and how many in all.
+/// first, the first hundred), and how many in all; and how many things the scan found in what it would bring (any
+/// holds that branch back, and that branch alone, once the repository was published to).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedBranch {
     pub name: String,
@@ -288,6 +331,8 @@ pub struct PlannedBranch {
     pub to: String,
     pub commits: Vec<PlannedCommit>,
     pub total: u64,
+    #[serde(default)]
+    pub findings: u64,
 }
 
 /// What the scan found.
@@ -328,7 +373,8 @@ pub struct MirrorPlan {
     /// The files at its tip, as published (the first thousand), and how many in all.
     pub files: Vec<String>,
     pub files_total: u64,
-    /// What the scan found (the first two hundred), and how many in all: anything found refuses the publication.
+    /// What the scan found (the first two hundred), and how many in all: anything found holds back the branches it is
+    /// in (all of them for the first publication to a repository).
     pub findings: Vec<Finding>,
     pub findings_total: u64,
     /// What the branches' `.mirror-exempt` lets through the scan, one rule each as written there (see `EXEMPT_FILE`).
@@ -457,6 +503,7 @@ mod tests {
             workspace_key: None,
             published: None,
             last: None,
+            watched: None,
             may_set: true,
             may_allow: true,
         };

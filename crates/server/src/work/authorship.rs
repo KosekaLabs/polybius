@@ -380,29 +380,29 @@ fn known(refs: &Refs, held: &HashSet<String>) -> String {
 /// before, signed, as the copy still holds them as it made them (see `signed`). Only commits still present as objects
 /// in `repo` are emitted: unreachable unsigned objects are pruned once `git gc` runs, and passing a pruned hash to
 /// `git log --stdin` / `git rev-list --stdin` would fail with `fatal: bad object`.
-async fn came_in(state: &AppState, repo: &FsPath, channel: Id) -> String {
+async fn came_in(state: &AppState, repo: &FsPath, channel: Id) -> Result<String, String> {
     let ids = super::signed::brought(state, channel).await;
     if ids.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let query: String = ids.iter().map(|id| format!("{id}\n")).collect();
-    let Ok(ran) = state
+    let ran = state
         .git
         .run(repo, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(query.into_bytes()), MAX_LOG)
         .await
-    else {
-        return String::new();
-    };
-    if !ran.ok {
-        return String::new();
+        .map_err(|e| e.to_string())?;
+    if !ran.ok || ran.truncated {
+        // (Without them, commits that came in before would count as new: better to stop than bring them in twice.)
+        return Err(format!("could not tell which commits came in before: {}", ran.text().trim()));
     }
-    ran.text()
+    Ok(ran
+        .text()
         .lines()
         .filter_map(|line| {
             let (oid, kind) = line.split_once(' ')?;
             (kind == "commit" && is_object_id(oid)).then(|| format!("^{oid}\n"))
         })
-        .collect()
+        .collect())
 }
 
 /// The commits of `tip` that bringing it into the repository of `channel` would add: those on none of its branches,
@@ -416,7 +416,7 @@ async fn new_commits(
     held: &HashSet<String>,
 ) -> Result<Vec<Commit>, String> {
     let refs = state.git.refs(repo).await.map_err(|e| e.to_string())?;
-    let revs = format!("{tip}\n{}{}", known(&refs, held), came_in(state, repo, channel).await);
+    let revs = format!("{tip}\n{}{}", known(&refs, held), came_in(state, repo, channel).await?);
     let ran =
         state.git.run(repo, &["log", "--stdin", FORMAT], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok {
@@ -443,7 +443,7 @@ async fn unknown(
         return Ok(Vec::new());
     }
     revs.push_str(&known(&refs, held));
-    revs.push_str(&came_in(state, repo, channel).await);
+    revs.push_str(&came_in(state, repo, channel).await?);
     let ran =
         state.git.run(repo, &["rev-list", "--stdin"], Some(revs.into_bytes()), MAX_LOG).await.map_err(|e| e.to_string())?;
     if !ran.ok || ran.truncated {
@@ -1560,6 +1560,22 @@ mod tests {
         let held = HashSet::new();
         assert!(new_commits(&state, &repo, channel.id, &tip, &held).await.is_ok());
         assert!(unknown(&state, &repo, channel.id, std::slice::from_ref(&tip), &held).await.is_ok());
+        // One that came in before and is still there, on none of its branches, stays left out (only the pruned go).
+        let made = std::process::Command::new("git")
+            .args(["-c", "user.name=Tester", "-c", "user.email=tester@example.com", "commit-tree", &format!("{tip}^{{tree}}")])
+            .args(["-p", &tip, "-m", "came in before"])
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let before = String::from_utf8_lossy(&made.stdout).trim().to_owned();
+        assert_eq!(new_commits(&state, &repo, channel.id, &before, &held).await.unwrap().len(), 1, "new until it came in");
+        super::super::signed::remember(&state, channel.id, &[(before.clone(), tip.clone())]).await;
+        assert_eq!(came_in(&state, &repo, channel.id).await.unwrap().matches('^').count(), 1, "the pruned one is left out");
+        assert!(new_commits(&state, &repo, channel.id, &before, &held).await.unwrap().is_empty());
+        assert!(unknown(&state, &repo, channel.id, std::slice::from_ref(&before), &held).await.unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
