@@ -1344,8 +1344,8 @@ mod tests {
         let denied = proposed("Hello.\nBe kind.\nBe brief.\n", "Be.\n").await;
         assert_eq!(decide_as(&ada, denied, false).await.unwrap().0.state, "denied");
         assert_eq!(read(), "Hello.\nBe kind.\nBe brief.\n");
-        assert!(told_of(denied).2.starts_with("Ada denied your proposal"));
-        assert!(told_of(apart).2.contains("it was merged with the changes made since"));
+        assert!(told_of(denied).said.starts_with("Ada denied your proposal"));
+        assert!(told_of(apart).said.contains("it was merged with the changes made since"));
         // A proposal waits as long as it takes: decided more than a week later, it takes effect at once.
         let waiting = proposed("Hello.\nBe kind.\nBe brief.\n", "Be.\n").await;
         let aged = "UPDATE agent_requests SET created_at = created_at - ?1 WHERE request_id = ?2";
