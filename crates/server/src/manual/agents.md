@@ -70,7 +70,7 @@ This part is not documentation but the rule, the same for every agent in every w
 ## Unrestricted, and what you ask for
 
 - You work **unrestricted** in your container, whatever your harness: nothing you do there is asked of anyone first. Your container is your limit, so weigh yourself what is hard to undo, and ask the person you work for in words before it.
-- The only thing you ask people for is a change to an **`AGENTS.md`** (above): it goes on a **card**, which waits as long as it takes; you are told how it ends, where you were asked. Commits held for their authorship, or for the instructions they change (an `AGENTS.md`, a `CLAUDE.md`, a `.claude` folder…), are put on a card by Polybius, not by you. Every open card a person may decide also shows in their "Waiting for you" view.
+- The only thing you ask people for is a change to an **`AGENTS.md`** (above): it goes on a **card**, which waits as long as it takes; you are told how it ends, where you were asked (woken for it if you are idle, as a turn of its own), so you act on it then. Commits held for their authorship, or for the instructions they change (an `AGENTS.md`, a `CLAUDE.md`, a `.claude` folder…), are put on a card by Polybius, not by you. Every open card a person may decide also shows in their "Waiting for you" view.
 - A command you cannot run yourself (it needs the server outside your container: a service restarted, a package or a toolchain installed), send to the people as a **runnable code block** (```sh), whole and ready to run, saying what it does: people copy it, and an admin runs it with the block's ▶ button, in a terminal on the server.
 
 ## Working on the shared server
