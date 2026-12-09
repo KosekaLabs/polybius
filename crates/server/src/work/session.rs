@@ -1373,12 +1373,11 @@ async fn start_with(
         crate::told::log(state, me.id, asker.id, at.place, "note", &seed).await;
         format!("{seed}\n\n{prompt}")
     };
-    // The lanes that came back into its copies, if any (see `lanes`).
-    let prompt = match super::lanes::told(&copies) {
-        Some(lanes) => {
-            crate::told::log(state, me.id, asker.id, at.place, "note", &lanes).await;
-            format!("A note from Polybius: {lanes}\n\n{prompt}")
-        }
+    // The lanes that came back into its copies, if any (see `lanes`): kept to be told again should its process not
+    // start.
+    let mut telling = super::lanes::telling(&copies);
+    let prompt = match telling.words() {
+        Some(lanes) => format!("A note from Polybius: {lanes}\n\n{prompt}"),
         None => prompt,
     };
     let listed = match listing {
@@ -1480,6 +1479,11 @@ async fn start_with(
         None => resident::spawn(at.agent, focus, command, harness.protocol(), events, limits),
     };
     spawned.map_err(|e| format!("{} could not be started: {e}", harness.kind().name()))?;
+    // (Logged once given: a process that could not start is told it again, and it is logged then.)
+    if let Some(lanes) = telling.words() {
+        crate::told::log(state, me.id, asker.id, at.place, "note", &lanes).await;
+    }
+    telling.given();
     handle.shared().slot = slot.take();
     handles().insert(at.agent, handle.clone());
     placed(at.agent);
@@ -2794,9 +2798,13 @@ impl Task {
         self.empty_inbox();
         // Its lanes in its own copies are kept for its next session (see `lanes`), then its own copies go, once all they
         // held came in (removed inside a container: a link in them is never followed).
+        let mut lanes_kept = true;
         if !self.kept {
             for copy in self.copies.iter().filter(|c| c.own.is_some()) {
-                super::lanes::keep(&self.state, &self.me, copy).await;
+                if let Err(problem) = super::lanes::keep(&self.state, &self.me, copy).await {
+                    tracing::warn!("The agent's lanes in channel {} could not be kept: {problem}", copy.channel.id);
+                    lanes_kept = false;
+                }
             }
         }
         // (Not while a job it started still runs: its container shows them, and removing them would pull its folder
@@ -2805,7 +2813,11 @@ impl Task {
         if job_runs && !self.kept {
             tracing::info!("The agent's own copies in channel {} stay: a job of its still runs there", self.at.place.0);
         }
-        if !self.kept && !job_runs {
+        // (Nor when its lanes could not be kept: they stay in its copies, for the next session here to take up.)
+        if !lanes_kept {
+            tracing::warn!("The agent's own copies in channel {} stay: their lanes could not be kept", self.at.place.0);
+        }
+        if !self.kept && !job_runs && lanes_kept {
             remove_own_copies(&self.state, self.at.place).await;
         }
         // Done with its copies: a session following it there may make its own ready now.
@@ -3009,7 +3021,9 @@ impl Task {
                     tracing::warn!("{}'s work in channel {channel_id} could not come in as it left it: {problem}", self.me.username);
                 }
             }
-            super::lanes::keep(&self.state, &self.me, &copy).await;
+            if let Err(problem) = super::lanes::keep(&self.state, &self.me, &copy).await {
+                tracing::warn!("{}'s lanes in channel {channel_id} could not be kept: {problem}", self.me.username);
+            }
         }
         tracing::info!("{}'s session let go of its copy of channel {channel_id}, no longer its", self.me.username);
         resident::renew_when_idle(self.at.agent);
