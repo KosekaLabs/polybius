@@ -821,7 +821,6 @@ mod tests {
     #[tokio::test]
     async fn edits_to_the_default_part_are_not_taken_and_the_agent_is_told() {
         use crate::conduct::{DEFAULT, MARK, compose};
-        let _cards = crate::approvals::CARDS_IN_TESTS.lock().await;
         let (state, data, users) = crate::agent_tools::tests::workspace("instructions-default-edits").await;
         let (ada, agent) = (users[0].clone(), users[3].clone());
         let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();

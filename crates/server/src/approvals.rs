@@ -902,7 +902,7 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
             file = crate::work::INSTRUCTIONS
         ),
     };
-    late::note(state, id, me, &told).await;
+    late::note(state, id, &told, late::Wake::Yes).await;
     if outcome == "allowed"
         && let (Some(channel), Some(agent)) =
             (crate::chat::channel_by_id(&state.db, channel_id).await?, crate::auth::user_by_id(&state.db, agent_id).await?)
@@ -1014,7 +1014,7 @@ async fn decide_channel_proposal(state: &AppState, id: Id, me: &User, allow: boo
             me.display_name, channel.name
         ),
     };
-    late::note(state, id, me, &told).await;
+    late::note(state, id, &told, late::Wake::Yes).await;
     if outcome == "outdated" {
         return Err(decided_already(&state.db, id).await);
     }
@@ -1045,7 +1045,9 @@ async fn decide_conduct(state: &AppState, id: Id, me: &User) -> ApiResult<Json<P
     }
     tracing::info!("{} decided the old proposal {id} for the agents' conduct: outdated", me.username);
     retell(state, id).await;
-    late::note(state, id, me, &format!("Your old proposal for the agents' conduct (request {id}) was decided. {said}")).await;
+    // (Only told, never woken: nothing follows from it.)
+    let told = format!("Your old proposal for the agents' conduct (request {id}) was decided. {said}");
+    late::note(state, id, &told, late::Wake::No).await;
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
@@ -1112,8 +1114,8 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
             " Leave that branch (never merge it yourself): if its changes are still wanted, ask whoever asked for them."
         }
         "outdated" => {
-            " If that work is still wanted, look at what the branch holds now (`unmerged`) and bring it in again from \
-             your copy."
+            " If that work is still wanted, and you still work in that channel, merge what the branch holds now into \
+             your copy (`unmerged` names it), and commit."
         }
         _ => "",
     };
@@ -1129,18 +1131,13 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
             held.channel_name
         )
     };
-    late::note(state, id, me, &told).await;
+    late::note(state, id, &told, late::Wake::Yes).await;
     if outcome == "outdated" {
         return Err(outdated());
     }
     let card = crate::chat::message_by_id(&state.db, id).await?;
     card.and_then(|m| m.permission).map(Json).ok_or(ApiError::Internal)
 }
-
-/// Held by the tests that post cards: what the agent is told of them is kept server-wide (see `late::told_in_tests`), and
-/// two test workspaces number their messages alike.
-#[cfg(test)]
-pub(crate) static CARDS_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -1190,7 +1187,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_cards_waiting_for_someone_are_those_they_may_decide() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-waiting-cards-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -1247,7 +1243,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_head_decides_a_proposal() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let layout = crate::layout::Layout::within(&data);
@@ -1315,28 +1310,28 @@ mod tests {
         // The conversation heard the approval, and the agent is told where it proposed it, for whom it worked.
         let said = newest_in(&state, c(1)).await;
         assert_eq!(said.body, "AGENTS.md updated, approved by Ada.");
-        // (Woken for it, as for every decision: see `late::tell`.)
+        // (Woken for it, as for every decision: see `late::note`.)
         let told_of = |id: Id| {
             let request = format!("(request {id})");
-            late::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).cloned().expect("the agent is told")
+            late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("the agent is told")
         };
-        let (agent, place, said) = told_of(id);
-        assert_eq!((agent, place), (claude.id, (c(1), None)));
-        assert_eq!(
-            said,
-            format!(
+        let told = told_of(id);
+        assert_eq!((told.agent, told.place, told.person, told.wake), (claude.id, (c(1), None), bo.id, late::Wake::Yes));
+        assert!(
+            told.said.starts_with(&format!(
                 "Ada approved your proposal for the workspace's AGENTS.md (request {id}): it is written, and in your container now."
-            )
+            )),
+            "{}",
+            told.said
         );
         // A proposal made on the version before, clashing with the change since, no longer applies: nothing is
         // written, and the agent is told where it proposed it.
         let stale = proposed("Be kind.\n", "Be loud.\n").await;
         assert!(matches!(decide_as(&ada, stale, true).await, Err(ApiError::Conflict(_))));
         assert_eq!((state_of(stale).await.as_str(), read().as_str()), ("outdated", "Be kind.\nBe brief.\n"));
-        let told = late::told_in_tests().iter().find(|(_, _, said)| said.contains(&format!("(request {stale})"))).cloned();
-        let (agent, place, said) = told.expect("the agent is told");
-        assert_eq!((agent, place), (claude.id, (c(1), None)));
-        assert!(said.starts_with("Ada approved your proposal for the workspace's AGENTS.md"), "{said}");
+        let told = told_of(stale);
+        assert_eq!((told.agent, told.place, told.person, told.wake), (claude.id, (c(1), None), bo.id, late::Wake::Yes));
+        assert!(told.said.starts_with("Ada approved your proposal for the workspace's AGENTS.md"), "{}", told.said);
         // One made on the version before, apart from the change since, is merged into the file as it is now.
         let apart = proposed("Be kind.\n", "Hello.\nBe kind.\n").await;
         let card = decide_as(&ada, apart, true).await.unwrap().0;
@@ -1365,7 +1360,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_proposal_replaces_the_agents_own_still_waiting_and_carries_its_changes() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-replaced-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let layout = crate::layout::Layout::within(&data);
@@ -1462,7 +1456,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_proposal_for_the_workspaces_instructions_goes_to_every_head_and_one_decides_for_all() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-heads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let layout = crate::layout::Layout::within(&data);
@@ -1528,7 +1521,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_proposal_for_a_channels_instructions_goes_to_its_leads_and_the_heads() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-proposal-channel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -1606,9 +1598,9 @@ mod tests {
         assert_eq!((said.channel_id, said.body.as_str()), (engine.id, "AGENTS.md updated, approved by Bo."));
         // The agent is told where it was asked, for whom.
         let request = format!("(request {id})");
-        let told = late::told_in_tests().iter().find(|(_, _, said)| said.contains(&request)).cloned().expect("told");
-        assert_eq!((told.0, told.1), (claude.id, (c(1), None)));
-        assert!(told.2.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.2);
+        let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
+        assert_eq!((told.agent, told.place, told.person, told.wake), (claude.id, (c(1), None), cy.id, late::Wake::Yes));
+        assert!(told.said.starts_with("Bo approved your proposal for #engine's AGENTS.md"), "{}", told.said);
 
         // The head, who is not in the channel, decides one too; then one made on the file as it was, merged with what
         // changed since.
@@ -1644,7 +1636,6 @@ mod tests {
 
     #[tokio::test]
     async fn cards_of_what_agents_no_longer_ask_are_retired() {
-        let _cards = CARDS_IN_TESTS.lock().await;
         let data = std::env::temp_dir().join(format!("polybius-retired-cards-{}", std::process::id()));
         let (state, ada, bo, claude, _) = people(&data, true).await;
         // A command asked about under a permission mode, and a read of a terminal, both still waiting, and one decided;
@@ -1702,6 +1693,49 @@ mod tests {
         assert!(waiting_for(&state, &ada).await.unwrap().is_empty());
         assert!(matches!(decide_with(&state, &bo, m(10), true).await, Err(ApiError::Conflict(_))));
         assert!(matches!(decide_with(&state, &claude, m(10), true).await, Err(ApiError::Forbidden(_))));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+    #[tokio::test]
+    async fn an_old_conduct_proposal_decided_is_only_told_and_never_where_the_agent_left() {
+        let data = std::env::temp_dir().join(format!("polybius-conduct-told-{}", std::process::id()));
+        let (state, ada, bo, claude, _) = people(&data, true).await;
+        // Two old proposals for the agents' conduct, made in #general for Bo.
+        state
+            .db
+            .conn()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO messages (id, channel_id, author_id, body, created_at) VALUES
+                     ('{one}', '{c1}', '{k}', 'may I change the conduct?', 1), ('{two}', '{c1}', '{k}', 'and again?', 2);
+                 INSERT INTO agent_requests (message_id, request_id, kind, tool, action, summary, deciders, state, created_at,
+                                             agent_id, asked_by, asked_in)
+                 VALUES ('{one}', '{one}', '{CONDUCT}', '', 'Change the conduct', 'Be kind.', 'heads', 'pending', 0, '{k}', '{b}', '{c1}'),
+                        ('{two}', '{two}', '{CONDUCT}', '', 'Change the conduct', 'Be brief.', 'heads', 'pending', 0, '{k}', '{b}', '{c1}');",
+                one = m(930),
+                two = m(931),
+                c1 = c(1),
+                k = claude.id,
+                b = bo.id,
+            ))
+            .await
+            .unwrap();
+        let told_of = |id: Id| {
+            let request = format!("(request {id})");
+            late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned()
+        };
+        // Decided, it no longer applies: the agent is told where it asked, for Bo, without being woken for it.
+        assert!(decide_with(&state, &ada, m(930), true).await.is_ok());
+        assert_eq!(recorded(&state.db, m(930)).await.unwrap().unwrap().0, "outdated");
+        let told = told_of(m(930)).expect("the agent is told");
+        assert_eq!((told.agent, told.place, told.person, told.wake), (claude.id, (c(1), None), bo.id, late::Wake::No));
+        assert!(told.said.starts_with("Your old proposal for the agents' conduct"), "{}", told.said);
+        // Taken out of #general, it is not told there what became of the other.
+        let out = format!("DELETE FROM members WHERE channel_id = '{}' AND user_id = '{}'", c(1), claude.id);
+        state.db.conn().await.execute_batch(&out).await.unwrap();
+        assert!(decide_with(&state, &ada, m(931), false).await.is_ok());
+        assert_eq!(recorded(&state.db, m(931)).await.unwrap().unwrap().0, "outdated");
+        assert!(told_of(m(931)).is_none());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
