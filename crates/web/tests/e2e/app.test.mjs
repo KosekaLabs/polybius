@@ -2133,6 +2133,28 @@ async function steps(page) {
 				// (What the engine makes of the file, said with the failure: what to fix is then known.)
 				const seen = await page.eval(`(async () => {
 					const seen = {chip: !!document.querySelector('[data-e2e="ogg"]'), element: document.createElement("audio").canPlayType("audio/ogg; codecs=opus")}
+					// (What the press landed on, and what the app's player holds and hears.)
+					const play = document.querySelector('[data-e2e="ogg"] .voice-chip-play')
+					if (play) {
+						const box = play.getBoundingClientRect()
+						const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+						seen.hit = hit ? (play.contains(hit) ? "the play button" : hit.tagName + "." + String(hit.className)) : "nothing"
+					}
+					const voice = window.polybiusVoice?.create()
+					if (voice) {
+						seen.player = {src: voice._src.slice(-12), paused: voice._paused, starting: voice._starting, loaded: voice._loaded,
+							element: voice._element ? {paused: voice._element.paused, error: voice._element.error?.code ?? null} : null,
+							node: !!voice._node, state: voice._node?.context.state ?? null, at: voice.currentTime}
+						if (voice._node) {
+							const heard = []
+							const listen = (event) => heard.push(event.data)
+							voice._node.port.addEventListener("message", listen)
+							const from = voice._node.context.currentTime
+							await new Promise((done) => setTimeout(done, 500))
+							voice._node.port.removeEventListener("message", listen)
+							Object.assign(seen.player, {advances: voice._node.context.currentTime > from, reports: heard.length, last: heard.at(-1) ?? null})
+						}
+					}
 					const context = new AudioContext()
 					try {
 						const bytes = await fetch("/api/files/${id}", {headers: {"x-polybius": "1"}}).then((r) => r.arrayBuffer())
