@@ -3579,13 +3579,19 @@ pub(crate) mod tests {
         );
         let id = newest_held_card(&state).await.unwrap();
         let card = card_of(id).await;
-        assert!(card.by_polybius && card.channel_id == channel.id);
+        // (Its first copy is its lead's, in Bo's own conversation with the agent; then the head's.)
+        let direct = |who: &User| {
+            let (db, who, agent) = (state.db.clone(), who.id, claude.id);
+            async move { crate::chat::direct_of(&db, agent, who).await.unwrap().unwrap().id }
+        };
+        assert!(card.by_polybius && card.channel_id == direct(&bo).await);
         assert!(
-            card.body.contains("Claude made 1 commit changing AGENTS.md in #rules (asked by Bo): approve to bring it in, or deny.")
-                && card.body.contains("Only the channel's leads and the workspace's heads can approve or deny it"),
+            card.body.starts_with("Claude made 1 commit changing AGENTS.md in #rules (asked by Bo): approve to bring it in, or deny.")
+                && card.body.ends_with("#rules's leads and the workspace's heads are asked, each here: whoever decides first decides for all."),
             "{}",
             card.body
         );
+        assert_eq!(card.permission.as_ref().unwrap().targets, ["Bo", "Ada"]);
         let request = card.permission.unwrap();
         assert_eq!((request.deciders.as_str(), request.state.as_str()), ("leads", "pending"));
         assert_eq!(request.authorship.unwrap().instructions, ["AGENTS.md"]);
@@ -3708,17 +3714,18 @@ pub(crate) mod tests {
                  {branch} until a head approves or denies it: it is not on dev."
             )
         );
-        // The card is Polybius's, where the work was asked, for the admin, naming the commit and who asked.
+        // The card is Polybius's, in the head's own conversation with the agent, naming the commit and who asked.
         let id = newest_held_card(&state).await.unwrap();
         let card = card_of(id).await;
-        assert!(card.by_polybius && card.channel_id == channel.id);
+        let adas = crate::chat::direct_of(&state.db, claude.id, ada.id).await.unwrap().unwrap().id;
+        assert!(card.by_polybius && card.channel_id == adas);
         let short = &forged[..7];
         assert_eq!(
             card.body,
             format!(
-                "@ada: Claude made 1 commit attributed to {as_written} in #guard (asked by Bo): approve to bring it in, or \
-                 deny.\n- `{short}` feat: c, said to be Ada's, by {as_written}\nIt waits on the branch {branch}.\nOnly a \
-                 head can approve or deny it, in Polybius."
+                "Claude made 1 commit attributed to {as_written} in #guard (asked by Bo): approve to bring it in, or \
+                 deny.\n- `{short}` feat: c, said to be Ada's, by {as_written}\nIt waits on the branch {branch}.\nEvery \
+                 head is asked, each here: whoever decides first decides for all."
             )
         );
         let request = card.permission.unwrap();

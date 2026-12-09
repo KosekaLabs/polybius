@@ -2129,7 +2129,7 @@ mod tests {
             async move { waiting_for(&state, &who).await.unwrap().iter().map(|m| m.id).collect::<Vec<Id>>() }
         };
         assert_eq!(waiting(&bo).await, [id]);
-        assert_eq!(waiting(&ada).await, [id]);
+        assert_eq!(waiting(&ada).await, [cards[1].0]);
         assert!(waiting(&cy).await.is_empty() && waiting(&claude).await.is_empty());
         // Neither a member (even the one who asked) nor the agent decides it.
         assert!(matches!(decide_with(&state, &cy, id, true).await, Err(ApiError::Forbidden(_))));
