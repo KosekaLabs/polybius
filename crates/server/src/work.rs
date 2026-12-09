@@ -1312,6 +1312,27 @@ async fn copy_git(
     in_folder(state, dir, repo, &program, env).await
 }
 
+/// Sets a copy's folder aside as it is, all it holds with it, beside its channel's copies (a session's own copy beside
+/// the sessions' folders, so closing the session never removes it), and notes it, `aside` saying why and what was kept
+/// of it: its session is told of it with the copy made in its place (see `lanes`).
+fn set_folder_aside(state: &AppState, copy: &Copy, aside: lanes::Aside) -> Result<(), String> {
+    let at = crate::db::now();
+    let folder = state.layout.copy_aside(&copy.channel, copy.own, at);
+    if let Some(parent) = folder.parent() {
+        real_folders(state.layout.root(), parent)?;
+    }
+    std::fs::rename(&copy.path, &folder).map_err(|e| format!("could not set {} aside: {e}", copy.path.display()))?;
+    tracing::warn!(
+        "The agent's copy of channel {} is set aside ({}), in {}",
+        copy.channel.id,
+        aside.problem(),
+        folder.display()
+    );
+    // (Noted only once set aside.)
+    lanes::set_aside(copy, aside);
+    Ok(())
+}
+
 /// `prepare`, with the copy a resident session's own (`own`: its place), or the shared one.
 async fn prepare_in(
     state: &AppState,
@@ -1391,19 +1412,7 @@ async fn prepare_in(
         let at = crate::db::now();
         let mut kept = lanes::keep_aside(state, me, &copy, &repo, at, &problem).await;
         lanes::keep_with(state, me, &copy, &mut kept).await;
-        // (A session's own copy goes beside the sessions' folders, so closing the session never removes it.)
-        let aside = state.layout.copy_aside(&copy.channel, own, at);
-        if let Some(folder) = aside.parent() {
-            real_folders(state.layout.root(), folder)?;
-        }
-        std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
-        // (Noted only once set aside: its session is told of it with the copy made in its place.)
-        lanes::set_aside(&copy, kept);
-        tracing::warn!(
-            "What the agent left in its copy of channel {} could not be kept ({problem}): it is set aside, in {}",
-            copy.channel.id,
-            aside.display()
-        );
+        set_folder_aside(state, &copy, kept)?;
         sound = false;
     }
     (copy.author, copy.asked_for) = (None, None);
@@ -1412,26 +1421,21 @@ async fn prepare_in(
     if sound && let Err(problem) = lanes::keep_main(state, &copy, &repo, crate::db::now()).await {
         return Err(format!("your copy of #{} was left as it is: {problem}", copy.channel.name));
     }
-    // A folder that is no longer a copy (no git repository in it), but holds files, is set aside as it is, never
-    // removed: they may be work.
+    // A folder that is no longer a copy (no git repository in it), but holds files (or cannot be read), is set aside as
+    // it is, never removed: they may be work.
     let a_folder = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
     let no_git = !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir());
-    if a_folder && no_git && std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_some()) {
-        let at = crate::db::now();
-        let aside = state.layout.copy_aside(&copy.channel, own, at);
-        if let Some(folder) = aside.parent() {
-            real_folders(state.layout.root(), folder)?;
-        }
-        std::fs::rename(&path, &aside).map_err(|e| format!("could not set {} aside: {e}", path.display()))?;
-        lanes::set_aside(&copy, lanes::Aside::no_repository(&copy));
-        tracing::warn!("The agent's copy of channel {} held no git repository: it is set aside, in {}", copy.channel.id, aside.display());
+    if a_folder && no_git && std::fs::read_dir(&path).map_or(true, |mut entries| entries.next().is_some()) {
+        set_folder_aside(state, &copy, lanes::Aside::no_repository(&copy))?;
     }
     if !sound || reset(state, &copy, &repo, &copy.base).await.is_err() {
         real_folders(state.layout.root(), &work)?;
         // Its lanes (its local branches but the main one, its worktrees' records) are kept first, if it is a copy at all,
-        // and come back into the new one (see `lanes`).
-        if std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir()) {
-            lanes::keep(state, me, &copy).await;
+        // and come back into the new one (see `lanes`); what cannot be kept is set aside with the copy, never removed.
+        if std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_dir())
+            && let Err(problem) = lanes::keep(state, me, &copy).await
+        {
+            set_folder_aside(state, &copy, lanes::Aside::unkept(&copy, &problem))?;
         }
         // (Removed inside a container: a link in it is never followed.)
         let target = path.to_string_lossy().into_owned();
@@ -4464,7 +4468,7 @@ pub(crate) mod tests {
         assert!(lane.starts_with("refs/heads/dev-set-aside-"), "{lane}");
         assert_eq!(git(&first, &["status", "--porcelain"]).await.unwrap().trim(), "M a.rs", "its files and index untouched");
         assert_eq!(git(&first, &["rev-parse", "HEAD"]).await.unwrap().trim(), own, "its main branch untouched");
-        lanes::keep(&state, &claude, &first).await;
+        lanes::keep(&state, &claude, &first).await.unwrap();
         let aside = state.layout.copy_aside(&channel, Some(place), at);
         std::fs::rename(&first.path, &aside).unwrap();
         lanes::set_aside(&first, kept);
@@ -4593,7 +4597,7 @@ pub(crate) mod tests {
         for (place, copy, _) in &copies {
             let kept = lanes::keep_aside(&state, &claude, copy, &repo, at, "it could not be brought in").await;
             names.push(kept.lanes());
-            lanes::keep(&state, &claude, copy).await;
+            lanes::keep(&state, &claude, copy).await.unwrap();
             std::fs::rename(&copy.path, state.layout.copy_aside(&channel, Some(*place), at)).unwrap();
             lanes::set_aside(copy, kept);
         }
@@ -4777,7 +4781,7 @@ pub(crate) mod tests {
         std::fs::write(records.join("HEAD"), "ref: refs/heads/lane-a\n").unwrap();
         std::fs::write(records.join("commondir"), "../..\n").unwrap();
         // The session closes: they are kept, then the copy goes.
-        lanes::keep(&state, &claude, &first).await;
+        lanes::keep(&state, &claude, &first).await.unwrap();
         std::fs::remove_dir_all(&first.path).unwrap();
         assert!(lanes::told(std::slice::from_ref(&first)).is_none(), "nothing came back yet");
         // The next session's copy, made anew, gets them back, and its session is told which, once.
@@ -4790,7 +4794,7 @@ pub(crate) mod tests {
         assert!(lanes::told(std::slice::from_ref(&second)).is_none(), "told once");
         // A lane deleted, the worktree gone: what is kept follows; with none left, nothing is.
         copy_git(&state, &second.path, None, &["branch", "-D", "lane-b"], &[]).await.unwrap();
-        lanes::keep(&state, &claude, &second).await;
+        lanes::keep(&state, &claude, &second).await.unwrap();
         std::fs::remove_dir_all(&second.path).unwrap();
         let third = made().await;
         assert_eq!(lanes_of(&third).await, ["dev", "lane-a"]);
@@ -4798,7 +4802,7 @@ pub(crate) mod tests {
         copy_git(&state, &third.path, None, &["worktree", "prune"], &[]).await.unwrap();
         assert!(!third.path.join(".git/worktrees").exists());
         copy_git(&state, &third.path, None, &["branch", "-D", "lane-a"], &[]).await.unwrap();
-        lanes::keep(&state, &claude, &third).await;
+        lanes::keep(&state, &claude, &third).await.unwrap();
         assert!(!state.layout.agent().join("lanes").join(channel.id.to_string()).exists());
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
@@ -4834,12 +4838,12 @@ pub(crate) mod tests {
         let records = talk.path.join(".git/worktrees/wt-eps");
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(records.join("HEAD"), "ref: refs/heads/ws-kernels\n").unwrap();
-        lanes::keep(&state, &claude, &talk).await;
+        lanes::keep(&state, &claude, &talk).await.unwrap();
         std::fs::remove_dir_all(&talk.path).unwrap();
         // The wake-up's session (which began before, so got nothing back) made a lane of its own, and closes after it:
         // both lanes are kept, and the worktree's records.
         copy_git(&state, &wake.path, None, &["branch", "ws-wake"], &[]).await.unwrap();
-        lanes::keep(&state, &claude, &wake).await;
+        lanes::keep(&state, &claude, &wake).await.unwrap();
         std::fs::remove_dir_all(&wake.path).unwrap();
         let quiet = made(11).await;
         assert_eq!(lanes_of(&quiet).await, ["dev", "ws-kernels", "ws-wake"]);
@@ -4848,16 +4852,16 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(quiet.path.join(".git/worktrees")).unwrap();
         copy_git(&state, &quiet.path, None, &["branch", "-D", "ws-kernels", "ws-wake"], &[]).await.unwrap();
         // (That one began with them, came back, and deleted them: they go. Its note says so.)
-        lanes::keep(&state, &claude, &quiet).await;
+        lanes::keep(&state, &claude, &quiet).await.unwrap();
         std::fs::remove_dir_all(&quiet.path).unwrap();
         let after = made(13).await;
         assert_eq!(lanes_of(&after).await, ["dev"], "deleted where they had come back: gone");
         // Again, the other way: kept lanes, and a session that never had them closes with none.
         copy_git(&state, &after.path, None, &["branch", "ws-metarl"], &[]).await.unwrap();
         let blank = made(15).await;
-        lanes::keep(&state, &claude, &after).await;
+        lanes::keep(&state, &claude, &after).await.unwrap();
         std::fs::remove_dir_all(&after.path).unwrap();
-        lanes::keep(&state, &claude, &blank).await;
+        lanes::keep(&state, &claude, &blank).await.unwrap();
         std::fs::remove_dir_all(&blank.path).unwrap();
         let last = made(17).await;
         assert_eq!(lanes_of(&last).await, ["dev", "ws-metarl"], "a session that never had a lane drops none");
@@ -4897,13 +4901,13 @@ pub(crate) mod tests {
         // and a lane of its own, and closes.
         let first = shared().await;
         copy_git(&state, &first.path, None, &["branch", "ws-a"], &[]).await.unwrap();
-        lanes::keep(&state, &claude, &first).await;
+        lanes::keep(&state, &claude, &first).await.unwrap();
         let talk = own(7).await;
         assert!(lanes::told(std::slice::from_ref(&talk)).is_some());
         commit_on(&talk, "ws-a", "a.md").await;
         copy_git(&state, &talk.path, None, &["branch", "ws-b"], &[]).await.unwrap();
         let (a, b) = (at(&talk, "ws-a").await.unwrap(), at(&talk, "ws-b").await.unwrap());
-        lanes::keep(&state, &claude, &talk).await;
+        lanes::keep(&state, &claude, &talk).await.unwrap();
         std::fs::remove_dir_all(&talk.path).unwrap();
         // The shared copy, made ready again (it stays: it is not made anew), gets both, its lane moved on.
         let again = shared().await;
@@ -4916,9 +4920,9 @@ pub(crate) mod tests {
         commit_on(&again, "ws-a", "shared.md").await;
         commit_on(&wake, "ws-a", "wake.md").await;
         let (theirs, ours) = (at(&wake, "ws-a").await.unwrap(), at(&again, "ws-a").await.unwrap());
-        lanes::keep(&state, &claude, &wake).await;
+        lanes::keep(&state, &claude, &wake).await.unwrap();
         std::fs::remove_dir_all(&wake.path).unwrap();
-        lanes::keep(&state, &claude, &again).await;
+        lanes::keep(&state, &claude, &again).await.unwrap();
         let last = own(11).await;
         assert_eq!(at(&last, "ws-a").await.as_deref(), Some(ours.as_str()), "the last kept wins the name");
         let beside = format!("ws-a@{}", &theirs[..8]);
@@ -4973,18 +4977,18 @@ pub(crate) mod tests {
         let first = own(7).await;
         git(&first, &["branch", "ws-t22"]).await.unwrap();
         worktree(&first, "ws-t22");
-        lanes::keep(&state, &claude, &first).await;
+        lanes::keep(&state, &claude, &first).await.unwrap();
         std::fs::remove_dir_all(&first.path).unwrap();
         let (talk, wake) = (own(9).await, own(11).await);
         assert!(lanes::told(std::slice::from_ref(&talk)).is_some());
         let old = at(&wake, "ws-t22").await.unwrap();
         commit_on(&talk, "ws-t22", "t22.md").await;
         let new = at(&talk, "ws-t22").await.unwrap();
-        lanes::keep(&state, &claude, &talk).await;
+        lanes::keep(&state, &claude, &talk).await.unwrap();
         std::fs::remove_dir_all(&talk.path).unwrap();
         // The wake-up's closes last, its lane still at the older commit: the newer keeps the name, none is set aside.
         assert_eq!(at(&wake, "ws-t22").await.as_deref(), Some(old.as_str()));
-        lanes::keep(&state, &claude, &wake).await;
+        lanes::keep(&state, &claude, &wake).await.unwrap();
         std::fs::remove_dir_all(&wake.path).unwrap();
         let next = own(13).await;
         assert_eq!(at(&next, "ws-t22").await.as_deref(), Some(new.as_str()), "the newest commit keeps the name");
@@ -5039,7 +5043,7 @@ pub(crate) mod tests {
             git(copy, &["checkout", "--quiet", "dev"]).await.unwrap();
         };
         let close = async |copy: Copy| {
-            lanes::keep(&state, &claude, &copy).await;
+            lanes::keep(&state, &claude, &copy).await.unwrap();
             std::fs::remove_dir_all(&copy.path).unwrap();
         };
         // (Only where the chores' container runs: not inside a container that allows no user namespaces.)
@@ -5073,7 +5077,7 @@ pub(crate) mod tests {
         commit_on(&talk, "ws", "b.md").await;
         let new = at(&talk, "ws").await;
         close(talk).await;
-        lanes::keep(&state, &claude, &wake).await;
+        lanes::keep(&state, &claude, &wake).await.unwrap();
         assert_eq!(at(&wake, "ws").await, new);
         assert!(tree.join("b.md").is_file(), "the newer commit's files are in the worktree");
         assert_eq!(in_tree(&wake, &["status", "--porcelain"]).await, "", "and nothing shows as changed");
@@ -5105,7 +5109,7 @@ pub(crate) mod tests {
         in_tree(&s, &["-c", "user.name=c", "-c", "user.email=c@c", "commit", "--quiet", "-m", "d"]).await;
         let latest = at(&s, "ws").await;
         close(s).await;
-        lanes::keep(&state, &claude, &t).await;
+        lanes::keep(&state, &claude, &t).await.unwrap();
         assert_eq!(at(&t, "ws").await, latest);
         assert!(in_tree(&t, &["ls-files"]).await.lines().any(|f| f == "d.md"));
         assert_eq!(in_tree(&t, &["status", "--porcelain"]).await, "");
@@ -5121,7 +5125,7 @@ pub(crate) mod tests {
         std::fs::write(tree.join("e.md"), "mine\n").unwrap();
         let index = v.path.join(".git/worktrees/wt/index");
         let before = std::fs::read(&index).unwrap();
-        lanes::keep(&state, &claude, &v).await;
+        lanes::keep(&state, &claude, &v).await.unwrap();
         assert_eq!(std::fs::read(&index).unwrap(), before, "its real index untouched");
         assert_eq!(at(&v, "ws").await, latest);
         std::fs::remove_dir_all(&v.path).unwrap();
