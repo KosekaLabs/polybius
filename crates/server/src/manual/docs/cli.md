@@ -221,7 +221,7 @@ Says exactly what publishing now would push (the commits, the files at the tip) 
 
 ### `polybius mirror publish CHANNEL [--confirm N]`
 
-Publishes it now. Refused while publishing is off for it, or if the scan finds anything. The first publication to a repository needs `--confirm` with the number of commits it pushes, as the dry run says.
+Publishes it now. Refused while publishing is off for it. A branch the scan finds anything in is held back, and the others go out (the first publication to a repository goes out whole or not at all). The first publication to a repository needs `--confirm` with the number of commits it pushes, as the dry run says.
 
 ### `polybius mirror base [ADDRESS|none]`
 

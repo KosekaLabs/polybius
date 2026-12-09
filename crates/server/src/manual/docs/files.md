@@ -10,7 +10,7 @@ The folders open in a channel's tree (and in its data folder) are kept for each 
 
 ## The Files pill
 
-The sidebar's Files pill, below Search, gathers one's own files of every channel one can read: **Pinned** (each kept until it is unpinned, the pill showing how many) and **Recent** (the latest 50 opened, newest first, gathering by themselves). A click opens the file in the same full-stage window, beneath the header; its way there opens it in its channel's Repo pane. Pins and recents follow each person on all their devices, and a channel one leaves takes its files out of the lists. An agent pins, unpins and lists them for the person it works for (`files`).
+The sidebar's Files pill, below Search, gathers one's own files of every channel one can read: **Pinned** (each kept until it is unpinned, the pill showing how many) and **Recent** (the latest 50 opened, newest first, gathering by themselves). A click opens the file in the same full-stage window, beneath the header; its way there opens it in its channel's Repo pane. Pins and recents follow each person on all their devices. A file leaves the lists once it is no longer on its channel's main branch (renamed, moved or deleted), or when one leaves its channel or the channel is deleted (an archived channel's former members keep theirs, for when it comes back). An agent pins, unpins and lists them for the person it works for (`files`).
 
 ## Kinds of documents
 

@@ -361,8 +361,8 @@ pub async fn start_all(install: &Installation) {
 
 /// Starts what each workspace runs of its own: its agent (in everyone's sidebar), its channels' slugs in line with
 /// their names, the tickets' old numbers in their lists' logs (once), its scheduled wake-ups, who is here, the time spent,
-/// the drafts. (The agent's requests still waiting wait on, through restarts.) Its data is converted already (see
-/// `start_all`, and `create` for a new one).
+/// the drafts. (The agent's requests still waiting wait on, through restarts, but those about a channel deleted,
+/// which are settled.) Its data is converted already (see `start_all`, and `create` for a new one).
 pub async fn start(state: &AppState) {
     #[cfg(test)]
     tests::starting(state).await;
@@ -385,6 +385,8 @@ pub async fn start(state: &AppState) {
     crate::told::retry_undelivered(state);
     // (The agents of the requests settled as their cards moved out of channels, told once their sessions may start.)
     crate::approvals::relocate::tell_settled(state).await;
+    // (What still waits about a channel deleted before, settled as a deletion now settles it.)
+    crate::approvals::settle_about_gone(state).await;
     crate::presence::start(state).await;
     crate::screentime::start(state).await;
     crate::drafts::start(state).await;

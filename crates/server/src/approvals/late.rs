@@ -247,7 +247,6 @@ pub(super) async fn note(state: &AppState, id: Id, said: &str, wake: Wake) -> bo
 
 /// What `note` tells, given: woken for it (`wake_for`, which keeps it when no session can take it), else into its next
 /// input.
-#[cfg_attr(test, allow(dead_code))]
 async fn give(state: &AppState, agent: &User, person: &User, place: (Id, Option<Id>), text: String, wake: Wake) {
     if wake == Wake::Yes {
         match crate::chat::channel_by_id(&state.db, place.0).await {
@@ -271,7 +270,6 @@ async fn give(state: &AppState, agent: &User, person: &User, place: (Id, Option<
 }
 
 /// What the agent's notices name what it is told of its requests.
-#[cfg_attr(test, allow(dead_code))]
 const KIND: &str = "card decided";
 
 /// A notice of a decision, as the tests see it: the agent, the place, for whom, the words, and whether it wakes it.
@@ -305,6 +303,40 @@ fn words(said: &str, why: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{Wake, give};
+    use crate::ids::{c, m};
+
+    /// What `note` tells is given (the tests keep it rather than give it: see `told_in_tests`): only told, into the
+    /// agent's next input; woken for it, and when no session of the agent can start, into its next input all the same;
+    /// either way kept for its `notices`. Never in a place gone, nor in one it does not work in.
+    #[tokio::test]
+    async fn what_the_agent_is_told_is_given_where_it_asked_and_nowhere_else() {
+        let (state, data, users) = crate::agent_tools::tests::workspace("card-decided-given").await;
+        let (ada, agent) = (&users[0], &users[3]);
+        // (No other test's session of the agent takes it meanwhile.)
+        let _turn = crate::resident::tests::agent_turn(agent.id).await;
+        let notices = async || {
+            let logged = crate::told::logged(&state, agent.id, None, None, 10).await;
+            logged.into_iter().map(|n| (n.place, n.kind, n.words)).collect::<Vec<_>>()
+        };
+        let told = |place, words: &str| (place, "told".to_owned(), words.to_owned());
+        give(&state, agent, ada, (c(1), None), "Ada approved.".into(), Wake::No).await;
+        assert_eq!(notices().await, [told((c(1), None), "Ada approved.")]);
+        // Woken for it in a place gone, or in #design, which it does not work in: not told.
+        give(&state, agent, ada, (c(9), None), "Gone.".into(), Wake::Yes).await;
+        give(&state, agent, ada, (c(2), None), "Not there.".into(), Wake::Yes).await;
+        assert_eq!(notices().await.len(), 1);
+        // Woken for it where it works, in a thread, with no session that can start (no agent is set up for this
+        // server): into its next input there.
+        if crate::agents::configured().is_none() {
+            give(&state, agent, ada, (c(3), Some(m(1))), "Ada denied.".into(), Wake::Yes).await;
+            let given = notices().await;
+            assert_eq!((given.len(), &given[1]), (2, &told((c(3), Some(m(1))), "Ada denied.")));
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     #[test]
     fn the_words_say_it_is_for_the_agent_alone_and_why_on_its_own_account() {
         assert!(super::words("Ada approved.", None).starts_with("Ada approved. Polybius tells you so here"));

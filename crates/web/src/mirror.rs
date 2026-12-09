@@ -292,6 +292,12 @@ fn plan_view(plan: MirrorPlan) -> View {
                     &[("branch", &branch.name)],
                 ),
             };
+            // What the scan found in it, which holds it back.
+            let found = if branch.findings > 0 {
+                view! { span(class="role-tag") { (plural(branch.findings, "{n} finding", "{n} findings")) } }
+            } else {
+                view! {}
+            };
             let more = branch.total.saturating_sub(branch.commits.len() as u64);
             let rows: Vec<View> = branch
                 .commits
@@ -318,7 +324,7 @@ fn plan_view(plan: MirrorPlan) -> View {
             };
             view! {
                 div {
-                    p(class="text-sm") { (head) }
+                    p(class="flex items-center gap-1/2 text-sm") { (head) (found) }
                     ul(class="max-h-40 space-y-1/5 overflow-y-auto pl-1") { (rows) (more) }
                 }
             }
@@ -364,11 +370,21 @@ fn plan_view(plan: MirrorPlan) -> View {
             }
         }
     } else {
-        let said = plural(
-            plan.findings_total,
-            "The scan found {n} thing that must not go out: nothing is published until none is left.",
-            "The scan found {n} things that must not go out: nothing is published until none is left.",
-        );
+        // The first publication to a repository goes out whole or not at all; later, only the branches with findings
+        // are held back.
+        let said = if plan.first {
+            plural(
+                plan.findings_total,
+                "The scan found {n} thing that must not go out: nothing is published until none is left.",
+                "The scan found {n} things that must not go out: nothing is published until none is left.",
+            )
+        } else {
+            plural(
+                plan.findings_total,
+                "The scan found {n} thing that must not go out: the branch it is in is held back until it is gone, and the others go out.",
+                "The scan found {n} things that must not go out: the branches they are in are held back until none is left there, and the others go out.",
+            )
+        };
         let rows: Vec<View> = plan.findings.into_iter().map(finding_row).collect();
         view! {
             div {

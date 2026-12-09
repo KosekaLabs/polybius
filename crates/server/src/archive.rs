@@ -225,8 +225,9 @@ pub async fn unarchive(state: &AppState, me: &User, id: Id, reinvite: &[Id]) -> 
 /// Deletes the channel `id` for good, archived or not, as the head `me`: its messages and their files, its pull
 /// requests, the agent's records there, the drafts and read marks, the files people pinned or opened there, who was
 /// and is in it, its repository with what lies beside it, its picture, its data folder, and the agent's copies of it.
-/// The agent's work there is stopped first, and nothing is posted about it. The backups made before still hold it.
-/// Answers it as it was.
+/// The agent's work there is stopped first, and nothing is posted about it. What its agents asked about it and still
+/// waits (a proposal for its instructions, commits held in it) is settled as outdated once its rows are gone (see
+/// `approvals::settle_about_gone`). The backups made before still hold it. Answers it as it was.
 ///
 /// Should its rows fail to go (all of them go together, or none), the channel stays as it was, files included, and so
 /// do what was asked of its agents there and their copies of it (on disk, as they were; their sessions let go of
@@ -317,6 +318,8 @@ pub async fn delete(state: &AppState, me: &User, id: Id) -> ApiResult<Channel> {
         }
     };
     crate::order::take_out(&state.db, id).await;
+    // What its agents asked about it, docked in people's conversations, no longer applies: settled, each agent told.
+    crate::approvals::settle_about_gone(state).await;
     crate::work::forget_copies(state, &channel).await;
     crate::channel_data::forget(&state.layout, &channel).await;
     // The agents that had it change their channels only now, its rows gone, so no container made anew shows it: those
