@@ -79,7 +79,7 @@ pub(crate) struct Relocated {
 
 /// What the move did to one card: if it went, the attachments of its thread whose files are to be deleted now that it
 /// is in; and whether its request was settled first, as waiting on no one any more.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Done {
     moved: Option<Vec<Id>>,
     settled: bool,
@@ -177,19 +177,20 @@ async fn tell_one(state: &AppState, id: Id) -> bool {
 /// Moves `card` (see `move_card`) as one change: its copies and its removal, or nothing if a step fails. It runs apart,
 /// to its end, so the one connection is never left inside an open transaction (nor when it stops half way, a panic
 /// say: what it began is taken back); and before the workspace starts (see `workspaces::convert`), so nothing else
-/// writes in between. Stopped as it was committing, it went in if nothing is left to take back: then it answers that it
-/// moved (its attachments' files left, as it says).
+/// writes in between. Stopped as it was committing, it reads whether the card left its channel all the same: if so,
+/// it answers what it did, as if it had not stopped.
 async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
+    let id = card.card;
     let run = db.clone();
-    let committing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let marked = committing.clone();
+    let committing: std::sync::Arc<std::sync::Mutex<Option<Done>>> = std::sync::Arc::default();
+    let kept = committing.clone();
     let ran = tokio::spawn(async move {
         run.conn().await.execute("BEGIN IMMEDIATE", ()).await?;
         let done = move_card(&run, &card).await;
         let conn = run.conn().await;
         let ended = match &done {
-            Ok(_) => {
-                marked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(done) => {
+                *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done.clone());
                 conn.execute("COMMIT", ()).await
             }
             Err(_) => conn.execute("ROLLBACK", ()).await,
@@ -207,13 +208,22 @@ async fn at_once(db: &Db, card: InChannel) -> ApiResult<Done> {
         Err(stopped) => stopped,
     };
     // (Whatever it began is taken back: with no transaction open, this only fails, harmlessly.)
-    let taken_back = db.conn().await.execute("ROLLBACK", ()).await.is_ok();
-    if committing.load(std::sync::atomic::Ordering::SeqCst) && !taken_back {
-        tracing::error!("Moving a card stopped as its change went in (its attachments' files may be left): {stopped}");
-        return Ok(Done { moved: None, settled: false });
+    let _ = db.conn().await.execute("ROLLBACK", ()).await;
+    let committing = committing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    match (committing, in_its_channel(db, id).await) {
+        (Some(done), Ok(false)) => {
+            tracing::error!("Moving the card {id} stopped as its change went in, which it did all the same: {stopped}");
+            Ok(done)
+        }
+        (_, Err(e)) => {
+            tracing::error!("Moving the card {id} stopped half way ({stopped}), and where it is now could not be read: {e}");
+            Err(ApiError::Internal)
+        }
+        _ => {
+            tracing::error!("Moving the card {id} stopped half way, and what it did was taken back: {stopped}");
+            Err(ApiError::Internal)
+        }
     }
-    tracing::error!("Moving a card stopped half way, and what it did was taken back: {stopped}");
-    Err(ApiError::Internal)
 }
 
 /// Moves `card` (see the module's text): its copies, then the card itself out of its channel. Answers what it did (see
@@ -284,6 +294,19 @@ async fn in_channels(db: &Db) -> ApiResult<Vec<InChannel>> {
         cards.push(InChannel { card: row.id(0)?, request: row.id(1)? });
     }
     Ok(cards)
+}
+
+/// Whether the card `card` is still in a channel, to be moved (as `in_channels` finds the cards).
+async fn in_its_channel(db: &Db, card: Id) -> ApiResult<bool> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM agent_requests r JOIN messages m ON m.id = r.message_id JOIN channels c ON c.id = m.channel_id
+             WHERE r.message_id = ?1 AND c.kind <> 'direct'",
+            [card],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// The card `card` as it is now, if it still is one.

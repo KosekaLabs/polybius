@@ -1125,8 +1125,8 @@ struct Row {
     day: Option<String>,
 }
 
-/// Whether a message is a request that still waits: docked at the conversation's end (`Shown::docked`), not in its
-/// history, until it is decided or answered.
+/// Lays out the messages, leaving out the requests that still wait (`store::waits`): those are docked at the
+/// conversation's end (`Shown::docked`), not in its history, until they are decided or answered.
 fn rows(messages: &[Message]) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut previous: Option<&Message> = None;
