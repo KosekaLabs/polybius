@@ -475,6 +475,10 @@ thread_local! {
     /// The voice attachment id (`data-voice`) whose transcript menu is currently open, so DOM redraws (live chunks ->
     /// final timestamped transcript, or `sending.rs` -> real message) rebind and update in place without closing.
     static SHOWN_VOICE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What the open transcript menu's text was last drawn from (`said_html`'s output), so a redraw is made only when
+    /// the transcript changed: the browser serialises what it was given otherwise (`&#39;` back as `'`), so the menu's
+    /// own `innerHTML` can never tell.
+    static SHOWN_SAID: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Pending touch tap on a voice chip's transcript button: `(voice_id, pointer_id, x, y)`. Handled on `pointerup`
     /// so tapping on phone never fails if the chip redraws mid-tap or the thumb rolls slightly.
     static TEXT_TAP: RefCell<Option<(String, i32, i32, i32)>> = const { RefCell::new(None) };
@@ -569,8 +573,9 @@ fn sync_voice_preview() {
     {
         let at_bottom = scroll.scroll_top() + scroll.client_height() >= scroll.scroll_height() - 10;
         let saved_top = scroll.scroll_top();
-        if said_el.inner_html() != html {
+        if SHOWN_SAID.with_borrow(|drawn| drawn.as_deref() != Some(html.as_str())) {
             said_el.set_inner_html(&html);
+            SHOWN_SAID.with_borrow_mut(|drawn| *drawn = Some(html));
         }
         let _ = said_el.class_list().toggle_with_force("faint", faint);
         if let Ok(Some(len_el)) = element.query_selector(".voice-said-length") {
@@ -665,12 +670,14 @@ fn show_preview(chip: &web_sys::Element, tapped: bool) {
     // A voice message's: its length, and its transcript, to read (sent, it is no longer corrected). A long one
     // scrolls under its header, a pill of glass ("Voice message" and its length: `voice_said_html`).
     if chip.has_attribute("data-voice") {
-        let said = if chip.has_attribute("data-transcript") {
-            format!(r#"<p class="voice-said-text">{}</p>"#, said_html(&chip.get_attribute("data-transcript").unwrap_or_default()))
+        let (html, faint) = if chip.has_attribute("data-transcript") {
+            (said_html(&chip.get_attribute("data-transcript").unwrap_or_default()), "")
         } else {
-            format!(r#"<p class="voice-said-text faint">{}</p>"#, escape(tr("No transcript yet.")))
+            (escape(tr("No transcript yet.")), " faint")
         };
+        let said = format!(r#"<p class="voice-said-text{faint}">{html}</p>"#);
         element.set_inner_html(&voice_said_html(&read("data-length"), &said));
+        SHOWN_SAID.with_borrow_mut(|drawn| *drawn = Some(html));
         let _ = element.remove_attribute("data-tapped");
         let _ = element.remove_attribute("aria-label");
         element.set_hidden(false);
@@ -787,6 +794,7 @@ fn place_preview() {
 fn hide_preview() {
     PREVIEW_WAIT.set(PREVIEW_WAIT.get().wrapping_add(1));
     SHOWN_VOICE.with_borrow_mut(|v| *v = None);
+    SHOWN_SAID.with_borrow_mut(|drawn| *drawn = None);
     let (element, chip) = PREVIEW.with_borrow_mut(|(element, chip)| (element.clone(), chip.take()));
     if let Some(chip) = chip {
         let _ = chip.remove_attribute("data-previewed");
@@ -901,6 +909,10 @@ pub fn listen_for_chips() {
     let added = Closure::<dyn FnMut(js_sys::Array)>::new(|records: js_sys::Array| {
         let mut sync_voice = false;
         for record in records.iter() {
+            // The menu's own redraws are never a reason to redraw it: following them would redraw it forever.
+            if in_preview(js_sys::Reflect::get(&record, &JsValue::from_str("target")).ok().and_then(|t| t.dyn_into().ok())) {
+                continue;
+            }
             let kind = js_sys::Reflect::get(&record, &JsValue::from_str("type")).ok().and_then(|v| v.as_string());
             if kind.as_deref() == Some("attributes") {
                 if let Ok(target) = js_sys::Reflect::get(&record, &JsValue::from_str("target"))

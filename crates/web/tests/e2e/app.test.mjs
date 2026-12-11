@@ -1921,6 +1921,8 @@ async function steps(page) {
 		await page.hover(".side-heading .section-label")
 	})
 
+	// (Its words hold an apostrophe, quotes and an ampersand, which the browser gives back otherwise than they were
+	// written: the window once took that for a change and redrew itself forever, the page frozen.)
 	await test(page, "an open voice transcript window stays open and updates in place when final timestamps arrive", async () => {
 		await page.click('[data-e2e="voice"] [data-part="text"]')
 		await page.until(`(() => { const p = document.querySelector(".file-preview"); return p && !p.hidden && !!p.querySelector(".voice-said-text") })()`, "the voice transcript window open")
@@ -1928,7 +1930,7 @@ async function steps(page) {
 		await page.eval(`(() => {
 			const chip = document.querySelector('[data-e2e="voice"]')
 			const clone = chip.cloneNode(true)
-			clone.setAttribute("data-transcript", "[0:00–0:04] Final timestamped line one.\\n[0:04–0:08] Final timestamped line two.")
+			clone.setAttribute("data-transcript", "[0:00–0:04] Final timestamped line one, it's \\"said\\" & kept.\\n[0:04–0:08] Final timestamped line two.")
 			chip.replaceWith(clone)
 			const scroller = clone.closest(".messages")
 			if (scroller) scroller.dispatchEvent(new Event("scroll"))
@@ -1938,10 +1940,18 @@ async function steps(page) {
 				const p = document.querySelector(".file-preview")
 				if (!p || p.hidden) return false
 				const text = p.querySelector(".voice-said-text")?.textContent || ""
-				return text.includes("Final timestamped line one.") && p.querySelectorAll(".voice-said-time").length === 2
+				return text.includes(`Final timestamped line one, it's "said" & kept.`) && p.querySelectorAll(".voice-said-time").length === 2
 			})()`,
 			"the transcript updated in place with final timestamps without closing"
 		)
+		// Once drawn, the window holds still: nothing redraws it while nothing changes.
+		const redraws = await page.eval(`new Promise((done) => {
+			let count = 0
+			const watch = new MutationObserver((records) => { count += records.length })
+			watch.observe(document.querySelector(".file-preview"), {childList: true, subtree: true, characterData: true})
+			setTimeout(() => { watch.disconnect(); done(count) }, 500)
+		})`)
+		assert.equal(redraws, 0, "the open transcript window redraws itself while nothing changes")
 		await page.key("Escape", "Escape", 27)
 		await page.until(`document.querySelector(".file-preview")?.hidden !== false`, "Escape closes the transcript window")
 	})
