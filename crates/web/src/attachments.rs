@@ -476,8 +476,8 @@ thread_local! {
     /// final timestamped transcript, or `sending.rs` -> real message) rebind and update in place without closing.
     static SHOWN_VOICE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// What the open transcript menu's text was last drawn from (`said_html`'s output), so a redraw is made only when
-    /// the transcript changed: the browser serialises what it was given otherwise (`&#39;` back as `'`), so the menu's
-    /// own `innerHTML` can never tell.
+    /// the transcript changed: the browser serialises what it was given otherwise (`&#39;` back as `'`, a non-breaking
+    /// space as `&nbsp;`), so the menu's own `innerHTML` can never tell.
     static SHOWN_SAID: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Pending touch tap on a voice chip's transcript button: `(voice_id, pointer_id, x, y)`. Handled on `pointerup`
     /// so tapping on phone never fails if the chip redraws mid-tap or the thumb rolls slightly.
@@ -552,6 +552,7 @@ fn sync_voice_preview() {
     let Some(voice_id) = SHOWN_VOICE.with_borrow(Clone::clone) else { return };
     let Some(element) = PREVIEW.with_borrow(|(e, _)| e.clone()).filter(|e| !e.hidden()) else {
         SHOWN_VOICE.with_borrow_mut(|v| *v = None);
+        SHOWN_SAID.with_borrow_mut(|drawn| *drawn = None);
         return;
     };
     let Some(chip) = live_voice_chip(&voice_id) else {
