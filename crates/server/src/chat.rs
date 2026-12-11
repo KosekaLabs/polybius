@@ -2676,10 +2676,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        // Neither the card nor the thread it is in can be deleted, by its author or a head.
+        // The thread it is in cannot be deleted, by a head either (the card itself can: that withdraws it, see the
+        // questions' tests).
         let delete = async |id: Id| delete_message(State(state.clone()), CurrentUser(ada.clone()), Path(Named::Id(id))).await;
         assert!(matches!(delete(root).await, Err(ApiError::Conflict(_))));
-        assert!(matches!(delete(card).await, Err(ApiError::Conflict(_))));
         assert!(message_by_id(&state.db, root).await.unwrap().is_some());
         // Taken off below those checks all the same, it leaves no request waiting with no card to decide it on, nor
         // its proposal.
