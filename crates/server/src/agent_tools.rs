@@ -2494,7 +2494,7 @@ fn workspace_listing() -> Value {
             "name": "delete",
             "description": "Deletes a message of yours, with its files: one posted by mistake, or in the wrong place. \
                 A thread's first message only if no one else replied in it (their replies would go with it): edit it \
-                instead. A card of yours still waiting, deleted, withdraws its request: its other copies go too. Only your own \
+                instead. A card of yours still waiting, deleted, withdraws its request (a copy someone replied to stays, saying so). Only your own \
                 messages.",
             "inputSchema": {
                 "type": "object",

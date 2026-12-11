@@ -83,7 +83,8 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
 }
 
 /// `delete`: the agent's own message deleted, with its files; a thread's first message only if no one else replied
-/// in it (its replies would go with it).
+/// in it (its replies would go with it), but for a card still waiting, which deleting withdraws (a copy replied to
+/// stays, saying so).
 pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let id = id_in(arguments, "message")?.ok_or("Give the message's id, as `message`.")?;
     let (message, said) = own(state, caller, id).await?;
@@ -98,7 +99,7 @@ pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value)
             None => 0,
         }
     };
-    if others > 0 {
+    if others > 0 && !crate::approvals::waits(&message) {
         return Err(format!(
             "Others replied in its thread ({others}): deleting it would delete their replies too. Edit it instead."
         ));
@@ -107,13 +108,13 @@ pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value)
         .await
         .map_err(|e| format!("It could not be deleted: {e}"))?;
     let mut answer = json!({ "deleted": id, "in": said, "thread": message.thread_root });
-    // (A card still waiting as it was deleted took its request with it, and its other copies but those replied to.)
+    // (A card still waiting as it was deleted took its request with it, and its copies but those replied to.)
     if let Some(request) = message.permission.as_ref().filter(|_| crate::approvals::waits(&message)) {
         let withdrawn = crate::approvals::request_state(&state.db, request.id).await.map_err(failed)?;
         if withdrawn.as_deref() == Some("withdrawn") {
             answer["note"] = json!(format!(
-                "It was a card still waiting: request {} is withdrawn, and its other copies left the conversations (but \
-                 one someone replied to in its thread, which stays, saying so). `requests` keeps it, as withdrawn.",
+                "It was a card still waiting: request {} is withdrawn, and its copies left the conversations (but any \
+                 someone replied to in its thread, which stays, saying so). `requests` keeps it, as withdrawn.",
                 request.id
             ));
         }

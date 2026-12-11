@@ -968,10 +968,12 @@ pub(super) async fn hold(
     hold: Hold,
 ) -> Result<Landed, String> {
     let cards = cards(state, copy.channel.id).await;
-    let decided = |wanted: &str| -> HashSet<String> {
-        cards.iter().filter(|(_, d, _)| d == wanted).flat_map(|(_, _, h)| h.commits.iter().map(|c| c.id.clone())).collect()
+    // (A card withdrawn, deleted while it waited, refused them as a denial does: they stay out.)
+    let decided = |wanted: &[&str]| -> HashSet<String> {
+        let wanted = |d: &String| wanted.contains(&d.as_str());
+        cards.iter().filter(|(_, d, _)| wanted(d)).flat_map(|(_, _, h)| h.commits.iter().map(|c| c.id.clone())).collect()
     };
-    let (waiting, denied) = (decided("pending"), decided("denied"));
+    let (waiting, denied) = (decided(&["pending"]), decided(&["denied", "withdrawn"]));
     let ids: Vec<String> = hold.commits.iter().map(|c| c.id.clone()).collect();
     let again = ids.iter().all(|id| waiting.contains(id) || denied.contains(id));
     let refused = again && ids.iter().any(|id| denied.contains(id));
@@ -1183,12 +1185,12 @@ pub(super) async fn hold(
     Ok(landed)
 }
 
-/// The branch of a card of the channel (`cards`, waiting or denied) that is at `tip` still, if one is.
+/// The branch of a card of the channel (`cards`, waiting, denied or withdrawn) that is at `tip` still, if one is.
 async fn holding_branch(state: &AppState, repo: &FsPath, cards: &[(Id, String, Held)], tip: &str) -> Option<String> {
     let refs = state.git.refs(repo).await.ok()?;
     cards
         .iter()
-        .filter(|(_, decided, held)| (decided == "pending" || decided == "denied") && held.tip == tip)
+        .filter(|(_, decided, held)| matches!(decided.as_str(), "pending" | "denied" | "withdrawn") && held.tip == tip)
         .map(|(_, _, held)| &held.branch)
         .find(|branch| refs.get(&format!("refs/heads/{branch}")).is_some_and(|(_, at)| at == tip))
         .cloned()

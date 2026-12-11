@@ -1617,7 +1617,14 @@ pub async fn delete_message(
         {
             let (message, channel) = accessible_message(&state.db, id, &me).await?;
             if crate::approvals::waits(&message) {
-                may_delete(&message, &channel, &me)?;
+                let moderates = may_delete(&message, &channel, &me)?;
+                // (A card Polybius posted, of commits held, is the heads': its agent does not take it back.)
+                if message.by_polybius && !moderates {
+                    return Err(ApiError::Forbidden(
+                        "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it."
+                            .into(),
+                    ));
+                }
                 // (Settled meanwhile, by someone deleting another copy: this one perhaps gone with it already, its
                 // request then not found by it.)
                 match crate::approvals::withdraw(&state, &me, id).await {

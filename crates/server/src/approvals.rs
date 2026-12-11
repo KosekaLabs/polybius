@@ -1368,6 +1368,10 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
     if subject.is_none() && of_a_channel_gone(&state.db, id, &kind).await? {
         return Err(channel_deleted());
     }
+    // (Settled already, its cards perhaps all gone since: said so, before reading what only a card still holds.)
+    if kind != CONDUCT && recorded(&state.db, id).await?.is_some_and(|(settled, _)| settled != "pending") {
+        return Err(decided_already(&state.db, id).await);
+    }
     let about = subject.clone();
     let decision = match kind.as_str() {
         PROPOSAL => decide_proposal(state, id, me, allow).await,
@@ -1772,7 +1776,6 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
 /// on it stay on their branch, as denied ones do. Answers whether it withdrew it: not when it no longer waits (decided
 /// or answered meanwhile), its copy then deleted as any message.
 pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<bool> {
-    let deleted = id;
     let found = resolve(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This request does not exist.".into()))?;
     let (id, kind) = (found.request, found.kind);
     // (One decision at a time, as one deciding it now would take: whichever comes first settles it. These are taken
@@ -1787,7 +1790,8 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         (row.get::<String>(0)?, row.get::<String>(1)?)
     };
-    if !settle(&state.db, id, WITHDRAWN, OutdatedReason::default(), Some(by), None, None).await? {
+    let said = format!("Withdrawn by {}.", by.display_name);
+    if !settle(&state.db, id, WITHDRAWN, OutdatedReason::default(), Some(by), Some(&said), None).await? {
         return Ok(false);
     }
     let mut leave = "";
@@ -1804,9 +1808,9 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         }
         _ => {}
     }
-    // The copy deleted goes, as any message does; every other copy leaves its conversation too, since no one may act
-    // on it any more, but for one someone else replied to in its thread: that one stays, saying it was withdrawn, so that
-    // the replies stay with it (no one deletes another person's words by deleting a card). Settled, the request keeps
+    // Every copy leaves its conversation, the one deleted as any message does, since no one may act on it any more, but
+    // for one someone else replied to in its thread: that one stays, saying it was withdrawn, so that the replies stay
+    // with it (no one deletes another person's words by deleting a card). Settled, the request keeps
     // its record (see `cards_going`).
     let cards: Vec<(Id, Id, Option<Id>)> = {
         let conn = state.db.conn().await;
@@ -1828,7 +1832,7 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         let _gate = state.writes.lock().await;
         for &(card, channel_id, root) in &cards {
             // (Whether someone replied, read under the gate: no reply comes in between it and the removal.)
-            if card != deleted && replied_to(&state.db, card).await? {
+            if replied_to(&state.db, card).await? {
                 stays.push(card);
                 continue;
             }
@@ -2865,6 +2869,66 @@ mod tests {
         settle_about_gone(&state).await;
         assert_eq!(recorded(&state.db, other).await.unwrap().unwrap().0, "outdated");
         assert!(docked().await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_card_a_head_deletes_while_it_waits_is_withdrawn_and_its_agent_told() {
+        let data = std::env::temp_dir().join(format!("polybius-withdrawn-cards-{}", std::process::id()));
+        let (state, ada, bo, claude, general) = people(&data, true).await;
+        let place = Place { channel: general.clone(), thread_root: None, asker: bo.clone(), agent: claude.clone() };
+        let delete = |who: &User, id: Id| {
+            let (state, who) = (state.clone(), who.clone());
+            async move {
+                let named = axum::extract::Path(polybius_protocol::Named::Id(id));
+                crate::chat::delete_message(State(state), CurrentUser(who), named).await
+            }
+        };
+        // A proposal Ada deletes while it waits: withdrawn by her, its copies gone, and the agent told.
+        let proposal = propose(&state, &place, None, "Be kind.\n").await.unwrap();
+        let card = copies(&state, proposal).await[0].0;
+        delete(&ada, card).await.unwrap();
+        assert_eq!(recorded(&state.db, proposal).await.unwrap().unwrap().0, WITHDRAWN);
+        assert!(copies(&state, proposal).await.is_empty());
+        let late = decide_with(&state, &ada, proposal, true).await;
+        assert!(matches!(&late, Err(ApiError::Conflict(said)) if said.english() == "Ada withdrew it."), "{late:?}");
+        let request = format!("request {proposal}");
+        let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
+        assert!(told.said.starts_with("Ada deleted your card"), "{}", told.said);
+        // Commits held, on a card of Polybius's: its agent does not take it back; a head does, and they stay out.
+        let held = crate::work::authorship::Held {
+            channel: general.id,
+            channel_name: "general".into(),
+            branch: "claude/held".into(),
+            tip: "0".repeat(40),
+            base: "1".repeat(40),
+            landing: "main".into(),
+            asked_by: "Bo".into(),
+            asked: Some("Bo".into()),
+            author: None,
+            agent: claude.id,
+            place: None,
+            attributed_to: vec!["Dee".into()],
+            commits: Vec::new(),
+            others: 0,
+            unknown: Vec::new(),
+            unknown_asked: Vec::new(),
+            not_allowed: Vec::new(),
+            instructions: Vec::new(),
+            ahead: Vec::new(),
+            outcome: None,
+        };
+        let summary = serde_json::to_string(&held).unwrap();
+        let commits = hold_commits(&state, &place, &general, "Commits held", &summary, "Held.").await.unwrap();
+        let card = copies(&state, commits).await[0].0;
+        assert!(matches!(delete(&claude, card).await, Err(ApiError::Forbidden(_))));
+        assert_eq!(recorded(&state.db, commits).await.unwrap().unwrap().0, "pending");
+        delete(&ada, card).await.unwrap();
+        assert_eq!(recorded(&state.db, commits).await.unwrap().unwrap().0, WITHDRAWN);
+        let request = format!("request {commits}");
+        let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
+        assert!(told.said.contains("leave that branch"), "{}", told.said);
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }
