@@ -199,15 +199,26 @@ pub(crate) async fn ask(state: &AppState, place: &Place, people: &[User], asked:
     let who = if people.len() == 1 { "You are".to_owned() } else { format!("{} people are", people.len()) };
     let body = format!("{}\n{who} asked, each here: whoever answers first answers for all.", asked.body());
     let id = post_copies(state, place, people, &body, &card).await?.0;
-    // What the agent recommends starts picked, by it, on every copy: one click sends it, and any other pick replaces it.
-    let conn = state.db.conn().await;
-    for (question, asked) in asked.questions.iter().enumerate().filter(|(_, q)| !q.recommended.is_empty()) {
-        let picked = serde_json::to_string(&asked.recommended).map_err(|_| ApiError::Internal)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO request_picks (request_id, question, picked, picked_by, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (id, question as i64, picked, place.agent.id, now()),
-        )
-        .await?;
+    // What the agent recommends starts picked, by it, on every copy: one click sends it, and any other pick replaces it
+    // (one someone made already is kept). The cards went out as posted: they are told again, picked.
+    let recommended = asked.questions.iter().enumerate().filter(|(_, q)| !q.recommended.is_empty());
+    let mut picked_any = false;
+    for (question, asked) in recommended {
+        let Ok(picked) = serde_json::to_string(&asked.recommended) else { continue };
+        let conn = state.db.conn().await;
+        let kept = conn
+            .execute(
+                "INSERT OR IGNORE INTO request_picks (request_id, question, picked, picked_by, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                (id, question as i64, picked, place.agent.id, now()),
+            )
+            .await;
+        match kept {
+            Ok(_) => picked_any = true,
+            Err(e) => tracing::warn!("What the agent recommends on request {id} could not start picked: {e}"),
+        }
+    }
+    if picked_any {
+        retell(state, id).await;
     }
     Ok(id)
 }
@@ -552,18 +563,28 @@ mod tests {
         // Only who may delete it as a message: Cy's copy is the agent's, not Cy's or Bo's.
         assert!(matches!(delete_as(&cy, cys.id).await, Err(ApiError::Forbidden(_))));
         assert!(matches!(delete_as(&bo, cys.id).await, Err(ApiError::Forbidden(_) | ApiError::NotFound(_))));
-        // The agent deletes one copy: the request is withdrawn, every copy goes, and no one answers it any more.
+        // Bo replied under his copy, in its thread.
+        let bos = card_of(&state, &bo, &claude, id).await;
+        let reply = {
+            let conn = state.db.conn().await;
+            let mut row = crate::chat::NewRow::new(bos.channel_id, bo.id, "Asking Cy first.");
+            row.thread_root = Some(bos.id);
+            crate::chat::insert_message(&conn, row).await.unwrap()
+        };
+        // The agent deletes one copy: the request is withdrawn, and no one answers it any more. Cy's copy goes; Bo's
+        // stays, with his reply, saying it was withdrawn.
         delete_as(&claude, cys.id).await.unwrap();
+        let cys_direct = crate::chat::direct_of(&state.db, claude.id, cy.id).await.unwrap().unwrap();
+        let all = crate::chat::messages_in(&state.db, cys_direct.id, None, None).await.unwrap();
+        assert!(all.iter().all(|m| m.permission.is_none()), "Cy's copy gone");
+        let kept = card_of(&state, &bo, &claude, id).await;
+        assert_eq!((kept.id, kept.permission.as_ref().unwrap().state.as_str()), (bos.id, WITHDRAWN));
+        assert!(crate::chat::message_by_id(&state.db, reply).await.unwrap().is_some(), "Bo's reply stays");
         for who in [&bo, &cy] {
             let direct = crate::chat::direct_of(&state.db, claude.id, who.id).await.unwrap().unwrap();
-            let all = crate::chat::messages_in(&state.db, direct.id, None, None).await.unwrap();
-            assert!(all.iter().all(|m| m.permission.is_none()), "{}'s copy gone", who.display_name);
             assert!(waiting_in(&state, who, direct.id).await.unwrap().0.is_empty());
         }
-        assert!(matches!(
-            answer_as(&state, &bo, id, &[&[0], &[0]]).await,
-            Err(ApiError::Conflict(_) | ApiError::NotFound(_) | ApiError::Forbidden(_))
-        ));
+        assert!(matches!(answer_as(&state, &bo, id, &[&[0], &[0]]).await, Err(ApiError::Conflict(_))));
         // Its record stays, withdrawn by the agent, for its `requests`.
         let kept = late::of_agent(&state.db, claude.id, Some(id), 1).await.unwrap();
         assert_eq!((kept[0].state.as_str(), kept[0].decided_by.as_deref()), (WITHDRAWN, Some("Claude")));
@@ -583,6 +604,13 @@ mod tests {
         delete_as(&ada, third).await.unwrap();
         let kept = late::of_agent(&state.db, claude.id, Some(third), 1).await.unwrap();
         assert_eq!((kept[0].state.as_str(), kept[0].decided_by.as_deref()), (WITHDRAWN, Some("Ada")));
+        // The agent is told, as of a decision, since it was not the one who deleted it (and was not told of its own).
+        let request = format!("request {third}");
+        let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
+        assert!(told.said.starts_with("Ada deleted your card \"Lunch\" while it waited"), "{}", told.said);
+        assert_eq!((told.agent, told.wake), (claude.id, late::Wake::Yes));
+        let first = format!("request {id}");
+        assert!(!late::told_in_tests().iter().any(|t| t.said.contains(&first) && t.said.contains("deleted your card")));
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

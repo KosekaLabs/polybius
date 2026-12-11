@@ -1611,7 +1611,7 @@ pub async fn delete_message(
 ) -> ApiResult<StatusCode> {
     let id = id.id(Kind::Message);
     to_completion(async move {
-        // A card is a message: one still waiting, deleted, withdraws its request, and every copy of it goes (see
+        // A card is a message: one still waiting, deleted, withdraws its request, and its copies go (see
         // `approvals::withdraw`, which takes what deciding takes before this gate). Settled meanwhile, it is deleted
         // below as any message.
         {
@@ -1619,6 +1619,10 @@ pub async fn delete_message(
             if crate::approvals::waits(&message) {
                 may_delete(&message, &channel, &me)?;
                 if crate::approvals::withdraw(&state, &me, id).await? {
+                    return Ok(StatusCode::NO_CONTENT);
+                }
+                // (Settled meanwhile: by someone deleting another copy, this one perhaps gone with it already.)
+                if message_by_id(&state.db, id).await?.is_none() {
                     return Ok(StatusCode::NO_CONTENT);
                 }
             }
