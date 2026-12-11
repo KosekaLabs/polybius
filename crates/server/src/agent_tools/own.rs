@@ -107,13 +107,13 @@ pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value)
         .await
         .map_err(|e| format!("It could not be deleted: {e}"))?;
     let mut answer = json!({ "deleted": id, "in": said, "thread": message.thread_root });
-    // (A card still waiting as it was deleted took its request, and every copy, with it.)
+    // (A card still waiting as it was deleted took its request with it, and its other copies but those replied to.)
     if let Some(request) = message.permission.as_ref().filter(|_| crate::approvals::waits(&message)) {
         let withdrawn = crate::approvals::request_state(&state.db, request.id).await.map_err(failed)?;
         if withdrawn.as_deref() == Some("withdrawn") {
             answer["note"] = json!(format!(
-                "It was a card still waiting: request {} is withdrawn, and every copy of it left the conversations. \
-                 `requests` keeps it, as withdrawn.",
+                "It was a card still waiting: request {} is withdrawn, and its other copies left the conversations (but \
+                 one someone replied to in its thread, which stays, saying so). `requests` keeps it, as withdrawn.",
                 request.id
             ));
         }

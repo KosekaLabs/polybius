@@ -183,6 +183,15 @@ impl Asked {
 /// the work was asked, where the agent is told the answer.) Answers the request's id.
 pub(crate) async fn ask(state: &AppState, place: &Place, people: &[User], asked: &Asked) -> ApiResult<Id> {
     let summary = serde_json::to_string(asked).map_err(|_| ApiError::Internal)?;
+    // What the agent recommends starts picked, by it, on every copy as it goes out: one click sends it, and any other
+    // pick replaces it.
+    let picked = asked
+        .questions
+        .iter()
+        .enumerate()
+        .filter(|(_, question)| !question.recommended.is_empty())
+        .map(|(n, question)| Ok((n as u32, serde_json::to_string(&question.recommended).map_err(|_| ApiError::Internal)?)))
+        .collect::<ApiResult<Vec<(u32, String)>>>()?;
     let card = Card {
         kind: QUESTIONS,
         tool: "ask",
@@ -195,32 +204,11 @@ pub(crate) async fn ask(state: &AppState, place: &Place, people: &[User], asked:
         replaced_clashed: false,
         by_polybius: false,
         subject: None,
+        picked: &picked,
     };
     let who = if people.len() == 1 { "You are".to_owned() } else { format!("{} people are", people.len()) };
     let body = format!("{}\n{who} asked, each here: whoever answers first answers for all.", asked.body());
-    let id = post_copies(state, place, people, &body, &card).await?.0;
-    // What the agent recommends starts picked, by it, on every copy: one click sends it, and any other pick replaces it
-    // (one someone made already is kept). The cards went out as posted: they are told again, picked.
-    let recommended = asked.questions.iter().enumerate().filter(|(_, q)| !q.recommended.is_empty());
-    let mut picked_any = false;
-    for (question, asked) in recommended {
-        let Ok(picked) = serde_json::to_string(&asked.recommended) else { continue };
-        let conn = state.db.conn().await;
-        let kept = conn
-            .execute(
-                "INSERT OR IGNORE INTO request_picks (request_id, question, picked, picked_by, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                (id, question as i64, picked, place.agent.id, now()),
-            )
-            .await;
-        match kept {
-            Ok(_) => picked_any = true,
-            Err(e) => tracing::warn!("What the agent recommends on request {id} could not start picked: {e}"),
-        }
-    }
-    if picked_any {
-        retell(state, id).await;
-    }
-    Ok(id)
+    Ok(post_copies(state, place, people, &body, &card).await?.0)
 }
 
 /// The questions a card shows, from its summary (their picks filled in after, see `fill_picked`).

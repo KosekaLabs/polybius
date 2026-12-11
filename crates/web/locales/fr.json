@@ -2528,7 +2528,7 @@
 	"Withdrawn": "Retirée",
 	"Withdrawn by {name}{when}.": "Retirée par {name}{when}.",
 	"Recommended": "Recommandée",
-	"Delete this card? Its request is withdrawn: every copy of it goes, and no one can answer it any more.": "Supprimer cette carte ? Sa demande est retirée : chacune de ses copies disparaît, et plus personne ne peut y répondre.",
+	"Delete this card? Its request is withdrawn, no one can answer it any more, and its thread's replies go with it.": "Supprimer cette carte ? Sa demande est retirée, plus personne ne peut y répondre, et les réponses de son fil disparaissent avec elle.",
 	"Waiting for you. It stays here, at the end of the conversation, until it is decided.": "En attente de vous. La demande reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée.",
 	"Waiting for {names}. It stays here, at the end of the conversation, until one of them decides, for all.": "En attente de {names}. La demande reste ici, à la fin de la conversation, jusqu’à ce que l’un d’eux décide, pour tous.",
 	"Waiting for {name}. It stays here, at the end of the conversation, until it is decided.": "En attente de {name}. La demande reste ici, à la fin de la conversation, jusqu’à ce qu’elle soit décidée.",

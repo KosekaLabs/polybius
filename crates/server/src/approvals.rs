@@ -226,6 +226,9 @@ struct Card<'a> {
     replaced_clashed: bool,
     by_polybius: bool,
     subject: Option<Id>,
+    /// Answers picked from the start (questions an agent recommends answers to): each question's, as kept in
+    /// `request_picks`, by the agent, written with the first card so that every copy goes out showing them.
+    picked: &'a [(u32, String)],
 }
 
 /// How many lines a proposal adds and removes, as its card says it.
@@ -312,6 +315,7 @@ pub(crate) async fn propose_locked(
         replaced_clashed: replaced.clashed,
         by_polybius: false,
         subject: None,
+        picked: &[],
     };
     let body = format!(
         "May I {}?{}{}{}",
@@ -376,6 +380,7 @@ pub(crate) async fn propose_for_channel_locked(
         replaced_clashed: replaced.clashed,
         by_polybius: false,
         subject: Some(channel.id),
+        picked: &[],
     };
     let body = format!(
         "May I {}?{}{}{}",
@@ -493,6 +498,7 @@ pub async fn hold_commits(
         replaced_clashed: false,
         by_polybius: true,
         subject: Some(channel.id),
+        picked: &[],
     };
     let body = format!("{text}{}", asked_each(None));
     Ok(post_copies(state, place, &heads_asked(&state.db).await?, &body, &card).await?.0)
@@ -523,6 +529,7 @@ pub async fn hold_instructions_commits(
         replaced_clashed: false,
         by_polybius: true,
         subject: Some(channel.id),
+        picked: &[],
     };
     let body = format!("{text}{}", asked_each(Some(channel)));
     Ok(post_copies(state, place, &leads_and_heads(&state.db, channel).await?, &body, &card).await?.0)
@@ -626,6 +633,15 @@ async fn record(state: &AppState, channel: &Channel, asked: &Place, body: &str, 
                 (message_id, base, content),
             )
             .await?;
+        }
+        if of.is_none() {
+            for (question, picked) in card.picked {
+                conn.execute(
+                    "INSERT INTO request_picks (request_id, question, picked, picked_by, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    (message_id, i64::from(*question), picked.as_str(), agent.id, created),
+                )
+                .await?;
+            }
         }
         message_id
     };
@@ -1789,30 +1805,30 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         _ => {}
     }
     // The copy deleted goes, as any message does; every other copy leaves its conversation too, since no one may act
-    // on it any more, but for one someone replied to in its thread: that one stays, saying it was withdrawn, so that
+    // on it any more, but for one someone else replied to in its thread: that one stays, saying it was withdrawn, so that
     // the replies stay with it (no one deletes another person's words by deleting a card). Settled, the request keeps
     // its record (see `cards_going`).
-    let cards: Vec<(Id, Id, Option<Id>, bool)> = {
+    let cards: Vec<(Id, Id, Option<Id>)> = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
-                "SELECT r.message_id, m.channel_id, m.thread_root,
-                        EXISTS (SELECT 1 FROM messages t WHERE t.thread_root = r.message_id)
-                 FROM agent_requests r JOIN messages m ON m.id = r.message_id WHERE r.request_id = ?1",
+                "SELECT r.message_id, m.channel_id, m.thread_root FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                 WHERE r.request_id = ?1",
                 [id],
             )
             .await?;
         let mut cards = Vec::new();
         while let Some(row) = rows.next().await? {
-            cards.push((row.id(0)?, row.id(1)?, row.id_if_any(2)?, row.get::<i64>(3)? != 0));
+            cards.push((row.id(0)?, row.id(1)?, row.id_if_any(2)?));
         }
         cards
     };
     let (mut gone, mut stays) = (0, Vec::new());
     {
         let _gate = state.writes.lock().await;
-        for &(card, channel_id, root, replied) in &cards {
-            if replied && card != deleted {
+        for &(card, channel_id, root) in &cards {
+            // (Whether someone replied, read under the gate: no reply comes in between it and the removal.)
+            if card != deleted && replied_to(&state.db, card).await? {
                 stays.push(card);
                 continue;
             }
@@ -1852,6 +1868,19 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
     );
     late::note(state, id, &told, late::Wake::Yes).await;
     Ok(true)
+}
+
+/// Whether someone other than its agent replied to the card `card` in its thread.
+async fn replied_to(db: &Db, card: Id) -> ApiResult<bool> {
+    let conn = db.conn().await;
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM messages t JOIN messages m ON m.id = t.thread_root
+             WHERE t.thread_root = ?1 AND t.author_id <> m.author_id LIMIT 1",
+            [card],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// Settles, as outdated, every request still waiting about a channel that is no longer there: a proposal for its

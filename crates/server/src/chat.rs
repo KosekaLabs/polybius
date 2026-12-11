@@ -1618,10 +1618,13 @@ pub async fn delete_message(
             let (message, channel) = accessible_message(&state.db, id, &me).await?;
             if crate::approvals::waits(&message) {
                 may_delete(&message, &channel, &me)?;
-                if crate::approvals::withdraw(&state, &me, id).await? {
-                    return Ok(StatusCode::NO_CONTENT);
+                // (Settled meanwhile, by someone deleting another copy: this one perhaps gone with it already, its
+                // request then not found by it.)
+                match crate::approvals::withdraw(&state, &me, id).await {
+                    Ok(true) => return Ok(StatusCode::NO_CONTENT),
+                    Ok(false) | Err(ApiError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
                 }
-                // (Settled meanwhile: by someone deleting another copy, this one perhaps gone with it already.)
                 if message_by_id(&state.db, id).await?.is_none() {
                     return Ok(StatusCode::NO_CONTENT);
                 }

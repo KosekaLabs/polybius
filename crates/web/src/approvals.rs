@@ -188,8 +188,8 @@ fn waiting_state() -> (&'static str, &'static str, &'static str) {
     ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting"))
 }
 
-/// A withdrawn request's state, as every kind of card shows it (its cards leave the conversations as it is withdrawn:
-/// only a copy shown before that says it).
+/// A withdrawn request's state, as every kind of card shows it: a copy someone replied to in its thread stays, saying
+/// it, when its request is withdrawn (the others leave their conversations).
 fn withdrawn_state() -> (&'static str, &'static str, &'static str) {
     ("pull-state closed", "undo-left", tr("Withdrawn"))
 }
