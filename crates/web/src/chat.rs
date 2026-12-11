@@ -675,7 +675,14 @@ fn message_view(
         });
     };
     let delete = move |_| {
-        let confirmed = crate::ui::confirm(tr("Delete this message? Its thread's replies go with it."));
+        // (A card still waiting, deleted, withdraws its request: every copy of it goes.)
+        let waiting = current.with_untracked(|m| m.as_ref().is_some_and(store::waits));
+        let asked = if waiting {
+            tr("Delete this card? Its request is withdrawn: every copy of it goes, and no one can answer it any more.")
+        } else {
+            tr("Delete this message? Its thread's replies go with it.")
+        };
+        let confirmed = crate::ui::confirm(asked);
         if confirmed {
             spawn_local(async move {
                 if let Err(e) = api::delete::<()>(&format!("/api/messages/{id}")).await {

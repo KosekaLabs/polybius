@@ -3433,8 +3433,8 @@ async function steps(page) {
 							targets: ["Ada Lovelace", "Bo Builder"],
 							waits_on_you: !answered,
 							questions: [
-								{text: "Which format?", choices: ["PDF", "Markdown"], multiple: false, picked: answered ? [1] : []},
-								{text: "To whom?", choices: ["The team", "The heads", "Only me"], multiple: true, picked: answered ? [0, 2] : [1]},
+								{text: "Which format?", choices: ["PDF", "Markdown", "Markdown, every table and picture kept where it stands, with a short summary at the top of each section so that it reads well on a phone, and the sources listed at the end"], multiple: false, picked: answered ? [1] : [], recommended: []},
+								{text: "To whom?", choices: ["The team", "The heads", "Only me"], multiple: true, picked: answered ? [0, 2] : [1], recommended: [1]},
 							],
 							may_decide: !answered,
 						}
@@ -3685,9 +3685,39 @@ async function steps(page) {
 			assert.ok(docked.afterEverything, "the dock comes after every message")
 			assert.equal(docked.once, 1, "the card shows once, docked, not also at its moment")
 			assert.equal(docked.state, "Waiting")
-			assert.deepEqual(docked.pressed, ["false", "false", "false", "true", "false"], "the pick kept earlier shows again")
+			assert.deepEqual(docked.pressed, ["false", "false", "false", "false", "true", "false"], "the pick kept earlier shows again")
 			assert.equal(docked.send, true, "Send waits until every question has an answer")
 			assert.ok(docked.text.includes("Waiting for Ada Lovelace and Bo Builder."), "it says whom it waits for")
+			// Its state's tag stands alone in its top-left corner, the title below it; its answers line up, one under
+			// another, each the card's width, a long one wrapping inside its own shape; and the one its agent
+			// recommends says so. The same at a phone's width.
+			const laidOut = async (width) => page.eval(`(() => {
+				const card = document.querySelector(${JSON.stringify(dockCard)})
+				card.style.width = ${JSON.stringify(width)}
+				const box = (e) => e.getBoundingClientRect()
+				const c = box(card), pill = box(card.querySelector(".card-head > .pull-state")), title = box(card.querySelector(".card-head > .card-title"))
+				const buttons = [...card.querySelectorAll(".answer-choices .btn-option")]
+				const options = buttons.map(box)
+				const long = buttons.find((b) => b.textContent.includes("every table"))
+				const recommended = buttons.filter((b) => b.querySelector(".pull-state"))
+				const said = {
+					pillAbove: pill.bottom <= title.top + 0.5,
+					pillCorner: Math.abs(pill.left - c.left - parseFloat(getComputedStyle(card).paddingLeft)) < 1,
+					edges: options.every((o) => Math.abs(o.left - options[0].left) < 1 && Math.abs(o.right - options[0].right) < 1),
+					inside: options.every((o) => o.left >= c.left - 0.5 && o.right <= c.right + 0.5) && card.scrollWidth <= card.clientWidth,
+					lines: Math.round((box(long).height - parseFloat(getComputedStyle(long).paddingTop) - parseFloat(getComputedStyle(long).paddingBottom)) / parseFloat(getComputedStyle(long).lineHeight)),
+					recommended: recommended.map((b) => [b.querySelector("span.min-w-0").textContent.trim(), b.querySelector(".pull-state").textContent.trim()]),
+				}
+				card.style.width = ""
+				return said
+			})()`)
+			for (const width of ["", "300px"]) {
+				const said = await laidOut(width)
+				assert.ok(said.pillAbove && said.pillCorner, `the state's tag alone in the top-left corner, above the title (${width || "wide"}): ${JSON.stringify(said)}`)
+				assert.ok(said.edges && said.inside, `the answers line up inside the card (${width || "wide"}): ${JSON.stringify(said)}`)
+				assert.ok(said.lines >= 2, `a long answer wraps onto several lines (${width || "wide"}): ${said.lines}`)
+				assert.deepEqual(said.recommended, [["The heads", "Recommended"]], "the recommended answer is marked")
+			}
 			await sleep(250)
 			await mark(`${dockCard} .answer-choices .btn-option`, "Markdown", "choice")
 			await page.click('[data-e2e="choice"]')
@@ -3697,11 +3727,12 @@ async function steps(page) {
 			await page.click('[data-e2e="choice"]')
 			await mark(`${dockCard} .answer-choices .btn-option`, "Only me", "choice")
 			await page.click('[data-e2e="choice"]')
-			await mark(`${dockCard} .answer-choices .btn-option`, "The heads", "choice")
+			// (Its words alone: the recommended answer carries its mark beside them.)
+			await mark(`${dockCard} .answer-choices .btn-option > span.min-w-0`, "The heads", "choice")
 			await page.click('[data-e2e="choice"]')
 			assert.deepEqual(
 				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choices .btn-option")})].map((b) => b.getAttribute("aria-pressed"))`),
-				["false", "true", "true", "false", "true"],
+				["false", "true", "false", "true", "false", "true"],
 				"each pick shows at once, before the server takes it",
 			)
 			await page.until(
@@ -3714,7 +3745,7 @@ async function steps(page) {
 			assert.equal(await page.eval(`sessionStorage.getItem("e2e-picks-overlap")`), null, "never two picks of one question on their way at once")
 			assert.deepEqual(
 				await page.eval(`[...document.querySelectorAll(${JSON.stringify(dockCard + " .answer-choices .btn-option")})].map((b) => b.getAttribute("aria-pressed"))`),
-				["false", "true", "true", "false", "true"],
+				["false", "true", "false", "true", "false", "true"],
 				"the server's answers to earlier picks leave the latest showing",
 			)
 			await page.click(`${dockCard} button.btn-primary`)
@@ -3731,7 +3762,7 @@ async function steps(page) {
 				}
 			})()`)
 			assert.ok(settled.text.includes("Answered by Ada Lovelace"), "it says who answered")
-			assert.deepEqual(settled.pressed, ["false", "true", "true", "false", "true"], "and what was picked")
+			assert.deepEqual(settled.pressed, ["false", "true", "false", "true", "false", "true"], "and what was picked")
 			assert.ok(settled.disabled && !settled.send, "an answered card takes no more picks")
 		} finally {
 			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards"); for (const k of ["e2e-question-card", "e2e-question-answered", "e2e-picks", "e2e-picks-flying", "e2e-picks-overlap", "e2e-answers"]) sessionStorage.removeItem(k)`)

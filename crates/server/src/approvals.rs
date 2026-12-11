@@ -175,6 +175,9 @@ const REPLACED: &str = "replaced";
 /// The outcome of questions once one of their people answered them.
 const ANSWERED: &str = "answered";
 
+/// The outcome of a request its agent took back while it waited (see `withdraw`).
+const WITHDRAWN: &str = "withdrawn";
+
 /// Who decides a card, as it says: the workspace's heads (the workspace's instructions, commits held for their
 /// authorship), the channel's leads and the heads (a channel's instructions, commits held for changing them), or the
 /// people asked (questions). (Cards from before heads say `admin`: their kind tells them apart.)
@@ -969,6 +972,11 @@ impl Standings {
     }
 }
 
+/// How the request `id` stands now (`pending`, `answered`, `withdrawn`…), if it is kept.
+pub(crate) async fn request_state(db: &Db, id: Id) -> ApiResult<Option<String>> {
+    Ok(recorded(db, id).await?.map(|(state, _)| state))
+}
+
 /// The request `id` is a card of (or is), by its own id, if there is one.
 pub(crate) async fn request_of(db: &Db, id: Id) -> ApiResult<Option<Id>> {
     Ok(resolve(db, id).await?.map(|found| found.request))
@@ -1141,8 +1149,8 @@ pub async fn attach(db: &Db, messages: &mut [Message]) -> ApiResult<()> {
 /// stays (a copy in another conversation, which still shows it). A settled request's last card leaves its row, its
 /// message gone, as the request's record: what became of it, who decided or answered it and when, and what was
 /// answered, for the agent's `requests`. A request still waiting keeps no row without a card, since nothing would
-/// show it to decide: it goes whole, with its proposal and the answers picked on it. (People delete no card still
-/// waiting, nor a thread holding one: see `kept_while_waiting`.)
+/// show it to decide: it goes whole, with its proposal and the answers picked on it. (A card still waiting is deleted
+/// only by withdrawing its request first, which settles it: see `withdraw`; and no thread holding one is deleted.)
 pub(crate) fn cards_going(messages: &str) -> [String; 3] {
     let gone_whole = format!(
         "SELECT r.request_id FROM agent_requests r WHERE r.message_id IN ({messages}) AND r.state = 'pending'
@@ -1160,21 +1168,27 @@ pub(crate) fn cards_going(messages: &str) -> [String; 3] {
     ]
 }
 
-/// Refuses to delete or edit `message` if it is the card of a request still waiting, whoever asks (a head included):
-/// each of its copies is the request's, and the way to settle it is to decide or answer it, which every copy then shows.
+/// Refuses to edit `message` if it is the card of a request still waiting, whoever asks (a head included): each of its
+/// copies is the request's, and it is settled by a decision or an answer, which every copy then shows, or withdrawn by
+/// deleting it (see `withdraw`).
 pub(crate) fn kept_while_waiting(message: &Message) -> ApiResult<()> {
-    if message.permission.as_ref().is_some_and(|request| request.state == "pending") {
+    if waits(message) {
         return Err(ApiError::Conflict(
-            "This card still waits for a decision or an answer, so it can be neither deleted nor edited: deciding or \
-             answering it settles it."
+            "This card still waits for a decision or an answer, so it cannot be edited: deciding or answering it \
+             settles it, and deleting it withdraws it."
                 .into(),
         ));
     }
     Ok(())
 }
 
+/// Whether `message` is the card of a request still waiting.
+pub(crate) fn waits(message: &Message) -> bool {
+    message.permission.as_ref().is_some_and(|request| request.state == "pending")
+}
+
 /// Refuses to delete the thread the message `root` begins (its replies go with it) while one of its replies is the card
-/// of a request still waiting, as `kept_while_waiting` refuses for the card itself.
+/// of a request still waiting: that card is deleted on its own, which withdraws it (see `withdraw`).
 pub(crate) async fn kept_while_waiting_in(db: &Db, root: Id) -> ApiResult<()> {
     let conn = db.conn().await;
     let mut rows = conn
@@ -1187,7 +1201,7 @@ pub(crate) async fn kept_while_waiting_in(db: &Db, root: Id) -> ApiResult<()> {
     if rows.next().await?.is_some() {
         return Err(ApiError::Conflict(
             "A card in this thread still waits for a decision or an answer, so the thread cannot be deleted: deciding or \
-             answering it settles it."
+             answering it settles it, and deleting the card itself withdraws it."
                 .into(),
         ));
     }
@@ -1385,6 +1399,7 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
         Ok(Some((state, Some(by)))) if state == "allowed" => words("{name} approved it already.").with("name", by),
         Ok(Some((state, Some(by)))) if state == "denied" => words("{name} denied it already.").with("name", by),
         Ok(Some((state, Some(by)))) if state == ANSWERED => words("{name} answered it already.").with("name", by),
+        Ok(Some((state, Some(by)))) if state == WITHDRAWN => words("{name} withdrew it.").with("name", by),
         Ok(Some((state, _))) if state == REPLACED => words("A newer proposal for the same file replaced it."),
         Ok(Some((state, _))) if state == "outdated" => match outdated_reason(db, id).await {
             Ok(OutdatedReason::Changed) => words(
@@ -1732,6 +1747,81 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
         return Err(outdated());
     }
     card_for(state, id, me).await
+}
+
+/// A card is a message: deleting a copy of one that still waits withdraws its request (`chat::delete_message`, for
+/// whoever may delete that copy: its agent, or a head, checked already). The request `id` (any of its cards, or itself)
+/// is settled as withdrawn, by `by`, and keeps its record (`requests`); every copy of its card leaves the conversation
+/// it was in, for everyone, as a message deleted does, since none of its people may act on it any more; commits held
+/// on it stay on their branch, as denied ones do. Answers whether it withdrew it: not when it no longer waits (decided
+/// or answered meanwhile), its copy then deleted as any message.
+pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<bool> {
+    let found = resolve(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This request does not exist.".into()))?;
+    let (id, kind) = (found.request, found.kind);
+    // (One decision at a time, as one deciding it now would take: whichever comes first settles it. These are taken
+    // before the gate on writes, as deciding takes them.)
+    let _proposals = PROPOSALS.lock().await;
+    let _held = HELD_COMMITS.lock().await;
+    let summary = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(format!("SELECT r.summary FROM agent_requests r WHERE r.request_id = ?1 AND {ONE_CARD}"), [id])
+            .await?;
+        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
+        row.get::<String>(0)?
+    };
+    if !settle(&state.db, id, WITHDRAWN, OutdatedReason::default(), Some(by), None, None).await? {
+        return Ok(false);
+    }
+    match kind.as_str() {
+        AUTHORSHIP | CHANNEL_COMMITS => {
+            if let Ok(held) = serde_json::from_str::<crate::work::authorship::Held>(&summary) {
+                crate::work::authorship::deny(state, &held).await;
+            }
+        }
+        QUESTIONS => {
+            let conn = state.db.conn().await;
+            conn.execute("DELETE FROM request_picks WHERE request_id = ?1", [id]).await?;
+        }
+        _ => {}
+    }
+    // Every copy leaves its conversation (settled, the request keeps its record: see `cards_going`).
+    let cards: Vec<(Id, Id, Option<Id>)> = {
+        let conn = state.db.conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT r.message_id, m.channel_id, m.thread_root FROM agent_requests r JOIN messages m ON m.id = r.message_id
+                 WHERE r.request_id = ?1",
+                [id],
+            )
+            .await?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next().await? {
+            cards.push((row.id(0)?, row.id(1)?, row.id_if_any(2)?));
+        }
+        cards
+    };
+    {
+        let _gate = state.writes.lock().await;
+        for &(card, channel_id, root) in &cards {
+            crate::chat::remove_message(&state.db, &state.layout.files(), card).await?;
+            // (A card in a thread: the thread's first message goes with it, its replies counted anew.)
+            let root = match root {
+                Some(root) => crate::chat::message_by_id(&state.db, root).await?,
+                None => None,
+            };
+            if let Some(channel) = crate::chat::channel_by_id(&state.db, channel_id).await? {
+                state.live.send(
+                    crate::chat::audience(&channel),
+                    polybius_protocol::Event::MessageDeleted { channel_id, id: card, root },
+                );
+            }
+        }
+    }
+    tracing::info!("{} withdrew request {id} ({kind}), deleting its {} card(s)", by.username, cards.len());
+    let about = subject(&state.db, id, &kind).await.ok().flatten();
+    write_down(state, about.as_ref(), by, format!("{} withdrew card {id} ({kind}), deleting it.", by.display_name)).await;
+    Ok(true)
 }
 
 /// Settles, as outdated, every request still waiting about a channel that is no longer there: a proposal for its
@@ -2455,7 +2545,7 @@ mod tests {
         // Cards read in the conversation say so too, as its person sees them.
         let read = crate::chat::messages_in(&state.db, adas.channel_id, None, None).await.unwrap();
         assert!(read.iter().filter_map(|m| m.permission.as_ref()).all(|p| p.waits_on_you));
-        // While it waits, neither the agent nor a head deletes it, and the agent does not edit it.
+        // While it waits, the agent does not edit it (deleting it withdraws it: see the questions' tests).
         let delete = |who: &User, id: Id| {
             let (state, who) = (state.clone(), who.clone());
             async move {
@@ -2463,13 +2553,11 @@ mod tests {
                 crate::chat::delete_message(State(state), CurrentUser(who), named).await
             }
         };
-        assert!(matches!(delete(&claude, cards[0].0).await, Err(ApiError::Conflict(_))));
-        assert!(matches!(delete(&ada, cards[0].0).await, Err(ApiError::Conflict(_))));
         let form = polybius_protocol::EditMessage { body: "No.".into(), attachments: Vec::new(), remove: Vec::new() };
         let named = axum::extract::Path(polybius_protocol::Named::Id(cards[0].0));
         let edited = crate::chat::edit_message(State(state.clone()), CurrentUser(claude.clone()), named, Json(form)).await;
         assert!(matches!(edited, Err(ApiError::Conflict(_))));
-        // Decided, once: the log says who decided it, once, and it waits on no one; the agent may take it back now.
+        // Decided, once: the log says who decided it, once, and it waits on no one; the agent deletes it as any message.
         let _decided = decide_with(&state, &cy, id, true).await.unwrap();
         assert!(matches!(decide_with(&state, &ada, id, false).await, Err(ApiError::Conflict(_))));
         let span = crate::logbook::Span { from: 0, to: crate::db::now() + 1000, kinds: &[], last: 100 };

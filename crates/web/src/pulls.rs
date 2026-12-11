@@ -860,13 +860,13 @@ fn commit_line(store: Store, commit: polybius_protocol::CommitSummary) -> View {
     }
 }
 
-/// The head of a card in the conversation (a pull request's, an agent's request's): its title, and the tag of its
-/// state beside it.
+/// The head of a card in the conversation (a pull request's, an agent's request's): the tag of its state alone in its
+/// top-left corner, and its title below, the whole width of the card to itself.
 pub fn card_head(title: String, state_tag: View) -> View {
     view! {
-        div(class="flex flex-wrap items-center gap-1") {
-            span(class="card-title min-w-0 flex-1 text-[15px] font-semibold leading-snug") { (title) }
+        div(class="card-head") {
             (state_tag)
+            span(class="card-title text-[15px] font-semibold leading-snug") { (title) }
         }
     }
 }

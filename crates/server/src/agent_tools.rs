@@ -1310,9 +1310,35 @@ async fn ask(state: &AppState, caller: &Caller, calls: &Calls, arguments: &Value
             people.push(person);
         }
     }
-    let questions: Vec<Question> = serde_json::from_value(arguments["questions"].clone()).map_err(|_| {
-        "`questions` is a list of questions, each {\"text\": \"...\", \"choices\": [\"...\", \"...\"], \"multiple\": false}.".to_owned()
+    /// A question as the agent gives it: what it recommends named by the answers' own words.
+    #[derive(serde::Deserialize)]
+    struct Given {
+        text: String,
+        choices: Vec<String>,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        recommended: Vec<String>,
+    }
+    let given: Vec<Given> = serde_json::from_value(arguments["questions"].clone()).map_err(|_| {
+        "`questions` is a list of questions, each {\"text\": \"...\", \"choices\": [\"...\", \"...\"], \"multiple\": false, \
+         \"recommended\": [\"...\"]}.".to_owned()
     })?;
+    let mut questions = Vec::with_capacity(given.len());
+    for (i, q) in given.into_iter().enumerate() {
+        let mut recommended = Vec::with_capacity(q.recommended.len());
+        for named in &q.recommended {
+            let Some(at) = q.choices.iter().position(|c| c.trim() == named.trim()) else {
+                return Err(format!(
+                    "Question {}'s `recommended` names \"{}\", which is not one of its `choices`: give it exactly as a choice is written.",
+                    i + 1,
+                    named.trim()
+                ));
+            };
+            recommended.push(at as u32);
+        }
+        questions.push(Question { text: q.text, choices: q.choices, multiple: q.multiple, recommended });
+    }
     let asked = Asked { title: arguments["title"].as_str().unwrap_or_default().trim().to_owned(), questions };
     if let Some(refused) = asked.refused() {
         return Err(refused);
@@ -2468,7 +2494,8 @@ fn workspace_listing() -> Value {
             "name": "delete",
             "description": "Deletes a message of yours, with its files: one posted by mistake, or in the wrong place. \
                 A thread's first message only if no one else replied in it (their replies would go with it): edit it \
-                instead. Only your own messages.",
+                instead. A card of yours still waiting, deleted, withdraws its request: every copy goes. Only your own \
+                messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2507,6 +2534,9 @@ fn workspace_listing() -> Value {
                                 answers (at least two)." },
                             "multiple": { "type": "boolean", "description": "true: more than one may be picked. \
                                 false if not given." },
+                            "recommended": { "type": "array", "items": { "type": "string" }, "description": "The \
+                                choices you recommend, each exactly as written in `choices` (one at most unless \
+                                `multiple`): marked as such, and picked to start with." },
                         },
                         "required": ["text", "choices"],
                     } },
@@ -3991,6 +4021,10 @@ pub(crate) mod tests {
         refused(json!({ "to": ["@cy"], "title": " ", "questions": lunch }), "`title`").await;
         refused(json!({ "to": ["@cy"], "title": "Lunch", "questions": "Where?" }), "`questions` is a list").await;
         refused(json!({ "to": ["@cy"], "title": "Lunch", "questions": [{ "text": "Where?", "choices": ["Here"] }] }), "between 2").await;
+        let unknown = json!([{ "text": "Where?", "choices": ["Here", "There"], "recommended": ["Elsewhere"] }]);
+        refused(json!({ "to": ["@cy"], "title": "Lunch", "questions": unknown }), "not one of its `choices`").await;
+        let two = json!([{ "text": "Where?", "choices": ["Here", "There"], "recommended": ["Here", "There"] }]);
+        refused(json!({ "to": ["@cy"], "title": "Lunch", "questions": two }), "recommend one at most").await;
         // Asked of Cy and Ada (Cy twice is Cy once): a card in each one's conversation with the agent.
         let asked = ask(json!({ "to": ["@cy", "@ada", "@CY"], "title": "Lunch", "questions": lunch })).await.unwrap();
         assert_eq!(asked["targets"], json!(["@cy", "@ada"]));
@@ -4024,6 +4058,23 @@ pub(crate) mod tests {
         assert_eq!(shown["answer"], json!([{ "question": 0, "picked": ["Here"] }, { "question": 1, "picked": ["Ada", "Bo"] }]));
         let sent = call(&state, &working, &calls, "post", &json!({ "to": "@cy", "text": "Thanks." })).await.unwrap();
         assert!(sent.get("note").is_none(), "{sent}");
+        // What it recommends, named by the answers' own words, is marked and picked to start with.
+        let recommending = json!([
+            { "text": "Where?", "choices": ["Here", "There"], "recommended": [" There "] },
+            { "text": "With?", "choices": ["Ada", "Bo"], "multiple": true, "recommended": ["Ada", "Bo"] },
+        ]);
+        let asked = ask(json!({ "to": ["@cy"], "title": "Dinner", "questions": recommending })).await.unwrap();
+        let second = id_of(&asked["request"]);
+        let shown = call(&state, &working, &calls, "requests", &json!({ "request": second })).await.unwrap();
+        assert_eq!(shown["requests"][0]["picked_so_far"], json!([
+            { "question": 0, "picked": ["There"], "by": "Claude" },
+            { "question": 1, "picked": ["Ada", "Bo"], "by": "Claude" },
+        ]));
+        // Its card deleted while it waits, it is withdrawn: every copy goes, and `requests` says so.
+        let deleted = call(&state, &working, &calls, "delete", &json!({ "message": second })).await.unwrap();
+        assert!(deleted["note"].as_str().is_some_and(|n| n.contains("withdrawn")), "{deleted}");
+        let shown = call(&state, &working, &calls, "requests", &json!({ "request": second })).await.unwrap();
+        assert_eq!(shown["requests"][0]["state"], "withdrawn");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

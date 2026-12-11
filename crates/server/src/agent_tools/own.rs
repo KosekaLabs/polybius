@@ -106,7 +106,19 @@ pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value)
     crate::chat::delete_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(polybius_protocol::Named::Id(id)))
         .await
         .map_err(|e| format!("It could not be deleted: {e}"))?;
-    Ok(json!({ "deleted": id, "in": said, "thread": message.thread_root }))
+    let mut answer = json!({ "deleted": id, "in": said, "thread": message.thread_root });
+    // (A card still waiting as it was deleted took its request, and every copy, with it.)
+    if let Some(request) = message.permission.as_ref().filter(|_| crate::approvals::waits(&message)) {
+        let withdrawn = crate::approvals::request_state(&state.db, request.id).await.map_err(failed)?;
+        if withdrawn.as_deref() == Some("withdrawn") {
+            answer["note"] = json!(format!(
+                "It was a card still waiting: request {} is withdrawn, and every copy of it left the conversations. \
+                 `requests` keeps it, as withdrawn.",
+                request.id
+            ));
+        }
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]

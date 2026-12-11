@@ -1611,14 +1611,21 @@ pub async fn delete_message(
 ) -> ApiResult<StatusCode> {
     let id = id.id(Kind::Message);
     to_completion(async move {
+        // A card is a message: one still waiting, deleted, withdraws its request, and every copy of it goes (see
+        // `approvals::withdraw`, which takes what deciding takes before this gate). Settled meanwhile, it is deleted
+        // below as any message.
+        {
+            let (message, channel) = accessible_message(&state.db, id, &me).await?;
+            if crate::approvals::waits(&message) {
+                may_delete(&message, &channel, &me)?;
+                if crate::approvals::withdraw(&state, &me, id).await? {
+                    return Ok(StatusCode::NO_CONTENT);
+                }
+            }
+        }
         let _gate = state.writes.lock().await;
         let (message, channel) = accessible_message(&state.db, id, &me).await?;
-        let moderates = access::may(&Standing::of(&me), Act::Moderate, Some(&channel));
-        if message.author_id != me.id && !moderates {
-            return Err(ApiError::Forbidden(
-                "Only its author, the channel's leads and the workspace's heads can delete a message.".into(),
-            ));
-        }
+        let moderates = may_delete(&message, &channel, &me)?;
         // A push is the channel's record of what happened to its code: only its leads, or a head, remove it.
         if message.push.is_some() && !moderates {
             return Err(ApiError::Forbidden(
@@ -1629,7 +1636,6 @@ pub async fn delete_message(
         if message.pull.is_some() {
             return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
         }
-        crate::approvals::kept_while_waiting(&message)?;
         crate::approvals::kept_while_waiting_in(&state.db, id).await?;
         remove_message(&state.db, &state.layout.files(), id).await?;
         let root = match message.thread_root {
@@ -1640,6 +1646,18 @@ pub async fn delete_message(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+/// Whether `me` may delete `message` (in `channel`): its author, the channel's leads and the workspace's heads. Answers
+/// whether `me` moderates there (more is theirs to delete: a push).
+fn may_delete(message: &Message, channel: &Channel, me: &User) -> ApiResult<bool> {
+    let moderates = access::may(&Standing::of(me), Act::Moderate, Some(channel));
+    if message.author_id != me.id && !moderates {
+        return Err(ApiError::Forbidden(
+            "Only its author, the channel's leads and the workspace's heads can delete a message.".into(),
+        ));
+    }
+    Ok(moderates)
 }
 
 /// Removes the message `id` from the database `db` (the files of `files` holding its attachments), with the replies of

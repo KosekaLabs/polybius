@@ -1242,12 +1242,30 @@
 	   however long, wrap onto as many lines as they need. One that stays on or off shows it as every toggle does
 	   (`btn-toggle`). */
 	.btn-option {
+		flex-shrink: 1;
+		justify-content: flex-start;
+		align-items: flex-start;
+		max-width: 100%;
 		height: auto;
 		min-height: 1.875rem;
-		padding-block: var(--space-1-3);
+		padding-block: var(--space-1-2);
+		border-radius: calc(var(--radius) - var(--space));
+		line-height: 1.25rem;
 		text-align: left;
 		white-space: normal;
 		overflow-wrap: anywhere;
+	}
+
+	/* (Its icon and its tag stand by its first line, however many it takes; one line, it is a pill, its rounding
+	   capped at half its height; several, it is rounded as a card's inner shapes are.) */
+	.btn-option > .icon {
+		margin-block: calc((1.25rem - 1rem) / 2);
+	}
+
+	.btn-option > .pull-state {
+		margin-inline-start: auto;
+		padding-block: 0;
+		line-height: 1.25rem;
 	}
 
 	.btn-primary {
@@ -5735,10 +5753,19 @@
 		gap: var(--space-1-3);
 	}
 
+	/* Its answers, one under another, each the card's width: their edges line up, and a long one wraps in its own. */
 	.answer-choices {
-		display: flex;
-		flex-wrap: wrap;
-		gap: var(--space-1-3);
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--space-1-2);
+	}
+
+	/* A card's head: the tag of its state alone in the top-left corner, its title below, the card's width to itself. */
+	.card-head {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		justify-items: start;
+		gap: var(--space-1-2);
 	}
 
 	.pull-state {

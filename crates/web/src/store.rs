@@ -1521,7 +1521,15 @@ impl Store {
         });
         if let Some(mut message) = decided {
             message.permission = Some(request.clone());
+            let id = message.id;
             self.conversation.dock(&message);
+            // (Decided here, it goes back to its moment in the history: brought into view and lit up there, so that
+            // it never seems gone from under the hand that decided it.)
+            let placed = self.conversation.messages.with_untracked(|list| list.iter().any(|m| m.id == id))
+                && !self.conversation.docked.with_untracked(|docked| docked.iter().any(|m| m.id == id));
+            if placed {
+                self.conversation.target.set(Some(id));
+            }
         }
     }
 

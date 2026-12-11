@@ -1829,7 +1829,9 @@ pub struct PermissionRequest {
     pub deciders: String,
     /// How it stands: `pending` while it waits; `allowed` or `denied` once decided; `answered` once one of its people
     /// answered its questions (a `questions` card); `outdated` when it no longer applied (`outdated_reason` says why);
-    /// `replaced` for a proposal a newer one took the place of; `expired` on cards from before cards waited.
+    /// `replaced` for a proposal a newer one took the place of; `withdrawn` when its agent took it back while it waited
+    /// (its cards then leave the conversations, the request's record staying); `expired` on cards from before cards
+    /// waited.
     pub state: String,
     /// When `state` is `outdated`, why it no longer applied.
     #[serde(default)]
@@ -1918,7 +1920,8 @@ impl OutdatedReason {
 }
 
 /// One question (or suggestion) of a `questions` card: its words, its prepared answers, whether more than one may be
-/// picked, and the answers picked (by their place in `choices`).
+/// picked, the answers picked (by their place in `choices`), and those the agent recommends (picked for its people
+/// as the card is posted, until they pick otherwise).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestQuestion {
     pub text: String,
@@ -1927,6 +1930,8 @@ pub struct RequestQuestion {
     pub multiple: bool,
     #[serde(default)]
     pub picked: Vec<u32>,
+    #[serde(default)]
+    pub recommended: Vec<u32>,
 }
 
 /// What `PUT /api/agent/requests/{id}/picked` takes: the answers picked so far for one question of a `questions` card

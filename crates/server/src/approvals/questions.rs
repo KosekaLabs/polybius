@@ -43,13 +43,17 @@ pub(crate) struct Asked {
     pub questions: Vec<Question>,
 }
 
-/// One question: its words, its prepared answers, and whether more than one may be picked.
+/// One question: its words, its prepared answers, whether more than one may be picked, and the answers the agent
+/// recommends (by their places in `choices`; none on cards from before recommendations): they are picked for its
+/// people as the card is posted, and each card marks them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Question {
     pub text: String,
     pub choices: Vec<String>,
     #[serde(default)]
     pub multiple: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended: Vec<u32>,
 }
 
 impl Asked {
@@ -92,6 +96,16 @@ impl Asked {
                 if question.choices[..j].iter().any(|other| other.trim() == choice.trim()) {
                     return Some(format!("Question {n} offers \"{}\" twice.", choice.trim()));
                 }
+            }
+            let recommended = &question.recommended;
+            if recommended.iter().any(|&r| usize::try_from(r).map_or(true, |r| r >= question.choices.len())) {
+                return Some(format!("Question {n} recommends an answer it does not offer."));
+            }
+            if recommended.iter().enumerate().any(|(k, r)| recommended[..k].contains(r)) {
+                return Some(format!("Question {n} recommends an answer twice."));
+            }
+            if !question.multiple && recommended.len() > 1 {
+                return Some(format!("Question {n} takes one answer: recommend one at most."));
             }
         }
         None
@@ -145,8 +159,9 @@ impl Asked {
         for (i, question) in self.questions.iter().enumerate() {
             let pick = if question.multiple { "one or more" } else { "one" };
             body.push_str(&format!("\n{}. {} ({pick})\n", i + 1, question.text.trim()));
-            for choice in &question.choices {
-                body.push_str(&format!("   - {}\n", choice.trim()));
+            for (j, choice) in question.choices.iter().enumerate() {
+                let recommended = if question.recommended.contains(&(j as u32)) { " (recommended)" } else { "" };
+                body.push_str(&format!("   - {}{recommended}\n", choice.trim()));
             }
         }
         body
@@ -183,7 +198,18 @@ pub(crate) async fn ask(state: &AppState, place: &Place, people: &[User], asked:
     };
     let who = if people.len() == 1 { "You are".to_owned() } else { format!("{} people are", people.len()) };
     let body = format!("{}\n{who} asked, each here: whoever answers first answers for all.", asked.body());
-    Ok(post_copies(state, place, people, &body, &card).await?.0)
+    let id = post_copies(state, place, people, &body, &card).await?.0;
+    // What the agent recommends starts picked, by it, on every copy: one click sends it, and any other pick replaces it.
+    let conn = state.db.conn().await;
+    for (question, asked) in asked.questions.iter().enumerate().filter(|(_, q)| !q.recommended.is_empty()) {
+        let picked = serde_json::to_string(&asked.recommended).map_err(|_| ApiError::Internal)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO request_picks (request_id, question, picked, picked_by, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (id, question as i64, picked, place.agent.id, now()),
+        )
+        .await?;
+    }
+    Ok(id)
 }
 
 /// The questions a card shows, from its summary (their picks filled in after, see `fill_picked`).
@@ -192,7 +218,13 @@ pub(super) fn shown(summary: &str) -> Vec<RequestQuestion> {
     asked
         .questions
         .into_iter()
-        .map(|q| RequestQuestion { text: q.text, choices: q.choices, multiple: q.multiple, picked: Vec::new() })
+        .map(|q| RequestQuestion {
+            text: q.text,
+            choices: q.choices,
+            multiple: q.multiple,
+            picked: Vec::new(),
+            recommended: q.recommended,
+        })
         .collect()
 }
 
@@ -376,7 +408,7 @@ mod tests {
     };
     use polybius_protocol::{AnswerQuestions, Id, Message, Named, PickAnswers, User};
 
-    use super::super::{decide_with, for_viewer, late, waiting};
+    use super::super::{WITHDRAWN, decide_with, for_viewer, late, waiting};
     use super::*;
     use crate::ids::{c, u};
 
@@ -418,8 +450,18 @@ mod tests {
         Asked {
             title: "Lunch".into(),
             questions: vec![
-                Question { text: "Where?".into(), choices: vec!["Here".into(), "There".into()], multiple: false },
-                Question { text: "With?".into(), choices: vec!["Ada".into(), "Bo".into(), "Cy".into()], multiple: true },
+                Question {
+                    text: "Where?".into(),
+                    choices: vec!["Here".into(), "There".into()],
+                    multiple: false,
+                    recommended: Vec::new(),
+                },
+                Question {
+                    text: "With?".into(),
+                    choices: vec!["Ada".into(), "Bo".into(), "Cy".into()],
+                    multiple: true,
+                    recommended: Vec::new(),
+                },
             ],
         }
     }
@@ -468,6 +510,81 @@ mod tests {
         assert!(with(|a| a.questions[1].choices[2] = " ".into()).ends_with("choice 3 is empty."));
         assert!(with(|a| a.questions[1].choices[2] = "c".repeat(MAX_CHOICE + 1)).contains("choice 3 is"));
         assert!(with(|a| a.questions[1].choices[2] = "Bo ".into()).ends_with("offers \"Bo\" twice."));
+        // What it recommends is among its answers, each once, one at most where one is taken.
+        assert_eq!(with(|a| a.questions[1].recommended = vec![0, 2]), "");
+        assert!(with(|a| a.questions[1].recommended = vec![3]).contains("does not offer"));
+        assert!(with(|a| a.questions[1].recommended = vec![1, 1]).contains("twice"));
+        assert!(with(|a| a.questions[0].recommended = vec![0, 1]).contains("recommend one at most"));
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_recommends_is_marked_and_picked_until_someone_picks_otherwise() {
+        let data = std::env::temp_dir().join(format!("polybius-questions-recommended-{}", std::process::id()));
+        let (state, [_ada, bo, cy, claude], _) = asked(&data).await;
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let place = Place { channel: general, thread_root: None, asker: bo.clone(), agent: claude.clone() };
+        let mut recommending = lunch();
+        recommending.questions[0].recommended = vec![1];
+        recommending.questions[1].recommended = vec![0, 2];
+        let id = ask(&state, &place, &[bo.clone(), cy.clone()], &recommending).await.unwrap();
+        let card = card_of(&state, &cy, &claude, id).await;
+        assert!(card.body.contains("   - Here\n   - There (recommended)\n"), "{}", card.body);
+        let shown = card.permission.unwrap();
+        assert_eq!((shown.questions[0].recommended.as_slice(), shown.questions[1].recommended.as_slice()), (&[1][..], &[0, 2][..]));
+        // Picked to start with, on every copy: sent as it is, or picked otherwise first.
+        assert_eq!((shown.questions[0].picked.as_slice(), shown.questions[1].picked.as_slice()), (&[1][..], &[0, 2][..]));
+        assert_eq!(pick_as(&state, &bo, id, 0, &[0]).await.unwrap().0.questions[0].picked, [0]);
+        let Json(answered) = answer_as(&state, &cy, id, &[&[0], &[0, 2]]).await.unwrap();
+        assert_eq!(answered.questions[1].recommended, [0, 2], "an answered card still says what was recommended");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn a_card_still_waiting_deleted_withdraws_its_request_and_an_answered_one_stays_until_deleted() {
+        let data = std::env::temp_dir().join(format!("polybius-questions-withdrawn-{}", std::process::id()));
+        let (state, [ada, bo, cy, claude], id) = asked(&data).await;
+        let delete_as = |who: &User, card: Id| {
+            let (state, who) = (state.clone(), who.clone());
+            async move { crate::chat::delete_message(State(state), CurrentUser(who), Path(Named::Id(card))).await }
+        };
+        let cys = card_of(&state, &cy, &claude, id).await;
+        // Only who may delete it as a message: Cy's copy is the agent's, not Cy's or Bo's.
+        assert!(matches!(delete_as(&cy, cys.id).await, Err(ApiError::Forbidden(_))));
+        assert!(matches!(delete_as(&bo, cys.id).await, Err(ApiError::Forbidden(_) | ApiError::NotFound(_))));
+        // The agent deletes one copy: the request is withdrawn, every copy goes, and no one answers it any more.
+        delete_as(&claude, cys.id).await.unwrap();
+        for who in [&bo, &cy] {
+            let direct = crate::chat::direct_of(&state.db, claude.id, who.id).await.unwrap().unwrap();
+            let all = crate::chat::messages_in(&state.db, direct.id, None, None).await.unwrap();
+            assert!(all.iter().all(|m| m.permission.is_none()), "{}'s copy gone", who.display_name);
+            assert!(waiting_in(&state, who, direct.id).await.unwrap().0.is_empty());
+        }
+        assert!(matches!(
+            answer_as(&state, &bo, id, &[&[0], &[0]]).await,
+            Err(ApiError::Conflict(_) | ApiError::NotFound(_) | ApiError::Forbidden(_))
+        ));
+        // Its record stays, withdrawn by the agent, for its `requests`.
+        let kept = late::of_agent(&state.db, claude.id, Some(id), 1).await.unwrap();
+        assert_eq!((kept[0].state.as_str(), kept[0].decided_by.as_deref()), (WITHDRAWN, Some("Claude")));
+        assert_eq!(super::super::request_state(&state.db, id).await.unwrap().as_deref(), Some(WITHDRAWN));
+        // An answered card stays in the conversation, as any message, until someone deletes it: then that copy alone.
+        let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
+        let place = Place { channel: general, thread_root: None, asker: bo.clone(), agent: claude.clone() };
+        let second = ask(&state, &place, &[bo.clone(), cy.clone()], &lunch()).await.unwrap();
+        let _answered = answer_as(&state, &bo, second, &[&[0], &[1]]).await.unwrap();
+        let bos = card_of(&state, &bo, &claude, second).await;
+        assert_eq!(bos.permission.as_ref().unwrap().state, ANSWERED);
+        delete_as(&claude, bos.id).await.unwrap();
+        assert_eq!(card_of(&state, &cy, &claude, second).await.permission.unwrap().state, ANSWERED, "Cy's copy stays");
+        assert_eq!(super::super::request_state(&state.db, second).await.unwrap().as_deref(), Some(ANSWERED));
+        // A head deletes a waiting card in their own conversation with the agent the same way: withdrawn, by them.
+        let third = ask(&state, &place, std::slice::from_ref(&ada), &lunch()).await.unwrap();
+        delete_as(&ada, third).await.unwrap();
+        let kept = late::of_agent(&state.db, claude.id, Some(third), 1).await.unwrap();
+        assert_eq!((kept[0].state.as_str(), kept[0].decided_by.as_deref()), (WITHDRAWN, Some("Ada")));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

@@ -63,6 +63,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         "expired" => ("pull-state closed", "clock-circle", tr("Expired")),
         "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
         "replaced" => ("pull-state closed", "refresh-circle", tr("Replaced")),
+        "withdrawn" => withdrawn_state(),
         _ => waiting_state(),
     };
     let buttons = if may_decide {
@@ -113,6 +114,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
             trf("Replaced by a newer proposal for {file}; where the two clashed, the newer one stands.", &[("file", file)])
         }
         "replaced" => trf("Replaced by a newer proposal for {file}, which carries its changes.", &[("file", file)]),
+        "withdrawn" => trf("Withdrawn by {name}{when}.", &[("name", &by), ("when", &when)]),
         "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
         "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
@@ -184,6 +186,12 @@ fn retired_words() -> String {
 /// A waiting request's state, as every kind of card shows it.
 fn waiting_state() -> (&'static str, &'static str, &'static str) {
     ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting"))
+}
+
+/// A withdrawn request's state, as every kind of card shows it (its cards leave the conversations as it is withdrawn:
+/// only a copy shown before that says it).
+fn withdrawn_state() -> (&'static str, &'static str, &'static str) {
+    ("pull-state closed", "undo-left", tr("Withdrawn"))
 }
 
 /// Whom a waiting request waits for, as every kind of card says it: the people it is shown to (each in their direct
@@ -342,6 +350,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     };
     let (class, state_icon, state) = match request.state.as_str() {
         "answered" => ("pull-state merged", "check-circle", tr("Answered")),
+        "withdrawn" => withdrawn_state(),
         _ => waiting_state(),
     };
     let questions = request
@@ -350,6 +359,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
         .enumerate()
         .map(|(at, question)| {
             let multiple = question.multiple;
+            let recommended = question.recommended.clone();
             let hint = if multiple { tr("Pick any that apply.") } else { tr("Pick one.") };
             let choices = question
                 .choices
@@ -365,6 +375,11 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
                         (false, false) => "record",
                     };
                     let words = words.clone();
+                    let mark = if recommended.contains(&n) {
+                        view! { span(class="pull-state open") { (icon("star", "h-3.5 w-3.5")) (tr("Recommended")) } }
+                    } else {
+                        view! {}
+                    };
                     view! {
                         button(
                             r#type="button",
@@ -375,6 +390,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
                         ) {
                             (move || icon(glyph(), "h-4 w-4 flex-none"))
                             span(class="min-w-0 text-left") { (words.clone()) }
+                            (mark)
                         }
                     }
                 })
@@ -394,6 +410,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
     let (by, when) = decided_words(&request);
     let said = match request.state.as_str() {
         "answered" => trf("Answered by {name}{when}.", &[("name", &by), ("when", &when)]),
+        "withdrawn" => trf("Withdrawn by {name}{when}.", &[("name", &by), ("when", &when)]),
         _ => waiting_for(&request, false),
     };
     let foot = if may_answer {
