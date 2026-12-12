@@ -1437,6 +1437,16 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
     ApiError::Conflict(said)
 }
 
+/// Why a proposal found no card of it left as it was decided: withdrawn meanwhile (someone deleted it as the decision
+/// waited on the lock), told as any decision already made; a proposal still waiting with no card or no kept version is
+/// broken, never told as settled.
+async fn settled_meanwhile(db: &Db, id: Id) -> ApiError {
+    match recorded(db, id).await {
+        Ok(Some((state, _))) if state == "pending" => ApiError::Internal,
+        _ => decided_already(db, id).await,
+    }
+}
+
 /// A head (`me`, checked already) decides a proposal for the workspace's instructions, whenever. Approved, the version
 /// kept with its card is written; if the file changed since it was proposed, the proposal is merged into the file as
 /// it is now (see `instructions::merge`), and if the two clash it no longer applies (outdated), and the agent is told.
@@ -1466,9 +1476,8 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
             None => None,
         }
     };
-    // (No card of it left: withdrawn meanwhile, by someone deleting it as this waited on the lock.)
     let Some((base, content, state_now, channel_id, thread_root, agent_id)) = found else {
-        return Err(decided_already(&state.db, id).await);
+        return Err(settled_meanwhile(&state.db, id).await);
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -1593,9 +1602,8 @@ async fn decide_channel_proposal(
             None => None,
         }
     };
-    // (No card of it left: withdrawn meanwhile, by someone deleting it as this waited on the lock.)
     let Some((base, content, state_now, agent_id)) = found else {
-        return Err(decided_already(&state.db, id).await);
+        return Err(settled_meanwhile(&state.db, id).await);
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -2911,6 +2919,20 @@ mod tests {
         let request = format!("request {proposal}");
         let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
         assert!(told.said.starts_with("Ada deleted your card"), "{}", told.said);
+        // Decided as it was being withdrawn (the decision waited on the lock while she deleted it): told so, the same.
+        let raced = decide_proposal(&state, proposal, &ada, true).await;
+        assert!(matches!(&raced, Err(ApiError::Conflict(said)) if said.english() == "Ada withdrew it."), "{raced:?}");
+        // A notice of Polybius's about the agent is not the agent's to delete: a lead of its channel deletes it.
+        let notice = {
+            let conn = state.db.conn().await;
+            conn.execute("UPDATE members SET role = 'lead' WHERE user_id = ?1", [bo.id]).await.unwrap();
+            let mut row = crate::chat::NewRow::new(general.id, claude.id, "Claude's work stopped.");
+            row.push = Some(crate::chat::BY_POLYBIUS);
+            crate::chat::insert_message(&conn, row).await.unwrap()
+        };
+        let refused = delete(&claude, notice).await;
+        assert!(matches!(&refused, Err(ApiError::Forbidden(said)) if said.english().starts_with("This notice is Polybius's")), "{refused:?}");
+        delete(&bo, notice).await.unwrap();
         // Commits held, on a card of Polybius's: its agent does not take it back; a head does, and they stay out.
         let held = crate::work::authorship::Held {
             channel: general.id,

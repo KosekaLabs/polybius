@@ -575,6 +575,12 @@ mod tests {
             assert!(waiting_in(&state, who, direct.id).await.unwrap().0.is_empty());
         }
         assert!(matches!(answer_as(&state, &bo, id, &[&[0], &[0]]).await, Err(ApiError::Conflict(_))));
+        // Cy, whose copy went, picking or answering from a page that still showed it, is told why it is too late, not
+        // that it was never asked of him.
+        let late = answer_as(&state, &cy, id, &[&[0], &[0]]).await;
+        assert!(matches!(&late, Err(ApiError::Conflict(said)) if said.english() == "Claude withdrew it."), "{late:?}");
+        let late = pick_as(&state, &cy, id, 0, &[0]).await;
+        assert!(matches!(&late, Err(ApiError::Conflict(said)) if said.english() == "Claude withdrew it."), "{late:?}");
         // Its record stays, withdrawn by the agent, for its `requests`.
         let kept = late::of_agent(&state.db, claude.id, Some(id), 1).await.unwrap();
         assert_eq!((kept[0].state.as_str(), kept[0].decided_by.as_deref()), (WITHDRAWN, Some("Claude")));

@@ -1491,7 +1491,7 @@ pub async fn edit_message(
         if message.push.is_some() {
             return Err(ApiError::BadRequest("A push cannot be edited.".into()));
         }
-        if message.by_polybius || message.notice.is_some() {
+        if message.speaks_for_polybius() {
             return Err(ApiError::BadRequest("A notice of Polybius's cannot be edited.".into()));
         }
         if message.pull.is_some() {
@@ -1691,15 +1691,15 @@ pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies
 /// Refuses to delete what Polybius posted (a card of commits held, a notice) to whoever does not moderate where it is,
 /// its agent included, whether it still waits or not: it is the heads' (and a channel's leads').
 fn polybius_own(message: &Message, moderates: bool) -> ApiResult<()> {
-    if !message.by_polybius || moderates {
+    if !message.speaks_for_polybius() || moderates {
         return Ok(());
     }
     if message.permission.is_some() {
-        return Err(ApiError::Forbidden(
-            "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it.".into(),
-        ));
+        return Err(ApiError::Forbidden("This card is Polybius's: only the workspace's heads delete it.".into()));
     }
-    Err(ApiError::Forbidden("This notice is Polybius's: only the channel's leads and the workspace's heads delete it.".into()))
+    Err(ApiError::Forbidden(
+        "This notice is Polybius's: only the workspace's heads, and a channel's leads in their channel, delete it.".into(),
+    ))
 }
 
 /// Whether `me` may delete `message` (in `channel`): its author, the channel's leads and the workspace's heads. Answers

@@ -3788,7 +3788,9 @@ async function steps(page) {
 			assert.deepEqual(settled.pressed, ["false", "true", "false", "true", "false", "true"], "and what was picked")
 			assert.ok(settled.disabled && !settled.send, "an answered card takes no more picks")
 			// A card is a message: a head deletes one still waiting as any message, asked first in words that say its
-			// request is withdrawn; then it waits on no one, and a copy someone replied to stays, saying so.
+			// request is withdrawn; then it waits on no one, and a copy someone replied to shows so. (The server stands in
+			// here, as for the answers: what it does with a card deleted is in its own tests; this is how the page asks and
+			// shows it.)
 			await page.eval(`sessionStorage.removeItem("e2e-question-answered"); sessionStorage.removeItem("e2e-picks")`)
 			await reload()
 			await page.until(`!!document.querySelector(${JSON.stringify(dockCard)})`, "the questions' card, docked again")
@@ -3808,10 +3810,12 @@ async function steps(page) {
 				return {
 					docked: !!document.querySelector(".requests-dock [data-message]"),
 					text: card.textContent,
+					choices: card.querySelectorAll(".answer-choices .btn-option").length,
 					disabled: [...card.querySelectorAll(".answer-choices .btn-option")].every((b) => b.disabled),
 					send: !!card.querySelector("button.btn-primary"),
 				}
 			})()`)
+			assert.equal(withdrawn.choices, 6, "a withdrawn card still shows its questions' answers")
 			assert.ok(!withdrawn.docked, "a withdrawn card is docked no more")
 			assert.ok(withdrawn.text.includes("Withdrawn by Ada Lovelace"), `it says who withdrew it: ${withdrawn.text}`)
 			assert.ok(withdrawn.disabled && !withdrawn.send, "a withdrawn card takes no picks")

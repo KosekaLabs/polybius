@@ -607,7 +607,7 @@ fn message_view(
     // An update's notice (or a rollback's) is Polybius's too, as distinct from what someone wrote as a push is: its
     // words in a card of their own, whoever started it named under them.
     let update = initial.is_update();
-    let polybius_speaks = by_polybius || update;
+    let polybius_speaks = initial.speaks_for_polybius();
     let editable = mine && push.is_none() && initial.pull.is_none() && !by_polybius && initial.notice.is_none();
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();

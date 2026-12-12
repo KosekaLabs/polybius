@@ -1778,6 +1778,12 @@ impl Message {
         self.notice.is_some() && !self.by_polybius && self.push.is_none()
     }
 
+    /// Whether Polybius speaks in it, rather than its author: a notice of Polybius's own, a card it posted, or an
+    /// update's notice. Only those who moderate where it is delete it, and no one edits it.
+    pub fn speaks_for_polybius(&self) -> bool {
+        self.by_polybius || self.is_update()
+    }
+
     /// When it was last edited, and whether Polybius made that edit (see `rewritten_at`), if it was ever edited.
     pub fn last_edit(&self) -> Option<(Timestamp, bool)> {
         match (self.edited_at, self.rewritten_at) {
