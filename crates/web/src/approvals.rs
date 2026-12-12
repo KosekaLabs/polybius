@@ -96,6 +96,9 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
         "denied" if proposal => {
             trf("Denied by {name}{when}: {file} stays as it was.", &[("name", &by), ("when", &when), ("file", file)])
         }
+        "withdrawn" if proposal => {
+            trf("Withdrawn by {name}{when}: {file} stays as it was.", &[("name", &by), ("when", &when), ("file", file)])
+        }
         // (Cards from before requests waited until someone decided: they expired.)
         "expired" if proposal => trf("Nobody answered in time: {file} stays as it was.", &[("file", file)]),
         "outdated" if proposal => outdated_words(&request, || {
@@ -565,6 +568,14 @@ fn held_card(
                 trf("Denied by {name}{when}: it stays on the branch {branch}, not brought in.", &values)
             } else {
                 trf("Denied by {name}{when}: they stay on the branch {branch}, not brought in.", &values)
+            }
+        }
+        "withdrawn" => {
+            let values: [(&str, &dyn std::fmt::Display); 3] = [("name", &by), ("when", &when), ("branch", &branch)];
+            if n + held.others as usize == 1 {
+                trf("Withdrawn by {name}{when}: it stays on the branch {branch}, not brought in.", &values)
+            } else {
+                trf("Withdrawn by {name}{when}: they stay on the branch {branch}, not brought in.", &values)
             }
         }
         "outdated" => outdated_words(request, || {

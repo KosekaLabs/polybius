@@ -608,7 +608,7 @@ fn message_view(
     // words in a card of their own, whoever started it named under them.
     let update = initial.is_update();
     let polybius_speaks = initial.speaks_for_polybius();
-    let editable = mine && push.is_none() && initial.pull.is_none() && !by_polybius && initial.notice.is_none();
+    let editable = mine && push.is_none() && initial.pull.is_none() && !polybius_speaks;
     // What a message says is copied as it was written (its Markdown); a card's text is not what it shows.
     let copyable = push.is_none() && initial.pull.is_none() && initial.permission.is_none();
     let copied = create_signal(false);
@@ -676,7 +676,7 @@ fn message_view(
     };
     let delete = move |_| {
         // (A card still waiting, deleted, withdraws its request: its copies go, but any someone replied to, which stay.)
-        let waiting = current.with_untracked(|m| m.as_ref().is_some_and(store::waits));
+        let waiting = current.with_untracked(|m| m.as_ref().is_some_and(Message::waits));
         let asked = if waiting {
             tr("Delete this card? Its request is withdrawn: no one can decide or answer it any more, and a copy someone replied to stays, saying so.")
         } else {
@@ -1132,12 +1132,12 @@ struct Row {
     day: Option<String>,
 }
 
-/// Lays out the messages, leaving out the requests that still wait (`store::waits`): those are docked at the
+/// Lays out the messages, leaving out the requests that still wait (`Message::waits`): those are docked at the
 /// conversation's end (`Shown::docked`), not in its history, until they are decided or answered.
 fn rows(messages: &[Message]) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut previous: Option<&Message> = None;
-    for message in messages.iter().filter(|m| !store::waits(m)) {
+    for message in messages.iter().filter(|m| !m.waits()) {
         let new_day = previous.is_none_or(|p| !time::same_day(p.created_at, message.created_at));
         // A commit notice heads a group of its own, apart from what its author says (it is posted as theirs), as does a
         // notice of Polybius's own, apart from what its agent says, and an update's, apart from what its starter says.

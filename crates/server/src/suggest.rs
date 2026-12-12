@@ -221,8 +221,7 @@ fn own_words(message: &Message) -> bool {
         && message.push.is_none()
         && message.pull.is_none()
         && message.permission.is_none()
-        && !message.by_polybius
-        && message.notice.is_none()
+        && !message.speaks_for_polybius()
 }
 
 /// What of a message is learned: its text, then each voice message's transcript (each a text of its own: the order

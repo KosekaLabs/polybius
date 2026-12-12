@@ -1784,6 +1784,12 @@ impl Message {
         self.by_polybius || self.is_update()
     }
 
+    /// Whether it is the card of a request still waiting (as it was read: a copy read before its decision says so
+    /// after).
+    pub fn waits(&self) -> bool {
+        self.permission.as_ref().is_some_and(|request| request.state == "pending")
+    }
+
     /// When it was last edited, and whether Polybius made that edit (see `rewritten_at`), if it was ever edited.
     pub fn last_edit(&self) -> Option<(Timestamp, bool)> {
         match (self.edited_at, self.rewritten_at) {

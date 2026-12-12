@@ -16,7 +16,8 @@ use crate::{AppState, auth::CurrentUser};
 /// The agent's own message `id`, in a conversation it is in, with how its place is named.
 async fn own(state: &AppState, caller: &Caller, id: Id) -> Result<(Message, String), String> {
     let (message, _, said) = lookups::message_for(state, caller, id).await?;
-    if message.author_id != caller.agent.id {
+    // (What Polybius says about the agent, posted as from it, is Polybius's: a card of commits held, a notice.)
+    if message.author_id != caller.agent.id || message.speaks_for_polybius() {
         return Err("That message is not yours: you edit or delete only your own.".into());
     }
     Ok((message, said))

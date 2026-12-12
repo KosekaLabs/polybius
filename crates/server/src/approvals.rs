@@ -1184,7 +1184,7 @@ pub(crate) fn cards_going(messages: &str) -> [String; 3] {
 /// copies is the request's, and it is settled by a decision or an answer, which every copy then shows, or withdrawn by
 /// deleting it (see `withdraw`).
 pub(crate) fn unedited_while_waiting(message: &Message) -> ApiResult<()> {
-    if waits(message) {
+    if message.waits() {
         return Err(ApiError::Conflict(
             "This card still waits for a decision or an answer, so it cannot be edited: deciding or answering it \
              settles it, and deleting it withdraws it."
@@ -1192,11 +1192,6 @@ pub(crate) fn unedited_while_waiting(message: &Message) -> ApiResult<()> {
         ));
     }
     Ok(())
-}
-
-/// Whether `message` is the card of a request still waiting.
-pub(crate) fn waits(message: &Message) -> bool {
-    message.permission.as_ref().is_some_and(|request| request.state == "pending")
 }
 
 /// Refuses to delete the thread the message `root` begins (its replies go with it) while one of its replies is the card
@@ -1888,7 +1883,7 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         return Ok(true);
     }
     let told = format!(
-        "{} deleted your card \"{}\" while it waited, withdrawing your request {id}: no one can answer or decide it any \
+        "{} deleted your card \"{}\" while it waited, withdrawing your request {id}: no one can decide or answer it any \
          more.{leave}",
         by.display_name,
         action.trim()
@@ -2931,7 +2926,7 @@ mod tests {
             crate::chat::insert_message(&conn, row).await.unwrap()
         };
         let refused = delete(&claude, notice).await;
-        assert!(matches!(&refused, Err(ApiError::Forbidden(said)) if said.english().starts_with("This notice is Polybius's")), "{refused:?}");
+        assert!(matches!(&refused, Err(ApiError::Forbidden(said)) if said.english().ends_with("can delete a notice of Polybius's.")), "{refused:?}");
         delete(&bo, notice).await.unwrap();
         // Commits held, on a card of Polybius's: its agent does not take it back; a head does, and they stay out.
         let held = crate::work::authorship::Held {
@@ -2973,7 +2968,7 @@ mod tests {
         assert!(settle_saying(&state.db, settled, "denied", Some(&ada), None, None).await.unwrap());
         retell(&state, settled).await;
         let refused = delete(&claude, card).await;
-        assert!(matches!(&refused, Err(ApiError::Forbidden(said)) if said.english().contains("only the workspace's heads")), "{refused:?}");
+        assert!(matches!(&refused, Err(ApiError::Forbidden(said)) if said.english() == "Only the workspace's heads can delete a card of Polybius's."), "{refused:?}");
         delete(&ada, card).await.unwrap();
         assert_eq!(recorded(&state.db, settled).await.unwrap().unwrap().0, "denied");
         drop(state);

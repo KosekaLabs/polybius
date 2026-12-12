@@ -112,8 +112,7 @@ fn is_note(message: &Message, me: Id) -> bool {
         && message.push.is_none()
         && message.pull.is_none()
         && message.permission.is_none()
-        && message.notice.is_none()
-        && !message.by_polybius
+        && !message.speaks_for_polybius()
 }
 
 /// The notes among the messages loaded, the latest changed first.

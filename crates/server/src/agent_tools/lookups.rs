@@ -974,12 +974,7 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
         };
         let Some(said) = said else { continue };
         let name = |id: Option<Id>| users.iter().find(|u| Some(u.id) == id).map(|u| u.display_name.clone());
-        // (`answered` for questions answered, `outdated`, `replaced`, `denied` as they are.)
-        let state_now = match request.state.as_str() {
-            "pending" => "waiting",
-            "allowed" => "approved",
-            other => other,
-        };
+        let state_now = state_word(&request.state);
         let mut shown = json!({
             "request": request.id,
             "kind": request.kind,
@@ -1033,6 +1028,16 @@ pub(super) async fn requests(state: &AppState, caller: &Caller, arguments: &Valu
     }
     let note = if listed.is_empty() { "None." } else { "Newest first." };
     Ok(json!({ "requests": listed, "note": note }))
+}
+
+/// A request's state as the agents' tools say it, `read`'s cards and `requests` alike: `waiting`, `approved`, and
+/// `answered`, `denied`, `withdrawn`, `outdated` or `replaced` as they are.
+pub(super) fn state_word(state: &str) -> &str {
+    match state {
+        "pending" => "waiting",
+        "allowed" => "approved",
+        other => other,
+    }
 }
 
 #[cfg(test)]

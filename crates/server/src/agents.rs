@@ -1695,7 +1695,7 @@ async fn render(state: &AppState, messages: &[Message], inbox: Option<&crate::in
         let clock = format!("{:02}:{:02} UTC", (seconds / 3600) % 24, (seconds / 60) % 60);
         // A commit notice is posted as from its commits' author: said so, not to be read as their words. A notice of
         // Polybius's own is Polybius's, not its agent's.
-        match (m.by_polybius, m.push.is_some()) {
+        match (m.speaks_for_polybius(), m.push.is_some()) {
             (true, _) => out.push_str(&format!("Polybius ({clock}) [Polybius's notice]:")),
             (false, true) => out.push_str(&format!("{} ({clock}) [commit notice]:", name(m.author_id))),
             (false, false) => out.push_str(&format!("{} ({clock}):", name(m.author_id))),

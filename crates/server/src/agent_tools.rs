@@ -2006,8 +2006,8 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
     }
     // A card asking for approval: what it asks, and how it was decided (what it came to, for held commits).
     if let Some(card) = &m.permission {
-        let mut shown_card =
-            json!({ "asks": card.action, "about": card.summary.chars().take(500).collect::<String>(), "state": card.state });
+        let about: String = card.summary.chars().take(500).collect();
+        let mut shown_card = json!({ "asks": card.action, "about": about, "state": lookups::state_word(&card.state) });
         if let Some(by) = &card.decided_by {
             shown_card["decided_by"] = json!(by);
         }
@@ -2022,11 +2022,11 @@ fn message(m: &Message, users: &[User], inbox: Option<&crate::inbox::Inbox>) -> 
         }
         shown["card"] = shown_card;
     }
-    if m.by_polybius {
+    if m.speaks_for_polybius() {
         shown["author"] = json!("Polybius");
         shown["username"] = Value::Null;
         shown["role"] = Value::Null;
-        shown["kind"] = json!("notice from Polybius");
+        shown["kind"] = json!(if m.permission.is_some() { "card from Polybius" } else { "notice from Polybius" });
     }
     shown
 }

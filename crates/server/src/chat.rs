@@ -50,9 +50,9 @@ struct Record {
     notice: Option<Notice>,
 }
 
-/// The `push` column of a notice: Polybius's own (`by_polybius`), and what it says.
-pub(crate) fn notice_record(by_polybius: bool, notice: &Notice) -> String {
-    let record = Record { by: by_polybius.then(|| "polybius".to_owned()), notice: Some(notice.clone()) };
+/// The `push` column of a notice of Polybius's own (`by_polybius`), with what it says.
+pub(crate) fn notice_record(notice: &Notice) -> String {
+    let record = Record { by: Some("polybius".to_owned()), notice: Some(notice.clone()) };
     serde_json::to_string(&record).unwrap_or_else(|_| BY_POLYBIUS.to_owned())
 }
 
@@ -1381,7 +1381,7 @@ async fn notice_in(
     notify: bool,
 ) -> ApiResult<Message> {
     let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
-    let record = notice_record(true, notice);
+    let record = notice_record(notice);
     let (channel, message_id, thread_root) = {
         // From here to the insert, nothing else changes: the thread checked below cannot be deleted meanwhile.
         let _gate = state.writes.lock().await;
@@ -1418,7 +1418,7 @@ async fn notice_in(
 /// agent answers it.
 pub async fn post_own_notice(state: &AppState, channel: &Channel, about: Id, notice: &Notice) -> ApiResult<Message> {
     let body: String = notice.english().trim().chars().take(MAX_BODY).collect();
-    let record = notice_record(true, notice);
+    let record = notice_record(notice);
     let message_id = {
         let _gate = state.writes.lock().await;
         let conn = state.db.conn().await;
@@ -1490,6 +1490,9 @@ pub async fn edit_message(
         crate::approvals::unedited_while_waiting(&message)?;
         if message.push.is_some() {
             return Err(ApiError::BadRequest("A push cannot be edited.".into()));
+        }
+        if message.speaks_for_polybius() && message.permission.is_some() {
+            return Err(ApiError::BadRequest("A card of Polybius's cannot be edited.".into()));
         }
         if message.speaks_for_polybius() {
             return Err(ApiError::BadRequest("A notice of Polybius's cannot be edited.".into()));
@@ -1602,8 +1605,9 @@ pub async fn edit_message(
     .await
 }
 
-/// `DELETE /api/messages/{id}`: its author (or an admin) deletes a message; deleting a thread's first message deletes
-/// its replies too.
+/// `DELETE /api/messages/{id}`: its author, the channel's leads or the workspace's heads delete a message (what Polybius
+/// says, only those who moderate where it is; a card still waiting is withdrawn); deleting a thread's first message
+/// deletes its replies too.
 pub async fn delete_message(
     State(state): State<AppState>,
     CurrentUser(me): CurrentUser,
@@ -1628,10 +1632,10 @@ pub(crate) enum Deleted {
 pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies: bool) -> ApiResult<Deleted> {
     // A card is a message: one still waiting, deleted, withdraws its request, and its copies go but those replied to
     // (see `approvals::withdraw`, which takes what deciding takes before this gate). Settled meanwhile, it is deleted
-    // below as any message.
+    // below as any message (Polybius's own, still only by those who moderate where it is).
     {
         let (message, channel) = accessible_message(&state.db, id, me).await?;
-        if crate::approvals::waits(&message) {
+        if message.waits() {
             let moderates = may_delete(&message, &channel, me)?;
             polybius_own(&message, moderates)?;
             // (Settled meanwhile, by someone deleting another copy: this one perhaps gone with it already, its
@@ -1688,18 +1692,17 @@ pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies
     Ok(Deleted::Message)
 }
 
-/// Refuses to delete what Polybius posted (a card of commits held, a notice) to whoever does not moderate where it is,
-/// its agent included, whether it still waits or not: it is the heads' (and a channel's leads').
+/// Refuses to delete what Polybius says (`Message::speaks_for_polybius`: a card of commits held, a notice, an update's
+/// notice) to whoever does not moderate where it is, its agent included, whether it still waits or not: it is the
+/// heads' (and a channel's leads').
 fn polybius_own(message: &Message, moderates: bool) -> ApiResult<()> {
     if !message.speaks_for_polybius() || moderates {
         return Ok(());
     }
     if message.permission.is_some() {
-        return Err(ApiError::Forbidden("This card is Polybius's: only the workspace's heads delete it.".into()));
+        return Err(ApiError::Forbidden("Only the workspace's heads can delete a card of Polybius's.".into()));
     }
-    Err(ApiError::Forbidden(
-        "This notice is Polybius's: only the workspace's heads, and a channel's leads in their channel, delete it.".into(),
-    ))
+    Err(ApiError::Forbidden("Only the channel's leads and the workspace's heads can delete a notice of Polybius's.".into()))
 }
 
 /// Whether `me` may delete `message` (in `channel`): its author, the channel's leads and the workspace's heads. Answers

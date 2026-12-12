@@ -559,7 +559,7 @@ impl Shown {
         let shown: Vec<Message> = self.docked.with_untracked(|docked| {
             docked
                 .iter()
-                .filter(|m| m.permission.is_some() && !waits(m))
+                .filter(|m| m.permission.is_some() && !m.waits())
                 .filter(|m| self.messages.with_untracked(|list| list.iter().any(|l| l.id == m.id)))
                 .cloned()
                 .collect()
@@ -568,10 +568,10 @@ impl Shown {
             return;
         }
         // (A page read before the decision brought the card in still waiting: it takes the decision shown.)
-        if self.messages.with_untracked(|list| list.iter().any(|l| waits(l) && shown.iter().any(|s| s.id == l.id))) {
+        if self.messages.with_untracked(|list| list.iter().any(|l| l.waits() && shown.iter().any(|s| s.id == l.id))) {
             self.messages.update(|list| {
                 for decided in &shown {
-                    if let Some(existing) = list.iter_mut().find(|l| l.id == decided.id && waits(l)) {
+                    if let Some(existing) = list.iter_mut().find(|l| l.id == decided.id && l.waits()) {
                         take_over(existing, decided.clone());
                     }
                 }
@@ -598,7 +598,7 @@ impl Shown {
         let Some(request) = &message.permission else { return };
         let waiting = request.state == "pending";
         // (A copy read before its decision never docks it again: `take_over`.)
-        let decided = |list: &Vec<Message>| list.iter().any(|m| m.id == message.id && m.permission.is_some() && !waits(m));
+        let decided = |list: &Vec<Message>| list.iter().any(|m| m.id == message.id && m.permission.is_some() && !m.waits());
         if waiting && (self.messages.with_untracked(decided) || self.docked.with_untracked(decided)) {
             return;
         }
@@ -675,16 +675,11 @@ fn latest_with_newer(latest: Vec<Message>, shown: &mut Vec<Message>) -> Vec<Mess
     merge(latest, newer)
 }
 
-/// Whether a request's card, as it was read, still waits: a copy read before it was decided says so after.
-pub(crate) fn waits(message: &Message) -> bool {
-    message.permission.as_ref().is_some_and(|p| p.state == "pending")
-}
-
 /// Takes a newer copy of a message over the one shown. A request's state only moves on from waiting, never back: a
 /// copy read before its decision (a page, a card read again, on its way as the decision came) keeps the decision
 /// shown.
 fn take_over(existing: &mut Message, mut message: Message) {
-    if waits(&message) && existing.permission.is_some() && !waits(existing) {
+    if message.waits() && existing.permission.is_some() && !existing.waits() {
         message.permission = existing.permission.take();
     }
     *existing = message;
@@ -1280,7 +1275,7 @@ impl Store {
                 docked
                     .iter()
                     .filter(|m| m.channel_id == id && !waiting.iter().any(|w| w.id == m.id))
-                    .filter(|m| m.permission.as_ref().is_some_and(|p| p.state == "pending"))
+                    .filter(|m| m.waits())
                     .map(|m| m.id)
                     .collect()
             });
@@ -1537,7 +1532,7 @@ impl Store {
     fn refresh(&self, message: &Message) {
         // (A card read before its decision, which shows already, keeps it: `take_over`.)
         let mut message = message.clone();
-        if waits(&message)
+        if message.waits()
             && let Some(decided) = self.decided_copy(message.id)
         {
             message.permission = decided.permission;
@@ -1556,7 +1551,7 @@ impl Store {
 
     /// A copy of a request's card shown decided, if one is (in the history of either pane, or kept docked).
     fn decided_copy(&self, id: Id) -> Option<Message> {
-        let decided = |list: &Vec<Message>| list.iter().find(|m| m.id == id && m.permission.is_some() && !waits(m)).cloned();
+        let decided = |list: &Vec<Message>| list.iter().find(|m| m.id == id && m.permission.is_some() && !m.waits()).cloned();
         self.panes()
             .into_iter()
             .find_map(|pane| pane.messages.with_untracked(decided))
