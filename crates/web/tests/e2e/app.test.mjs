@@ -3793,8 +3793,10 @@ async function steps(page) {
 			await reload()
 			await page.until(`!!document.querySelector(${JSON.stringify(dockCard)})`, "the questions' card, docked again")
 			await page.eval(`window.confirm = (asked) => { window.e2eAsked = asked; return true }`)
-			// (The mouse rests where its Delete button shows first: the card shows its tools under it, and the press then
-			// lands on the button, never on what is under the tools while they are hidden.)
+			// (A headless browser says it cannot hover: the page loaded again is made to, as a computer with a mouse. The
+			// mouse rests where its Delete button shows first: the card shows its tools under it, and the press then lands
+			// on the button, never on what is under the tools while they are hidden.)
+			await page.eval(HOVERING)
 			await page.hover(`.requests-dock [data-message="qcard0000001"] button[aria-label="Delete"]`)
 			await page.click(`.requests-dock [data-message="qcard0000001"] button[aria-label="Delete"]`)
 			await page.until(`!!sessionStorage.getItem("e2e-question-withdrawn")`, "the card deleted")
