@@ -20,7 +20,7 @@ use crate::{
     api,
     composer::composer,
     i18n::{plural, tr, trf},
-    store::{self, Dialog, Pane, Screen, Store},
+    store::{Dialog, Pane, Screen, Store},
     time,
     ui::{avatar, channel_face, icon, ring_frame},
 };
