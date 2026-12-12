@@ -3793,7 +3793,9 @@ async function steps(page) {
 			await reload()
 			await page.until(`!!document.querySelector(${JSON.stringify(dockCard)})`, "the questions' card, docked again")
 			await page.eval(`window.confirm = (asked) => { window.e2eAsked = asked; return true }`)
-			await page.hover(`.requests-dock [data-message="qcard0000001"] .card-title`)
+			// (The mouse rests where its Delete button shows first: the card shows its tools under it, and the press then
+			// lands on the button, never on what is under the tools while they are hidden.)
+			await page.hover(`.requests-dock [data-message="qcard0000001"] button[aria-label="Delete"]`)
 			await page.click(`.requests-dock [data-message="qcard0000001"] button[aria-label="Delete"]`)
 			await page.until(`!!sessionStorage.getItem("e2e-question-withdrawn")`, "the card deleted")
 			assert.ok((await page.eval(`window.e2eAsked`)).startsWith("Delete this card? Its request is withdrawn"), "asked in a card's own words")
