@@ -237,14 +237,20 @@ class Page {
 	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order). One the
 	// page moved away from under the mouse between the look and the press (a line coming in above it, a list keeping to
 	// its end) lands beside it, on what the press then found there: that press is made again, as a person would press
-	// again, on where it is now (a press that landed on it, or on nothing the page could say, never is).
+	// again, on where it is now (a press that landed on it, on the control it is in (a button's padding around the label
+	// marked), or on nothing the page could say, never is).
 	async click(selector) {
 		for (let attempt = 1; ; attempt++) {
 			const box = await this.still(selector)
 			const mark = `e2e-${attempt}-${Date.now()}`
 			await this.eval(`(() => { window.e2eLanded = {mark: ${JSON.stringify(mark)}, on: null}
 				document.addEventListener("click", (e) => { if (window.e2eLanded?.mark === ${JSON.stringify(mark)} && window.e2eLanded.on === null)
-					window.e2eLanded.on = !!e.target?.closest?.(${JSON.stringify(selector)}) }, {capture: true, once: true}) })()`).catch(() => {})
+					window.e2eLanded.on = (() => { const at = e.target?.closest ? e.target : e.target?.parentElement
+						if (!at) return null
+						if (at.closest(${JSON.stringify(selector)})) return true
+						const control = at.closest("button, a, [role=button], input, label, select, textarea")
+						return !!control && [...document.querySelectorAll(${JSON.stringify(selector)})].some((m) => m.closest("button, a, [role=button], input, label, select, textarea") === control) })() },
+					{capture: true, once: true}) })()`).catch(() => {})
 			for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
 				await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
 			}
@@ -3427,27 +3433,29 @@ async function steps(page) {
 					}
 					if (sessionStorage.getItem("e2e-question-card")) {
 						const answered = sessionStorage.getItem("e2e-question-answered")
+						// (Deleted while it waited, by a head: withdrawn, its copy staying for the reply in its thread.)
+						const withdrawn = sessionStorage.getItem("e2e-question-withdrawn")
 						const question = {
 							id: "qcard0000001",
 							tool: "questions",
 							action: "How should the report be sent?",
 							summary: "",
 							deciders: "",
-							state: answered ? "answered" : "pending",
-							decided_by: answered ? "Ada Lovelace" : null,
-							decided_at: answered ? Date.now() : null,
+							state: answered ? "answered" : withdrawn ? "withdrawn" : "pending",
+							decided_by: answered || withdrawn ? "Ada Lovelace" : null,
+							decided_at: answered || withdrawn ? Date.now() : null,
 							replaced_by: null,
 							replaced_by_clashed: false,
 							replaces_waiting: false,
 							replaced_clashed: false,
 							kind: "questions",
 							targets: ["Ada Lovelace", "Bo Builder"],
-							waits_on_you: !answered,
+							waits_on_you: !answered && !withdrawn,
 							questions: [
 								{text: "Which format?", choices: ["PDF", "Markdown", "Markdown, every table and picture kept where it stands, with a short summary at the top of each section so that it reads well on a phone, and the sources listed at the end"], multiple: false, picked: answered ? [1] : [], recommended: []},
 								{text: "To whom?", choices: ["The team", "The heads", "Only me"], multiple: true, picked: answered ? [0, 2] : [1], recommended: [1]},
 							],
-							may_decide: !answered,
+							may_decide: !answered && !withdrawn,
 						}
 						const card = {
 							id: "qcard0000001",
@@ -3457,12 +3465,16 @@ async function steps(page) {
 							body: "How should the report be sent?",
 							created_at: Date.now() - 60 * 60 * 1000,
 							edited_at: null,
-							reply_count: 0,
+							reply_count: withdrawn ? 1 : 0,
 							attachments: [],
 							permission: question,
 						}
 						const inChannel = path.pathname.includes(${JSON.stringify(channelId)})
-						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/requests$/.test(path.pathname)) return json(inChannel && !answered ? [card] : [])
+						if (/\\/api\\/(w\\/[^/]+\\/)?channels\\/[^/]+\\/requests$/.test(path.pathname)) return json(inChannel && !answered && !withdrawn ? [card] : [])
+						if (/\\/api\\/(w\\/[^/]+\\/)?messages\\/qcard0000001$/.test(path.pathname) && (init?.method ?? (input instanceof Request ? input.method : "GET")) === "DELETE") {
+							sessionStorage.setItem("e2e-question-withdrawn", "1")
+							return new Response(null, {status: 204})
+						}
 						if (/\\/agent\\/requests\\/qcard0000001\\/picked$/.test(path.pathname)) {
 							// (Slow to answer, as a server far away: a pick made meanwhile must wait for this one.)
 							const body = JSON.parse(await sent())
@@ -3696,7 +3708,7 @@ async function steps(page) {
 			assert.ok(docked.afterEverything, "the dock comes after every message")
 			assert.equal(docked.once, 1, "the card shows once, docked, not also at its moment")
 			assert.equal(docked.state, "Waiting")
-			assert.deepEqual(docked.pressed, ["false", "false", "false", "false", "true", "false"], "the pick kept earlier shows again")
+			assert.deepEqual(docked.pressed, ["false", "false", "false", "false", "true", "false"], "the pick kept earlier shows again: the recommended answer, picked to start with")
 			assert.equal(docked.send, true, "Send waits until every question has an answer")
 			assert.ok(docked.text.includes("Waiting for Ada Lovelace and Bo Builder."), "it says whom it waits for")
 			// Its state's tag stands alone in its top-left corner, the title below it; its answers line up, one under
@@ -3775,8 +3787,32 @@ async function steps(page) {
 			assert.ok(settled.text.includes("Answered by Ada Lovelace"), "it says who answered")
 			assert.deepEqual(settled.pressed, ["false", "true", "false", "true", "false", "true"], "and what was picked")
 			assert.ok(settled.disabled && !settled.send, "an answered card takes no more picks")
+			// A card is a message: a head deletes one still waiting as any message, asked first in words that say its
+			// request is withdrawn; then it waits on no one, and a copy someone replied to stays, saying so.
+			await page.eval(`sessionStorage.removeItem("e2e-question-answered"); sessionStorage.removeItem("e2e-picks")`)
+			await reload()
+			await page.until(`!!document.querySelector(${JSON.stringify(dockCard)})`, "the questions' card, docked again")
+			await page.eval(`window.confirm = (asked) => { window.e2eAsked = asked; return true }`)
+			await page.hover(`.requests-dock [data-message="qcard0000001"] .card-title`)
+			await page.click(`.requests-dock [data-message="qcard0000001"] button[aria-label="Delete"]`)
+			await page.until(`!!sessionStorage.getItem("e2e-question-withdrawn")`, "the card deleted")
+			assert.ok((await page.eval(`window.e2eAsked`)).startsWith("Delete this card? Its request is withdrawn"), "asked in a card's own words")
+			await reload()
+			await page.until(`document.querySelector('[data-message="qcard0000001"] .pull-state')?.textContent.trim() === "Withdrawn"`, "the copy that stays, withdrawn, in its place")
+			const withdrawn = await page.eval(`(() => {
+				const card = document.querySelector('[data-message="qcard0000001"] .pull-card')
+				return {
+					docked: !!document.querySelector(".requests-dock [data-message]"),
+					text: card.textContent,
+					disabled: [...card.querySelectorAll(".answer-choices .btn-option")].every((b) => b.disabled),
+					send: !!card.querySelector("button.btn-primary"),
+				}
+			})()`)
+			assert.ok(!withdrawn.docked, "a withdrawn card is docked no more")
+			assert.ok(withdrawn.text.includes("Withdrawn by Ada Lovelace"), `it says who withdrew it: ${withdrawn.text}`)
+			assert.ok(withdrawn.disabled && !withdrawn.send, "a withdrawn card takes no picks")
 		} finally {
-			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards"); for (const k of ["e2e-question-card", "e2e-question-answered", "e2e-picks", "e2e-picks-flying", "e2e-picks-overlap", "e2e-answers"]) sessionStorage.removeItem(k)`)
+			await page.eval(`sessionStorage.removeItem("e2e-agent"); sessionStorage.removeItem("e2e-agent-tabs"); sessionStorage.removeItem("e2e-replaced-cards"); for (const k of ["e2e-question-card", "e2e-question-answered", "e2e-question-withdrawn", "e2e-picks", "e2e-picks-flying", "e2e-picks-overlap", "e2e-answers"]) sessionStorage.removeItem(k)`)
 			await reload()
 		}
 		await toChannel()

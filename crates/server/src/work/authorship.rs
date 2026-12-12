@@ -18,7 +18,7 @@
 //! who asked. Only a head decides, and the card waits until one does.
 //! Approved, they come in as they would have (onto the main branch, merged with it if it moved, or a branch of their own
 //! if they clash or were unfinished); denied, they stay on their branch, flagged, and the agent is told to leave them.
-//! Commits held again while a card holds them already, or after a head denied them (the agent built on them, or
+//! Commits held again while a card holds them already, or after a head denied or withdrew them (the agent built on them, or
 //! merged their branch in its copy), go onto a branch of their own without another card.
 //!
 //! A commit may credit someone else with the work, by a line `Author: @username` among its trailers (see `credit`):
@@ -953,7 +953,7 @@ async fn cards(state: &AppState, channel: Id) -> Vec<(Id, String, Held)> {
 }
 
 /// Holds the commits a check found (`hold`, in what bringing `tip` in from `copy` would add) on a branch of their own,
-/// and puts them to the heads on a card, unless a card holds them already or a head denied them. Answers where they
+/// and puts them to the heads on a card, unless a card holds them already or a head denied or withdrew them. Answers where they
 /// went, in words for the place and for the channel.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hold(
@@ -1073,7 +1073,7 @@ pub(super) async fn hold(
         what.with("agent", a).with("at", at).with("whom", whom.clone()).with("files", files.clone())
     };
     let then = if instructions_only && refused {
-        counted(total, ", which was denied, so it is on the branch {branch}", ", which were denied, so they are on the branch {branch}")
+        counted(total, ", which was denied or withdrawn, so it is on the branch {branch}", ", which were denied or withdrawn, so they are on the branch {branch}")
     } else if instructions_only && again {
         counted(
             total,
@@ -1089,8 +1089,8 @@ pub(super) async fn hold(
     } else if refused {
         counted(
             total,
-            ", which a head denied, so it is on the branch {branch}",
-            ", which a head denied, so they are on the branch {branch}",
+            ", which a head denied or withdrew, so it is on the branch {branch}",
+            ", which a head denied or withdrew, so they are on the branch {branch}",
         )
     } else if again {
         counted(

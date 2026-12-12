@@ -1444,7 +1444,7 @@ async fn decided_already(db: &Db, id: Id) -> ApiError {
 async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> ApiResult<Json<PermissionRequest>> {
     use crate::instructions::{Applied, Unwritten};
     let _one = PROPOSALS.lock().await;
-    let (base, content, state_now, channel_id, thread_root, agent_id) = {
+    let found = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
@@ -1457,10 +1457,18 @@ async fn decide_proposal(state: &AppState, id: Id, me: &User, allow: bool) -> Ap
                 [id],
             )
             .await?;
-        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
-        let base: Option<String> = row.get(0)?;
-        let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.id(3)?, row.id_if_any(4)?, row.id(5)?)
+        match rows.next().await? {
+            Some(row) => {
+                let base: Option<String> = row.get(0)?;
+                let content: String = row.get(1)?;
+                Some((base, content, row.get::<String>(2)?, row.id(3)?, row.id_if_any(4)?, row.id(5)?))
+            }
+            None => None,
+        }
+    };
+    // (No card of it left: withdrawn meanwhile, by someone deleting it as this waited on the lock.)
+    let Some((base, content, state_now, channel_id, thread_root, agent_id)) = found else {
+        return Err(decided_already(&state.db, id).await);
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -1564,7 +1572,7 @@ async fn decide_channel_proposal(
 ) -> ApiResult<Json<PermissionRequest>> {
     use crate::instructions::{Applied, Unwritten};
     let _one = PROPOSALS.lock().await;
-    let (base, content, state_now, agent_id) = {
+    let found = {
         let conn = state.db.conn().await;
         let mut rows = conn
             .query(
@@ -1576,10 +1584,18 @@ async fn decide_channel_proposal(
                 [id],
             )
             .await?;
-        let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
-        let base: Option<String> = row.get(0)?;
-        let content: String = row.get(1)?;
-        (base, content, row.get::<String>(2)?, row.id(3)?)
+        match rows.next().await? {
+            Some(row) => {
+                let base: Option<String> = row.get(0)?;
+                let content: String = row.get(1)?;
+                Some((base, content, row.get::<String>(2)?, row.id(3)?))
+            }
+            None => None,
+        }
+    };
+    // (No card of it left: withdrawn meanwhile, by someone deleting it as this waited on the lock.)
+    let Some((base, content, state_now, agent_id)) = found else {
+        return Err(decided_already(&state.db, id).await);
     };
     if state_now != "pending" {
         return Err(decided_already(&state.db, id).await);
@@ -1838,7 +1854,7 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
             }
             crate::chat::remove_message(&state.db, &state.layout.files(), card).await?;
             gone += 1;
-            // (A card in a thread: the thread's first message goes with it, its replies counted anew.)
+            // (A card in a thread: the thread's first message is told again, its replies counted anew.)
             let root = match root {
                 Some(root) => crate::chat::message_by_id(&state.db, root).await?,
                 None => None,
@@ -2928,6 +2944,16 @@ mod tests {
         let request = format!("request {commits}");
         let told = late::told_in_tests().iter().find(|t| t.said.contains(&request)).cloned().expect("told");
         assert!(told.said.contains("leave that branch"), "{}", told.said);
+        // Settled, a card of Polybius's stays Polybius's: its agent still does not delete it; a head does.
+        let summary = serde_json::to_string(&crate::work::authorship::Held { branch: "claude/held-2".into(), ..held }).unwrap();
+        let settled = hold_commits(&state, &place, &general, "Commits held", &summary, "Held.").await.unwrap();
+        let card = copies(&state, settled).await[0].0;
+        assert!(settle_saying(&state.db, settled, "denied", Some(&ada), None, None).await.unwrap());
+        retell(&state, settled).await;
+        let refused = delete(&claude, card).await;
+        assert!(matches!(&refused, Err(ApiError::Forbidden(said)) if said.english().contains("only the workspace's heads")), "{refused:?}");
+        delete(&ada, card).await.unwrap();
+        assert_eq!(recorded(&state.db, settled).await.unwrap().unwrap().0, "denied");
         drop(state);
         let _ = std::fs::remove_dir_all(&data);
     }

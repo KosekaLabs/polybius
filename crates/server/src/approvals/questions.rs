@@ -278,17 +278,19 @@ async fn for_answer(db: &Db, me: &User, id: Id) -> ApiResult<(Id, Asked)> {
     if me.is_agent {
         return Err(ApiError::Forbidden("An agent never answers an agent's questions on a card.".into()));
     }
-    if !super::targets(db, id).await?.iter().any(|&(person, _)| person == me.id) {
-        return Err(ApiError::Forbidden("Only the people these questions were asked of can answer them.".into()));
-    }
     let (summary, state_now): (String, String) = {
         let conn = db.conn().await;
         let mut rows = conn.query("SELECT summary, state FROM agent_requests WHERE request_id = ?1 LIMIT 1", [id]).await?;
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         (row.get(0)?, row.get(1)?)
     };
+    // (Settled first: withdrawn, its copies are gone, so its people are no longer known by them; a pick or an answer
+    // from a page that still showed it is told why it is too late.)
     if state_now != "pending" {
         return Err(decided_already(db, id).await);
+    }
+    if !super::targets(db, id).await?.iter().any(|&(person, _)| person == me.id) {
+        return Err(ApiError::Forbidden("Only the people these questions were asked of can answer them.".into()));
     }
     Ok((id, Asked::kept(&summary).ok_or(ApiError::Internal)?))
 }

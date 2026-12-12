@@ -1633,13 +1633,7 @@ pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies
         let (message, channel) = accessible_message(&state.db, id, me).await?;
         if crate::approvals::waits(&message) {
             let moderates = may_delete(&message, &channel, me)?;
-            // (A card Polybius posted, of commits held, is the heads': its agent does not take it back.)
-            if message.by_polybius && !moderates {
-                return Err(ApiError::Forbidden(
-                    "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it."
-                        .into(),
-                ));
-            }
+            polybius_own(&message, moderates)?;
             // (Settled meanwhile, by someone deleting another copy: this one perhaps gone with it already, its
             // request then not found by it.)
             match crate::approvals::withdraw(state, me, id).await {
@@ -1655,6 +1649,7 @@ pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies
     let _gate = state.writes.lock().await;
     let (message, channel) = accessible_message(&state.db, id, me).await?;
     let moderates = may_delete(&message, &channel, me)?;
+    polybius_own(&message, moderates)?;
     // A push is the channel's record of what happened to its code: only its leads, or a head, remove it.
     if message.push.is_some() && !moderates {
         return Err(ApiError::Forbidden(
@@ -1691,6 +1686,19 @@ pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies
     };
     state.live.send(audience(&channel), Event::MessageDeleted { channel_id: channel.id, id, root });
     Ok(Deleted::Message)
+}
+
+/// Refuses to delete what Polybius posted (a card of commits held, a notice) to whoever does not moderate where it is,
+/// its agent included, whether it still waits or not: it is the heads' (and a channel's leads').
+fn polybius_own(message: &Message, moderates: bool) -> ApiResult<()> {
+    if !message.by_polybius || moderates {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(if message.permission.is_some() {
+        "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it.".into()
+    } else {
+        "This notice is Polybius's: only the channel's leads and the workspace's heads delete it.".into()
+    }))
 }
 
 /// Whether `me` may delete `message` (in `channel`): its author, the channel's leads and the workspace's heads. Answers

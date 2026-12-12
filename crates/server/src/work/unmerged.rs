@@ -24,7 +24,7 @@ pub(crate) struct Unmerged {
     pub branch: String,
     /// Why it is there: `clashing`, `stopped`, `kept`, `rewritten` or `removed` (the agent was taken out of the
     /// channel); `authorship` (held for whom its commits are attributed to, until a head decides), `authorship-denied`
-    /// (a head denied them), `authorship-outdated` (settled with no one left to decide them), `instructions` (held for
+    /// (a head denied or withdrew them), `authorship-outdated` (settled with no one left to decide them), `instructions` (held for
     /// the instructions they change: `AGENTS.md`, `CLAUDE.md`, `.claude/…`, until the channel's leads or a head
     /// decide), `instructions-denied`, `instructions-outdated`, or `approved` (held only for commits another card held,
     /// which was approved since).
@@ -291,12 +291,12 @@ pub(crate) async fn listed(state: &AppState, me: &User, asker: &User, place: Opt
             super::REMOVED => ("you were taken out of the channel while you worked".to_owned(), false),
             "approved" => ("held for the authorship of commits a head approved since".to_owned(), false),
             super::authorship::HELD => ("waiting for a head's decision".to_owned(), true),
-            super::authorship::DENIED => ("a head denied them".to_owned(), true),
+            super::authorship::DENIED => ("a head denied or withdrew them".to_owned(), true),
             super::authorship::OUTDATED => ("no one was left to decide them".to_owned(), true),
             super::authorship::INSTRUCTIONS_HELD => {
                 ("they change instructions: waiting for the channel's leads or a head".to_owned(), true)
             }
-            super::authorship::INSTRUCTIONS_DENIED => ("they change instructions, and were denied".to_owned(), true),
+            super::authorship::INSTRUCTIONS_DENIED => ("they change instructions, and were denied or withdrawn".to_owned(), true),
             super::authorship::INSTRUCTIONS_OUTDATED => {
                 ("they change instructions, and no one was left to decide them".to_owned(), true)
             }

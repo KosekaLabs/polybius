@@ -678,7 +678,7 @@ fn message_view(
         // (A card still waiting, deleted, withdraws its request: its copies go, but any someone replied to, which stay.)
         let waiting = current.with_untracked(|m| m.as_ref().is_some_and(store::waits));
         let asked = if waiting {
-            tr("Delete this card? Its request is withdrawn, and no one can answer it any more.")
+            tr("Delete this card? Its request is withdrawn: no one can decide or answer it any more, and a copy someone replied to stays, saying so.")
         } else {
             tr("Delete this message? Its thread's replies go with it.")
         };

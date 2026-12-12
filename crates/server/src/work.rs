@@ -3799,7 +3799,7 @@ pub(crate) mod tests {
         let told = unmerged::told(&state, &claude, &ada, place).await.unwrap();
         assert!(
             told.contains(&format!(
-                "- #guard: {branch} in {} (a head denied them; from this conversation)",
+                "- #guard: {branch} in {} (a head denied or withdrew them; from this conversation)",
                 view::repository(&view::name(&channel)).display()
             )),
             "{told}"
@@ -3818,7 +3818,7 @@ pub(crate) mod tests {
         let built = agent_commits(&tree, &repo, &own, &forged, &[(&[("e.md", "e\n")], "feat: e")]);
         let done = landed_for(&state, &channel, &repo, &now, &now, &built, Landing::Branch("stopped"), place, Some(&bo)).await;
         assert!(
-            done.held && done.said.english().contains("include 1 attributed to Bo (bo@elsewhere.example), which a head denied"),
+            done.held && done.said.english().contains("include 1 attributed to Bo (bo@elsewhere.example), which a head denied or withdrew"),
             "{}",
             done.said.english()
         );
