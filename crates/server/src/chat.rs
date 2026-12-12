@@ -1694,11 +1694,12 @@ fn polybius_own(message: &Message, moderates: bool) -> ApiResult<()> {
     if !message.by_polybius || moderates {
         return Ok(());
     }
-    Err(ApiError::Forbidden(if message.permission.is_some() {
-        "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it.".into()
-    } else {
-        "This notice is Polybius's: only the channel's leads and the workspace's heads delete it.".into()
-    }))
+    if message.permission.is_some() {
+        return Err(ApiError::Forbidden(
+            "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it.".into(),
+        ));
+    }
+    Err(ApiError::Forbidden("This notice is Polybius's: only the channel's leads and the workspace's heads delete it.".into()))
 }
 
 /// Whether `me` may delete `message` (in `channel`): its author, the channel's leads and the workspace's heads. Answers
