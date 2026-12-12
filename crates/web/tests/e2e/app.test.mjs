@@ -234,11 +234,22 @@ class Page {
 		}
 	}
 
-	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order).
+	// A real click of the mouse at the middle of the element `selector` (as a person's: its events in order). One the
+	// page moved away from under the mouse between the look and the press (a line coming in above it, a list keeping to
+	// its end) lands beside it, on what the press then found there: that press is made again, as a person would press
+	// again, on where it is now (a press that landed on it, or on nothing the page could say, never is).
 	async click(selector) {
-		const box = await this.still(selector)
-		for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
-			await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
+		for (let attempt = 1; ; attempt++) {
+			const box = await this.still(selector)
+			const mark = `e2e-${attempt}-${Date.now()}`
+			await this.eval(`(() => { window.e2eLanded = {mark: ${JSON.stringify(mark)}, on: null}
+				document.addEventListener("click", (e) => { if (window.e2eLanded?.mark === ${JSON.stringify(mark)} && window.e2eLanded.on === null)
+					window.e2eLanded.on = !!e.target?.closest?.(${JSON.stringify(selector)}) }, {capture: true, once: true}) })()`).catch(() => {})
+			for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+				await this.send("Input.dispatchMouseEvent", {type, x: box.x, y: box.y, button: "left", clickCount: 1})
+			}
+			const landed = await this.eval(`window.e2eLanded?.mark === ${JSON.stringify(mark)} ? window.e2eLanded.on : null`).catch(() => null)
+			if (landed !== false || attempt === 3) return
 		}
 	}
 

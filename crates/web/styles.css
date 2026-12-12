@@ -5753,19 +5753,17 @@
 		gap: var(--space-1-3);
 	}
 
-	/* Its answers, one under another, each the card's width: their edges line up, and a long one wraps in its own. */
+	/* A card's column: its head (the tag of its state alone in the top-left corner, its title below) and its answers,
+	   one under another, each the card's width, so that their edges line up and a long one wraps in its own. */
+	.card-head,
 	.answer-choices {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-1-2);
 	}
 
-	/* A card's head: the tag of its state alone in the top-left corner, its title below, the card's width to itself. */
 	.card-head {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr);
 		justify-items: start;
-		gap: var(--space-1-2);
 	}
 
 	.pull-state {

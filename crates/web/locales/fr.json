@@ -2546,6 +2546,7 @@
 	"{name} denied it already.": "{name} l’a déjà refusée.",
 	"{name} answered it already.": "{name} y a déjà répondu.",
 	"{name} withdrew it.": "{name} l’a retirée.",
+	"Others replied in its thread ({count}): deleting it would delete their replies too. Edit it instead.": "D’autres ont répondu dans son fil ({count}) : le supprimer supprimerait aussi leurs réponses. Modifiez-le plutôt.",
 	"This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it.": "Cette carte est celle de Polybius : seuls les responsables de l’espace de travail la retirent, en la décidant ou en la supprimant.",
 	"A newer proposal for the same file replaced it.": "Une proposition plus récente pour le même fichier l’a remplacée.",
 	"{file} changed since it was proposed, and the proposal clashes with the change: it no longer applies.": "{file} a changé depuis qu’elle a été proposée, et la proposition contredit ce changement : elle ne s’applique plus.",

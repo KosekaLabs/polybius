@@ -576,7 +576,7 @@ mod tests {
         // Its record stays, withdrawn by the agent, for its `requests`.
         let kept = late::of_agent(&state.db, claude.id, Some(id), 1).await.unwrap();
         assert_eq!((kept[0].state.as_str(), kept[0].decided_by.as_deref()), (WITHDRAWN, Some("Claude")));
-        assert_eq!(super::super::request_state(&state.db, id).await.unwrap().as_deref(), Some(WITHDRAWN));
+        assert_eq!(super::super::recorded(&state.db, id).await.unwrap().map(|(s, _)| s).as_deref(), Some(WITHDRAWN));
         // An answered card stays in the conversation, as any message, until someone deletes it: then that copy alone.
         let general = crate::chat::channel_by_id(&state.db, c(1)).await.unwrap().unwrap();
         let place = Place { channel: general, thread_root: None, asker: bo.clone(), agent: claude.clone() };
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(bos.permission.as_ref().unwrap().state, ANSWERED);
         delete_as(&claude, bos.id).await.unwrap();
         assert_eq!(card_of(&state, &cy, &claude, second).await.permission.unwrap().state, ANSWERED, "Cy's copy stays");
-        assert_eq!(super::super::request_state(&state.db, second).await.unwrap().as_deref(), Some(ANSWERED));
+        assert_eq!(super::super::recorded(&state.db, second).await.unwrap().map(|(s, _)| s).as_deref(), Some(ANSWERED));
         // A head deletes a waiting card in their own conversation with the agent the same way: withdrawn, by them.
         let third = ask(&state, &place, std::slice::from_ref(&ada), &lunch()).await.unwrap();
         delete_as(&ada, third).await.unwrap();

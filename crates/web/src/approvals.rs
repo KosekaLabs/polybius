@@ -57,15 +57,7 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
             }
         });
     };
-    let (class, state_icon, state) = match request.state.as_str() {
-        "allowed" => ("pull-state merged", "check-circle", tr("Approved")),
-        "denied" => ("pull-state closed", "close-circle", tr("Denied")),
-        "expired" => ("pull-state closed", "clock-circle", tr("Expired")),
-        "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
-        "replaced" => ("pull-state closed", "refresh-circle", tr("Replaced")),
-        "withdrawn" => withdrawn_state(),
-        _ => waiting_state(),
-    };
+    let (class, state_icon, state) = state_tag(&request.state);
     let buttons = if may_decide {
         view! {
             div(class="flex flex-wrap gap-1/2") {
@@ -114,11 +106,8 @@ pub fn card(store: Store, request: PermissionRequest, author: Id) -> View {
             trf("Replaced by a newer proposal for {file}; where the two clashed, the newer one stands.", &[("file", file)])
         }
         "replaced" => trf("Replaced by a newer proposal for {file}, which carries its changes.", &[("file", file)]),
-        "withdrawn" => trf("Withdrawn by {name}{when}.", &[("name", &by), ("when", &when)]),
-        "allowed" => trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]),
-        "denied" => trf("Denied by {name}{when}.", &[("name", &by), ("when", &when)]),
         "expired" => tr("Nobody answered in time, so it was not allowed.").to_owned(),
-        _ => waiting_for(&request, leads),
+        _ => settled_by(&request).unwrap_or_else(|| waiting_for(&request, leads)),
     };
     // A proposal reads as its diff; anything else, exactly as it would have run.
     let what = if request.summary.is_empty() {
@@ -183,15 +172,33 @@ fn retired_words() -> String {
     tr("Retired: agents no longer ask for this, so nothing was done.").to_owned()
 }
 
-/// A waiting request's state, as every kind of card shows it.
-fn waiting_state() -> (&'static str, &'static str, &'static str) {
-    ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting"))
+/// A request's state as every kind of card tags it: its class, its icon and its word. A copy someone replied to in its
+/// thread stays, saying it is withdrawn, when its request is withdrawn (the others leave their conversations).
+fn state_tag(state: &str) -> (&'static str, &'static str, &'static str) {
+    match state {
+        "allowed" => ("pull-state merged", "check-circle", tr("Approved")),
+        "answered" => ("pull-state merged", "check-circle", tr("Answered")),
+        "denied" => ("pull-state closed", "close-circle", tr("Denied")),
+        "expired" => ("pull-state closed", "clock-circle", tr("Expired")),
+        "outdated" => ("pull-state closed", "clock-circle", tr("Outdated")),
+        "replaced" => ("pull-state closed", "refresh-circle", tr("Replaced")),
+        "withdrawn" => ("pull-state closed", "undo-left", tr("Withdrawn")),
+        _ => ("pull-state open", "shield-keyhole-minimalistic", tr("Waiting")),
+    }
 }
 
-/// A withdrawn request's state, as every kind of card shows it: a copy someone replied to in its thread stays, saying
-/// it, when its request is withdrawn (the others leave their conversations).
-fn withdrawn_state() -> (&'static str, &'static str, &'static str) {
-    ("pull-state closed", "undo-left", tr("Withdrawn"))
+/// Who settled a request, and when, as every kind of card says it when it says no more: `None` while it waits, and for
+/// a state whose card has its own sentence.
+fn settled_by(request: &PermissionRequest) -> Option<String> {
+    let (by, when) = decided_words(request);
+    let values: [(&str, &dyn std::fmt::Display); 2] = [("name", &by), ("when", &when)];
+    Some(match request.state.as_str() {
+        "allowed" => trf("Approved by {name}{when}.", &values),
+        "denied" => trf("Denied by {name}{when}.", &values),
+        "answered" => trf("Answered by {name}{when}.", &values),
+        "withdrawn" => trf("Withdrawn by {name}{when}.", &values),
+        _ => return None,
+    })
 }
 
 /// Whom a waiting request waits for, as every kind of card says it: the people it is shown to (each in their direct
@@ -348,11 +355,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
             }
         });
     };
-    let (class, state_icon, state) = match request.state.as_str() {
-        "answered" => ("pull-state merged", "check-circle", tr("Answered")),
-        "withdrawn" => withdrawn_state(),
-        _ => waiting_state(),
-    };
+    let (class, state_icon, state) = state_tag(&request.state);
     let questions = request
         .questions
         .iter()
@@ -389,7 +392,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
                             on:click=move |_| pick(at, n, multiple),
                         ) {
                             (move || icon(glyph(), "h-4 w-4 flex-none"))
-                            span(class="min-w-0 text-left") { (words.clone()) }
+                            span(class="min-w-0") { (words.clone()) }
                             (mark)
                         }
                     }
@@ -407,12 +410,7 @@ fn questions_card(store: Store, request: PermissionRequest, may_answer: bool) ->
         })
         .collect::<Vec<_>>();
     let questions = View::from(questions);
-    let (by, when) = decided_words(&request);
-    let said = match request.state.as_str() {
-        "answered" => trf("Answered by {name}{when}.", &[("name", &by), ("when", &when)]),
-        "withdrawn" => trf("Withdrawn by {name}{when}.", &[("name", &by), ("when", &when)]),
-        _ => waiting_for(&request, false),
-    };
+    let said = settled_by(&request).unwrap_or_else(|| waiting_for(&request, false));
     let foot = if may_answer {
         view! {
             div(class="flex flex-wrap items-center gap-1/2") {
@@ -554,7 +552,7 @@ fn held_card(
     let branch = held.branch.clone();
     let said = match request.state.as_str() {
         "allowed" => {
-            let approved = trf("Approved by {name}{when}.", &[("name", &by), ("when", &when)]);
+            let approved = settled_by(request).unwrap_or_default();
             // (Where they went is the server's sentence, in its words.)
             match &held.outcome {
                 Some(went) => format!("{approved} {went}"),
@@ -572,7 +570,7 @@ fn held_card(
         "outdated" => outdated_words(request, || {
             trf("The branch {branch} changed since, so nothing came in.", &[("branch", &branch)])
         }),
-        _ => waiting_for(request, leads),
+        _ => settled_by(request).unwrap_or_else(|| waiting_for(request, leads)),
     };
     // (Held for their authorship, and changing an `AGENTS.md` too: said beside.)
     let also = if !leads && !held.instructions.is_empty() {

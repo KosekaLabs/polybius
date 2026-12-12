@@ -175,7 +175,7 @@ const REPLACED: &str = "replaced";
 /// The outcome of questions once one of their people answered them.
 const ANSWERED: &str = "answered";
 
-/// The outcome of a request its agent took back while it waited (see `withdraw`).
+/// The outcome of a request a card of which its agent or a head deleted while it waited (see `withdraw`).
 const WITHDRAWN: &str = "withdrawn";
 
 /// Who decides a card, as it says: the workspace's heads (the workspace's instructions, commits held for their
@@ -704,9 +704,9 @@ async fn settle_replaced(db: &Db, old_request: Id, posted: &[(Id, Id)], clashed:
 }
 
 /// Records a request's outcome (`allowed`, `denied`, `outdated` for a proposal whose file or held commits whose branch
-/// changed since, or `answered` for questions, with what they gave, `result`), by `by` if someone decided, unless it
-/// has one already, and says it at the end of each of its cards' texts (what transcripts and notifications read):
-/// `said`, else the usual words. Answers whether this was it: the first decision wins.
+/// changed since, `answered` for questions, with what they gave, `result`, or `withdrawn`), by `by` if someone decided,
+/// unless it has one already, and says it at the end of each of its cards' texts (what transcripts and notifications
+/// read): `said`, else the usual words. Answers whether this was it: the first decision wins.
 async fn settle_saying(
     db: &Db,
     id: Id,
@@ -719,6 +719,7 @@ async fn settle_saying(
     let said = said.unwrap_or_else(|| match outcome {
         "allowed" => format!("Approved by {name}."),
         "denied" => format!("Denied by {name}."),
+        WITHDRAWN => format!("Withdrawn by {name}."),
         _ => format!("Outdated: {} changed since, so nothing was written.", crate::work::INSTRUCTIONS),
     });
     settle(db, id, outcome, OutdatedReason::Changed, by, Some(&said), result).await
@@ -988,11 +989,6 @@ impl Standings {
     }
 }
 
-/// How the request `id` stands now (`pending`, `answered`, `withdrawn`…), if it is kept.
-pub(crate) async fn request_state(db: &Db, id: Id) -> ApiResult<Option<String>> {
-    Ok(recorded(db, id).await?.map(|(state, _)| state))
-}
-
 /// The request `id` is a card of (or is), by its own id, if there is one.
 pub(crate) async fn request_of(db: &Db, id: Id) -> ApiResult<Option<Id>> {
     Ok(resolve(db, id).await?.map(|found| found.request))
@@ -1187,7 +1183,7 @@ pub(crate) fn cards_going(messages: &str) -> [String; 3] {
 /// Refuses to edit `message` if it is the card of a request still waiting, whoever asks (a head included): each of its
 /// copies is the request's, and it is settled by a decision or an answer, which every copy then shows, or withdrawn by
 /// deleting it (see `withdraw`).
-pub(crate) fn kept_while_waiting(message: &Message) -> ApiResult<()> {
+pub(crate) fn unedited_while_waiting(message: &Message) -> ApiResult<()> {
     if waits(message) {
         return Err(ApiError::Conflict(
             "This card still waits for a decision or an answer, so it cannot be edited: deciding or answering it \
@@ -1368,8 +1364,12 @@ pub(crate) async fn decide_with(state: &AppState, me: &User, id: Id, allow: bool
     if subject.is_none() && of_a_channel_gone(&state.db, id, &kind).await? {
         return Err(channel_deleted());
     }
-    // (Settled already, its cards perhaps all gone since: said so, before reading what only a card still holds.)
-    if kind != CONDUCT && recorded(&state.db, id).await?.is_some_and(|(settled, _)| settled != "pending") {
+    // (Settled already, its cards perhaps all gone since: said so, before reading what only a card still holds. Held
+    // commits outdated say so in their own words, about their branch: see `decide_held_commits`.)
+    let held = kind == AUTHORSHIP || kind == CHANNEL_COMMITS;
+    if kind != CONDUCT
+        && recorded(&state.db, id).await?.is_some_and(|(settled, _)| settled != "pending" && !(held && settled == "outdated"))
+    {
         return Err(decided_already(&state.db, id).await);
     }
     let about = subject.clone();
@@ -1769,12 +1769,13 @@ async fn decide_held_commits(state: &AppState, id: Id, me: &User, allow: bool) -
     card_for(state, id, me).await
 }
 
-/// A card is a message: deleting a copy of one that still waits withdraws its request (`chat::delete_message`, for
-/// whoever may delete that copy: its agent, or a head, checked already). The request `id` (any of its cards, or itself)
-/// is settled as withdrawn, by `by`, and keeps its record (`requests`); every copy of its card leaves the conversation
-/// it was in, for everyone, as a message deleted does, since none of its people may act on it any more; commits held
-/// on it stay on their branch, as denied ones do. Answers whether it withdrew it: not when it no longer waits (decided
-/// or answered meanwhile), its copy then deleted as any message.
+/// A card is a message: deleting a copy of one that still waits withdraws its request (`chat::delete_as`, for whoever
+/// may delete that copy, checked already: its agent, or a head; a card of Polybius's, a head only). The request `id`
+/// (any of its cards, or itself) is settled as withdrawn, by `by`, and keeps its record (`requests`); every copy of its
+/// card, the one deleted included, leaves the conversation it was in, for everyone, as a message deleted does, since
+/// none of its people may act on it any more, but one someone else replied to in its thread, which stays, saying so;
+/// commits held on it stay on their branch, as denied ones do. Answers whether it withdrew it: not when it no longer
+/// waits (decided or answered meanwhile), its copy then deleted as any message.
 pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<bool> {
     let found = resolve(&state.db, id).await?.ok_or_else(|| ApiError::NotFound("This request does not exist.".into()))?;
     let (id, kind) = (found.request, found.kind);
@@ -1790,8 +1791,7 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         let Some(row) = rows.next().await? else { return Err(ApiError::Internal) };
         (row.get::<String>(0)?, row.get::<String>(1)?)
     };
-    let said = format!("Withdrawn by {}.", by.display_name);
-    if !settle(&state.db, id, WITHDRAWN, OutdatedReason::default(), Some(by), Some(&said), None).await? {
+    if !settle_saying(&state.db, id, WITHDRAWN, Some(by), None, None).await? {
         return Ok(false);
     }
     let mut leave = "";
@@ -1827,13 +1827,13 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
         }
         cards
     };
-    let (mut gone, mut stays) = (0, Vec::new());
+    let (mut gone, mut stays) = (0, 0);
     {
         let _gate = state.writes.lock().await;
         for &(card, channel_id, root) in &cards {
             // (Whether someone replied, read under the gate: no reply comes in between it and the removal.)
             if replied_to(&state.db, card).await? {
-                stays.push(card);
+                stays += 1;
                 continue;
             }
             crate::chat::remove_message(&state.db, &state.layout.files(), card).await?;
@@ -1851,14 +1851,13 @@ pub(crate) async fn withdraw(state: &AppState, by: &User, id: Id) -> ApiResult<b
             }
         }
     }
-    for card in stays {
-        if let Err(e) = crate::chat::retell(state, card).await {
-            tracing::warn!("Could not tell about the agent's request {id}, withdrawn: {e}");
-        }
+    // (Those that stay show it withdrawn.)
+    if stays > 0 {
+        retell(state, id).await;
     }
     tracing::info!("{} withdrew request {id} ({kind}), deleting {gone} of its {} card(s)", by.username, cards.len());
     let about = subject(&state.db, id, &kind).await.ok().flatten();
-    write_down(state, about.as_ref(), by, format!("{} withdrew card {id} ({kind}), deleting it.", by.display_name)).await;
+    write_down(state, about.as_ref(), by, format!("{} withdrew card {id} ({kind}) by deleting it.", by.display_name)).await;
     // Someone other than the agent deleted it (a head, in their conversation with it): the agent is told, as of a
     // decision, so that it waits on it no more.
     if by.is_agent {

@@ -1487,7 +1487,7 @@ pub async fn edit_message(
         if message.author_id != me.id {
             return Err(ApiError::Forbidden("Only its author can edit a message.".into()));
         }
-        crate::approvals::kept_while_waiting(&message)?;
+        crate::approvals::unedited_while_waiting(&message)?;
         if message.push.is_some() {
             return Err(ApiError::BadRequest("A push cannot be edited.".into()));
         }
@@ -1610,56 +1610,87 @@ pub async fn delete_message(
     Path(id): Path<Named>,
 ) -> ApiResult<StatusCode> {
     let id = id.id(Kind::Message);
-    to_completion(async move {
-        // A card is a message: one still waiting, deleted, withdraws its request, and its copies go (see
-        // `approvals::withdraw`, which takes what deciding takes before this gate). Settled meanwhile, it is deleted
-        // below as any message.
-        {
-            let (message, channel) = accessible_message(&state.db, id, &me).await?;
-            if crate::approvals::waits(&message) {
-                let moderates = may_delete(&message, &channel, &me)?;
-                // (A card Polybius posted, of commits held, is the heads': its agent does not take it back.)
-                if message.by_polybius && !moderates {
-                    return Err(ApiError::Forbidden(
-                        "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it."
-                            .into(),
-                    ));
-                }
-                // (Settled meanwhile, by someone deleting another copy: this one perhaps gone with it already, its
-                // request then not found by it.)
-                match crate::approvals::withdraw(&state, &me, id).await {
-                    Ok(true) => return Ok(StatusCode::NO_CONTENT),
-                    Ok(false) | Err(ApiError::NotFound(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                if message_by_id(&state.db, id).await?.is_none() {
-                    return Ok(StatusCode::NO_CONTENT);
-                }
+    to_completion(async move { delete_as(&state, &me, id, false).await.map(|_| StatusCode::NO_CONTENT) }).await
+}
+
+/// What deleting a message did (see `delete_as`).
+pub(crate) enum Deleted {
+    /// It is gone, with the thread it began.
+    Message,
+    /// It was the card of a request still waiting, which is withdrawn; `stays`: someone replied to this copy in its
+    /// thread, so it stays, saying so.
+    Withdrawn { stays: bool },
+}
+
+/// `delete_message`, by `me`. With `spare_replies`, a message others replied to in its thread is refused rather than
+/// deleted with their replies (an agent's `delete`), as read under the gate: a card that waited, decided meanwhile, is
+/// never deleted with them.
+pub(crate) async fn delete_as(state: &AppState, me: &User, id: Id, spare_replies: bool) -> ApiResult<Deleted> {
+    // A card is a message: one still waiting, deleted, withdraws its request, and its copies go but those replied to
+    // (see `approvals::withdraw`, which takes what deciding takes before this gate). Settled meanwhile, it is deleted
+    // below as any message.
+    {
+        let (message, channel) = accessible_message(&state.db, id, me).await?;
+        if crate::approvals::waits(&message) {
+            let moderates = may_delete(&message, &channel, me)?;
+            // (A card Polybius posted, of commits held, is the heads': its agent does not take it back.)
+            if message.by_polybius && !moderates {
+                return Err(ApiError::Forbidden(
+                    "This card is Polybius's: only the workspace's heads take it back, by deciding it or deleting it."
+                        .into(),
+                ));
+            }
+            // (Settled meanwhile, by someone deleting another copy: this one perhaps gone with it already, its
+            // request then not found by it.)
+            match crate::approvals::withdraw(state, me, id).await {
+                Ok(true) => return Ok(Deleted::Withdrawn { stays: message_by_id(&state.db, id).await?.is_some() }),
+                Ok(false) | Err(ApiError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+            if message_by_id(&state.db, id).await?.is_none() {
+                return Ok(Deleted::Message);
             }
         }
-        let _gate = state.writes.lock().await;
-        let (message, channel) = accessible_message(&state.db, id, &me).await?;
-        let moderates = may_delete(&message, &channel, &me)?;
-        // A push is the channel's record of what happened to its code: only its leads, or a head, remove it.
-        if message.push.is_some() && !moderates {
-            return Err(ApiError::Forbidden(
-                "Only the channel's leads and the workspace's heads can delete a push from the conversation.".into(),
+    }
+    let _gate = state.writes.lock().await;
+    let (message, channel) = accessible_message(&state.db, id, me).await?;
+    let moderates = may_delete(&message, &channel, me)?;
+    // A push is the channel's record of what happened to its code: only its leads, or a head, remove it.
+    if message.push.is_some() && !moderates {
+        return Err(ApiError::Forbidden(
+            "Only the channel's leads and the workspace's heads can delete a push from the conversation.".into(),
+        ));
+    }
+    // A pull request's card holds its discussion: it is closed, not deleted.
+    if message.pull.is_some() {
+        return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
+    }
+    if spare_replies {
+        let others = {
+            let conn = state.db.conn().await;
+            let mut rows = conn
+                .query("SELECT COUNT(*) FROM messages WHERE thread_root = ?1 AND author_id != ?2", (id, me.id))
+                .await?;
+            match rows.next().await? {
+                Some(row) => row.get::<i64>(0)?,
+                None => 0,
+            }
+        };
+        if others > 0 {
+            return Err(ApiError::Conflict(
+                words("Others replied in its thread ({count}): deleting it would delete their replies too. Edit it instead.")
+                    .with("count", others),
             ));
         }
-        // A pull request's card holds its discussion: it is closed, not deleted.
-        if message.pull.is_some() {
-            return Err(ApiError::BadRequest("A pull request is closed in the repository, not deleted.".into()));
-        }
-        crate::approvals::kept_while_waiting_in(&state.db, id).await?;
-        remove_message(&state.db, &state.layout.files(), id).await?;
-        let root = match message.thread_root {
-            Some(root_id) => message_by_id(&state.db, root_id).await?,
-            None => None,
-        };
-        state.live.send(audience(&channel), Event::MessageDeleted { channel_id: channel.id, id, root });
-        Ok(StatusCode::NO_CONTENT)
-    })
-    .await
+    }
+    crate::approvals::kept_while_waiting_in(&state.db, id).await?;
+    remove_message(&state.db, &state.layout.files(), id).await?;
+    let root = match message.thread_root {
+        Some(root_id) => message_by_id(&state.db, root_id).await?,
+        None => None,
+    };
+    state.live.send(audience(&channel), Event::MessageDeleted { channel_id: channel.id, id, root });
+    Ok(Deleted::Message)
 }
 
 /// Whether `me` may delete `message` (in `channel`): its author, the channel's leads and the workspace's heads. Answers

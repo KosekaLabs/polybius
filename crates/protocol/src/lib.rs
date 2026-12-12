@@ -1829,8 +1829,9 @@ pub struct PermissionRequest {
     pub deciders: String,
     /// How it stands: `pending` while it waits; `allowed` or `denied` once decided; `answered` once one of its people
     /// answered its questions (a `questions` card); `outdated` when it no longer applied (`outdated_reason` says why);
-    /// `replaced` for a proposal a newer one took the place of; `withdrawn` when its agent took it back while it waited
-    /// (its cards then leave the conversations, the request's record staying); `expired` on cards from before cards
+    /// `replaced` for a proposal a newer one took the place of; `withdrawn` when its agent or a head deleted a card of it
+    /// while it waited (its cards then leave the conversations but those someone replied to, the request's record
+    /// staying); `expired` on cards from before cards
     /// waited.
     pub state: String,
     /// When `state` is `outdated`, why it no longer applied.

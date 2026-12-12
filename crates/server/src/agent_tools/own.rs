@@ -10,7 +10,7 @@ use axum::{
 use polybius_protocol::{Attachment, EditMessage, Id, Message, marks};
 use serde_json::{Value, json};
 
-use super::{Caller, failed, id_in, lookups};
+use super::{Caller, id_in, lookups};
 use crate::{AppState, auth::CurrentUser};
 
 /// The agent's own message `id`, in a conversation it is in, with how its place is named.
@@ -88,34 +88,25 @@ pub(super) async fn edit(state: &AppState, caller: &Caller, arguments: &Value) -
 pub(super) async fn delete(state: &AppState, caller: &Caller, arguments: &Value) -> Result<Value, String> {
     let id = id_in(arguments, "message")?.ok_or("Give the message's id, as `message`.")?;
     let (message, said) = own(state, caller, id).await?;
-    let others = {
-        let conn = state.db.conn().await;
-        let mut rows = conn
-            .query("SELECT COUNT(*) FROM messages WHERE thread_root = ?1 AND author_id != ?2", (id, caller.agent.id))
-            .await
-            .map_err(|e| failed(e.into()))?;
-        match rows.next().await.map_err(|e| failed(e.into()))? {
-            Some(row) => row.get::<i64>(0).map_err(|e| failed(e.into()))?,
-            None => 0,
-        }
-    };
-    if others > 0 && !crate::approvals::waits(&message) {
-        return Err(format!(
-            "Others replied in its thread ({others}): deleting it would delete their replies too. Edit it instead."
-        ));
-    }
-    crate::chat::delete_message(State(state.clone()), CurrentUser(caller.agent.clone()), Path(polybius_protocol::Named::Id(id)))
+    let deleted = crate::chat::delete_as(state, &caller.agent, id, true)
         .await
         .map_err(|e| format!("It could not be deleted: {e}"))?;
-    let mut answer = json!({ "deleted": id, "in": said, "thread": message.thread_root });
-    // (A card still waiting as it was deleted took its request with it, and its copies but those replied to.)
-    if let Some(request) = message.permission.as_ref().filter(|_| crate::approvals::waits(&message)) {
-        let withdrawn = crate::approvals::request_state(&state.db, request.id).await.map_err(failed)?;
-        if withdrawn.as_deref() == Some("withdrawn") {
+    let mut answer = json!({ "in": said, "thread": message.thread_root });
+    match deleted {
+        crate::chat::Deleted::Message => answer["deleted"] = json!(id),
+        crate::chat::Deleted::Withdrawn { stays } => {
+            let request = message.permission.as_ref().map_or(id, |request| request.id);
+            answer["withdrawn"] = json!(request);
+            let copies = if stays {
+                "someone replied to this copy in its thread, so it stays, saying so, and its other copies left the \
+                 conversations but any replied to"
+            } else {
+                answer["deleted"] = json!(id);
+                "its copies left the conversations, but any someone replied to in its thread, which stays, saying so"
+            };
             answer["note"] = json!(format!(
-                "It was a card still waiting: request {} is withdrawn, and its copies left the conversations (but any \
-                 someone replied to in its thread, which stays, saying so). `requests` keeps it, as withdrawn.",
-                request.id
+                "It was a card still waiting: request {request} is withdrawn, and {copies}. `requests` keeps it, as \
+                 withdrawn."
             ));
         }
     }
